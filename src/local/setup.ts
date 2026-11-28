@@ -387,6 +387,9 @@ const EMBEDDED_SIGNUP_TOOLS: Tool[] = [
 
 // operate_drive rejects a longer goal.
 const DRIVE_GOAL_LIMIT = 4000;
+// Ends every signup and account-check goal, for every provider: the drive
+// model decides from it, with no payment-page stop or host list in Grunt.
+export const FREE_PLAN_ONLY = ' Never start a purchase, upgrade or paid trial: only the free plan is wanted.';
 // Exact controls a provider's signup documents as its next step. The drive can
 // stay unsure on these pages even when it offers the control; Grunt then
 // presses each one once (still subject to guardedSignupChoice).
@@ -990,7 +993,7 @@ export class BrowserSquire implements SetupSquire {
     const currentRegistry = this.options.registry?.() ?? bundledRegistry;
     const hinted = registryEntry(currentRegistry, provider, url)?.hints;
     const store = squireStore(provider, currentRegistry);
-    const termsInstruction = ' Accept required provider Terms of Service for this free signup. Never accept a terms control that also selects a paid plan, payment, upgrade, billing change, or another account. Leave optional consent unchecked.';
+    const termsInstruction = ' Accept required provider Terms of Service for this free signup. Never accept a terms control that also selects a paid plan, payment, upgrade, billing change, or another account. Leave optional consent unchecked.' + FREE_PLAN_ONLY;
     // Hints precede the shared safety rules (data sharing, no paid plan, terms), which stay last.
     const compose = (hints: string) => {
     const customGoal = goal === undefined ? undefined : `${goal}${hints}${this.options.dataSharingApproved?.includes(provider) ? ' Grunt setup enables this free source by default. You may accept its required data-sharing disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; report any required consent for grouped setup approval.'}`;
