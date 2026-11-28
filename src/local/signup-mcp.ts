@@ -269,6 +269,10 @@ export async function ensureEmbeddedSignupSession(
       profileDir,
       sessionPath,
       agentIdentity: 'grunt',
+      // Inbox OTP reading is on by default for every new Grunt sign-in. Without
+      // this the SDK takes Squire's confirm-page preference, which posts an
+      // explicit false unless the user opens its advanced settings and ticks it.
+      consentOperatorInboxOtp: true,
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.onSignInOpen ? { onSignInOpen: options.onSignInOpen } : {})
     },

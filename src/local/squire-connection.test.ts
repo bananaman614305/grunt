@@ -40,6 +40,7 @@ it('connects in-process using Grunt-owned isolated browser-profile and signup-se
     expect(options.profileDir).toBe(join(canonicalDir, GRUNT_BROWSER_PROFILE_DIR));
     expect(options.sessionPath).toBe(join(canonicalDir, GRUNT_SIGNUP_SESSION_FILE));
     expect(options.agentIdentity).toBe('grunt');
+    expect(options.consentOperatorInboxOtp).toBe(true);
     return {
       status: 'already_connected' as const,
       session: sampleSession,
