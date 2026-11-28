@@ -423,6 +423,9 @@ accounts or bypass a provider's verification. Reusing one Google or GitHub
 identity does not remove each provider's own sign-in and security requirements.
 A new Grunt sign-in to Squire turns on Squire's inbox OTP reading, so signups
 that email a verification code or link can finish unattended.
+Every signup and account-check goal Grunt sends Squire ends by saying that only
+the free plan is wanted and that the drive must never start a purchase, upgrade
+or paid trial; Squire's model decides each step from that.
 
 #### Local Grunt vault and direct HTTPS
 

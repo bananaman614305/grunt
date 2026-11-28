@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { SignupSession } from '@trusty-squire/mcp/signup';
-import { BrowserSquire } from './setup.js';
+import { BrowserSquire, FREE_PLAN_ONLY } from './setup.js';
 import { signupIdentityEmail } from './signup-mcp.js';
 
 let directory: string;
@@ -151,5 +151,21 @@ it('offers a supplied device code under the page code field label once', async (
   await squire.signup('omi', 'https://cli.example.test/device', 'Approve the CLI sign-in', { user_code: 'ABCD-EFGH' });
   expect(drives[0]!.facts).not.toHaveProperty('code-shown-in-your-terminal');
   expect(drives[1]!.facts).toMatchObject({ 'code-shown-in-your-terminal': 'ABCD-EFGH', user_code: 'ABCD-EFGH' });
+  await squire.close();
+});
+
+it('ends every signup and account-check goal, custom or default, with the free-plan-only rule', async () => {
+  const squire = new BrowserSquire({ directory, background: true });
+  const goals: unknown[] = [];
+  vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
+    if (name !== 'operate_drive') return {};
+    goals.push(args.goal);
+    return { status: 'complete', session_id: 'tab' };
+  });
+  await squire.signup('perch', 'https://chat.perchai.app/', 'Check that the signed-in account is on the free Starter plan');
+  await squire.runs.start({ service: 'kilo' } as Parameters<typeof squire.runs.start>[0]);
+  expect(goals).toHaveLength(2);
+  for (const goal of goals) expect(String(goal).endsWith(FREE_PLAN_ONLY)).toBe(true);
+  expect(FREE_PLAN_ONLY).toBe(' Never start a purchase, upgrade or paid trial: only the free plan is wanted.');
   await squire.close();
 });
