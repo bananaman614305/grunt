@@ -421,6 +421,8 @@ is live it reads keys in raw mode and ignores them (arrow keys no longer print
 Squire has no batch-grant API. Shared credentials do not create shared provider
 accounts or bypass a provider's verification. Reusing one Google or GitHub
 identity does not remove each provider's own sign-in and security requirements.
+A new Grunt sign-in to Squire turns on Squire's inbox OTP reading, so signups
+that email a verification code or link can finish unattended.
 
 #### Local Grunt vault and direct HTTPS
 
