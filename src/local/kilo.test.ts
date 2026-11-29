@@ -1,3 +1,4 @@
+import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { claudeCodeRequest } from './fixtures/claude-code-tools.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -28,7 +29,7 @@ function fixture(options: { catalog?: unknown; catalogRows?: unknown[]; reflecti
     if (String(url) === `${KILO_ORIGIN}/chat/completions`) return options.infer?.(init) ?? Response.json(result());
     throw new Error('Unexpected endpoint');
   });
-  const source = new Kilo({ directory, fetcher, ...(options.reflectionBeam ? { reflectionBeam: true } : {}), ...(options.timeout ? { timeout: options.timeout } : {}), ...(options.anonymous ? { anonymous: options.anonymous } : {}) }); sources.push(source);
+  const source = new Kilo({ directory, fetcher, ...(options.reflectionBeam ? { pinned: migratedAdapter('reflection-beam') } : {}), ...(options.timeout ? { timeout: options.timeout } : {}), ...(options.anonymous ? { anonymous: options.anonymous } : {}) }); sources.push(source);
   return { source, fetcher, posts: () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST') };
 }
 it.each([true, false])('scores only choices conveyed in the Kilo POST (model supports tool choice: %s)', async supported => {
@@ -383,7 +384,7 @@ it('lists exact free models with Particle, then Reflection Beam, then catalog or
   const sized = ['liquid/lfm-3-1.7b:free', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', 'vendor/tiny-8b:free', 'nvidia/nemotron-3-ultra-550b-a55b:free', KILO_BEAM, KILO_PARTICLE];
   expect(await verifyKiloAccess({ fetcher: async () => Response.json({ data: sized.map(id => model(id)) }) })).toEqual([KILO_PARTICLE, KILO_BEAM,
     'liquid/lfm-3-1.7b:free', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', 'vendor/tiny-8b:free', 'nvidia/nemotron-3-ultra-550b-a55b:free']);
-  expect(await verifyKiloAccess({ fetcher, reflectionBeam: true })).toEqual([KILO_BEAM]);
+  expect(await verifyKiloAccess({ fetcher, pinned: migratedAdapter('reflection-beam') })).toEqual([KILO_BEAM]);
   expect(await verifyKiloAccess({ fetcher: async () => Response.json({ data: [model('nvidia/nemotron-3.5-lightning:free')] }) })).toEqual(['nvidia/nemotron-3.5-lightning:free']);
 });
 const LFM = 'liquid/lfm-3-1.7b:free';
@@ -556,7 +557,7 @@ it('discovers only verified $0 :free vision models from architecture.input_modal
   expect(catalog.models).toEqual([KILO_PARTICLE, KILO_BEAM, ling, 'nvidia/nemotron-3.5-lightning:free', nemotronVl]);
   expect(catalog.imageModels).toEqual([KILO_PARTICLE, ling, nemotronVl]);
   expect(await verifyKiloAccess({ fetcher, imageInput: true })).toEqual([KILO_PARTICLE, ling, nemotronVl]);
-  expect((await verifyKiloCatalog({ fetcher, reflectionBeam: true })).imageModels).toEqual([]);
+  expect((await verifyKiloCatalog({ fetcher, pinned: migratedAdapter('reflection-beam') })).imageModels).toEqual([]);
   await expect(verifyKiloAccess({ fetcher: async () => Response.json({ data: [model(KILO_PARTICLE), visionModel('vendor/paid:free', { isFree: false })] }), imageInput: true }))
     .rejects.toMatchObject({ code: 'refused' });
 });

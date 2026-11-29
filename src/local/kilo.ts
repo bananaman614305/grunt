@@ -9,6 +9,7 @@ import { observeAvailabilityFailure } from './provider-error.js';
 import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostics.js';
 import type { SafeDiagnosticMetadata } from './diagnostics.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
+import type { DeclarativeAdapter } from '../registry.js';
 
 export const KILO_PARTICLE = 'particle-ai/particle-1:free';
 export const KILO_BEAM = 'reflection/beam-free';
@@ -81,12 +82,14 @@ export interface KiloCatalog {
  * Reflection Beam's own route keeps its single text-only model.
  * Router aliases such as kilo-auto/free are never used because their completions
  * cannot be verified as one exact model. */
-export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signal?: AbortSignal; reflectionBeam?: boolean } = {}): Promise<KiloCatalog> {
-  const name = options.reflectionBeam ? 'reflection-beam' : 'kilo';
+export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signal?: AbortSignal; pinned?: DeclarativeAdapter } = {}): Promise<KiloCatalog> {
+  const pinned = options.pinned;
+  const name = pinned?.id ?? 'kilo';
+  const url = pinned ? `${pinned.declarative.baseUrl}${pinned.declarative.modelsEndpoint}` : `${KILO_ORIGIN}/models`;
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(5000)]);
   try {
     signal.throwIfAborted();
-    const response = await abortable(diagnosticFetch(options.fetcher ?? fetch, name, 'models')(`${KILO_ORIGIN}/models`, { redirect: 'error', signal }), signal); status(response);
+    const response = await abortable(diagnosticFetch(options.fetcher ?? fetch, name, 'models')(url, { redirect: 'error', signal }), signal); status(response);
     const body = await json(response, signal, 4 * 1024 * 1024, 'models'), rows = Array.isArray(body.data) ? body.data.map(object) : [];
     const zero = (pricing: Record<string, unknown>, key: string) => (typeof pricing[key] === 'string' || typeof pricing[key] === 'number') && String(pricing[key]).trim() !== '' && Number(pricing[key]) === 0;
     const costs = ['request', 'image', 'web_search', 'internal_reasoning', 'input_cache_read', 'input_cache_write'];
@@ -100,15 +103,15 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
       const modalities = object(model.architecture).input_modalities;
       return Array.isArray(modalities) && modalities.includes('image');
     };
-    const eligible = (id: unknown): id is string => typeof id === 'string' && (options.reflectionBeam ? id === KILO_BEAM : id === KILO_BEAM || id.endsWith(':free'));
+    const eligible = (id: unknown): id is string => typeof id === 'string' && (pinned ? id === pinned.model : id === KILO_BEAM || id.endsWith(':free'));
     const ids = rows.map(row => row.id).filter(eligible), unique = ids.filter(id => ids.indexOf(id) === ids.lastIndexOf(id));
     const rowById = new Map(unique.map(id => [id, rows.find(row => row.id === id)!]));
     const models = unique.filter(id => verified(rowById.get(id)!));
     const order = (id: string) => id === KILO_PARTICLE ? 0 : id === KILO_BEAM ? 1 : 2;
-    if (!models.length) throw new SourceError('refused', options.reflectionBeam ? `${KILO_BEAM} is not currently a verified free model with at least 200K context`
+    if (!models.length) throw new SourceError('refused', pinned ? `${pinned.model} is not currently a verified free model with at least 200K context`
       : 'No Kilo :free model is currently verified free with at least 200K context');
     models.sort((a, b) => order(a) - order(b));
-    const imageModels = options.reflectionBeam ? [] : models.filter(id => id.endsWith(':free') && supportsImage(rowById.get(id)!));
+    const imageModels = pinned && !pinned.modalities.includes('image') ? [] : models.filter(id => id.endsWith(':free') && supportsImage(rowById.get(id)!));
     const toolChoiceModels = models.filter(id => {
       const parameters = rowById.get(id)!.supported_parameters;
       return Array.isArray(parameters) && parameters.includes('tool_choice');
@@ -121,7 +124,7 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     throw new SourceError('upstream', 'Kilo free model metadata is unavailable');
   }
 }
-export async function verifyKiloAccess(options: { fetcher?: typeof fetch; signal?: AbortSignal; reflectionBeam?: boolean; imageInput?: boolean } = {}): Promise<string[]> {
+export async function verifyKiloAccess(options: { fetcher?: typeof fetch; signal?: AbortSignal; pinned?: DeclarativeAdapter; imageInput?: boolean } = {}): Promise<string[]> {
   const catalog = await verifyKiloCatalog(options);
   if (options.imageInput) {
     if (!catalog.imageModels.length) {
@@ -188,15 +191,15 @@ export class Kilo implements Source {
   readonly inferenceOnly = true;
   readonly reportsOutput = true;
   readonly reportsProgress = true;
-  readonly id: 'kilo' | 'reflection-beam'; readonly supportsFunctionTools = true;
+  readonly id: string; readonly supportsFunctionTools = true;
   // The model that answered last is tried first; a quota reply moves on to the next.
   private preferred: string | undefined;
   // In-memory only: the saved token Kilo answered with HTTP 401, so it is not resent.
   private rejectedToken: string | undefined;
   private cachedModels: { catalog: KiloCatalog; at: number } | undefined;
   private shutdown = new AbortController(); private pending = new Set<Promise<unknown>>();
-  constructor(private options: { directory?: string; fetcher?: typeof fetch; timeout?: number; anonymous?: () => boolean; reflectionBeam?: boolean; now?: () => number } = {}) {
-    this.id = options.reflectionBeam ? 'reflection-beam' : 'kilo';
+  constructor(private options: { directory?: string; fetcher?: typeof fetch; timeout?: number; anonymous?: () => boolean; pinned?: DeclarativeAdapter; now?: () => number } = {}) {
+    this.id = options.pinned?.id ?? 'kilo';
   }
   private get now() { return (this.options.now ?? Date.now)(); }
   private async verify(signal: AbortSignal): Promise<KiloCatalog> {
@@ -205,7 +208,7 @@ export class Kilo implements Source {
       return this.cachedModels.catalog;
     }
     this.cachedModels = undefined;
-    const catalog = await verifyKiloCatalog({ ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), reflectionBeam: this.id === 'reflection-beam', signal });
+    const catalog = await verifyKiloCatalog({ ...this.options, signal });
     this.cachedModels = { catalog, at: this.now };
     return catalog;
   }
@@ -245,7 +248,8 @@ export class Kilo implements Source {
     try {
       signal.throwIfAborted();
       const wantsImage = request.imageInput === true || hasImageParts(request.messages);
-      if (this.id === 'reflection-beam' && wantsImage) throw requestFailure('This Kilo route supports text inputs', 'request_body');
+      const pinned = this.options.pinned;
+      if (pinned && !pinned.modalities.includes('image') && wantsImage) throw requestFailure('This Kilo route supports text inputs', 'request_body');
       if (request.maxTokens !== undefined && (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1)) throw requestFailure('Kilo requires a positive integer output-token budget', 'request_body');
       const limit = request.maxTokens, { messages, validators } = conversation(request);
       if (!await this.approved()) throw new SourceError('refused', 'Kilo data sharing is not approved; rerun usegrunt setup');
@@ -266,10 +270,11 @@ export class Kilo implements Source {
       if (wantsImage && !models.length) {
         throw requestFailure('No Kilo :free model currently supports image input with at least 200K context', 'request_body');
       }
-      let grant = this.id === 'reflection-beam' || this.options.anonymous?.() ? undefined : await this.grant();
+      let grant = pinned || this.options.anonymous?.() ? undefined : await this.grant();
       // Kilo already rejected this saved token in this process; use the anonymous free route.
       if (grant && grant.token === this.rejectedToken) grant = undefined;
-      let origin = grant ? `${grant.base_url}/api/gateway` : KILO_ORIGIN;
+      const anonymousEndpoint = pinned ? `${pinned.declarative.baseUrl}${pinned.declarative.apiPath}` : `${KILO_ORIGIN}/chat/completions`;
+      let endpoint = grant ? `${grant.base_url}/api/gateway/chat/completions` : anonymousEndpoint;
       const agentic = needsFunctionTools(request) ? models.filter(id => !KILO_NOT_FOR_TOOL_WORK.has(id)) : models;
       const rotation = agentic.length ? agentic : models;
       const order = this.preferred && rotation.includes(this.preferred) ? [this.preferred, ...rotation.filter(id => id !== this.preferred)] : rotation;
@@ -277,14 +282,14 @@ export class Kilo implements Source {
       for (let index = 0; index < order.length; index++) {
         const model = order[index]!;
         try {
-          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model)), origin, grant, request, messages, validators, limit, signal, output);
+          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model)), endpoint, grant, request, messages, validators, limit, signal, output);
           this.preferred = model; return completion;
         } catch (error) {
           // A revoked or expired saved token gets HTTP 401. Anonymous free access
           // does not use that token, so retry this model once without it.
           if (grant && error instanceof SourceError && error.code === 'logged_out' && error.diagnostics?.httpStatus === 401
             && !signal.aborted && !hasEmittedStreamText()) {
-            this.rejectedToken = grant.token; grant = undefined; origin = KILO_ORIGIN; index--;
+            this.rejectedToken = grant.token; grant = undefined; endpoint = anonymousEndpoint; index--;
             continue;
           }
           if (error instanceof SourceError && (error.diagnostics?.failureReason === 'completion_model' || error.diagnostics?.failureReason === 'completion_billing')) {
@@ -307,11 +312,11 @@ export class Kilo implements Source {
       throw new SourceError('upstream', 'Kilo request failed');
     }
   }
-  private async ask(model: string, { body, constrained }: { body: string; constrained: boolean }, origin: string, grant: { token: string } | undefined, request: ModelRequest, messages: ModelRequest['messages'],
+  private async ask(model: string, { body, constrained }: { body: string; constrained: boolean }, endpoint: string, grant: { token: string } | undefined, request: ModelRequest, messages: ModelRequest['messages'],
     validators: Map<string, ValidateFunction>, limit: number | undefined, signal: AbortSignal, output?: () => void): Promise<Completion> {
     resetUncommittedStreamReply();
     observeAttemptDispatch({ model, constrained, account: grant ? 'vaulted' : 'anonymous', ...(limit === undefined ? {} : { maxOutputTokens: limit }) });
-    const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${origin}/chat/completions`, { method: 'POST', redirect: 'error', signal,
+    const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(endpoint, { method: 'POST', redirect: 'error', signal,
       headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: `Bearer ${grant.token}` } : {}) }, body }), signal); status(response);
     const fail = (code: 'upstream' | 'refused', message: string, reason: NonNullable<SafeDiagnosticMetadata['failureReason']>) =>
       responseFailure(response, 'chat.completions', code, message, reason);

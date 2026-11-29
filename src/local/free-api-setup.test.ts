@@ -1,12 +1,11 @@
+import { DeclarativeApi } from './declarative-api.js';
+import { RUNCRATE_DEEPSEEK, readZroGrant, writeZroGrant } from './fixtures/compatible-api.js';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BrowserSquire, setup, setupProviders } from './setup.js';
 import { setupFallbacks } from './fallback-setup.js';
-import { Runcrate, RUNCRATE_DEEPSEEK } from './runcrate.js';
-import { Zro, readZroGrant, writeZroGrant } from './zro.js';
-import { TokenHarbor } from './tokenharbor.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { SourceError } from './source.js';
 import { readVaultEntry, writeVaultEntry } from './vault.js';
@@ -55,8 +54,8 @@ function squireCalls(provider: string, events: string[], drive?: (goal: string) 
 
 it.each(['runcrate'] as const)('uses a saved %s vault key that answers without a browser run, then reuses its local grant', async provider => {
   await recordDataSharingConsent(directory, [provider]);
-  vi.spyOn(Runcrate.prototype, 'available').mockResolvedValueOnce(false).mockResolvedValue(true);
-  const probe = vi.spyOn(Runcrate.prototype, 'complete').mockResolvedValue({ text: 'ready' });
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValueOnce(false).mockResolvedValue(true);
+  const probe = vi.spyOn(DeclarativeApi.prototype, 'complete').mockResolvedValue({ text: 'ready' });
   const connect = vi.spyOn(BrowserSquire.prototype, 'connect').mockResolvedValue();
   vi.spyOn(BrowserSquire.prototype, 'close').mockResolvedValue();
   const events: string[] = [];
@@ -75,8 +74,8 @@ it.each(['runcrate'] as const)('uses a saved %s vault key that answers without a
 
 it.each(['runcrate'] as const)('opens %s in the browser only after the provider rejects the saved key', async provider => {
   await recordDataSharingConsent(directory, [provider]);
-  vi.spyOn(Runcrate.prototype, 'available').mockResolvedValue(false);
-  vi.spyOn(Runcrate.prototype, 'complete').mockRejectedValueOnce(rejected()).mockResolvedValue({ text: 'ready' });
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValue(false);
+  vi.spyOn(DeclarativeApi.prototype, 'complete').mockRejectedValueOnce(rejected()).mockResolvedValue({ text: 'ready' });
   vi.spyOn(BrowserSquire.prototype, 'connect').mockResolvedValue();
   vi.spyOn(BrowserSquire.prototype, 'close').mockResolvedValue();
   const events: string[] = [];
@@ -102,8 +101,8 @@ it.each(['runcrate'] as const)('opens %s in the browser only after the provider 
 
 it.each(['runcrate'] as const)('does not keep %s access when the browser refuses after the saved key was rejected', async provider => {
   await recordDataSharingConsent(directory, [provider]);
-  vi.spyOn(Runcrate.prototype, 'available').mockResolvedValue(false);
-  vi.spyOn(Runcrate.prototype, 'complete').mockRejectedValue(rejected());
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValue(false);
+  vi.spyOn(DeclarativeApi.prototype, 'complete').mockRejectedValue(rejected());
   vi.spyOn(BrowserSquire.prototype, 'connect').mockResolvedValue();
   vi.spyOn(BrowserSquire.prototype, 'close').mockResolvedValue();
   const events: string[] = [];
@@ -215,13 +214,9 @@ it.each(['runcrate', 'zro', 'tokenharbor'] as const)('tries %s vault keys newest
   expect(squire.runs.start).toHaveBeenCalledOnce();
 });
 
-it.each([
-  { provider: 'runcrate', adapter: Runcrate },
-  { provider: 'zro', adapter: Zro },
-  { provider: 'tokenharbor', adapter: TokenHarbor }
-] as const)('cancels $provider setup probes for saved and captured grants', async ({ provider, adapter }) => {
+it.each(['runcrate', 'zro', 'tokenharbor'] as const)('cancels %s setup probes for saved and captured grants', async provider => {
   await recordDataSharingConsent(directory, [provider]);
-  vi.spyOn(adapter.prototype, 'available').mockResolvedValue(false);
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValue(false);
   for (const capture of [false, true]) {
     const controller = new AbortController();
     const cancelled = new Error('setup cancelled during probe');
@@ -229,7 +224,7 @@ it.each([
     let started!: (signal: AbortSignal) => void;
     const pending = new Promise<void>(resolve => { release = resolve; });
     const probing = new Promise<AbortSignal>(resolve => { started = resolve; });
-    const complete = vi.spyOn(adapter.prototype, 'complete').mockImplementation(async (_request, signal) => {
+    const complete = vi.spyOn(DeclarativeApi.prototype, 'complete').mockImplementation(async (_request, signal) => {
       started(signal);
       await pending;
       return { text: 'ready' };
@@ -451,7 +446,7 @@ it('replaces a quota-limited Zro vault key with an approved passkey export, and 
   expect(squire.materializeDirectVaultGrant).toHaveBeenCalledOnce();
   await expect(readZroGrant(directory)).resolves.toMatchObject({ token: 'working' });
   await expect(readVaultEntry('zro', directory)).resolves.toMatchObject({ api_key: 'working' });
-  await expect(new Zro({ directory }).available()).resolves.toBe(true);
+  await expect(new DeclarativeApi('zro', { directory }).available()).resolves.toBe(true);
   expect(squire.runs.start).not.toHaveBeenCalled();
 });
 

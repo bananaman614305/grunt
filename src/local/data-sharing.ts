@@ -31,11 +31,7 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   provider: 'ifm', name: 'IFM K2 Horizon 375B (experimental, unverified terms)', version: '2026-11-25-unverified',
   disclosure: 'Prompts, code, tool definitions and tool results go to IFM (MBZUAI), which forwards them to third-party inference hosts; live replies named Cerebras, Nebius and AWS. Grunt could not read IFM’s API terms of service, pricing, acceptable use or any statement about prompt retention, staff review or training: its platform and legal pages sit behind human verification, and the only linked privacy policy covers website data. Whether the key stays free, whether coding-agent use is permitted, and every data practice are unverified. Approve only after you have read IFM’s terms yourself, confirmed the account has no payment method, and accept that anything sent may be retained or trained on.',
   url: 'https://mbzuai.ac.ae/privacy-policy', approval: 'material', manual: true
-}, {
-  provider: 'cloudflare', name: 'Cloudflare Workers AI Gemma 4', version: '2026-11-29',
-  disclosure: 'Prompts, images, code and tool results go to Cloudflare Workers AI on your own Cloudflare account. Cloudflare says it does not train models on this content and keeps it only as long as needed to answer; it keeps operational metadata such as model, size, Neuron counts and status. Grunt does not check the account plan: on Workers Free the daily 10,000-Neuron allocation is a hard stop, but on Workers Paid usage past it is billed to the account.',
-  url: 'https://developers.cloudflare.com/workers-ai/platform/data-usage/'
-}, {
+}, ...bundledMigrationPolicy('cloudflare'), {
   provider: 'freebuff', name: 'Freebuff', version: '2026-11-15',
   disclosure: 'Prompt, code, and project data may be retained and reviewed for safety, analyzed for advertising and ad-model training. For features marked for AI training, data may also be shared or sold for training and research.',
   url: 'https://freebuff.com/privacy-policy'
@@ -48,15 +44,7 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   disclosure: 'Prompts, code and tool results pass through Kilo Gateway and the upstream hosting whichever listed free model answers: Particle AI by default, or another free model such as Reflection Beam, NVIDIA Nemotron or Baidu ERNIE when Particle is rate-limited. Free models may train on prompts; retention, staff-review and training practices vary by upstream and are not established. Do not submit personal or confidential data.',
   url: 'https://kilo.ai/docs/getting-started/using-kilo-for-free',
   approval: 'explicit'
-}, {
-  provider: 'tokenharbor', name: 'Token Harbor', version: '2026-11-15',
-  disclosure: 'Prompts and responses may be retained, read by staff, and used by upstream providers for training.',
-  url: 'https://team.tokenharbor.ai/faq'
-}, {
-  provider: 'runcrate', name: 'Runcrate', version: '2026-11-15',
-  disclosure: 'Free inference is served by third-party model providers under their own terms. Runcrate does not save API prompts or responses by default and does not train on saved prompts; upstream retention and training guarantees are not established.',
-  url: 'https://www.runcrate.ai/inference/free'
-}, {
+}, ...bundledMigrationPolicy('tokenharbor'), ...bundledMigrationPolicy('runcrate'), {
   provider: 'apinex', name: 'APInex', version: '2026-11-15',
   disclosure: 'Account and usage metadata are collected. Prompt retention duration and upstream no-training guarantees are not established for the free route.',
   url: 'https://apinex.bond/legal/privacy'
@@ -91,11 +79,7 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   disclosure: 'Numes records request, usage and routing metadata and says it does not store prompts or responses. The Amazee.ai inference endpoint receives messages and tool context. Its retention, review and training policies are unverified.',
   url: 'https://numes.ai/docs/privacy/data-retention',
   approval: 'explicit'
-}, ...bundledMigrationPolicy('aperture-ai'), ...bundledMigrationPolicy('darus'), {
-  provider: 'fikra', name: 'Fikra temporary free DeepSeek V4.1 Flash Economy', version: '2026-11-20',
-  disclosure: 'Prompts, code and tool context go through Fikra and upstream inference providers. Fikra caches responses briefly and retains operational metadata. Upstream retention, training and review policies vary. This temporary free offer ends at the earlier live gate deadline or shared budget limit.',
-  url: 'https://fikraapi.co.ke/privacy', approval: 'explicit'
-}, ...bundledMigrationPolicy('openference'), {
+}, ...bundledMigrationPolicy('aperture-ai'), ...bundledMigrationPolicy('darus'), ...bundledMigrationPolicy('fikra'), ...bundledMigrationPolicy('openference'), {
   provider: 'crowllm', name: 'CrowLLM GLM 5.3 Flash Free', version: '2026-11-20',
   disclosure: 'Prompts, code, tool definitions and tool results pass through CrowLLM and its inference upstream. Retention, staff review, training and deletion guarantees have not been verified. Grunt uses only the exact model with a zero price in the live catalog.',
   url: 'https://crowllm.com/docs',
@@ -105,12 +89,7 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   disclosure: 'Prompts, code, and tool context go to the pinned Vikey seller and its inference upstream. Vikey may forward data to other providers. The final model host and its retention and training practices are unverified.',
   url: 'https://vikey.ai/en/terms/',
   approval: 'explicit'
-}, {
-  provider: 'reflection-beam', name: 'Reflection Beam through Kilo Gateway', version: '2026-11-18',
-  disclosure: 'Prompts, code, and tool results pass through Kilo Gateway and the upstream hosting Reflection Beam. Their retention, review, and training practices for this route have not been verified.',
-  url: 'https://kilo.ai/docs/getting-started/using-kilo-for-free',
-  approval: 'explicit'
-}, {
+}, ...bundledMigrationPolicy('reflection-beam'), {
   provider: 'freepi', name: 'Free-Pi DeepSeek V4.1 Flash', version: '2026-11-20-trace-sale-v4',
   disclosure: 'Free-Pi collects coding-session traces, including prompts, code, tool definitions, tool results and outputs, and may sell or commercially license them to third parties. Redaction is not guaranteed: project identity or personal/confidential information may remain identifiable. There is no ordinary opt-out. Send only a request you have reviewed in full as safe for public sharing. Grunt requires every spendable wallet to be zero and stops when the current exact free model offer or daily allowance is unavailable.',
   url: 'https://freepi.ai/privacy',
@@ -124,7 +103,7 @@ const emptyReceipt = (): Receipt => ({ version: 1, approved: {} });
 const fingerprint = (policy: DataSharingPolicy) => createHash('sha256').update(JSON.stringify(policy)).digest('hex');
 
 function bundledMigrationPolicy(id: string): DataSharingPolicy[] {
-  const config = bundledRegistry.declarativeMigrations?.[id];
+  const config = bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id];
   return config ? [apiDataSharingPolicy(id, config)] : [];
 }
 
@@ -156,7 +135,7 @@ export function declarativeAppDataSharingPolicy(adapter: DeclarativeAppAdapter):
 
 export function registryDataSharingPolicies(registry: Registry): DataSharingPolicy[] {
   return [
-    ...resolveRegistryMigrations(registry).adapters.filter(isDeclarativeAdapter).map(declarativeDataSharingPolicy),
+    ...resolveRegistryMigrations(registry).adapters.filter(isDeclarativeAdapter).filter(adapter => !adapter.declarative.compatibleApi?.noConsent).map(declarativeDataSharingPolicy),
     ...registry.adapters.filter(isDeclarativeAppAdapter).map(declarativeAppDataSharingPolicy)
   ];
 }

@@ -1,3 +1,4 @@
+import { nativeBrowserAuth, nativeBrowserUrl } from './native-browser-auth.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -156,11 +157,12 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
         // The official login command first prints its application homepage as
         // prose, before emitting the actual scoped native authorization URL.
         if (['https://app.perchai.app', 'https://app.perchai.app/', 'https://app.perchai.app.', 'https://app.perchai.app/.'].includes(match[0])) return;
-        const url = new URL(match[0]);
-        if (url.origin !== 'https://app.perchai.app' || url.pathname !== '/api/perch-terminal/cli-auth/start' || url.username || url.password || url.hash) throw setupFailure();
+        const url = nativeBrowserUrl('perch', match[0]);
+        if (!url) throw setupFailure();
         if (pairingURL) { if (url.href !== pairingURL) throw setupFailure(); return; }
         pairingURL = url.href;
-        pairing = browser(options, url.href, `Complete only the Perch native CLI Google sign-in started by this Grunt process, using the same personal Starter account${expectedEmail ? ` with email ${JSON.stringify(expectedEmail)}` : ''}. Authorize this native pairing only. Do not create/copy/reveal an API key or native auth token; the official CLI owns its callback and credential storage. Do not switch accounts, create a duplicate, buy a plan, enable a trial, add a card, pay for credits, enable overage, or opt in to the optional Starter Data Program. Stop on refusal; stop on CAPTCHA, passkey, phone or email verification without bypassing it.`, combined);
+        const identity = expectedEmail ? ` with email ${JSON.stringify(expectedEmail)}` : '';
+        pairing = browser(options, url.href, nativeBrowserAuth('perch').goal.replace('{identity}', () => identity), combined);
         void pairing.catch(() => lifetime.abort());
       }
     });

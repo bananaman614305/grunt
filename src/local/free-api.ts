@@ -75,19 +75,22 @@ export class FreeApi implements Source {
   readonly inferenceOnly = true;
   readonly reportsOutput = true;
   readonly reportsProgress = true;
-  readonly id: FreeApiProvider;
+  readonly id: string;
   readonly supportsFunctionTools = true;
   private shutdown = new AbortController();
-  constructor(provider: FreeApiProvider, private options: {
+  constructor(provider: string, private options: {
     directory?: string; fetcher?: typeof fetch; timeout?: number; expectedModel?: string;
+    endpoint?: { model: string; path: string };
+    preserveFinish?: boolean;
+    dailyAllocationError?: number;
     verifyModel?: (model: unknown, response: Response) => boolean;
     verifyUsage?: (usage: Record<string, unknown>) => boolean;
     allowStream?: boolean; emitClientStream?: boolean; loadGrant?: () => Promise<FreeApiGrant>;
   } = {}) {
-    this.id = providerName(provider);
+    this.id = options.endpoint ? provider : providerName(provider);
   }
-  private get spec() { return FREE_API_PROVIDERS[this.id]; }
-  private grant() { return (this.options.loadGrant?.() ?? readFreeApiGrant(this.id, this.options.directory)).then(validateGrant); }
+  private get spec() { return FREE_API_PROVIDERS[providerName(this.id)]; }
+  private grant() { return (this.options.loadGrant?.() ?? readFreeApiGrant(providerName(this.id), this.options.directory)).then(validateGrant); }
   // Availability here means private access is configured. Only the live probe
   // establishes whether the provider will serve the requested free model.
   async available() { try { await this.grant(); return true; } catch { observeAvailabilityFailure(new SourceError('not_installed', `${this.id} access is not configured`)); return false; } }
@@ -103,13 +106,14 @@ export class FreeApi implements Source {
     catch { throw new SourceError('logged_out', `${this.id} access is not configured`); }
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? 180000)]);
     const wantStream = this.options.allowStream !== false;
+    const { model, path } = this.options.endpoint ?? { model: this.spec.model, path: `${this.spec.prefix}/chat/completions` };
     let response: Response;
     try {
-      observeAttemptDispatch({ model: this.spec.model, account: 'configured', maxOutputTokens: request.maxTokens });
-      response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}${this.spec.prefix}/chat/completions`, {
+      observeAttemptDispatch({ model, account: 'configured', maxOutputTokens: request.maxTokens });
+      response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}${path}`, {
         method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
-        body: JSON.stringify({ model: this.spec.model, messages: request.messages,
+        body: JSON.stringify({ model, messages: request.messages,
           tools: request.tools.length ? request.tools : undefined, stream: wantStream,
           ...(wantStream ? { stream_options: { include_usage: true } } : {}),
           max_tokens: request.maxTokens })
@@ -130,6 +134,12 @@ export class FreeApi implements Source {
           const code = quotaObject(quotaObject(body.error).metadata).error_type;
           if (code === 'rate_limited' || code === 'provider_overloaded') retry = 60;
         }
+      } else if (response.status === 429 && !response.headers.has('Retry-After') && this.options.dailyAllocationError !== undefined) {
+        const { errors } = await readQuotaError(response);
+        if (Array.isArray(errors) && errors.some(error => quotaObject(error).code === this.options.dailyAllocationError)) {
+          const now = Date.now();
+          retry = Math.ceil((new Date(now).setUTCHours(24, 0, 0, 0) - now) / 1000);
+        }
       } else await response.body?.cancel();
       throw classifyHttpFailure({
         source: this.id,
@@ -141,6 +151,7 @@ export class FreeApi implements Source {
     }
     const verifyModel = this.options.verifyModel;
     const verifyUsage = this.options.verifyUsage;
+    const preserveFinish = this.options.preserveFinish ?? this.id === 'zro';
     const checkUsage = (usage: unknown) => {
       if (verifyUsage && !verifyUsage(quotaObject(usage))) {
         throw new SourceError('upstream', `${this.id} returned unverified usage`, undefined, undefined, {
@@ -167,7 +178,7 @@ export class FreeApi implements Source {
         if (reply.finishReason === 'length') return reply;
         if (reply.calls !== undefined && !validCalls(reply.calls)) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
         const ended = endingOf(reply);
-        const finishReason = this.id === 'zro' ? finishReasons.find(reason => reason === ended?.providerFinish || reason === ended?.finish) : undefined;
+        const finishReason = preserveFinish ? finishReasons.find(reason => reason === ended?.providerFinish || reason === ended?.finish) : undefined;
         const result: Completion = {
           text: reply.text,
           ...(reply.calls?.length ? { calls: reply.calls } : {}),
@@ -188,7 +199,7 @@ export class FreeApi implements Source {
       observeServedModel(body.model);
       checkUsage(body.usage);
       const choice = body.choices?.[0], message = choice?.message;
-      const finishReason = this.id === 'zro' ? finishReasons.find(reason => reason === choice?.finish_reason) : undefined;
+      const finishReason = preserveFinish ? finishReasons.find(reason => reason === choice?.finish_reason) : undefined;
       if (message?.refusal) throw new SourceError('refused', `${this.id} refused the request`);
       if (lengthLimited(choice?.finish_reason)) return truncatedCompletion(message?.content, body.usage, choice?.finish_reason);
       const calls = message?.tool_calls;

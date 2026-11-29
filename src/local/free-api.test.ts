@@ -1,3 +1,5 @@
+import { DeclarativeApi } from './declarative-api.js';
+import { ZRO_DEEPSEEK } from './fixtures/compatible-api.js';
 import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +8,6 @@ import { createLocalApp } from './api.js';
 import { Sources, endingOf } from './source.js';
 import { FreeApi, FREE_API_PROVIDERS, isDeepSeekV41Model, readFreeApiGrant } from './free-api.js';
 import type { FreeApiProvider } from './free-api.js';
-import { Zro, ZRO_DEEPSEEK } from './zro.js';
 import { RegistrySource } from './registry-source.js';
 import { bundledRegistry } from '../registry.js';
 
@@ -80,7 +81,7 @@ it.each([null, ''])('surfaces Zro reasoning-only truncation to Pi when content i
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({ model: ZRO_DEEPSEEK,
     choices: [{ finish_reason: 'length', message: { content, reasoning_content: 'Synthetic hidden reasoning' } }],
     usage: { prompt_tokens: 20, completion_tokens: 4096, completion_tokens_details: { reasoning_tokens: 4096 } } }));
-  const source = new Zro({ loadGrant: async () => ({ ...grant, free_account_verified: true, verified_at: '2026-11-24T00:00:00Z' }), fetcher });
+  const source = new DeclarativeApi('zro', { loadGrant: async () => ({ ...grant, free_account_verified: true, verified_at: '2026-11-24T00:00:00Z' }), fetcher });
   const app = createLocalApp(new Sources([source]));
   const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },

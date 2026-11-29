@@ -1,3 +1,4 @@
+import { DeclarativeApi } from './declarative-api.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,7 +28,7 @@ vi.mock('./vault.js', async importOriginal => {
   };
 });
 const { setup } = await import('./setup.js');
-const { Zro, readZroGrant, writeZroGrant } = await import('./zro.js');
+const { readZroGrant, writeZroGrant } = await import('./fixtures/compatible-api.js');
 const { readVaultEntry, writeVaultEntry } = await import('./vault.js');
 
 const ZRO_ORIGIN = 'https://zro.moonmath.ai';
@@ -68,7 +69,7 @@ it.each([
   await expect(setup(() => {}, ['zro'], { directory, squire: run, exportToVault: true })).rejects.toThrow();
   await expect(readVaultEntry('zro', directory)).resolves.toMatchObject({ api_key: loads });
   await expect(readZroGrant(directory)).resolves.toMatchObject({ token: loads });
-  await expect(new Zro({ directory }).available()).resolves.toBe(true);
+  await expect(new DeclarativeApi('zro', { directory }).available()).resolves.toBe(true);
   expect(run.runs.start).not.toHaveBeenCalled();
   // The next run finishes publishing without a signup.
   crash.mode = undefined;
@@ -92,7 +93,7 @@ it('keeps a loadable Zro key when two overlapping setup runs publish different r
   expect(results.map(result => result.status)).toEqual(['rejected', 'rejected']);
   const vault = (await readVaultEntry('zro', directory))?.api_key;
   expect(await daemonKey()).toBe(vault);
-  await expect(new Zro({ directory }).available()).resolves.toBe(true);
+  await expect(new DeclarativeApi('zro', { directory }).available()).resolves.toBe(true);
   for (const run of runs) expect(run.runs.start).not.toHaveBeenCalled();
 });
 

@@ -1,9 +1,9 @@
+import { DeclarativeApi } from './declarative-api.js';
+import { ZRO_DEEPSEEK, readZroGrant, writeZroGrant, TOKENHARBOR_DEEPSEEK, writeTokenHarborGrant } from './fixtures/compatible-api.js';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { Zro, ZRO_DEEPSEEK, readZroGrant, writeZroGrant } from './zro.js';
-import { TokenHarbor, TOKENHARBOR_DEEPSEEK, writeTokenHarborGrant } from './tokenharbor.js';
 import { BrowserSquire, setup } from './setup.js';
 import { Sources } from './source.js';
 import { SourceAvailability } from './source-availability.js';
@@ -27,7 +27,7 @@ it('ships Zro by default and keeps unvetted NVIDIA out of fresh signup', async (
   expect(bundledRegistry.adapters.map(a => a.id)).not.toContain('nvidia');
   const shipped = configure({}).sources.find(s => s.id === 'zro');
   expect(shipped).toBeInstanceOf(RefusalSource);
-  expect((shipped as RefusalSource).source).toBeInstanceOf(Zro);
+  expect((shipped as RefusalSource).source).toBeInstanceOf(DeclarativeApi);
   const calls: string[] = [];
   const squire = { signup: vi.fn(), runs: { start: vi.fn(), get: vi.fn() }, credentials: { list: vi.fn(), grant: vi.fn() } };
   await setupFallbacks({ directory: await directory(), adapters: ['zro'], squire, run: async () => {}, notify: () => {}, setupProvider: async (_notify, ids) => { calls.push(...ids); return {}; } });
@@ -37,7 +37,7 @@ it('ships Zro by default and keeps unvetted NVIDIA out of fresh signup', async (
 it('routes the normal grunt alias through its pinned Zro model', async () => {
   const path = await directory(); await writeZroGrant(grant, path);
   const fetcher = vi.fn<typeof fetch>(async () => response());
-  const source = new Zro({ directory: path, fetcher });
+  const source = new DeclarativeApi('zro', { directory: path, fetcher });
   const sources = new Sources([source], { registry: () => bundledRegistry });
   const result = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
   expect(result.status).toBe(200); expect(result.headers.get('x-grunt-source')).toBe('zro');
@@ -49,7 +49,7 @@ it('routes the normal grunt alias through its pinned Zro model', async () => {
 it('requires a private Free-account verification receipt before making Zro available', async () => {
   const path = await directory(); const fetcher = vi.fn<typeof fetch>(async () => response());
   await writeFile(join(path, 'zro.json'), JSON.stringify(grant), { mode: 0o600 });
-  expect(await new Zro({ directory: path, fetcher }).available()).toBe(false);
+  expect(await new DeclarativeApi('zro', { directory: path, fetcher }).available()).toBe(false);
   expect(fetcher).not.toHaveBeenCalled();
   await writeZroGrant(grant, path);
   expect(await readZroGrant(path)).toMatchObject({ ...grant, free_account_verified: true });
@@ -97,7 +97,7 @@ it('does not open Zro in the browser when the vaulted key fails without a reject
 it('checks Zro availability from local grant presence without live inference, and detects paused keys on healthCheck or failover', async () => {
   const path = await directory(); await writeZroGrant(grant, path);
   const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models') ? Response.json({ data: [{ id: ZRO_DEEPSEEK }] }) : paused());
-  const zro = new Zro({ directory: path, fetcher });
+  const zro = new DeclarativeApi('zro', { directory: path, fetcher });
   expect(await zro.available()).toBe(true);
   expect(fetcher).not.toHaveBeenCalled();
   expect(await zro.healthCheck()).toBe(false);
@@ -181,7 +181,7 @@ it('keeps grouped approvals on the shared Squire client while another provider s
 it('fails closed for Token Harbor without data sharing approval, including existing grants and direct requests', async () => {
   const path = await directory(); await writeTokenHarborGrant(grant, path);
   const fetcher = vi.fn<typeof fetch>(async () => response(TOKENHARBOR_DEEPSEEK));
-  const source = new TokenHarbor({ directory: path, fetcher });
+  const source = new DeclarativeApi('tokenharbor', { directory: path, fetcher });
   expect(await source.available()).toBe(false);
   await expect(source.complete({ ...payload, tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
   expect(fetcher).not.toHaveBeenCalled();
@@ -191,7 +191,7 @@ it('fails closed for Token Harbor without data sharing approval, including exist
 it('routes approved Token Harbor through its exact free ID and stops after consent is removed', async () => {
   const path = await directory(); await recordDataSharingConsent(path, ['tokenharbor']); await writeTokenHarborGrant(grant, path);
   const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/free-tier') ? Response.json({ models_enabled: true, exhausted: false }) : response(TOKENHARBOR_DEEPSEEK));
-  const source = new TokenHarbor({ directory: path, fetcher });
+  const source = new DeclarativeApi('tokenharbor', { directory: path, fetcher });
   const sources = new Sources([source], { registry: () => bundledRegistry });
   const result = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
   expect(result.status).toBe(200); expect(result.headers.get('x-grunt-source')).toBe('tokenharbor');
@@ -207,7 +207,7 @@ it('shows exhausted Token Harbor as rate limited and clears the label when free 
   await writeTokenHarborGrant(grant, path);
   let exhausted = true;
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({ models_enabled: true, exhausted }));
-  const sources = new Sources([new TokenHarbor({ directory: path, fetcher })], { registry: () => bundledRegistry });
+  const sources = new Sources([new DeclarativeApi('tokenharbor', { directory: path, fetcher })], { registry: () => bundledRegistry });
   try {
     expect(await sources.models()).not.toContain('tokenharbor');
     expect(sources.status().sources[0]).toMatchObject({ id: 'tokenharbor', state: 'limited', errorCode: 'quota' });
@@ -233,7 +233,7 @@ it('learns the Token Harbor allowance window on the first exhausted request and 
       period_started_at: new Date(cached ? startedAt : resetAt).toISOString(),
       reset_at: new Date(cached ? resetAt : resetAt + 7 * 86400000).toISOString() });
   });
-  const sources = new Sources([new TokenHarbor({ directory: path, fetcher, now: () => now })], { registry: () => bundledRegistry, now: () => now });
+  const sources = new Sources([new DeclarativeApi('tokenharbor', { directory: path, fetcher, now: () => now })], { registry: () => bundledRegistry, now: () => now });
   const app = createLocalApp(sources);
   const send = () => app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
@@ -272,7 +272,7 @@ it('learns the weekly reset after an earlier short request cooldown expires', as
     return Response.json({ models_enabled: true, exhausted: reads > 2,
       period_started_at: '2026-11-15T03:04:18Z', reset_at: '2026-11-22T03:04:18Z' });
   });
-  const sources = new Sources([new TokenHarbor({ directory: path, fetcher, now: () => now })], { registry: () => bundledRegistry, now: () => now });
+  const sources = new Sources([new DeclarativeApi('tokenharbor', { directory: path, fetcher, now: () => now })], { registry: () => bundledRegistry, now: () => now });
   const app = createLocalApp(sources);
   const send = (content: string) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -298,7 +298,7 @@ it.each([false, true])('distinguishes a request-rate limit from an exhausted wee
   const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/free-tier')
     ? Response.json({ models_enabled: true, exhausted, period_started_at: '2026-11-15T03:04:18+00:00', reset_at: '2026-11-22T03:04:18+00:00' })
     : new Response(null, { status: 429, headers: { 'Retry-After': '30' } }));
-  const source = new TokenHarbor({ directory: path, fetcher, now: () => now });
+  const source = new DeclarativeApi('tokenharbor', { directory: path, fetcher, now: () => now });
   try {
     await expect(source.complete({ ...payload, tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000)))
       .rejects.toMatchObject({ code: 'quota', retryAfter: exhausted ? 86400 : 30 });
@@ -310,7 +310,7 @@ it.each([false, true])('distinguishes a request-rate limit from an exhausted wee
 it.each(['deepseek-v4-flash', 'deepseek-v3.2', undefined])('does not credit a different or unidentified model to a vetted route (%s)', async model => {
   const path = await directory(); await writeZroGrant(grant, path); await recordDataSharingConsent(path, ['tokenharbor']); await writeTokenHarborGrant(grant, path);
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({ ...(model === undefined ? {} : { model }), choices: [{ message: { content: 'unverified model' } }] }));
-  const sources = [new Zro({ directory: path, fetcher }), new TokenHarbor({ directory: path, fetcher })];
+  const sources = [new DeclarativeApi('zro', { directory: path, fetcher }), new DeclarativeApi('tokenharbor', { directory: path, fetcher })];
   for (const source of sources) {
     await expect(source.complete({ ...payload, tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
     await source.close();
@@ -342,7 +342,7 @@ it('passes grouped sharing approval to custom Freebuff and OpenCode browser goal
 it('admits a Zro health check that answers after six seconds and cancels an unfinished check on abort', async () => {
   vi.useFakeTimers();
   const signals: AbortSignal[] = [];
-  const source = new Zro({
+  const source = new DeclarativeApi('zro', {
     loadGrant: async () => ({ ...grant, free_account_verified: true, verified_at: new Date().toISOString() }),
     fetcher: async (_url, init) => new Promise<Response>((resolve, reject) => {
       const signal = init!.signal as AbortSignal;

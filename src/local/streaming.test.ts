@@ -1,3 +1,5 @@
+import { DeclarativeApi } from './declarative-api.js';
+import { ZRO_DEEPSEEK } from './fixtures/compatible-api.js';
 import { serve } from '@hono/node-server';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,7 +12,6 @@ import { FreeApi } from './free-api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { Sources, SourceError, emitStreamText } from './source.js';
 import type { Completion, Source } from './source.js';
-import { Zro, ZRO_DEEPSEEK } from './zro.js';
 
 const servers: ReturnType<typeof serve>[] = [];
 const dirs: string[] = [];
@@ -64,7 +65,7 @@ it.each([
     }
   }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
 
-  const zro = new Zro({ loadGrant: async () => grant, fetcher });
+  const zro = new DeclarativeApi('zro', { loadGrant: async () => grant, fetcher });
   const local = await startLocal(new Sources([zro]));
   const body = api === 'responses'
     ? { model: 'grunt', input: 'Say hello', stream: true }

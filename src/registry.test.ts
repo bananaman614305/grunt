@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, resolveRegistryMigrations, validateRegistry } from './registry.js';
 import type { Adapter } from './registry.js';
-import { PROMOTIONAL_PROVIDERS } from './local/promotional-api.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
 
@@ -143,9 +142,11 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
 });
 
 it('runs migrated providers with the same model and tier from canonical and legacy feeds', () => {
-  const ids = ['kenari', 'goedel', 'aperture-ai', 'openference', 'darus', 'millionseek'];
+  const ids = ['kenari', 'goedel', 'aperture-ai', 'openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor', 'cloudflare', 'reflection-beam'];
   const previousFeed = publishedV4Registry(bundledRegistry, Date.parse('2026-11-29'));
   expect(previousFeed.declarativeMigrations).toBeUndefined();
+  expect(previousFeed.openAiMigrations).toBeUndefined();
+  expect(previousFeed.nativeBrowserAuth).toBeUndefined();
   for (const feed of [bundledRegistry, previousFeed]) {
     const runtime = resolveRegistryMigrations(validateRegistry(feed));
     for (const id of ids) {
@@ -153,7 +154,8 @@ it('runs migrated providers with the same model and tier from canonical and lega
       expect(descriptor.install).toBe(`builtin:${id}`);
       expect(runtime.adapters.find(adapter => adapter.id === id)).toMatchObject({
         install: DECLARATIVE_OPENAI_INSTALL, model: descriptor.model, weight: descriptor.weight, tier: descriptor.tier,
-        declarative: bundledRegistry.declarativeMigrations![id]
+        modalities: descriptor.modalities,
+        declarative: bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id]
       });
     }
   }
@@ -252,14 +254,9 @@ it('accepts absent, empty and 100 valid candidates without changing their fields
 });
 
 it('keeps no active bundled promotional adapter past its configured expiry', () => {
-  const now = Date.now();
-  expect(bundledRegistry.adapters.some(adapter => adapter.id === 'fikra' && adapter.status !== 'inactive')).toBe(false);
-  for (const adapter of bundledRegistry.adapters) {
-    if (adapter.status === 'inactive') continue;
-    const promo = PROMOTIONAL_PROVIDERS[adapter.id as keyof typeof PROMOTIONAL_PROVIDERS];
-    if (!promo) continue;
-    expect(Date.parse(promo.expires), `${adapter.id} expired at ${promo.expires}`).toBeGreaterThan(now);
-  }
+  const fikra = resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === 'fikra')!;
+  expect(fikra).toMatchObject({ status: 'inactive', expires: '2026-11-24', install: DECLARATIVE_OPENAI_INSTALL });
+  expect(publishedRegistry(bundledRegistry).retired).toContain('fikra');
 });
 
 it('reads shipped adapter modalities from the registry', () => {

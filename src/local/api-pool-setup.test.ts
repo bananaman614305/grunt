@@ -1,3 +1,4 @@
+import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -67,7 +68,7 @@ it('sets up the curated Reflection route without an account, key, or legacy rout
   await recordDataSharingConsent(location, ['reflection-beam']);
   const signal = new AbortController().signal, notify = vi.fn();
   await expect(setup(notify, ['reflection-beam'], { directory: location, squire, signal })).resolves.toEqual({});
-  expect(helpers.kilo).toHaveBeenCalledExactlyOnceWith({ reflectionBeam: true, signal });
+  expect(helpers.kilo).toHaveBeenCalledExactlyOnceWith({ pinned: migratedAdapter('reflection-beam'), signal });
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.call).not.toHaveBeenCalled();
   expect(squire.runs.start).not.toHaveBeenCalled();

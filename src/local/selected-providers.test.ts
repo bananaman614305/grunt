@@ -1,3 +1,4 @@
+import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,7 @@ import { AntseedVikey } from './antseed-vikey.js';
 import { Kilo, KILO_BEAM, KILO_ORIGIN } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { configure } from './main.js';
-import { bundledRegistry, validateRegistry } from '../registry.js';
+import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
 import { writeAutomaticPool } from './automatic-pool.js';
 import type { ModelRequest } from './source.js';
 
@@ -116,7 +117,7 @@ it('gates Beam on the exact live $0 offer and never uses a Kilo grant', async ()
         usage: { prompt_tokens: 3, completion_tokens: 1, cost: 0, cost_details: {
           upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0,
         } } }));
-    const source = new Kilo({ directory, fetcher, reflectionBeam: true });
+    const source = new Kilo({ directory, fetcher, pinned: migratedAdapter('reflection-beam') });
     await expect(source.complete(req, signal)).rejects.toMatchObject({ code: 'refused' });
     expect(fetcher).not.toHaveBeenCalled();
     await recordDataSharingConsent(directory, ['reflection-beam']);
@@ -142,5 +143,14 @@ it('includes the qualified new sources in ordinary setup and pins their registry
       expect(() => validateRegistry({ ...bundledRegistry, adapters: [{ ...adapter, model: 'unqualified-alias' }] })).toThrow();
       expect(() => validateRegistry({ ...bundledRegistry, adapters: [{ ...adapter, install: 'npm:unqualified-package' }] })).toThrow();
     }
+  } finally { await pool.close(); }
+});
+
+it('keeps an explicitly selected retired migration disabled after its feed row is removed', async () => {
+  const registry = publishedRegistry(bundledRegistry);
+  const pool = configure({ GRUNT_SOURCES: 'fikra' }, () => registry);
+  try {
+    expect(pool.status().sources.find(source => source.id === 'fikra')).toMatchObject({ state: 'disabled' });
+    expect(await pool.models()).toEqual(['grunt']);
   } finally { await pool.close(); }
 });

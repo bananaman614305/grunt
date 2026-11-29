@@ -1,3 +1,4 @@
+import { nativeBrowserAuth, nativeBrowserUrl } from './native-browser-auth.js';
 import { execFile, spawn, type ChildProcessByStdio } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
@@ -27,16 +28,11 @@ interface NousSetupOptions {
 
 // setupFailureReason maps this message to 'needs Nous login'.
 export const NOUS_LOGIN_NEEDED = 'Nous login needs you';
-const approvalGoal = (url: URL) => `Approve the Hermes device login for this exact code at ${url.href}. Sign in to Nous Portal with the user's existing account or the Google identity already connected to Squire; create one ordinary free account only if none exists. Approve only the shown device code with the inference:invoke scope. No paid plan, upgrade, payment method, top-up, credits purchase, extra account or account switching. Stop for human verification. Stop if the code is expired, unknown or asks for any other scope.`;
 
 export function nousApprovalURL(line: string): URL | undefined {
   const match = /^\s*1\. Open:\s*(https:\/\/\S+)\s*$/.exec(line);
   if (!match?.[1]) return;
-  const url = new URL(match[1]);
-  const code = url.searchParams.get('user_code');
-  if (url.origin === 'https://portal.nousresearch.com'
-    && url.pathname === '/manage-subscription' && !url.username && !url.password && !url.hash
-    && url.searchParams.size === 1 && /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(code ?? '')) return url;
+  return nativeBrowserUrl('nous', match[1]);
 }
 
 async function ensureHermes(directory: string, signal: AbortSignal) {
@@ -123,7 +119,7 @@ export async function setupNous({ directory, background, signal: caller, notify,
       if (!squire) throw new Error(NOUS_LOGIN_NEEDED);
       await connect?.();
       signal.throwIfAborted();
-      try { await squire.signup('nous', link.href, approvalGoal(link)); }
+      try { await squire.signup('nous', link.href, nativeBrowserAuth('nous').goal.replace('{url}', () => link.href)); }
       catch { signal.throwIfAborted(); throw new Error(NOUS_LOGIN_NEEDED); }
     })();
     const linked = new Promise<never>((_resolve, reject) => {
