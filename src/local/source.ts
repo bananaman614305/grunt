@@ -169,6 +169,7 @@ export function observeRequestInput(request: ModelRequest) {
 }
 // Names the adapter that produced each completion; setup checks it against the requested adapter.
 export const answeredBy = new WeakMap<Completion, string>();
+export const answeredModel = new WeakMap<Completion, string>();
 // Per-request and per-attempt incremental text streaming context. Only adapters
 // that have verified the upstream HTTP 200 and model identity call emitStreamText;
 // tool-call arguments stay buffered until guardToolCalls validates them.

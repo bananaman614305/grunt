@@ -29,7 +29,8 @@ function render(report: Observation) {
   for (const [label, requests] of [['In flight', report.inFlight], ['Completed', report.completed]] as const) {
     lines.push('', `${label} (${requests.length})`);
     for (const request of requests) {
-      lines.push(`  ${request.id} · ${request.caller ?? request.actor ?? request.kind} · ${request.model ?? '?'} → ${request.selectedRoute ?? '?'} · ${request.state ?? '?'} for ${ms(request.stateDurationMs)}`,
+      const route = `${request.selectedRoute ?? '?'}${request.upstreamModel ? ` / ${request.upstreamModel}` : ''}`;
+      lines.push(`  ${request.id} · ${request.caller ?? request.actor ?? request.kind} · ${request.model ?? '?'} → ${route} · ${request.state ?? '?'} for ${ms(request.stateDurationMs)}`,
         `    Started ${time(request.startedAt)} · ended ${time(request.endedAt)} · elapsed ${ms(request.durationMs)} · queue position ${request.queuePosition ?? '?'}`,
         `    Prompt ${request.promptBytes ?? '?'} bytes · response ${request.responseBytes ?? '?'} bytes · requested output limit ${request.maxOutputTokens ?? '?'}`);
       if (request.errorText) lines.push(`    ${request.errorText}`);

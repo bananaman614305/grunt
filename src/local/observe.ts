@@ -139,7 +139,8 @@ function observeRequest(events: DiagnosticEvent[], at: number, live?: { position
   return {
     id: first.requestId, kind: first.kind, actor: start?.actor ?? first.actor ?? null,
     caller: start?.caller ?? null, endpoint: start?.endpoint ?? null,
-    model: input?.model ?? start?.model ?? null, selectedRoute: finish?.reason === 'local' ? 'local' : finish?.source ?? selectedRoute,
+    model: input?.model ?? start?.model ?? null, upstreamModel: finish?.model ?? null,
+    selectedRoute: finish?.reason === 'local' ? 'local' : finish?.source ?? selectedRoute,
     startedAt: start?.at ?? null, endedAt: finish?.at ?? null, durationMs: finish?.durationMs ?? (start ? Math.max(0, (finish?.at ?? at) - start.at) : null),
     state, stateSince, stateDurationMs: stateSince === null ? null : Math.max(0, at - stateSince),
     queuePosition: activeAttemptId ? live?.positions.get(activeAttemptId) ?? null : null,

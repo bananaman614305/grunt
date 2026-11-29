@@ -16,7 +16,7 @@ import {
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, Registry } from '../registry.js';
 import { declarativeDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
-import { diagnosticFetch, observeAttemptDispatch, recordTransport } from './diagnostics.js';
+import { diagnosticFetch, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostics.js';
 import type { SafeDiagnosticMetadata } from './diagnostics.js';
 import type { FreeApiGrant } from './free-api.js';
 import { readPromotionalStream } from './promotional-api.js';
@@ -599,6 +599,7 @@ export class DeclarativeApi implements Source {
       if (!matchesDeclarativeModel(body.model, current.model, response.headers)) {
         throw new SourceError('upstream', `${this.id} returned unexpected model`);
       }
+      observeServedModel(body.model);
       const usage = object(body.usage);
       if (!isUsageZeroCost(body) || !isUsageZeroCost(usage)) {
         throw new SourceError('refused', `${this.id} reported a non-zero usage cost`);
