@@ -2,8 +2,11 @@
 
 ## [Unreleased]
 
-- Add image and function-tool routing for Gemini 3.5 Flash-Lite through Free accounts connected by Trusty Squire. Read shipped adapters' input modalities from the canonical registry and keep the Pages feeds compatible with 0.10.28 and earlier.
-- Record a provider account suspension that a signup returns as a page error code (Openference: `/login?error=account_suspended`), and check every page the fallback operator observes, not only its last drive result: the drive ends at the refusal and `refused-providers/<provider>.json` stops later signups until `usegrunt add <provider> --force`.
+## 0.10.29 — 2026-11-29
+
+- Bump `@trusty-squire/mcp` to `^1.2.5`.
+- Add image and function-tool routing for Gemini 3.5 Flash-Lite through Free accounts connected by Trusty Squire. Read shipped adapters' input modalities from the canonical registry and keep the Pages feeds compatible with 0.10.28 and earlier (#299).
+- Record a provider account suspension that a signup returns as a page error code (Openference: `/login?error=account_suspended`), and check every page the fallback operator observes, not only its last drive result: the drive ends at the refusal and `refused-providers/<provider>.json` stops later signups until `usegrunt add <provider> --force` (#298).
 
 ## 0.10.28 — 2026-11-29
 

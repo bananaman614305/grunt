@@ -6,7 +6,7 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { housekeeping, userText } from './harness.js';
-import { PoolExhaustedError, RequestError, SourceError, answeredBy, currentStreamReplyId, messageText, needsFunctionTools, observeRequestInput } from './source.js';
+import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, currentStreamReplyId, messageText, needsFunctionTools, observeRequestInput } from './source.js';
 import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, Tool, ToolCall, Sources, StreamTextObserver } from './source.js';
 import { currentDiagnosticContext, withDiagnosticContext } from './diagnostics.js';
 import type { DiagnosticContext } from './diagnostics.js';
@@ -343,10 +343,10 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       } catch (error) { status = 500; throw error; }
       finally {
         const finish = (cancelled: boolean) => {
-          const httpStatus = status ?? c.res.status, source = c.res.headers.get('X-Grunt-Source');
+          const httpStatus = status ?? c.res.status, source = c.res.headers.get('X-Grunt-Source'), model = c.res.headers.get('X-Grunt-Model');
           store?.record({ version: 1, id: randomUUID(), at: Date.now(), requestId, kind: context.kind, type: 'request.finish', httpStatus,
             durationMs: Math.max(0, performance.now() - startedMono), outcome: (cancelled || c.req.raw.signal.aborted) ? 'cancelled' : httpStatus >= 400 || context.errorCode ? 'failed' : 'passed',
-            ...(source ? { source } : {}), ...(context.local ? { reason: 'local' } : {}), ...(context.errorCode ? { errorCode: context.errorCode } : {}),
+            ...(source ? { source } : {}), ...(model ? { model } : {}), ...(context.local ? { reason: 'local' } : {}), ...(context.errorCode ? { errorCode: context.errorCode } : {}),
             ...(context.responseBytes === undefined ? {} : { responseBytes: context.responseBytes }),
             ...(context.incomplete ? { failureReason: 'length' } : {}) });
         };
@@ -428,6 +428,12 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const controller = new AbortController();
       const signal = AbortSignal.any([c.req.raw.signal, controller.signal]);
       const context = currentDiagnosticContext();
+      const replyHeaders = (source?: string, model?: string) => {
+        if (source) c.header('X-Grunt-Source', source);
+        if (model) c.header('X-Grunt-Model', model);
+        c.header('X-Grunt-Pool-State', sources.poolState());
+        if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
+      };
       const sendStream = (write: Parameters<typeof streamSSE>[1]) => {
         let finish!: (cancelled: boolean) => void;
         c.set('streamFinished', new Promise<boolean>(resolve => { finish = resolve; }));
@@ -464,6 +470,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           const queue: string[] = [];
           let wake: (() => void) | undefined;
           let startedSource: string | undefined;
+          let startedModel: string | undefined;
           let streamStarted = false;
           let done = false;
           let completionResult: Completion | undefined;
@@ -486,6 +493,8 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             if (!streamStarted) {
               streamStarted = true;
               startedSource = sourceId;
+              const attemptModel = currentDiagnosticContext()?.attemptModel;
+              startedModel = attemptModel?.served ?? attemptModel?.dispatched;
               resolveReady();
             } else notify();
             return true;
@@ -500,18 +509,13 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             signal.throwIfAborted();
             const completion = completionResult!;
             if (context) context.responseBytes = Buffer.byteLength(completion.text);
-            const source = answeredBy.get(completion);
-            if (source) c.header('X-Grunt-Source', source);
-            c.header('X-Grunt-Pool-State', sources.poolState());
-            if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
+            replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
             const result = encode(completion, request.model, api, request.responseNamespaces);
             return sendStream(async stream => {
               for (const event of events(result, api, { includeUsage })) await stream.writeSSE(event);
             });
           }
-          if (startedSource) c.header('X-Grunt-Source', startedSource);
-          c.header('X-Grunt-Pool-State', sources.poolState());
-          if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
+          replyHeaders(startedSource, startedModel);
           return sendStream(async stream => {
             stream.onAbort(notify);
             const nextDelta = async (): Promise<string | undefined> => {
@@ -619,10 +623,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         const completion = await complete(signal);
         signal.throwIfAborted();
         if (context) context.responseBytes = Buffer.byteLength(completion.text);
-        const source = answeredBy.get(completion);
-        if (source) c.header('X-Grunt-Source', source);
-        c.header('X-Grunt-Pool-State', sources.poolState());
-        if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
+        replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
         const result = encode(completion, request.model, api, request.responseNamespaces);
         if (request.stream) return sendStream(async stream => {
           for (const event of events(result, api, { includeUsage })) await stream.writeSSE(event);

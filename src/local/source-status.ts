@@ -1,11 +1,11 @@
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source.js';
-import { SourceError, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure } from './source.js';
+import { SourceError, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure } from './source.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import { routingOutputProgress, acceptRoutingCompletion } from './routing.js';
 import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
-import { currentDiagnosticContext, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostics.js';
-import type { DiagnosticEvent, DiagnosticsStore } from './diagnostics.js';
+import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostics.js';
+import type { DiagnosticContext, DiagnosticEvent, DiagnosticsStore } from './diagnostics.js';
 import { routingFailureSignature, toolFailureSignature, currentRoutingWorkload, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
 import type { RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
@@ -503,14 +503,15 @@ export class SourceStatus {
     }
   }
   async complete(source: Source, request: ModelRequest, signal: AbortSignal, guard?: ObservationGuard): Promise<Completion> {
-    if (!this.diagnostics) return this.observedComplete(source, request, signal, guard);
     const parent = currentDiagnosticContext() ?? { requestId: randomUUID(), kind: 'diagnostic' as const };
+    const attemptModel: NonNullable<DiagnosticContext['attemptModel']> = {};
+    if (!this.diagnostics) return withDiagnosticContext({ ...parent, attemptModel }, () => this.observedComplete(source, request, signal, guard));
     const attemptId = randomUUID(), started = this.now(), startedMono = performance.now();
     const base = { version: 1 as const, requestId: parent.requestId, kind: parent.kind, attemptId, source: source.id };
     this.diagnostics.record({ ...base, id: randomUUID(), at: started, type: 'attempt.start',
       ...(request.maxTokens === undefined ? {} : { maxOutputTokens: request.maxTokens }) });
     const toolChoiceEvidence: { allConstrained?: boolean } = {};
-    return withDiagnosticContext({ ...parent, attemptId, toolChoiceEvidence, sink: this.diagnostics! }, async () => {
+    return withDiagnosticContext({ ...parent, attemptId, attemptModel, toolChoiceEvidence, sink: this.diagnostics! }, async () => {
       const codingToolTurn = needsFunctionTools(request) && toolCapable(source) && !request.publicContext;
       let firstProgressAt: number | undefined;
       let lastProgressAt: number | undefined, settled = false;
@@ -524,6 +525,7 @@ export class SourceStatus {
       };
       try {
         const result = await this.observedComplete(source, request, signal, guard, output), ending = endingOf(result);
+        const model = answeredModel.get(result);
         this.diagnostics!.record({ ...sanitizeSafeDiagnosticMetadata(result.diagnostics), ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
           ...(firstProgressAt === undefined ? {} : { firstOutputMs: Math.max(0, firstProgressAt - started) }),
           ...(toolChoiceEvidence.allConstrained && request.expectedFunctionCall ? { dispatchedToolCallPassed: !!result.calls?.some(call =>
@@ -532,7 +534,7 @@ export class SourceStatus {
           outcome: signal.aborted ? 'cancelled' : 'passed', durationMs: Math.max(0, performance.now() - startedMono),
           responseBytes: Buffer.byteLength(result.text),
           ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
-          ...(result.servedModel ? { model: result.servedModel } : {}),
+          ...(model ? { model } : {}),
           ...(typeof result.free === 'boolean' ? { free: result.free } : {}),
           ...(result.finishReason === 'length' ? { failureReason: 'length' } : {}),
           ...(result.inputTokens === undefined ? {} : { inputTokens: result.inputTokens }),
@@ -567,6 +569,10 @@ export class SourceStatus {
       const reply = progress ? await source.complete(request, signal, progress) : await source.complete(request, signal);
       const result = guardToolCalls(reply, request);
       if (!acceptRoutingCompletion()) signal.throwIfAborted();
+      const attemptModel = currentDiagnosticContext()?.attemptModel;
+      const model = attemptModel?.served ?? (isDiagnosticModel(result.servedModel) ? result.servedModel : attemptModel?.dispatched);
+      if (model) answeredModel.set(result, model);
+      else answeredModel.delete(result);
       // A provider may finish after the caller cancelled. That is not evidence
       // of an admitted successful response, and must not resurrect readiness.
       if (!signal.aborted && (!guard || entry.revision === guard.revision)) {

@@ -1,5 +1,5 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observeAttemptDispatch, diagnosticFetch } from './diagnostics.js';
+import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostics.js';
 import type { SafeDiagnosticMetadata } from './diagnostics.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
@@ -316,6 +316,7 @@ export class Pollinations implements Source {
         const body = object(await readJSON(response, signal, 2 * 1024 * 1024));
         signal.throwIfAborted();
         if (body.model !== POLLINATIONS_RETURNED_MODEL) throw invalidCompletion('Pollinations returned an unverified model identity', 'completion_model');
+        observeServedModel(body.model);
         const choices = body.choices, choice = object(Array.isArray(choices) && choices.length === 1 ? choices[0] : undefined), message = object(choice.message);
         if (message.refusal) throw new SourceError('refused', 'Pollinations refused the request');
         if (message.function_call !== undefined || (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) {
