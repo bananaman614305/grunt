@@ -44,6 +44,7 @@ export type DeclarativeAppAuth =
       urlPattern?: string;
       pty?: boolean;
       expect?: DeclarativeAppExpectStep[];
+      logoutArgs?: string[];
       statusArgs?: string[];
       statusMatch?: string;
       authFile?: string;
@@ -54,7 +55,9 @@ export type DeclarativeAppAuth =
       allowedOrigins: string[];
       urlPattern?: string;
       codePattern: string;
+      codeQueryParam?: string;
       pty?: boolean;
+      logoutArgs?: string[];
       statusArgs?: string[];
       statusMatch?: string;
       authFile?: string;
@@ -95,6 +98,7 @@ export interface DeclarativeAppConfig {
   installer: DeclarativeAppInstaller;
   auth: DeclarativeAppAuth;
   transport: DeclarativeAppTransport;
+  seedFiles?: Record<string, string>;
   env?: Record<string, string>;
   disclosure: string;
   policyVersion: string;
@@ -166,7 +170,7 @@ export const FITS = ['great', 'possible', 'poor'] as const;
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
 export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'fit', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
 export const DECLARATIVE_FIELDS = ['baseUrl', 'apiPath', 'modelsEndpoint', 'zeroPriceCheck', 'stream', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'minContextLength'] as const;
-export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
+export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes'] as const;
 export const TIER_TOTALS = { stable: 0.8, experimental: 0.2 } as const;
 export const installers: Readonly<Record<string, string>> = { freebuff: 'npm:freebuff', opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm', cloudflare: 'builtin:cloudflare' };
@@ -282,6 +286,11 @@ function safeArgList(value: unknown, maxItems = 32, maxLength = 256): value is s
 
 function safeBinPath(value: unknown): value is string {
   return typeof value === 'string' && SAFE_BIN_PATTERN.test(value) && !value.split('/').some(segment => segment === '.' || segment === '..');
+}
+
+function safeRelFilePath(value: unknown): value is string {
+  if (typeof value !== 'string' || !SAFE_REL_FILE_PATTERN.test(value) || value.endsWith('/') || value.includes('//')) return false;
+  return !value.split('/').some(segment => segment === '' || segment === '.' || segment === '..');
 }
 
 const httpsUrl = (value: unknown) => {
@@ -402,15 +411,18 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
     const commonAuth = ['type', 'statusArgs', 'statusMatch', 'authFile'];
     if (auth.statusArgs !== undefined && !safeArgList(auth.statusArgs, 16)) push('auth.statusArgs', 'must be a list of safe CLI arguments');
     if (auth.statusMatch !== undefined && !safeRegexPattern(auth.statusMatch)) push('auth.statusMatch', 'must be a safe regular expression');
-    if (auth.authFile !== undefined && (typeof auth.authFile !== 'string' || !SAFE_REL_FILE_PATTERN.test(auth.authFile))) push('auth.authFile', 'must be a safe relative path inside app home');
+    if (auth.authFile !== undefined && !safeRelFilePath(auth.authFile)) push('auth.authFile', 'must be a safe relative path inside app home');
     if (auth.type === 'none') {
       for (const key of Object.keys(auth)) if (!commonAuth.includes(key)) push(`auth.${key}`, 'unknown auth field');
     } else if (auth.type === 'browser-url' || auth.type === 'device-code') {
       const allowed = auth.type === 'browser-url'
-        ? [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'pty', 'expect']
-        : [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'codePattern', 'pty'];
+        ? [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'pty', 'expect', 'logoutArgs']
+        : [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'codePattern', 'codeQueryParam', 'pty', 'logoutArgs'];
       for (const key of Object.keys(auth)) if (!allowed.includes(key)) push(`auth.${key}`, 'unknown auth field');
       if (!safeArgList(auth.command, 16) || !auth.command.length) push('auth.command', 'must be a non-empty list of safe CLI arguments');
+      if (auth.logoutArgs !== undefined && (!safeArgList(auth.logoutArgs, 16) || !auth.logoutArgs.length)) {
+        push('auth.logoutArgs', 'must be a non-empty list of safe CLI arguments');
+      }
       if (!Array.isArray(auth.allowedOrigins) || !auth.allowedOrigins.length || auth.allowedOrigins.length > 8
         || !auth.allowedOrigins.every(origin => safePublicHttpsOrigin(origin) !== undefined)) {
         push('auth.allowedOrigins', 'must list 1 to 8 public https origins');
@@ -418,6 +430,10 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
       if (auth.urlPattern !== undefined && !safeRegexPattern(auth.urlPattern)) push('auth.urlPattern', 'must be a safe regular expression');
       if (auth.pty !== undefined && typeof auth.pty !== 'boolean') push('auth.pty', 'must be a boolean');
       if (auth.type === 'device-code' && !safeRegexPattern(auth.codePattern)) push('auth.codePattern', 'must be a safe regular expression');
+      if (auth.type === 'device-code' && auth.codeQueryParam !== undefined
+        && (typeof auth.codeQueryParam !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/.test(auth.codeQueryParam))) {
+        push('auth.codeQueryParam', 'must be a simple query parameter name');
+      }
       if (auth.type === 'browser-url' && auth.expect !== undefined) {
         if (!Array.isArray(auth.expect) || auth.expect.length > 8) {
           push('auth.expect', 'must be at most 8 expect steps');
@@ -470,6 +486,21 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
     if (transport.mode !== undefined && (!nonBlank(transport.mode) || transport.mode.length > 64 || CONTROL_CHARS.test(transport.mode))) push('transport.mode', 'must be a non-blank string');
   } else {
     push('transport.type', 'must be oneshot-exec or acp');
+  }
+  // Validate seedFiles (non-secret initial config files written into sandbox home if absent)
+  if (d.seedFiles !== undefined) {
+    const seedFiles = record(d.seedFiles);
+    if (!seedFiles || Object.keys(seedFiles).length > 16) {
+      push('seedFiles', 'must be a JSON object with at most 16 entries');
+    } else {
+      for (const [relPath, content] of Object.entries(seedFiles)) {
+        if (!safeRelFilePath(relPath)) {
+          push(`seedFiles.${relPath}`, 'must be a safe relative file path inside app home');
+        } else if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > 4096 || TEXT_CONTROL_CHARS.test(content)) {
+          push(`seedFiles.${relPath}`, 'must be plain text of at most 4096 bytes without control characters');
+        }
+      }
+    }
   }
   // Validate env
   if (d.env !== undefined) {
@@ -639,9 +670,36 @@ function legacyModalities(registry: Registry): Registry {
   return { ...registry, adapters: registry.adapters.map(adapter => legacyImageAdapters.has(adapter.id) || !adapter.modalities.includes('image')
     ? adapter : { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') }) };
 }
+const requiresV4DeclarativeApp = (adapter: Adapter) =>
+  isDeclarativeAppAdapter(adapter) && adapter.declarativeApp.seedFiles !== undefined;
+function stripV4DeclarativeAppFields(registry: Registry): Registry {
+  return {
+    ...registry,
+    adapters: registry.adapters.map(adapter => {
+      if (!isDeclarativeAppAdapter(adapter)) return adapter;
+      const auth = adapter.declarativeApp.auth;
+      const hasLogoutArgs = auth.type !== 'none' && auth.logoutArgs !== undefined;
+      const hasCodeQueryParam = auth.type === 'device-code' && auth.codeQueryParam !== undefined;
+      if (!hasLogoutArgs && !hasCodeQueryParam) return adapter;
+      const legacyAuth = { ...auth };
+      delete legacyAuth.logoutArgs;
+      if (legacyAuth.type === 'device-code') delete legacyAuth.codeQueryParam;
+      return {
+        ...adapter,
+        declarativeApp: { ...adapter.declarativeApp, auth: legacyAuth }
+      };
+    })
+  };
+}
+// Legacy v3 projection for daemons 0.10.26 to 0.10.27 (rejects declarativeApp.seedFiles, auth.logoutArgs, and auth.codeQueryParam).
+export function publishedV3Registry(registry: Registry, now = Date.now()): Registry {
+  return stripV4DeclarativeAppFields(projectPublishedRegistry(publishedRegistry(registry, now),
+    adapter => !requiresV4DeclarativeApp(adapter)));
+}
 // Legacy v2 projection for daemons 0.10.22 to 0.10.25.
 export function publishedV2Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now), adapter => !postLegacyAdapters.has(adapter.id)));
+  return stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
+    adapter => !postLegacyAdapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter))));
 }
 // Legacy v1 projection for daemons <= 0.10.21 that also reject `declarative:app`.
 export function publishedV1Registry(registry: Registry, now = Date.now()): Registry {
@@ -653,14 +711,21 @@ export const bundledRegistry = validateRegistry(JSON.parse(readFileSync(existsSy
 
 if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const registry = validateRegistry(JSON.parse(readFileSync(process.argv[2] ?? 'registry/adapters.json', 'utf8')));
-  // `tsx src/registry.ts <input> --publish <output>` writes the full v3 registry without ended offers.
-  // `tsx src/registry.ts <input> --publish-v2 <output>` lists image only for adapters 0.10.22 to 0.10.25 accept.
+  // `tsx src/registry.ts <input> --publish <output>` writes the full v4 registry without ended offers.
+  // `tsx src/registry.ts <input> --publish-v3 <output>` omits v4 declarativeApp fields (seedFiles, logoutArgs) for 0.10.26.
+  // `tsx src/registry.ts <input> --publish-v2 <output>` also restricts image/cloudflare to what 0.10.22 to 0.10.25 accept.
   // `tsx src/registry.ts <input> --publish-v1 <output>` also omits `declarative:app` entries for <= 0.10.21 daemons.
   const publish = process.argv.indexOf('--publish');
   if (publish > 0) {
     const output = process.argv[publish + 1];
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish <output>');
     writeFileSync(output, `${JSON.stringify(validateRegistry(publishedRegistry(registry)), null, 2)}\n`);
+  }
+  const publishV3 = process.argv.indexOf('--publish-v3');
+  if (publishV3 > 0) {
+    const output = process.argv[publishV3 + 1];
+    if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v3 <output>');
+    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedV3Registry(registry)), null, 2)}\n`);
   }
   const publishV2 = process.argv.indexOf('--publish-v2');
   if (publishV2 > 0) {

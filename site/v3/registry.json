@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-11-29T03:00:00.002Z",
+  "published": "2026-11-29T03:30:00.002Z",
   "adapters": [
     {
       "id": "opencode",
@@ -256,7 +256,7 @@
       ],
       "install": "declarative:app",
       "signup": "https://cli.builditomi.com/device",
-      "hints": "On auth.builditomi.com/login press 'Continue with Google' and choose the Squire-connected Google account. On cli.builditomi.com/device type the verification code from user_code into 'Code shown in your terminal' and press 'Approve'. Never choose Pro, Pro+, Max, Black Friday offers, checkout, or add a payment method.",
+      "hints": "On auth.builditomi.com/login press 'Continue with Google' and choose the Squire-connected Google account. If a cookie banner appears, press 'Reject'. On cli.builditomi.com/device type the verification code from user_code into 'Code shown in your terminal' and press 'Approve'. Once the page shows 'Back to your terminal: it's signed in.', choose DONE. If the page says 'Your plan allows 2 signed-in devices', open cli.builditomi.com/account, press 'Sign out' on an older device without changing plans, then return to cli.builditomi.com/device and approve the code. Never choose Pro, Pro+, Max, Black Friday offers, checkout, or add a payment method.",
       "declarativeApp": {
         "execution": "delegated",
         "installer": {

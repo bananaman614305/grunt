@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bundledRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry } from '../registry.js';
+import { bundledRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { REGISTRY_URLS, RegistrySync } from './registry.js';
 
@@ -113,7 +113,7 @@ it('accepts a later revocation and persists it through an offline restart', asyn
 
 it('syncs from static GitHub Pages URL with raw GitHub fallback, redirect: error, and GRUNT_REGISTRY_URL override', async () => {
   expect(REGISTRY_URLS).toEqual([
-    'https://grunt.run/v3/registry.json',
+    'https://grunt.run/v4/registry.json',
     'https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json'
   ]);
   const path = await directory(), fresh = published(1000);
@@ -124,13 +124,13 @@ it('syncs from static GitHub Pages URL with raw GitHub fallback, redirect: error
   const sync = new RegistrySync({ directory: path, fetcher });
   await sync.sync();
   expect(fetcher.mock.calls.map(([url, init]) => [url, init?.redirect])).toEqual([
-    ['https://grunt.run/v3/registry.json', 'error'],
+    ['https://grunt.run/v4/registry.json', 'error'],
     ['https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json', 'error']
   ]);
   expect(sync.current).toEqual(fresh);
 
   await sync.sync();
-  expect(fetcher.mock.calls[2]![0]).toBe('https://grunt.run/v3/registry.json');
+  expect(fetcher.mock.calls[2]![0]).toBe('https://grunt.run/v4/registry.json');
   expect(fetcher.mock.calls[2]![1]).toMatchObject({ headers: { 'If-None-Match': '"github-raw"' }, redirect: 'error' });
 
   const customFetcher = vi.fn<typeof fetch>().mockRejectedValue(new Error('custom offline'));
@@ -141,79 +141,85 @@ it('syncs from static GitHub Pages URL with raw GitHub fallback, redirect: error
   expect(customFetcher.mock.calls[0]![1]?.redirect).toBe('error');
 });
 
-it('upgrades a pre-v2 cached v1 feed cleanly to the v3 feed containing Omi at both same and newer timestamps', async () => {
-  // 1. Legacy v1 feed at the bundled timestamp omits declarative:app (omi) so <= 0.10.23 accepts it cleanly.
+it('upgrades a pre-v2 cached v1 feed cleanly to the v4 feed containing Omi and Copilot at both same and newer timestamps', async () => {
+  // 1. Legacy v1 feed at the bundled timestamp omits declarative:app (omi/copilot) so <= 0.10.23 accepts it cleanly.
   const sameTimeV1 = publishedV1Registry(bundledRegistry);
   expect(sameTimeV1.adapters.some(adapter => adapter.id === 'omi')).toBe(false);
   const sameTimeDir = await directory();
   await writeFile(join(sameTimeDir, 'registry.json'), JSON.stringify({ registry: sameTimeV1, etag: '"v1-same"' }), { mode: 0o600 });
   const sameTimeSync = new RegistrySync({
     directory: sameTimeDir,
-    fetcher: async () => Response.json(publishedRegistry(bundledRegistry), { headers: { ETag: '"v2-same"' } })
+    fetcher: async () => Response.json(publishedRegistry(bundledRegistry), { headers: { ETag: '"v4-same"' } })
   });
   await sameTimeSync.load();
   expect(sameTimeSync.enabled.some(adapter => adapter.id === 'omi')).toBe(false);
   await sameTimeSync.sync();
   expect(sameTimeSync.enabled.some(adapter => adapter.id === 'omi')).toBe(true);
-  expect(JSON.parse(await readFile(join(sameTimeDir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"v2-same"', feed: 3 });
+  expect(JSON.parse(await readFile(join(sameTimeDir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"v4-same"', feed: 4 });
 
-  // 2. A newer publication cached by <= 0.10.23 from /registry.json (no `feed: 2`, no `omi`)
-  //    upgrades at the same timestamp once the upgraded >= 0.10.24 client syncs /v2/registry.json.
-  const futureV2 = {
+  // 2. A newer publication cached by <= 0.10.23 from /registry.json upgrades at the same timestamp.
+  const futureV4 = {
     ...structuredClone(publishedRegistry(bundledRegistry)),
     published: new Date(Date.parse(bundledRegistry.published) + 60_000).toISOString()
   };
-  const futureV1 = publishedV1Registry(futureV2);
+  const futureV1 = publishedV1Registry(futureV4);
   expect(futureV1.adapters.some(adapter => adapter.id === 'omi')).toBe(false);
-  expect(futureV2.adapters.some(adapter => adapter.id === 'omi')).toBe(true);
+  expect(futureV4.adapters.some(adapter => adapter.id === 'omi')).toBe(true);
 
   const upgradeDir = await directory();
   await writeFile(join(upgradeDir, 'registry.json'), JSON.stringify({ registry: futureV1, etag: '"v1-future"' }), { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>()
-    .mockResolvedValueOnce(Response.json(futureV2, { headers: { ETag: '"v2-future"' } }))
+    .mockResolvedValueOnce(Response.json(futureV4, { headers: { ETag: '"v4-future"' } }))
     .mockResolvedValueOnce(Response.json(futureV1, { headers: { ETag: '"v1-conflict"' } }));
   const upgraded = new RegistrySync({ directory: upgradeDir, fetcher });
   await upgraded.load();
   expect(upgraded.enabled.some(adapter => adapter.id === 'omi')).toBe(false);
 
   await upgraded.sync();
-  expect(fetcher.mock.calls[0]![0]).toBe('https://grunt.run/v3/registry.json');
+  expect(fetcher.mock.calls[0]![0]).toBe('https://grunt.run/v4/registry.json');
   expect(upgraded.enabled.some(adapter => adapter.id === 'omi')).toBe(true);
-  expect(JSON.parse(await readFile(join(upgradeDir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"v2-future"', feed: 3 });
+  expect(JSON.parse(await readFile(join(upgradeDir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"v4-future"', feed: 4 });
 
-  // After upgrading to feed 3, a conflicting same-timestamp payload (like v1) is rejected again.
+  // After upgrading to feed 4, a conflicting same-timestamp payload (like v1) is rejected again.
   await upgraded.sync();
   expect(upgraded.enabled.some(adapter => adapter.id === 'omi')).toBe(true);
 });
 
-it('upgrades a 0.10.24 or 0.10.25 v2 cache at the same timestamp to the v3 feed with its image routes', async () => {
-  const futureV3 = {
+it('upgrades 0.10.24-0.10.25 v2 and 0.10.26 v3 caches at the same timestamp to the v4 feed', async () => {
+  const futureV4 = {
     ...structuredClone(publishedRegistry(bundledRegistry)),
     published: new Date(Date.parse(bundledRegistry.published) + 60_000).toISOString()
   };
-  const futureV2 = publishedV2Registry(futureV3);
-  const imageIds = (registry: typeof futureV3) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
+  const futureV2 = publishedV2Registry(futureV4);
+  const futureV3 = publishedV3Registry(futureV4);
+  const imageIds = (registry: typeof futureV4) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
   expect(imageIds(futureV2)).toEqual(['kilo']);
   expect(imageIds(futureV3)).toEqual(expect.arrayContaining(['kilo', 'tokenharbor', 'runcrate']));
-  const dir = await directory();
-  await writeFile(join(dir, 'registry.json'), JSON.stringify({ registry: futureV2, etag: '"v2-future"', feed: 2 }), { mode: 0o600 });
-  const tampered = structuredClone(futureV3);
-  tampered.adapters.find(adapter => adapter.id === 'zro')!.hints = 'Tampered hint at same timestamp.';
-  let served: [typeof futureV3, string] = [tampered, '"tampered"'];
-  const fetcher = vi.fn<typeof fetch>(async () => Response.json(served[0], { headers: { ETag: served[1] } }));
-  const sync = new RegistrySync({ directory: dir, fetcher });
-  await sync.load();
-  expect(sync.current).toEqual(futureV2);
-  await sync.sync();
-  expect(fetcher.mock.calls[0]![0]).toBe('https://grunt.run/v3/registry.json');
-  expect(sync.current).toEqual(futureV2);
-  served = [futureV3, '"v3-future"'];
-  await sync.sync();
-  expect(sync.current).toEqual(futureV3);
-  expect(JSON.parse(await readFile(join(dir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"v3-future"', feed: 3 });
-  served = [futureV2, '"v2-conflict"'];
-  await sync.sync();
-  expect(sync.current).toEqual(futureV3);
+  expect(futureV2.adapters.some(adapter => adapter.id === 'copilot')).toBe(false);
+  expect(futureV3.adapters.some(adapter => adapter.id === 'copilot')).toBe(false);
+  expect(futureV4.adapters.some(adapter => adapter.id === 'copilot')).toBe(true);
+
+  for (const [legacy, feedNum] of [[futureV2, 2], [futureV3, 3]] as const) {
+    const dir = await directory();
+    await writeFile(join(dir, 'registry.json'), JSON.stringify({ registry: legacy, etag: `"v${feedNum}-future"`, feed: feedNum }), { mode: 0o600 });
+    const tampered = structuredClone(futureV4);
+    tampered.adapters.find(adapter => adapter.id === 'zro')!.hints = 'Tampered hint at same timestamp.';
+    let served: [typeof futureV4, string] = [tampered, '"tampered"'];
+    const fetcher = vi.fn<typeof fetch>(async () => Response.json(served[0], { headers: { ETag: served[1] } }));
+    const sync = new RegistrySync({ directory: dir, fetcher });
+    await sync.load();
+    expect(sync.current).toEqual(legacy);
+    await sync.sync();
+    expect(fetcher.mock.calls[0]![0]).toBe('https://grunt.run/v4/registry.json');
+    expect(sync.current).toEqual(legacy);
+    served = [futureV4, '"v4-future"'];
+    await sync.sync();
+    expect(sync.current).toEqual(futureV4);
+    expect(JSON.parse(await readFile(join(dir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"v4-future"', feed: 4 });
+    served = [legacy, `"v${feedNum}-conflict"`];
+    await sync.sync();
+    expect(sync.current).toEqual(futureV4);
+  }
 });
 
 it('rejects same-timestamp content changes on custom GRUNT_REGISTRY_URL and tampered default feed migrations', async () => {

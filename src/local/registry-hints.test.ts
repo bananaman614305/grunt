@@ -196,3 +196,12 @@ it.each([
   const [drive] = await driveCalls(provider, `https://${provider}.test/overview`);
   expect(String(drive!.goal)).toContain(`Provider hints (page, control, value, in order): ${hint}`);
 });
+
+it('does not duplicate registry hints when the custom goal already embeds them', async () => {
+  const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi')!;
+  const customGoal = `Complete Omi CLI sign-in. ${omi.hints} Finish.`;
+  const [drive] = await driveCalls('omi', omi.signup!, { goal: customGoal });
+  const goal = String(drive!.goal);
+  expect(goal).not.toContain('Provider hints (page, control, value, in order):');
+  expect(goal.split(omi.hints!).length - 1).toBe(1);
+});

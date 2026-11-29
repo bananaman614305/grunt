@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, disabledAdapters, imageAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, disabledAdapters, imageAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, validateRegistry } from './registry.js';
 import type { Adapter } from './registry.js';
 import { PROMOTIONAL_PROVIDERS } from './local/promotional-api.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
@@ -118,24 +118,28 @@ it('ignores unknown adapter code and starts a route pass after every sync, chang
   expect(sync.enabled.map(adapter => adapter.id)).toEqual(['opencode']);
   await sync.sync(); expect(sync.enabled.map(adapter => adapter.id)).toEqual(['kilo']);
 });
-it('keeps site/registry.json (v1), site/v2/registry.json and site/v3/registry.json synced byte-for-byte with registry/adapters.json', async () => {
-  const [adaptersBytes, siteV1Bytes, siteV2Bytes, siteV3Bytes] = await Promise.all([
+it('keeps site/registry.json (v1), site/v2/registry.json, site/v3/registry.json and site/v4/registry.json synced byte-for-byte with registry/adapters.json', async () => {
+  const [adaptersBytes, siteV1Bytes, siteV2Bytes, siteV3Bytes, siteV4Bytes] = await Promise.all([
     readFile(new URL('../registry/adapters.json', import.meta.url)),
     readFile(new URL('../site/registry.json', import.meta.url)),
     readFile(new URL('../site/v2/registry.json', import.meta.url)),
     readFile(new URL('../site/v3/registry.json', import.meta.url)),
+    readFile(new URL('../site/v4/registry.json', import.meta.url)),
   ]);
   const source = JSON.parse(adaptersBytes.toString('utf8'));
   const publishedV1 = publishedV1Registry(source);
   const publishedV2 = publishedV2Registry(source);
-  const publishedV3 = publishedRegistry(source);
+  const publishedV3 = publishedV3Registry(source);
+  const publishedV4 = publishedRegistry(source);
   expect(siteV1Bytes.equals(Buffer.from(`${JSON.stringify(publishedV1, null, 2)}\n`))).toBe(true);
   expect(siteV2Bytes.equals(Buffer.from(`${JSON.stringify(publishedV2, null, 2)}\n`))).toBe(true);
   expect(siteV3Bytes.equals(Buffer.from(`${JSON.stringify(publishedV3, null, 2)}\n`))).toBe(true);
+  expect(siteV4Bytes.equals(Buffer.from(`${JSON.stringify(publishedV4, null, 2)}\n`))).toBe(true);
   expect(publishedV1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
   expect(validateRegistry(publishedV1)).toEqual(publishedV1);
   expect(publishedV2.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV3.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
+  expect(publishedV4.adapters.some(adapter => adapter.id === 'copilot' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
 });
 
 it('reaches the raw GitHub fallback if the primary static registry fails', async () => {
@@ -143,7 +147,7 @@ it('reaches the raw GitHub fallback if the primary static registry fails', async
   const sync = new RegistrySync({ directory: await directory(), fetcher });
   await sync.sync();
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
-    'https://grunt.run/v3/registry.json',
+    'https://grunt.run/v4/registry.json',
     'https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json'
   ]);
   expect(sync.current).toEqual(bundledRegistry);
@@ -467,9 +471,68 @@ it.each([
   ['ReDoS nested quantifier regex', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, transport: { ...validDeclarativeApp.declarativeApp!.transport, type: 'oneshot-exec', args: ['-p', '{{prompt}}'], promptInput: 'arg', output: { format: 'plain' }, errors: { quota: '(a+)+$' } } } }],
   ['archive non-https url', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, installer: { type: 'archive', urls: { 'linux-x64': 'http://evil.example/a.tar.gz' }, bin: 'cli' } } }],
   ['missing declarativeApp object', { declarativeApp: undefined }],
-  ['both declarative and declarativeApp', { declarative: validDeclarative.declarative }]
+  ['both declarative and declarativeApp', { declarative: validDeclarative.declarative }],
+  ['seedFiles traversal path', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, seedFiles: { '../escape.json': '{}' } } }],
+  ['seedFiles dot segment', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, seedFiles: { './settings.json': '{}' } } }],
+  ['seedFiles control char', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, seedFiles: { '.cfg/a.json': 'bad\u0000byte' } } }],
+  ['seedFiles oversized content', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, seedFiles: { '.cfg/big.txt': 'x'.repeat(4097) } } }],
+  ['empty logoutArgs', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, auth: { ...validDeclarativeApp.declarativeApp!.auth, logoutArgs: [] } } }],
+  ['logoutArgs on none auth', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, auth: { type: 'none', logoutArgs: ['logout'] } } }],
+  ['invalid codeQueryParam', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, auth: { type: 'device-code', command: ['login'], allowedOrigins: ['https://auth.samplecli.example'], codePattern: '([A-Z]{4})', codeQueryParam: 'bad param!' } } }],
+  ['codeQueryParam on browser-url auth', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, auth: { type: 'browser-url', command: ['login'], allowedOrigins: ['https://auth.samplecli.example'], codeQueryParam: 'code' } } }]
 ])('rejects invalid declarative:app adapter: %s', (_label, patch) => {
   expect(adapterErrors({ ...validDeclarativeApp, ...patch }).length).toBeGreaterThan(0);
+});
+
+it('accepts seedFiles, logoutArgs, and codeQueryParam in v4 while keeping v1/v2/v3 feeds strictly compatible with released daemons', async () => {
+  const withSeedAndLogout: Adapter = {
+    ...validDeclarativeApp,
+    declarativeApp: {
+      ...validDeclarativeApp.declarativeApp!,
+      seedFiles: { '.sample/settings.json': '{\n  "storeTokenPlaintext": true\n}\n' },
+      auth: { ...validDeclarativeApp.declarativeApp!.auth, type: 'browser-url', command: ['login'], allowedOrigins: ['https://auth.samplecli.example'], logoutArgs: ['logout'] }
+    }
+  };
+  expect(adapterErrors(withSeedAndLogout)).toEqual([]);
+
+  const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
+  const copilot = bundledRegistry.adapters.find(adapter => adapter.id === 'copilot');
+  expect(omi?.install).toBe(DECLARATIVE_APP_INSTALL);
+  expect(omi?.declarativeApp?.auth.type === 'device-code' ? omi.declarativeApp.auth.logoutArgs : undefined).toEqual(['logout']);
+  expect(omi?.declarativeApp?.auth.type === 'device-code' ? omi.declarativeApp.auth.codeQueryParam : undefined).toBe('code');
+  expect(copilot?.install).toBe(DECLARATIVE_APP_INSTALL);
+  expect(copilot?.declarativeApp?.execution).toBe('inference');
+  expect(copilot?.declarativeApp?.seedFiles?.['.copilot/settings.json']).toContain('storeTokenPlaintext');
+
+  const v1 = validateRegistry(JSON.parse(await readFile(new URL('../site/registry.json', import.meta.url), 'utf8')));
+  const v2 = validateRegistry(JSON.parse(await readFile(new URL('../site/v2/registry.json', import.meta.url), 'utf8')));
+  const v3 = validateRegistry(JSON.parse(await readFile(new URL('../site/v3/registry.json', import.meta.url), 'utf8')));
+  const v4 = validateRegistry(JSON.parse(await readFile(new URL('../site/v4/registry.json', import.meta.url), 'utf8')));
+
+  expect(v1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
+  expect(v2.adapters.some(adapter => adapter.id === 'copilot' || adapter.id === 'cloudflare')).toBe(false);
+  expect(v2.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id)).toEqual(['kilo']);
+  expect(v2.adapters.map(adapter => adapter.id)).toContain('omi');
+
+  expect(v3.adapters.some(adapter => adapter.id === 'copilot')).toBe(false);
+  expect(v3.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['omi', 'cloudflare']));
+  expect(v4.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['omi', 'copilot', 'cloudflare']));
+
+  // Exact schema guard matching released 0.10.25 (v2) and 0.10.26-0.10.27 (v3) validators:
+  // neither may contain seedFiles, auth.logoutArgs, or auth.codeQueryParam.
+  const preV4AppFields = new Set(['execution', 'installer', 'auth', 'transport', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs']);
+  const preV4AuthFields = new Set(['type', 'statusArgs', 'statusMatch', 'authFile', 'command', 'allowedOrigins', 'urlPattern', 'codePattern', 'pty', 'expect']);
+  for (const feed of [v2, v3]) {
+    for (const adapter of feed.adapters) {
+      if (!adapter.declarativeApp) continue;
+      for (const key of Object.keys(adapter.declarativeApp)) {
+        expect(preV4AppFields.has(key), `unexpected declarativeApp.${key} in legacy feed`).toBe(true);
+      }
+      for (const key of Object.keys(adapter.declarativeApp.auth)) {
+        expect(preV4AuthFields.has(key), `unexpected declarativeApp.auth.${key} in legacy feed`).toBe(true);
+      }
+    }
+  }
 });
 
 it('leaves ended offers out of all feeds and the packaged copy while preserving retirement', async () => {
@@ -488,7 +551,7 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
   expect(publishedRegistry(registry, now + 1000)).toEqual(published);
   const next = publishedRegistry(registry, now + 24 * 60 * 60 * 1000);
   expect(Date.parse(next.published)).toBeGreaterThan(Date.parse(published.published));
-  for (const project of [publishedV1Registry, publishedV2Registry]) {
+  for (const project of [publishedV1Registry, publishedV2Registry, publishedV3Registry]) {
     expect(validateRegistry(project(registry, now)).retired).toEqual(published.retired);
   }
   // The site workflow publishes registry.json through the same filter.

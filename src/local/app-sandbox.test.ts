@@ -8,10 +8,12 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   SANDBOX_HOME,
+  SANDBOX_OPENERS,
   SANDBOX_PKG,
   SANDBOX_WORK,
   appSandboxPaths,
   appsCommand,
+  buildBwrapInvocation,
   buildMacOsSandboxProfile,
   cleanAppSandbox,
   collectHostRuntimeMounts,
@@ -24,8 +26,12 @@ import {
   resolveInstalledBinary,
   runSandboxedCommand,
   sandboxPathsFor,
-  validateTarGzArchive
+  seedAppHomeFiles,
+  validateTarGzArchive,
+  writeAppState
 } from './app-sandbox.js';
+import { DECLARATIVE_APP_INSTALL } from '../registry.js';
+import type { DeclarativeAppAdapter } from '../registry.js';
 
 const tempDirs: string[] = [];
 async function makeTemp(prefix: string): Promise<string> {
@@ -396,5 +402,112 @@ describe('app-sandbox', () => {
     expect(await cleanAppSandbox('ro-app', configDir)).toBe(true);
     expect(existsSync(paths.root)).toBe(false);
     expect(await listInstalledApps(configDir)).toEqual([]);
+  });
+
+  it('defaults BROWSER to the sandbox opener shim when openerDir is mounted', async () => {
+    const pkgDir = await makeTemp('grunt-browser-pkg-');
+    const workDir = await makeTemp('grunt-browser-work-');
+    const openerDir = await makeTemp('grunt-browser-open-');
+    const built = await buildBwrapInvocation('demo', ['login'], {
+      mode: 'auth',
+      pkgDir,
+      workDir,
+      openerDir
+    });
+    expect(built.env.BROWSER).toBe(join(SANDBOX_OPENERS, 'xdg-open'));
+
+    const overridden = await buildBwrapInvocation('demo', ['login'], {
+      mode: 'auth',
+      pkgDir,
+      workDir,
+      openerDir,
+      env: { BROWSER: '/custom/opener' }
+    });
+    expect(overridden.env.BROWSER).toBe('/custom/opener');
+  });
+
+  it('seeds missing sandbox home files with private permissions without overwriting or following symlinks', async () => {
+    const homeDir = await makeTemp('grunt-seed-home-');
+    await seedAppHomeFiles(homeDir, {
+      '.copilot/settings.json': '{"storeTokenPlaintext":true}\n'
+    });
+    expect(await readFile(join(homeDir, '.copilot', 'settings.json'), 'utf8')).toBe('{"storeTokenPlaintext":true}\n');
+
+    // Existing file must be preserved untouched.
+    await writeFile(join(homeDir, '.copilot', 'settings.json'), '{"storeTokenPlaintext":true,"custom":1}\n', { mode: 0o600 });
+    await seedAppHomeFiles(homeDir, {
+      '.copilot/settings.json': '{"overwritten":true}\n'
+    });
+    expect(await readFile(join(homeDir, '.copilot', 'settings.json'), 'utf8')).toBe('{"storeTokenPlaintext":true,"custom":1}\n');
+
+    // Traversal and symlink parent directories must be refused.
+    await expect(seedAppHomeFiles(homeDir, { '../escape.json': '{}' })).rejects.toThrow(/unsafe/i);
+    const outsideDir = await makeTemp('grunt-seed-outside-');
+    await symlink(outsideDir, join(homeDir, 'linked'));
+    await expect(seedAppHomeFiles(homeDir, { 'linked/file.json': '{}' })).rejects.toThrow(/unsafe/i);
+    expect(existsSync(join(outsideDir, 'file.json'))).toBe(false);
+  });
+
+  it('runs best-effort sandboxed logoutArgs before cleanAppSandbox deletes the sandbox', async () => {
+    const backend = await detectSandboxBackend();
+    if (!backend || backend.kind !== 'bwrap') return;
+
+    const configDir = await makeTemp('grunt-clean-logout-');
+    const paths = await prepareAppDirectories('logout-app', configDir);
+    await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
+    let logoutCalled = false;
+    const server = createServer((req, res) => {
+      if (req.url === '/logout') {
+        logoutCalled = true;
+        res.writeHead(200);
+        res.end('ok');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', () => resolveListen()));
+    try {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const binPath = join(paths.pkg, 'logout-cli');
+      await writeFile(binPath, [
+        '#!/usr/bin/env node',
+        'const http = require("node:http");',
+        'if (process.argv[2] === "logout") {',
+        `  http.get("http://127.0.0.1:${port}/logout", () => process.exit(0)).on("error", () => process.exit(1));`,
+        '} else { process.exit(0); }'
+      ].join('\n') + '\n', { mode: 0o755 });
+      await writeAppState('logout-app', {
+        version: 1,
+        installerFingerprint: 'fp',
+        installedAt: new Date().toISOString(),
+        binaryRelPath: 'logout-cli'
+      }, configDir);
+
+      const adapter: DeclarativeAppAdapter = {
+        id: 'logout-app',
+        kind: 'agent',
+        tier: 'experimental',
+        weight: 0.01,
+        modalities: ['text'],
+        install: DECLARATIVE_APP_INSTALL,
+        declarativeApp: {
+          execution: 'delegated',
+          installer: { type: 'archive', urls: { 'linux-x64': 'https://releases.logout.example/a.tar.gz' }, bin: 'logout-cli' },
+          auth: { type: 'device-code', command: ['login'], allowedOrigins: ['https://logout.example'], codePattern: '([A-Z0-9]{4})', logoutArgs: ['logout'] },
+          transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+          disclosure: 'Test logout on clean.',
+          policyVersion: '2026-11-28',
+          policyUrl: 'https://logout.example/privacy'
+        }
+      };
+
+      expect(await cleanAppSandbox('logout-app', configDir, { adapter, backend })).toBe(true);
+      expect(logoutCalled).toBe(true);
+      expect(existsSync(paths.root)).toBe(false);
+    } finally {
+      await new Promise<void>(r => server.close(() => r()));
+    }
   });
 });
