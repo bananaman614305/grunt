@@ -26,9 +26,11 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   expect(bundledRegistry.adapters.some(a => /qwen|freebuff|apinex/.test(a.id))).toBe(false);
   // The owner excludes Cloudflare Qwen; the Cloudflare route pins Gemma 4.
   expect(bundledRegistry.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
-  expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').map(a => a.id)).toEqual(['opencode', 'kilo', 'zro']);
+  expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').map(a => [a.id, a.weight])).toEqual([
+    ['opencode', 0.12], ['kilo', 0.10], ['zro', 0.16], ['tokenharbor', 0.24], ['runcrate', 0.18]
+  ]);
   const experimental = bundledRegistry.adapters.filter(a => a.tier === 'experimental');
-  expect(experimental.length).toBeGreaterThanOrEqual(established.length - 3);
+  expect(experimental.length).toBeGreaterThanOrEqual(established.length - 5);
   for (const adapter of experimental) expect(adapter.weight).toBeCloseTo(0.2 / experimental.length, 12);
   expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(0.8);
   expect(bundledRegistry.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(0.2);
@@ -207,7 +209,7 @@ it('accepts the scout fields and ranks great before possible before weight, neve
   const ranked = recommendedAdapters(registry, Date.parse('2026-11-20T00:00:00Z')).map(adapter => adapter.id);
   expect(ranked[0]).toBe('tokenharbor');
   // Unrated routes count as possible and follow by weight; Kilo is expiring.
-  expect(ranked.slice(1, 3)).toEqual(['opencode', 'zro']);
+  expect(ranked.slice(1, 3)).toEqual(['zro', 'opencode']);
   expect(ranked).not.toContain('runcrate');
   expect(ranked).not.toContain('kilo');
   expect(ranked).not.toContain('beatapi');

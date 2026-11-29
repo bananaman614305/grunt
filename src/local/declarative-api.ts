@@ -452,6 +452,7 @@ export interface DeclarativeApiOptions {
   now?: () => number;
   loadGrant?: () => Promise<FreeApiGrant>;
   timeout?: number;
+  maxReasoningOnlyMs?: number;
 }
 
 interface DailyAllowance extends QuotaWindow {
@@ -968,6 +969,7 @@ export class DeclarativeApi implements Source {
           ...(progress ? { progress } : {}),
           ...(request.stream && this.reportsOutput ? { text: emitStreamText } : {}),
           ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
+          ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
           verifyModel,
           failure: reason => { completionFailure = reason; },
           cleanup: () => {

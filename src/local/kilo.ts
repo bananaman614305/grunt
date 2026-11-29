@@ -19,11 +19,13 @@ export const KILO_TEXT_MAX_BYTES = 2 * 1024 * 1024;
 export const KILO_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 // Free models left out of the rotation for requests that carry function tools, for lack of credibility as a coding
 // agent. Each needs evidence, not a hunch; everything else stays. Checked against Kilo's public catalog and the
-// vendors' own cards on 2026-11-25.
+// vendors' own cards on 2026-11-25, and against live multi-step coding reproductions on 2026-11-29.
 // - liquid/lfm-3-1.7b: 1.73B parameters, 8192-token output cap in the catalog, and its model card says it is not
 //   recommended for agentic coding or complex multi-step reasoning due to its small size.
+// - reflection/beam-free: repeatedly looped read-only file inspection and broad filesystem searches without making
+//   edits on multi-step coding tasks, displacing stronger tool-calling models in Kilo's rotation.
 // Text-only requests still use the whole rotation, and so does a tools request if this would leave nothing.
-export const KILO_NOT_FOR_TOOL_WORK: ReadonlySet<string> = new Set(['liquid/lfm-3-1.7b:free']);
+export const KILO_NOT_FOR_TOOL_WORK: ReadonlySet<string> = new Set(['liquid/lfm-3-1.7b:free', KILO_BEAM]);
 export const KILO_ORIGIN = 'https://ai-gateway.kilo.ai/api/v1';
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 async function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {

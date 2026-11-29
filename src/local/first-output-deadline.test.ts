@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { Sources, SourceError } from './source.js';
+import { DEFAULT_IDLE_MS, FIRST_OUTPUT_MS, Sources, SourceError } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
+import { HEDGE_AFTER_MS } from './routing.js';
 import { bundledRegistry } from '../registry.js';
 
 // Freebuff is not in the published pool; give the router a test entry for it.
@@ -156,4 +157,16 @@ it('retains the initial watchdog when a legacy adapter ignores caller cancellati
   await rejection;
   expect(failed).not.toHaveBeenCalled();
   expect(after.complete).not.toHaveBeenCalled();
+});
+
+it('uses coding-safe default first-output, idle and hedge deadlines', () => {
+  expect(FIRST_OUTPUT_MS).toBe(45000);
+  expect(DEFAULT_IDLE_MS).toBe(25000);
+  expect(HEDGE_AFTER_MS).toBe(20000);
+  const progress: Source = { id: 'freebuff', reportsOutput: true, reportsProgress: true, available: async () => true, complete: async () => ({ text: 'ok' }) };
+  const sources = new Sources([progress]);
+  expect(sources.observationConfig()).toMatchObject({
+    defaultFirstOutputMs: 45000,
+    configuredSources: [{ id: 'freebuff', firstOutputMs: 45000, idleMs: 25000 }]
+  });
 });

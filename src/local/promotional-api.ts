@@ -21,12 +21,14 @@ function completion(text: string, calls: ToolCall[], usage: Record<string, unkno
     completionEnding(finish, usage, calls.length > 0));
 }
 
+export const MAX_REASONING_ONLY_MS = 60000;
+
 // SSE is transport even when the harness requests a non-streamed completion.
 // Bound memory, assemble indexed function fragments, require an explicit finish,
 // and reject errors/truncated streams instead of passing partial output as success.
 export async function readPromotionalStream(response: Response, model: string | undefined, signal: AbortSignal, observe?: { failure(reason: FailureReason): void; cleanup(): void; progress?: () => void; event?: (chunk: Record<string, unknown>) => void; result?: (usage: Record<string, unknown>) => void;
-  // Optional: receives each parsed chunk, reasoning or text delta, custom model verification, relaxed finish/tool checks, and raises the 4 MiB stream cap for a long reply.
-  chunk?: (frame: Record<string, unknown>) => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; maxBytes?: number }): Promise<Completion> {
+  // Optional: receives each parsed chunk, reasoning or text delta, custom model verification, relaxed finish/tool checks, reasoning-only cap, and raises the 4 MiB stream cap for a long reply.
+  chunk?: (frame: Record<string, unknown>) => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
   // Observers receive fixed reason codes only. Preserve thrown values (even
   // non-Error values), cancellation priority and all existing acceptance rules.
   const tagged = (error: unknown, reason: FailureReason) => {
@@ -45,6 +47,52 @@ export async function readPromotionalStream(response: Response, model: string | 
   let usage: Record<string, unknown> = {};
   let truncated = false, finishReason: unknown;
   const calls = new Map<number, ToolCall>();
+  const reasoningLimit = observe?.maxReasoningOnlyMs ?? MAX_REASONING_ONLY_MS;
+  const clock = observe?.now ?? (() => performance.now());
+  let hasVisibleOutput = false;
+  let reasoningStartedAt: number | undefined;
+  let reasoningTimer: NodeJS.Timeout | undefined;
+  let reasoningTimedOut: SourceError | undefined;
+  let rejectReasoningCutoff: ((error: SourceError) => void) | undefined;
+  const reasoningCutoff = new Promise<never>((_, reject) => {
+    rejectReasoningCutoff = reject;
+  });
+  reasoningCutoff.catch(() => {});
+  const clearReasoningTimer = () => {
+    if (reasoningTimer !== undefined) {
+      clearTimeout(reasoningTimer);
+      reasoningTimer = undefined;
+    }
+  };
+  const reasoningTimeoutError = () => {
+    const error = new SourceError('timeout', `Stream emitted only reasoning for ${reasoningLimit / 1000} seconds without visible output or tool calls`, undefined, undefined, { failureReason: 'deadline' });
+    error.replay = 'safe';
+    return tagged(error, 'deadline') as SourceError;
+  };
+  const markVisibleOutput = () => {
+    hasVisibleOutput = true;
+    clearReasoningTimer();
+  };
+  const trackReasoningOnly = () => {
+    if (hasVisibleOutput || finished) return;
+    const at = clock();
+    if (reasoningStartedAt === undefined) {
+      reasoningStartedAt = at;
+      if (Number.isFinite(reasoningLimit) && reasoningLimit > 0) {
+        reasoningTimer = setTimeout(() => {
+          reasoningTimer = undefined;
+          if (hasVisibleOutput || done || finished) return;
+          reasoningTimedOut = reasoningTimeoutError();
+          rejectReasoningCutoff?.(reasoningTimedOut);
+        }, reasoningLimit);
+      }
+    }
+    if (at - reasoningStartedAt >= reasoningLimit) {
+      clearReasoningTimer();
+      reasoningTimedOut = reasoningTimeoutError();
+      throw reasoningTimedOut;
+    }
+  };
   const flushText = (delta: string) => {
     if (!observe?.text) return;
     if (!requireModel || seenModel) {
@@ -63,7 +111,7 @@ export async function readPromotionalStream(response: Response, model: string | 
   const event = (raw: string) => {
     const data = raw.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
     if (!data) return;
-    if (data === '[DONE]') { done = true; return; }
+    if (data === '[DONE]') { done = true; clearReasoningTimer(); return; }
     if (done) throw invalid('stream_format', 'Event after DONE');
     const chunk = object(observed('response_json', () => JSON.parse(data)));
     if (chunk.error) throw invalid('stream_format', 'Stream failed');
@@ -91,14 +139,18 @@ export async function readPromotionalStream(response: Response, model: string | 
       if (delta.refusal) throw new SourceError('refused', 'Promotional request refused');
       // Providers may stream reasoning before visible answer text. Preserve
       // healthy thinking without counting comments, role events or whitespace.
-      if (!finished && ['reasoning_content', 'reasoning'].some(field => typeof delta[field] === 'string' && delta[field].trim().length > 0)) progressing = true;
+      const hasReasoning = !finished && ['reasoning_content', 'reasoning'].some(field => typeof delta[field] === 'string' && delta[field].trim().length > 0);
+      if (hasReasoning) progressing = true;
       const thinking = ['reasoning_content', 'reasoning'].map(field => delta[field]).find((value): value is string => typeof value === 'string');
       if (thinking !== undefined) { try { observe?.reasoning?.(thinking); } catch { /* Observation cannot alter stream validation. */ } }
       if (delta.content !== undefined && delta.content !== null) {
         if (typeof delta.content !== 'string' || (finished && delta.content.length > 0)) throw invalid('response_content', 'Invalid stream content');
         if (delta.content.length > 0) {
           text += delta.content;
-          if (delta.content.trim()) progressing = true;
+          if (delta.content.trim()) {
+            progressing = true;
+            markVisibleOutput();
+          }
           flushText(delta.content);
         }
       }
@@ -112,6 +164,7 @@ export async function readPromotionalStream(response: Response, model: string | 
           for (const field of ['id'] as const) if (part[field] != null) { if (typeof part[field] !== 'string') throw invalid('response_tools', 'Invalid tool id'); call[field] += part[field]; }
           for (const field of ['name', 'arguments'] as const) if (fn[field] != null) { if (typeof fn[field] !== 'string') throw invalid('response_tools', 'Invalid tool function'); call.function[field] += fn[field]; }
           calls.set(index, call);
+          markVisibleOutput();
           if ([part.id, fn.name, fn.arguments].some(value => typeof value === 'string' && value.trim().length > 0)) progressing = true;
         }
       }
@@ -119,18 +172,23 @@ export async function readPromotionalStream(response: Response, model: string | 
         if (!observe?.allowAnyFinishReason && !['stop', 'tool_calls', 'length', 'max_tokens'].includes(String(choice.finish_reason))) throw invalid('stream_format', 'Invalid stream finish');
         truncated = lengthLimited(choice.finish_reason); finishReason = choice.finish_reason;
         finished = true;
+        clearReasoningTimer();
       }
+      if (hasReasoning) trackReasoningOnly();
     }
     if ((!requireModel || seenModel) && progressing) { try { observe?.progress?.(); } catch { /* Observation cannot alter stream validation. */ } }
   };
   const cleanupFailed = () => { try { observe?.cleanup(); } catch { /* Observation cannot change cleanup. */ } };
-  const abort = () => { void reader.cancel().catch(cleanupFailed); };
+  const abort = () => { clearReasoningTimer(); void reader.cancel().catch(cleanupFailed); };
   signal.addEventListener('abort', abort, { once: true });
   try {
     while (!done) {
       signal.throwIfAborted();
       let chunk: ReadableStreamReadResult<Uint8Array>;
-      try { chunk = await reader.read(); } catch (error) { throw tagged(error, 'stream_read'); }
+      try { chunk = await Promise.race([reader.read(), reasoningCutoff]); } catch (error) {
+        if (error === reasoningTimedOut) throw error;
+        throw tagged(error, 'stream_read');
+      }
       if (chunk.done) break;
       size += chunk.value.length;
       if (size > (observe?.maxBytes ?? 4 * 1024 * 1024)) throw invalid('response_body', 'Stream too large');
@@ -148,5 +206,5 @@ export async function readPromotionalStream(response: Response, model: string | 
     // The observer may reject usage it cannot accept; it never changes the reply.
     observe?.result?.(usage);
     return truncated ? truncatedCompletion(text, usage, finishReason) : completion(text, result, usage, finishReason);
-  } finally { signal.removeEventListener('abort', abort); await reader.cancel().catch(cleanupFailed); observed('stream_cleanup', () => reader.releaseLock()); }
+  } finally { clearReasoningTimer(); signal.removeEventListener('abort', abort); await reader.cancel().catch(cleanupFailed); observed('stream_cleanup', () => reader.releaseLock()); }
 }

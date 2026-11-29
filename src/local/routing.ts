@@ -46,7 +46,7 @@ export const FIRST_DRAW_IDLE_WAIT_MS = 3000;
 // Total wall-clock budget for cold admission probes when zero sources are immediately eligible.
 // Prevents a dead or exhausted pool from stalling for tens of seconds before failing fast.
 export const COLD_POOL_PROBE_BUDGET_MS = 6000;
-export const HEDGE_AFTER_MS = 8000;
+export const HEDGE_AFTER_MS = 20000;
 const backupUnavailable = Symbol('backup eligibility changed');
 const attemptProgress = new AsyncLocalStorage<{ commit: () => boolean; progress: () => void }>();
 export const acceptRoutingCompletion = () => attemptProgress.getStore()?.commit() ?? true;

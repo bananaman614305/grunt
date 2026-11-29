@@ -1,12 +1,12 @@
 {
   "version": 1,
-  "published": "2026-11-29T16:22:47.273Z",
+  "published": "2026-11-29T21:07:52.292Z",
   "adapters": [
     {
       "id": "opencode",
       "kind": "agent",
       "tier": "stable",
-      "weight": 0.25263157894736843,
+      "weight": 0.12,
       "modalities": [
         "text"
       ],
@@ -20,7 +20,7 @@
       "id": "kilo",
       "kind": "model",
       "tier": "stable",
-      "weight": 0.3368421052631579,
+      "weight": 0.1,
       "modalities": [
         "text",
         "image"
@@ -32,7 +32,7 @@
       "id": "zro",
       "kind": "model",
       "tier": "stable",
-      "weight": 0.21052631578947367,
+      "weight": 0.16,
       "modalities": [
         "text"
       ],
@@ -44,8 +44,8 @@
     {
       "id": "tokenharbor",
       "kind": "model",
-      "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "tier": "stable",
+      "weight": 0.24,
       "modalities": [
         "text",
         "image"
@@ -58,8 +58,8 @@
     {
       "id": "runcrate",
       "kind": "model",
-      "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "tier": "stable",
+      "weight": 0.18,
       "modalities": [
         "text",
         "image"
@@ -72,7 +72,7 @@
       "id": "mistral-vibe",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -85,7 +85,7 @@
       "id": "livekit",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -98,7 +98,7 @@
       "id": "pollinations",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -111,7 +111,7 @@
       "id": "beatapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -124,7 +124,7 @@
       "id": "perch",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -137,7 +137,7 @@
       "id": "nous",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -151,7 +151,7 @@
       "id": "kenari",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -164,7 +164,7 @@
       "id": "numes",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -176,7 +176,7 @@
       "id": "goedel",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -189,7 +189,7 @@
       "id": "fikra",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -204,7 +204,7 @@
       "id": "openference",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -217,7 +217,7 @@
       "id": "darus",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -230,7 +230,7 @@
       "id": "aperture-ai",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -243,7 +243,7 @@
       "id": "reflection-beam",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -254,7 +254,7 @@
       "id": "millionseek",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -267,7 +267,7 @@
       "id": "freepi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -280,7 +280,7 @@
       "id": "omi",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -351,7 +351,7 @@
       "id": "copilot",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -418,7 +418,7 @@
       "id": "exaone",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -443,7 +443,7 @@
       "id": "inferall",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -468,7 +468,7 @@
       "id": "anyapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -493,7 +493,7 @@
       "id": "orcarouter",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text"
       ],
@@ -518,7 +518,7 @@
       "id": "cloudflare",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text",
         "image"
@@ -531,7 +531,7 @@
       "id": "gemini",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.007692307692307693,
+      "weight": 0.008333333333333333,
       "modalities": [
         "text",
         "image"
