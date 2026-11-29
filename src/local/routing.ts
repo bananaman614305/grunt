@@ -588,13 +588,19 @@ export class StickyRouter {
         }
         if (!eligible.length) {
           if (unknown.length && this.availability.hasPending()) {
-            coldProbeEnds ??= Date.now() + (this.options.coldProbeBudgetMs ?? COLD_POOL_PROBE_BUDGET_MS);
+            const probeBudgetMs = this.options.coldProbeBudgetMs ?? COLD_POOL_PROBE_BUDGET_MS;
+            coldProbeEnds ??= Date.now() + probeBudgetMs;
             const left = coldProbeEnds - Date.now();
             if (left > 0) {
               observeRequestPhase('checking_routes');
               await this.availability.changed(signal, left);
               continue;
             }
+            // Pending admission probes did not finish within this draw's budget;
+            // report a short transient wait instead of terminal global exhaustion.
+            transient = true;
+            const probeWait = Math.max(1, Math.min(TRANSIENT_RETRY_WINDOW_SECONDS, Math.ceil(probeBudgetMs / 1000)));
+            pendingWait = pendingWait === undefined ? probeWait : Math.min(pendingWait, probeWait);
           }
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
           const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model) && !this.options.unrouted?.has(source.id) && (!toolsRequired || toolCapable(source)) && this.imageListed(source.id));
@@ -742,6 +748,9 @@ export class StickyRouter {
           signal.throwIfAborted();
           if (!canReplay(failure)) throw failure;
           task.switched = true;
+          yieldedMetadata = false;
+          idleWaitEnds = undefined;
+          coldProbeEnds = undefined;
         } finally { release(); unreserve(); endSwitch(); }
       }
     } finally {
