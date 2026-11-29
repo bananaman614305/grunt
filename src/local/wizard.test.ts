@@ -1,4 +1,3 @@
-import { realpathSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, rm, symlink, writeFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -70,10 +69,9 @@ it('configures Pi in a group-writable agent directory and names the cause when i
 
 it('reuses an already-connected embedded signup session without starting a browser ceremony', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
-  const canonicalDir = realpathSync(consentDir);
-  const ensureSession = vi.fn(async options => {
-    expect(options.profileDir).toBe(join(canonicalDir, 'browser-profile'));
-    expect(options.sessionPath).toBe(join(canonicalDir, 'signup-session.json'));
+  const ensureSession = vi.fn(async (options: Record<string, unknown>) => {
+    expect(options).not.toHaveProperty('profileDir');
+    expect(options.sessionPath).toBe(join(consentDir, 'signup-session.json'));
     return {
       status: 'already_connected' as const,
       session: {
@@ -87,22 +85,19 @@ it('reuses an already-connected embedded signup session without starting a brows
       browserLocation: { kind: 'none' as const }
     };
   });
-  const readSession = vi.fn(async () => ({
-    apiBaseUrl: 'https://trusty-squire-api.fly.dev',
-    accountId: 'acct_existing',
-    agentSessionToken: 'tok_existing',
-    machineToken: 'mach_existing',
-    savedAt: new Date().toISOString()
-  }));
-  const state = await connectSquire({ directory: consentDir, embeddedRuntime: { ensureSession, readSession } });
+  const state = await connectSquire({ directory: consentDir, embeddedRuntime: { ensureSession } });
   expect(state).toBe('existing');
   expect(ensureSession).toHaveBeenCalledOnce();
 });
-it('stops before interactive embedded sign-in when GRUNT_SETUP_NO_HUMAN=1 and no session exists', async () => {
+it('stops before interactive embedded sign-in when GRUNT_SETUP_NO_HUMAN=1 and no session is live', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
-  const ensureSession = vi.fn();
+  // With no live session the kit starts a sign-in, which first issues a machine token.
+  const ensureSession = vi.fn(async (_options: unknown, runtime?: { issueMachineToken?: () => Promise<unknown> }) => {
+    await runtime!.issueMachineToken!();
+    throw new Error('unreachable');
+  });
   await expect(connectSquire({ directory: consentDir, embeddedRuntime: { ensureSession } })).rejects.toThrow('needs human verification');
-  expect(ensureSession).not.toHaveBeenCalled();
+  expect(ensureSession).toHaveBeenCalledOnce();
 });
 it('checks the user service manager without looking for npm or tar', async () => {
   const run = vi.fn(async (_binary: string) => { throw new Error('missing'); });
@@ -114,12 +109,11 @@ it('allows service onboarding before a coding harness such as Pi is installed', 
   await expect(preflight(run)).resolves.toBeUndefined();
   expect(run.mock.calls.map(([binary]) => binary)).not.toContain('pi');
 });
-it('runs embedded Google sign-in in-process using Grunt isolated paths when not yet connected', async () => {
+it('runs the broker Google sign-in when not yet connected', async () => {
   const seenOpen: unknown[] = [];
-  const canonicalDir = realpathSync(consentDir);
-  const ensureSession = vi.fn(async options => {
-    expect(options.profileDir).toBe(join(canonicalDir, 'browser-profile'));
-    expect(options.sessionPath).toBe(join(canonicalDir, 'signup-session.json'));
+  const ensureSession = vi.fn(async (options: { sessionPath?: string; onSignInOpen?: (info: unknown) => Promise<void> | void }) => {
+    expect(options).not.toHaveProperty('profileDir');
+    expect(options.sessionPath).toBe(join(consentDir, 'signup-session.json'));
     await options.onSignInOpen?.({
       confirmUrl: 'https://trusty-squire.example/confirm',
       setupCode: 'ABCD-1234',

@@ -37,3 +37,15 @@ it('uses current official device consent, Squire GitHub flow and private native 
   expect(await readFreePiToken(directory)).toBe('synthetic-token'); expect((await stat(join(directory, 'freepi', 'credentials.json'))).mode & 0o777).toBe(0o600);
   const count = f.squire.signup.mock.calls.length; await setupFreePi(f); expect(f.squire.signup.mock.calls).toHaveLength(count);
 });
+it('keeps the token when GitHub approved the device but the drive ended unsure', async () => {
+  const f = fixture(); f.squire.signup.mockRejectedValueOnce(new Error('browser recovery limit reached'));
+  await setupFreePi(f);
+  expect(await readFreePiToken(directory)).toBe('synthetic-token');
+});
+it('reports the drive failure at once when the device is still pending', async () => {
+  const f = fixture(); f.squire.signup.mockRejectedValueOnce(new Error('browser recovery limit reached'));
+  const base = f.fetcher.getMockImplementation()!;
+  f.fetcher.mockImplementation(async (url, init) => new URL(String(url)).pathname === '/auth/token' ? Response.json({ status: 'pending' }) : base(url, init));
+  await expect(setupFreePi(f)).rejects.toThrow('browser recovery limit reached');
+  expect(f.fetcher.mock.calls.filter(([url]) => new URL(String(url)).pathname === '/auth/token')).toHaveLength(1);
+});

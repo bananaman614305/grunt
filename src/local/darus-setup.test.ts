@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -51,7 +51,7 @@ it('refuses a key scoped to unrelated hosts and cannot silently replace it', asy
   const squire = browser([{ ...credential(), allowed_hosts: [DARUS_HOST, 'example.test'] }]);
   await expect(setupDarus({ directory, squire, notify, background: false })).rejects.toThrow('unambiguous');
   expect(squire.credentials.grant).not.toHaveBeenCalled();
-  expect(squire.signup).toHaveBeenCalledWith('darus', `https://${DARUS_HOST}/`, expect.stringContaining('Simpan Saldo'));
+  expect(squire.signup).toHaveBeenCalledWith('darus', `https://${DARUS_HOST}/masuk`, expect.stringContaining('Simpan Saldo'));
 });
 it('does not persist or activate a grant when Protect Balance is off', async () => {
   await recordDataSharingConsent(directory, ['darus']);
@@ -71,11 +71,19 @@ it('reaches guarded Darus setup through the real default onboarding task map', a
   expect(connect).toHaveBeenCalledTimes(1);
   expect((await stat(join(directory, 'darus.json'))).mode & 0o777).toBe(0o600);
 });
-it('supplies the Grunt profile email to the email-only registration form', async () => {
+it('asks for the account key without contradicting a single unnamed key', async () => {
   await recordDataSharingConsent(directory, ['darus']);
-  await mkdir(join(directory, 'browser-profile', 'Default'), { recursive: true });
-  await writeFile(join(directory, 'browser-profile', 'Default', 'Preferences'), JSON.stringify({ account_info: [{ email: 'person@example.com' }] }));
   const squire = browser([]);
   await expect(setupDarus({ directory, squire, notify, background: false })).rejects.toThrow('unambiguous');
-  expect(squire.signup).toHaveBeenCalledWith('darus', `https://${DARUS_HOST}/`, expect.any(String), { email: 'person@example.com' });
+  const [service, url, goal, ...rest] = squire.signup.mock.calls[0] as unknown as [string, string, string, ...unknown[]];
+  expect([service, url, rest]).toEqual(['darus', `https://${DARUS_HOST}/masuk`, []]);
+  expect(goal).toContain("reuse the key the account already has, and create one only if it has none");
+  // An account registered earlier has a password nobody kept: recover it by the site's email reset.
+  expect(goal).toContain("first sign in by resetting that account's password through the site's own email reset ('Lupa password?' on /masuk), never by registering it again. Only if the reset finds no account for this email, create one ordinary free account.");
+  // Darus shows one masked account key: no naming step, and revealing it to capture is allowed.
+  expect(goal).not.toMatch(/key named|Never show/);
+  // Grunt verifies the free tier over Darus's API, so the drive is not sent to check it.
+  expect(goal).not.toContain('minBalance');
+  const { bundledRegistry } = await import('../registry.js');
+  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'darus')?.hints).not.toMatch(/key named/);
 });

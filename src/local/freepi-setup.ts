@@ -30,14 +30,17 @@ export async function setupFreePi({ directory, squire, signal: caller, backgroun
   // The saved provider-specific approval is required before accepting consent v4.
   await post('/auth/consent', { session_id: device.session_id, consent_version: FREEPI_CONSENT_VERSION, readFreePiJson });
   const deadline = Date.now() + device.expires_in * 1000;
-  await squire.signup('freepi', device.verification_uri,
-    `Complete the official Free-Pi GitHub device sign-in for this user's existing GitHub identity. Enter the current device code ${device.user_code}. Confirm the visible app is Free-Pi and asks only for read-only email scope. Use normal Squire OAuth controls and any required human approval. Do not create duplicate accounts, add cards, buy/earn credits, enable subscriptions, referrals or rewards, or change account settings. Free-Pi trace-sale terms have been separately approved by this user. Stop if different permissions or payment are requested. Do not expose a token or device authorization URL outside this private sign-in flow.`, { user_code: device.user_code, device_code: device.user_code });
+  // The drive can approve the device on GitHub and still end unsure on the success
+  // page, so Free-Pi's own token answer decides; a failed drive only stops a pending poll.
+  const signupError = await squire.signup('freepi', device.verification_uri,
+    `Complete the official Free-Pi GitHub device sign-in for this user's existing GitHub identity. Enter the current device code ${device.user_code}. Confirm the visible app is Free-Pi and asks only for read-only email scope. Use normal Squire OAuth controls and any required human approval. Do not create duplicate accounts, add cards, buy/earn credits, enable subscriptions, referrals or rewards, or change account settings. Free-Pi trace-sale terms have been separately approved by this user. Stop if different permissions or payment are requested. Do not expose a token or device authorization URL outside this private sign-in flow.`, { user_code: device.user_code, device_code: device.user_code }).then(() => undefined, (error: unknown) => error);
   let token: string | undefined, interval = device.interval;
   while (Date.now() < deadline) {
     signal.throwIfAborted();
     const result = await post('/auth/token', { session_id: device.session_id });
     if (typeof result.token === 'string' && result.token) { token = result.token; break; }
     if (result.status !== 'pending') throw new Error('Free-Pi device sign-in was not approved');
+    if (signupError !== undefined) throw signupError;
     if (result.retry_after !== undefined) {
       if (typeof result.retry_after !== 'number' || result.retry_after <= 0 || result.retry_after > 120) throw new Error('Invalid Free-Pi poll delay');
       interval = Math.max(interval, result.retry_after);
