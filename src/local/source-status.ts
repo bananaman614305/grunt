@@ -698,12 +698,22 @@ export class SourceStatus {
     if (activeRequests > 0 && this.lastTransientAt > 0 && now - this.lastTransientAt <= 30000 && errorCount > 0) {
       return { state: 'transient_error', detail: 'Recovering from a temporary provider error.', ...base };
     }
+    const mixedSummary = exhaustedCount > 0
+      ? (() => {
+        const reset = earliestResetAt ? `; earliest reset in ${formatResetCountdown((earliestResetAt - now) / 1000)}` : '';
+        const availableCount = unknownCount + connectingCount;
+        const available = readyCount
+          ? `${readyCount} route${readyCount === 1 ? '' : 's'} ready`
+          : `${availableCount} route${availableCount === 1 ? '' : 's'} available`;
+        return `${available}; ${exhaustedCount} route${exhaustedCount === 1 ? '' : 's'} exhausted${reset}`;
+      })()
+      : undefined;
     if (activeRequests > 0) {
-      return { state: 'working', detail: `Routing ${activeRequests} active request${activeRequests === 1 ? '' : 's'}.`, ...base };
+      const detail = `Routing ${activeRequests} active request${activeRequests === 1 ? '' : 's'}${mixedSummary ? `; ${mixedSummary}` : ''}.`;
+      return { state: 'working', detail, ...base };
     }
-    if (exhaustedCount > 0) {
-      const reset = earliestResetAt ? `; earliest reset in ${formatResetCountdown((earliestResetAt - now) / 1000)}` : '';
-      return { state: 'provider_exhausted', detail: `${exhaustedCount} route${exhaustedCount === 1 ? '' : 's'} exhausted${reset}; ${readyCount || unknownCount} other route${(readyCount || unknownCount) === 1 ? '' : 's'} available.`, ...base };
+    if (mixedSummary) {
+      return { state: 'idle', detail: `${mixedSummary}.`, ...base };
     }
     return { state: 'idle', detail: readyCount ? `${readyCount} route${readyCount === 1 ? '' : 's'} ready.` : 'Idle; routes ready for requests.', ...base };
   }

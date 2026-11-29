@@ -293,7 +293,9 @@ describe('UI snapshot aggregation and 3-tier remaining usage', () => {
     const now = 1795830000000;
     const snap = await collectUiSnapshot({ daemonPort: 8788, window: '24h', fetcher: mockDaemonFetcher(now), now: () => now });
     expect(snap.daemonReachable).toBe(true);
-    expect(snap.poolState).toBe('provider_exhausted');
+    expect(snap.poolState).toBe('working');
+    expect(snap.poolReason).toContain('1 active request across 2 routable providers');
+    expect(snap.poolReason).toContain('1 route hit quota limits');
     expect(snap.totals.input).toBe(182000);
     expect(snap.totals.output).toBe(41000);
     expect(snap.totals.reasoning).toBe(11000);
@@ -315,6 +317,75 @@ describe('UI snapshot aggregation and 3-tier remaining usage', () => {
 
     expect(snap.earliestResetRoute).toBe('MillionSeek');
     expect(snap.earliestResetAt).toBe(now + 3600000);
+  });
+
+  it('derives idle rather than provider_exhausted when routable routes remain and keeps legacy provider_exhausted parsing', async () => {
+    const now = 1795830000000;
+    const idleSnap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      fetcher: mockDaemonFetcher(now, {
+        status: {
+          version: 1,
+          updatedAt: now,
+          activeRequests: 0,
+          sources: [
+            { id: 'goedel', state: 'ready', active: 0, routable: true },
+            { id: 'millionseek', state: 'limited', active: 0, routable: false, retryAt: now + 3600000, errorCode: 'quota' }
+          ]
+        },
+        observe: {
+          version: 1,
+          observedAt: now,
+          daemon: { version: '0.10.25', uptimeMs: 120000, readiness: 'ready', config: { host: '127.0.0.1', port: 8788 } },
+          diagnostics: { historyAvailable: true, health: { enabled: true, available: true, queued: 0, droppedEvents: 0 }, losses: null },
+          inFlight: [],
+          completed: [],
+          routes: []
+        }
+      }),
+      now: () => now
+    });
+    expect(idleSnap.poolState).toBe('idle');
+    expect(idleSnap.poolReason).toBe('1 routable provider ready; 1 route hit quota limits');
+
+    const legacySnap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      fetcher: mockDaemonFetcher(now, {
+        status: {
+          version: 1,
+          updatedAt: now,
+          activeRequests: 0,
+          poolState: 'provider_exhausted',
+          pool: {
+            state: 'provider_exhausted',
+            detail: '1 route exhausted; 1 other route available.',
+            earliestResetAt: now + 3600000,
+            exhaustedCount: 1,
+            readyCount: 1,
+            unconfiguredCount: 0,
+            errorCount: 0
+          },
+          sources: [
+            { id: 'goedel', state: 'ready', active: 0, routable: true },
+            { id: 'millionseek', state: 'limited', active: 0, routable: false, retryAt: now + 3600000, errorCode: 'quota' }
+          ]
+        },
+        observe: {
+          version: 1,
+          observedAt: now,
+          daemon: { version: '0.10.25', uptimeMs: 120000, readiness: 'ready', config: { host: '127.0.0.1', port: 8788 } },
+          diagnostics: { historyAvailable: true, health: { enabled: true, available: true, queued: 0, droppedEvents: 0 }, losses: null },
+          inFlight: [],
+          completed: [],
+          routes: []
+        }
+      }),
+      now: () => now
+    });
+    expect(legacySnap.poolState).toBe('provider_exhausted');
+    expect(legacySnap.poolReason).toBe('1 route exhausted; 1 other route available.');
   });
 
   it('keeps daily policy estimates independent of display window and falls back to unknown when coverage is incomplete', async () => {

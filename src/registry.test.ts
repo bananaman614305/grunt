@@ -466,7 +466,13 @@ it('leaves ended offers out of the published registry and the packaged copy', as
   expect(published.adapters).toHaveLength(registry.adapters.length - 1);
   // The site workflow publishes registry.json through the same filter.
   const path = await directory();
-  await writeFile(join(path, 'in.json'), JSON.stringify({ ...registry, adapters: registry.adapters.map(adapter => adapter.id === 'zro' ? { ...adapter, expires: '2020-01-01' } : adapter) }));
+  await writeFile(join(path, 'in.json'), JSON.stringify({
+    ...registry,
+    adapters: registry.adapters.map(adapter =>
+      adapter.id === 'zro' ? { ...adapter, expires: '2020-01-01' }
+        : adapter.id === 'tokenharbor' ? { ...adapter, expires: '2099-12-31' }
+          : adapter)
+  }));
   const { execFileSync } = await import('node:child_process');
   execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', join(path, 'in.json'), '--publish', join(path, 'out.json')]);
   const written = JSON.parse(await readFile(join(path, 'out.json'), 'utf8')) as { adapters: Adapter[] };
