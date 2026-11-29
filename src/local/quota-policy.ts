@@ -85,6 +85,18 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
     documentation: 'https://build.nvidia.com/deepseek-ai/deepseek-v4.1-flash/build' },
   freebuff: { refill: 'disabled', detail: 'Routing is disabled.', documentation: 'https://www.freebuff.com/' },
   apinex: { refill: 'disabled', detail: 'The recurring free offer was retired from Grunt routing.', documentation: 'https://apinex.ai/' },
+  exaone: { refill: 'provider-reported',
+    detail: 'EXAONE enforces per-second, per-minute, and per-day request limits reported via x-{window}-rate-limit and x-{window}-rate-limit-remaining headers, with optional retry-after headers on HTTP 429. Opting into training-data analysis raises the daily allowance but is not required.',
+    documentation: 'https://docs.exaone.ai/en/docs/rate-limits' },
+  inferall: { refill: 'daily', limits: [{ amount: 25, unit: 'requests', period: 'day', scope: 'account' }],
+    detail: 'Free accounts receive 25 daily free trial calls across zero-priced open models with no card required, reported via x-inferall-trial-status and x-inferall-trial-usage headers. Exact reset time is unpublished.',
+    documentation: 'https://inferall.ai/docs' },
+  anyapi: { refill: 'daily', limits: [{ amount: 100000, unit: 'tokens', period: 'day', scope: 'account' }],
+    detail: 'The Free plan ($0/mo, no card required) includes 100K ANY Tokens per day across :free models with limited API calls. Exact reset time and per-minute caps are unpublished.',
+    documentation: 'https://anyapi.ai/pricing' },
+  orcarouter: { refill: 'provider-reported',
+    detail: 'Models ending in -free are priced at $0 in /v1/models and never bill a wallet, subject to free-tier rate limits and GitHub-verified account access. Per-model free capacity limits return HTTP 429 with Retry-After.',
+    documentation: 'https://docs.orcarouter.ai/routing/free-models' },
 };
 
 export function providerQuotaPolicy(id: string): QuotaPolicy | undefined {

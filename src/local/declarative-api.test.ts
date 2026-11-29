@@ -14,8 +14,10 @@ import {
   declarativeSquireStore,
   declarativeTransport,
   isCatalogOfferZeroPrice,
+  isDeclarativeAllowedHost,
   isPublicResolvedAddress,
   isUsageZeroCost,
+  matchesDeclarativeModel,
   setupDeclarativeApi
 } from './declarative-api.js';
 import { setupFallbacks } from './fallback-setup.js';
@@ -666,4 +668,85 @@ it.each(['expires', 'inactive', 'mutated'] as const)('rechecks registry entry an
   await expect(pendingCompletion).rejects.toMatchObject({ code: 'refused', message: expect.stringContaining('expired or changed before connection') });
   expect(completionHttps).not.toHaveBeenCalled();
   await completionSource.close();
+});
+
+it('handles null tool_calls, header-attested bare upstream model IDs, and multi-subdomain Squire allowed_hosts', async () => {
+  // 1) Multi-subdomain Squire allowed_hosts matching + public suffix / foreign host rejection.
+  for (const host of ['api.exaone.ai', 'id.exaone.ai', 'docs.exaone.ai', '*.exaone.ai']) {
+    expect(isDeclarativeAllowedHost(host, 'api.exaone.ai', 'id.exaone.ai')).toBe(true);
+  }
+  for (const host of ['api.anyapi.ai', 'dash.anyapi.ai', '*.anyapi.ai']) {
+    expect(isDeclarativeAllowedHost(host, 'api.anyapi.ai', 'dash.anyapi.ai')).toBe(true);
+  }
+  for (const host of ['api.orcarouter.ai', 'www.orcarouter.ai', '*.orcarouter.ai']) {
+    expect(isDeclarativeAllowedHost(host, 'api.orcarouter.ai', 'www.orcarouter.ai')).toBe(true);
+  }
+  expect(isDeclarativeAllowedHost('evil.example', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
+  expect(isDeclarativeAllowedHost('*.ai', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
+  expect(isDeclarativeAllowedHost('*.co.uk', 'api.co.uk', 'www.co.uk')).toBe(false);
+  expect(isDeclarativeAllowedHost('evil.example', 'api.promo.example', 'promo.example')).toBe(false);
+
+  // 2) Model matching accepts bare upstream ID only with exact zero-fallback x-orca-route attestation.
+  expect(matchesDeclarativeModel('hy4-preview', 'tencent/hy4-preview-free', new Headers({ 'x-orca-route': 'model=tencent/hy4-preview-free; fallback=0' }))).toBe(true);
+  expect(matchesDeclarativeModel('hy4-preview', 'tencent/hy4-preview-free')).toBe(false);
+  expect(matchesDeclarativeModel('hy4-preview', 'tencent/hy4-preview-free', new Headers({ 'x-orca-route': 'model=tencent/hy4-preview-free; fallback=1' }))).toBe(false);
+  expect(matchesDeclarativeModel('paid-model', 'tencent/hy4-preview-free', new Headers({ 'x-orca-route': 'model=tencent/hy4-preview-free; fallback=0' }))).toBe(false);
+  expect(matchesDeclarativeModel('tencent/hy4-preview', 'tencent/hy4-preview-free', new Headers({ 'x-orca-route': 'model=tencent/hy4-preview; fallback=0' }))).toBe(false);
+
+  // 3) Non-streaming completion with `tool_calls: null` (EXAONE wire format) + attested bare model ID.
+  const exaoneLike = promoAdapter({
+    id: 'exaone-like',
+    model: 'tencent/hy4-preview-free',
+    signup: 'https://www.promo.example/register',
+    declarative: { ...promoAdapter().declarative, zeroPriceCheck: 'none', stream: false }
+  });
+  await approve(exaoneLike);
+  const { fetcher } = await startSyntheticServer((_req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('x-orca-route', 'model=tencent/hy4-preview-free; fallback=0');
+    res.end(JSON.stringify({
+      model: 'hy4-preview',
+      choices: [{ finish_reason: 'stop', message: { content: 'OK', tool_calls: null, refusal: null } }],
+      usage: { prompt_tokens: 10, completion_tokens: 2 }
+    }));
+  });
+  const source = new DeclarativeApi(exaoneLike.id, {
+    directory,
+    adapter: () => exaoneLike,
+    fetcher,
+    now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-key' })
+  });
+  const reply = await source.complete(sampleRequest(exaoneLike.id), AbortSignal.timeout(3000));
+  expect(reply).toMatchObject({ text: 'OK', servedModel: 'tencent/hy4-preview-free', free: true });
+
+  // 4) setupDeclarativeApi accepts multi-subdomain allowed_hosts and auth_strategy: null from Squire.
+  const squire = {
+    call: vi.fn(async () => ({
+      credentials: [{
+        service: exaoneLike.id,
+        label: DECLARATIVE_STORE_LABEL,
+        reference: 'vault://exaone-like-1',
+        allowed_hosts: [PROMO_HOST, 'www.promo.example', '*.promo.example'],
+        field_names: ['value'],
+        auth_strategy: null
+      }]
+    })),
+    credentials: {
+      list: vi.fn(async () => []),
+      grant: vi.fn(async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-subdomain-token' }))
+    },
+    runs: { start: vi.fn(), get: vi.fn() }
+  };
+  const notifications: string[] = [];
+  await setupDeclarativeApi(exaoneLike, {
+    directory,
+    squire: squire as never,
+    notify: line => notifications.push(line),
+    background: false,
+    fetcher,
+    now: () => NOW
+  });
+  expect(notifications).toContain('exaone-like: declarative free route connected');
+  await source.close();
 });
