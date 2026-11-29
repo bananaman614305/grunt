@@ -250,7 +250,7 @@ export async function readPromotionalStream(response: Response, model: string | 
           flushText(delta.content);
         }
       }
-      if (delta.tool_calls !== undefined) {
+      if (delta.tool_calls !== undefined && delta.tool_calls !== null) {
         if (finished || !Array.isArray(delta.tool_calls)) throw invalid('response_tools', 'Invalid tool fragments');
         for (const fragment of delta.tool_calls) {
           const part = object(fragment), fn = object(part.function), index = count(part.index);

@@ -278,6 +278,53 @@ function sameDeclarativeEntry(a: DeclarativeAdapter, b: DeclarativeAdapter): boo
   return isDeepStrictEqual(declarativeFingerprint(a), declarativeFingerprint(b));
 }
 
+export function matchesDeclarativeModel(returned: unknown, expected: string, headers?: Headers): boolean {
+  if (typeof returned !== 'string' || !returned) return false;
+  if (returned === expected) return true;
+  // Gateways like OrcaRouter echo the upstream vendor's bare model ID in JSON
+  // while attesting the exact routed free model with zero fallback via header.
+  const routeHeader = headers?.get('x-orca-route');
+  if (routeHeader) {
+    const parts = routeHeader.split(';').map(part => part.trim());
+    const routed = parts.find(part => part.startsWith('model='))?.slice('model='.length);
+    const fallback = parts.find(part => part.startsWith('fallback='))?.slice('fallback='.length);
+    if (routed === expected && fallback === '0') {
+      const bare = expected.replace(/^[^/]+\//, '').replace(/(?::free|-free)$/i, '');
+      if (bare && returned === bare) return true;
+    }
+  }
+  return false;
+}
+
+// Exact extra Squire vault allowed_hosts verified during live provider trials
+// when a provider's signup host is a subdomain (not the apex) or key creation
+// occurs on a second verified provider host. Never infer shared parent domains.
+const VERIFIED_DECLARATIVE_VAULT_HOSTS: Readonly<Record<string, {
+  apiHost: string;
+  signupHost: string;
+  extra: readonly string[];
+}>> = {
+  anyapi: { apiHost: 'api.anyapi.ai', signupHost: 'dash.anyapi.ai', extra: ['*.anyapi.ai'] },
+  exaone: { apiHost: 'api.exaone.ai', signupHost: 'id.exaone.ai', extra: ['docs.exaone.ai', '*.exaone.ai'] },
+  orcarouter: { apiHost: 'api.orcarouter.ai', signupHost: 'www.orcarouter.ai', extra: ['*.orcarouter.ai'] }
+};
+
+export function isDeclarativeAllowedHost(adapterId: string, host: string, apiHost: string, signupHost: string): boolean {
+  const normalized = host.toLowerCase();
+  const normalizedApi = apiHost.toLowerCase();
+  const normalizedSignup = signupHost.toLowerCase();
+  if (normalized === normalizedApi || normalized === normalizedSignup || normalized === `*.${normalizedSignup}`) {
+    return true;
+  }
+  const verified = Object.hasOwn(VERIFIED_DECLARATIVE_VAULT_HOSTS, adapterId)
+    ? VERIFIED_DECLARATIVE_VAULT_HOSTS[adapterId]
+    : undefined;
+  return !!verified
+    && verified.apiHost === normalizedApi
+    && verified.signupHost === normalizedSignup
+    && verified.extra.includes(normalized);
+}
+
 export function declarativeSquireStore(adapter: DeclarativeAdapter) {
   const origin = safePublicHttpsOrigin(adapter.declarative.baseUrl);
   if (!origin) return undefined;
@@ -524,6 +571,7 @@ export class DeclarativeApi implements Source {
       if (current.declarative.stream) {
         const result = await readPromotionalStream(response, current.model, signal, {
           ...(progress ? { progress } : {}),
+          verifyModel: value => matchesDeclarativeModel(value, current.model, response.headers),
           failure: reason => { completionFailure = reason; },
           cleanup: () => {
             recordTransport({
@@ -548,7 +596,7 @@ export class DeclarativeApi implements Source {
       }
 
       const body = await readBoundedJson(response, signal, COMPLETION_MAX_BYTES);
-      if (body.model !== current.model) {
+      if (!matchesDeclarativeModel(body.model, current.model, response.headers)) {
         throw new SourceError('upstream', `${this.id} returned unexpected model`);
       }
       const usage = object(body.usage);
@@ -561,7 +609,7 @@ export class DeclarativeApi implements Source {
       if (lengthLimited(choice.finish_reason)) {
         return truncatedCompletion(message.content, usage, choice.finish_reason, { servedModel: current.model, free: true });
       }
-      const calls = message.tool_calls;
+      const calls = message.tool_calls ?? undefined;
       if (calls !== undefined && !validCalls(calls) || typeof message.content !== 'string' && !(validCalls(calls) && calls.length)) {
         throw new Error('Invalid completion');
       }
@@ -614,7 +662,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   if (!store) throw new Error(`${adapter.id} has an invalid API endpoint`);
   const apiHost = store.api_hosts[0]!;
   const signupHost = new URL(adapter.signup).hostname;
-  const allowedHost = (host: string) => host === apiHost || host === signupHost || host === `*.${signupHost}`;
+  const allowedHost = (host: string) => isDeclarativeAllowedHost(adapter.id, host, apiHost, signupHost);
   const probeSource = (loadGrant?: () => Promise<FreeApiGrant>) => new DeclarativeApi(adapter.id, {
     directory,
     adapter: () => adapter,
@@ -639,13 +687,13 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     }
     const result = await squire.call('list_credentials', { service: adapter.id, fields: 'summary' });
     if (!Array.isArray(result.credentials)) throw new Error(`${adapter.id} vault lookup incomplete`);
-    return (result.credentials as { service?: string; label?: string; reference?: string; allowed_hosts?: string[]; field_names?: string[]; auth_strategy?: string }[])
+    return (result.credentials as { service?: string; label?: string; reference?: string; allowed_hosts?: string[]; field_names?: string[]; auth_strategy?: string | null }[])
       .filter(item => item?.service === adapter.id
         && item.label === store.label
         && item.reference?.startsWith('vault://')
         && item.allowed_hosts?.includes(apiHost)
         && item.allowed_hosts.every(allowedHost)
-        && (item.auth_strategy === undefined || item.auth_strategy === 'api_key')
+        && (item.auth_strategy === undefined || item.auth_strategy === null || item.auth_strategy === 'api_key')
         && item.field_names?.length === 1
         && /^(?:value|api_?key|token|key)$/i.test(item.field_names[0]!));
   };

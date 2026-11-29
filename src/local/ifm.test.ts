@@ -197,9 +197,9 @@ it('refuses images and hosted tools before any request', async () => {
 
 it('is a local opt-in at the same low weight as the other opt-ins, outside the bundled registry, and states what is unverified', () => {
   const entry = localOptInAdapters.find(adapter => adapter.id === 'ifm')!;
-  expect(entry.weight).toBe(0.01);
+  expect(entry.weight).toBe(0.005);
   for (const other of localOptInAdapters) expect(other.weight).toBe(entry.weight);
-  expect(entry.weight).toBeLessThanOrEqual(Math.min(...bundledRegistry.adapters.map(adapter => adapter.weight)));
+  expect(entry.weight).toBeLessThan(Math.min(...bundledRegistry.adapters.map(adapter => adapter.weight)));
   expect(bundledRegistry.adapters.some(adapter => adapter.id === 'ifm')).toBe(false);
   const policy = DATA_SHARING_POLICIES.find(item => item.provider === 'ifm')!;
   expect(policy.approval).toBe('material');
