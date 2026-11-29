@@ -14,6 +14,7 @@ import { migrateManagedPiWorkingContext } from './harnesses.js';
 import { migrateAutomaticPool } from './automatic-pool.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
 import { hasOwnerMode } from './private-file.js';
+import { runningRuntimeVersion } from './runtime-version.js';
 import { startWindowsService, stopWindowsService, windowsService, writeWindowsLauncher } from './windows-service.js';
 
 const execute = promisify(execFile);
@@ -195,7 +196,7 @@ async function status(fetcher: typeof fetch, selected: number, signal: AbortSign
 }
 
 /** Refresh the managed backend without rerunning signup. */
-export async function updateRuntime(options: UpdateOptions = {}): Promise<{ version: string; port: number; backup: string; active: boolean }> {
+export async function updateRuntime(options: UpdateOptions = {}): Promise<{ version: string; port: number; backup?: string; active: boolean }> {
   options.signal?.throwIfAborted();
   const env = options.env ?? process.env, platform = options.platform ?? process.platform;
   if (!['linux', 'darwin', 'win32'].includes(platform)) throw failed('Grunt update requires Linux with systemd, macOS with launchd, or Windows with Task Scheduler');
@@ -236,6 +237,10 @@ export async function updateRuntime(options: UpdateOptions = {}): Promise<{ vers
     notify('Fetching the latest Grunt release from npm');
     const download = await latest(fetcher, AbortSignal.any([signal, AbortSignal.timeout(60000)]));
     signal.throwIfAborted();
+    if (service.active && !service.migration && await runningRuntimeVersion(service.port, signal, fetcher) === download.version) {
+      await migratePi(service.port);
+      return { version: download.version, port: service.port, active: true };
+    }
     temporary = await mkdtemp(join(directory, '.update-'));
     const archive = join(temporary, 'release.tgz'), unpacked = join(temporary, 'unpacked');
     await writeFile(archive, download.archive, { flag: 'wx', mode: 0o600 }); await mkdir(unpacked, { mode: 0o700 });

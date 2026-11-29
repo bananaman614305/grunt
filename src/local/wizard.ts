@@ -29,7 +29,7 @@ import { setupFailureReason, signupOperatorUnavailable } from './setup-failure.j
 import { assertProviderNotRefused, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
 import { fetchStatus } from './dashboard.js';
 import { postHogKey, queueSetupCompleted } from './telemetry.js';
-import { installedRuntimeVersion } from './runtime-version.js';
+import { installedRuntimeVersion, runningRuntimeVersion } from './runtime-version.js';
 import { select, isCancel } from '@clack/prompts';
 import { serviceEnvironment } from './service-environment.js';
 import { registerWindowsService, removeWindowsService, startWindowsService, stopWindowsService, taskScheduler, windowsService, writeWindowsLauncher } from './windows-service.js';
@@ -113,6 +113,12 @@ export async function installedSources(directory = installedConfigRoot(), regist
 }
 class ServiceRecoveryError extends Error {}
 
+async function runtimeVersionChanged(port: string, signal?: AbortSignal) {
+  const incoming = installedRuntimeVersion();
+  const running = await runningRuntimeVersion(Number(port), signal);
+  return incoming !== undefined && running !== undefined && incoming !== running;
+}
+
 export async function installService(adapters?: string[], options: { signal?: AbortSignal; registry?: Registry } = {}) {
   const windows = process.platform === 'win32';
   const cancellation = windows ? new AbortController() : undefined;
@@ -167,6 +173,10 @@ export async function installService(adapters?: string[], options: { signal?: Ab
     await rename(next, runtime);
     replaced = true;
   };
+  const copyRuntime = async () => {
+    await stage(() => mkdir(next, { mode: 0o700 }));
+    await stage(() => copyDaemon(dist, next, signal));
+  };
   async function activateWindowsRuntime() {
     // Let a scheduler command settle before checking cancellation. Recovery
     // uses the same bounded commands even after the setup signal is aborted.
@@ -177,8 +187,13 @@ export async function installService(adapters?: string[], options: { signal?: Ab
     const effective = existing?.environment ?? env;
     const port = effective.GRUNT_PORT;
     if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Could not determine the installed Grunt port safely');
-    await stage(() => writeWindowsLauncher(next, effective));
     const sources = effective.GRUNT_SOURCES;
+    if (existing?.state === 4 && !await stage(() => runtimeVersionChanged(port, signal))) {
+      if (sources) await stage(() => writeAutomaticPool(directory, [...new Set(sources.split(','))], selected, effectiveRegistry));
+      return port;
+    }
+    await copyRuntime();
+    await stage(() => writeWindowsLauncher(next, effective));
     const pool = join(directory, AUTOMATIC_POOL_FILE), previousPool = join(temporary, 'previous-pool');
     if (sources) await stage(() => writeAutomaticPool(temporary, [...new Set(sources.split(','))], selected, effectiveRegistry));
     let stopping = false, registering = false, starting = false, savedPool = false, replacedPool = false;
@@ -216,12 +231,10 @@ export async function installService(adapters?: string[], options: { signal?: Ab
   }
   if (windows) { process.on('SIGINT', cancel); process.on('SIGTERM', cancel); }
   try {
-    await stage(() => mkdir(next, { mode: 0o700 }));
-    await stage(() => copyDaemon(dist, next, signal));
     if (windows) effectivePort = await activateWindowsRuntime();
     else {
-      await stage(swapRuntime);
-      effectivePort = await installBackgroundService(entry, env, { ...options, selectedSources: selected, registry: effectiveRegistry, restoreRuntime });
+      const installRuntime = async () => { await copyRuntime(); await stage(swapRuntime); };
+      effectivePort = await installBackgroundService(entry, env, { ...options, selectedSources: selected, registry: effectiveRegistry, installRuntime, restoreRuntime });
     }
   } catch (error) {
     keepBackup = error instanceof ServiceRecoveryError;
@@ -239,7 +252,8 @@ export async function installService(adapters?: string[], options: { signal?: Ab
   } finally { await rm(portStage, { force: true }); }
 }
 export async function installBackgroundService(entry: string, env: Record<string, string>, options: {
-  signal?: AbortSignal; selectedSources?: readonly string[]; registry?: Registry; restoreRuntime?: () => Promise<void>;
+  signal?: AbortSignal; selectedSources?: readonly string[]; registry?: Registry;
+  installRuntime?: () => Promise<void>; restoreRuntime?: () => Promise<void>;
 } = {}) {
   const name = 'grunt';
   const stage = async <T>(operation: () => Promise<T>) => {
@@ -285,6 +299,13 @@ export async function installBackgroundService(entry: string, env: Record<string
     if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Could not determine the installed Grunt port safely');
     const serviceSources = effective.GRUNT_SOURCES?.split(',').map(id => id.trim()).filter(Boolean);
     if (options.selectedSources && serviceSources?.length) await stage(() => writeAutomaticPool(env.GRUNT_CONFIG_DIR!, [...new Set(serviceSources)], options.selectedSources, options.registry));
+    const loaded = linux ? undefined : await read('launchctl', ['print', `${domain}/ai.${identity}.service`]).catch(() => undefined);
+    const wasActive = linux ? await property('ActiveState') === 'active' : /^\s*state = running\s*$/m.test(loaded ?? '');
+    const versionChanged = wasActive && await stage(() => runtimeVersionChanged(port, options.signal));
+    // Leave a working runtime in place during provider setup. An older daemon
+    // may lack version information, so only replace it on a verified change.
+    if (wasActive && !versionChanged) return port;
+    await options.installRuntime?.();
     const recoveryRun = async (binary: string, args: string[]) =>
       (await promisify(execFile)(binary, args, { timeout: 30000 })).stdout;
     if (legacy) {
@@ -294,8 +315,6 @@ export async function installBackgroundService(entry: string, env: Record<string
         effective: migrateServiceEnvironment(installed), original: installed,
         ...(enabled !== undefined ? { enabled, enableNew: true } : {}), run: recoveryRun
       }));
-      const wasActive = linux ? await property('ActiveState') === 'active'
-        : Boolean(await read('launchctl', ['print', `${domain}/ai.${identity}.service`]).catch(() => undefined));
       try {
         if (linux) await run('systemctl', ['--user', 'stop', `${identity}.service`]);
         else await stage(() => bootoutService(recoveryRun, domain, `ai.${identity}.service`));
@@ -321,9 +340,7 @@ export async function installBackgroundService(entry: string, env: Record<string
         try { await writeFile(temporary, value, { mode: 0o600, flag: 'wx' }); await rename(temporary, file); }
         finally { await rm(temporary, { force: true }); }
       };
-      let replaced = false;
-      const wasActive = replacement !== contents && (linux ? await property('ActiveState') === 'active'
-        : Boolean(await read('launchctl', ['print', `${domain}/ai.grunt.service`]).catch(() => undefined)));
+      let replaced = false, activating = false;
       try {
         if (replacement !== contents) {
           await replace(replacement);
@@ -333,31 +350,34 @@ export async function installBackgroundService(entry: string, env: Record<string
         if (linux) {
           await run('systemctl', ['--user', 'enable', 'grunt.service']);
           await stage(() => enableLinger(options.signal));
-          await run('systemctl', ['--user', 'restart', 'grunt.service']);
+          activating = true;
+          await run('systemctl', ['--user', replaced || versionChanged ? 'restart' : 'start', 'grunt.service']);
         } else {
+          activating = true;
           await run('launchctl', ['bootout', `${domain}/ai.grunt.service`]).catch(() => {});
           options.signal?.throwIfAborted();
           await run('launchctl', ['bootstrap', domain, file]);
         }
+        await checkService(Number(port), 90000, options.signal);
       } catch (error) {
-        if (replaced) {
-          try {
-            await replace(contents);
-            await options.restoreRuntime?.();
-            if (linux) {
-              await recoveryRun('systemctl', ['--user', 'daemon-reload']);
-              if (wasActive) await recoveryRun('systemctl', ['--user', 'restart', 'grunt.service']);
-            } else if (wasActive) {
+        try {
+          if (replaced) await replace(contents);
+          await options.restoreRuntime?.();
+          if (linux && replaced) await recoveryRun('systemctl', ['--user', 'daemon-reload']);
+          if (activating && wasActive) {
+            if (linux) await recoveryRun('systemctl', ['--user', 'restart', 'grunt.service']);
+            else {
               await bootoutService(recoveryRun, domain, 'ai.grunt.service');
               await recoveryRun('launchctl', ['bootstrap', domain, file]);
             }
-          } catch { throw new ServiceRecoveryError('Grunt setup could not restore the previous service. Inspect the user service manager before retrying.'); }
-        }
+          }
+        } catch { throw new ServiceRecoveryError('Grunt setup could not restore the previous service. Inspect the user service manager before retrying.'); }
         throw error;
       }
     }
     return port;
   }
+  await options.installRuntime?.();
   const declaredSources = env.GRUNT_SOURCES;
   if (options.selectedSources && declaredSources) await stage(() => writeAutomaticPool(env.GRUNT_CONFIG_DIR!, declaredSources.split(','), options.selectedSources, options.registry));
   if (process.platform === 'linux') {
@@ -649,6 +669,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         if (nextSources.some(id => !supportedSourceId(id, bundledRegistry))) await actions.installService(nextSources, { registry });
         else await actions.installService(nextSources);
         const port = await setupPort();
+        await actions.resumeBackground?.(port);
         await actions.checkService(port);
         const unavailable: string[] = [];
         await actions.checkFallbackServices(unavailable, port, notify, [add]);
