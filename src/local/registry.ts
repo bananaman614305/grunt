@@ -3,19 +3,14 @@ import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { bundledRegistry, isSupportedAdapter, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, validateRegistry } from '../registry.js';
+import { bundledRegistry, isSupportedAdapter, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { hasOwnerMode } from './private-file.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
-// Static v5 registry (the full list) on GitHub Pages with a raw GitHub fallback.
-// Older daemons stay on their schema-compatible feeds: v4 for 0.10.28, v3 for 0.10.26–0.10.27, v2 for
-// 0.10.22 to 0.10.25, and /registry.json + /v1/registry for <= 0.10.21.
-export const REGISTRY_URLS = [
-  'https://grunt.run/v5/registry.json',
-  'https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json'
-];
+// The canonical registry carries capabilities that the older Pages projections omit.
+export const REGISTRY_URL = 'https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json';
 // Synchronous read of the private cached registry when newer than the bundle,
 // so synced adapters are recognized before they ship in a release bundle.
 export function readEffectiveRegistry(directory: string): Registry {
@@ -36,9 +31,7 @@ export function readEffectiveRegistry(directory: string): Registry {
 export class RegistrySync {
   current: Registry = structuredClone(bundledRegistry);
   private etag: string | undefined;
-  // Caches written from an older feed: none for <= 0.10.23 (/registry.json),
-  // 2 for 0.10.24 and 0.10.25 (/v2/registry.json), 3 for 0.10.26 (/v3/registry.json).
-  // Allow a single same-timestamp replacement when upgrading to the v5 feed.
+  // Permit one same-timestamp upgrade from an older published projection.
   private legacyFeed: 1 | 2 | 3 | 4 | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private pending: Promise<void> | undefined;
@@ -78,8 +71,8 @@ export class RegistrySync {
       const registry = validateRegistry(saved.registry);
       if (this.accepts(registry)) {
         this.current = registry;
-        this.etag = typeof saved.etag === 'string' ? saved.etag : undefined;
-        this.legacyFeed = this.options.url || saved.feed === 5 ? undefined : saved.feed === 4 ? 4 : saved.feed === 3 ? 3 : saved.feed === 2 ? 2 : 1;
+        this.legacyFeed = this.options.url || saved.feed === 'canonical' ? undefined : saved.feed === 4 ? 4 : saved.feed === 3 ? 3 : saved.feed === 2 ? 2 : 1;
+        this.etag = this.legacyFeed === undefined && typeof saved.etag === 'string' ? saved.etag : undefined;
       }
     } catch { /* A missing or damaged cache uses the packaged registry. */ }
     this.options.changed?.(this.current);
@@ -90,33 +83,27 @@ export class RegistrySync {
   }
   private async refresh() {
     try {
-      let registry: Registry | undefined, etag: string | undefined, unchanged = false;
-      for (const url of this.options.url ? [this.options.url] : REGISTRY_URLS) {
-        try {
-          const response = await (this.options.fetcher ?? fetch)(url, {
-            headers: this.etag ? { 'If-None-Match': this.etag } : {}, redirect: 'error',
-            signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(10000)])
-          });
-          if (response.status === 304) { unchanged = true; break; }
-          if (response.status === 200) {
-            const candidate = validateRegistry(await response.json());
-            if (!this.accepts(candidate, true)) continue;
-            registry = candidate; etag = response.headers.get('ETag') ?? undefined;
-            break;
-          }
-          await response.body?.cancel();
-        } catch { if (this.controller.signal.aborted) throw new Error('Registry sync cancelled'); }
-      }
-      if (registry) {
+      const response = await (this.options.fetcher ?? fetch)(this.options.url ?? REGISTRY_URL, {
+        headers: this.etag ? { 'If-None-Match': this.etag } : {}, redirect: 'error',
+        signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(10000)])
+      });
+      if (response.status === 200) {
+        const source = validateRegistry(await response.json());
+        const registry = this.options.url ? source : publishedRegistry(source);
+        if (!this.accepts(registry, true)) throw new Error('Registry unavailable');
+        const etag = response.headers.get('ETag') ?? undefined;
         const temporary = join(this.options.directory, `registry.${randomUUID()}.tmp`);
         try {
           await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
-          await writeFile(temporary, JSON.stringify({ registry, etag, feed: 5 }), { mode: 0o600, flag: 'wx' });
+          await writeFile(temporary, JSON.stringify({ registry, etag, feed: 'canonical' }), { mode: 0o600, flag: 'wx' });
           await rename(temporary, join(this.options.directory, 'registry.json'));
         } finally { await rm(temporary, { force: true }); }
         this.current = registry; this.etag = etag; this.legacyFeed = undefined;
         this.options.changed?.(registry);
-      } else if (!unchanged) throw new Error('Registry unavailable');
+      } else if (response.status !== 304) {
+        await response.body?.cancel();
+        throw new Error('Registry unavailable');
+      }
     } catch { this.options.notify?.('Registry update unavailable; keeping the last good list'); }
     // Advisory and never awaited: route opening does not wait on the registry API.
     if (!this.controller.signal.aborted) void this.options.exchange?.().catch(() => {});

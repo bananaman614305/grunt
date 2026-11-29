@@ -1326,14 +1326,13 @@ git repository, only task text and output are sent. If the next adapter is
 Gödel Machines, it receives the approved request payload without generated
 handoff context.
 
-The static registry is maintained in `registry/adapters.json`. Its full
-published form goes to `site/v5/registry.json` (and the npm package's
-`dist/registry/adapters.json`): an adapter whose `expires` day has passed is
-left out, and the rest of its tier is scaled to keep the tier weight.
-`tsx src/registry.ts registry/adapters.json --publish site/v5/registry.json`
-writes it, and GitHub Pages serves it at `https://grunt.run/v5/registry.json`.
-Release `0.10.28` syncs the v4 projection (`--publish-v4`), which keeps
-Zro text-only and omits the Gemini and Groq built-ins.
+The canonical registry is maintained in `registry/adapters.json`. The npm
+package bundles it at `dist/registry/adapters.json` after removing ended offers
+and rescaling the rest of their tier. The registry declares the input modalities
+of shipped adapters. Release `0.10.28` syncs the v4 compatibility projection
+from GitHub Pages, which keeps Zro text-only and omits the Gemini and Groq
+built-ins. Write this projection with
+`tsx src/registry.ts registry/adapters.json --publish site/v4/registry.json`.
 Releases `0.10.26` and `0.10.27` sync `https://grunt.run/v3/registry.json` (`--publish-v3`),
 which omits `declarative:app` entries requiring `seedFiles` (such as `copilot`)
 and strips `auth.logoutArgs` and `auth.codeQueryParam` so `0.10.26` and `0.10.27` validate cleanly.
@@ -1374,10 +1373,9 @@ identifiers are ignored locally and cannot install new code.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
-If-None-Match. It tries `https://grunt.run/v5/registry.json` first and falls back
-to `https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json`
-if that default endpoint is unreachable, invalid or older than the retained
-registry. An explicit `GRUNT_REGISTRY_URL` is used on its own. It writes the
+If-None-Match. It reads the canonical registry from
+`https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json`.
+An explicit `GRUNT_REGISTRY_URL` overrides this URL. It writes the
 valid registry and ETag atomically in a private `registry.json` in its existing
 config directory. A fetch or cache failure keeps the last good list, falling back
 to the packaged list on a fresh install.

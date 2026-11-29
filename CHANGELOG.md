@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- Add image and function-tool routing for Gemini 3.5 Flash-Lite and Groq Qwen 3.8 27B through Free accounts connected by Trusty Squire. Enable image input on Zro's DeepSeek V4.1 Flash route and keep the published registry compatible with 0.10.28 and earlier.
+- Add image and function-tool routing for Gemini 3.5 Flash-Lite and Groq Qwen 3.8 27B through Free accounts connected by Trusty Squire. Enable image input for Zro DeepSeek V4.1 Flash through the canonical registry and keep the Pages feeds compatible with 0.10.28 and earlier.
 - Record a provider account suspension that a signup returns as a page error code (Openference: `/login?error=account_suspended`), and check every page the fallback operator observes, not only its last drive result: the drive ends at the refusal and `refused-providers/<provider>.json` stops later signups until `usegrunt add <provider> --force`.
 
 ## 0.10.28 — 2026-11-29

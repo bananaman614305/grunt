@@ -177,16 +177,11 @@ export const installers: Readonly<Record<string, string>> = { freebuff: 'npm:fre
 export const knownAdapters = new Set(Object.keys(installers));
 // Shipped adapters with kind "model"; the other shipped adapters are agents.
 export const modelAdapters = new Set(['kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate', 'apinex', 'livekit', 'pollinations', 'beatapi', 'nous', 'kenari', 'numes', 'goedel', 'crowllm', 'fikra', 'openference', 'darus', 'aperture-ai', 'reflection-beam', 'antseed-vikey', 'millionseek', 'freepi', 'ifm', 'cloudflare', 'gemini', 'groq']);
-// Shipped adapters whose code explicitly supports image input in addition to text.
-export const imageAdapters = new Set<string>(['kilo', 'zro', 'tokenharbor', 'runcrate', 'cloudflare', 'gemini', 'groq']);
-// The image adapters that usegrunt <= 0.10.25 accepts. Those releases reject the
-// whole registry when another shipped adapter lists image, so the v1 and v2 feeds
-// publish every other adapter as text only.
-export const legacyImageAdapters = new Set<string>(['kilo']);
-// Shipped adapters added after 0.10.25. Those releases reject a `builtin:` install
-// they do not know, so the v1 and v2 feeds leave these adapters out.
+// Only the compatibility publishers use the capabilities of released validators.
+const legacyImageAdapters = new Set<string>(['kilo']);
+const v4ImageAdapters = new Set<string>(['kilo', 'tokenharbor', 'runcrate', 'cloudflare']);
 const postV4Adapters = new Set<string>(['gemini', 'groq']);
-export const postLegacyAdapters = new Set<string>(['cloudflare', ...postV4Adapters]);
+const postLegacyAdapters = new Set<string>(['cloudflare', ...postV4Adapters]);
 // Shipped adapters whose code serves exactly one model.
 export const pinnedModels: Readonly<Record<string, string>> = { 'aperture-ai': 'baidu/ernie-5.5-flash-preview:free', darus: 'darus/deepseek-v4.1-flash-1017-FREE', fikra: 'deepseek-v4-1-flash-economy-free', openference: 'DeepSeek-V4.1-Flash-1017-Free', crowllm: 'glm-5.3-flash:free', 'reflection-beam': 'reflection/beam-free', millionseek: 'deepseek-v4.1-flash-free', freepi: 'deepseek-v4.1-flash', ifm: 'IFM/K2-Horizon-375B-A23B', cloudflare: '@cf/google/gemma-4-26b-a4b-it', gemini: 'gemini-3.5-flash-lite', groq: 'qwen/qwen3.8-27b', 'antseed-vikey': 'deepseek/deepseek-v4.1-flash-free', goedel: 'deepseek/deepseek-v4.1-flash', nous: 'qwen/qwen4-max:free' };
 // Explicit fallback descriptors do not enroll sources in the bundled registry.
@@ -318,7 +313,7 @@ export const ADAPTER_RULES = {
   kind: `must be one of ${KINDS.join(', ')}; a shipped adapter keeps its shipped kind and a declarative adapter must be model`,
   tier: `must be one of ${TIERS.join(', ')}`,
   weight: 'must be a number greater than 0 and at most 1',
-  modalities: `must be a non-empty list of distinct values from ${MODALITIES.join(', ')}; a shipped adapter may include image only when it supports image input, and a declarative adapter must be text only`,
+  modalities: `must be a non-empty list of distinct values from ${MODALITIES.join(', ')}; a shipped adapter must include text, and a declarative adapter must be text only`,
   install: `must be the shipped installer for a shipped adapter id, ${DECLARATIVE_OPENAI_INSTALL}, ${DECLARATIVE_APP_INSTALL}, another declarative:<type>, or npm:<package>`,
   signup: 'must be an https URL without credentials; required and public DNS only for a declarative adapter',
   model: `must be a non-blank string; required (at most ${MODEL_MAX} characters) for a declarative adapter; a single-model shipped adapter keeps its shipped model`,
@@ -551,11 +546,11 @@ export function adapterErrors(value: unknown): RegistryError[] {
   check(a.hints === undefined || hintsValid(a.hints), 'hints');
   check(a.expires === undefined || dayValid(a.expires), 'expires');
   check(a.signup === undefined || httpsUrl(a.signup), 'signup');
-  // Known adapters have fixed installers and capabilities; registry data never supplies code.
+  // Known adapters keep their shipped kind and installer. The registry declares input modalities.
   if (known) {
     check(a.kind === (modelAdapters.has(id as string) ? 'model' : 'agent'), 'kind');
     check(a.install === installers[id as string], 'install');
-    check(!modalities || modalities.includes('text') && modalities.every(m => m === 'text' || m === 'image' && imageAdapters.has(id as string)), 'modalities');
+    check(modalities?.includes('text'), 'modalities');
     check(pinnedModels[id as string] === undefined || a.model === pinnedModels[id as string], 'model');
     check(a.declarative === undefined, 'declarative');
     check(a.declarativeApp === undefined, 'declarativeApp');
@@ -667,17 +662,13 @@ export function publishedRegistry(registry: Registry, now = Date.now()): Registr
     ...removed.filter(adapter => adapter.status !== 'inactive').map(expiry));
   return { ...published, published: new Date(deadline + removed.length).toISOString(), retired: [...(registry.retired ?? []), ...removed.map(adapter => adapter.id)] };
 }
-function legacyModalities(registry: Registry): Registry {
-  return { ...registry, adapters: registry.adapters.map(adapter => legacyImageAdapters.has(adapter.id) || !adapter.modalities.includes('image')
+function legacyModalities(registry: Registry, supportedImages = legacyImageAdapters): Registry {
+  return { ...registry, adapters: registry.adapters.map(adapter => supportedImages.has(adapter.id) || !adapter.modalities.includes('image')
     ? adapter : { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') }) };
-}
-function legacyZroModality(registry: Registry): Registry {
-  return { ...registry, adapters: registry.adapters.map(adapter => adapter.id === 'zro'
-    ? { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') } : adapter) };
 }
 // v4 clients know neither the new built-ins nor image input for Zro.
 export function publishedV4Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyZroModality(projectPublishedRegistry(publishedRegistry(registry, now), adapter => !postV4Adapters.has(adapter.id)));
+  return legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now), adapter => !postV4Adapters.has(adapter.id)), v4ImageAdapters);
 }
 const requiresV4DeclarativeApp = (adapter: Adapter) =>
   isDeclarativeAppAdapter(adapter) && adapter.declarativeApp.seedFiles !== undefined;
@@ -702,8 +693,8 @@ function stripV4DeclarativeAppFields(registry: Registry): Registry {
 }
 // Legacy v3 projection for daemons 0.10.26 to 0.10.27 (rejects declarativeApp.seedFiles, auth.logoutArgs, and auth.codeQueryParam).
 export function publishedV3Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyZroModality(stripV4DeclarativeAppFields(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postV4Adapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter))));
+  return stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
+    adapter => !postV4Adapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter)), v4ImageAdapters));
 }
 // Legacy v2 projection for daemons 0.10.22 to 0.10.25.
 export function publishedV2Registry(registry: Registry, now = Date.now()): Registry {
@@ -720,8 +711,7 @@ export const bundledRegistry = validateRegistry(JSON.parse(readFileSync(existsSy
 
 if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const registry = validateRegistry(JSON.parse(readFileSync(process.argv[2] ?? 'registry/adapters.json', 'utf8')));
-  // `tsx src/registry.ts <input> --publish <output>` writes the full v5 registry without ended offers.
-  // `tsx src/registry.ts <input> --publish-v4 <output>` keeps the 0.10.28 adapter capabilities.
+  // `tsx src/registry.ts <input> --publish <output>` writes the v4 compatibility feed.
   // `tsx src/registry.ts <input> --publish-v3 <output>` omits v4 declarativeApp fields (seedFiles, logoutArgs) for 0.10.26.
   // `tsx src/registry.ts <input> --publish-v2 <output>` also restricts image/cloudflare to what 0.10.22 to 0.10.25 accept.
   // `tsx src/registry.ts <input> --publish-v1 <output>` also omits `declarative:app` entries for <= 0.10.21 daemons.
@@ -729,12 +719,6 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
   if (publish > 0) {
     const output = process.argv[publish + 1];
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish <output>');
-    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedRegistry(registry)), null, 2)}\n`);
-  }
-  const publishV4 = process.argv.indexOf('--publish-v4');
-  if (publishV4 > 0) {
-    const output = process.argv[publishV4 + 1];
-    if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v4 <output>');
     writeFileSync(output, `${JSON.stringify(validateRegistry(publishedV4Registry(registry)), null, 2)}\n`);
   }
   const publishV3 = process.argv.indexOf('--publish-v3');
