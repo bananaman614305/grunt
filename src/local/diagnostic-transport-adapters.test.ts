@@ -1,10 +1,10 @@
+import { DeclarativeApi } from './declarative-api.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
-import { TokenHarbor } from './tokenharbor.js';
 import { verifyBeatAPIAccess } from './beatapi.js';
 import { verifyPollinationsAccess } from './pollinations.js';
 import { recordDataSharingConsent } from './data-sharing.js';
@@ -37,7 +37,7 @@ function expectMetadataOnly(value: unknown) {
 it('records availability metadata failures that the provider intentionally converts into false', async () => {
   const f = await fixture(); await recordDataSharingConsent(f.directory, ['tokenharbor']);
   const fetcher = vi.fn<typeof fetch>(async () => new Response(privateBody, { status: 401 }));
-  const source = new TokenHarbor({ directory: f.directory, loadGrant: async () => grant, fetcher });
+  const source = new DeclarativeApi('tokenharbor', { directory: f.directory, loadGrant: async () => grant, fetcher });
   expect(await f.run(() => source.available())).toBe(false);
   const result = await f.store.list({ requestId: f.requestId });
   expect(result.events).toHaveLength(1);

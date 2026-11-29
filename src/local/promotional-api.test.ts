@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { PromotionalApi, PROMOTIONAL_PROVIDERS as BUILTIN_PROMOTIONS, readPromotionalStream } from './promotional-api.js';
-import { DeclarativeApi } from './declarative-api.js';
+import { readPromotionalStream } from './promotional-api.js';
+import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { configure } from './main.js';
@@ -13,11 +13,11 @@ import { withDiagnosticContext } from './diagnostics.js';
 import type { DiagnosticEvent, DiagnosticsStore } from './diagnostics.js';
 import { Sources, SourceError, endingOf } from './source.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
-import { setupPromotionalApi } from './promotional-setup.js';
 
 const openference = migratedAdapter('openference');
+const fikra = { ...migratedAdapter('fikra'), status: 'active' as const };
 const PROMOTIONAL_PROVIDERS = {
-  ...BUILTIN_PROMOTIONS,
+  fikra: { host: new URL(fikra.declarative.baseUrl).hostname, model: fikra.model, expires: '2026-11-25T00:00:00Z' },
   openference: { host: new URL(openference.declarative.baseUrl).hostname, model: openference.model, expires: '2027-01-01T00:00:00Z' }
 };
 type PromotionalProvider = keyof typeof PROMOTIONAL_PROVIDERS;
@@ -50,13 +50,13 @@ function transport(id: PromotionalProvider, catalog = offer(id), status = gate()
 }
 function source(id: PromotionalProvider, fetcher: typeof fetch, clock = () => now, access = grant(id)) {
   const options = { directory, fetcher, now: clock, loadGrant: async () => access };
-  return id === 'openference' ? new DeclarativeApi(id, { ...options, adapter: () => openference }) : new PromotionalApi(id, options);
+  return new DeclarativeApi(id, { ...options, adapter: () => id === 'openference' ? openference : fikra });
 }
 beforeEach(async () => { vi.spyOn(Date, 'now').mockReturnValue(now); directory = await mkdtemp(join(tmpdir(), 'promotional-api-')); });
 it('reports a locally expired Fikra promotion before connecting to Squire', async () => {
   vi.mocked(Date.now).mockReturnValue(Date.parse(PROMOTIONAL_PROVIDERS.fikra.expires));
   const connect = vi.fn();
-  await expect(setupPromotionalApi('fikra', {
+  await expect(setupDeclarativeApi(fikra, {
     directory, squire: { credentials: { list: vi.fn(), grant: vi.fn() } }, notify: vi.fn(), connect, background: false
   })).rejects.toMatchObject({ reason: 'free promotion expired' });
   expect(connect).not.toHaveBeenCalled();
@@ -252,7 +252,7 @@ it('routes Fikra native tools through the Grunt HTTP interface with a mixed sour
     return Response.json({ model: PROMOTIONAL_PROVIDERS.fikra.model, choices: [{ message: { content: null,
       tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'ready', arguments: '{}' } }] } }] });
   });
-  vi.stubGlobal('fetch', configuredFetch);
+  mockDeclarativeFetch(configuredFetch);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'codex,fikra' }, () => preExpiryRegistry);
   try {
     const response = await createLocalApp(sources, { cwd: directory }).request('http://127.0.0.1:8788/v1/chat/completions', {

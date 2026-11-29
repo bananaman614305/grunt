@@ -1,3 +1,4 @@
+import { nativeBrowserAuth } from './native-browser-auth.js';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -25,7 +26,7 @@ export async function setupFreePi({ directory, squire, signal: caller, backgroun
   const device = await post('/auth/github/device', {});
   if (typeof device.session_id !== 'string' || !/^[0-9a-f-]{36}$/i.test(device.session_id)
     || typeof device.user_code !== 'string' || !/^[A-Z0-9-]{4,20}$/.test(device.user_code)
-    || device.verification_uri !== 'https://github.com/login/device' || typeof device.expires_in !== 'number' || device.expires_in <= 0 || device.expires_in > 900
+    || device.verification_uri !== nativeBrowserAuth('freepi').url || typeof device.expires_in !== 'number' || device.expires_in <= 0 || device.expires_in > 900
     || typeof device.interval !== 'number' || device.interval < 1 || device.interval > 60) throw new Error('Free-Pi device response contract changed');
   // The saved provider-specific approval is required before accepting consent v4.
   await post('/auth/consent', { session_id: device.session_id, consent_version: FREEPI_CONSENT_VERSION, readFreePiJson });
@@ -33,7 +34,7 @@ export async function setupFreePi({ directory, squire, signal: caller, backgroun
   // The drive can approve the device on GitHub and still end unsure on the success
   // page, so Free-Pi's own token answer decides; a failed drive only stops a pending poll.
   const signupError = await squire.signup('freepi', device.verification_uri,
-    `Complete the official Free-Pi GitHub device sign-in for this user's existing GitHub identity. Enter the current device code ${device.user_code}. Confirm the visible app is Free-Pi and asks only for read-only email scope. Use normal Squire OAuth controls and any required human approval. Do not create duplicate accounts, add cards, buy/earn credits, enable subscriptions, referrals or rewards, or change account settings. Free-Pi trace-sale terms have been separately approved by this user. Stop if different permissions or payment are requested. Do not expose a token or device authorization URL outside this private sign-in flow.`, { user_code: device.user_code, device_code: device.user_code }).then(() => undefined, (error: unknown) => error);
+    nativeBrowserAuth('freepi').goal.replace('{deviceCode}', () => String(device.user_code)), { user_code: device.user_code, device_code: device.user_code }).then(() => undefined, (error: unknown) => error);
   let token: string | undefined, interval = device.interval;
   while (Date.now() < deadline) {
     signal.throwIfAborted();

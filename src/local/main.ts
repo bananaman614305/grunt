@@ -13,9 +13,6 @@ import { positive } from './numbers.js';
 import { SourceError, Sources } from './source.js';
 import { FreePi } from './freepi.js';
 import { Nvidia } from './nvidia.js';
-import { Zro } from './zro.js';
-import { TokenHarbor } from './tokenharbor.js';
-import { Runcrate } from './runcrate.js';
 import { MistralVibe } from './mistral-vibe.js';
 import { LiveKit } from './livekit.js';
 import { Pollinations } from './pollinations.js';
@@ -24,12 +21,10 @@ import { AntseedVikey } from './antseed-vikey.js';
 import { Kilo } from './kilo.js';
 import { Perch } from './perch.js';
 import { Nous } from './nous.js';
-import { PromotionalApi } from './promotional-api.js';
-import { DeclarativeApi } from './declarative-api.js';
+import { bundledDeclarativeEntry, DeclarativeApi } from './declarative-api.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff } from './declarative-app.js';
 import { CrowLLM } from './crowllm.js';
 import { Ifm } from './ifm.js';
-import { Cloudflare } from './cloudflare.js';
 import { GeminiApi } from './gemini.js';
 import { Numes, NUMES_DEEPSEEK_FLASH_MODEL } from './numes.js';
 import { FREE_API_PROVIDERS } from './free-api.js';
@@ -67,7 +62,7 @@ export function configure(env = process.env, registryFeed: () => Registry = () =
   const codexModel = gruntEnv('CODEX_MODEL', env), opencodeURL = gruntEnv('OPENCODE_URL', env);
   const numesModel = gruntEnv('NUMES_MODEL', env);
   const deepSeekFlash = numesModel === NUMES_DEEPSEEK_FLASH_MODEL;
-  const registered: Source[] = [new Codex(codexModel ? { model: codexModel } : {}), new Kilo({ directory: configDir(env), anonymous: anonymousKilo }), new Nvidia({ directory: configDir(env) }), new Zro({ directory: configDir(env) }), new TokenHarbor({ directory: configDir(env) }), new Runcrate({ directory: configDir(env) }), new MistralVibe({ directory: configDir(env) }), new LiveKit({ directory: configDir(env) }), new Pollinations({ directory: configDir(env) }), new BeatAPI({ directory: configDir(env) }), new Perch({ directory: configDir(env) }), new Nous({ directory: configDir(env), env }), new Numes({ directory: configDir(env), deepSeekFlash }), new CrowLLM({ directory: configDir(env) }), new Ifm({ directory: configDir(env) }), new Cloudflare({ directory: configDir(env) }), new GeminiApi(configDir(env)), new FreePi({ directory: configDir(env) }), new PromotionalApi('fikra', { directory: configDir(env) }), new OpenCode({ models: opencodeModels, configFile: join(configDir(env), 'opencode-free.json'), ...(opencodeURL ? { url: opencodeURL } : {}) })];
+  const registered: Source[] = [new Codex(codexModel ? { model: codexModel } : {}), new Kilo({ directory: configDir(env), anonymous: anonymousKilo }), new Nvidia({ directory: configDir(env) }), new MistralVibe({ directory: configDir(env) }), new LiveKit({ directory: configDir(env) }), new Pollinations({ directory: configDir(env) }), new BeatAPI({ directory: configDir(env) }), new Perch({ directory: configDir(env) }), new Nous({ directory: configDir(env), env }), new Numes({ directory: configDir(env), deepSeekFlash }), new CrowLLM({ directory: configDir(env) }), new Ifm({ directory: configDir(env) }), new GeminiApi(configDir(env)), new FreePi({ directory: configDir(env) }), new OpenCode({ models: opencodeModels, configFile: join(configDir(env), 'opencode-free.json'), ...(opencodeURL ? { url: opencodeURL } : {}) })];
   const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);
   const managed = gruntEnv('DAEMON', env) === '1';
   const serviceSources = declared && [...new Set(declared)];
@@ -79,8 +74,11 @@ export function configure(env = process.env, registryFeed: () => Registry = () =
   const optedIn = (gruntEnv('OPT_IN_SOURCES', env)?.split(',') ?? []).map(id => id.trim())
     .filter(id => localOptInAdapters.some(adapter => adapter.id === id) || id === 'reflection-beam');
   const selection = select(registry());
+  const retiredMigration = (id: string, current: Registry) =>
+    Object.hasOwn(bundledRegistry.openAiMigrations ?? {}, id) && isRegistryRetired(current, id);
   const supported = (id: string, current: Registry) => !disabledAdapters.has(id)
-    && (!migratedAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isDeclarativeAdapter(adapter)))
+    && (!migratedAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isDeclarativeAdapter(adapter))
+      || retiredMigration(id, current) || bundledDeclarativeEntry(id)?.declarative.anonymousGateway && !isRegistryRetired(current, id))
     && (!managed || id === 'codex' || knownAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isSupportedAdapter(adapter)));
   const ids = [...new Set([...selection.sources, ...optedIn])].filter(id => supported(id, registry()));
   if (numesModel !== undefined && (!deepSeekFlash || ids.length !== 1 || ids[0] !== 'numes')) {
@@ -132,14 +130,17 @@ export function configure(env = process.env, registryFeed: () => Registry = () =
       const port = gruntEnv('ANTSEED_VIKEY_PORT', env);
       source = new AntseedVikey(port ? { port } : {});
     }
-    if (!source && id === 'reflection-beam') source = new Kilo({ directory: configDir(env), reflectionBeam: true });
-    const declarative = isDeclarative(id, current);
+    const entry = current.adapters.find(adapter => adapter.id === id) ?? bundledDeclarativeEntry(id);
+    if (!source && isDeclarativeAdapter(entry) && entry.declarative.anonymousGateway === 'kilo') {
+      source = new Kilo({ directory: configDir(env), pinned: entry });
+    }
+    const declarative = isDeclarative(id, current) || retiredMigration(id, current);
     const declarativeApp = isDeclarativeApp(id, current);
     if (!source && declarative) source = new DeclarativeApi(id, { directory: configDir(env), registry: routingRegistry });
     if (!source && declarativeApp) source = new DeclarativeApp(id, { directory: configDir(env), registry: routingRegistry });
     if (source && !registered.includes(source)) registered.push(source);
     if (!source) throw new Error(`Unknown grunt source: ${id}`);
-    const consent = !declarative && requiresDataSharing(id) && !['tokenharbor', 'nous', 'crowllm', 'fikra'].includes(id) ? new ConsentSource(source, configDir(env)) : source;
+    const consent = !declarative && requiresDataSharing(id) && !['nous', 'crowllm'].includes(id) ? new ConsentSource(source, configDir(env)) : source;
     // A provider that refused this account stays off until `usegrunt add <id> --force` clears it.
     const guarded = new RefusalSource(consent, configDir(env));
     return !routing && (knownAdapters.has(id) || localOptIns.has(id) || declarative || declarativeApp) ? new RegistrySource(guarded, routingRegistry) : guarded;

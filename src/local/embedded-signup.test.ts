@@ -1,3 +1,4 @@
+import { ZRO_DEEPSEEK, readZroGrant, RUNCRATE_BILLING_ORIGIN, RUNCRATE_DEEPSEEK, RUNCRATE_ORIGIN, RuncrateVerificationError, readRuncrateGrant } from './fixtures/compatible-api.js';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,8 +8,6 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { BrowserSquire, setup } from './setup.js';
 import { GRUNT_SIGNUP_SESSION_FILE, runEmbeddedSignup } from './signup-mcp.js';
 import { SQUIRE_EGRESS_ORIGIN, credentialFingerprint, readVaultEntry, vaultPath } from './vault.js';
-import { ZRO_DEEPSEEK, Zro, readZroGrant } from './zro.js';
-import { RUNCRATE_BILLING_ORIGIN, RUNCRATE_DEEPSEEK, RUNCRATE_ORIGIN, Runcrate, RuncrateVerificationError, readRuncrateGrant } from './runcrate.js';
 import { BEATAPI_MODELS, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant } from './beatapi.js';
 import { setupBeatAPI } from './beatapi-setup.js';
 import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, pollinationsGrantPath, readPollinationsGrant } from './pollinations.js';
@@ -248,7 +247,7 @@ it('captures a Zro API key via onCredentialCaptured into vault.json and dispatch
   expect(await readZroGrant(directory, {})).toMatchObject({ base_url: 'https://zro.moonmath.ai', token: secret });
 
   // Direct HTTPS dispatch to pinned Zro origin (never Squire egress proxy).
-  const zro = new Zro({ directory });
+  const zro = new DeclarativeApi('zro', { directory });
   try {
     const completion = await zro.complete({
       model: 'zro', cwd: directory, messages: [{ role: 'user', content: 'hello' }], tools: [], stream: false
@@ -379,7 +378,7 @@ it('verifies Runcrate billing invariants on embedded capture and deletes unsafe 
     `${RUNCRATE_ORIGIN}/v1/models`,
     `${RUNCRATE_ORIGIN}/v1/chat/completions`
   ]);
-  expect(await new Runcrate({ directory }).available()).toBe(true);
+  expect(await new DeclarativeApi('runcrate', { directory }).available()).toBe(true);
 });
 
 it('wires embedded capture into local Grunt vault for BeatAPI, Pollinations, and Goedel without Squire egress', async () => {

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-11-29T14:39:07.409Z",
+  "published": "2026-11-29T16:22:47.273Z",
   "adapters": [
     {
       "id": "opencode",
@@ -197,7 +197,8 @@
       "signup": "https://fikraapi.co.ke/account/signup",
       "model": "deepseek-v4-1-flash-economy-free",
       "status": "inactive",
-      "hints": "On /account/signup type the Squire email in the email field and a new password in the password field, choose 'Google Search' in the 'Select an option' list, press 'Create Account with $0.50 free-model credit', then complete the emailed verification and create one key named grunt; press its copy button so it is stored."
+      "hints": "On /account/signup type the Squire email in the email field and a new password in the password field, choose 'Google Search' in the 'Select an option' list, press 'Create Account with $0.50 free-model credit', then complete the emailed verification and create one key named grunt; press its copy button so it is stored.",
+      "expires": "2026-11-24"
     },
     {
       "id": "openference",
@@ -841,6 +842,247 @@
       "name": "100milionseek DeepSeek V4.1 Flash",
       "implicitConsent": true,
       "reuseAccountKey": true
+    }
+  },
+  "openAiMigrations": {
+    "zro": {
+      "baseUrl": "https://zro.moonmath.ai",
+      "apiPath": "/v1/chat/completions",
+      "zeroPriceCheck": "none",
+      "stream": true,
+      "name": "Zro",
+      "policyVersion": "2026-11-29",
+      "disclosure": "Prompts and tool context pass through Zro.",
+      "policyUrl": "https://zro.moonmath.ai/overview",
+      "setupInstructions": "Go straight to the API keys page; do not open billing or plan pages, and do not cancel, downgrade, remove a payment method or create another account. Only the newest Zro key answers, so capture the newest key when its value is shown. Never reset or rotate an existing key.",
+      "compatibleApi": {
+        "modelAttestation": "deepseek-v4.1",
+        "preserveFinish": true,
+        "reportStream": true,
+        "liveHealthProbe": true,
+        "noConsent": true,
+        "receipt": {
+          "requiredTrue": [
+            "free_account_verified"
+          ],
+          "allowPreviousCredential": true
+        },
+        "setup": {
+          "label": "grunt",
+          "hosts": [
+            "zro.moonmath.ai"
+          ],
+          "keyName": "utc-minute"
+        }
+      }
+    },
+    "tokenharbor": {
+      "baseUrl": "https://tokenharbor.ai",
+      "apiPath": "/v1/chat/completions",
+      "zeroPriceCheck": "none",
+      "stream": true,
+      "name": "Token Harbor",
+      "policyVersion": "2026-11-15",
+      "disclosure": "Prompts and responses may be retained, read by staff, and used by upstream providers for training.",
+      "policyUrl": "https://team.tokenharbor.ai/faq",
+      "implicitConsent": true,
+      "setupInstructions": "Go straight to the API keys page. Do not create a second key if an existing key can be captured, and never reset or rotate an existing key.",
+      "compatibleApi": {
+        "modelAttestation": "deepseek-v4.1",
+        "allowance": {
+          "path": "/api/cli/free-tier",
+          "enabled": "models_enabled",
+          "exhausted": "exhausted",
+          "start": "period_started_at",
+          "reset": [
+            "reset_at",
+            "period_ends_at"
+          ],
+          "staleSeconds": 15
+        },
+        "setup": {
+          "label": "grunt",
+          "hosts": [
+            "tokenharbor.ai"
+          ]
+        }
+      }
+    },
+    "runcrate": {
+      "baseUrl": "https://api.runcrate.ai",
+      "apiPath": "/v1/chat/completions",
+      "zeroPriceCheck": "none",
+      "stream": true,
+      "name": "Runcrate",
+      "policyVersion": "2026-11-15",
+      "disclosure": "Free inference is served by third-party model providers under their own terms. Runcrate does not save API prompts or responses by default and does not train on saved prompts; upstream retention and training guarantees are not established.",
+      "policyUrl": "https://www.runcrate.ai/inference/free",
+      "implicitConsent": true,
+      "setupInstructions": "Go straight to the API keys page at https://www.runcrate.ai/dashboard/api-keys. Leave optional marketing unchecked. Do not open or change billing settings or create another account. Capture an existing key where the site shows its value; never reset or rotate it.",
+      "compatibleApi": {
+        "modelAttestation": "deepseek-v4.1",
+        "catalogAvailabilityPath": "/v1/models",
+        "receipt": {
+          "requiredTrue": [
+            "free_account_verified",
+            "key_topups_disabled"
+          ]
+        },
+        "setup": {
+          "label": "grunt",
+          "hosts": [
+            "api.runcrate.ai",
+            "www.runcrate.ai"
+          ],
+          "oauth": "github"
+        },
+        "billingChecks": [
+          {
+            "path": "/api/v1/billing/balance",
+            "unwrapData": true,
+            "requireOne": [
+              "creditsBalance",
+              "credits_balance",
+              "balance_usd",
+              "floating_balance_usd"
+            ],
+            "zeroIfPresent": [
+              "creditsBalance",
+              "credits_balance",
+              "balance_usd",
+              "floating_balance_usd",
+              "activeUsageCost",
+              "active_usage_cost"
+            ]
+          },
+          {
+            "path": "/api/v1/billing/auto-recharge",
+            "unwrapData": true,
+            "equals": {
+              "enabled": false
+            }
+          },
+          {
+            "path": "/api/v1/billing/payment-methods",
+            "emptyArrayAt": [
+              "",
+              "payment_methods",
+              "paymentMethods",
+              "data"
+            ]
+          }
+        ]
+      }
+    },
+    "cloudflare": {
+      "baseUrl": "https://api.cloudflare.com",
+      "apiPath": "/v1/chat/completions",
+      "zeroPriceCheck": "none",
+      "stream": true,
+      "name": "Cloudflare Workers AI Gemma 4",
+      "policyVersion": "2026-11-29",
+      "disclosure": "Prompts, images, code and tool results go to Cloudflare Workers AI on your own Cloudflare account. Cloudflare says it does not train models on this content and keeps it only as long as needed to answer; it keeps operational metadata such as model, size, Neuron counts and status. Grunt does not check the account plan: on Workers Free the daily 10,000-Neuron allocation is a hard stop, but on Workers Paid usage past it is billed to the account.",
+      "policyUrl": "https://developers.cloudflare.com/workers-ai/platform/data-usage/",
+      "implicitConsent": true,
+      "compatibleApi": {
+        "reportStream": true,
+        "dailyAllocationError": 3036,
+        "accountPath": {
+          "prefix": "/client/v4/accounts",
+          "suffix": "/ai",
+          "field": "account_id",
+          "discoveryPath": "/client/v4/accounts",
+          "catalogPath": "/models/search",
+          "catalogQuery": "search",
+          "catalogSearch": "gemma-4-26b-a4b-it"
+        }
+      }
+    },
+    "fikra": {
+      "baseUrl": "https://api.fikraapi.co.ke",
+      "apiPath": "/v1/chat/completions",
+      "modelsEndpoint": "/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": false,
+      "name": "Fikra temporary free DeepSeek V4.1 Flash Economy",
+      "policyVersion": "2026-11-20",
+      "policyUrl": "https://fikraapi.co.ke/privacy",
+      "disclosure": "Prompts, code and tool context go through Fikra and upstream inference providers. Fikra caches responses briefly and retains operational metadata. Upstream retention, training and review policies vary. This temporary free offer ends at the earlier live gate deadline or shared budget limit.",
+      "catalog": {
+        "equals": {
+          "pricing.unit": "USD_PER_1M_TOKENS",
+          "pricing.input": 0,
+          "pricing.output": 0
+        },
+        "equalsIfPresent": {
+          "pricing.input_cached": 0
+        },
+        "minInteger": {
+          "context_window": 204096
+        }
+      },
+      "freeOfferGate": {
+        "url": "https://fikraapi.co.ke/free-deepseek-api/status.json",
+        "active": "active",
+        "model": "model_id",
+        "checkedAt": "checked_at",
+        "expiresAt": "expires_at",
+        "maxAgeMs": 60000,
+        "budgets": [
+          {
+            "used": "used_usd",
+            "cap": "cap_usd"
+          },
+          {
+            "used": "tokens_used",
+            "cap": "tokens_cap",
+            "integer": true
+          }
+        ]
+      },
+      "setupInstructions": "Leave paid BYOK routing disabled. Complete and follow a Google or GitHub authorization popup instead of repeatedly clicking the product login page. This is a temporary offer. Do not call paid quote endpoints or impersonate another client."
+    },
+    "reflection-beam": {
+      "baseUrl": "https://ai-gateway.kilo.ai",
+      "apiPath": "/api/v1/chat/completions",
+      "modelsEndpoint": "/api/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": true,
+      "name": "Reflection Beam through Kilo Gateway",
+      "policyVersion": "2026-11-18",
+      "disclosure": "Prompts, code, and tool results pass through Kilo Gateway and the upstream hosting Reflection Beam. Their retention, review, and training practices for this route have not been verified.",
+      "policyUrl": "https://kilo.ai/docs/getting-started/using-kilo-for-free",
+      "anonymousGateway": "kilo"
+    }
+  },
+  "nativeBrowserAuth": {
+    "mistral-vibe": {
+      "url": "https://console.mistral.ai/codestral/cli/authenticate",
+      "goal": "Finish the Mistral Vibe CLI browser pairing started by this setup process, using the same Free account. Authorize only this pairing. Do not create a general API key or enable API or Vibe Code pay-as-you-go. No paid plan, card, credits, account switching or extra account. Stop if the account is paid or signup is refused. Report human verification for browser handoff; do not bypass it. Never reveal, copy or store the native CLI key: the CLI owns its credential exchange."
+    },
+    "livekit": {
+      "url": "https://cloud.livekit.io/cli/confirm-auth",
+      "query": {
+        "field": "t"
+      },
+      "goal": "Approve only the LiveKit native CLI pairing started by Grunt. Select exactly the owned grunt project. Do not select another existing or paid project. Keep the $2.50 monthly inference hard stop and no payment method, paid credits or automatic billing. Never view, copy or reveal an API secret. Do not enable agent hosting, create rooms, buy credits, change another project, or switch accounts. Report any human verification for browser handoff; stop on refusal."
+    },
+    "perch": {
+      "url": "https://app.perchai.app/api/perch-terminal/cli-auth/start",
+      "goal": "Complete only the Perch native CLI Google sign-in started by this Grunt process, using the same personal Starter account{identity}. Authorize this native pairing only. Do not create/copy/reveal an API key or native auth token; the official CLI owns its callback and credential storage. Do not switch accounts, create a duplicate, buy a plan, enable a trial, add a card, pay for credits, enable overage, or opt in to the optional Starter Data Program. Stop on refusal; stop on CAPTCHA, passkey, phone or email verification without bypassing it."
+    },
+    "nous": {
+      "url": "https://portal.nousresearch.com/manage-subscription",
+      "query": {
+        "field": "user_code",
+        "only": true,
+        "pattern": "^[A-Z0-9]{4}-[A-Z0-9]{4}$"
+      },
+      "goal": "Approve the Hermes device login for this exact code at {url}. Sign in to Nous Portal with the user's existing account or the Google identity already connected to Squire; create one ordinary free account only if none exists. Approve only the shown device code with the inference:invoke scope. No paid plan, upgrade, payment method, top-up, credits purchase, extra account or account switching. Stop for human verification. Stop if the code is expired, unknown or asks for any other scope."
+    },
+    "freepi": {
+      "url": "https://github.com/login/device",
+      "goal": "Complete the official Free-Pi GitHub device sign-in for this user's existing GitHub identity. Enter the current device code {deviceCode}. Confirm the visible app is Free-Pi and asks only for read-only email scope. Use normal Squire OAuth controls and any required human approval. Do not create duplicate accounts, add cards, buy/earn credits, enable subscriptions, referrals or rewards, or change account settings. Free-Pi trace-sale terms have been separately approved by this user. Stop if different permissions or payment are requested. Do not expose a token or device authorization URL outside this private sign-in flow."
     }
   }
 }

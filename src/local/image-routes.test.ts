@@ -1,3 +1,5 @@
+import { DeclarativeApi } from './declarative-api.js';
+import { RUNCRATE_DEEPSEEK, writeRuncrateGrant, TOKENHARBOR_DEEPSEEK, writeTokenHarborGrant } from './fixtures/compatible-api.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5,10 +7,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { Runcrate, RUNCRATE_DEEPSEEK, writeRuncrateGrant } from './runcrate.js';
 import { Sources } from './source.js';
 import type { Source } from './source.js';
-import { TokenHarbor, TOKENHARBOR_DEEPSEEK, writeTokenHarborGrant } from './tokenharbor.js';
 import { credentialFingerprint } from './vault.js';
 
 const paths: string[] = [];
@@ -25,13 +25,13 @@ const call = { id: 'call_1', type: 'function', function: { name: 'record_code', 
 const routes: [string, string, (path: string, fetcher: typeof fetch) => Promise<Source>][] = [
   ['tokenharbor', TOKENHARBOR_DEEPSEEK, async (path, fetcher) => {
     await recordDataSharingConsent(path, ['tokenharbor']); await writeTokenHarborGrant(grant, path);
-    return new TokenHarbor({ directory: path, fetcher });
+    return new DeclarativeApi('tokenharbor', { directory: path, fetcher });
   }],
   ['runcrate', RUNCRATE_DEEPSEEK, async (path, fetcher) => {
     await recordDataSharingConsent(path, ['runcrate']);
     await writeRuncrateGrant(grant, path, { verification: { free_account_verified: true, key_topups_disabled: true,
       credential_sha256: credentialFingerprint(grant), verified_at: new Date().toISOString() } });
-    return new Runcrate({ directory: path, fetcher });
+    return new DeclarativeApi('runcrate', { directory: path, fetcher });
   }]
 ];
 

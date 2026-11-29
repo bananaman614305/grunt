@@ -1,3 +1,4 @@
+import { nativeBrowserAuth, nativeBrowserUrl } from './native-browser-auth.js';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
@@ -120,6 +121,7 @@ async function authenticate(binary: string, options: SetupOptions, work: string)
   const abort = () => { stop(); force ??= setTimeout(() => stop(true), 1000); force.unref(); };
   const deadline = setTimeout(() => { failure = new Error('LiveKit native login timed out; rerun usegrunt setup'); timeoutController.abort(); }, 600000);
   signal.addEventListener('abort', abort, { once: true });
+  const pairingAuth = nativeBrowserAuth('livekit');
   const read = (chunk: Buffer) => {
     buffer = (buffer + chunk.toString()).slice(-65536);
     const text = clean(buffer);
@@ -130,12 +132,13 @@ async function authenticate(binary: string, options: SetupOptions, work: string)
     if (/what is the name of this device\?/i.test(text)) answer('device', '\x15grunt\r');
     if (/make this project default\?/i.test(text)) answer('default', 'n');
     if (/choose a different alias/i.test(text)) answer('alias', `\x15grunt-free-${randomUUID().slice(0, 8)}\r`);
-    const match = text.match(/https:\/\/cloud\.livekit\.io\/cli\/confirm-auth\?[^\s\x1b]+/);
-    if (match && !paired) {
-      const url = new URL(match[0]);
-      if (!url.searchParams.get('t') || url.username || url.password || url.hash) { failure = new Error('LiveKit returned an invalid native pairing URL'); abort(); return; }
+    const start = text.indexOf(pairingAuth.url + '?');
+    const candidate = start < 0 ? undefined : text.slice(start).match(/^[^\s\x1b]+/)?.[0];
+    if (candidate && !paired) {
+      const url = nativeBrowserUrl('livekit', candidate);
+      if (!url) { failure = new Error('LiveKit returned an invalid native pairing URL'); abort(); return; }
       paired = true;
-      pairing = awaitBrowser(Promise.resolve().then(() => options.squire.signup('livekit', url.href, 'Approve only the LiveKit native CLI pairing started by Grunt. Select exactly the owned grunt project. Do not select another existing or paid project. Keep the $2.50 monthly inference hard stop and no payment method, paid credits or automatic billing. Never view, copy or reveal an API secret. Do not enable agent hosting, create rooms, buy credits, change another project, or switch accounts. Report any human verification for browser handoff; stop on refusal.')), signal, 'LiveKit browser pairing did not complete; rerun usegrunt setup');
+      pairing = awaitBrowser(Promise.resolve().then(() => options.squire.signup('livekit', url.href, pairingAuth.goal)), signal, 'LiveKit browser pairing did not complete; rerun usegrunt setup');
       void pairing.catch(() => { failure = new Error('LiveKit browser pairing did not complete; rerun usegrunt setup'); abort(); });
     }
   };

@@ -1,8 +1,5 @@
-import { ZRO_STORE } from './zro.js';
-import { TOKENHARBOR_STORE } from './tokenharbor.js';
 import { POLLINATIONS_STORE } from './pollinations-setup.js';
 import { BEATAPI_STORE } from './beatapi-setup.js';
-import { PROMOTIONAL_STORES } from './promotional-setup.js';
 import { IFM_STORE } from './ifm-setup.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -10,33 +7,30 @@ import { rm } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, localOptInAdapterIds } from '../registry.js';
-import type { Registry } from '../registry.js';
+import type { DeclarativeAdapter, Registry } from '../registry.js';
 import { BROWSER_CONCURRENCY } from './parallel.js';
 import { Nvidia, writeNvidiaGrant } from './nvidia.js';
-import { Zro, readZroGrant, writeZroGrant, writeZroReplacementReceipt } from './zro.js';
-import { TokenHarbor, writeTokenHarborGrant } from './tokenharbor.js';
-import { Runcrate, RuncrateVerificationError, readRuncrateGrant, validateRuncrateVerification, verifyRuncrateDirectGrant, verifyRuncrateSquireGrant, writeRuncrateGrant } from './runcrate.js';
-import type { RuncrateGrantContext, RuncrateGrantVerifier } from './runcrate.js';
+import { GrantVerificationError, checkGrantProof, newGrantProof, verifyBillingGrant } from './grant-verification.js';
+import type { GrantContext } from './grant-verification.js';
 import { setupMistralVibe } from './mistral-vibe-setup.js';
 import { setupLiveKit } from './livekit-setup.js';
 import { setupPollinations } from './pollinations-setup.js';
 import { setupBeatAPI } from './beatapi-setup.js';
 import { setupPerch } from './perch-setup.js';
 import { setupNous } from './nous-setup.js';
-import { setupPromotionalApi } from './promotional-setup.js';
-import { declarativeSquireStore, setupDeclarativeApi } from './declarative-api.js';
+import { bundledDeclarativeEntry, DeclarativeApi, declarativeSquireStore, setupAccountPath, setupDeclarativeApi } from './declarative-api.js';
 import { setupDeclarativeApp } from './declarative-app.js';
 import { setupCrowLLM } from './crowllm-setup.js';
 import { setupAntseedVikey } from './antseed-vikey-setup.js';
 import { setupIfm } from './ifm-setup.js';
-import { setupCloudflare } from './cloudflare-setup.js';
 import { setupFreePi } from './freepi-setup.js';
 import { setupNumes } from './numes-setup.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { verifyKiloAccess } from './kilo.js';
 import { DATA_SHARING_POLICIES, dataSharingPolicies, readDataSharingConsent, registryDataSharingPolicies, requiresExplicitDataSharing } from './data-sharing.js';
-import { isLocalVaultReference, localVaultReference, parseLocalVaultReference, resolveSquireGrant, writePrivateProviderGrant } from './provider-grant.js';
+import { isLocalVaultReference, localVaultReference, parseLocalVaultReference, resolveSquireGrant, readGrantReceipt, validateProviderGrant, writeDeclarativeProviderGrant, writeGrantReceipt, writePrivateProviderGrant } from './provider-grant.js';
 import type { SquireGrantSource } from './provider-grant.js';
+import type { FreeApiGrant } from './free-api.js';
 import { assertProviderNotRefused, clearProviderRefusal, isAccountRefusal, isAccountRefusalText, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
 import {
   credentialFingerprint,
@@ -85,9 +79,6 @@ export interface ProvisionInput {
   idempotency_key?: string;
 }
 export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.cloudflare.com/profile/api-tokens', groq: 'https://console.groq.com/keys', gemini: 'https://aistudio.google.com/apikey', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gateway.darusalfatah.id/', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
-const freeProviderInstructions: Record<string, string> = {
-  runcrate: ' Go straight to the API keys page at https://www.runcrate.ai/dashboard/api-keys. Leave optional marketing unchecked. Do not open or change billing settings or create another account. Capture the API key with api_hosts ["api.runcrate.ai", "www.runcrate.ai"] in that order and auth_shape "bearer", service runcrate, label grunt. Capture an existing key where the site shows its value; never reset or rotate it.'
-};
 export type Provider = keyof typeof PROVIDERS;
 export { NVIDIA_DEEPSEEK } from './nvidia.js';
 type Credential = { service: string | null; reference: string; field_names: string[]; auth_strategy?: string | null };
@@ -200,7 +191,7 @@ async function probeGrant(source: Source, location: string, caller?: AbortSignal
   }
 }
 
-export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: RuncrateGrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean } ) {
+export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean } ) {
   const pending: string[] = [];
   const dropped: string[] = [];
   const drop = (provider: string, reason?: string, diagnostic?: SquireDiagnostic) => {
@@ -240,7 +231,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
           options.notify(`${provider}: connected through local Grunt vault`);
           continue;
         } catch (error) {
-          if (error instanceof RuncrateVerificationError) {
+          if (error instanceof GrantVerificationError) {
             options.signal?.throwIfAborted();
             options.notify(`${provider}: local vault key could not be verified as free with top-ups disabled; falling back to Squire`);
           } else {
@@ -270,7 +261,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
           materialized = resolved.storedInVault;
           const keyField = apiKeyField(credential, provider);
           const secretPlaceholder = credential.field_names.length > 1 && keyField ? `\${SECRET.${keyField}}` : '${SECRET}';
-          const context: RuncrateGrantContext = { reference: credential.reference, secretPlaceholder };
+          const context: GrantContext = { reference: credential.reference, secretPlaceholder };
           if (router.addVerifiedGrant) await router.addVerifiedGrant(provider, { base_url: resolved.base_url, token: resolved.token }, context);
           else if (resolved.exported) await router.addGrant(provider, { base_url: resolved.base_url, token: resolved.token }, { exported: true });
           else await router.addGrant(provider, { base_url: resolved.base_url, token: resolved.token });
@@ -283,7 +274,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
           if (materialized && isVaultProvider(provider)) {
             await deleteVaultEntry(provider, options.directory ?? configRoot()).catch(() => {});
           }
-          if (error instanceof RuncrateVerificationError) {
+          if (error instanceof GrantVerificationError) {
             options.signal?.throwIfAborted();
             options.notify(materialized
               ? `${provider}: exported key failed free/top-up verification`
@@ -324,6 +315,107 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
   return { pending, dropped };
 }
 
+async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSquire, options: {
+  directory: string; notify(line: string): void; signal: AbortSignal | undefined; background?: boolean; exportToVault?: boolean;
+}) {
+  const { id } = adapter;
+  const { directory, signal } = options;
+  const { receipt, billingChecks } = adapter.declarative.compatibleApi!;
+  if (!isVaultProvider(id)) throw new Error(`Unsupported vault provider ${id}`);
+  const source = new DeclarativeApi(id, { directory, adapter: () => adapter });
+  const staged = receipt?.allowPreviousCredential === true;
+  const loadReceipt = () => receipt ? readGrantReceipt(id, receipt, directory).catch(() => undefined) : undefined;
+  const isQuota = (error: unknown) => error instanceof SourceError && error.code === 'quota';
+  let limited = false;
+  let stale: string | undefined;
+  const fingerprint = credentialFingerprint;
+  const file = join(directory, `${id}.json`);
+  const locked = <T>(task: () => Promise<T>) => withNamedLock(directory, `${id}-publish`, task);
+  const probe = async (client: Source, ms: number) => {
+    const deadline = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(ms)]);
+    await client.complete({ model: id, cwd: directory, messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+      tools: [], stream: false, maxTokens: 16 }, deadline);
+    deadline.throwIfAborted();
+  };
+  const hasKey = async () => {
+    const vaulted = billingChecks ? await readVaultGrant(id, directory).catch(() => undefined) : undefined;
+    if (vaulted) {
+      const saved = await loadReceipt();
+      if (!saved || fingerprint(saved) !== fingerprint(vaulted)) return false;
+    }
+    if (!await source.available(signal)) return false;
+    if (!staged) return true;
+    const installed = await loadReceipt();
+    try { await probe(source, source.availabilityTimeoutMs ?? 30000); return true; }
+    catch (error) {
+      signal?.throwIfAborted();
+      if (isQuota(error)) limited = true;
+      if (limited || transientFailure(error)) throw error;
+      stale = installed && fingerprint(installed);
+      return false;
+    }
+  };
+  const addGrant = async (_provider: string, input: FreeApiGrant, context?: { exported?: boolean }) => {
+    const grant = validateProviderGrant(input);
+    if (!receipt) {
+      const vaulted = await readVaultGrant(id, directory).catch(() => undefined);
+      if (vaulted && fingerprint(vaulted) === fingerprint(grant)) await rm(file, { force: true });
+      else await writeDeclarativeProviderGrant(id, grant, directory);
+      await probeGrant(source, directory, signal);
+      return;
+    }
+    if (!staged) throw new GrantVerificationError(`${id} requires a verified grant`);
+    const proof = { ...grant, ...newGrantProof(adapter, grant) };
+    // Stage a receipt that accepts both verified credentials before swapping the vault entry.
+    const install = () => locked(async () => {
+      const vaulted = await readVaultGrant(id, directory).catch(() => undefined);
+      if (vaulted && fingerprint(vaulted) !== fingerprint(grant)) {
+        if (!context?.exported || vaulted.source === 'env') {
+          throw new Error(`${id} key verified, but the local Grunt vault holds a different ${id} key; the installed key was kept. Rerun setup with vault export enabled and approve the Squire passkey export, or review it with usegrunt vault`);
+        }
+        const installed = await loadReceipt();
+        const previous = installed && fingerprint(installed) === fingerprint(vaulted) ? vaulted : undefined;
+        await writeGrantReceipt(id, receipt, proof, directory, { replacement: previous ? { previous } : {} });
+        await writeVaultEntry(id, { api_key: grant.token, origin: validateDirectOrigin(id, grant.base_url), source: 'squire' }, directory);
+      }
+      await writeGrantReceipt(id, receipt, proof, directory);
+      const saved = await loadReceipt();
+      if (!saved || fingerprint(saved) !== fingerprint(grant)) throw new Error(`${id} key verified but the daemon cannot load it; review the ${id} entry with usegrunt vault`);
+    });
+    const candidate = new DeclarativeApi(id, { directory, adapter: () => adapter, loadGrant: async () => proof });
+    try { await probe(candidate, 60000); }
+    catch (error) {
+      signal?.throwIfAborted();
+      if (isQuota(error) && !limited) { await install(); limited = true; }
+      else if (!isQuota(error) && stale && !limited) {
+        await locked(async () => {
+          const current = await loadReceipt();
+          if (current && fingerprint(current) === stale) await rm(file, { force: true });
+        });
+      }
+      throw error;
+    } finally { await candidate.close(); }
+    await install();
+  };
+  const addVerifiedGrant = receipt && billingChecks ? async (_provider: string, grant: FreeApiGrant, context?: GrantContext) => {
+    let transport: 'direct' | 'egress' = 'egress';
+    try { validateDirectOrigin(id, grant.base_url); transport = 'direct'; } catch { /* Squire egress grant. */ }
+    const caller = squire as SetupSquire & Partial<Pick<BrowserSquire, 'call'>>;
+    const proof = await verifyBillingGrant(adapter, grant, { ...context, transport,
+      ...(caller.call ? { squire: { call: caller.call.bind(caller) } } : {}),
+      ...(signal ? { signal } : {})
+    });
+    await writeGrantReceipt(id, receipt, checkGrantProof(adapter, grant, proof), directory);
+    await probeGrant(source, directory, signal);
+  } : undefined;
+  try {
+    const result = await setupProviders(squire, { hasKey, addGrant, ...(addVerifiedGrant ? { addVerifiedGrant } : {}) }, {
+      ...options, providers: [id], ...(staged ? { stageExport: true } : {})
+    });
+    if (result.dropped.length) throw new Error(`${id} setup incomplete; rerun usegrunt setup`);
+  } finally { await source.close(); }
+}
+
 function oauthRetry(result: Record<string, unknown>) {
   return /retry oauth[ _-]login/i.test(String(result.reason))
     || result.outcome === 'not_attempted' || object(result.oauth).outcome === 'not_attempted';
@@ -335,8 +427,7 @@ function registryEntry(registry: Registry, provider: string, url: string | undef
   const host = (value: string | undefined) => { try { return value ? new URL(value).hostname.replace(/^www\./, '') : undefined; } catch { return undefined; } };
   return registry.adapters.find(a => a.id === provider) ?? registry.adapters.find(a => host(a.signup) !== undefined && host(a.signup) === host(url));
 }
-// Keep Zro aliases in the documented UTC minute format.
-const zroKeyName = (now = new Date()) => `grunt-${now.toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '-')}`;
+const utcMinuteKeyName = (now = new Date()) => `grunt-${now.toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '-')}`;
 // A text field that names the key being created. A bare name needs a key page.
 function keyNameField(label: string, url: unknown) {
   const field = label.replace(/\([^)]*\)/g, ' ').replace(/[\s_-]+/g, ' ').trim().toLowerCase();
@@ -345,7 +436,7 @@ function keyNameField(label: string, url: unknown) {
 }
 export function squireStore(service: string, registry: Registry = bundledRegistry) {
   if (service === 'gemini') return GEMINI_STORE;
-  const builtin = [ZRO_STORE, TOKENHARBOR_STORE, POLLINATIONS_STORE, BEATAPI_STORE, ...Object.values(PROMOTIONAL_STORES), IFM_STORE].find(store => store.service === service);
+  const builtin = [POLLINATIONS_STORE, BEATAPI_STORE, IFM_STORE].find(store => store.service === service);
   if (builtin) return builtin;
   const entry = resolveRegistryMigrations(registry).adapters.find(adapter => adapter.id === service
     || isDeclarativeAdapter(adapter) && adapter.declarative.vaultService === service);
@@ -995,14 +1086,18 @@ export class BrowserSquire implements SetupSquire {
   }
   private async driveOnce(provider: string, url: string | undefined, goal: string | undefined, started: () => void): Promise<Run> {
     const currentRegistry = this.options.registry?.() ?? bundledRegistry;
-    const entry = registryEntry(currentRegistry, provider, url);
+    const entry = registryEntry(resolveRegistryMigrations(currentRegistry), provider, url);
+    const compatible = isDeclarativeAdapter(entry) ? entry.declarative.compatibleApi : undefined;
     const hinted = entry?.hints;
     const store = squireStore(provider, currentRegistry);
+    const capture = store && compatible?.setup
+      ? ` Capture the API key with api_hosts [${store.api_hosts.map(host => JSON.stringify(host)).join(', ')}]${store.api_hosts.length > 1 ? ' in that order' : ''} and auth_shape "bearer", service ${provider}, label ${store.label}. ${isDeclarativeAdapter(entry) ? entry.declarative.setupInstructions ?? '' : ''}`
+      : '';
     const termsInstruction = ' Accept required provider Terms of Service for this free signup. Never accept a terms control that also selects a paid plan, payment, upgrade, billing change, or another account. Leave optional consent unchecked.' + FREE_PLAN_ONLY;
     // Hints precede the shared safety rules (data sharing, no paid plan, terms), which stay last.
     const compose = (hints: string) => {
     const customGoal = goal === undefined ? undefined : `${goal}${hints}${this.options.dataSharingApproved?.includes(provider) ? ' Grunt setup enables this free source by default. You may accept its required data-sharing disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; report any required consent for grouped setup approval.'}`;
-    return (customGoal ?? `Use the user's existing ${provider} account or sign up for one. ${provider === 'runcrate' ? 'Use GitHub OAuth for the free path; do not use Google OAuth because that path requires billing.' : "Prefer Google OAuth using the user's Squire-connected identity."} Capture an existing working API key when the site can show its value; create one API key for grunt only when none can be captured. Store it in this user's Squire vault with service ${provider}. Use operate_extract to capture the key directly into the vault; never put its value in your answer.${provider === 'kilo' ? ' Reuse the existing profile API key without resetting it. Capture with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.' : ''}${provider === 'nvidia' ? ' Capture the API key with api_hosts ["integrate.api.nvidia.com"] and auth_shape "bearer". Never reset or rotate an existing key.' : ''}${provider === 'zro' ? ` Go straight to the API keys page; do not open billing or plan pages, and do not cancel, downgrade, remove a payment method or create another account. Capture the API key with api_hosts ["${ZRO_STORE.api_hosts[0]}"] and auth_shape "bearer". Store service zro, label ${ZRO_STORE.label}. Only the newest Zro key answers, so capture the newest key when its value is shown. Never reset or rotate an existing key.` : ''}${provider === 'tokenharbor' ? ` Go straight to the API keys page. Capture with api_hosts ["${TOKENHARBOR_STORE.api_hosts[0]}"] and auth_shape "bearer", service tokenharbor, label ${TOKENHARBOR_STORE.label}. Do not create a second key if an existing key can be captured, and never reset or rotate an existing key.` : ''}${freeProviderInstructions[provider] ?? ''}${hints}${this.options.dataSharingApproved?.includes(provider) ? ' Grunt setup enables this free source by default. You may accept its required prompt/response retention, staff review and provider training disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; if the API key requires that consent, report it for the grouped setup approval.'} No paid plan or payment method. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Stop on provider refusal.`) + termsInstruction;
+    return (customGoal ?? `Use the user's existing ${provider} account or sign up for one. ${compatible?.setup?.oauth === 'github' ? 'Use GitHub OAuth for the free path; do not use Google OAuth because that path requires billing.' : "Prefer Google OAuth using the user's Squire-connected identity."} Capture an existing working API key when the site can show its value; create one API key for grunt only when none can be captured. Store it in this user's Squire vault with service ${provider}. Use operate_extract to capture the key directly into the vault; never put its value in your answer.${provider === 'kilo' ? ' Reuse the existing profile API key without resetting it. Capture with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.' : ''}${provider === 'nvidia' ? ' Capture the API key with api_hosts ["integrate.api.nvidia.com"] and auth_shape "bearer". Never reset or rotate an existing key.' : ''}${capture}${hints}${this.options.dataSharingApproved?.includes(provider) ? ' Grunt setup enables this free source by default. You may accept its required prompt/response retention, staff review and provider training disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; if the API key requires that consent, report it for the grouped setup approval.'} No paid plan or payment method. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Stop on provider refusal.`) + termsInstruction;
     };
     const includeHints = Boolean(hinted) && !(goal !== undefined && goal.includes(hinted!));
     const withHints = includeHints ? compose(`${PROVIDER_HINTS}${hinted}`) : undefined;
@@ -1389,8 +1484,10 @@ export class BrowserSquire implements SetupSquire {
       await this.finishSession(provider);
     },
     start: async (input: ProvisionInput) => {
-      // Zro's Create key does not submit an alias an existing key already uses.
-      if (input.service === 'zro') this.signupFacts.set('zro', { key_name: zroKeyName() });
+      const entry = resolveRegistryMigrations(this.options.registry?.() ?? bundledRegistry).adapters.find(adapter => adapter.id === input.service);
+      if (isDeclarativeAdapter(entry) && entry.declarative.compatibleApi?.setup?.keyName === 'utc-minute') {
+        this.signupFacts.set(input.service, { key_name: utcMinuteKeyName() });
+      }
       return this.drive(input.service as Provider);
     },
     get: async (id: string) => { const result = await this.drive(id as Provider); return { state: result.run.state, ...(result.approval_url ? { approval_url: result.approval_url } : {}), ...(result.reason ? { reason: result.reason } : {}), ...(result.diagnostic ? { diagnostic: result.diagnostic } : {}) }; }
@@ -1411,7 +1508,7 @@ export async function bootstrapKilo(squire: SetupSquire, directory: string, noti
   if (result.dropped.length) throw new SetupFailure('no verified Kilo credential');
 }
 
-export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; dataSharingApproved?: readonly string[]; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; verifyRuncrateGrant?: RuncrateGrantVerifier; force?: boolean } = {}) {
+export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; dataSharingApproved?: readonly string[]; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean } = {}) {
   const retired = providers.find(provider => disabledAdapters.has(provider));
   if (retired) throw new Error(`${retired} routing is disabled`);
   const location = options.directory ?? configRoot();
@@ -1449,7 +1546,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
   const squire = options.squire ?? owned!;
   try {
     for (const provider of [...providers]) {
-      const declarative = currentRegistry.adapters.find(adapter => adapter.id === provider);
+      const declarative = currentRegistry.adapters.find(adapter => adapter.id === provider) ?? bundledDeclarativeEntry(provider);
       if (provider === 'gemini' && declarative?.signup) {
         const signupUrl = declarative.signup;
         await setupGemini(signupUrl, {
@@ -1464,7 +1561,14 @@ export async function setup(notify = console.log, providers: string[] = [], opti
           ...(options.signal ? { signal: options.signal } : {})
         });
         providers = providers.filter(id => id !== provider);
-      } else if (isDeclarativeAdapter(declarative)) {
+      } else if (isDeclarativeAdapter(declarative) && declarative.declarative.anonymousGateway === 'kilo') {
+        await verifyKiloAccess({ pinned: declarative, ...(options.signal ? { signal: options.signal } : {}) });
+        notify(`${declarative.declarative.name ?? provider}: exact free access verified; no account or API key required`);
+        providers = providers.filter(id => id !== provider);
+      } else if (isDeclarativeAdapter(declarative) && declarative.declarative.compatibleApi?.accountPath) {
+        await setupAccountPath(declarative, { directory: location, notify, ...(options.signal ? { signal: options.signal } : {}) });
+        providers = providers.filter(id => id !== provider);
+      } else if (isDeclarativeAdapter(declarative) && !declarative.declarative.compatibleApi) {
         await setupDeclarativeApi(declarative, {
           directory: location, squire, notify, background: options.background ?? false,
           connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
@@ -1488,11 +1592,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       await setupAntseedVikey({ directory: location, dataSharingApproved: approved, notify, ...(options.signal ? { signal: options.signal } : {}) });
       providers = providers.filter(provider => provider !== 'antseed-vikey');
     }
-    if (providers.includes('reflection-beam')) {
-      await verifyKiloAccess({ reflectionBeam: true, ...(options.signal ? { signal: options.signal } : {}) });
-      notify('Reflection Beam: exact free access verified; no account or API key required');
-      providers = providers.filter(provider => provider !== 'reflection-beam');
-    }
     if (providers.includes('kilo')) {
       await verifyKiloAccess({ ...(options.signal ? { signal: options.signal } : {}) });
       notify('Kilo: free model access verified; no account or API key required');
@@ -1503,10 +1602,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
         ...(options.signal ? { signal: options.signal } : {}) });
       providers = providers.filter(provider => provider !== 'ifm');
-    }
-    if (providers.includes('cloudflare')) {
-      await setupCloudflare({ directory: location, notify, ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'cloudflare');
     }
     if (providers.includes('freepi')) {
       await setupFreePi({ directory: location, squire: { signup: async (service, url, instructions, facts) => {
@@ -1529,13 +1624,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
         ...(options.signal ? { signal: options.signal } : {}) });
       providers = providers.filter(provider => provider !== 'numes');
-    }
-    for (const id of ['fikra'] as const) {
-      if (!providers.includes(id)) continue;
-      await setupPromotionalApi(id, { directory: location, squire, notify, background: options.background ?? false,
-        connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-        ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== id);
     }
     if (providers.includes('crowllm')) {
       await setupCrowLLM({ directory: location, squire, notify, background: options.background ?? false,
@@ -1579,168 +1667,17 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       await setupMistralVibe({ directory: location, squire: browser, notify, ...(options.signal ? { signal: options.signal } : {}) });
       providers = providers.filter(provider => provider !== 'mistral-vibe');
     }
-    if (providers.includes('runcrate')) {
-      const source = new Runcrate({ directory: location });
-      const squireCaller = typeof (squire as { call?: unknown }).call === 'function'
-        ? (squire as { call(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> })
-        : undefined;
-      try {
-        const result = await setupProviders(squire, {
-          hasKey: async id => {
-            if (id !== 'runcrate') return false;
-            const vaulted = await readVaultGrant('runcrate', location).catch(() => undefined);
-            if (vaulted) {
-              const saved = await readRuncrateGrant(location).catch(() => undefined);
-              if (!saved || credentialFingerprint(saved) !== credentialFingerprint(vaulted)) return false;
-            }
-            return source.available();
-          },
-          addGrant: async id => {
-            if (id !== 'runcrate') throw new Error('Unexpected runcrate credential');
-            throw new RuncrateVerificationError('Runcrate setup requires verified grant context');
-          },
-          addVerifiedGrant: async (id, grant, context) => {
-            if (id !== 'runcrate') throw new Error('Unexpected runcrate credential');
-            let isDirect = false;
-            try { validateDirectOrigin('runcrate', grant.base_url); isDirect = true; } catch { /* Squire egress grant. */ }
-            let raw: unknown;
-            try {
-              if (options.verifyRuncrateGrant) {
-                raw = await options.verifyRuncrateGrant(grant, options.signal, context);
-              } else if (isDirect) {
-                raw = await verifyRuncrateDirectGrant(grant, options.signal ? { signal: options.signal } : {});
-              } else {
-                raw = await verifyRuncrateSquireGrant(grant, {
-                  ...(squireCaller ? { squire: squireCaller } : {}),
-                  ...(context?.reference ? { reference: context.reference } : {}),
-                  ...(context?.secretPlaceholder ? { secretPlaceholder: context.secretPlaceholder } : {}),
-                  ...(options.signal ? { signal: options.signal } : {})
-                });
-              }
-            } catch (error) {
-              options.signal?.throwIfAborted();
-              if (error instanceof RuncrateVerificationError || rejectedStatus(error) !== undefined) throw error;
-              throw new RuncrateVerificationError(
-                error instanceof Error ? error.message : 'Runcrate free-account and top-ups-disabled verification failed'
-              );
-            }
-            const verification = validateRuncrateVerification(grant, raw);
-            await writeRuncrateGrant(grant, location, { verification });
-            await probeGrant(source, location, options.signal);
-          }
-        }, {
-          providers: ['runcrate'],
-          notify,
-          signal: options.signal,
-          directory: location,
-          ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
-          ...(options.background !== undefined ? { background: options.background } : {})
-        });
-        if (result.dropped.length) throw new Error('runcrate setup incomplete; rerun usegrunt setup');
-      } finally { await source.close(); }
-      providers = providers.filter(id => id !== 'runcrate');
+    const compatible = providers.map(id => currentRegistry.adapters.find(entry => entry.id === id) ?? bundledDeclarativeEntry(id))
+      .filter(isDeclarativeAdapter).filter(entry => entry.declarative.compatibleApi?.setup);
+    const setupOrder = ({ declarative }: DeclarativeAdapter) =>
+      declarative.compatibleApi?.billingChecks ? 0 : declarative.compatibleApi?.receipt ? 1 : 2;
+    for (const entry of compatible.sort((a, b) => setupOrder(a) - setupOrder(b))) {
+      await setupCompatibleApi(entry, squire, { directory: location, notify, signal: options.signal,
+        ...(options.background !== undefined ? { background: options.background } : {}),
+        ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}) });
+      providers = providers.filter(id => id !== entry.id);
     }
     if (!providers.length) return {};
-    if (providers.includes('zro')) {
-      const source = new Zro({ directory: location });
-      // Each candidate is probed in memory and installed only after it answers,
-      // so the daemon never reads an unverified key. A key that only reports
-      // quota still works after reset; it stays installed until a candidate passes.
-      let limited = false, stale = false;
-      const isQuota = (error: unknown) => error instanceof SourceError && error.code === 'quota';
-      // The daemon accepts zro.json only when it matches the local vault key.
-      // A passkey-approved Squire export is staged in memory, never written to the
-      // vault before its probe, so the daemon keeps the installed key throughout.
-      // Only after it answers is it published, in steps the daemon can load after each.
-      // Any other candidate that differs from the vault key leaves the installed key.
-      // Publication holds a process lock, so overlapping setup runs cannot interleave
-      // their receipt and vault writes. The state is read again inside the lock.
-      const install = (grant: { base_url: string; token: string }, exported: boolean) => withNamedLock(location, 'zro-publish', async () => {
-        const vaulted = await readVaultGrant('zro', location).catch(() => undefined);
-        if (vaulted && credentialFingerprint(vaulted) !== credentialFingerprint(grant)) {
-          if (!exported || vaulted.source === 'env') {
-            throw new Error('Zro key verified, but the local Grunt vault holds a different zro key; the installed key was kept. Rerun setup with vault export enabled and approve the Squire passkey export, or review it with usegrunt vault');
-          }
-          // Recoverable at every step: the receipt first accepts both keys, then the vault
-          // takes the replacement, then the final receipt names only the replacement.
-          // The installed key is carried forward only if the current receipt verifies it.
-          const installed = await readZroGrant(location).catch(() => undefined);
-          const verified = installed && credentialFingerprint(installed) === credentialFingerprint(vaulted) ? vaulted : undefined;
-          await writeZroReplacementReceipt(grant, verified, location);
-          await writeVaultEntry('zro', { api_key: grant.token, origin: validateDirectOrigin('zro', grant.base_url), source: 'squire' }, location);
-        }
-        await writeZroGrant(grant, location);
-        const loaded = await readZroGrant(location).catch(() => undefined);
-        if (!loaded || credentialFingerprint(loaded) !== credentialFingerprint(grant)) {
-          throw new Error('Zro key verified but the daemon cannot load it; review the zro entry with usegrunt vault');
-        }
-      });
-      try {
-        const result = await setupProviders(squire, {
-          hasKey: async provider => {
-            if (provider !== 'zro') return false;
-            if (!await source.available(options.signal)) return false;
-            const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(source.availabilityTimeoutMs)]);
-            try {
-              await source.complete({ model: 'zro', cwd: location, messages: [{ role: 'user', content: 'Reply with one word: ready' }], tools: [], stream: false, maxTokens: 16 }, signal);
-              options.signal?.throwIfAborted();
-              return true;
-            } catch (error) {
-              options.signal?.throwIfAborted();
-              if (isQuota(error)) limited = true;
-              // Quota and provider faults (HTTP 5xx, timeouts) keep the installed key and
-              // start no signup; only a key the provider rejects is stale.
-              if (isQuota(error) || transientFailure(error)) throw error;
-              stale = true;
-              return false;
-            }
-          },
-          addGrant: async (provider, grant, context) => {
-            if (provider !== 'zro') throw new Error('Unexpected Zro credential');
-            const exported = context?.exported === true;
-            const candidate = new Zro({ directory: location,
-              loadGrant: async () => ({ base_url: grant.base_url, token: grant.token, free_account_verified: true, verified_at: new Date().toISOString() }) });
-            const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(60000)]);
-            try {
-              await candidate.complete({ model: 'zro', cwd: location, messages: [{ role: 'user', content: 'Reply with one word: ready' }], tools: [], stream: false, maxTokens: 16 }, signal);
-              signal.throwIfAborted();
-            } catch (error) {
-              signal.throwIfAborted();
-              if (isQuota(error) && !limited) { await install(grant, exported); limited = true; }
-              // A local key that already failed its health check is removed, never a limited one.
-              else if (!isQuota(error) && stale && !limited) await rm(join(location, 'zro.json'), { force: true });
-              throw error;
-            } finally { await candidate.close(); }
-            await install(grant, exported);
-          }
-        }, { providers: ['zro'], notify, signal: options.signal, directory: location, ...(options.background !== undefined ? { background: options.background } : {}),
-          ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}), stageExport: true });
-        if (result.dropped.length) throw new Error('Zro setup incomplete; rerun usegrunt setup');
-      } finally { await source.close(); }
-      providers = providers.filter(provider => provider !== 'zro');
-      if (!providers.length) return {};
-    }
-    if (providers.includes('tokenharbor')) {
-      const source = new TokenHarbor({ directory: location });
-      try {
-        const result = await setupProviders(squire, {
-          hasKey: async provider => provider === 'tokenharbor' && await source.available(),
-          addGrant: async (provider, grant) => {
-            if (provider !== 'tokenharbor') throw new Error('Unexpected Token Harbor credential');
-            const vaulted = await readVaultGrant('tokenharbor', location).catch(() => undefined);
-            if (vaulted && vaulted.base_url === grant.base_url && vaulted.token === grant.token) {
-              await rm(join(location, 'tokenharbor.json'), { force: true });
-            } else {
-              await writeTokenHarborGrant(grant, location);
-            }
-            await probeGrant(source, location, options.signal);
-          }
-        }, { providers: ['tokenharbor'], notify, signal: options.signal, directory: location, ...(options.background !== undefined ? { background: options.background } : {}) });
-        if (result.dropped.length) throw new Error('Token Harbor setup incomplete; rerun usegrunt setup');
-      } finally { await source.close(); }
-      providers = providers.filter(provider => provider !== 'tokenharbor');
-      if (!providers.length) return {};
-    }
     if (providers.includes('nvidia')) {
       const source = new Nvidia({ directory: location });
       try {

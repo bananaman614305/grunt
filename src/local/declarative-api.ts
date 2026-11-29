@@ -3,38 +3,46 @@ import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import ipaddr from 'ipaddr.js';
-import { configRoot } from '../brand.js';
+import { configRoot, gruntEnv } from '../brand.js';
 import {
   DAY_PATTERN,
   ID_PATTERN,
+  bundledRegistry,
   disabledAdapters,
   isDeclarativeAdapter,
   isPublicDnsHostname,
   knownAdapters,
   migratedAdapters,
+  resolveRegistryMigrations,
   safeApiPath,
   safePublicHttpsOrigin
 } from '../registry.js';
-import type { Adapter, DeclarativeAdapter, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
+import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
 import { declarativeDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
 import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostics.js';
 import type { SafeDiagnosticMetadata } from './diagnostics.js';
 import type { FreeApiGrant } from './free-api.js';
+import { FreeApi, isDeepSeekV41Model } from './free-api.js';
+import { verifiedDeepSeekFetch } from './deepseek-response.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { readPromotionalStream } from './promotional-api.js';
 import {
   declarativeGrantAllowed,
   firstWorkingGrant,
+  accountIdentifier,
+  readAccountGrant,
   readDeclarativeProviderGrant,
+  readGrantReceipt,
   resolveSquireGrant,
   validateProviderGrant,
+  validateGrantReceipt,
   writeDeclarativeProviderGrant
 } from './provider-grant.js';
 import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import type { ObservedQuota } from './quota-policy.js';
 import { compileToolSchemas } from './tool-schema.js';
-import { credentialFingerprint, isVaultProvider, providerDirectOrigins } from './vault.js';
+import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant } from './vault.js';
 import type { BrowserSquire, SetupSquire } from './setup.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
@@ -284,6 +292,10 @@ function matchesMetadata(check: DeclarativeMetadataCheck, body: unknown, headers
     if (typeof value !== 'string' || !(Math.abs(now - Date.parse(value)) <= check.freshness.maxAgeMs)) return false;
   }
   return Object.entries(check.equals ?? {}).every(([path, expected]) => metadataValue(body, path) === expected)
+    && Object.entries(check.equalsIfPresent ?? {}).every(([path, expected]) => {
+      const value = metadataValue(body, path);
+      return value === undefined || value === expected;
+    })
     && Object.entries(check.includes ?? {}).every(([path, expected]) => {
       const value = metadataValue(body, path);
       return Array.isArray(value) && value.includes(expected);
@@ -366,12 +378,14 @@ export function isDeclarativeAllowedHost(adapterId: string, host: string, apiHos
 }
 
 export function declarativeSquireStore(adapter: DeclarativeAdapter) {
+  if (adapter.declarative.anonymousGateway || adapter.declarative.compatibleApi?.accountPath) return undefined;
   const origin = safePublicHttpsOrigin(adapter.declarative.baseUrl);
   if (!origin) return undefined;
+  const setup = adapter.declarative.compatibleApi?.setup;
   return {
     service: adapter.declarative.vaultService ?? adapter.id,
-    label: DECLARATIVE_STORE_LABEL,
-    api_hosts: [new URL(origin).hostname],
+    label: setup?.label ?? DECLARATIVE_STORE_LABEL,
+    api_hosts: setup?.hosts ?? [new URL(origin).hostname],
     auth_shape: 'bearer' as const
   };
 }
@@ -467,6 +481,28 @@ interface VerifiedAccess {
   adapter: DeclarativeAdapter;
   grant: FreeApiGrant;
   allowance?: DailyAllowance;
+  offerDeadline?: number;
+}
+
+interface AccountAllowance {
+  enabled: boolean;
+  exhausted: boolean;
+  window?: QuotaWindow;
+}
+
+function accountAllowance(config: DeclarativeAllowanceWindow, value: Record<string, unknown>, now: number): AccountAllowance {
+  const timestamp = (input: unknown) => typeof input === 'string'
+    && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(input) ? Date.parse(input) : NaN;
+  const startedAt = timestamp(value[config.start]);
+  const resetAt = config.reset.map(key => timestamp(value[key])).find(Number.isFinite);
+  const window = resetAt !== undefined && resetAt > startedAt && startedAt > 0 && startedAt <= now
+    && resetAt >= now - config.staleSeconds * 1000 && resetAt - startedAt <= 31 * DAY_MS ? { startedAt, resetAt } : undefined;
+  return { enabled: value[config.enabled] === true, exhausted: value[config.exhausted] === true, ...(window ? { window } : {}) };
+}
+
+export function bundledDeclarativeEntry(id: string): DeclarativeAdapter | undefined {
+  const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
+  return isDeclarativeAdapter(adapter) ? adapter : undefined;
 }
 
 // Generic OpenAI-compatible free-API source driven solely by validated registry
@@ -483,6 +519,9 @@ export class DeclarativeApi implements Source {
   private quota?: DailyAllowance;
   private observed?: ObservedQuota;
   private cached: { key: string; at: number; access: VerifiedAccess } | undefined;
+  private accountAllowance: { key: string; value: AccountAllowance } | undefined;
+  private allowanceKey: string | undefined;
+  private compatibleClient?: FreeApi;
 
   constructor(readonly id: string, private options: DeclarativeApiOptions = {}) {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !migratedAdapters.has(id) || disabledAdapters.has(id)) {
@@ -491,14 +530,18 @@ export class DeclarativeApi implements Source {
   }
 
   get reportsProgress(): boolean {
-    return this.entry()?.declarative.stream === true;
+    const config = this.entry()?.declarative;
+    return config?.compatibleApi ? config.compatibleApi.reportStream === true : config?.stream === true;
   }
   get reportsOutput(): boolean { return migratedAdapters.has(this.id) && this.reportsProgress; }
+  get availabilityTimeoutMs() { return this.entry()?.declarative.compatibleApi?.liveHealthProbe ? 30000 : undefined; }
   get firstOutputMs() { return this.entry()?.declarative.streamTiming?.firstOutputMs; }
   get idleMs() { return this.entry()?.declarative.streamTiming?.idleMs; }
   get slowUpstream() { return this.entry()?.declarative.streamTiming?.slowUpstream; }
 
   quotaWindow(): QuotaWindow | undefined {
+    const window = this.accountAllowance?.value.window;
+    if (window && window.resetAt > this.now) return window;
     return this.quota && { startedAt: this.quota.startedAt, resetAt: this.quota.resetAt };
   }
   quotaObserved(): ObservedQuota | undefined { return this.observed && { ...this.observed }; }
@@ -543,11 +586,115 @@ export class DeclarativeApi implements Source {
   }
 
   private entry(): DeclarativeAdapter | undefined {
-    const candidate = this.options.adapter?.() ?? this.options.registry?.().adapters.find(adapter => adapter.id === this.id);
+    const { adapter, registry } = this.options;
+    const candidate = adapter ? adapter() : registry ? registry().adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
     if (!isDeclarativeAdapter(candidate) || candidate.id !== this.id) return undefined;
     if (!safePublicHttpsOrigin(candidate.declarative.baseUrl) || !safeApiPath(candidate.declarative.apiPath)) return undefined;
     if (candidate.declarative.zeroPriceCheck === 'models_catalog' && !safeApiPath(candidate.declarative.modelsEndpoint)) return undefined;
     return structuredClone(candidate);
+  }
+
+  private async approved(adapter: DeclarativeAdapter) {
+    return adapter.declarative.compatibleApi?.noConsent === true
+      || (await readDataSharingConsent(this.options.directory ?? configRoot(), [this.id], [declarativeDataSharingPolicy(adapter)])).includes(this.id);
+  }
+
+  private async compatibleGrant(adapter: DeclarativeAdapter) {
+    if (!isVaultProvider(this.id)) throw new Error('Invalid compatible provider');
+    const directory = this.options.directory ?? configRoot();
+    const { receipt, accountPath } = adapter.declarative.compatibleApi!;
+    const supplied = this.options.loadGrant ? await this.options.loadGrant() : undefined;
+    if (receipt) return supplied ? validateGrantReceipt(this.id, receipt, supplied) : readGrantReceipt(this.id, receipt, directory);
+    if (accountPath) {
+      const raw = supplied ?? await readAccountGrant(this.id, accountPath.field, directory);
+      const grant = validateProviderGrant(raw);
+      const account = accountIdentifier(object(raw)[accountPath.field]);
+      return { ...grant, base_url: `${grant.base_url}${accountPath.prefix}/${account}${accountPath.suffix}` };
+    }
+    return validateProviderGrant(supplied ?? await readDeclarativeProviderGrant(this.id, directory));
+  }
+
+  private async readCompatibleMetadata(grant: FreeApiGrant, path: string, endpoint: 'account' | 'models', caller?: AbortSignal) {
+    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(caller ? [caller] : [])]);
+    const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, endpoint)(`${grant.base_url}${path}`, {
+      headers: { Authorization: `Bearer ${grant.token}` }, redirect: 'error', signal
+    });
+    if (!response.ok) { await response.body?.cancel(); return {}; }
+    return readBoundedJson(response, signal, MODELS_MAX_BYTES);
+  }
+
+  private compatibleAllowance(config: DeclarativeAllowanceWindow, grant: FreeApiGrant, caller?: AbortSignal) {
+    const key = credentialFingerprint(grant);
+    this.allowanceKey = key;
+    if (this.accountAllowance?.key !== key) this.accountAllowance = undefined;
+    return this.metadata.run(key, async signal => {
+      const body = await this.readCompatibleMetadata(grant, config.path, 'account', signal);
+      const value = accountAllowance(config, body, this.now);
+      if (this.allowanceKey === key) this.accountAllowance = { key, value };
+      return value;
+    }, caller);
+  }
+
+  private allowanceExhausted(config: DeclarativeAllowanceWindow, allowance: AccountAllowance, original?: SourceError) {
+    const remaining = allowance.window ? Math.ceil((allowance.window.resetAt - this.now) / 1000) : undefined;
+    const retry = remaining !== undefined && remaining <= 0 ? config.staleSeconds : remaining;
+    return new SourceError('quota', `${this.id} reports that its free allowance is exhausted`,
+      retry === undefined ? original?.retryAfter : Math.max(retry, original?.retryAfter ?? 0), original?.output, original?.diagnostics);
+  }
+
+  private async compatibleAvailable(adapter: DeclarativeAdapter, signal?: AbortSignal) {
+    if (!await this.approved(adapter)) {
+      this.allowanceKey = undefined;
+      this.accountAllowance = undefined;
+      return false;
+    }
+    const config = adapter.declarative.compatibleApi!;
+    const grant = await this.compatibleGrant(adapter);
+    signal?.throwIfAborted();
+    if (config.catalogAvailabilityPath) {
+      const { data } = await this.readCompatibleMetadata(grant, config.catalogAvailabilityPath, 'models', signal);
+      return Array.isArray(data) && data.some(row => object(row).id === adapter.model);
+    }
+    if (!config.allowance) return true;
+    const allowance = await this.compatibleAllowance(config.allowance, grant, signal);
+    if (allowance.enabled && allowance.exhausted) throw this.allowanceExhausted(config.allowance, allowance);
+    return allowance.enabled;
+  }
+
+  private async completeCompatible(adapter: DeclarativeAdapter, request: ModelRequest, signal: AbortSignal, output?: () => void) {
+    const config = adapter.declarative.compatibleApi!;
+    if (!await this.approved(adapter)) {
+      this.allowanceKey = undefined;
+      this.accountAllowance = undefined;
+      throw new SourceError('refused', `${this.id} data sharing is not approved; rerun usegrunt setup`);
+    }
+    const grant = await this.compatibleGrant(adapter).catch(() => undefined);
+    signal.throwIfAborted();
+    if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
+    if (!grant) throw new SourceError('logged_out', `${this.id} access is not configured`);
+    this.assertActiveEntry(adapter);
+    const last = this.accountAllowance;
+    if (config.allowance && last?.value.exhausted && last.value.window && last.value.window.resetAt > this.now
+      && last.key === credentialFingerprint(grant)) throw this.allowanceExhausted(config.allowance, last.value);
+    const attested = config.modelAttestation === 'deepseek-v4.1';
+    this.compatibleClient ??= new FreeApi(this.id, {
+      endpoint: { model: adapter.model, path: adapter.declarative.apiPath },
+      allowStream: adapter.declarative.stream === true,
+      preserveFinish: config.preserveFinish === true,
+      ...(this.options.timeout !== undefined ? { timeout: this.options.timeout } : {}),
+      ...(config.dailyAllocationError !== undefined ? { dailyAllocationError: config.dailyAllocationError } : {}),
+      ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
+        : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: model => model === adapter.model })
+    });
+    try {
+      return await this.compatibleClient.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined);
+    } catch (error) {
+      if (!config.allowance || !(error instanceof SourceError) || error.code !== 'quota' || signal.aborted) throw error;
+      const allowance = await this.compatibleAllowance(config.allowance, grant, signal).catch(() => undefined);
+      signal.throwIfAborted();
+      if (allowance?.enabled && allowance.exhausted) throw this.allowanceExhausted(config.allowance, allowance, error);
+      throw error;
+    }
   }
 
   private async responseFailure(response: Response, endpoint: 'account' | 'models' | 'chat.completions', adapter: DeclarativeAdapter): Promise<never> {
@@ -613,12 +760,14 @@ export class DeclarativeApi implements Source {
     const checkAccount = async () => {
       const check = config.account;
       if (!check || !availability && check.availabilityOnly) return true;
-      const needsBody = check.equals || check.includes || check.includesIfPresent || check.zero || check.minInteger || check.freshness || quota?.from === 'account';
+      const needsBody = check.equals || check.equalsIfPresent || check.includes || check.includesIfPresent || check.zero || check.minInteger || check.freshness || quota?.from === 'account';
       const account = await read(check.path, 'account', needsBody ? check.maxBytes ?? MODELS_MAX_BYTES : undefined);
       if (!matchesMetadata(check, account.body, account.headers, this.now)) return false;
       if (quota?.from === 'account') allowance = this.observeDailyQuota(quota, account.body, account.headers);
       return true;
     };
+    const offerDeadline = config.freeOfferGate ? await this.checkPublicOffer(adapter, caller) : undefined;
+    if (config.freeOfferGate && offerDeadline === undefined) return undefined;
     if (quota?.from !== 'account' && !await checkAccount()) return undefined;
     if (config.zeroPriceCheck === 'models_catalog' && config.modelsEndpoint) {
       const { body: catalog, headers } = await read(config.modelsEndpoint, 'models', MODELS_MAX_BYTES);
@@ -640,17 +789,62 @@ export class DeclarativeApi implements Source {
     // Recheck expiry, retirement, and entry identity after preflight I/O so a
     // registry update mid-verification can never dispatch an unchecked entry.
     const latest = this.entry();
-    if (!latest || declarativeRetired(latest, this.now) || !sameDeclarativeEntry(adapter, latest)) return undefined;
+    if (!latest || declarativeRetired(latest, this.now) || this.now >= (offerDeadline ?? Infinity) || !sameDeclarativeEntry(adapter, latest)) return undefined;
     if (quota && !allowance) return undefined;
     if (allowance?.remaining === 0) throw this.exhausted(allowance);
-    return { adapter, grant, ...(allowance ? { allowance } : {}) };
+    return { adapter, grant, ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
+  }
+
+  private async checkPublicOffer(adapter: DeclarativeAdapter, caller?: AbortSignal) {
+    const gate = adapter.declarative.freeOfferGate!;
+    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(caller ? [caller] : [])]);
+    const response = await diagnosticFetch(this.transport(() => this.assertActiveEntry(adapter)), this.id, 'account')(gate.url, { redirect: 'error', signal });
+    if (!response.ok) { await response.body?.cancel(); return; }
+    const body = await readBoundedJson(response, signal, MODELS_MAX_BYTES);
+    const instant = (path: string) => {
+      const value = metadataValue(body, path);
+      return typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value) ? Date.parse(value) : NaN;
+    };
+    const now = this.now, checkedAt = instant(gate.checkedAt), deadline = instant(gate.expiresAt);
+    if (metadataValue(body, gate.active) !== true || metadataValue(body, gate.model) !== adapter.model
+      || !Number.isFinite(deadline) || deadline <= now || !Number.isFinite(checkedAt) || Math.abs(now - checkedAt) > gate.maxAgeMs) return;
+    if (!gate.budgets.every(({ used, cap, integer }) => {
+      const consumed = metadataValue(body, used), limit = metadataValue(body, cap);
+      return typeof consumed === 'number' && typeof limit === 'number' && Number.isFinite(consumed) && Number.isFinite(limit)
+        && consumed >= 0 && consumed < limit && (!integer || count(consumed) && count(limit));
+    })) return;
+    return deadline;
   }
 
   async available(signal?: AbortSignal): Promise<boolean> {
-    try { return !!(await this.verifiedAccess(signal, true)); }
+    const entry = this.entry();
+    try {
+      if (entry?.declarative.freeOfferGate && declarativeRetired(entry, this.now)) {
+        const expired = new SourceError('refused', `${this.id} free promotion expired`);
+        expired.failureCause = 'offer_ended';
+        throw expired;
+      }
+      if (entry?.declarative.compatibleApi) return !declarativeRetired(entry, this.now) && await this.compatibleAvailable(entry, signal);
+      return !!(await this.verifiedAccess(signal, true));
+    }
     catch (error) {
+      if (entry?.declarative.compatibleApi?.liveHealthProbe) signal?.throwIfAborted();
       if (error instanceof SourceError && error.code === 'quota') throw error;
       observeAvailabilityFailure(error);
+      return false;
+    }
+  }
+
+  async healthCheck(caller?: AbortSignal) {
+    if (!this.entry()?.declarative.compatibleApi?.liveHealthProbe) return this.available(caller);
+    try {
+      const signal = AbortSignal.any([...(caller ? [caller] : []), AbortSignal.timeout(30000)]);
+      await this.complete({ model: this.id, cwd: this.options.directory ?? configRoot(), messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+        tools: [], stream: false, maxTokens: 16 }, signal);
+      return true;
+    } catch (error) {
+      caller?.throwIfAborted();
+      if (error instanceof SourceError && error.code === 'quota') throw error;
       return false;
     }
   }
@@ -670,8 +864,10 @@ export class DeclarativeApi implements Source {
     if (!initial) throw new SourceError('refused', `${this.id} is not in the current adapter registry`);
     if (request.imageInput && !initial.modalities.includes('image')) throw requestRefusal(`${this.id} supports text requests only`);
     if (declarativeRetired(initial, this.now)) {
+      if (initial.declarative.freeOfferGate) throw new SourceError('refused', `${this.id} vetted free promotion expired; select another free route`);
       throw new SourceError('refused', `${this.id} declarative free offer expired or retired; select another free route`);
     }
+    if (initial.declarative.compatibleApi) return this.completeCompatible(initial, request, caller, progress);
     const directory = this.options.directory ?? configRoot();
     const policy = declarativeDataSharingPolicy(initial);
     const unverified = initial.declarative.directKeyPrefix ? 'logged_out' : 'refused';
@@ -701,7 +897,7 @@ export class DeclarativeApi implements Source {
       throw new SourceError(unverified, `${this.id} declarative free offer could not be verified`);
     }
 
-    const { adapter: current, grant, allowance } = verified;
+    const { adapter: current, grant, allowance, offerDeadline } = verified;
     const config = current.declarative;
     const model = migratedAdapters.has(this.id) ? undefined : current.model;
     const checkedCalls = (calls: ToolCall[]) => {
@@ -738,7 +934,9 @@ export class DeclarativeApi implements Source {
       observeAttemptDispatch({ model: current.model, account: 'vaulted', maxOutputTokens: request.maxTokens });
       const beforeConnect = () => {
         this.assertActiveEntry(current);
-        if (allowance && this.now >= allowance.resetAt) throw new SourceError('refused', `${this.id} allowance changed before dispatch`);
+        if (this.now >= Math.min(allowance?.resetAt ?? Infinity, offerDeadline ?? Infinity)) {
+          throw new SourceError('refused', `${this.id} allowance changed before dispatch`);
+        }
       };
       beforeConnect();
       const response = await diagnosticFetch(this.transport(beforeConnect), this.id, 'chat.completions')(`${grant.base_url}${current.declarative.apiPath}`, {
@@ -838,10 +1036,58 @@ export class DeclarativeApi implements Source {
   async close(): Promise<void> {
     this.shutdown.abort();
     this.metadata.close();
+    await this.compatibleClient?.close();
   }
 }
 
 type DeclarativeSetupSquire = SetupSquire & Partial<Pick<BrowserSquire, 'signup' | 'call'>>;
+
+export async function setupAccountPath(adapter: DeclarativeAdapter, { directory, signal, notify, env = process.env, fetcher = fetch }: {
+  directory: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv; fetcher?: typeof fetch; notify(line: string): void;
+}) {
+  const { id, model } = adapter;
+  const config = adapter.declarative.compatibleApi?.accountPath;
+  if (!config || !isVaultProvider(id)) throw new Error(`${id} account path is not configured`);
+  const name = adapter.declarative.name ?? id;
+  if (!(await readDataSharingConsent(directory, [id], [declarativeDataSharingPolicy(adapter)])).includes(id)) {
+    throw new Error(`${name} requires its current data-sharing approval`);
+  }
+  const source = new DeclarativeApi(id, { directory, adapter: () => adapter });
+  if (await source.available(signal)) { notify(`${name}: saved access reused`); return; }
+  const key = await readVaultGrant(id, directory, env);
+  if (!key) throw new Error(`${name} needs its API token: run usegrunt vault set ${id}`);
+  const read = async (path: string) => {
+    try {
+      const timeout = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(30000)]);
+      const response = await fetcher(`${key.base_url}${path}`, { headers: { Authorization: `Bearer ${key.token}` }, redirect: 'error', signal: timeout });
+      if (response.status !== 200) { await response.body?.cancel(); return {}; }
+      return await readBoundedJson(response, timeout, MODELS_MAX_BYTES);
+    } catch { signal?.throwIfAborted(); return {}; }
+  };
+  const setting = `${id.toUpperCase().replaceAll('-', '_')}_${config.field.toUpperCase()}`;
+  const configured = gruntEnv(setting, env)?.trim().toLowerCase();
+  const ids = new Set<string>();
+  if (configured) {
+    try { ids.add(accountIdentifier(configured)); }
+    catch { throw new Error(`GRUNT_${setting} is not a valid ${id} account ID`); }
+  } else {
+    const { result } = await read(config.discoveryPath);
+    for (const account of Array.isArray(result) ? result : []) {
+      try { ids.add(accountIdentifier(object(account).id)); } catch { /* Ignore invalid entries. */ }
+    }
+  }
+  const query = new URLSearchParams({ [config.catalogQuery]: config.catalogSearch });
+  for (const account of ids) {
+    signal?.throwIfAborted();
+    const response = await read(`${config.prefix}/${account}${config.suffix}${config.catalogPath}?${query}`);
+    if (response.success !== true || !Array.isArray(response.result) || !response.result.some(row => object(row).name === model)) continue;
+    signal?.throwIfAborted();
+    await writeDeclarativeProviderGrant(id, { [config.field]: account }, directory);
+    notify(`${name}: connected through the local Grunt vault`);
+    return;
+  }
+  throw new Error(`The API token in the local Grunt vault cannot reach ${name} on a listed account; set GRUNT_${setting} if the token lists none`);
+}
 
 export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: {
   directory: string;

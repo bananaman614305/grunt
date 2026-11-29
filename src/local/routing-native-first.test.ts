@@ -1,3 +1,4 @@
+import { DeclarativeApi } from './declarative-api.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { StickyRouter } from './routing.js';
@@ -7,7 +8,6 @@ import { Kilo } from './kilo.js';
 import { MistralVibe } from './mistral-vibe.js';
 import { Perch } from './perch.js';
 import { Pollinations } from './pollinations.js';
-import { Zro } from './zro.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 
 // A request with function tools draws from native tool-calling sources before JSON-bridged ones
@@ -173,7 +173,7 @@ it('spreads concurrent text-only tasks across all idle sources as before', async
 
 it('marks exactly the JSON-bridged adapters, and keeps the mark through a consent guard', async () => {
   const bridged = [new MistralVibe(), new Perch(), new Pollinations()];
-  const native = [new Kilo(), new Zro()];
+  const native = [new Kilo(), new DeclarativeApi('zro')];
   expect(bridged.map(item => item.jsonToolBridge)).toEqual([true, true, true]);
   expect(native.map(item => item.jsonToolBridge === true)).toEqual([false, false]);
   expect(new ConsentSource(bridged[0]!, '/nonexistent').jsonToolBridge).toBe(true);

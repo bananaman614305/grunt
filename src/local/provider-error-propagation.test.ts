@@ -6,7 +6,7 @@ import { parseStatus, renderDashboard } from './dashboard.js';
 import { configureCodex } from './harnesses.js';
 import { observeDaemon } from './observe.js';
 import { classifyHttpFailure } from './provider-error.js';
-import { PromotionalApi } from './promotional-api.js';
+import { DeclarativeApi } from './declarative-api.js';
 import { RETIRE_AFTER_FAILURES } from './routing.js';
 import { SourceStatus } from './source-status.js';
 import { bundledRegistry } from '../registry.js';
@@ -175,7 +175,7 @@ it('classifies HTTP provider failures consistently and preserves BeatAPI 403 ban
     directory: dir,
     fetcher: async () => new Response('banned', { status: 403 })
   });
-  const expired = new PromotionalApi('fikra', { directory: dir, now: () => Date.parse('2026-12-01T00:00:00Z') });
+  const expired = new DeclarativeApi('fikra', { directory: dir, now: () => Date.parse('2026-12-01T00:00:00Z') });
   const sources = new Sources([beatapi, expired], { registry: () => bundledRegistry });
   pools.push(sources);
 
