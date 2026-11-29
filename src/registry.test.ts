@@ -448,9 +448,40 @@ it.each([
   ['ReDoS nested quantifier regex', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, transport: { ...validDeclarativeApp.declarativeApp!.transport, type: 'oneshot-exec', args: ['-p', '{{prompt}}'], promptInput: 'arg', output: { format: 'plain' }, errors: { quota: '(a+)+$' } } } }],
   ['archive non-https url', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, installer: { type: 'archive', urls: { 'linux-x64': 'http://evil.example/a.tar.gz' }, bin: 'cli' } } }],
   ['missing declarativeApp object', { declarativeApp: undefined }],
-  ['both declarative and declarativeApp', { declarative: validDeclarative.declarative }]
+  ['both declarative and declarativeApp', { declarative: validDeclarative.declarative }],
+  ['seedFiles traversal path', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, seedFiles: { '../escape.json': '{}' } } }],
+  ['seedFiles dot segment', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, seedFiles: { './settings.json': '{}' } } }],
+  ['seedFiles control char', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, seedFiles: { '.cfg/a.json': 'bad\u0000byte' } } }],
+  ['seedFiles oversized content', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, seedFiles: { '.cfg/big.txt': 'x'.repeat(4097) } } }],
+  ['empty logoutArgs', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, auth: { ...validDeclarativeApp.declarativeApp!.auth, logoutArgs: [] } } }],
+  ['logoutArgs on none auth', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, auth: { type: 'none', logoutArgs: ['logout'] } } }]
 ])('rejects invalid declarative:app adapter: %s', (_label, patch) => {
   expect(adapterErrors({ ...validDeclarativeApp, ...patch }).length).toBeGreaterThan(0);
+});
+
+it('accepts seedFiles and logoutArgs and ships both omi and copilot in v2 while omitting them from v1', async () => {
+  const withSeedAndLogout: Adapter = {
+    ...validDeclarativeApp,
+    declarativeApp: {
+      ...validDeclarativeApp.declarativeApp!,
+      seedFiles: { '.sample/settings.json': '{\n  "storeTokenPlaintext": true\n}\n' },
+      auth: { ...validDeclarativeApp.declarativeApp!.auth, type: 'browser-url', command: ['login'], allowedOrigins: ['https://auth.samplecli.example'], logoutArgs: ['logout'] }
+    }
+  };
+  expect(adapterErrors(withSeedAndLogout)).toEqual([]);
+
+  const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
+  const copilot = bundledRegistry.adapters.find(adapter => adapter.id === 'copilot');
+  expect(omi?.install).toBe(DECLARATIVE_APP_INSTALL);
+  expect(omi?.declarativeApp?.auth.type === 'device-code' ? omi.declarativeApp.auth.logoutArgs : undefined).toEqual(['logout']);
+  expect(copilot?.install).toBe(DECLARATIVE_APP_INSTALL);
+  expect(copilot?.declarativeApp?.execution).toBe('inference');
+  expect(copilot?.declarativeApp?.seedFiles?.['.copilot/settings.json']).toContain('storeTokenPlaintext');
+
+  const v1 = JSON.parse(await readFile(new URL('../site/registry.json', import.meta.url), 'utf8')) as { adapters: Adapter[] };
+  const v2 = JSON.parse(await readFile(new URL('../site/v2/registry.json', import.meta.url), 'utf8')) as { adapters: Adapter[] };
+  expect(v1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
+  expect(v2.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['omi', 'copilot']));
 });
 
 it('leaves ended offers out of the published registry and the packaged copy', async () => {

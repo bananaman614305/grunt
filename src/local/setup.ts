@@ -999,7 +999,8 @@ export class BrowserSquire implements SetupSquire {
     const customGoal = goal === undefined ? undefined : `${goal}${hints}${this.options.dataSharingApproved?.includes(provider) ? ' Grunt setup enables this free source by default. You may accept its required data-sharing disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; report any required consent for grouped setup approval.'}`;
     return (customGoal ?? `Use the user's existing ${provider} account or sign up for one. ${provider === 'runcrate' ? 'Use GitHub OAuth for the free path; do not use Google OAuth because that path requires billing.' : "Prefer Google OAuth using the user's Squire-connected identity."} Capture an existing working API key when the site can show its value; create one API key for grunt only when none can be captured. Store it in this user's Squire vault with service ${provider}. Use operate_extract to capture the key directly into the vault; never put its value in your answer.${provider === 'kilo' ? ' Reuse the existing profile API key without resetting it. Capture with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.' : ''}${provider === 'nvidia' ? ' Capture the API key with api_hosts ["integrate.api.nvidia.com"] and auth_shape "bearer". Never reset or rotate an existing key.' : ''}${provider === 'zro' ? ` Go straight to the API keys page; do not open billing or plan pages, and do not cancel, downgrade, remove a payment method or create another account. Capture the API key with api_hosts ["${ZRO_STORE.api_hosts[0]}"] and auth_shape "bearer". Store service zro, label ${ZRO_STORE.label}. Only the newest Zro key answers, so capture the newest key when its value is shown. Never reset or rotate an existing key.` : ''}${provider === 'tokenharbor' ? ` Go straight to the API keys page. Capture with api_hosts ["${TOKENHARBOR_STORE.api_hosts[0]}"] and auth_shape "bearer", service tokenharbor, label ${TOKENHARBOR_STORE.label}. Do not create a second key if an existing key can be captured, and never reset or rotate an existing key.` : ''}${freeProviderInstructions[provider] ?? ''}${hints}${this.options.dataSharingApproved?.includes(provider) ? ' Grunt setup enables this free source by default. You may accept its required prompt/response retention, staff review and provider training disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; if the API key requires that consent, report it for the grouped setup approval.'} No paid plan or payment method. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Stop on provider refusal.`) + termsInstruction;
     };
-    const withHints = hinted ? compose(` Provider hints (page, control, value, in order): ${hinted}`) : undefined;
+    const includeHints = Boolean(hinted) && !(goal !== undefined && goal.includes(hinted!));
+    const withHints = includeHints ? compose(` Provider hints (page, control, value, in order): ${hinted}`) : undefined;
     // Hints are optional; drop them rather than exceed the drive's goal limit.
     const instruction = withHints !== undefined && withHints.length <= DRIVE_GOAL_LIMIT ? withHints : compose('');
     const signal = this.serviceSignal(provider);
@@ -1447,9 +1448,10 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       } else if (isDeclarativeAppAdapter(declarative)) {
         await setupDeclarativeApp(declarative, {
           directory: location,
-          squire: squire as SetupSquire & Partial<Pick<BrowserSquire, 'signup'>>,
+          squire: squire as SetupSquire & Partial<Pick<BrowserSquire, 'signup' | 'cancelSignup'>>,
           notify,
           background: options.background ?? false,
+          ...(options.force ? { force: true } : {}),
           connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
           ...(options.signal ? { signal: options.signal } : {})
         });

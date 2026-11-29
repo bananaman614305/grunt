@@ -8,9 +8,10 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { configRoot } from '../brand.js';
-import { ID_PATTERN, safePublicHttpsUrl } from '../registry.js';
-import type { DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
+import { ID_PATTERN, isDeclarativeAppAdapter, safePublicHttpsUrl } from '../registry.js';
+import type { DeclarativeAppAdapter, DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { readEffectiveRegistry } from './registry.js';
 import { SourceError } from './source.js';
 
 const execFileAsync = promisify(execFile);
@@ -97,6 +98,47 @@ export async function prepareAppDirectories(id: string, directory = configRoot()
   return paths;
 }
 
+const SAFE_SEED_REL_PATH = /^(?!\/)(?!.*\.\.)[A-Za-z0-9._/-]{1,160}$/;
+
+/** Write non-secret initial configuration files into the sandbox home if absent. */
+export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<string, string>): Promise<void> {
+  if (!seedFiles) return;
+  const entries = Object.entries(seedFiles);
+  if (!entries.length) return;
+  const realHome = await realpath(homeDir);
+  for (const [relPath, content] of entries) {
+    if (!SAFE_SEED_REL_PATH.test(relPath) || relPath.endsWith('/') || relPath.includes('//')) {
+      throw new SourceError('refused', `Unsafe declarative app seed file path: ${relPath}`);
+    }
+    const segments = relPath.split('/');
+    if (segments.some(seg => !seg || seg === '.' || seg === '..')) {
+      throw new SourceError('refused', `Unsafe declarative app seed file path: ${relPath}`);
+    }
+    let current = realHome;
+    for (const dirSeg of segments.slice(0, -1)) {
+      current = join(current, dirSeg);
+      try {
+        await mkdir(current, { mode: 0o700 });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+      const st = await lstat(current);
+      if (!st.isDirectory() || st.isSymbolicLink() || !hasOwnerMode(st, 0, 0o077)) {
+        throw new SourceError('not_installed', `Unsafe private app directory: ${current}`);
+      }
+    }
+    const target = join(current, segments.at(-1)!);
+    if (!resolve(target).startsWith(`${realHome}${sep}`)) {
+      throw new SourceError('refused', `Seed file escapes sandbox home: ${relPath}`);
+    }
+    try {
+      await writeFile(target, content, { mode: 0o600, flag: 'wx' });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    }
+  }
+}
+
 export async function readAppState(id: string, directory = configRoot()): Promise<DeclarativeAppState | undefined> {
   const paths = appSandboxPaths(id, directory);
   try {
@@ -169,10 +211,49 @@ async function removeTree(target: string): Promise<void> {
   }
 }
 
-export async function cleanAppSandbox(id: string, directory = configRoot()): Promise<boolean> {
+export async function cleanAppSandbox(
+  id: string,
+  directory = configRoot(),
+  options?: { adapter?: DeclarativeAppAdapter; backend?: SandboxBackend }
+): Promise<boolean> {
   return withAppLock(`${resolve(directory)}:${id}`, async () => {
     const paths = appSandboxPaths(id, directory);
     const existed = existsSync(paths.root) || existsSync(paths.stateFile);
+    const adapter = options?.adapter;
+    const auth = adapter?.declarativeApp.auth;
+    if (adapter && auth && auth.type !== 'none' && auth.logoutArgs?.length && existsSync(paths.pkg) && existsSync(paths.home)) {
+      const state = await readAppState(id, directory);
+      if (state && (await resolveInstalledBinary(paths.pkg, state.binaryRelPath))) {
+        let logoutWork: string | undefined;
+        try {
+          const backend = options?.backend ?? await detectSandboxBackend();
+          if (backend) {
+            await mkdir(paths.tmp, { recursive: true, mode: 0o700 });
+            logoutWork = await mkdtemp(join(paths.tmp, 'logout-'));
+            const visible = sandboxPathsFor(backend, paths.pkg, logoutWork);
+            const { mounts } = await collectHostRuntimeMounts({ needsUv: adapter.declarativeApp.installer.type === 'uv' });
+            const binInSandbox = join(visible.pkg, state.binaryRelPath);
+            await runSandboxedCommand(binInSandbox, auth.logoutArgs, {
+              mode: 'run',
+              pkgDir: paths.pkg,
+              homeDir: paths.home,
+              workDir: logoutWork,
+              extraRuntimeMounts: mounts,
+              ...(adapter.declarativeApp.env ? { env: adapter.declarativeApp.env } : {})
+            }, {
+              signal: AbortSignal.timeout(10000),
+              timeoutMs: 10000,
+              maxOutputBytes: 64 * 1024,
+              backend
+            });
+          }
+        } catch {
+          // Best-effort logout before removing the sandbox; never block teardown.
+        } finally {
+          if (logoutWork) await rm(logoutWork, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+    }
     await removeTree(paths.root);
     await rm(paths.stateFile, { force: true });
     return existed;
@@ -498,7 +579,14 @@ export async function buildBwrapInvocation(
   pathEntries.push('/usr/local/bin', '/usr/bin', '/bin');
 
   bwrapArgs.push('--chdir', SANDBOX_WORK, '--', program, ...args);
-  const env = stripSandboxEnv(spec.env ?? {}, SANDBOX_HOME, pathEntries);
+  const env = stripSandboxEnv(
+    {
+      ...(spec.openerDir ? { BROWSER: join(SANDBOX_OPENERS, 'xdg-open') } : {}),
+      ...(spec.env ?? {})
+    },
+    SANDBOX_HOME,
+    pathEntries
+  );
   return { args: bwrapArgs, env, cwd: resolve(spec.workDir) };
 }
 
@@ -530,7 +618,11 @@ export async function spawnSandboxed(
     '/bin'
   ];
   const env = stripSandboxEnv(
-    { ...(spec.env ?? {}), ...(spec.openerPipePath ? { GRUNT_OPENER_PIPE: resolve(spec.openerPipePath) } : {}) },
+    {
+      ...(spec.openerDir ? { BROWSER: join(resolve(spec.openerDir), 'xdg-open') } : {}),
+      ...(spec.env ?? {}),
+      ...(spec.openerPipePath ? { GRUNT_OPENER_PIPE: resolve(spec.openerPipePath) } : {})
+    },
     home,
     pathEntries,
     resolve(spec.workDir)
@@ -995,16 +1087,25 @@ export async function appsCommand(args: string[], directory = configRoot()): Pro
     return;
   }
   if (sub === 'clean') {
+    const registry = readEffectiveRegistry(directory);
+    const adapterFor = (id: string) => {
+      const candidate = registry.adapters.find(adapter => adapter.id === id);
+      return isDeclarativeAppAdapter(candidate) ? candidate : undefined;
+    };
     const target = args[1];
     if (!target || target === '--all') {
       const installed = await listInstalledApps(directory);
       if (!installed.length) { console.log('No sandboxed declarative apps to remove.'); return; }
-      for (const app of installed) await cleanAppSandbox(app.id, directory);
+      for (const app of installed) {
+        const adapter = adapterFor(app.id);
+        await cleanAppSandbox(app.id, directory, adapter ? { adapter } : undefined);
+      }
       console.log(`Removed ${installed.length} sandboxed app(s): ${installed.map(a => a.id).join(', ')}`);
       return;
     }
     if (!ID_PATTERN.test(target)) throw new Error(`Invalid app id: ${target}`);
-    const removed = await cleanAppSandbox(target, directory);
+    const adapter = adapterFor(target);
+    const removed = await cleanAppSandbox(target, directory, adapter ? { adapter } : undefined);
     console.log(removed ? `Removed sandboxed app ${target}.` : `Sandboxed app ${target} is not installed.`);
     return;
   }

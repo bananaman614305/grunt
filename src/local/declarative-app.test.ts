@@ -605,4 +605,111 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     expect(reply.text).toBe('got:hello stdin');
     await stdinSource.close();
   });
+
+  it('seeds seedFiles before login, honors force over signupBackoffUntil, and cancels a lingering browser signup once CLI login succeeds', async () => {
+    const backend = await detectSandboxBackend();
+    if (!backend || backend.kind !== 'bwrap') return;
+
+    const configDir = await makeTemp('grunt-dapp-seed-cancel-');
+    const cliScript = [
+      '#!/usr/bin/env node',
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const settingsPath = path.join(process.env.HOME, ".demo", "settings.json");',
+      'const authPath = path.join(process.env.HOME, ".demo", "config.json");',
+      'if (process.argv[2] === "login") {',
+      '  if (!fs.existsSync(settingsPath)) { console.error("missing seed settings"); process.exit(2); }',
+      '  const cfg = JSON.parse(fs.readFileSync(settingsPath, "utf8"));',
+      '  if (!cfg.storeTokenPlaintext) { console.error("plaintext disabled"); process.exit(3); }',
+      '  console.log("To authenticate, visit https://github.com/login/device and enter code ABCD-1234");',
+      '  setTimeout(() => {',
+      '    fs.writeFileSync(authPath, JSON.stringify({ loggedInUsers: [{ login: "tester" }] }));',
+      '    process.exit(0);',
+      '  }, 150);',
+      '}'
+    ].join('\n') + '\n';
+    const archiveBytes = await packCliTarGz('seed-cli', cliScript);
+    const adapter: DeclarativeAppAdapter = {
+      id: 'seed-app',
+      kind: 'model',
+      tier: 'experimental',
+      weight: 0.01,
+      modalities: ['text'],
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'inference',
+        installer: {
+          type: 'archive',
+          urls: { 'linux-x64': 'https://releases.seed.example/seed-cli.tar.gz', 'linux-arm64': 'https://releases.seed.example/seed-cli.tar.gz' },
+          bin: 'seed-cli'
+        },
+        seedFiles: {
+          '.demo/settings.json': '{"storeTokenPlaintext":true}\n'
+        },
+        auth: {
+          type: 'device-code',
+          command: ['login'],
+          allowedOrigins: ['https://github.com'],
+          urlPattern: '^https://github\\.com/login/device',
+          codePattern: 'enter code ([A-Z0-9]{4}-[A-Z0-9]{4})',
+          authFile: '.demo/config.json'
+        },
+        transport: {
+          type: 'oneshot-exec',
+          args: ['{{prompt}}'],
+          promptInput: 'arg',
+          output: { format: 'plain' }
+        },
+        disclosure: 'Prompts go to Seed App.',
+        policyVersion: '2026-11-28',
+        policyUrl: 'https://seed.example/privacy',
+        name: 'Seed CLI'
+      }
+    };
+    await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+
+    // First attempt fails and records durable backoff.
+    await expect(setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => { throw new Error('temporary failure'); } },
+      notify: () => {},
+      background: false,
+      backend,
+      fetcher: async () => new Response(archiveBytes, { status: 200 })
+    })).rejects.toThrow('temporary failure');
+    expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(true);
+
+    // Without force, backoff blocks immediate retry.
+    await expect(setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => {} },
+      notify: () => {},
+      background: false,
+      backend,
+      fetcher: async () => new Response(archiveBytes, { status: 200 })
+    })).rejects.toThrow(/backed off/i);
+
+    // With force: true, backoff is bypassed; if Squire's browser signup hangs after the CLI
+    // has already exited 0 and saved valid credentials, setup cancels the lingering browser
+    // session instead of timing out.
+    let rejectPendingBrowser!: (err: Error) => void;
+    const cancelSignup = vi.fn(async () => {
+      rejectPendingBrowser(new Error('Provider signup cancelled'));
+    });
+    const signup = vi.fn(() => new Promise<void>((_resolve, reject) => {
+      rejectPendingBrowser = reject;
+    }));
+    await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup, cancelSignup },
+      notify: () => {},
+      background: false,
+      force: true,
+      backend,
+      fetcher: async () => new Response(archiveBytes, { status: 200 })
+    });
+    expect(signup).toHaveBeenCalledTimes(1);
+    expect(cancelSignup).toHaveBeenCalledWith('seed-app');
+    expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(false);
+  });
 });
