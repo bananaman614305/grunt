@@ -1314,15 +1314,19 @@ Gödel Machines, it receives the approved request payload without generated
 handoff context.
 
 The static registry is maintained in `registry/adapters.json`. Its full
-published form goes to `site/v3/registry.json` (and the npm package's
+published form goes to `site/v4/registry.json` (and the npm package's
 `dist/registry/adapters.json`): an adapter whose `expires` day has passed is
 left out, and the rest of its tier is scaled to keep the tier weight.
-`tsx src/registry.ts registry/adapters.json --publish site/v3/registry.json`
-writes it, and GitHub Pages serves it at `https://grunt.run/v3/registry.json`.
+`tsx src/registry.ts registry/adapters.json --publish site/v4/registry.json`
+writes it, and GitHub Pages serves it at `https://grunt.run/v4/registry.json`.
+Release `0.10.26` syncs `https://grunt.run/v3/registry.json` (`--publish-v3`),
+which omits `declarative:app` entries requiring `seedFiles` (such as `copilot`)
+and strips `auth.logoutArgs` so `0.10.26` validates cleanly.
 Releases up to `0.10.25` reject the whole registry when a shipped adapter other
-than Kilo lists image input, or when it lists a `builtin:` adapter they do not
-know. The older feeds therefore list every other adapter as text only and leave
-out adapters added later, such as `cloudflare`. The v2 projection (`tsx src/registry.ts registry/adapters.json --publish-v2 site/v2/registry.json`)
+than Kilo lists image input, when it lists a `builtin:` adapter they do not
+know, or when a `declarative:app` entry includes `seedFiles` or `auth.logoutArgs`.
+The older feeds therefore list every other adapter as text only and leave
+out adapters added later, such as `cloudflare` and `copilot`. The v2 projection (`tsx src/registry.ts registry/adapters.json --publish-v2 site/v2/registry.json`)
 is served at `https://grunt.run/v2/registry.json` for `0.10.24` and `0.10.25`.
 A v1-compatible projection (`tsx src/registry.ts registry/adapters.json --publish-v1 site/registry.json`)
 also omits `declarative:app` entries and rescales the remaining tier weights,
@@ -1334,7 +1338,8 @@ discovering and adding `declarative:app` entries such as `omi` requires
 updating to `usegrunt >= 0.10.24` (which switched primary sync to
 `https://grunt.run/v2/registry.json`, upgrades pre-v2 caches, and uses the
 effective synced registry during `usegrunt add`). Image routes beyond Kilo
-need the release that syncs the v3 feed. A shipped adapter id, an entry whose `install` is `declarative:openai`
+need `>= 0.10.26` (v3 feed), and `declarative:app` entries using `seedFiles`
+or `auth.logoutArgs` (such as `copilot`) need `>= 0.10.27` (v4 feed). A shipped adapter id, an entry whose `install` is `declarative:openai`
 (with a strictly validated `declarative` OpenAI-compatible config), an entry
 whose `install` is `declarative:app` (with a strictly validated `declarativeApp`
 sandboxed CLI config), or an entry whose `install` is `npm:<package>`, goes in
@@ -1354,7 +1359,7 @@ identifiers are ignored locally and cannot install new code.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
-If-None-Match. It tries `https://grunt.run/v3/registry.json` first and falls back
+If-None-Match. It tries `https://grunt.run/v4/registry.json` first and falls back
 to `https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json`
 if that default endpoint is unreachable, invalid or older than the retained
 registry. An explicit `GRUNT_REGISTRY_URL` is used on its own. It writes the
