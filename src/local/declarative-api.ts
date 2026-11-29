@@ -296,31 +296,33 @@ export function matchesDeclarativeModel(returned: unknown, expected: string, hea
   return false;
 }
 
-function sharedProviderDomain(apiHost: string, signupHost: string): string | undefined {
-  const apiParts = apiHost.toLowerCase().split('.');
-  const signupParts = signupHost.toLowerCase().split('.');
-  if (apiParts.length < 3 || signupParts.length < 3) return undefined;
-  const parent = apiParts.slice(1).join('.');
-  if (parent !== signupParts.slice(1).join('.')) return undefined;
-  const parentLabels = parent.split('.');
-  if (parentLabels.length === 2 && parentLabels[1]!.length === 2
-    && /^(?:co|com|org|net|gov|edu|ac|ne|or|go)$/.test(parentLabels[0]!)) {
-    return undefined;
-  }
-  return isPublicDnsHostname(parent) ? parent : undefined;
-}
+// Exact extra Squire vault allowed_hosts verified during live provider trials
+// when a provider's signup host is a subdomain (not the apex) or key creation
+// occurs on a second verified provider host. Never infer shared parent domains.
+const VERIFIED_DECLARATIVE_VAULT_HOSTS: Readonly<Record<string, {
+  apiHost: string;
+  signupHost: string;
+  extra: readonly string[];
+}>> = {
+  anyapi: { apiHost: 'api.anyapi.ai', signupHost: 'dash.anyapi.ai', extra: ['*.anyapi.ai'] },
+  exaone: { apiHost: 'api.exaone.ai', signupHost: 'id.exaone.ai', extra: ['docs.exaone.ai', '*.exaone.ai'] },
+  orcarouter: { apiHost: 'api.orcarouter.ai', signupHost: 'www.orcarouter.ai', extra: ['*.orcarouter.ai'] }
+};
 
-export function isDeclarativeAllowedHost(host: string, apiHost: string, signupHost: string): boolean {
+export function isDeclarativeAllowedHost(adapterId: string, host: string, apiHost: string, signupHost: string): boolean {
   const normalized = host.toLowerCase();
   const normalizedApi = apiHost.toLowerCase();
   const normalizedSignup = signupHost.toLowerCase();
   if (normalized === normalizedApi || normalized === normalizedSignup || normalized === `*.${normalizedSignup}`) {
     return true;
   }
-  const parent = sharedProviderDomain(normalizedApi, normalizedSignup);
-  if (!parent) return false;
-  return normalized === parent || normalized === `*.${parent}`
-    || (normalized.endsWith(`.${parent}`) && isPublicDnsHostname(normalized));
+  const verified = Object.hasOwn(VERIFIED_DECLARATIVE_VAULT_HOSTS, adapterId)
+    ? VERIFIED_DECLARATIVE_VAULT_HOSTS[adapterId]
+    : undefined;
+  return !!verified
+    && verified.apiHost === normalizedApi
+    && verified.signupHost === normalizedSignup
+    && verified.extra.includes(normalized);
 }
 
 export function declarativeSquireStore(adapter: DeclarativeAdapter) {
@@ -660,7 +662,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   if (!store) throw new Error(`${adapter.id} has an invalid API endpoint`);
   const apiHost = store.api_hosts[0]!;
   const signupHost = new URL(adapter.signup).hostname;
-  const allowedHost = (host: string) => isDeclarativeAllowedHost(host, apiHost, signupHost);
+  const allowedHost = (host: string) => isDeclarativeAllowedHost(adapter.id, host, apiHost, signupHost);
   const probeSource = (loadGrant?: () => Promise<FreeApiGrant>) => new DeclarativeApi(adapter.id, {
     directory,
     adapter: () => adapter,

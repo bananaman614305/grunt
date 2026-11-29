@@ -670,21 +670,39 @@ it.each(['expires', 'inactive', 'mutated'] as const)('rechecks registry entry an
   await completionSource.close();
 });
 
-it('handles null tool_calls, header-attested bare upstream model IDs, and multi-subdomain Squire allowed_hosts', async () => {
-  // 1) Multi-subdomain Squire allowed_hosts matching + public suffix / foreign host rejection.
+it('handles null tool_calls, header-attested bare upstream model IDs, and strictly scoped Squire allowed_hosts', async () => {
+  // 1) Exact-host preservation + verified per-provider extra vault hosts only.
+  for (const host of ['api.inferall.ai', 'inferall.ai', '*.inferall.ai']) {
+    expect(isDeclarativeAllowedHost('inferall', host, 'api.inferall.ai', 'inferall.ai')).toBe(true);
+  }
   for (const host of ['api.exaone.ai', 'id.exaone.ai', 'docs.exaone.ai', '*.exaone.ai']) {
-    expect(isDeclarativeAllowedHost(host, 'api.exaone.ai', 'id.exaone.ai')).toBe(true);
+    expect(isDeclarativeAllowedHost('exaone', host, 'api.exaone.ai', 'id.exaone.ai')).toBe(true);
   }
   for (const host of ['api.anyapi.ai', 'dash.anyapi.ai', '*.anyapi.ai']) {
-    expect(isDeclarativeAllowedHost(host, 'api.anyapi.ai', 'dash.anyapi.ai')).toBe(true);
+    expect(isDeclarativeAllowedHost('anyapi', host, 'api.anyapi.ai', 'dash.anyapi.ai')).toBe(true);
   }
   for (const host of ['api.orcarouter.ai', 'www.orcarouter.ai', '*.orcarouter.ai']) {
-    expect(isDeclarativeAllowedHost(host, 'api.orcarouter.ai', 'www.orcarouter.ai')).toBe(true);
+    expect(isDeclarativeAllowedHost('orcarouter', host, 'api.orcarouter.ai', 'www.orcarouter.ai')).toBe(true);
   }
-  expect(isDeclarativeAllowedHost('evil.example', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
-  expect(isDeclarativeAllowedHost('*.ai', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
-  expect(isDeclarativeAllowedHost('*.co.uk', 'api.co.uk', 'www.co.uk')).toBe(false);
-  expect(isDeclarativeAllowedHost('evil.example', 'api.promo.example', 'promo.example')).toBe(false);
+  // Unverified sibling hosts, foreign hosts, and mismatched provider hosts are rejected.
+  expect(isDeclarativeAllowedHost('exaone', 'other.exaone.ai', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
+  expect(isDeclarativeAllowedHost('exaone', 'evil.example', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
+  expect(isDeclarativeAllowedHost('exaone', '*.ai', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
+  expect(isDeclarativeAllowedHost('exaone', '*.exaone.ai', 'api.github.io', 'id.github.io')).toBe(false);
+  expect(isDeclarativeAllowedHost('anyapi', 'other.anyapi.ai', 'api.anyapi.ai', 'dash.anyapi.ai')).toBe(false);
+  expect(isDeclarativeAllowedHost('orcarouter', 'other.orcarouter.ai', 'api.orcarouter.ai', 'www.orcarouter.ai')).toBe(false);
+  // Shared-parent hosting suffixes and cross-tenant hosts/wildcards are always rejected.
+  for (const host of ['other-tenant.github.io', '*.github.io', 'github.io']) {
+    expect(isDeclarativeAllowedHost('tenant-api', host, 'api-tenant.github.io', 'auth-tenant.github.io')).toBe(false);
+  }
+  for (const host of ['other-tenant.vercel.app', '*.vercel.app']) {
+    expect(isDeclarativeAllowedHost('tenant-api', host, 'api-tenant.vercel.app', 'auth-tenant.vercel.app')).toBe(false);
+  }
+  for (const host of ['other.promo.example', '*.promo.example', 'promo.example']) {
+    expect(isDeclarativeAllowedHost('promo', host, 'api.promo.example', 'www.promo.example')).toBe(false);
+  }
+  expect(isDeclarativeAllowedHost('promo', '*.co.uk', 'api.co.uk', 'www.co.uk')).toBe(false);
+  expect(isDeclarativeAllowedHost('promo', 'evil.example', 'api.promo.example', 'promo.example')).toBe(false);
 
   // 2) Model matching accepts bare upstream ID only with exact zero-fallback x-orca-route attestation.
   expect(matchesDeclarativeModel('hy4-preview', 'tencent/hy4-preview-free', new Headers({ 'x-orca-route': 'model=tencent/hy4-preview-free; fallback=0' }))).toBe(true);
@@ -720,26 +738,38 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and multi-
   const reply = await source.complete(sampleRequest(exaoneLike.id), AbortSignal.timeout(3000));
   expect(reply).toMatchObject({ text: 'OK', servedModel: 'tencent/hy4-preview-free', free: true });
 
-  // 4) setupDeclarativeApi accepts multi-subdomain allowed_hosts and auth_strategy: null from Squire.
+  // 4) setupDeclarativeApi accepts verified extra vault hosts and auth_strategy: null for promoted providers.
+  const exaone = promoAdapter({
+    id: 'exaone',
+    model: 'k-exaone_v2.5',
+    signup: 'https://id.exaone.ai/signup',
+    declarative: {
+      ...promoAdapter().declarative,
+      baseUrl: 'https://api.exaone.ai',
+      zeroPriceCheck: 'none',
+      stream: false
+    }
+  });
+  await approve(exaone);
   const squire = {
     call: vi.fn(async () => ({
       credentials: [{
-        service: exaoneLike.id,
+        service: 'exaone',
         label: DECLARATIVE_STORE_LABEL,
-        reference: 'vault://exaone-like-1',
-        allowed_hosts: [PROMO_HOST, 'www.promo.example', '*.promo.example'],
+        reference: 'vault://exaone-1',
+        allowed_hosts: ['api.exaone.ai', 'id.exaone.ai', 'docs.exaone.ai', '*.exaone.ai'],
         field_names: ['value'],
         auth_strategy: null
       }]
     })),
     credentials: {
       list: vi.fn(async () => []),
-      grant: vi.fn(async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-subdomain-token' }))
+      grant: vi.fn(async () => ({ base_url: 'https://api.exaone.ai', token: 'synthetic-exaone-token' }))
     },
     runs: { start: vi.fn(), get: vi.fn() }
   };
   const notifications: string[] = [];
-  await setupDeclarativeApi(exaoneLike, {
+  await setupDeclarativeApi(exaone, {
     directory,
     squire: squire as never,
     notify: line => notifications.push(line),
@@ -747,6 +777,47 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and multi-
     fetcher,
     now: () => NOW
   });
-  expect(notifications).toContain('exaone-like: declarative free route connected');
+  expect(notifications).toContain('exaone: declarative free route connected');
+
+  // 5) setupDeclarativeApi rejects credentials scoped to cross-tenant hosts or shared-parent wildcards.
+  const hostedTenant = promoAdapter({
+    id: 'hosted-tenant',
+    signup: 'https://auth-tenant.github.io/signup',
+    declarative: {
+      ...promoAdapter().declarative,
+      baseUrl: 'https://api-tenant.github.io',
+      zeroPriceCheck: 'none',
+      stream: false
+    }
+  });
+  await approve(hostedTenant);
+  for (const badHosts of [
+    ['api-tenant.github.io', 'other-tenant.github.io'],
+    ['api-tenant.github.io', '*.github.io']
+  ]) {
+    const grant = vi.fn();
+    await expect(setupDeclarativeApi(hostedTenant, {
+      directory,
+      squire: {
+        call: vi.fn(async () => ({
+          credentials: [{
+            service: hostedTenant.id,
+            label: DECLARATIVE_STORE_LABEL,
+            reference: 'vault://tenant-1',
+            allowed_hosts: badHosts,
+            field_names: ['value'],
+            auth_strategy: null
+          }]
+        })),
+        credentials: { list: vi.fn(async () => []), grant },
+        runs: { start: vi.fn(), get: vi.fn() }
+      } as never,
+      notify: () => {},
+      background: true,
+      fetcher,
+      now: () => NOW
+    })).rejects.toThrow(/has no saved free API key/);
+    expect(grant).not.toHaveBeenCalled();
+  }
   await source.close();
 });
