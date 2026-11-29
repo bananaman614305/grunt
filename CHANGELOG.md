@@ -2,7 +2,10 @@
 
 ## [Unreleased]
 
-- Fix Cloudflare Workers AI setup, which could never finish: Grunt's Squire client sees only the local Grunt vault, so setup now reads the Cloudflare API token from there (`usegrunt vault set cloudflare` or `GRUNT_VAULT_CLOUDFLARE_KEY`), calls Cloudflare directly to find the account and the Gemma 4 model, and keeps only the account ID in `cloudflare.json`. `GRUNT_CLOUDFLARE_ACCOUNT_ID` names the account for a Workers AI token that lists none.
+## 0.10.27 — 2026-11-28
+
+- Fix Cloudflare Workers AI setup, which could never finish: Grunt's Squire client sees only the local Grunt vault, so setup now reads the Cloudflare API token from there (`usegrunt vault set cloudflare` or `GRUNT_VAULT_CLOUDFLARE_KEY`), calls Cloudflare directly to find the account and the Gemma 4 model, and keeps only the account ID in `cloudflare.json`. `GRUNT_CLOUDFLARE_ACCOUNT_ID` names the account for a Workers AI token that lists none (#294).
+- Retire ended offers from routing and setup and persist provider account bans: published registry feeds now omit inactive and expired adapters in a validated `retired` list (advancing `published` deterministically when offers end), and the router, setup flows, wizard, and signup driver skip retired offers. Account-ban detection now also recognizes free-credit abuse and suspended, revoked, deactivated, or disabled accounts during availability checks, runtime routing, BeatAPI verification, and Squire browser signups, recording `refused-providers/<provider>.json` so banned providers stop routing and retrying signups across restarts until cleared with `usegrunt add <provider> --force` (with `usegrunt add opencode` now also supported) (#293).
 
 ## 0.10.26 — 2026-11-28
 
