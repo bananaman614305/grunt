@@ -703,7 +703,11 @@ export class SourceStatus {
     }
     if (exhaustedCount > 0) {
       const reset = earliestResetAt ? `; earliest reset in ${formatResetCountdown((earliestResetAt - now) / 1000)}` : '';
-      return { state: 'provider_exhausted', detail: `${exhaustedCount} route${exhaustedCount === 1 ? '' : 's'} exhausted${reset}; ${readyCount || unknownCount} other route${(readyCount || unknownCount) === 1 ? '' : 's'} available.`, ...base };
+      const availableCount = unknownCount + connectingCount;
+      const available = readyCount
+        ? `${readyCount} route${readyCount === 1 ? '' : 's'} ready`
+        : `${availableCount} route${availableCount === 1 ? '' : 's'} available`;
+      return { state: 'idle', detail: `${available}; ${exhaustedCount} route${exhaustedCount === 1 ? '' : 's'} exhausted${reset}.`, ...base };
     }
     return { state: 'idle', detail: readyCount ? `${readyCount} route${readyCount === 1 ? '' : 's'} ready.` : 'Idle; routes ready for requests.', ...base };
   }

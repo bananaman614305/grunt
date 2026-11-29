@@ -9,7 +9,8 @@ import { serve } from '@hono/node-server';
 import { afterEach, expect, it, onTestFinished } from 'vitest';
 import { createLocalApp } from './api.js';
 import { DiagnosticsStore, observeAttemptDispatch } from './diagnostics.js';
-import { Sources } from './source.js';
+import { bundledRegistry } from '../registry.js';
+import { SourceError, Sources } from './source.js';
 
 const execute = promisify(execFile);
 const entry = fileURLToPath(new URL('./main.ts', import.meta.url));
@@ -148,11 +149,14 @@ it('reports concurrent live routes, measured zero, estimates, and separate coold
   };
   const { port, paths } = await daemon(snapshot, 200, { observe, metrics: url => {
     const since = Number(url.searchParams.get('since'));
+    const until = Number(url.searchParams.get('until'));
+    // Place kenari's bucket in the current UTC hour so it remains inside its UTC-daily window during 00:00-01:00 UTC.
+    const currentHour = Math.floor(until / 3600000) * 3600000;
     return {
-      version: 1, window: { until: Number(url.searchParams.get('until')), alignedSince: since },
+      version: 1, window: { until, alignedSince: since },
       coverage: { available: true, startedAt: since - 1, deduplicationFloor: 0, droppedEvents: 0, droppedLateEvents: 0, overflowEvents: 0 },
       limits: { retentionDays: 30 },
-      buckets: [{ hour: since, dimensions: { type: 'attempt.finish', source: 'kenari' }, count: 7,
+      buckets: [{ hour: currentHour, dimensions: { type: 'attempt.finish', source: 'kenari' }, count: 7,
         inputTokens: 0, outputTokens: 0, unknownInput: 7, unknownOutput: 7 }]
     };
   } });
@@ -183,6 +187,59 @@ it('reports idle and keeps the last success separate from the configured model',
   expect(stdout).toContain('Used 0 credits · remaining 2.5 credits (measured via provider API');
   expect(paths).toEqual(['GET /v1/status', 'GET /v1/observe?limit=0']);
 });
+
+it('keeps usegrunt status out of provider exhausted when ready routes remain', async () => {
+  const twoRouteRegistry = {
+    ...bundledRegistry,
+    adapters: ['opencode', 'kilo'].map(id => ({
+      ...bundledRegistry.adapters.find(adapter => adapter.id === id)!,
+      weight: 0.5
+    }))
+  };
+  const sources = new Sources([
+    {
+      id: 'opencode',
+      available: async () => true,
+      complete: async () => { throw new SourceError('quota', 'daily spent', 3600); }
+    },
+    {
+      id: 'kilo',
+      available: async () => true,
+      complete: async () => ({ text: 'kilo reply' })
+    }
+  ], { registry: () => twoRouteRegistry, random: () => 0 });
+  onTestFinished(async () => { await sources.close(); });
+
+  await sources.complete({
+    model: 'grunt',
+    messages: [{ role: 'user', content: 'hello' }],
+    cwd: '/tmp',
+    tools: [],
+    stream: false
+  }, AbortSignal.timeout(5000));
+
+  let port = 0;
+  const app = createLocalApp(sources, { cwd: '/tmp', get port() { return port; } });
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: app.fetch });
+  onTestFinished(() => new Promise<void>(resolve => server.close(() => resolve())));
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  port = (server.address() as { port: number }).port;
+
+  const jsonStatus = JSON.parse((await cli(['status', '--port', String(port), '--json'])).stdout);
+  expect(jsonStatus.poolState).toBe('idle');
+  expect(jsonStatus.pool).toMatchObject({ state: 'idle', exhaustedCount: 1, readyCount: 1 });
+
+  const plain = (await cli(['status', '--port', String(port)])).stdout;
+  expect(plain.split('\n')[0]).toBe('Grunt status · idle');
+  expect(plain.toLowerCase()).not.toContain('provider exhausted');
+  expect(plain).toContain('opencode · limited');
+  expect(plain).toContain('kilo · ready');
+
+  const watch = (await cli(['status', '--watch', '--port', String(port)])).stdout;
+  expect(watch.toLowerCase()).not.toContain('provider exhausted');
+  expect(watch).toContain('1 ready');
+  expect(watch).toContain('1 limited');
+}, 20_000);
 
 it('keeps confirmed status when observation or quota diagnostics are absent or incomplete', async () => {
   const now = Date.now();

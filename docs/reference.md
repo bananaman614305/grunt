@@ -217,7 +217,9 @@ completion pauses unfinished signups; verified daemon routes remain usable.
 `/v1/status` uses the same loopback Host/Origin restrictions as inference and
 `Cache-Control: no-store`. Its version-1 JSON contains the snapshot timestamp,
 top-level `poolState` (`idle`, `working`, `switching`, `transient_error`,
-`provider_exhausted`, `globally_exhausted`) and `pool` summary, active call
+`globally_exhausted`; `provider_exhausted` remains accepted for compatibility
+with older daemons, while current daemons report `idle` or `working` whenever
+at least one route can still serve requests) and `pool` summary, active call
 count, and per-source observations including safe failure codes, `failureCause`,
 HTTP status, last success/timing, and finite retry timestamps when known.
 `checkedAgoSeconds` is the age of the last admission or reply evidence;

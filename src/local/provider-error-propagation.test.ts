@@ -193,7 +193,7 @@ it('classifies HTTP provider failures consistently and preserves BeatAPI 403 ban
   expect(sources.needsSignup('fikra')).toBe(false);
 });
 
-it('tracks all six pool states (idle, working, switching, transient_error, provider_exhausted, globally_exhausted)', async () => {
+it('tracks pool state transitions (idle, working, switching, transient_error, globally_exhausted) and stays idle when ready routes remain', async () => {
   let now = 5_000_000;
   const a = make('opencode'), b = make('kilo');
   const sources = new Sources([a, b], { registry: () => twoRouteRegistry, random: () => 0, now: () => now });
@@ -217,7 +217,7 @@ it('tracks all six pool states (idle, working, switching, transient_error, provi
     state: 'ready', routable: true, probeFresh: false, checkedAgoSeconds: 31
   });
 
-  // 3. switching (failover from opencode -> kilo) + 4. provider_exhausted after settle
+  // 3. switching (failover from opencode -> kilo) + 4. idle while kilo remains ready
   let finishB!: (value: Completion) => void;
   vi.mocked(a.complete).mockRejectedValueOnce(new SourceError('quota', 'daily spent', 3600));
   vi.mocked(b.complete).mockImplementationOnce(() => new Promise<Completion>(resolve => { finishB = resolve; }));
@@ -227,7 +227,18 @@ it('tracks all six pool states (idle, working, switching, transient_error, provi
   expect(sources.status().pool).toMatchObject({ switchingFrom: 'opencode', switchingTo: 'kilo' });
   finishB({ text: 'kilo ok' });
   await turn2;
-  expect(sources.status().poolState).toBe('provider_exhausted');
+  const partial = sources.status();
+  expect(partial.poolState).toBe('idle');
+  expect(partial.pool).toMatchObject({
+    state: 'idle',
+    exhaustedCount: 1,
+    readyCount: 1,
+    unconfiguredCount: 0,
+    errorCount: 0
+  });
+  expect(partial.pool?.earliestResetAt).toBeGreaterThan(now);
+  expect(partial.pool?.detail).toContain('1 route ready');
+  expect(partial.pool?.detail).toContain('1 route exhausted');
   expect(sources.needsSignup('opencode')).toBe(false);
 
   // 5. transient_error (second provider hits short 30s limit while first is limited for 1h -> earliest is 30s)
@@ -240,6 +251,51 @@ it('tracks all six pool states (idle, working, switching, transient_error, provi
   vi.mocked(b.complete).mockRejectedValueOnce(new SourceError('quota', 'daily', 7200));
   await expect(sources.complete({ ...request, userMessages: ['fourth'] }, AbortSignal.timeout(2000))).rejects.toThrow();
   expect(sources.status().poolState).toBe('globally_exhausted');
+});
+
+it('stays idle when only unknown or connecting routes remain alongside an exhausted route and still parses legacy provider_exhausted', () => {
+  const now = 6_000_000;
+  const status = new SourceStatus([], () => now);
+  status.failed('opencode', 'quota', 300, 'exhausted');
+  const snapshot = status.snapshot({
+    ids: ['opencode', 'kilo', 'zro'],
+    disabled: new Set(),
+    pending: new Set(['kilo']),
+    verifying: new Set(),
+    preparing: new Set(),
+    cooldown: id => id === 'opencode' ? { until: now + 300_000, code: 'quota' } : undefined
+  });
+  expect(snapshot.poolState).toBe('idle');
+  expect(snapshot.pool).toMatchObject({
+    state: 'idle',
+    exhaustedCount: 1,
+    readyCount: 0,
+    earliestResetAt: now + 300_000
+  });
+  expect(snapshot.pool?.detail).toContain('2 routes available');
+  expect(snapshot.pool?.detail).toContain('1 route exhausted');
+
+  const legacy = parseStatus({
+    version: 1,
+    updatedAt: now,
+    activeRequests: 0,
+    poolState: 'provider_exhausted',
+    pool: {
+      state: 'provider_exhausted',
+      detail: '1 route exhausted; 1 other route available.',
+      earliestResetAt: now + 300_000,
+      exhaustedCount: 1,
+      readyCount: 1,
+      unconfiguredCount: 0,
+      errorCount: 0
+    },
+    sources: [
+      { id: 'opencode', state: 'limited', active: 0, retryAt: now + 300_000 },
+      { id: 'kilo', state: 'ready', active: 0 }
+    ]
+  });
+  expect(legacy.poolState).toBe('provider_exhausted');
+  expect(legacy.pool?.state).toBe('provider_exhausted');
 });
 
 it('renders global exhaustion banner, parses poolState/failureCause safely, and disables Codex client retries', async () => {

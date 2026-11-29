@@ -238,13 +238,11 @@ function derivePoolState(
   if (errored.length > 0 && activeRequests > 0) {
     return { poolState: 'transient_error', reason: `${errored.length} route${errored.length === 1 ? '' : 's'} cooling down from transient errors; ${routable.length} still routable` };
   }
-  if (limited.length > 0) {
-    return { poolState: 'provider_exhausted', reason: `${limited.length} route${limited.length === 1 ? '' : 's'} hit quota limits; ${routable.length} still routable` };
-  }
+  const limitedNote = limited.length > 0 ? `; ${limited.length} route${limited.length === 1 ? '' : 's'} hit quota limits` : '';
   if (activeRequests > 0) {
-    return { poolState: 'working', reason: `${activeRequests} active request${activeRequests === 1 ? '' : 's'} across ${routable.length} routable provider${routable.length === 1 ? '' : 's'}` };
+    return { poolState: 'working', reason: `${activeRequests} active request${activeRequests === 1 ? '' : 's'} across ${routable.length} routable provider${routable.length === 1 ? '' : 's'}${limitedNote}` };
   }
-  return { poolState: 'idle', reason: routable.length ? `${routable.length} routable provider${routable.length === 1 ? '' : 's'} ready` : 'No routes configured yet' };
+  return { poolState: 'idle', reason: routable.length ? `${routable.length} routable provider${routable.length === 1 ? '' : 's'} ready${limitedNote}` : 'No routes configured yet' };
 }
 
 function mapObservedRequest(req: Observation['inFlight'][number], live: boolean): UiRequestView {
