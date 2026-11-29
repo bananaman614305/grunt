@@ -24,7 +24,9 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   expect(isDeclarativeAppAdapter(omi)).toBe(true);
   expect(omi?.declarativeApp?.installer).toEqual({ type: 'npm', package: '@builditomi/cli', bin: 'omi' });
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
-  expect(bundledRegistry.adapters.some(a => /cloudflare|qwen|freebuff|apinex/.test(a.id))).toBe(false);
+  expect(bundledRegistry.adapters.some(a => /qwen|freebuff|apinex/.test(a.id))).toBe(false);
+  // The owner excludes Cloudflare Qwen; the Cloudflare route pins Gemma 4.
+  expect(bundledRegistry.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
   expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').map(a => a.id)).toEqual(['opencode', 'kilo', 'zro']);
   const experimental = bundledRegistry.adapters.filter(a => a.tier === 'experimental');
   expect(experimental.length).toBeGreaterThanOrEqual(established.length - 3);
@@ -245,7 +247,7 @@ it('keeps no active bundled promotional adapter past its configured expiry', () 
 
 it('allows image modality for shipped adapters that explicitly support image input while locking text-only ones', () => {
   const beam = bundledRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')!;
-  const image = ['kilo', 'tokenharbor', 'runcrate'];
+  const image = ['kilo', 'tokenharbor', 'runcrate', 'cloudflare'];
   expect([...imageAdapters].sort()).toEqual([...image].sort());
   for (const id of image) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id)!;
@@ -259,16 +261,22 @@ it('allows image modality for shipped adapters that explicitly support image inp
   }
 });
 
-it('publishes image only for Kilo in the v1 and v2 feeds that usegrunt <= 0.10.25 validates', () => {
+it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 feeds that usegrunt <= 0.10.25 validates', () => {
   const imageIds = (registry: { adapters: Adapter[] }) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
-  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['kilo', 'runcrate', 'tokenharbor']);
+  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'kilo', 'runcrate', 'tokenharbor']);
   for (const legacy of [publishedV2Registry(bundledRegistry), publishedV1Registry(bundledRegistry)]) {
     expect(imageIds(legacy)).toEqual(['kilo']);
-    // Same validation 0.10.25 ran: only Kilo may list image.
-    imageAdapters.clear(); imageAdapters.add('kilo');
-    try { expect(validateRegistry(legacy)).toEqual(legacy); }
-    finally { for (const id of ['tokenharbor', 'runcrate']) imageAdapters.add(id); }
+    expect(legacy.adapters.some(adapter => adapter.id === 'cloudflare')).toBe(false);
     expect(legacy.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['tokenharbor', 'runcrate']));
+    // Same validation 0.10.25 ran: only Kilo may list image, and Cloudflare is an unknown builtin.
+    imageAdapters.clear(); imageAdapters.add('kilo'); knownAdapters.delete('cloudflare');
+    try {
+      expect(validateRegistry(legacy)).toEqual(legacy);
+      expect(() => validateRegistry(publishedRegistry(bundledRegistry))).toThrow('Invalid adapter registry');
+    } finally {
+      for (const id of ['tokenharbor', 'runcrate', 'cloudflare']) imageAdapters.add(id);
+      knownAdapters.add('cloudflare');
+    }
   }
 });
 

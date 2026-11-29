@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-11-29T02:00:00.000Z",
+  "published": "2026-11-29T03:00:00.000Z",
   "adapters": [
     {
       "id": "opencode",
@@ -45,7 +45,7 @@
       "id": "tokenharbor",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -58,7 +58,7 @@
       "id": "runcrate",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -70,7 +70,7 @@
       "id": "mistral-vibe",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -83,7 +83,7 @@
       "id": "livekit",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -96,7 +96,7 @@
       "id": "pollinations",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -109,7 +109,7 @@
       "id": "beatapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -122,7 +122,7 @@
       "id": "perch",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -135,7 +135,7 @@
       "id": "nous",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -149,7 +149,7 @@
       "id": "kenari",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -162,7 +162,7 @@
       "id": "numes",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -174,7 +174,7 @@
       "id": "goedel",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -187,7 +187,7 @@
       "id": "fikra",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -201,7 +201,7 @@
       "id": "openference",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -213,7 +213,7 @@
       "id": "darus",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -226,7 +226,7 @@
       "id": "aperture-ai",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -239,7 +239,7 @@
       "id": "reflection-beam",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -250,7 +250,7 @@
       "id": "millionseek",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -263,7 +263,7 @@
       "id": "freepi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],
@@ -276,7 +276,7 @@
       "id": "omi",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.010526315789473686,
       "modalities": [
         "text"
       ],

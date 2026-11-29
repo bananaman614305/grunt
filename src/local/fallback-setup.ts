@@ -203,6 +203,13 @@ export async function setupFallbacks(options: {
         failedSetup('openference', error);
         options.notify('openference: temporary free setup pending; other routes remain available.');
       } },
+      cloudflare: async () => { try {
+        await (options.setupProvider ?? setup)(options.notify, ['cloudflare'], { squire: squire as SetupSquire, directory: options.directory,
+          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
+      } catch (error) {
+        failedSetup('cloudflare', error);
+        options.notify('Cloudflare Workers AI setup is pending: it needs a Cloudflare API token with Workers AI access in Trusty Squire. Other routes remain available.');
+      } },
       ifm: async () => { try {
         await (options.setupProvider ?? setup)(options.notify, ['ifm'], { squire: squire as SetupSquire, directory: options.directory,
           connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
