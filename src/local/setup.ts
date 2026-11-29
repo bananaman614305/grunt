@@ -152,6 +152,13 @@ function pageWords(result: ObjectValue | undefined): string | undefined {
   } catch { /* Plain page text. */ }
   return setupReason(text).slice(0, 300) || undefined;
 }
+// A provider can return its refusal as an error code in the page URL, which the
+// page renders as text the control map omits (Openference: /login?error=account_suspended).
+function showsAccountRefusal(result: ObjectValue | undefined): boolean {
+  const urls = [object(result?.observation).url, result?.url].filter((value): value is string => typeof value === 'string' && URL.canParse(value));
+  return [result?.reason, pageWords(result), ...urls.flatMap(url => [...new URL(url).searchParams.values()])]
+    .some(value => typeof value === 'string' && isAccountRefusalText(value));
+}
 function setupStopped(message: string, ...values: unknown[]): Error {
   const reason = setupReason(...values);
   return new Error(reason ? `${message}: ${reason}` : message);
@@ -995,7 +1002,7 @@ export class BrowserSquire implements SetupSquire {
     const instruction = withHints !== undefined && withHints.length <= DRIVE_GOAL_LIMIT ? withHints : compose('');
     const signal = this.serviceSignal(provider);
     const stopOnAccountRefusal = async (result: ObjectValue) => {
-      if (![result.reason, pageWords(result)].some(value => typeof value === 'string' && isAccountRefusalText(value))) return;
+      if (!showsAccountRefusal(result)) return;
       const error = new Error('provider account banned');
       throw await recordProviderRefusal(this.options.directory ?? configRoot(), entry?.id ?? provider, error);
     };
@@ -1269,10 +1276,15 @@ export class BrowserSquire implements SetupSquire {
     let observation = object(initial.observation);
     // A password the free model invents would sit in its provider's logs and never reach the vault.
     const password = /\bpass(?:word|code)\b/i;
-    const terminal = () => ['complete', 'refused', 'rejected', 'denied', 'forbidden'].includes(String(latest.status));
+    // A provider refusal the operator meets mid-run (an observed error redirect)
+    // ends the run, and the drive records it once the operator returns.
+    let refused: ObjectValue | undefined;
+    const seen = (result: ObjectValue) => { if (!refused && showsAccountRefusal(result)) refused = result; return result; };
+    const terminal = () => refused !== undefined || ['complete', 'refused', 'rejected', 'denied', 'forbidden'].includes(String(latest.status));
     // After a terminal result, answer every further call with a final stop instead
     // of replaying the stale page, which reads as unfinished work.
-    const finished = () => latest.status === 'complete'
+    const finished = () => refused ? { status: 'refused', reason: 'The provider refused this account. No further browser steps are available; stop calling tools and report the refusal.' }
+      : latest.status === 'complete'
       ? { status: 'complete', reason: 'Squire finished this signup and stored any requested key in the vault. No further browser steps are needed; stop calling tools and report that Squire completed.' }
       : { status: String(latest.status), reason: 'This signup has stopped. No further browser steps are available; stop calling tools and report the status.' };
     try { await this.options.agent!({
@@ -1301,7 +1313,8 @@ export class BrowserSquire implements SetupSquire {
             const observed = () => (Array.isArray(observation.safe_table) ? observation.safe_table : [])
               .find(row => Array.isArray(row) && (row[0] === answer || row[2] === answer));
             if (answer !== undefined && !fixed && !Object.hasOwn(object(latest.options), answer) && !observed())
-              observation = await this.serviceCall(provider, 'operate_observe', { session_id: session });
+              observation = seen(await this.serviceCall(provider, 'operate_observe', { session_id: session }));
+            if (refused) return finished();
             const control = observed();
             const answerLabel = answer !== undefined && Object.hasOwn(object(latest.options), answer) ? object(latest.options)[answer] : Array.isArray(control) ? control[2] : undefined;
             if (answer !== undefined && !fixed && !guardedSignupChoice(answer, answerLabel))
@@ -1310,8 +1323,9 @@ export class BrowserSquire implements SetupSquire {
             if (oauthRetry(latest)) await delay(3000, undefined, { signal });
             // Forward the operator's facts (e.g. "Key Name": "grunt"); Grunt's own facts win.
             const facts = Object.fromEntries(Object.entries(object(args.facts)).filter(([key, value]) => typeof value === 'string' && !password.test(key)));
-            latest = await this.serviceCall(provider, name, { session_id: session, goal, facts: { ...facts, ...this.signupFacts.get(provider), plan: 'free', project_name: this.signupFacts.get(provider)?.key_name ?? 'grunt' }, max_seconds: 45, max_steps: 30,
-              ...(answer ? { answer } : {}) });
+            latest = seen(await this.serviceCall(provider, name, { session_id: session, goal, facts: { ...facts, ...this.signupFacts.get(provider), plan: 'free', project_name: this.signupFacts.get(provider)?.key_name ?? 'grunt' }, max_seconds: 45, max_steps: 30,
+              ...(answer ? { answer } : {}) }));
+            if (refused) return finished();
             observation = object(latest.observation);
             return signupAgentResult(latest);
           }
@@ -1332,7 +1346,8 @@ export class BrowserSquire implements SetupSquire {
             const find = () => (Array.isArray(observation.safe_table) ? observation.safe_table : [])
               .find(row => Array.isArray(row) && row[0] === ref);
             // A ref the cached page lacks is looked up on a fresh observation.
-            if (!find()) observation = await this.serviceCall(provider, 'operate_observe', { session_id: session });
+            if (!find()) observation = seen(await this.serviceCall(provider, 'operate_observe', { session_id: session }));
+            if (refused) return finished();
             const control = find();
             const label = Array.isArray(control) ? String(control[2] ?? '') : '';
             const safe = name === 'operate_type' ? Array.isArray(control) && !password.test(`${String(ref)} ${label}`.replace(/[_|-]/g, ' ')) : guardedSignupChoice(String(ref), label);
@@ -1345,7 +1360,8 @@ export class BrowserSquire implements SetupSquire {
               args = { ref, values };
             }
           }
-          const result = await this.serviceCall(provider, name, { ...args, session_id: session });
+          const result = seen(await this.serviceCall(provider, name, { ...args, session_id: session }));
+          if (refused) return finished();
           if (name === 'operate_observe') observation = result;
           return signupAgentResult(result);
         } finally { done(); }
@@ -1354,7 +1370,7 @@ export class BrowserSquire implements SetupSquire {
       signal.throwIfAborted();
       if (!terminal() && latest.status !== 'needs_human') throw error;
     } finally { await queue; }
-    return latest;
+    return refused ?? latest;
   }
   runs = {
     timeout: async (provider: string, url = PROVIDERS[provider]) => {

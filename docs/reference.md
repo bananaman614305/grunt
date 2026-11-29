@@ -972,8 +972,11 @@ Use `usegrunt add <provider>` to set up a supported provider. For example,
 `usegrunt add kilo` checks the [anonymous Kilo free-model catalog](#kilo-free-models)
 after current approval without creating an account or capturing a provider key.
 
-If verification or routing detects a provider account ban, Grunt records it in
-`refused-providers/<provider>.json` in its configuration directory. Setup and
+If verification, routing or a signup drive detects a provider account ban,
+Grunt records it in `refused-providers/<provider>.json` in its configuration
+directory. A signup drive also reads a ban from a page error code (for example
+`/login?error=account_suspended`), including on pages the fallback operator
+observes, and ends the drive there. Setup and
 routing skip that account across restarts. Run `usegrunt add <provider> --force`
 after the provider restores access to clear the refusal and retry.
 
