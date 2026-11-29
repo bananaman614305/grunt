@@ -4,8 +4,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { emitStreamText, NO_TOOL_SOURCE, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
-import { StickyRouter } from './routing.js';
+import { emitStreamText, NO_TOOL_SOURCE, PoolExhaustedError, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
+import { COLD_POOL_PROBE_BUDGET_MS, StickyRouter } from './routing.js';
+import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
+import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import type { ModelRequest, Source } from './source.js';
 import { bundledRegistry } from '../registry.js';
 import { OpenCode } from './opencode.js';
@@ -613,4 +615,115 @@ it('recognizes bundled declarative:app adapters as registered and listed routes'
   expect(router.listed('omi')).toBe(true);
   expect(router.supportsInput('omi', false)).toBe(true);
   expect(router.supportsInput('omi', true)).toBe(false);
+});
+
+it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAILOVER-402)', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const asyncToolSource = (id: string): Source => ({
+    id,
+    supportsFunctionTools: true,
+    available: vi.fn(() => new Promise<boolean>(resolve => setTimeout(() => resolve(true), 10))),
+    complete: vi.fn(async () => ({ text: `${id} done` }))
+  });
+  const first = asyncToolSource('tokenharbor');
+  const second = asyncToolSource('cloudflare');
+  const third = asyncToolSource('kilo');
+  const threeRouteRegistry = {
+    ...bundledRegistry,
+    adapters: ['tokenharbor', 'cloudflare', 'kilo'].map(id => ({
+      ...bundledRegistry.adapters.find(adapter => adapter.id === id)!,
+      weight: 1
+    }))
+  };
+  const router = new StickyRouter([first, second, third], {
+    registry: () => threeRouteRegistry,
+    random: () => 0
+  });
+  try {
+    // Warm up the first route so Attempt 1 starts with cached availability.
+    await expect(router.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'tokenharbor done' });
+
+    // Attempt 1 times out past AVAILABILITY_POSITIVE_MS; Failover 1 initializes coldProbeEnds and picks cloudflare.
+    vi.mocked(first.complete).mockImplementationOnce(async () => {
+      now += AVAILABILITY_POSITIVE_MS + COLD_POOL_PROBE_BUDGET_MS + 10_000;
+      throw replayTimeout('First-output deadline elapsed', true);
+    });
+    // Attempt 2 also times out past AVAILABILITY_POSITIVE_MS and well past Failover 1's coldProbeEnds.
+    vi.mocked(second.complete).mockImplementationOnce(async () => {
+      now += AVAILABILITY_POSITIVE_MS + COLD_POOL_PROBE_BUDGET_MS + 26_000;
+      throw replayTimeout('Reasoning-only deadline elapsed', true);
+    });
+
+    now += 1000;
+    const result = await router.complete(
+      { ...request, messages: [...request.messages, { role: 'assistant', content: 'step 1' }, { role: 'user', content: 'step 2' }], tools: piTools },
+      AbortSignal.timeout(2000)
+    );
+    expect(result).toEqual({ text: 'kilo done' });
+    expect(first.complete).toHaveBeenCalledTimes(2);
+    expect(second.complete).toHaveBeenCalledOnce();
+    expect(third.complete).toHaveBeenCalledOnce();
+    // Third route had to be freshly probed on Failover 2 after its cache expired during Attempt 2.
+    expect(vi.mocked(third.available).mock.calls.length).toBeGreaterThanOrEqual(2);
+  } finally {
+    await router.close();
+  }
+});
+
+it('treats an elapsed cold-probe budget with pending probes as transient rather than globally exhausted', async () => {
+  const denied: Source = {
+    id: 'opencode',
+    supportsFunctionTools: true,
+    available: vi.fn(() => new Promise<boolean>(resolve => setTimeout(() => resolve(false), 10))),
+    complete: vi.fn(async () => ({ text: 'opencode done' }))
+  };
+  const hanging: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    available: vi.fn((signal?: AbortSignal) => new Promise<boolean>((_resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+    })),
+    complete: vi.fn(async () => ({ text: 'kilo done' }))
+  };
+  const router = new StickyRouter([denied, hanging], {
+    registry: () => launchRegistry,
+    coldProbeBudgetMs: 40
+  });
+  try {
+    const started = Date.now();
+    const error = await router.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000)).catch(e => e);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(error).toBeInstanceOf(PoolExhaustedError);
+    expect(error).toMatchObject({
+      code: 'quota',
+      terminal: false,
+      poolState: 'transient_error',
+      failureCause: 'transient'
+    });
+    expect(error.retryAfter).toBeGreaterThan(0);
+    expect(error.retryAfter).toBeLessThanOrEqual(TRANSIENT_RETRY_WINDOW_SECONDS);
+  } finally {
+    await router.close();
+  }
+
+  // Once all probes actually settle negatively with none pending, the failure remains terminal.
+  const allDenied = [
+    { ...source('opencode'), supportsFunctionTools: true, available: vi.fn(async () => false) },
+    { ...source('kilo'), supportsFunctionTools: true, available: vi.fn(async () => false) }
+  ];
+  const deadRouter = new StickyRouter(allDenied, {
+    registry: () => launchRegistry,
+    coldProbeBudgetMs: 40
+  });
+  try {
+    const error = await deadRouter.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000)).catch(e => e);
+    expect(error).toBeInstanceOf(PoolExhaustedError);
+    expect(error).toMatchObject({
+      terminal: true,
+      poolState: 'globally_exhausted'
+    });
+  } finally {
+    await deadRouter.close();
+  }
 });

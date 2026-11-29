@@ -140,7 +140,10 @@ it('bounds cold-pool admission probing so hanging probes do not spin forever', a
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: 'grunt', messages: request.messages })
   });
-  expect(response.status).toBe(402);
+  expect(response.status).toBe(429);
+  expect(response.headers.get('x-grunt-pool-state')).toBe('transient_error');
+  expect(response.headers.get('x-should-retry')).toBeNull();
+  expect(Number(response.headers.get('retry-after'))).toBeGreaterThan(0);
   expect(Date.now() - started).toBeLessThan(1000);
 });
 
