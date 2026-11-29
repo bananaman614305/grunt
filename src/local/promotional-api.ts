@@ -250,14 +250,15 @@ export async function readPromotionalStream(response: Response, model: string | 
           flushText(delta.content);
         }
       }
+      // OpenAI-compatible servers such as Cloudflare Workers AI send null for unchanged fields.
       if (delta.tool_calls !== undefined && delta.tool_calls !== null) {
         if (finished || !Array.isArray(delta.tool_calls)) throw invalid('response_tools', 'Invalid tool fragments');
         for (const fragment of delta.tool_calls) {
           const part = object(fragment), fn = object(part.function), index = count(part.index);
-          if (index === undefined || index > 127 || part.type !== undefined && part.type !== 'function') throw invalid('response_tools', 'Invalid tool index/type');
+          if (index === undefined || index > 127 || part.type != null && part.type !== 'function') throw invalid('response_tools', 'Invalid tool index/type');
           const call = calls.get(index) ?? { id: '', type: 'function' as const, function: { name: '', arguments: '' } };
-          for (const field of ['id'] as const) if (part[field] !== undefined) { if (typeof part[field] !== 'string') throw invalid('response_tools', 'Invalid tool id'); call[field] += part[field]; }
-          for (const field of ['name', 'arguments'] as const) if (fn[field] !== undefined) { if (typeof fn[field] !== 'string') throw invalid('response_tools', 'Invalid tool function'); call.function[field] += fn[field]; }
+          for (const field of ['id'] as const) if (part[field] != null) { if (typeof part[field] !== 'string') throw invalid('response_tools', 'Invalid tool id'); call[field] += part[field]; }
+          for (const field of ['name', 'arguments'] as const) if (fn[field] != null) { if (typeof fn[field] !== 'string') throw invalid('response_tools', 'Invalid tool function'); call.function[field] += fn[field]; }
           calls.set(index, call);
           if ([part.id, fn.name, fn.arguments].some(value => typeof value === 'string' && value.trim().length > 0)) progressing = true;
         }

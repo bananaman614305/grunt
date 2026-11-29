@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Add Cloudflare Workers AI Gemma 4 26B A4B (`cloudflare`, `@cf/google/gemma-4-26b-a4b-it`) as an image and function-tool route on the user's own Cloudflare account. Setup uses a Cloudflare token already saved in Trusty Squire, with no browser step. A used daily Neuron allocation (HTTP 429 code 3036) rests the route until 00:00 UTC. Grunt does not check the account plan; on Workers Paid, usage past the free allocation is billed. Accept `null` for unchanged tool-call fields in streamed replies. The v1 and v2 registry feeds leave Cloudflare out, and local opt-in sources drop to weight 0.005 so they stay below every registry adapter.
+
+- Accept image input on Token Harbor (`deepseek-v4.1-flash:free`) and Runcrate (`deepseek-ai/DeepSeek-V4.1-Flash`), after live image-plus-function-tool checks on both free routes, so image requests with client tools no longer depend on Kilo alone. Publish the full registry at `https://grunt.run/v3/registry.json` and sync it first; `/v2/registry.json` and `/registry.json` keep image input only on Kilo so `usegrunt <= 0.10.25` still accepts them.
+
 ## 0.10.25 — 2026-11-28
 
 - Allow Free-Pi's provider-granted bonus balances (`bonus_credits` and `bonus_wallet_credits`, such as return bonuses) while still requiring non-negative bonus counts, keeping purchased, premium, USD, and every other recognized wallet strictly at zero before and after inference, and failing closed on unknown spending controls (#282).

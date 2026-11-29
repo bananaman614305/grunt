@@ -39,6 +39,7 @@ import { setupAntseedVikey } from './antseed-vikey-setup.js';
 import { setupDarus } from './darus-setup.js';
 import { setupMillionSeek } from './millionseek-setup.js';
 import { setupIfm } from './ifm-setup.js';
+import { setupCloudflare } from './cloudflare-setup.js';
 import { setupFreePi } from './freepi-setup.js';
 import { setupGoedel } from './goedel-setup.js';
 import { setupNumes } from './numes-setup.js';
@@ -94,7 +95,7 @@ export interface ProvisionInput {
   recurrence: 'one_time' | 'monthly' | 'yearly' | 'none';
   idempotency_key?: string;
 }
-export const PROVIDERS: Record<string, string> = { groq: 'https://console.groq.com/keys', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gateway.darusalfatah.id/', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
+export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.cloudflare.com/profile/api-tokens', groq: 'https://console.groq.com/keys', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gateway.darusalfatah.id/', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
 const freeProviderInstructions: Record<string, string> = {
   runcrate: ' Go straight to the API keys page at https://www.runcrate.ai/dashboard/api-keys. Leave optional marketing unchecked. Do not open or change billing settings or create another account. Capture the API key with api_hosts ["api.runcrate.ai", "www.runcrate.ai"] in that order and auth_shape "bearer", service runcrate, label grunt. Capture an existing key where the site shows its value; never reset or rotate it.'
 };
@@ -1483,6 +1484,12 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
         ...(options.signal ? { signal: options.signal } : {}) });
       providers = providers.filter(provider => provider !== 'ifm');
+    }
+    if (providers.includes('cloudflare')) {
+      await setupCloudflare({ directory: location, squire, notify, background: options.background ?? false,
+        connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
+        ...(options.signal ? { signal: options.signal } : {}) });
+      providers = providers.filter(provider => provider !== 'cloudflare');
     }
     if (providers.includes('freepi')) {
       await setupFreePi({ directory: location, squire: { signup: async (service, url, instructions, facts) => {
