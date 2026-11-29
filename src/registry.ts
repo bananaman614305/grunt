@@ -185,7 +185,6 @@ export const postLegacyAdapters = new Set<string>(['cloudflare']);
 // Shipped adapters whose code serves exactly one model.
 export const pinnedModels: Readonly<Record<string, string>> = { 'aperture-ai': 'baidu/ernie-5.5-flash-preview:free', darus: 'darus/deepseek-v4.1-flash-1017-FREE', fikra: 'deepseek-v4-1-flash-economy-free', openference: 'DeepSeek-V4.1-Flash-1017-Free', crowllm: 'glm-5.3-flash:free', 'reflection-beam': 'reflection/beam-free', millionseek: 'deepseek-v4.1-flash-free', freepi: 'deepseek-v4.1-flash', ifm: 'IFM/K2-Horizon-375B-A23B', cloudflare: '@cf/google/gemma-4-26b-a4b-it', 'antseed-vikey': 'deepseek/deepseek-v4.1-flash-free', goedel: 'deepseek/deepseek-v4.1-flash', nous: 'qwen/qwen4-max:free' };
 // Explicit fallback descriptors do not enroll sources in the bundled registry.
-// Their weight stays below every registry adapter's (0.01 with 20 experimental adapters).
 export const localOptInAdapters: readonly Adapter[] = [
   { id: 'crowllm', kind: 'model', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'builtin:crowllm', model: 'glm-5.3-flash:free' },
   { id: 'antseed-vikey', kind: 'model', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'builtin:antseed-vikey' },
