@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Record a provider account suspension that a signup returns as a page error code (Openference: `/login?error=account_suspended`), and check every page the fallback operator observes, not only its last drive result: the drive ends at the refusal and `refused-providers/<provider>.json` stops later signups until `usegrunt add <provider> --force`.
+
 ## 0.10.28 — 2026-11-29
 
 - Drive every browser signup through the machine's one Trusty Squire broker (requiring `@trusty-squire/mcp` `^1.2.2`) and remove Grunt's own browser profile (`GRUNT_BROWSER_PROFILE_DIR`, isolated profile/session path checks, profile-email lookup, `captureSource`, `SIGNUP_CAPTURE_SOURCES`, and `UNSURE_DRIVE_CONTROLS`): Grunt now reuses or starts the machine's Squire broker profile (`TRUSTY_SQUIRE_PROFILE_DIR`, default `~/.trusty-squire/chrome-profile`), serializes one signup turn per process, refuses older kits that launch their own profile, and still returns captured keys to Grunt's local vault. Registry hints are now framed as new-signup steps that existing accounts skip; Darus setup starts at `/masuk`, recovers existing accounts via email password reset (`Lupa password?`) before registering, reuses or creates one key without the conflicting key-naming hint across published registry feeds; 100milionseek recovers an existing account's key by email before stopping on paused sign-ups; and Free-Pi accepts an issued device-auth token even when the browser drive ends unsure (#291).

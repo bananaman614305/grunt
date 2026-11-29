@@ -31,6 +31,50 @@ it('records a provider ban reported on the signup page and never opens it again 
   } finally { await squire.close(); }
 });
 
+// Openference answers a suspended account's sign-in with /login?error=account_suspended,
+// a message the compact control map omits.
+const suspended = { url: 'https://openference.com/login?error=account_suspended', safe_table: [['@e:1', 'l', 'Sign in']] };
+
+it('records a suspension the drive lands on as an error redirect', async () => {
+  directory = await mkdtemp(join(tmpdir(), 'grunt-drop-reason-'));
+  const squire = new BrowserSquire({ directory });
+  const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive'
+    ? { status: 'low_confidence', session_id: 'openference-tab', observation: suspended } : {});
+  const signup = () => squire.signup('openference', 'https://openference.com/register', 'Capture one key');
+  try {
+    await expect(signup()).rejects.toThrow('openference refused this account');
+    await expect(readProviderRefusal(directory, 'openference')).resolves.toMatchObject({ reason: 'account banned' });
+    await expect(signup()).rejects.toThrow('usegrunt add openference --force');
+    expect(call.mock.calls.filter(([name]) => name === 'operate_drive')).toHaveLength(1);
+  } finally { await squire.close(); }
+});
+
+it('ends a fallback operator run on a suspension it observes and records it', async () => {
+  directory = await mkdtemp(join(tmpdir(), 'grunt-drop-reason-'));
+  const squire = new BrowserSquire({ directory, background: true });
+  const client = (squire as unknown as { client: { listTools(): Promise<unknown> } }).client;
+  vi.spyOn(client, 'listTools').mockResolvedValue({ tools: ['operate_drive', 'operate_observe', 'operate_click'].map(name => ({ name, inputSchema: { type: 'object' } })) });
+  const call = vi.spyOn(squire, 'call').mockImplementation(async name => {
+    if (name === 'operate_drive') return { status: 'low_confidence', session_id: 'openference-tab', observation: { url: 'https://openference.com/register', safe_table: [['@e:2', 'b', 'Continue with Google']] } };
+    if (name === 'operate_observe') return suspended;
+    return {};
+  });
+  const replies: unknown[] = [];
+  const agent = vi.fn(async (input: Parameters<Parameters<BrowserSquire['useSignupAgent']>[0]>[0]) => {
+    await input.call('operate_drive', {});
+    // The Google sign-in returned to the provider's error page; later steps stop.
+    replies.push(await input.call('operate_observe', {}), await input.call('operate_click', { ref: '@e:1' }));
+  });
+  squire.useSignupAgent(agent);
+  try {
+    await expect(squire.signup('openference', 'https://openference.com/register', 'Capture one key')).rejects.toThrow('openference refused this account');
+    expect(replies).toEqual([expect.objectContaining({ status: 'refused' }), expect.objectContaining({ status: 'refused' })]);
+    expect(agent).toHaveBeenCalledOnce();
+    expect(call.mock.calls.map(([name]) => name)).toEqual(['operate_drive', 'operate_observe', 'operate_finish']);
+    await expect(readProviderRefusal(directory, 'openference')).resolves.toBeDefined();
+  } finally { await squire.close(); }
+});
+
 it('prints Squire\'s own stop reason for a dropped signup in debug mode', async () => {
   vi.stubEnv('GRUNT_SETUP_DEBUG', '1');
   directory = await mkdtemp(join(tmpdir(), 'grunt-drop-reason-'));
