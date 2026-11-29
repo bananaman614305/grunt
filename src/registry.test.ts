@@ -148,8 +148,12 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'inferbase', 'exaone', 'kyrune', 'inferall', 'anyapi', 'orcarouter', 'tokenrouter', 'alysis-code'
+    'inferbase', 'kyrune', 'tokenrouter', 'alysis-code'
   ]);
+  for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter']) {
+    const promoted = bundledRegistry.adapters.find(adapter => adapter.id === id);
+    expect(isDeclarativeAdapter(promoted)).toBe(true);
+  }
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'perch')?.hints).toContain("On this walk Privacy showed 'Your plan is protected'");
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'nous')?.hints).toContain('The free tier does not give a usable API key.');
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'nous')?.hints).toContain('The shipped model id qwen/qwen4-max:free is paid.');
