@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { readDataSharingConsent } from './data-sharing.js';
 import { acquireFreePiAccountLease } from './freepi-lock.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { observeAttemptDispatch, diagnosticFetch } from './diagnostics.js';
+import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostics.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source.js';
 import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source.js';
@@ -172,6 +172,7 @@ export class FreePi implements Source {
       // Preserve provider-sponsored text exactly; never hide or rewrite ads.
       assertFreePiAccount(await this.read('/me/stats', signal, token), (this.options.now ?? Date.now)(), true);
       if (body.model !== 'deepseek-ai/deepseek-v41-flash-1017' || !Array.isArray(body.choices) || body.choices.length !== 1) throw new Error('Unexpected Free-Pi model');
+      observeServedModel(body.model);
       const choice = object(body.choices[0]), message = object(choice.message), usage = object(body.usage), calls = message.tool_calls;
       if (message.refusal) throw new SourceError('refused', 'Free-Pi refused this request');
       if (message.content !== undefined && message.content !== null && typeof message.content !== 'string') throw new Error('Invalid Free-Pi content');

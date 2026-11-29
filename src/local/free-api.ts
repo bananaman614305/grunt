@@ -8,7 +8,7 @@ import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { nousQuotaDelay, quotaObject, quotaRetryAfter, readQuotaError } from './quota-timing.js';
-import { observeAttemptDispatch, diagnosticFetch } from './diagnostics.js';
+import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostics.js';
 import { isVaultProvider, readVaultGrant } from './vault.js';
 
 // Low-level pinned clients. Production wrappers add provider-specific access
@@ -186,6 +186,7 @@ export class FreeApi implements Source {
       if (verifyModel && !verifyModel(body.model, response)) {
         throw new SourceError('upstream', `${this.id} returned a different model`);
       }
+      observeServedModel(body.model);
       checkUsage(body.usage);
       const choice = body.choices?.[0], message = choice?.message;
       const finishReason = this.id === 'zro' ? finishReasons.find(reason => reason === choice?.finish_reason) : undefined;

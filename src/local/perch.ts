@@ -1,5 +1,5 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observeAttemptDispatch } from './diagnostics.js';
+import { observeAttemptDispatch, observeServedModel } from './diagnostics.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -342,6 +342,7 @@ export class Perch implements Source {
         }
       }
       const usage = snapshotUsage(await readSnapshot(workspace.request, session.sessionId, signal), limit);
+      observeServedModel(PERCH_MODEL_ID);
       if (result.stopReason === 'max_tokens') return withEnding({ text: '', finishReason: 'length', ...usage }, completionEnding(result.stopReason, undefined, false));
       // The CLI has no hard upstream output-token option. This validates returned
       // usage after generation; monthly allowance can already have been consumed.

@@ -63,7 +63,7 @@ export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   replaySafe?: boolean;
 }
 export type StoredDiagnosticEvent = DiagnosticEvent & { seq: number };
-export interface DiagnosticContext { toolChoiceEvidence?: { allConstrained?: boolean }; requestId: string; kind: typeof diagnosticKinds[number]; attemptId?: string; sink?: DiagnosticsStore; requestRecorded?: boolean; local?: boolean; incomplete?: boolean; responseBytes?: number; errorCode?: DiagnosticEvent['errorCode']; actor?: DiagnosticEvent['actor']; workerId?: string }
+export interface DiagnosticContext { toolChoiceEvidence?: { allConstrained?: boolean }; attemptModel?: { dispatched?: string; served?: string }; requestId: string; kind: typeof diagnosticKinds[number]; attemptId?: string; sink?: DiagnosticsStore; requestRecorded?: boolean; local?: boolean; incomplete?: boolean; responseBytes?: number; errorCode?: DiagnosticEvent['errorCode']; actor?: DiagnosticEvent['actor']; workerId?: string }
 const context = new AsyncLocalStorage<DiagnosticContext>();
 export const currentDiagnosticContext = () => context.getStore();
 export const withDiagnosticContext = <T>(value: DiagnosticContext, fn: () => T): T => context.run(value, fn);
@@ -78,7 +78,10 @@ const member = <T extends string>(values: readonly T[], n: unknown): n is T => t
 const object = (n: unknown): Record<string, unknown> | undefined => n && typeof n === 'object' && !Array.isArray(n) ? n as Record<string, unknown> : undefined;
 
 export function isDiagnosticModel(value: unknown): value is string {
-  return typeof value === 'string' && publicModel.test(value) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value) && !secret.test(value);
+  if (typeof value !== 'string') return false;
+  // Cloudflare's public model IDs use the literal @cf/ namespace.
+  const id = value.startsWith('@cf/') ? value.slice(4) : value;
+  return publicModel.test(id) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(id) && !secret.test(id);
 }
 
 /** Construct an allowlisted projection. Never serialize request/error objects. */
@@ -131,12 +134,22 @@ export function observeRequestPhase(phase: NonNullable<DiagnosticEvent['phase']>
 
 export function observeAttemptDispatch({ maxOutputTokens, constrained = false, ...details }: Pick<DiagnosticEvent, 'model' | 'account'> & { maxOutputTokens?: number | undefined; constrained?: boolean }) {
   const current = currentDiagnosticContext();
+  if (current?.attemptModel) {
+    delete current.attemptModel.served;
+    if (isDiagnosticModel(details.model)) current.attemptModel.dispatched = details.model;
+    else delete current.attemptModel.dispatched;
+  }
   if (!current?.sink || !current.attemptId) return;
   // A retry or model rotation can issue several inference requests for one attempt.
   if (current.toolChoiceEvidence) current.toolChoiceEvidence.allConstrained = current.toolChoiceEvidence.allConstrained !== false && constrained;
   current.sink.record({ ...details, version: 1, id: randomUUID(), at: Date.now(), type: 'attempt.dispatch',
     ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     requestId: current.requestId, kind: current.kind, attemptId: current.attemptId });
+}
+
+export function observeServedModel(value: unknown) {
+  const model = currentDiagnosticContext()?.attemptModel;
+  if (model && model.served === undefined && isDiagnosticModel(value)) model.served = value;
 }
 
 /** The existing queue owns order. Sample it when observing rather than maintaining a second queue. */
