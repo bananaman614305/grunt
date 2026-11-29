@@ -84,6 +84,7 @@ import type {
 import { setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
 import { SourceError } from './source.js';
 import type { Source } from './source.js';
+import { GEMINI_STORE, setupGemini } from './gemini.js';
 
 export interface ProvisionInput {
   service: string;
@@ -94,7 +95,7 @@ export interface ProvisionInput {
   recurrence: 'one_time' | 'monthly' | 'yearly' | 'none';
   idempotency_key?: string;
 }
-export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.cloudflare.com/profile/api-tokens', groq: 'https://console.groq.com/keys', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gateway.darusalfatah.id/', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
+export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.cloudflare.com/profile/api-tokens', groq: 'https://console.groq.com/keys', gemini: 'https://aistudio.google.com/apikey', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gateway.darusalfatah.id/', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
 const freeProviderInstructions: Record<string, string> = {
   runcrate: ' Go straight to the API keys page at https://www.runcrate.ai/dashboard/api-keys. Leave optional marketing unchecked. Do not open or change billing settings or create another account. Capture the API key with api_hosts ["api.runcrate.ai", "www.runcrate.ai"] in that order and auth_shape "bearer", service runcrate, label grunt. Capture an existing key where the site shows its value; never reset or rotate it.'
 };
@@ -354,6 +355,7 @@ function keyNameField(label: string, url: unknown) {
   return field === 'name' && typeof url === 'string' && URL.canParse(url) && /key|token/i.test(new URL(url).pathname);
 }
 export function squireStore(service: string, registry?: Registry) {
+  if (service === 'gemini') return GEMINI_STORE;
   const builtin = [ZRO_STORE, TOKENHARBOR_STORE, POLLINATIONS_STORE, BEATAPI_STORE, KENARI_STORE, GOEDEL_STORE, ...Object.values(PROMOTIONAL_STORES), DARUS_STORE, APERTURE_STORE, MILLIONSEEK_STORE, IFM_STORE].find(store => store.service === service);
   if (builtin) return builtin;
   const entry = registry?.adapters.find(adapter => adapter.id === service);
@@ -459,6 +461,7 @@ export class BrowserSquire implements SetupSquire {
   private signupSession: SignupSession | undefined;
   private connectionState: 'existing' | 'installed' = 'existing';
   private capturedInMemory = new Map<string, InMemoryCapturedGrant>();
+  private stageGeminiCapture = false;
   private embeddedSessions = new Map<string, {
     provider: string;
     url: string;
@@ -607,6 +610,7 @@ export class BrowserSquire implements SetupSquire {
                 ...(this.signupSession ? { session: this.signupSession } : {}),
                 registry: this.options.registry?.() ?? bundledRegistry,
                 signal: sessionSignal,
+                ...(provider === 'gemini' && this.stageGeminiCapture ? { stageInMemory: true } : {}),
                 storeInMemory: grant => {
                   this.capturedInMemory.set(grant.provider, grant);
                   this.metadata = undefined;
@@ -960,6 +964,21 @@ export class BrowserSquire implements SetupSquire {
       await this.runs.timeout(service, url);
       throw new Error(`${service}: signup timed out; rerun setup to resume`);
     } finally { this.signupFacts.delete(service); await this.finishSession(service); }
+  }
+  async captureGeminiKey(url: string, goal: string) {
+    const provider = 'gemini';
+    if (this.stageGeminiCapture) throw new SetupFailure('gemini: signup is already in progress');
+    this.stageGeminiCapture = true;
+    this.capturedInMemory.delete(provider);
+    try {
+      await this.signup(provider, url, goal);
+      const grant = this.capturedInMemory.get(provider);
+      if (!grant) throw new SetupFailure(`${provider}: signup completed without capturing a key`);
+      return grant;
+    } finally {
+      this.capturedInMemory.delete(provider);
+      this.stageGeminiCapture = false;
+    }
   }
   private async drive(provider: string, url?: string, goal?: string): Promise<Run> {
     if (this.closed) throw new Error('Squire setup is closed');
@@ -1442,7 +1461,21 @@ export async function setup(notify = console.log, providers: string[] = [], opti
   try {
     for (const provider of [...providers]) {
       const declarative = currentRegistry.adapters.find(adapter => adapter.id === provider);
-      if (isDeclarativeAdapter(declarative)) {
+      if (provider === 'gemini' && declarative?.signup) {
+        const signupUrl = declarative.signup;
+        await setupGemini(signupUrl, {
+          directory: location, notify,
+          signup: async goal => {
+            const capture = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'captureGeminiKey'>>).captureGeminiKey;
+            if (!capture) throw new Error(`${provider} requires browser-capable Trusty Squire`);
+            if (options.connect) await options.connect(); else await owned?.connect();
+            return capture.call(squire, signupUrl, goal);
+          },
+          ...(options.background !== undefined ? { background: options.background } : {}),
+          ...(options.signal ? { signal: options.signal } : {})
+        });
+        providers = providers.filter(id => id !== provider);
+      } else if (isDeclarativeAdapter(declarative)) {
         await setupDeclarativeApi(declarative, {
           directory: location, squire, notify, background: options.background ?? false,
           connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },

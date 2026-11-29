@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net';
 import { configurePi, connectSquire, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installService, probeSetupOperator } from './wizard.js';
 import { createLocalApp } from './api.js';
 import { Sources, SourceError } from './source.js';
-import { bundledRegistry, scoutRetired } from '../registry.js';
+import { bundledRegistry, publishedRegistry, scoutRetired } from '../registry.js';
 import type { Source } from './source.js';
 import { approveDataSharing, dataSharingPolicies, readDataSharingConsent, recordDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
 
@@ -451,13 +451,21 @@ it('does not add unselected adapters when explicitly adding Kilo', async () => {
   await wizard('kilo', actions);
   expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo']);
 });
+it('uses Grunt signup and enrolls Gemini when explicitly added', async () => {
+  const id = 'gemini';
+  const actions = stubActions([], { installedSources: async () => 'opencode' });
+  await wizard(id, actions);
+  expect(actions.connectSquire).toHaveBeenCalledOnce();
+  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), [id], expect.objectContaining({ directory: consentDir }));
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', id]);
+});
 it('pulls the registry from the RegistrySync URL and silently falls back to the bundled list', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-registry-test-'));
   vi.stubEnv('GRUNT_CONFIG_DIR', dir);
   const fresh = { ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString() };
   const fetcher = vi.fn(async () => new Response(JSON.stringify(fresh), { status: 200 }));
-  expect(await loadRegistry({ fetcher })).toEqual({ registry: fresh, origin: 'remote' });
-  expect(fetcher).toHaveBeenCalledWith('https://grunt.run/v4/registry.json', expect.anything());
+  expect(await loadRegistry({ fetcher })).toEqual({ registry: publishedRegistry(fresh), origin: 'remote' });
+  expect(fetcher).toHaveBeenCalledWith('https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json', expect.anything());
   expect((await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).origin).toBe('cache');
   await rm(dir, { recursive: true, force: true });
   expect(await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).toEqual({ registry: bundledRegistry, origin: 'bundled' });
@@ -473,8 +481,8 @@ it('keeps newly bundled onboarding sources when both cached and remote registrie
   await writeFile(join(dir, 'registry.json'), JSON.stringify({ registry: stale, etag: '"old-onboarding"' }), { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(stale));
   expect(await loadRegistry({ fetcher })).toEqual({ registry: bundledRegistry, origin: 'bundled' });
-  expect(fetcher).toHaveBeenCalledTimes(2);
-  for (const [, options] of fetcher.mock.calls) expect(options?.headers).toEqual({});
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
 });
 
 it('keeps a vetted-only install across repeated setup when a retired provider was previously saved', async () => {
