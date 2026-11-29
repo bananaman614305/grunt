@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Shorten the error shown when no route can serve a function-tools request to its first sentence.
+
 ## 0.10.29 — 2026-11-29
 
 - Bump `@trusty-squire/mcp` to `^1.2.5`.

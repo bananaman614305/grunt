@@ -669,6 +669,7 @@ export class Sources {
           errorCode: signal.aborted ? 'cancelled' : error instanceof SourceError ? error.code : 'upstream' });
         if (error instanceof SourceError && (error.code === 'quota' || error.code === 'not_installed' || error.code === 'logged_out')) this.recover?.();
         if (error instanceof SourceError && !(error instanceof RequestError) && skipped.size
+          && !error.message.includes(NO_TOOL_SOURCE)
           && ['quota', 'not_installed', 'logged_out', 'refused'].includes(error.code)) {
           const details = [...skipped].map(([id, reason]) => `${id} (${reason})`).join(', ');
           const reported = error instanceof PoolExhaustedError
@@ -822,7 +823,8 @@ export class Sources {
     }
     if (automatic && ['not_installed', 'logged_out', 'refused'].includes(finalError.code)) {
       const cause = classifySourceError(finalError);
-      const message = `Grunt pool globally exhausted: ${finalError.message} (${cause}). Run usegrunt status or usegrunt setup.`;
+      const summary = `Grunt pool globally exhausted: ${finalError.message} (${cause}).`;
+      const message = finalError.message === NO_TOOL_SOURCE ? summary : `${summary} Run usegrunt status or usegrunt setup.`;
       throw new PoolExhaustedError(message, {
         terminal: true,
         code: finalError.code,
