@@ -72,21 +72,29 @@ export function configure(env = process.env, registry: () => Registry = () => bu
   const deepSeekFlash = numesModel === NUMES_DEEPSEEK_FLASH_MODEL;
   const registered: Source[] = [new Codex(codexModel ? { model: codexModel } : {}), new Kilo({ directory: configDir(env), anonymous: anonymousKilo }), new Nvidia({ directory: configDir(env) }), new Zro({ directory: configDir(env) }), new TokenHarbor({ directory: configDir(env) }), new Runcrate({ directory: configDir(env) }), new MistralVibe({ directory: configDir(env) }), new LiveKit({ directory: configDir(env) }), new Pollinations({ directory: configDir(env) }), new BeatAPI({ directory: configDir(env) }), new Perch({ directory: configDir(env) }), new Nous({ directory: configDir(env), env }), new Kenari({ directory: configDir(env) }), new Numes({ directory: configDir(env), deepSeekFlash }), new Goedel({ directory: configDir(env) }), new Darus({ directory: configDir(env) }), new Aperture({ directory: configDir(env) }), new CrowLLM({ directory: configDir(env) }), new MillionSeek({ directory: configDir(env) }), new Ifm({ directory: configDir(env) }), new Cloudflare({ directory: configDir(env) }), new FreePi({ directory: configDir(env) }), new PromotionalApi('fikra', { directory: configDir(env) }), new PromotionalApi('openference', { directory: configDir(env) }), new OpenCode({ models: opencodeModels, configFile: join(configDir(env), 'opencode-free.json'), ...(opencodeURL ? { url: opencodeURL } : {}) })];
   const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);
-  const curated = registry().adapters.filter(adapter => isSupportedAdapter(adapter)).map(adapter => adapter.id);
   const managed = gruntEnv('DAEMON', env) === '1';
-  const selection = declared ? automaticPoolSelection(configDir(env), [...new Set(declared)], curated, managed, registry())
-    : { sources: curated, automatic: true, explicit: [] };
-  const configured = selection.sources;
+  const serviceSources = declared && [...new Set(declared)];
+  const select = (current: Registry) => {
+    const curated = current.adapters.filter(isSupportedAdapter).map(adapter => adapter.id);
+    return serviceSources ? automaticPoolSelection(configDir(env), serviceSources, curated, managed, current)
+      : { sources: curated, automatic: true, explicit: [] };
+  };
   const optedIn = (gruntEnv('OPT_IN_SOURCES', env)?.split(',') ?? []).map(id => id.trim())
     .filter(id => localOptInAdapters.some(adapter => adapter.id === id) || id === 'reflection-beam');
-  const ids = [...new Set([...configured, ...optedIn])].filter(id => id && !disabledAdapters.has(id)
-    && (!managed || id === 'codex' || knownAdapters.has(id) || curated.includes(id)));
+  const selection = select(registry());
+  const supported = (id: string, current: Registry) => !disabledAdapters.has(id)
+    && (!managed || id === 'codex' || knownAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isSupportedAdapter(adapter)));
+  const ids = [...new Set([...selection.sources, ...optedIn])].filter(id => supported(id, registry()));
   if (numesModel !== undefined && (!deepSeekFlash || ids.length !== 1 || ids[0] !== 'numes')) {
     throw new Error('The Numes qualification model requires the exact Numes-only source');
   }
-  const explicit = new Set([...(selection.explicit ?? declared ?? []), ...optedIn]);
-  const enabledOptIns = localOptInAdapters.filter(adapter => explicit.has(adapter.id));
-  const localOptIns = new Set(enabledOptIns.map(adapter => adapter.id));
+  const localOptIns = new Set<string>();
+  const updateOptIns = (selected: typeof selection) => {
+    const explicit = new Set([...(selected.explicit ?? declared ?? []), ...optedIn]);
+    localOptIns.clear();
+    for (const adapter of localOptInAdapters) if (explicit.has(adapter.id)) localOptIns.add(adapter.id);
+  };
+  updateOptIns(selection);
   const routingRegistry = () => {
     const current = registry();
     const adapters = current.adapters.filter(adapter => !localOptIns.has(adapter.id)).map(adapter => {
@@ -96,7 +104,7 @@ export function configure(env = process.env, registry: () => Registry = () => bu
       delete numes.model;
       return numes;
     });
-    return { ...current, adapters: [...adapters, ...enabledOptIns.map(adapter => {
+    return { ...current, adapters: [...adapters, ...localOptInAdapters.filter(adapter => localOptIns.has(adapter.id)).map(adapter => {
       const published = current.adapters.find(item => item.id === adapter.id);
       return { ...adapter,
         ...(published?.fit !== undefined ? { fit: published.fit } : {}),
@@ -140,16 +148,16 @@ export function configure(env = process.env, registry: () => Registry = () => bu
   };
   const sources = new Sources(ids.map(id => build(id)), routing, disabledAdapters);
   sources.setChainRegistry(routingRegistry, localOptIns);
-  // Hot-add (docs/router.md): an automatic pool routes a newly listed shipped
-  // or declarative adapter without a restart. A manual GRUNT_SOURCES list stays fixed.
+  // The managed pool can enroll sources through its setup receipt or a registry publication.
   const adopt = (current: Registry) => {
-    if (!selection.automatic) return;
-    for (const adapter of current.adapters) {
-      if (isSupportedAdapter(adapter)
-        && !sources.sources.some(source => source.id === adapter.id)) sources.add(build(adapter.id, current));
+    const selected = select(current);
+    updateOptIns(selected);
+    if (!selected.automatic) return;
+    for (const id of selected.sources) {
+      if (!sources.sources.some(source => source.id === id) && supported(id, current)) sources.add(build(id, current));
     }
   };
-  return Object.assign(sources, { adopt });
+  return Object.assign(sources, { adopt, refreshPool: () => { if (managed && declared) adopt(registry()); } });
 }
 export function start(env = process.env) {
   const startedAt = Date.now();
@@ -185,6 +193,7 @@ export function start(env = process.env) {
   let sessionRead: Promise<unknown> = Promise.resolve();
   const refreshSession = (passive = false) => {
     const result = sessionRead.then(async () => {
+      sources.refreshPool();
       const session = await readSetupSession(directory);
       setupReleased ||= foreground && !session?.owned.size;
       foreground = Boolean(session?.owned.size);
@@ -303,8 +312,10 @@ export function start(env = process.env) {
       await ready;
       // Status still shows setup progress without starting the next acquisition pass.
       if (request.method !== 'GET' || path !== '/v1/diagnostics/metrics') {
-        const passive = request.method === 'GET' && path === '/v1/status' && request.headers.get('X-Grunt-Setup-Complete') !== '1';
-        await refreshSession(passive);
+        const statusRequest = request.method === 'GET' && path === '/v1/status';
+        const setupComplete = statusRequest && request.headers.get('X-Grunt-Setup-Complete') === '1';
+        if (setupComplete) await sync.load();
+        await refreshSession(statusRequest && !setupComplete);
       }
     }
     return app.fetch(request);
@@ -321,7 +332,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       if (process.argv.length > 3) throw new Error('Usage: usegrunt update');
       const { updateRuntime } = await import('./update.js');
       const result = await updateRuntime({ notify: line => console.log(line) });
-      console.log(`grunt updated to ${result.version}; ${result.active ? `daemon ready on port ${result.port}` : 'service remains stopped'}`);
+      console.log(`${result.backup ? 'grunt updated to' : 'grunt already running'} ${result.version}; ${result.active ? `daemon ready on port ${result.port}` : 'service remains stopped'}`);
     } catch (error) { console.error(error instanceof Error ? error.message : 'Could not update grunt'); process.exitCode = 1; }
   } else if (process.argv[2] === 'status') {
     const { statusCommand } = await import('./dashboard.js');
