@@ -10,7 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { configurePi, connectSquire, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installService, probeSetupOperator } from './wizard.js';
 import { createLocalApp } from './api.js';
 import { Sources, SourceError } from './source.js';
-import { bundledRegistry } from '../registry.js';
+import { bundledRegistry, scoutRetired } from '../registry.js';
 import type { Source } from './source.js';
 import { approveDataSharing, dataSharingPolicies, readDataSharingConsent, recordDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
 
@@ -24,7 +24,7 @@ let dir: string;
 let consentDir: string;
 beforeEach(async () => { consentDir = await mkdtemp(join(tmpdir(), 'grunt-wizard-consent-')); vi.stubEnv('GRUNT_CONFIG_DIR', consentDir); });
 afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); if (dir) await rm(dir, { recursive: true, force: true }); await rm(consentDir, { recursive: true, force: true }); });
-const defaultIds = () => bundledRegistry.adapters.map(adapter => adapter.id);
+const defaultIds = () => bundledRegistry.adapters.filter(adapter => !scoutRetired(adapter)).map(adapter => adapter.id);
 const sharingIds = () => dataSharingPolicies(defaultIds()).map(policy => policy.provider);
 const approvedBatch = async ({ providers }: { providers: readonly string[] }) => ({ approved: dataSharingPolicies(providers).map(policy => policy.provider), skipped: [] });
 it('adds the Pi provider without removing user providers and preserves it on repeat setup', async () => {
@@ -331,12 +331,16 @@ const stubActions = (order: string[], overrides: Record<string, unknown> = {}) =
   approveDataSharing: vi.fn(approvedBatch),
   ...overrides
 });
-it('enables explicit sources in unattended default setup without asking', async () => {
+it('enables active sources in unattended default setup without asking and skips retired offers', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
   const actions = stubActions([], { approveDataSharing });
   await wizard(undefined, actions);
-  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: expect.arrayContaining(['nous', 'kenari']) }));
-  expect(await readDataSharingConsent(consentDir, ['nous', 'kenari'])).toEqual(['nous', 'kenari']);
+  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: defaultIds() }));
+  expect(await readDataSharingConsent(consentDir, ['nous', 'kenari'])).toEqual(['kenari']);
+  const add = stubActions([]);
+  await expect(wizard('nous', add, { force: true })).rejects.toThrow('free offer is retired');
+  expect(add.connectSquire).not.toHaveBeenCalled();
+  expect(add.setup).not.toHaveBeenCalled();
 });
 it('automatically accepts material terms for unattended setup and add', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
@@ -381,7 +385,7 @@ it('leaves explicit sources out of default setup and add with the data-sharing o
     expect(add.installService).not.toHaveBeenCalled();
   } finally { delete policy.approval; }
 });
-it('groups Kenari and Nous consent before automatic setup', async () => {
+it('groups Kenari and Gödel consent before automatic setup', async () => {
   const approve = vi.fn(async (options: Parameters<typeof approveDataSharing>[0]) => {
     await recordDataSharingConsent(consentDir, options.providers);
     return approvedBatch(options);
@@ -389,9 +393,9 @@ it('groups Kenari and Nous consent before automatic setup', async () => {
   const actions = stubActions([], { approveDataSharing: approve });
   await wizard(undefined, actions);
   expect(approve).toHaveBeenCalledTimes(1);
-  expect(approve.mock.calls[0]?.[0].providers).toEqual(expect.arrayContaining(['kenari', 'nous']));
-  expect(await readDataSharingConsent(consentDir, ['kenari', 'nous'])).toEqual(expect.arrayContaining(['kenari', 'nous']));
-  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: expect.arrayContaining(['kenari', 'nous']) }));
+  expect(approve.mock.calls[0]?.[0].providers).toEqual(expect.arrayContaining(['kenari', 'goedel']));
+  expect(await readDataSharingConsent(consentDir, ['kenari', 'goedel'])).toEqual(expect.arrayContaining(['kenari', 'goedel']));
+  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: expect.arrayContaining(['kenari', 'goedel']) }));
 });
 it('connects Kilo and restarts the daemon before reporting success', async () => {
   const order: string[] = [];

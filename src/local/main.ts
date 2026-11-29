@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { configRoot as configDir, gruntEnv } from '../brand.js';
-import { disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, localOptInAdapters } from '../registry.js';
+import { disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, knownAdapters, localOptInAdapters } from '../registry.js';
 import { recommendedAdapters, scoutRetired } from './routing.js';
 import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
@@ -39,7 +39,7 @@ import { Numes, NUMES_DEEPSEEK_FLASH_MODEL } from './numes.js';
 import { FREE_API_PROVIDERS } from './free-api.js';
 import { RegistrySource } from './registry-source.js';
 import { ConsentSource } from './consent-source.js';
-import { RefusalSource } from './provider-refusal.js';
+import { readProviderRefusal, RefusalSource } from './provider-refusal.js';
 import { DATA_SHARING_OPT_OUT, readDataSharingConsent, refreshDataSharingConsent, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
 import { Codex } from './codex.js';
 import { OpenCode, DEFAULT_OPENCODE_MODELS } from './opencode.js';
@@ -100,7 +100,8 @@ export function configure(env = process.env, registry: () => Registry = () => bu
       const published = current.adapters.find(item => item.id === adapter.id);
       return { ...adapter,
         ...(published?.fit !== undefined ? { fit: published.fit } : {}),
-        ...(published?.status !== undefined ? { status: published.status } : {}),
+        ...(current.retired?.includes(adapter.id) ? { status: 'inactive' as const }
+          : published?.status !== undefined ? { status: published.status } : {}),
         ...(published?.expires !== undefined ? { expires: published.expires } : {}) };
     })] };
   };
@@ -242,7 +243,9 @@ export function start(env = process.env) {
       const drivable = await Promise.all(sources.sources.filter(toolCapable).map(async source => await live(source) && sources.dispatchEligible(source.id, request)));
       // Loaded on demand: the daemon's model API never needs harness code.
       const { signupDriver } = await import('./harnesses.js');
-      return signupDriver(port, { routed: drivable.some(Boolean), openCode: (await readDataSharingConsent(directory, ['opencode'])).includes('opencode') });
+      const openCode = !isRegistryRetired(registry, 'opencode') && !await readProviderRefusal(directory, 'opencode')
+        && (await readDataSharingConsent(directory, ['opencode'])).includes('opencode');
+      return signupDriver(port, { routed: drivable.some(Boolean), openCode });
     },
     opening: id => { opening = id; reconcile(); },
     signedUp: (id, ok) => telemetry.signup(id, ok),

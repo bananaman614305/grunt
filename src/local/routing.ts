@@ -11,7 +11,7 @@ import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { formatResetCountdown } from './provider-error.js';
 import type { Completion, ErrorCode, ModelRequest, SlowUpstreamPolicy, Source } from './source.js';
 import type { Adapter, Registry } from '../registry.js';
-import { isDeclarativeAdapter, isDeclarativeAppAdapter, knownAdapters, TIER_TOTALS } from '../registry.js';
+import { isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, scoutRetired, TIER_TOTALS } from '../registry.js';
 import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostics.js';
@@ -27,11 +27,7 @@ const MAX_UPSTREAM_RETRY_SECONDS = 24 * 60 * 60;
 // The 5th consecutive identical failure, each within the routing-history window
 // of the last, retires a route (docs/router.md). Quota is availability, not failure.
 export { RETIRE_AFTER_FAILURES } from './routing-history.js';
-// The scout marks an offering expiring or inactive, or its expiry day has passed.
-export function scoutRetired(adapter: Adapter, now = Date.now()) {
-  return adapter.status === 'expiring' || adapter.status === 'inactive'
-    || adapter.expires !== undefined && now >= Date.parse(adapter.expires) + 24 * 60 * 60 * 1000;
-}
+export { scoutRetired } from '../registry.js';
 // Routes worth opening, best first: great before possible, then by weight.
 export function recommendedAdapters(registry: Registry, now = Date.now()) {
   const rank = (adapter: Adapter) => adapter.fit === 'great' ? 0 : 1;
@@ -113,6 +109,7 @@ export class StickyRouter {
     return activeRoutingWorkload()?.endsWith('-text') ? undefined : toolHold(this.observation.routingBackoff(id));
   }
   retired(id: string) {
+    if (this.sources.find(source => source.id === id)?.accountRefused?.()) return true;
     const general = generalHold(this.observation.routingBackoff(id)), tool = this.applicableTool(id);
     return [general, tool].some(hold => hold && hold.streak >= RETIRE_AFTER_FAILURES && hold.until > this.now());
   }
@@ -181,6 +178,7 @@ export class StickyRouter {
   }
   async recordFailure(id: string, failure: SourceError, toolProbe = false) {
     if (!this.registered(id) || failure.code === 'cancelled') return;
+    if (this.sources.find(source => source.id === id)?.accountRefused?.()) return;
     // Our own bug or the request's shape, never provider health: no retirement count, no cooldown.
     if (localRequestRefusal(failure)) return;
     const wasBenched = this.benched(id);
@@ -220,6 +218,7 @@ export class StickyRouter {
     return isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter);
   }
   listed(id: string) { return this.registered(id) && this.options.registry().adapters.some(a => a.id === id && !scoutRetired(a, this.now())); }
+  offerRetired(id: string) { return isRegistryRetired(this.options.registry(), id, this.now()); }
   supportsInput(id: string, imageInput = false) {
     return this.registered(id) && this.options.registry().adapters.some(adapter => adapter.id === id && adapter.modalities.includes('text') && (!imageInput || adapter.modalities.includes('image')));
   }

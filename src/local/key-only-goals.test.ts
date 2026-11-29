@@ -1,11 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { BrowserSquire, PROVIDERS } from './setup.js';
-import { bundledRegistry } from '../registry.js';
+import { bundledRegistry, isRegistryRetired } from '../registry.js';
 import { planSteps } from './fixtures/key-only-goal.js';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
-const providers = [...new Set([...Object.keys(PROVIDERS), ...bundledRegistry.adapters.map(a => a.id)])];
+const providers = [...new Set([...Object.keys(PROVIDERS), ...bundledRegistry.adapters.map(a => a.id)])]
+  .filter(id => !isRegistryRetired(bundledRegistry, id));
 
 async function goals(provider: string, dataSharingApproved?: string[]) {
   const squire = new BrowserSquire(dataSharingApproved ? { dataSharingApproved } : {});

@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { rm } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, knownAdapters, localOptInAdapterIds } from '../registry.js';
+import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, localOptInAdapterIds } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { BROWSER_CONCURRENCY } from './parallel.js';
 import { Nvidia, writeNvidiaGrant } from './nvidia.js';
@@ -48,7 +48,7 @@ import { verifyKiloAccess } from './kilo.js';
 import { DATA_SHARING_POLICIES, dataSharingPolicies, readDataSharingConsent, registryDataSharingPolicies, requiresExplicitDataSharing } from './data-sharing.js';
 import { isLocalVaultReference, localVaultReference, parseLocalVaultReference, resolveSquireGrant, writePrivateProviderGrant } from './provider-grant.js';
 import type { SquireGrantSource } from './provider-grant.js';
-import { assertProviderNotRefused, clearProviderRefusal, isAccountRefusal, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { assertProviderNotRefused, clearProviderRefusal, isAccountRefusal, isAccountRefusalText, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
 import {
   credentialFingerprint,
   defaultProviderOrigin,
@@ -972,6 +972,9 @@ export class BrowserSquire implements SetupSquire {
     if (this.closed) throw new Error('Squire setup is closed');
     const currentRegistry = this.options.registry?.() ?? bundledRegistry;
     const resolvedUrl = url ?? PROVIDERS[provider] ?? registryEntry(currentRegistry, provider, undefined)?.signup;
+    const id = registryEntry(currentRegistry, provider, resolvedUrl)?.id ?? provider;
+    if (isRegistryRetired(currentRegistry, id)) throw new Error(`${id}: free offer is retired`);
+    await assertProviderNotRefused(this.options.directory ?? configRoot(), id);
     this.failures.delete(provider);
     this.failureDetails.delete(provider);
     let started = false;
@@ -985,14 +988,14 @@ export class BrowserSquire implements SetupSquire {
     catch (error) { await this.finishSession(provider); throw error; }
     finally {
       if (started && !this.serviceSignal(provider).aborted && result?.run.state !== 'running') {
-        const id = registryEntry(this.options.registry?.() ?? bundledRegistry, provider, resolvedUrl)?.id ?? provider;
         this.options.signedUp?.(id, result?.run.state === 'completed');
       }
     }
   }
   private async driveOnce(provider: string, url: string | undefined, goal: string | undefined, started: () => void): Promise<Run> {
     const currentRegistry = this.options.registry?.() ?? bundledRegistry;
-    const hinted = registryEntry(currentRegistry, provider, url)?.hints;
+    const entry = registryEntry(currentRegistry, provider, url);
+    const hinted = entry?.hints;
     const store = squireStore(provider, currentRegistry);
     const termsInstruction = ' Accept required provider Terms of Service for this free signup. Never accept a terms control that also selects a paid plan, payment, upgrade, billing change, or another account. Leave optional consent unchecked.' + FREE_PLAN_ONLY;
     // Hints precede the shared safety rules (data sharing, no paid plan, terms), which stay last.
@@ -1004,6 +1007,11 @@ export class BrowserSquire implements SetupSquire {
     // Hints are optional; drop them rather than exceed the drive's goal limit.
     const instruction = withHints !== undefined && withHints.length <= DRIVE_GOAL_LIMIT ? withHints : compose('');
     const signal = this.serviceSignal(provider);
+    const stopOnAccountRefusal = async (result: ObjectValue) => {
+      if (![result.reason, pageWords(result)].some(value => typeof value === 'string' && isAccountRefusalText(value))) return;
+      const error = new Error('provider account banned');
+      throw await recordProviderRefusal(this.options.directory ?? configRoot(), entry?.id ?? provider, error);
+    };
     // The last Squire result, so a drop can report Squire's own stop reason.
     let last: ObjectValue | undefined;
     const dropped = async (stop: string): Promise<Run> => {
@@ -1045,6 +1053,7 @@ export class BrowserSquire implements SetupSquire {
       if (typeof result.session_id === 'string') this.sessions.set(provider, result.session_id);
       last = result;
       signal.throwIfAborted();
+      await stopOnAccountRefusal(result);
       answer = undefined;
       // The driver's remaining field can repeat our own goal, including refusal
       // and human-verification instructions. That is not evidence from the site.
@@ -1209,6 +1218,7 @@ export class BrowserSquire implements SetupSquire {
           if (signupOperatorUnavailable(failure)) return dropped(failure);
         }
         last = agentResult;
+        await stopOnAccountRefusal(agentResult);
         if (['refused', 'rejected', 'denied', 'forbidden'].includes(String(agentResult.status))) return dropped('provider refused');
         if (agentResult.status === 'complete') {
           this.metadata = undefined;
@@ -1406,6 +1416,8 @@ export async function setup(notify = console.log, providers: string[] = [], opti
   if (retired) throw new Error(`${retired} routing is disabled`);
   const location = options.directory ?? configRoot();
   const currentRegistry = options.registry?.() ?? bundledRegistry;
+  const ended = providers.find(id => isRegistryRetired(currentRegistry, id));
+  if (ended) throw new Error(`${ended}: free offer is retired`);
   const unsupported = providers.find(id => {
     const entry = currentRegistry.adapters.find(adapter => adapter.id === id);
     return !knownAdapters.has(id) && !localOptInAdapterIds.has(id) && !isDeclarativeAdapter(entry) && !isDeclarativeAppAdapter(entry);

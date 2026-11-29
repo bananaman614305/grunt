@@ -13,7 +13,7 @@ import { withTerminal } from './terminal.js';
 import { BrowserSquire, PROVIDERS, setup } from './setup.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
 import { readEffectiveRegistry, RegistrySync } from './registry.js';
-import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters } from '../registry.js';
+import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, knownAdapters } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { AUTOMATIC_POOL_FILE, writeAutomaticPool } from './automatic-pool.js';
 import { banner } from './banner.js';
@@ -26,6 +26,7 @@ import { configRoot, gruntEnv } from '../brand.js';
 import { bootoutService, installedConfigRoot, launchAgent, legacyService, migrateServiceEnvironment, prepareServiceMigration, replaceServiceEntry, systemdEnvironment, systemdQuote, xml } from './service-migration.js';
 import { SetupTable } from './setup-table.js';
 import { setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
+import { assertProviderNotRefused, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
 import { fetchStatus } from './dashboard.js';
 import { postHogKey, queueSetupCompleted } from './telemetry.js';
 import { installedRuntimeVersion } from './runtime-version.js';
@@ -97,6 +98,7 @@ const supportedSourceId = (id: string, registry: Registry = bundledRegistry) =>
   !disabledAdapters.has(id) && (knownAdapters.has(id) || registry.adapters.some(adapter => adapter.id === id && (isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter))));
 const supportedAddIds = (registry: Registry) => [
   ...new Set([
+    'opencode',
     ...Object.keys(PROVIDERS).filter(id => knownAdapters.has(id)),
     ...registry.adapters.filter(adapter => isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter)).map(adapter => adapter.id)
   ])
@@ -601,10 +603,18 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     table.captureKeys();
     if (revised) console.log(harness ? `✓ harness: ${harness.id}` : '… harness: Squire alone');
     const registry = loadedRegistry ?? (actions.loadRegistry ? (await actions.loadRegistry()).registry : readEffectiveRegistry(installedConfigRoot()));
-    const previous = ((await actions.installedSources?.(installedConfigRoot(), registry))?.split(',') ?? []).filter(id => id && !disabledAdapters.has(id));
+    if (add) {
+      if (isRegistryRetired(registry, add)) throw new Error(`${add}: free offer is retired`);
+      if (!options.force) await assertProviderNotRefused(installedConfigRoot(), add);
+    }
+    const previous = ((await actions.installedSources?.(installedConfigRoot(), registry))?.split(',') ?? [])
+      .filter(id => id && !disabledAdapters.has(id) && !isRegistryRetired(registry, id));
     squire?.useRegistry?.(() => registry);
-    const requested = add ? [add] : registry.adapters.filter(adapter => isSupportedAdapter(adapter)).map(adapter => adapter.id);
-    const defaults = registry.adapters.filter(adapter => isSupportedAdapter(adapter)).map(adapter => adapter.id);
+    const defaults = registry.adapters.filter(adapter => isSupportedAdapter(adapter) && !isRegistryRetired(registry, adapter.id)).map(adapter => adapter.id);
+    const requested = add ? [add] : (await Promise.all(defaults.map(async id => {
+      if (!await readProviderRefusal(installedConfigRoot(), id)) return id;
+      table.set('source', id, 'off (account refused)');
+    }))).filter(id => id !== undefined);
     const sources = add ? [...new Set([...(previous.length ? previous : defaults), add])] : requested;
     let sharingNotice: string | undefined;
     const extraPolicies = registryDataSharingPolicies(registry);
@@ -622,11 +632,19 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     if (!ids.length) return;
     if (add) {
       table.set('source', add, 'connecting');
-      if (!['nous', 'reflection-beam', 'antseed-vikey'].includes(add)) { await connect(); console.log('✓ Trusty Squire: signed in'); }
+      if (!['opencode', 'nous', 'reflection-beam', 'antseed-vikey'].includes(add)) { await connect(); console.log('✓ Trusty Squire: signed in'); }
       table.start();
       try {
-        await actions.setup(notify, [add], { ...(squire ? { squire } : {}), dataSharingApproved: consent.approved, directory: installedConfigRoot(), registry: () => registry,
-          ...(add === 'beatapi' ? { upgradeBeatAPI: true } : {}), ...(options.force ? { force: true } : {}) });
+        const directory = installedConfigRoot();
+        if (add === 'opencode') {
+          if (options.force) await clearProviderRefusal(directory, add);
+          const result = await actions.setupFallbacks({ directory, run: command, adapters: [add], notify, connect,
+            registry: () => registry, dataSharingApproved: consent.approved, ...(squire ? { squire } : {}) });
+          if (result.unavailable.includes(add)) throw new Error('OpenCode free model check failed');
+        } else {
+          await actions.setup(notify, [add], { ...(squire ? { squire } : {}), dataSharingApproved: consent.approved, directory, registry: () => registry,
+            ...(add === 'beatapi' ? { upgradeBeatAPI: true } : {}), ...(options.force ? { force: true } : {}) });
+        }
         const nextSources = sources.filter(id => !skipped.has(id));
         if (nextSources.some(id => !supportedSourceId(id, bundledRegistry))) await actions.installService(nextSources, { registry });
         else await actions.installService(nextSources);
@@ -756,7 +774,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       const freeDriver = async () => {
         if (!harness || skipAnonymous) return false;
         if (freeAgent) return true;
-        const reach = { openCode: consent.approved.includes('opencode') && await onPath('opencode'), pi: await onPath('pi') };
+        const openCode = !isRegistryRetired(registry, 'opencode') && !await readProviderRefusal(installedConfigRoot(), 'opencode')
+          && consent.approved.includes('opencode') && await onPath('opencode');
+        const reach = { openCode, pi: await onPath('pi') };
         if (!reach.openCode && !reach.pi) return false;
         const models = await (actions.listFreeModels ?? listFreeModels)(reach, undefined, session!.signal);
         for (const [index, model] of models.entries()) {
