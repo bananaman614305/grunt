@@ -43,6 +43,9 @@ export async function readPromotionalStream(response: Response, model: string | 
   const checkModel = observe?.verifyModel ?? (model !== undefined ? (value: unknown) => value === model : undefined);
   const requireModel = checkModel !== undefined;
   const reader = observed('stream_read', () => response.body!.getReader()), decoder = new TextDecoder();
+  const cleanupFailed = () => { try { observe?.cleanup(); } catch { /* Observation cannot change cleanup. */ } };
+  let cancelOnce: Promise<void> | undefined;
+  const cancelReader = () => (cancelOnce ??= reader.cancel().catch(cleanupFailed));
   let pending = '', text = '', bufferedText = '', size = 0, finished = false, done = false, seenModel = false;
   let usage: Record<string, unknown> = {};
   let truncated = false, finishReason: unknown;
@@ -53,11 +56,6 @@ export async function readPromotionalStream(response: Response, model: string | 
   let reasoningStartedAt: number | undefined;
   let reasoningTimer: NodeJS.Timeout | undefined;
   let reasoningTimedOut: SourceError | undefined;
-  let rejectReasoningCutoff: ((error: SourceError) => void) | undefined;
-  const reasoningCutoff = new Promise<never>((_, reject) => {
-    rejectReasoningCutoff = reject;
-  });
-  reasoningCutoff.catch(() => {});
   const clearReasoningTimer = () => {
     if (reasoningTimer !== undefined) {
       clearTimeout(reasoningTimer);
@@ -83,7 +81,7 @@ export async function readPromotionalStream(response: Response, model: string | 
           reasoningTimer = undefined;
           if (hasVisibleOutput || done || finished) return;
           reasoningTimedOut = reasoningTimeoutError();
-          rejectReasoningCutoff?.(reasoningTimedOut);
+          void cancelReader();
         }, reasoningLimit);
       }
     }
@@ -164,8 +162,10 @@ export async function readPromotionalStream(response: Response, model: string | 
           for (const field of ['id'] as const) if (part[field] != null) { if (typeof part[field] !== 'string') throw invalid('response_tools', 'Invalid tool id'); call[field] += part[field]; }
           for (const field of ['name', 'arguments'] as const) if (fn[field] != null) { if (typeof fn[field] !== 'string') throw invalid('response_tools', 'Invalid tool function'); call.function[field] += fn[field]; }
           calls.set(index, call);
-          markVisibleOutput();
-          if ([part.id, fn.name, fn.arguments].some(value => typeof value === 'string' && value.trim().length > 0)) progressing = true;
+          if ([part.id, fn.name, fn.arguments].some(value => typeof value === 'string' && value.trim().length > 0)) {
+            progressing = true;
+            markVisibleOutput();
+          }
         }
       }
       if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
@@ -178,17 +178,18 @@ export async function readPromotionalStream(response: Response, model: string | 
     }
     if ((!requireModel || seenModel) && progressing) { try { observe?.progress?.(); } catch { /* Observation cannot alter stream validation. */ } }
   };
-  const cleanupFailed = () => { try { observe?.cleanup(); } catch { /* Observation cannot change cleanup. */ } };
-  const abort = () => { clearReasoningTimer(); void reader.cancel().catch(cleanupFailed); };
+  const abort = () => { clearReasoningTimer(); void cancelReader(); };
   signal.addEventListener('abort', abort, { once: true });
   try {
     while (!done) {
       signal.throwIfAborted();
+      if (reasoningTimedOut) throw reasoningTimedOut;
       let chunk: ReadableStreamReadResult<Uint8Array>;
-      try { chunk = await Promise.race([reader.read(), reasoningCutoff]); } catch (error) {
-        if (error === reasoningTimedOut) throw error;
+      try { chunk = await reader.read(); } catch (error) {
+        if (reasoningTimedOut) throw reasoningTimedOut;
         throw tagged(error, 'stream_read');
       }
+      if (reasoningTimedOut) throw reasoningTimedOut;
       if (chunk.done) break;
       size += chunk.value.length;
       if (size > (observe?.maxBytes ?? 4 * 1024 * 1024)) throw invalid('response_body', 'Stream too large');
@@ -206,5 +207,5 @@ export async function readPromotionalStream(response: Response, model: string | 
     // The observer may reject usage it cannot accept; it never changes the reply.
     observe?.result?.(usage);
     return truncated ? truncatedCompletion(text, usage, finishReason) : completion(text, result, usage, finishReason);
-  } finally { clearReasoningTimer(); signal.removeEventListener('abort', abort); await reader.cancel().catch(cleanupFailed); observed('stream_cleanup', () => reader.releaseLock()); }
+  } finally { clearReasoningTimer(); signal.removeEventListener('abort', abort); await cancelReader(); observed('stream_cleanup', () => reader.releaseLock()); }
 }

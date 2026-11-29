@@ -484,3 +484,32 @@ it.each(['content', 'tool_calls'] as const)('allows reasoning that transitions t
   if (mode === 'content') expect(reply).toMatchObject({ text: 'Answer complete.' });
   else expect(reply).toMatchObject({ calls: [{ id: 'call_1', function: { name: 'ready', arguments: '{}' } }] });
 });
+
+it('keeps the reasoning-only deadline armed after an index-only or empty tool fragment', async () => {
+  let tick: ReturnType<typeof setInterval> | undefined;
+  const cancel = vi.fn(() => clearInterval(tick));
+  const failure = vi.fn(), cleanup = vi.fn();
+  const response = new Response(new ReadableStream({ start(controller) {
+    const push = (chunks: unknown[]) => controller.enqueue(new TextEncoder().encode(sse(chunks, false)));
+    push([
+      { model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { tool_calls: [{ index: 0 }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, type: 'function', function: { name: '', arguments: '   ' } }] }, finish_reason: null }] }
+    ]);
+    let step = 0;
+    tick = setInterval(() => {
+      step++;
+      push([{ choices: [{ index: 0, delta: { reasoning_content: `still thinking ${step}` }, finish_reason: null }] }]);
+    }, 15);
+  }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } });
+  try {
+    const error = await readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
+      failure, cleanup, maxReasoningOnlyMs: 75
+    }).catch(err => err);
+    expect(error).toBeInstanceOf(SourceError);
+    expect(error).toMatchObject({ code: 'timeout', diagnostics: { failureReason: 'deadline' } });
+    expect(canReplay(error as SourceError)).toBe(true);
+    expect(failure).toHaveBeenCalledWith('deadline');
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(cleanup).not.toHaveBeenCalled();
+  } finally { clearInterval(tick); }
+});
