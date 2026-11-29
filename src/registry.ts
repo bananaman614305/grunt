@@ -55,6 +55,7 @@ export type DeclarativeAppAuth =
       allowedOrigins: string[];
       urlPattern?: string;
       codePattern: string;
+      codeQueryParam?: string;
       pty?: boolean;
       logoutArgs?: string[];
       statusArgs?: string[];
@@ -416,7 +417,7 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
     } else if (auth.type === 'browser-url' || auth.type === 'device-code') {
       const allowed = auth.type === 'browser-url'
         ? [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'pty', 'expect', 'logoutArgs']
-        : [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'codePattern', 'pty', 'logoutArgs'];
+        : [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'codePattern', 'codeQueryParam', 'pty', 'logoutArgs'];
       for (const key of Object.keys(auth)) if (!allowed.includes(key)) push(`auth.${key}`, 'unknown auth field');
       if (!safeArgList(auth.command, 16) || !auth.command.length) push('auth.command', 'must be a non-empty list of safe CLI arguments');
       if (auth.logoutArgs !== undefined && (!safeArgList(auth.logoutArgs, 16) || !auth.logoutArgs.length)) {
@@ -429,6 +430,10 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
       if (auth.urlPattern !== undefined && !safeRegexPattern(auth.urlPattern)) push('auth.urlPattern', 'must be a safe regular expression');
       if (auth.pty !== undefined && typeof auth.pty !== 'boolean') push('auth.pty', 'must be a boolean');
       if (auth.type === 'device-code' && !safeRegexPattern(auth.codePattern)) push('auth.codePattern', 'must be a safe regular expression');
+      if (auth.type === 'device-code' && auth.codeQueryParam !== undefined
+        && (typeof auth.codeQueryParam !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/.test(auth.codeQueryParam))) {
+        push('auth.codeQueryParam', 'must be a simple query parameter name');
+      }
       if (auth.type === 'browser-url' && auth.expect !== undefined) {
         if (!Array.isArray(auth.expect) || auth.expect.length > 8) {
           push('auth.expect', 'must be at most 8 expect steps');
@@ -650,9 +655,12 @@ function stripV4DeclarativeAppFields(registry: Registry): Registry {
     adapters: registry.adapters.map(adapter => {
       if (!isDeclarativeAppAdapter(adapter)) return adapter;
       const auth = adapter.declarativeApp.auth;
-      if (auth.type === 'none' || auth.logoutArgs === undefined) return adapter;
+      const hasLogoutArgs = auth.type !== 'none' && auth.logoutArgs !== undefined;
+      const hasCodeQueryParam = auth.type === 'device-code' && auth.codeQueryParam !== undefined;
+      if (!hasLogoutArgs && !hasCodeQueryParam) return adapter;
       const legacyAuth = { ...auth };
       delete legacyAuth.logoutArgs;
+      if (legacyAuth.type === 'device-code') delete legacyAuth.codeQueryParam;
       return {
         ...adapter,
         declarativeApp: { ...adapter.declarativeApp, auth: legacyAuth }

@@ -786,11 +786,13 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(true);
 
     // Retrying with force: true bypasses backoff, completes login, and makes the source available.
+    let seenUrl = '';
     let seenGoal = '';
+    let seenFacts: Record<string, string> | undefined;
     await setupDeclarativeApp(adapter, {
       directory: configDir,
       squire: {
-        signup: async (_svc, _url, goal) => { seenGoal = goal; }
+        signup: async (_svc, url, goal, facts) => { seenUrl = url; seenGoal = goal; seenFacts = facts; }
       },
       notify: () => {},
       background: false,
@@ -798,7 +800,13 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       backend,
       fetcher: async () => new Response(archiveBytes, { status: 200 })
     });
+    expect(seenUrl).toBe('https://cli.builditomi.com/device?code=ABCD-1234');
     expect(seenGoal).toContain('cli.builditomi.com/account');
+    expect(seenFacts).toEqual({
+      user_code: 'ABCD-1234',
+      code: 'ABCD-1234',
+      verification_code: 'ABCD-1234'
+    });
     expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(false);
     expect(await source.available()).toBe(true);
 

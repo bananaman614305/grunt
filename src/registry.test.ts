@@ -477,12 +477,14 @@ it.each([
   ['seedFiles control char', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, seedFiles: { '.cfg/a.json': 'bad\u0000byte' } } }],
   ['seedFiles oversized content', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, seedFiles: { '.cfg/big.txt': 'x'.repeat(4097) } } }],
   ['empty logoutArgs', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, auth: { ...validDeclarativeApp.declarativeApp!.auth, logoutArgs: [] } } }],
-  ['logoutArgs on none auth', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, auth: { type: 'none', logoutArgs: ['logout'] } } }]
+  ['logoutArgs on none auth', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, auth: { type: 'none', logoutArgs: ['logout'] } } }],
+  ['invalid codeQueryParam', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, auth: { type: 'device-code', command: ['login'], allowedOrigins: ['https://auth.samplecli.example'], codePattern: '([A-Z]{4})', codeQueryParam: 'bad param!' } } }],
+  ['codeQueryParam on browser-url auth', { declarativeApp: { ...validDeclarativeApp.declarativeApp!, auth: { type: 'browser-url', command: ['login'], allowedOrigins: ['https://auth.samplecli.example'], codeQueryParam: 'code' } } }]
 ])('rejects invalid declarative:app adapter: %s', (_label, patch) => {
   expect(adapterErrors({ ...validDeclarativeApp, ...patch }).length).toBeGreaterThan(0);
 });
 
-it('accepts seedFiles and logoutArgs in v4 while keeping v1/v2/v3 feeds strictly compatible with released daemons', async () => {
+it('accepts seedFiles, logoutArgs, and codeQueryParam in v4 while keeping v1/v2/v3 feeds strictly compatible with released daemons', async () => {
   const withSeedAndLogout: Adapter = {
     ...validDeclarativeApp,
     declarativeApp: {
@@ -497,6 +499,7 @@ it('accepts seedFiles and logoutArgs in v4 while keeping v1/v2/v3 feeds strictly
   const copilot = bundledRegistry.adapters.find(adapter => adapter.id === 'copilot');
   expect(omi?.install).toBe(DECLARATIVE_APP_INSTALL);
   expect(omi?.declarativeApp?.auth.type === 'device-code' ? omi.declarativeApp.auth.logoutArgs : undefined).toEqual(['logout']);
+  expect(omi?.declarativeApp?.auth.type === 'device-code' ? omi.declarativeApp.auth.codeQueryParam : undefined).toBe('code');
   expect(copilot?.install).toBe(DECLARATIVE_APP_INSTALL);
   expect(copilot?.declarativeApp?.execution).toBe('inference');
   expect(copilot?.declarativeApp?.seedFiles?.['.copilot/settings.json']).toContain('storeTokenPlaintext');

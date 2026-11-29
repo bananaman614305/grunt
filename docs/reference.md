@@ -1321,10 +1321,10 @@ left out, and the rest of its tier is scaled to keep the tier weight.
 writes it, and GitHub Pages serves it at `https://grunt.run/v4/registry.json`.
 Release `0.10.26` syncs `https://grunt.run/v3/registry.json` (`--publish-v3`),
 which omits `declarative:app` entries requiring `seedFiles` (such as `copilot`)
-and strips `auth.logoutArgs` so `0.10.26` validates cleanly.
+and strips `auth.logoutArgs` and `auth.codeQueryParam` so `0.10.26` validates cleanly.
 Releases up to `0.10.25` reject the whole registry when a shipped adapter other
 than Kilo lists image input, when it lists a `builtin:` adapter they do not
-know, or when a `declarative:app` entry includes `seedFiles` or `auth.logoutArgs`.
+know, or when a `declarative:app` entry includes `seedFiles`, `auth.logoutArgs`, or `auth.codeQueryParam`.
 The older feeds therefore list every other adapter as text only and leave
 out adapters added later, such as `cloudflare` and `copilot`. The v2 projection (`tsx src/registry.ts registry/adapters.json --publish-v2 site/v2/registry.json`)
 is served at `https://grunt.run/v2/registry.json` for `0.10.24` and `0.10.25`.
@@ -1338,8 +1338,8 @@ discovering and adding `declarative:app` entries such as `omi` requires
 updating to `usegrunt >= 0.10.24` (which switched primary sync to
 `https://grunt.run/v2/registry.json`, upgrades pre-v2 caches, and uses the
 effective synced registry during `usegrunt add`). Image routes beyond Kilo
-need `>= 0.10.26` (v3 feed), and `declarative:app` entries using `seedFiles`
-or `auth.logoutArgs` (such as `copilot`) need `>= 0.10.27` (v4 feed). A shipped adapter id, an entry whose `install` is `declarative:openai`
+need `>= 0.10.26` (v3 feed), and `declarative:app` entries using `seedFiles`,
+`auth.logoutArgs`, or `auth.codeQueryParam` (such as `copilot` and enhanced `omi`) need `>= 0.10.27` (v4 feed). A shipped adapter id, an entry whose `install` is `declarative:openai`
 (with a strictly validated `declarative` OpenAI-compatible config), an entry
 whose `install` is `declarative:app` (with a strictly validated `declarativeApp`
 sandboxed CLI config), or an entry whose `install` is `npm:<package>`, goes in

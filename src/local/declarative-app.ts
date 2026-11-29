@@ -555,8 +555,15 @@ export async function setupDeclarativeApp(
     const maybeStartBrowser = () => {
       if (pairing || !capturedUrl) return;
       if (auth.type === 'device-code' && !capturedCode) return;
-      const url = capturedUrl;
+      let url = capturedUrl;
       const code = capturedCode;
+      if (auth.type === 'device-code' && auth.codeQueryParam && code) {
+        const parsed = new URL(url);
+        if (!parsed.searchParams.has(auth.codeQueryParam)) {
+          parsed.searchParams.set(auth.codeQueryParam, code);
+          url = parsed.href;
+        }
+      }
       const label = adapter.declarativeApp.name ?? adapter.id;
       const goal = [
         `Complete the ${/\bcli\b/i.test(label) ? label : `${label} CLI`} sign-in started by Grunt using this user's existing account or a free account.`,
@@ -564,7 +571,12 @@ export async function setupDeclarativeApp(
         ...(adapter.hints ? [adapter.hints] : []),
         'Do not add a payment method, pay, top up, or switch to a paid plan. Authorize only this CLI sign-in and finish.'
       ].join(' ');
-      pairing = squire.signup!(adapter.id, url, goal, code ? { user_code: code } : undefined);
+      pairing = squire.signup!(
+        adapter.id,
+        url,
+        goal,
+        code ? { user_code: code, code, verification_code: code } : undefined
+      );
       void pairing.then(
         () => { pairingSettled = true; },
         err => {
