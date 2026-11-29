@@ -1,0 +1,41 @@
+import type { ContentPart, ImageContentPart, Message, ModelRequest } from './source.js';
+
+const labels = new WeakMap<ImageContentPart, string>();
+
+// Labels are only for placeholders. Providers still get the standard image part.
+export function rememberImageLabel(part: ImageContentPart, ...values: unknown[]) {
+  for (const value of values) {
+    if (typeof value !== 'string') continue;
+    const label = value.trim().replace(/\s+/g, ' ');
+    if (!label || /[/\\]/.test(label)) continue;
+    labels.set(part, label.length > 80 ? `${label.slice(0, 79)}…` : label);
+    return;
+  }
+}
+
+const hasImage = (message: Message): message is Message & { content: ContentPart[] } =>
+  Array.isArray(message.content) && message.content.some(part => part.type === 'image_url');
+
+// Undefined means a text-only route cannot serve this request. The last user
+// message and unanswered tool results can still be needed by the model.
+export function textOnlyImageHistory(request: ModelRequest): ModelRequest | undefined {
+  const { messages } = request;
+  if (!messages.some(hasImage)) return request.imageInput ? undefined : request;
+  const lastUser = messages.findLastIndex(message => message.role === 'user');
+  const lastAssistant = messages.findLastIndex(message => message.role === 'assistant' && (message.content.length || message.tool_calls?.length));
+  const textMessages = messages.slice();
+  for (const [index, message] of messages.entries()) {
+    if (!hasImage(message)) continue;
+    if (index === lastUser || (message.role === 'tool' && index > lastAssistant)
+      || message.role === 'system' || message.role === 'developer') return undefined;
+    const content = message.content.map(part => {
+      if (part.type === 'text') return part.text;
+      const label = labels.get(part);
+      return label ? `[image omitted: ${label}]` : '[image omitted]';
+    }).join('\n');
+    textMessages[index] = { ...message, content };
+  }
+  const textRequest = { ...request, messages: textMessages };
+  delete textRequest.imageInput;
+  return textRequest;
+}

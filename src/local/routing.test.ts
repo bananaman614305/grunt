@@ -293,7 +293,7 @@ it.each([false, true])('returns HTTP 429 with earliest retry when all candidates
   const response = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request, stream }) });
   expect(response.status).toBe(429); expect(Number(response.headers.get('retry-after'))).toBeGreaterThan(0); expect(Number(response.headers.get('retry-after'))).toBeLessThanOrEqual(30);
 });
-it('routes image requests only to image-capable adapters and substitutes when only text-only adapters exist', async () => {
+it('routes fresh images only to image-capable adapters', async () => {
   const { a, b, sources } = routed();
   const app = createLocalApp(sources);
   const imagePayload = { ...request, messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }] };
@@ -310,14 +310,14 @@ it('routes image requests only to image-capable adapters and substitutes when on
     messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
   });
 
-  // When only text-only adapters exist in the pool, the image becomes a deterministic text note and never leaks image parts.
+  // A fresh image without a vision-capable source is a request error.
   const textOnly = source('opencode'), textOnly2 = source('runcrate');
   const textSources = new Sources([textOnly, textOnly2], { registry: () => bundledRegistry, random: () => 0 });
   try {
-    const fallback = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
-    expect(fallback.status).toBe(200);
-    expect(vi.mocked(textOnly.complete).mock.calls[0]![0]).toMatchObject({ messages: [{ content: expect.stringContaining('[image omitted (image/png, 1 bytes)') }] });
-    expect(vi.mocked(textOnly.complete).mock.calls[0]![0].imageInput).toBeUndefined();
+    const blocked = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
+    expect(blocked.status).toBe(400);
+    expect(textOnly.complete).not.toHaveBeenCalled();
+    expect(textOnly2.complete).not.toHaveBeenCalled();
   } finally { await textSources.close(); }
 });
 it('hands off the live working tree against a dirty task-start checkpoint', async () => {
