@@ -659,14 +659,15 @@ through Grunt's router and got the matching tool call back, streamed and
 unstreamed. A second turn with the tool result and the image still in history
 was answered correctly.
 
-Setup takes no browser step. It reads the Cloudflare API tokens saved in Trusty Squire
-(service `cloudflare`, one value, allowed on `api.cloudflare.com`). It collects
-the account IDs those tokens can list. Then it picks the first token that can see
-the pinned model in that account's Workers AI catalog, a metadata read that
-spends no Neurons. Squire mints a grant for that token. The private
-`cloudflare.json` receipt keeps the grant and the account ID. Requests go to
-`/client/v4/accounts/<account>/ai/v1/chat/completions`. A reply that names
-another model is rejected.
+Setup takes no browser step. Save a Cloudflare API token with Workers AI access
+in the local Grunt vault with `usegrunt vault set cloudflare` (or set
+`GRUNT_VAULT_CLOUDFLARE_KEY`). Setup uses the account IDs that token lists. A token
+scoped only to Workers AI lists none, so name the account with
+`GRUNT_CLOUDFLARE_ACCOUNT_ID`. Setup then checks that the pinned model is in that
+account's Workers AI catalog, a metadata read that spends no Neurons. The private
+`cloudflare.json` receipt keeps only the account ID; the token stays in the vault.
+Requests go to `/client/v4/accounts/<account>/ai/v1/chat/completions`. A reply that
+names another model is rejected.
 
 Workers Free includes 10,000 Neurons a day per account, reset at 00:00 UTC.
 After it is used, Workers AI answers HTTP 429 code 3036, and Grunt rests the route
@@ -961,11 +962,10 @@ Use `usegrunt add <provider>` to set up a supported provider. For example,
 `usegrunt add kilo` checks the [anonymous Kilo free-model catalog](#kilo-free-models)
 after current approval without creating an account or capturing a provider key.
 
-If a provider answers a saved key with HTTP 403, or says the account is banned,
-setup stops for that provider instead of signing up again. It records the refusal
-in `refused-providers/<provider>.json` in Grunt's configuration directory, and the daemon
-stops routing to that source. Setup starts no new signup for it until you run
-`usegrunt add <provider> --force`, which clears the refusal and retries.
+If verification or routing detects a provider account ban, Grunt records it in
+`refused-providers/<provider>.json` in its configuration directory. Setup and
+routing skip that account across restarts. Run `usegrunt add <provider> --force`
+after the provider restores access to clear the refusal and retry.
 
 When the first account-dependent job needs Squire and no session exists, setup
 runs Squire's own connect installer with the OpenCode target. Parallel jobs share
@@ -1319,9 +1319,9 @@ published form goes to `site/v4/registry.json` (and the npm package's
 left out, and the rest of its tier is scaled to keep the tier weight.
 `tsx src/registry.ts registry/adapters.json --publish site/v4/registry.json`
 writes it, and GitHub Pages serves it at `https://grunt.run/v4/registry.json`.
-Release `0.10.26` syncs `https://grunt.run/v3/registry.json` (`--publish-v3`),
+Releases `0.10.26` and `0.10.27` sync `https://grunt.run/v3/registry.json` (`--publish-v3`),
 which omits `declarative:app` entries requiring `seedFiles` (such as `copilot`)
-and strips `auth.logoutArgs` and `auth.codeQueryParam` so `0.10.26` validates cleanly.
+and strips `auth.logoutArgs` and `auth.codeQueryParam` so `0.10.26` and `0.10.27` validate cleanly.
 Releases up to `0.10.25` reject the whole registry when a shipped adapter other
 than Kilo lists image input, when it lists a `builtin:` adapter they do not
 know, or when a `declarative:app` entry includes `seedFiles`, `auth.logoutArgs`, or `auth.codeQueryParam`.
@@ -1339,7 +1339,7 @@ updating to `usegrunt >= 0.10.24` (which switched primary sync to
 `https://grunt.run/v2/registry.json`, upgrades pre-v2 caches, and uses the
 effective synced registry during `usegrunt add`). Image routes beyond Kilo
 need `>= 0.10.26` (v3 feed), and `declarative:app` entries using `seedFiles`,
-`auth.logoutArgs`, or `auth.codeQueryParam` (such as `copilot` and enhanced `omi`) need `>= 0.10.27` (v4 feed). A shipped adapter id, an entry whose `install` is `declarative:openai`
+`auth.logoutArgs`, or `auth.codeQueryParam` (such as `copilot` and enhanced `omi`) need `>= 0.10.28` (v4 feed). A shipped adapter id, an entry whose `install` is `declarative:openai`
 (with a strictly validated `declarative` OpenAI-compatible config), an entry
 whose `install` is `declarative:app` (with a strictly validated `declarativeApp`
 sandboxed CLI config), or an entry whose `install` is `npm:<package>`, goes in

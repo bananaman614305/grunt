@@ -109,7 +109,8 @@ it('keeps one table in place through a full setup run with interleaved output', 
   await wizard(undefined, {
     preflight: vi.fn(async () => {}), connectSquire: vi.fn(async () => 'existing' as const),
     setup: vi.fn(async () => ({})), installedSources: vi.fn(async () => ''),
-    loadRegistry: vi.fn(async () => ({ registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'remote' as const })),
+    loadRegistry: vi.fn(async () => ({ registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id))
+      .map(adapter => ({ ...adapter, status: 'active' as const })) }, origin: 'remote' as const })),
     approveDataSharing: vi.fn(async options => { options.notice?.('Data sharing on: nous. Off: GRUNT_SETUP_NO_DATA_SHARING=1'); return { approved: ids, skipped: [] }; }),
     installService: vi.fn(async () => {}), checkService: vi.fn(async () => {}),
     // Grunt answers only once zro is ready, so three signups run under the table.

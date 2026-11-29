@@ -6,6 +6,8 @@ import { setupFallbacks } from './fallback-setup.js';
 import { BrowserSquire } from './setup.js';
 import { DATA_SHARING_POLICIES, recordDataSharingConsent } from './data-sharing.js';
 import { SETUP_CONCURRENCY } from './parallel.js';
+import { bundledRegistry, publishedRegistry } from '../registry.js';
+import { recordProviderRefusal } from './provider-refusal.js';
 
 type Options = Parameters<typeof setupFallbacks>[0];
 const directories: string[] = [];
@@ -29,6 +31,18 @@ async function fixture(overrides: Partial<Options> = {}): Promise<Options> {
 afterEach(async () => {
   vi.restoreAllMocks();
   await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true })));
+});
+
+it('skips expired offers and refused accounts before starting any setup work', async () => {
+  const registry = publishedRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(adapter =>
+    adapter.id === 'zro' ? { ...adapter, expires: '2000-01-01' } : adapter) });
+  const setupProvider = vi.fn(async () => ({})), connect = vi.fn(), onStarted = vi.fn();
+  const options = await fixture({ adapters: ['zro', 'beatapi'], registry: () => registry, setupProvider, connect, onStarted });
+  await recordProviderRefusal(options.directory, 'beatapi', new Error('account banned'));
+  await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: ['zro', 'beatapi'] });
+  expect(setupProvider).not.toHaveBeenCalled();
+  expect(connect).not.toHaveBeenCalled();
+  expect(onStarted).not.toHaveBeenCalled();
 });
 
 it('announces a completed provider while another signup still waits', async () => {

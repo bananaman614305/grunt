@@ -4,7 +4,7 @@ import { bootstrapKilo, BrowserSquire, setup } from './setup.js';
 import type { SetupSquire } from './setup.js';
 import type { SignupAgent } from './signup-mcp.js';
 import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
-import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
+import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { OpenCode } from './opencode.js';
 import { SourceError, Sources } from './source.js';
@@ -208,7 +208,7 @@ export async function setupFallbacks(options: {
           connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
       } catch (error) {
         failedSetup('cloudflare', error);
-        options.notify('Cloudflare Workers AI setup is pending: it needs a Cloudflare API token with Workers AI access in Trusty Squire. Other routes remain available.');
+        options.notify('Cloudflare Workers AI setup is pending: it needs a Cloudflare API token with Workers AI access in the local Grunt vault (usegrunt vault set cloudflare). Other routes remain available.');
       } },
       ifm: async () => { try {
         await (options.setupProvider ?? setup)(options.notify, ['ifm'], { squire: squire as SetupSquire, directory: options.directory,
@@ -336,6 +336,13 @@ export async function setupFallbacks(options: {
         let available = false;
         try {
           if (disabledAdapters.has(id)) return;
+          if (isRegistryRetired(options.registry?.() ?? currentRegistry, id)) {
+            unavailable.push(id);
+            failures.set(id, 'free offer is retired');
+            return;
+          }
+          try { await assertProviderNotRefused(options.directory, id); }
+          catch (error) { failedSetup(id, error); return; }
           options.onStarted?.(id);
           if (requiresDataSharing(id, extraPolicies) && !approved.includes(id)) {
             failures.set(id, 'approval required');

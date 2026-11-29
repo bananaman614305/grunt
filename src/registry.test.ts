@@ -518,8 +518,8 @@ it('accepts seedFiles, logoutArgs, and codeQueryParam in v4 while keeping v1/v2/
   expect(v3.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['omi', 'cloudflare']));
   expect(v4.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['omi', 'copilot', 'cloudflare']));
 
-  // Exact schema guard matching released 0.10.25 (v2) and 0.10.26 (v3) validators:
-  // neither may contain seedFiles or auth.logoutArgs.
+  // Exact schema guard matching released 0.10.25 (v2) and 0.10.26-0.10.27 (v3) validators:
+  // neither may contain seedFiles, auth.logoutArgs, or auth.codeQueryParam.
   const preV4AppFields = new Set(['execution', 'installer', 'auth', 'transport', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs']);
   const preV4AuthFields = new Set(['type', 'statusArgs', 'statusMatch', 'authFile', 'command', 'allowedOrigins', 'urlPattern', 'codePattern', 'pty', 'expect']);
   for (const feed of [v2, v3]) {
@@ -535,7 +535,7 @@ it('accepts seedFiles, logoutArgs, and codeQueryParam in v4 while keeping v1/v2/
   }
 });
 
-it('leaves ended offers out of the published registry and the packaged copy', async () => {
+it('leaves ended offers out of all feeds and the packaged copy while preserving retirement', async () => {
   const now = Date.parse('2026-11-28T12:00:00Z');
   const ends: Record<string, string> = { zro: '2026-11-27', tokenharbor: '2026-11-28' };
   const registry = { ...structuredClone(bundledRegistry), adapters: bundledRegistry.adapters.map(adapter =>
@@ -545,7 +545,15 @@ it('leaves ended offers out of the published registry and the packaged copy', as
   expect(published.adapters.map(adapter => adapter.id)).not.toContain('zro');
   // An offer is still published through its last day.
   expect(published.adapters.map(adapter => adapter.id)).toContain('tokenharbor');
-  expect(published.adapters).toHaveLength(registry.adapters.length - 1);
+  expect(published.retired).toEqual(expect.arrayContaining(['fikra', 'nous', 'zro']));
+  expect(published.adapters).toHaveLength(registry.adapters.length - published.retired!.length);
+  expect(Date.parse(published.published)).toBeGreaterThan(Date.parse(registry.published));
+  expect(publishedRegistry(registry, now + 1000)).toEqual(published);
+  const next = publishedRegistry(registry, now + 24 * 60 * 60 * 1000);
+  expect(Date.parse(next.published)).toBeGreaterThan(Date.parse(published.published));
+  for (const project of [publishedV1Registry, publishedV2Registry, publishedV3Registry]) {
+    expect(validateRegistry(project(registry, now)).retired).toEqual(published.retired);
+  }
   // The site workflow publishes registry.json through the same filter.
   const path = await directory();
   await writeFile(join(path, 'in.json'), JSON.stringify({

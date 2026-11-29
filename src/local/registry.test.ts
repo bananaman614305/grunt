@@ -152,8 +152,9 @@ it('upgrades a pre-v2 cached v1 feed cleanly to the v4 feed containing Omi and C
     fetcher: async () => Response.json(publishedRegistry(bundledRegistry), { headers: { ETag: '"v4-same"' } })
   });
   await sameTimeSync.load();
-  expect(sameTimeSync.enabled.some(adapter => adapter.id === 'omi')).toBe(true);
+  expect(sameTimeSync.enabled.some(adapter => adapter.id === 'omi')).toBe(false);
   await sameTimeSync.sync();
+  expect(sameTimeSync.enabled.some(adapter => adapter.id === 'omi')).toBe(true);
   expect(JSON.parse(await readFile(join(sameTimeDir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"v4-same"', feed: 4 });
 
   // 2. A newer publication cached by <= 0.10.23 from /registry.json upgrades at the same timestamp.

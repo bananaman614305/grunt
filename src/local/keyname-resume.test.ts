@@ -46,15 +46,15 @@ it('names an optional label field by its own label', async () => {
 });
 
 it.each([
-  ['the provider has no key_name of its own', 'https://fikra.test/keys', 'Alias|fm=1', undefined],
-  ['the field is a person\'s name on a sign-up page', 'https://fikra.test/sign-up', 'Name|fm=1', { key_name: 'grunt' }],
-  ['the field is not a name field', 'https://fikra.test/keys', 'Email|fm=1', { key_name: 'grunt' }],
+  ['the provider has no key_name of its own', 'https://openference.test/keys', 'Alias|fm=1', undefined],
+  ['the field is a person\'s name on a sign-up page', 'https://openference.test/sign-up', 'Name|fm=1', { key_name: 'grunt' }],
+  ['the field is not a name field', 'https://openference.test/keys', 'Email|fm=1', { key_name: 'grunt' }],
 ])('drops with Squire\'s own question, score and reason when %s', async (_case, url, field, facts) => {
   const squire = new BrowserSquire();
   const calls = drives(squire, () => unsure(url, field, 'kfield'));
-  await expect(squire.signup('fikra', url, 'Create one key.', facts)).rejects.toThrow('confidence 0.32');
+  await expect(squire.signup('openference', url, 'Create one key.', facts)).rejects.toThrow('confidence 0.32');
   expect(calls).toHaveLength(1);
-  expect(squire.signupFailure('fikra')).toBe(`browser could not continue; Squire asked: ${question}; confidence 0.32; Squire's reason: model confidence is below the drive threshold on [link omitted]`);
+  expect(squire.signupFailure('openference')).toBe(`browser could not continue; Squire asked: ${question}; confidence 0.32; Squire's reason: model confidence is below the drive threshold on [link omitted]`);
   await squire.close();
 });
 
@@ -119,7 +119,7 @@ it.each(['Alias', 'Label', 'Name'])('resumes an offered key_name fact for %s onc
 it('does not answer an offered key_name without this provider supplying that fact', async () => {
   const squire = new BrowserSquire();
   const calls = drives(squire, () => factQuestion('Alias'));
-  await expect(squire.signup('fikra', 'https://fikra.test/keys', 'Create one key.')).rejects.toThrow('confidence 0.32');
+  await expect(squire.signup('openference', 'https://openference.test/keys', 'Create one key.')).rejects.toThrow('confidence 0.32');
   expect(calls).toHaveLength(1);
   expect(calls[0]).not.toHaveProperty('answer');
   await squire.close();
