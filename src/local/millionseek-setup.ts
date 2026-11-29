@@ -4,7 +4,6 @@ import { readDataSharingConsent } from './data-sharing.js';
 import { MillionSeek, MILLIONSEEK_HOST, MILLIONSEEK_SERVICE } from './millionseek.js';
 import { firstWorkingGrant, resolveSquireGrant, writePrivateProviderGrant } from './provider-grant.js';
 import type { BrowserSquire, SetupSquire } from './setup.js';
-import { signupIdentityEmail } from './signup-mcp.js';
 
 export const MILLIONSEEK_STORE = { service: MILLIONSEEK_SERVICE, label: 'Grunt Free', api_hosts: [MILLIONSEEK_HOST], auth_shape: 'bearer' };
 type Squire = SetupSquire & Partial<Pick<BrowserSquire, 'signup' | 'call'>>;
@@ -28,11 +27,8 @@ export async function setupMillionSeek({ directory, squire, notify, connect, sig
   if (!matches.length) {
     if (!squire.signup) throw new Error('100milionseek requires browser-capable Trusty Squire');
     signal?.throwIfAborted();
-    // Squire knows the profile's email only after a Google step; this form never has one.
-    const email = await signupIdentityEmail(directory);
-    const facts: [Record<string, string>] | [] = email ? [{ email }] : [];
     await squire.signup(MILLIONSEEK_SERVICE, `https://${MILLIONSEEK_HOST}/signup`,
-      `Create one ordinary free 100milionseek account with the supplied email and capture its new API key. On /signup type the supplied email into 'Email', let the human check finish (Squire's configured CAPTCHA solver handles it; never forge or inject tokens yourself), then press 'Create my key'. One account per person/inbox: never create aliases or other accounts, redeem token-reset vouchers or resell access. Stop if the page says signups are closed or paused, or asks for payment, SMS, Discord or Telegram. Never add payment details, buy tokens or a pass, or use paid models. Capture the new key with Squire's observed 'Copy key' button and store service ${MILLIONSEEK_SERVICE}, label ${MILLIONSEEK_STORE.label}, auth_shape bearer, api_hosts ["${MILLIONSEEK_HOST}"]. Never return the key.`, ...facts);
+      `Reuse this user's 100milionseek account, signed up with the email of the identity connected to Squire, or create one ordinary free account with that email if none exists. If the account exists but its key is lost, get a new key for that same account by email through the site. Let the human check finish (Squire's configured CAPTCHA solver handles it; never forge or inject tokens yourself). One account per person/inbox: never create aliases or other accounts, redeem token-reset vouchers or resell access. Stop if the page asks for payment, SMS, Discord or Telegram, or if no account exists and new sign-ups are closed or paused. Never add payment details, buy tokens or a pass, or use paid models. Store the new key in Squire service ${MILLIONSEEK_SERVICE}, label ${MILLIONSEEK_STORE.label}, auth_shape bearer, api_hosts ["${MILLIONSEEK_HOST}"]. Never return the key.`);
     matches = await select();
   }
   if (!matches.length) throw new Error('100milionseek requires one unambiguous scoped free key');

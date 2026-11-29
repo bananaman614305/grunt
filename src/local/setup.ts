@@ -74,7 +74,6 @@ import {
   writeId
 } from './signup-mcp.js';
 import type {
-  CaptureSource,
   EmbeddedSignupRuntime,
   InMemoryCapturedGrant,
   ManagedEmbeddedSignupSession,
@@ -371,7 +370,7 @@ interface InProcessSignupClient {
 const EMBEDDED_SIGNUP_TOOLS: Tool[] = [
   {
     name: 'operate_drive',
-    description: 'Run embedded signup drive in-process using Grunt browser profile and local vault capture.',
+    description: "Run an embedded signup drive in the machine's Trusty Squire broker with local vault capture.",
     inputSchema: { type: 'object', properties: { answer: { type: 'string' }, facts: { type: 'object' } } }
   },
   {
@@ -391,20 +390,9 @@ const DRIVE_GOAL_LIMIT = 4000;
 // Ends every signup and account-check goal, for every provider: the drive
 // model decides from it, with no payment-page stop or host list in Grunt.
 export const FREE_PLAN_ONLY = ' Never start a purchase, upgrade or paid trial: only the free plan is wanted.';
-// Exact controls a provider's signup documents as its next step. The drive can
-// stay unsure on these pages even when it offers the control; Grunt then
-// presses each one once (still subject to guardedSignupChoice).
-const UNSURE_DRIVE_CONTROLS: Record<string, readonly RegExp[]> = {
-  [MILLIONSEEK_SERVICE]: [/^create my key$/i, /^copy key$/i]
-};
-// Where a provider shows a new key that Squire's Copy-button capture cannot
-// read (a key printed in <pre>, or inside its own copy button). Squire reads
-// these after a finished drive.
-const SIGNUP_CAPTURE_SOURCES: Record<string, readonly CaptureSource[]> = {
-  [MILLIONSEEK_SERVICE]: [{ selector: '#done [data-p="key"]' }, { selector: '#reissued [data-p="key"]' }],
-  // The new secret key is the text of its own copy button in the created dialog.
-  pollinations: [{ selector: 'button[aria-label="Copy secret key"] > span:first-child' }]
-};
+// Registry hints script a new signup. An existing account starts mid-way, so
+// the drive skips the hint steps it has already done.
+export const PROVIDER_HINTS = ' Provider hints for a new signup (page, control, value, in order; for an existing account, skip the steps already done): ';
 // Squire's explicit capture stores one revealed textbox/code value, or retries
 // an unresolved write by write_id. Only this provider's vault entry is allowed.
 // Returns undefined when absent and null when it is not acceptable.
@@ -627,16 +615,14 @@ export class BrowserSquire implements SetupSquire {
               throw new Error('Provider signup cancelled');
             }
             // Keep the browser slot bound to this live embedded session for as
-            // long as it holds the Chrome profile lease so paused signups never
-            // deadlock behind queued signups waiting on that same lease.
+            // long as it holds Grunt's signup turn so paused signups never
+            // deadlock behind queued signups waiting on that same turn.
             releaseSlot = this.callSlotReleases.get(args)?.();
             this.embeddedSessions.set(sessionId, { provider, url, goal, handle });
           }
           try {
-            const captureSource = SIGNUP_CAPTURE_SOURCES[provider];
             const { driveResult } = await handle.drive({
               ...(!tracked ? { url } : {}),
-              ...(captureSource ? { captureSource } : {}),
               goal,
               ...(Object.keys(facts).length ? { facts } : {}),
               ...(answer !== undefined ? { answer } : {}),
@@ -1004,7 +990,7 @@ export class BrowserSquire implements SetupSquire {
     return (customGoal ?? `Use the user's existing ${provider} account or sign up for one. ${provider === 'runcrate' ? 'Use GitHub OAuth for the free path; do not use Google OAuth because that path requires billing.' : "Prefer Google OAuth using the user's Squire-connected identity."} Capture an existing working API key when the site can show its value; create one API key for grunt only when none can be captured. Store it in this user's Squire vault with service ${provider}. Use operate_extract to capture the key directly into the vault; never put its value in your answer.${provider === 'kilo' ? ' Reuse the existing profile API key without resetting it. Capture with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.' : ''}${provider === 'nvidia' ? ' Capture the API key with api_hosts ["integrate.api.nvidia.com"] and auth_shape "bearer". Never reset or rotate an existing key.' : ''}${provider === 'zro' ? ` Go straight to the API keys page; do not open billing or plan pages, and do not cancel, downgrade, remove a payment method or create another account. Capture the API key with api_hosts ["${ZRO_STORE.api_hosts[0]}"] and auth_shape "bearer". Store service zro, label ${ZRO_STORE.label}. Only the newest Zro key answers, so capture the newest key when its value is shown. Never reset or rotate an existing key.` : ''}${provider === 'tokenharbor' ? ` Go straight to the API keys page. Capture with api_hosts ["${TOKENHARBOR_STORE.api_hosts[0]}"] and auth_shape "bearer", service tokenharbor, label ${TOKENHARBOR_STORE.label}. Do not create a second key if an existing key can be captured, and never reset or rotate an existing key.` : ''}${freeProviderInstructions[provider] ?? ''}${hints}${this.options.dataSharingApproved?.includes(provider) ? ' Grunt setup enables this free source by default. You may accept its required prompt/response retention, staff review and provider training disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; if the API key requires that consent, report it for the grouped setup approval.'} No paid plan or payment method. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Stop on provider refusal.`) + termsInstruction;
     };
     const includeHints = Boolean(hinted) && !(goal !== undefined && goal.includes(hinted!));
-    const withHints = includeHints ? compose(` Provider hints (page, control, value, in order): ${hinted}`) : undefined;
+    const withHints = includeHints ? compose(`${PROVIDER_HINTS}${hinted}`) : undefined;
     // Hints are optional; drop them rather than exceed the drive's goal limit.
     const instruction = withHints !== undefined && withHints.length <= DRIVE_GOAL_LIMIT ? withHints : compose('');
     const signal = this.serviceSignal(provider);
@@ -1194,17 +1180,6 @@ export class BrowserSquire implements SetupSquire {
       if (emailTarget) {
         usedTerms.add('fact:email');
         answer = emailTarget[0];
-        continue;
-      }
-      // An unsure drive that offers the provider's documented next control presses
-      // it once. A disabled control (its key carries Squire's s=d state) waits.
-      const documentedControl = result.status === 'low_confidence'
-        && Object.entries(object(result.options)).find(([key, label]) => /^k/.test(key) && !/_s_d(?:_|$)/.test(key) && typeof label === 'string'
-          && (UNSURE_DRIVE_CONTROLS[provider] ?? []).some(pattern => pattern.test(label.trim()))
-          && guardedSignupChoice(key, label) && !usedTerms.has(`control:${key}`));
-      if (documentedControl) {
-        usedTerms.add(`control:${documentedControl[0]}`);
-        answer = documentedControl[0];
         continue;
       }
       // Background signups use the router's driver too; it cannot hand off to a person.

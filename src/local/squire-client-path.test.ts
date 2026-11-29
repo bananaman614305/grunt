@@ -14,7 +14,7 @@ import {
   squireClientPath
 } from './squire-client-path.js';
 import type { SquireInstallRun } from './squire-client-path.js';
-import { loadEmbeddedSignupSdk } from './signup-mcp.js';
+import { loadEmbeddedSignupSdk, SQUIRE_KIT_TOO_OLD } from './signup-mcp.js';
 
 let root: string;
 let configDir: string;
@@ -102,6 +102,12 @@ describe('semver helpers', () => {
 });
 
 describe('on-need @trusty-squire/mcp updates', () => {
+  it('refuses a kit that still runs signups in its own browser profile', async () => {
+    const packagedDir = join(root, 'packaged-profile-kit');
+    await writeFakeSquirePackage(packagedDir, '1.2.0', { signupBody: 'export const assertIsolatedProfileDir = dir => dir;\n' });
+    await expect(loadEmbeddedSignupSdk(configDir, { packagedDir, bundled: false, autoUpdate: false })).rejects.toThrow(SQUIRE_KIT_TOO_OLD);
+  });
+
   it('installs a newer compatible 1.x release into a private managed directory and loads its signup.js', async () => {
     const packagedDir = join(root, 'packaged-1.2.0');
     await writeFakeSquirePackage(packagedDir, '1.2.0', { marker: 'packaged-1.2.0' });

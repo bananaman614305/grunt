@@ -48,9 +48,9 @@ export async function command(binary: string, args: string[], interactive = fals
 }
 function logEmbeddedSignInOpen(info: SignupCeremonyOpenInfo) {
   if (info.browserLocation.kind === 'virtual') {
-    console.log(`… sign in with Google in Grunt's isolated browser: ${info.browserLocation.url}`);
+    console.log(`… sign in with Google in the Trusty Squire browser: ${info.browserLocation.url}`);
   } else if (info.browserLocation.kind === 'host_screen') {
-    console.log("… sign in with Google in the opened Grunt browser window to continue setup");
+    console.log("… sign in with Google in the opened Trusty Squire browser window to continue setup");
   }
 }
 export async function connectSquire(options: {

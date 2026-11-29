@@ -1,5 +1,4 @@
-import { realpathSync } from 'node:fs';
-import { mkdtemp, mkdir, chmod, rm, readFile, writeFile, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, chmod, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -248,7 +247,7 @@ it('stops embedded signup connection immediately when the setup signal aborts', 
   await expect(connectSquire({ signal: controller.signal })).rejects.toThrow('connection closed');
 });
 
-it('isolates embedded signup paths from concurrent OpenCode setup and inherited provider grants', async () => {
+it('keeps the signup session file apart from concurrent OpenCode setup and inherited provider grants', async () => {
   const { connectSquire } = await import('./wizard.js');
   const { configureOpenCode } = await import('./harnesses.js');
   vi.stubEnv('XDG_CONFIG_HOME', join(directory, 'xdg'));
@@ -257,10 +256,10 @@ it('isolates embedded signup paths from concurrent OpenCode setup and inherited 
   await writeFile(provider, providerText, { mode: 0o600 });
   vi.stubEnv('OPENCODE_CONFIG', provider);
   const entered = deferred(), resume = deferred();
-  let seenProfileDir: string | undefined;
+  let seenOptions: Record<string, unknown> | undefined;
   let seenSessionPath: string | undefined;
-  const ensureSession = vi.fn(async (options: { profileDir?: string; sessionPath?: string }) => {
-    seenProfileDir = options.profileDir;
+  const ensureSession = vi.fn(async (options: { sessionPath?: string }) => {
+    seenOptions = options;
     seenSessionPath = options.sessionPath;
     entered.resolve();
     await resume.promise;
@@ -281,25 +280,14 @@ it('isolates embedded signup paths from concurrent OpenCode setup and inherited 
   await entered.promise;
   try { await configureOpenCode(19878); }
   finally { resume.resolve(); await connecting; }
-  const canonicalDir = realpathSync(directory);
-  expect(seenProfileDir).toBe(join(canonicalDir, 'browser-profile'));
-  expect(seenSessionPath).toBe(join(canonicalDir, 'signup-session.json'));
+  expect(seenOptions).not.toHaveProperty('profileDir');
+  expect(seenSessionPath).toBe(join(directory, 'signup-session.json'));
   expect(process.env.OPENCODE_CONFIG).toBe(provider);
   expect(await readFile(provider, 'utf8')).toBe(providerText);
   const global = JSON.parse(await readFile(join(directory, 'xdg/opencode/opencode.json'), 'utf8'));
   expect(global.provider.grunt).toBeDefined();
   expect(global.mcp).toBeUndefined();
   expect(ensureSession).toHaveBeenCalledOnce();
-});
-
-it('refuses a symlinked browser profile pointing at Trusty Squire personal profile before starting sign-in', async () => {
-  const { homedir } = await import('node:os');
-  const { connectSquire } = await import('./wizard.js');
-  const { SignupProfileIsolationError } = await import('@trusty-squire/mcp/signup');
-  await symlink(join(homedir(), '.trusty-squire', 'chrome-profile'), join(directory, 'browser-profile'));
-  const ensureSession = vi.fn();
-  await expect(connectSquire({ directory, embeddedRuntime: { ensureSession } })).rejects.toBeInstanceOf(SignupProfileIsolationError);
-  expect(ensureSession).not.toHaveBeenCalled();
 });
 
 it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving signups to the background (harness available: %s)', async available => {

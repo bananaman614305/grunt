@@ -426,6 +426,14 @@ that email a verification code or link can finish unattended.
 Every signup and account-check goal Grunt sends Squire ends by saying that only
 the free plan is wanted and that the drive must never start a purchase, upgrade
 or paid trial; Squire's model decides each step from that.
+Grunt owns no browser profile. Its signups drive in the machine's one Trusty
+Squire broker and that broker's profile (`TRUSTY_SQUIRE_PROFILE_DIR`, by default
+`~/.trusty-squire/chrome-profile`): a running broker is reused, otherwise Squire
+starts one by its own launch rules. Each Grunt process runs one signup at a time there. A key
+the drive captures comes back to Grunt's local vault, never Squire's hosted
+vault. Grunt keeps only its Squire account session, in `signup-session.json`;
+a `browser-profile` directory left in Grunt's configuration by an earlier
+release is no longer used and is not deleted.
 
 #### Local Grunt vault and direct HTTPS
 

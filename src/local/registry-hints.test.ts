@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { BrowserSquire, setupProviders, squireStore } from './setup.js';
+import { BrowserSquire, PROVIDER_HINTS, setupProviders, squireStore } from './setup.js';
 import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 
@@ -20,7 +20,9 @@ const synced = (id: string, fields: Record<string, unknown>): Registry => {
 it('appends registry hints to the drive goal and derives the Squire store from the vault service', async () => {
   const entry = bundledRegistry.adapters.find(a => a.id === 'aperture-ai')!;
   const [first] = await driveCalls('aperture-ai', 'https://www.aperture-ai.run/login.html');
-  expect(String(first!.goal)).toContain(`Provider hints (page, control, value, in order): ${entry.hints}`);
+  expect(String(first!.goal)).toContain(`${PROVIDER_HINTS}${entry.hints}`);
+  // Hints script a new signup; an existing account skips the steps it has done.
+  expect(PROVIDER_HINTS).toContain('for an existing account, skip the steps already done');
   expect(first!.store).toEqual({ service: 'aperture-ai', label: 'Grunt Free', api_hosts: ['www.aperture-ai.run'], auth_shape: 'bearer' });
 });
 
@@ -194,7 +196,7 @@ it.each([
   ['kenari', "On /overview open 'API Keys' (/keys). Press 'Buat API Key', type the supplied key_name in 'Label (opsional)', then open 'Pengaturan lanjutan', choose 'Model tertentu' and tick the checkbox 'ernie-5-5-flash-preview:free' (scroll to it; do not type into 'Cari model...'). Press 'Buat Key'. The new key is shown once: press its copy button so it is stored, then finish. Never press 'Ganti key' (rotate) or 'Cabut key' (revoke)."]
 ])('delivers the owner-specified signup hint to Squire for %s', async (provider, hint) => {
   const [drive] = await driveCalls(provider, `https://${provider}.test/overview`);
-  expect(String(drive!.goal)).toContain(`Provider hints (page, control, value, in order): ${hint}`);
+  expect(String(drive!.goal)).toContain(`${PROVIDER_HINTS}${hint}`);
 });
 
 it('does not duplicate registry hints when the custom goal already embeds them', async () => {
