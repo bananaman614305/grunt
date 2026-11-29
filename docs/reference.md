@@ -650,6 +650,36 @@ provider health: no cooldown or retirement, and the task moves to another source
 the host's template cannot find in `properties` (for example when `allOf` supplies them) are sent without those names;
 the model's calls are still checked against the original schema.
 
+### Cloudflare Workers AI Gemma 4 source
+
+The `cloudflare` adapter pins `@cf/google/gemma-4-26b-a4b-it` on the user's own
+Cloudflare account. The model takes images and native function tools and lists a
+256,000-token context. A live check on November 29, 2026 sent an image plus a client function tool
+through Grunt's router and got the matching tool call back, streamed and
+unstreamed. A second turn with the tool result and the image still in history
+was answered correctly.
+
+Setup takes no browser step. It reads the Cloudflare API tokens saved in Trusty Squire
+(service `cloudflare`, one value, allowed on `api.cloudflare.com`). It collects
+the account IDs those tokens can list. Then it picks the first token that can see
+the pinned model in that account's Workers AI catalog, a metadata read that
+spends no Neurons. Squire mints a grant for that token. The private
+`cloudflare.json` receipt keeps the grant and the account ID. Requests go to
+`/client/v4/accounts/<account>/ai/v1/chat/completions`. A reply that names
+another model is rejected.
+
+Workers Free includes 10,000 Neurons a day per account, reset at 00:00 UTC.
+After it is used, Workers AI answers HTTP 429 code 3036, and Grunt rests the route
+until the reset. A short image-and-tool call used about 7 Neurons. **Known limit:**
+Grunt does not check the account plan. The available tokens cannot read
+subscriptions. On Workers Free the allocation is a hard stop. On Workers Paid,
+usage past it is billed to the account. Cloudflare says it does not train on
+Workers AI content and keeps it only as long as needed to answer. The owner's
+Cloudflare Qwen exclusion still applies; this route is Gemma only.
+
+[Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/),
+[data usage](https://developers.cloudflare.com/workers-ai/platform/data-usage/).
+
 ### Darus daily free source
 
 Owner qualification on November 20, 2026 passed an attributed Grunt reply, a native function call and a cold request with 201,095 input tokens. This measures usable input on the tested route; its maximum context is not published.
@@ -905,7 +935,7 @@ processes task and tool context for service delivery, security, debugging and
 metering even with the optional Data Program off. Retention, review limits and
 zero-retention coverage have not been independently verified. Setup enables both by default and records their current policies.
 
-NVIDIA remains an optional integration and is not in the bundled default pool while account verification is unvetted. Cloudflare Qwen is excluded from the pool by the owner's choice.
+NVIDIA remains an optional integration and is not in the bundled default pool while account verification is unvetted. Cloudflare Qwen is excluded from the pool by the owner's choice; the Cloudflare route serves Gemma 4 only.
 
 Before making changes, setup checks Node and the user service manager.
 A missing prerequisite prints its install or repair step and stops.
@@ -1284,11 +1314,16 @@ Gödel Machines, it receives the approved request payload without generated
 handoff context.
 
 The static registry is maintained in `registry/adapters.json`. Its full
-published form goes to `site/v2/registry.json` (and the npm package's
+published form goes to `site/v3/registry.json` (and the npm package's
 `dist/registry/adapters.json`): an adapter whose `expires` day has passed is
 left out, and the rest of its tier is scaled to keep the tier weight.
-`tsx src/registry.ts registry/adapters.json --publish site/v2/registry.json`
-writes it, and GitHub Pages serves it at `https://grunt.run/v2/registry.json`.
+`tsx src/registry.ts registry/adapters.json --publish site/v3/registry.json`
+writes it, and GitHub Pages serves it at `https://grunt.run/v3/registry.json`.
+Releases up to `0.10.25` reject the whole registry when a shipped adapter other
+than Kilo lists image input, or when it lists a `builtin:` adapter they do not
+know. The older feeds therefore list every other adapter as text only and leave
+out adapters added later, such as `cloudflare`. The v2 projection (`tsx src/registry.ts registry/adapters.json --publish-v2 site/v2/registry.json`)
+is served at `https://grunt.run/v2/registry.json` for `0.10.24` and `0.10.25`.
 A v1-compatible projection (`tsx src/registry.ts registry/adapters.json --publish-v1 site/registry.json`)
 also omits `declarative:app` entries and rescales the remaining tier weights,
 published at `https://grunt.run/registry.json` (with an identical static copy
@@ -1296,9 +1331,10 @@ at `/v1/registry`) so older daemons (`<= 0.10.21`) continue syncing updates
 cleanly. Clients on `0.10.22` and `0.10.23` also query `/registry.json` and
 accept that v1-compatible feed without falling back to raw GitHub, so
 discovering and adding `declarative:app` entries such as `omi` requires
-updating to `usegrunt >= 0.10.24` (which switches primary sync to
+updating to `usegrunt >= 0.10.24` (which switched primary sync to
 `https://grunt.run/v2/registry.json`, upgrades pre-v2 caches, and uses the
-effective synced registry during `usegrunt add`). A shipped adapter id, an entry whose `install` is `declarative:openai`
+effective synced registry during `usegrunt add`). Image routes beyond Kilo
+need the release that syncs the v3 feed. A shipped adapter id, an entry whose `install` is `declarative:openai`
 (with a strictly validated `declarative` OpenAI-compatible config), an entry
 whose `install` is `declarative:app` (with a strictly validated `declarativeApp`
 sandboxed CLI config), or an entry whose `install` is `npm:<package>`, goes in
@@ -1318,7 +1354,7 @@ identifiers are ignored locally and cannot install new code.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
-If-None-Match. It tries `https://grunt.run/v2/registry.json` first and falls back
+If-None-Match. It tries `https://grunt.run/v3/registry.json` first and falls back
 to `https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json`
 if that default endpoint is unreachable, invalid or older than the retained
 registry. An explicit `GRUNT_REGISTRY_URL` is used on its own. It writes the

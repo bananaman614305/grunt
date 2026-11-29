@@ -32,6 +32,10 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   disclosure: 'Prompts, code, tool definitions and tool results go to IFM (MBZUAI), which forwards them to third-party inference hosts; live replies named Cerebras, Nebius and AWS. Grunt could not read IFM’s API terms of service, pricing, acceptable use or any statement about prompt retention, staff review or training: its platform and legal pages sit behind human verification, and the only linked privacy policy covers website data. Whether the key stays free, whether coding-agent use is permitted, and every data practice are unverified. Approve only after you have read IFM’s terms yourself, confirmed the account has no payment method, and accept that anything sent may be retained or trained on.',
   url: 'https://mbzuai.ac.ae/privacy-policy', approval: 'material', manual: true
 }, {
+  provider: 'cloudflare', name: 'Cloudflare Workers AI Gemma 4', version: '2026-11-29',
+  disclosure: 'Prompts, images, code and tool results go to Cloudflare Workers AI on your own Cloudflare account. Cloudflare says it does not train models on this content and keeps it only as long as needed to answer; it keeps operational metadata such as model, size, Neuron counts and status. Grunt does not check the account plan: on Workers Free the daily 10,000-Neuron allocation is a hard stop, but on Workers Paid usage past it is billed to the account.',
+  url: 'https://developers.cloudflare.com/workers-ai/platform/data-usage/'
+}, {
   provider: 'freebuff', name: 'Freebuff', version: '2026-11-15',
   disclosure: 'Prompt, code, and project data may be retained and reviewed for safety, analyzed for advertising and ad-model training. For features marked for AI training, data may also be shared or sold for training and research.',
   url: 'https://freebuff.com/privacy-policy'

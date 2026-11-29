@@ -311,7 +311,7 @@ it('routes fresh images only to image-capable adapters', async () => {
   });
 
   // A fresh image without a vision-capable source is a request error.
-  const textOnly = source('opencode'), textOnly2 = source('runcrate');
+  const textOnly = source('opencode'), textOnly2 = source('goedel');
   const textSources = new Sources([textOnly, textOnly2], { registry: () => bundledRegistry, random: () => 0 });
   try {
     const blocked = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });

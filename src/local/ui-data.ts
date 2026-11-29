@@ -152,6 +152,7 @@ const ROUTE_NAMES: Readonly<Record<string, string>> = {
   goedel: 'Goedel',
   millionseek: 'MillionSeek',
   ifm: 'IFM',
+  cloudflare: 'Cloudflare Workers AI',
   numes: 'Numes',
   freepi: 'Free-Pi',
   'antseed-vikey': 'Antseed Vikey',

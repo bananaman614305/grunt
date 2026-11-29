@@ -3,16 +3,17 @@ import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { bundledRegistry, isSupportedAdapter, publishedV1Registry, validateRegistry } from '../registry.js';
+import { bundledRegistry, isSupportedAdapter, publishedV1Registry, publishedV2Registry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { hasOwnerMode } from './private-file.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
-// Static v2 registry (includes declarative:app) on GitHub Pages with a raw GitHub fallback.
-// Older daemons <= 0.10.21 continue syncing the v1-compatible /registry.json and /v1/registry feeds.
+// Static v3 registry (the full list) on GitHub Pages with a raw GitHub fallback.
+// Daemons 0.10.22 to 0.10.25 sync /v2/registry.json, and daemons <= 0.10.21 sync
+// /registry.json and /v1/registry; both list image only for the adapters they accept.
 export const REGISTRY_URLS = [
-  'https://grunt.run/v2/registry.json',
+  'https://grunt.run/v3/registry.json',
   'https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json'
 ];
 // Synchronous read of the private cached registry when newer than the bundle,
@@ -35,9 +36,10 @@ export function readEffectiveRegistry(directory: string): Registry {
 export class RegistrySync {
   current: Registry = structuredClone(bundledRegistry);
   private etag: string | undefined;
-  // Pre-v2 caches (written by <= 0.10.23 from /registry.json) lack `feed: 2`.
-  // Allow a single same-timestamp replacement when upgrading to the v2 feed.
-  private legacyCache = false;
+  // Caches written from an older feed: none for <= 0.10.23 (/registry.json),
+  // 2 for 0.10.24 and 0.10.25 (/v2/registry.json). Allow a single same-timestamp
+  // replacement when upgrading to the v3 feed.
+  private legacyFeed: 1 | 2 | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private pending: Promise<void> | undefined;
   private controller = new AbortController();
@@ -57,13 +59,14 @@ export class RegistrySync {
     const incoming = Date.parse(registry.published), current = Date.parse(this.current.published);
     // Each publication is immutable. A release's bundled list is the initial
     // floor; only a newer publication may add, change or revoke its entries.
-    // The sole same-timestamp exception is migrating a default pre-v2 cache to
-    // the v2 feed whose v1 projection matches the cached v1 registry exactly.
+    // The sole same-timestamp exception is migrating a default older-feed cache
+    // to the v3 feed whose older-feed projection matches the cache exactly.
     if (incoming > current) return true;
     if (incoming !== current) return false;
     if (isDeepStrictEqual({ ...registry, published: '' }, { ...this.current, published: '' })) return true;
-    return allowFeedMigration && !this.options.url && this.legacyCache && isDeepStrictEqual(
-      { ...publishedV1Registry(registry), published: '' }, { ...this.current, published: '' }
+    const project = this.legacyFeed === 1 ? publishedV1Registry : this.legacyFeed === 2 ? publishedV2Registry : undefined;
+    return allowFeedMigration && !this.options.url && project !== undefined && isDeepStrictEqual(
+      { ...project(registry), published: '' }, { ...this.current, published: '' }
     );
   }
   async load() {
@@ -73,7 +76,7 @@ export class RegistrySync {
       if (this.accepts(registry)) {
         this.current = registry;
         this.etag = typeof saved.etag === 'string' ? saved.etag : undefined;
-        this.legacyCache = !this.options.url && saved.feed !== 2;
+        this.legacyFeed = this.options.url || saved.feed === 3 ? undefined : saved.feed === 2 ? 2 : 1;
       }
     } catch { /* A missing or damaged cache uses the packaged registry. */ }
     this.options.changed?.(this.current);
@@ -105,10 +108,10 @@ export class RegistrySync {
         const temporary = join(this.options.directory, `registry.${randomUUID()}.tmp`);
         try {
           await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
-          await writeFile(temporary, JSON.stringify({ registry, etag, feed: 2 }), { mode: 0o600, flag: 'wx' });
+          await writeFile(temporary, JSON.stringify({ registry, etag, feed: 3 }), { mode: 0o600, flag: 'wx' });
           await rename(temporary, join(this.options.directory, 'registry.json'));
         } finally { await rm(temporary, { force: true }); }
-        this.current = registry; this.etag = etag; this.legacyCache = false;
+        this.current = registry; this.etag = etag; this.legacyFeed = undefined;
         this.options.changed?.(registry);
       } else if (!unchanged) throw new Error('Registry unavailable');
     } catch { this.options.notify?.('Registry update unavailable; keeping the last good list'); }

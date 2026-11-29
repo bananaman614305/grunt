@@ -38,6 +38,7 @@ export const PROVIDER_DIRECT_ORIGINS = {
   'aperture-ai': ['https://www.aperture-ai.run', 'https://aperture-ai.run'],
   millionseek: ['https://100milionseek.top'],
   ifm: ['https://api.ifm.ai'],
+  cloudflare: ['https://api.cloudflare.com'],
   groq: ['https://api.groq.com'],
   cerebras: ['https://api.cerebras.ai']
 } as const satisfies Record<string, readonly string[]>;
