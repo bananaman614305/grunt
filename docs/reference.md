@@ -694,6 +694,8 @@ Cloudflare Qwen exclusion still applies; this route is Gemma only.
 Owner qualification on November 20, 2026 passed an attributed Grunt reply, a native function call and a cold request with 201,095 input tokens. This measures usable input on the tested route; its maximum context is not published.
 
 Squire reuses an existing scoped Darus key or signs up one ordinary Free account.
+An existing account whose password is unknown is recovered through Darus's own
+email password reset, never registered again.
 The adapter pins `darus/deepseek-v4.1-flash-1017-FREE` and checks both the live
 free-model catalog and `/v1/tpd` before every dispatch. The Free tier advertises
 10 million provider-metered TPD tokens daily, 25 requests/minute and one

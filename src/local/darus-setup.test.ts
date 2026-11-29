@@ -78,6 +78,8 @@ it('asks for the account key without contradicting a single unnamed key', async 
   const [service, url, goal, ...rest] = squire.signup.mock.calls[0] as unknown as [string, string, string, ...unknown[]];
   expect([service, url, rest]).toEqual(['darus', `https://${DARUS_HOST}/`, []]);
   expect(goal).toContain("reuse the key the account already has, and create one only if it has none");
+  // An account registered earlier has a password nobody kept: recover it by the site's email reset.
+  expect(goal).toContain("resetting that account's password through the site's own email reset ('Lupa password?' on /masuk), never by registering again");
   // Darus shows one masked account key: no naming step, and revealing it to capture is allowed.
   expect(goal).not.toMatch(/key named|Never show/);
   // Grunt verifies the free tier over Darus's API, so the drive is not sent to check it.
