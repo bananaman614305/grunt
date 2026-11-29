@@ -9,7 +9,7 @@ import { setupCloudflare } from './cloudflare-setup.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { configure } from './main.js';
 import { Sources } from './source.js';
-import type { SetupSquire } from './setup.js';
+import { writeVaultEntry } from './vault.js';
 
 const paths: string[] = [];
 afterEach(async () => { vi.useRealTimers(); await Promise.all(paths.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
@@ -103,39 +103,42 @@ it('rests until 00:00 UTC after the daily free Neuron allocation is used, but no
   expect(busy.retryAfter).not.toBe(2 * 3600);
 });
 
-function squire(responses: Record<string, unknown>, credentials: unknown[]) {
-  const call = vi.fn(async (name: string, args: Record<string, unknown>) => {
-    if (name === 'list_credentials') return { credentials };
-    const http = args.http as { url: string };
-    const key = `${args.reference as string} ${http.url}`;
-    return key in responses ? { response: { status: 200, body: JSON.stringify(responses[key]) } } : { response: { status: 403, body: '{}' } };
+const key = 'synthetic-cloudflare-token';
+const gemma = { success: true, result: [{ name: CLOUDFLARE_GEMMA }] };
+const search = `https://api.cloudflare.com/client/v4/accounts/${account}/ai/models/search?search=gemma-4-26b-a4b-it`;
+function cloudflareApi(responses: Record<string, unknown>) {
+  return vi.fn<typeof fetch>(async (input, init) => {
+    expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${key}`);
+    return String(input) in responses ? Response.json(responses[String(input)]) : Response.json({ success: false }, { status: 403 });
   });
-  const grantFor = vi.fn(async () => ({ base_url: 'https://grant.test/egress', token: 'minted' }));
-  return { call, grantFor, squire: { call, credentials: { list: vi.fn(), grant: grantFor }, runs: { start: vi.fn(), get: vi.fn() } } as unknown as SetupSquire & { call: typeof call } };
 }
-const credential = (reference: string, extra: Record<string, unknown> = {}) => ({ reference, service: 'Cloudflare', label: reference, field_names: ['value'], allowed_hosts: ['api.cloudflare.com'], ...extra });
 
-it('connects the Squire token that serves Gemma on an account another token lists, without inference', async () => {
-  const path = await directory();
-  const accounts = { success: true, result: [{ id: account }] };
-  const gemma = { success: true, result: [{ name: CLOUDFLARE_GEMMA }] };
-  const { call, grantFor, squire: client } = squire({
-    'vault://pages https://api.cloudflare.com/client/v4/accounts': accounts,
-    [`vault://workers-ai https://api.cloudflare.com/client/v4/accounts/${account}/ai/models/search?search=gemma-4-26b-a4b-it`]: gemma
-  }, [credential('vault://pages'), credential('vault://workers-ai'), credential('vault://multi', { field_names: ['a', 'b'] }), credential('vault://elsewhere', { allowed_hosts: ['example.com'] })]);
+it('connects the local Grunt vault Cloudflare token that serves Gemma on a listed account, without inference', async () => {
+  const path = await directory(); await writeVaultEntry('cloudflare', { api_key: key }, path);
+  const fetcher = cloudflareApi({ 'https://api.cloudflare.com/client/v4/accounts': { success: true, result: [{ id: account }] }, [search]: gemma });
   const notify = vi.fn();
-  await setupCloudflare({ directory: path, squire: client, notify });
-  expect(grantFor).toHaveBeenCalledWith('vault://workers-ai');
-  expect(await readCloudflareGrant(path)).toEqual({ base_url: 'https://grant.test/egress', token: 'minted', account_id: account });
-  expect(call.mock.calls.some(([, args]) => String((args.http as { url?: string } | undefined)?.url).includes('chat/completions'))).toBe(false);
-  expect(call.mock.calls.every(([name, args]) => name === 'list_credentials' || !['vault://multi', 'vault://elsewhere'].includes(args.reference as string))).toBe(true);
-  expect(notify).toHaveBeenCalledWith('Cloudflare Workers AI: Gemma 4 connected through Trusty Squire');
+  await setupCloudflare({ directory: path, env: {}, fetcher, notify });
+  expect(await readCloudflareGrant(path, {})).toEqual({ base_url: 'https://api.cloudflare.com', token: key, account_id: account });
+  // The receipt names the account only; the token stays in the vault.
+  expect(JSON.parse(await readFile(join(path, 'cloudflare.json'), 'utf8'))).toEqual({ account_id: account });
+  expect(fetcher.mock.calls.some(([url]) => String(url).includes('chat/completions'))).toBe(false);
+  expect(notify).toHaveBeenCalledWith('Cloudflare Workers AI: Gemma 4 connected through the local Grunt vault');
 });
 
-it('fails setup without data-sharing approval or a Squire token that reaches Gemma', async () => {
-  const { squire: none } = squire({}, [credential('vault://workers-ai')]);
-  await expect(setupCloudflare({ directory: await directory(false), squire: none, notify: () => {} })).rejects.toThrow('data-sharing');
-  await expect(setupCloudflare({ directory: await directory(), squire: none, notify: () => {} })).rejects.toThrow('can reach Workers AI Gemma 4');
-  const { squire: empty } = squire({}, []);
-  await expect(setupCloudflare({ directory: await directory(), squire: empty, notify: () => {} })).rejects.toThrow('needs a Cloudflare API token');
+it('uses GRUNT_CLOUDFLARE_ACCOUNT_ID for a Workers AI token that lists no accounts', async () => {
+  const path = await directory();
+  const fetcher = cloudflareApi({ 'https://api.cloudflare.com/client/v4/accounts': { success: true, result: [] }, [search]: gemma });
+  await setupCloudflare({ directory: path, env: { GRUNT_VAULT_CLOUDFLARE_KEY: key, GRUNT_CLOUDFLARE_ACCOUNT_ID: account.toUpperCase() }, fetcher, notify: () => {} });
+  expect(JSON.parse(await readFile(join(path, 'cloudflare.json'), 'utf8'))).toEqual({ account_id: account });
+  expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([search]);
+  await expect(setupCloudflare({ directory: await directory(), env: { GRUNT_VAULT_CLOUDFLARE_KEY: key, GRUNT_CLOUDFLARE_ACCOUNT_ID: '../other' }, fetcher, notify: () => {} }))
+    .rejects.toThrow('not a Cloudflare account ID');
+});
+
+it('fails setup without data-sharing approval, a local vault token, or a token that reaches Gemma', async () => {
+  const none = cloudflareApi({ 'https://api.cloudflare.com/client/v4/accounts': { success: true, result: [{ id: account }] } });
+  const env = { GRUNT_VAULT_CLOUDFLARE_KEY: key };
+  await expect(setupCloudflare({ directory: await directory(false), env, fetcher: none, notify: () => {} })).rejects.toThrow('data-sharing');
+  await expect(setupCloudflare({ directory: await directory(), env, fetcher: none, notify: () => {} })).rejects.toThrow('cannot reach Workers AI Gemma 4');
+  await expect(setupCloudflare({ directory: await directory(), env: {}, fetcher: none, notify: () => {} })).rejects.toThrow('usegrunt vault set cloudflare');
 });

@@ -659,14 +659,15 @@ through Grunt's router and got the matching tool call back, streamed and
 unstreamed. A second turn with the tool result and the image still in history
 was answered correctly.
 
-Setup takes no browser step. It reads the Cloudflare API tokens saved in Trusty Squire
-(service `cloudflare`, one value, allowed on `api.cloudflare.com`). It collects
-the account IDs those tokens can list. Then it picks the first token that can see
-the pinned model in that account's Workers AI catalog, a metadata read that
-spends no Neurons. Squire mints a grant for that token. The private
-`cloudflare.json` receipt keeps the grant and the account ID. Requests go to
-`/client/v4/accounts/<account>/ai/v1/chat/completions`. A reply that names
-another model is rejected.
+Setup takes no browser step. Save a Cloudflare API token with Workers AI access
+in the local Grunt vault with `usegrunt vault set cloudflare` (or set
+`GRUNT_VAULT_CLOUDFLARE_KEY`). Setup uses the account IDs that token lists. A token
+scoped only to Workers AI lists none, so name the account with
+`GRUNT_CLOUDFLARE_ACCOUNT_ID`. Setup then checks that the pinned model is in that
+account's Workers AI catalog, a metadata read that spends no Neurons. The private
+`cloudflare.json` receipt keeps only the account ID; the token stays in the vault.
+Requests go to `/client/v4/accounts/<account>/ai/v1/chat/completions`. A reply that
+names another model is rejected.
 
 Workers Free includes 10,000 Neurons a day per account, reset at 00:00 UTC.
 After it is used, Workers AI answers HTTP 429 code 3036, and Grunt rests the route

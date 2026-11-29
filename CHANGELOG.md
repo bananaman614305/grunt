@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Fix Cloudflare Workers AI setup, which could never finish: Grunt's Squire client sees only the local Grunt vault, so setup now reads the Cloudflare API token from there (`usegrunt vault set cloudflare` or `GRUNT_VAULT_CLOUDFLARE_KEY`), calls Cloudflare directly to find the account and the Gemma 4 model, and keeps only the account ID in `cloudflare.json`. `GRUNT_CLOUDFLARE_ACCOUNT_ID` names the account for a Workers AI token that lists none.
+
 ## 0.10.26 — 2026-11-28
 
 - Add Cloudflare Workers AI Gemma 4 26B A4B (`cloudflare`, `@cf/google/gemma-4-26b-a4b-it`) as an image and function-tool route on the user's own Cloudflare account. Setup uses a Cloudflare token already saved in Trusty Squire, with no browser step. A used daily Neuron allocation (HTTP 429 code 3036) rests the route until 00:00 UTC. Grunt does not check the account plan; on Workers Paid, usage past the free allocation is billed. Accept `null` for unchanged tool-call fields in streamed replies. The v1 and v2 registry feeds leave Cloudflare out, and local opt-in sources drop to weight 0.005 so they stay below every registry adapter (#288).

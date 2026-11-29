@@ -1496,9 +1496,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       providers = providers.filter(provider => provider !== 'ifm');
     }
     if (providers.includes('cloudflare')) {
-      await setupCloudflare({ directory: location, squire, notify, background: options.background ?? false,
-        connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-        ...(options.signal ? { signal: options.signal } : {}) });
+      await setupCloudflare({ directory: location, notify, ...(options.signal ? { signal: options.signal } : {}) });
       providers = providers.filter(provider => provider !== 'cloudflare');
     }
     if (providers.includes('freepi')) {
