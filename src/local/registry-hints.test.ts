@@ -204,6 +204,6 @@ it('does not duplicate registry hints when the custom goal already embeds them',
   const customGoal = `Complete Omi CLI sign-in. ${omi.hints} Finish.`;
   const [drive] = await driveCalls('omi', omi.signup!, { goal: customGoal });
   const goal = String(drive!.goal);
-  expect(goal).not.toContain('Provider hints (page, control, value, in order):');
+  expect(goal).not.toContain(PROVIDER_HINTS.trim());
   expect(goal.split(omi.hints!).length - 1).toBe(1);
 });
