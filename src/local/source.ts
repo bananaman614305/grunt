@@ -174,13 +174,23 @@ export const answeredModel = new WeakMap<Completion, string>();
 // that have verified the upstream HTTP 200 and model identity call emitStreamText;
 // tool-call arguments stay buffered until guardToolCalls validates them.
 export type StreamTextObserver = (source: string, text: string) => boolean | void;
-interface AttemptStreamContext { source: string; replyId: symbol; observer: StreamTextObserver; emitted: boolean; active: boolean }
+interface AttemptStreamContext { source: string; replyId: symbol; observer: StreamTextObserver; emitted: boolean; active: boolean; leadingWhitespace?: string }
 const streamObserverStorage = new AsyncLocalStorage<StreamTextObserver>();
 const attemptStreamStorage = new AsyncLocalStorage<AttemptStreamContext>();
 export function emitStreamText(text: string): boolean {
   if (!text) return false;
   const attempt = attemptStreamStorage.getStore();
-  if (!attempt?.active || attempt.observer(attempt.source, text) === false) return false;
+  if (!attempt?.active) return false;
+  // Whitespace alone must not commit the stream before the reply can be validated.
+  if (attempt.leadingWhitespace !== undefined) {
+    if (!text.trim()) {
+      attempt.leadingWhitespace += text;
+      return false;
+    }
+    text = attempt.leadingWhitespace + text;
+    delete attempt.leadingWhitespace;
+  }
+  if (attempt.observer(attempt.source, text) === false) return false;
   attempt.emitted = true;
   return true;
 }
@@ -189,7 +199,10 @@ export function currentStreamReplyId(): symbol | undefined {
 }
 export function resetUncommittedStreamReply(): void {
   const attempt = attemptStreamStorage.getStore();
-  if (attempt?.active && !attempt.emitted) attempt.replyId = Symbol(attempt.source);
+  if (attempt?.active && !attempt.emitted) {
+    attempt.replyId = Symbol(attempt.source);
+    attempt.leadingWhitespace = '';
+  }
 }
 export function hasEmittedStreamText(): boolean {
   return attemptStreamStorage.getStore()?.emitted === true;
@@ -197,7 +210,7 @@ export function hasEmittedStreamText(): boolean {
 export async function withAttemptStream<T>(source: string, work: () => Promise<T>): Promise<T> {
   const observer = streamObserverStorage.getStore();
   if (!observer) return work();
-  const attempt: AttemptStreamContext = { source, replyId: Symbol(source), observer, emitted: false, active: true };
+  const attempt: AttemptStreamContext = { source, replyId: Symbol(source), observer, emitted: false, active: true, leadingWhitespace: '' };
   try { return await attemptStreamStorage.run(attempt, work); }
   catch (error) {
     if (attempt.emitted && !(error instanceof Error && error.name === 'AbortError')) {
