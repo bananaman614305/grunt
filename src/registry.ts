@@ -173,17 +173,17 @@ export const DECLARATIVE_FIELDS = ['baseUrl', 'apiPath', 'modelsEndpoint', 'zero
 export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes'] as const;
 export const TIER_TOTALS = { stable: 0.8, experimental: 0.2 } as const;
-export const installers: Readonly<Record<string, string>> = { freebuff: 'npm:freebuff', opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm', cloudflare: 'builtin:cloudflare', gemini: 'builtin:gemini', groq: 'builtin:groq' };
+export const installers: Readonly<Record<string, string>> = { freebuff: 'npm:freebuff', opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm', cloudflare: 'builtin:cloudflare', gemini: 'builtin:gemini' };
 export const knownAdapters = new Set(Object.keys(installers));
 // Shipped adapters with kind "model"; the other shipped adapters are agents.
-export const modelAdapters = new Set(['kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate', 'apinex', 'livekit', 'pollinations', 'beatapi', 'nous', 'kenari', 'numes', 'goedel', 'crowllm', 'fikra', 'openference', 'darus', 'aperture-ai', 'reflection-beam', 'antseed-vikey', 'millionseek', 'freepi', 'ifm', 'cloudflare', 'gemini', 'groq']);
+export const modelAdapters = new Set(['kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate', 'apinex', 'livekit', 'pollinations', 'beatapi', 'nous', 'kenari', 'numes', 'goedel', 'crowllm', 'fikra', 'openference', 'darus', 'aperture-ai', 'reflection-beam', 'antseed-vikey', 'millionseek', 'freepi', 'ifm', 'cloudflare', 'gemini']);
 // Only the compatibility publishers use the capabilities of released validators.
 const legacyImageAdapters = new Set<string>(['kilo']);
 const v4ImageAdapters = new Set<string>(['kilo', 'tokenharbor', 'runcrate', 'cloudflare']);
-const postV4Adapters = new Set<string>(['gemini', 'groq']);
+const postV4Adapters = new Set<string>(['gemini']);
 const postLegacyAdapters = new Set<string>(['cloudflare', ...postV4Adapters]);
 // Shipped adapters whose code serves exactly one model.
-export const pinnedModels: Readonly<Record<string, string>> = { 'aperture-ai': 'baidu/ernie-5.5-flash-preview:free', darus: 'darus/deepseek-v4.1-flash-1017-FREE', fikra: 'deepseek-v4-1-flash-economy-free', openference: 'DeepSeek-V4.1-Flash-1017-Free', crowllm: 'glm-5.3-flash:free', 'reflection-beam': 'reflection/beam-free', millionseek: 'deepseek-v4.1-flash-free', freepi: 'deepseek-v4.1-flash', ifm: 'IFM/K2-Horizon-375B-A23B', cloudflare: '@cf/google/gemma-4-26b-a4b-it', gemini: 'gemini-3.5-flash-lite', groq: 'qwen/qwen3.8-27b', 'antseed-vikey': 'deepseek/deepseek-v4.1-flash-free', goedel: 'deepseek/deepseek-v4.1-flash', nous: 'qwen/qwen4-max:free' };
+export const pinnedModels: Readonly<Record<string, string>> = { 'aperture-ai': 'baidu/ernie-5.5-flash-preview:free', darus: 'darus/deepseek-v4.1-flash-1017-FREE', fikra: 'deepseek-v4-1-flash-economy-free', openference: 'DeepSeek-V4.1-Flash-1017-Free', crowllm: 'glm-5.3-flash:free', 'reflection-beam': 'reflection/beam-free', millionseek: 'deepseek-v4.1-flash-free', freepi: 'deepseek-v4.1-flash', ifm: 'IFM/K2-Horizon-375B-A23B', cloudflare: '@cf/google/gemma-4-26b-a4b-it', gemini: 'gemini-3.5-flash-lite', 'antseed-vikey': 'deepseek/deepseek-v4.1-flash-free', goedel: 'deepseek/deepseek-v4.1-flash', nous: 'qwen/qwen4-max:free' };
 // Explicit fallback descriptors do not enroll sources in the bundled registry.
 export const localOptInAdapters: readonly Adapter[] = [
   { id: 'crowllm', kind: 'model', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'builtin:crowllm', model: 'glm-5.3-flash:free' },
@@ -666,7 +666,7 @@ function legacyModalities(registry: Registry, supportedImages = legacyImageAdapt
   return { ...registry, adapters: registry.adapters.map(adapter => supportedImages.has(adapter.id) || !adapter.modalities.includes('image')
     ? adapter : { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') }) };
 }
-// v4 clients know neither the new built-ins nor image input for Zro.
+// v4 clients require their original installer and modality declarations.
 export function publishedV4Registry(registry: Registry, now = Date.now()): Registry {
   return legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now), adapter => !postV4Adapters.has(adapter.id)), v4ImageAdapters);
 }

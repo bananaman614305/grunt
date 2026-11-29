@@ -84,8 +84,7 @@ import type {
 import { setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
 import { SourceError } from './source.js';
 import type { Source } from './source.js';
-import { freeAccountApiStore, isFreeAccountApiProvider, setupFreeAccountApi } from './free-account-api.js';
-import type { FreeAccountApiProvider } from './free-account-api.js';
+import { GEMINI_STORE, setupGemini } from './gemini.js';
 
 export interface ProvisionInput {
   service: string;
@@ -356,7 +355,7 @@ function keyNameField(label: string, url: unknown) {
   return field === 'name' && typeof url === 'string' && URL.canParse(url) && /key|token/i.test(new URL(url).pathname);
 }
 export function squireStore(service: string, registry?: Registry) {
-  if (isFreeAccountApiProvider(service)) return freeAccountApiStore(service);
+  if (service === 'gemini') return GEMINI_STORE;
   const builtin = [ZRO_STORE, TOKENHARBOR_STORE, POLLINATIONS_STORE, BEATAPI_STORE, KENARI_STORE, GOEDEL_STORE, ...Object.values(PROMOTIONAL_STORES), DARUS_STORE, APERTURE_STORE, MILLIONSEEK_STORE, IFM_STORE].find(store => store.service === service);
   if (builtin) return builtin;
   const entry = registry?.adapters.find(adapter => adapter.id === service);
@@ -462,7 +461,7 @@ export class BrowserSquire implements SetupSquire {
   private signupSession: SignupSession | undefined;
   private connectionState: 'existing' | 'installed' = 'existing';
   private capturedInMemory = new Map<string, InMemoryCapturedGrant>();
-  private stagedCaptures = new Set<FreeAccountApiProvider>();
+  private stageGeminiCapture = false;
   private embeddedSessions = new Map<string, {
     provider: string;
     url: string;
@@ -611,7 +610,7 @@ export class BrowserSquire implements SetupSquire {
                 ...(this.signupSession ? { session: this.signupSession } : {}),
                 registry: this.options.registry?.() ?? bundledRegistry,
                 signal: sessionSignal,
-                ...(isFreeAccountApiProvider(provider) && this.stagedCaptures.has(provider) ? { stageInMemory: true } : {}),
+                ...(provider === 'gemini' && this.stageGeminiCapture ? { stageInMemory: true } : {}),
                 storeInMemory: grant => {
                   this.capturedInMemory.set(grant.provider, grant);
                   this.metadata = undefined;
@@ -966,9 +965,10 @@ export class BrowserSquire implements SetupSquire {
       throw new Error(`${service}: signup timed out; rerun setup to resume`);
     } finally { this.signupFacts.delete(service); await this.finishSession(service); }
   }
-  async captureFreeAccountKey(provider: FreeAccountApiProvider, url: string, goal: string) {
-    if (this.stagedCaptures.has(provider)) throw new SetupFailure(`${provider}: signup is already in progress`);
-    this.stagedCaptures.add(provider);
+  async captureGeminiKey(url: string, goal: string) {
+    const provider = 'gemini';
+    if (this.stageGeminiCapture) throw new SetupFailure('gemini: signup is already in progress');
+    this.stageGeminiCapture = true;
     this.capturedInMemory.delete(provider);
     try {
       await this.signup(provider, url, goal);
@@ -977,7 +977,7 @@ export class BrowserSquire implements SetupSquire {
       return grant;
     } finally {
       this.capturedInMemory.delete(provider);
-      this.stagedCaptures.delete(provider);
+      this.stageGeminiCapture = false;
     }
   }
   private async drive(provider: string, url?: string, goal?: string): Promise<Run> {
@@ -1461,15 +1461,15 @@ export async function setup(notify = console.log, providers: string[] = [], opti
   try {
     for (const provider of [...providers]) {
       const declarative = currentRegistry.adapters.find(adapter => adapter.id === provider);
-      if (isFreeAccountApiProvider(provider) && declarative?.signup) {
+      if (provider === 'gemini' && declarative?.signup) {
         const signupUrl = declarative.signup;
-        await setupFreeAccountApi(provider, signupUrl, {
+        await setupGemini(signupUrl, {
           directory: location, notify,
           signup: async goal => {
-            const capture = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'captureFreeAccountKey'>>).captureFreeAccountKey;
+            const capture = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'captureGeminiKey'>>).captureGeminiKey;
             if (!capture) throw new Error(`${provider} requires browser-capable Trusty Squire`);
             if (options.connect) await options.connect(); else await owned?.connect();
-            return capture.call(squire, provider, signupUrl, goal);
+            return capture.call(squire, signupUrl, goal);
           },
           ...(options.background !== undefined ? { background: options.background } : {}),
           ...(options.signal ? { signal: options.signal } : {})

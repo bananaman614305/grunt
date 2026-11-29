@@ -524,7 +524,7 @@ it('redacts captured secrets from embedded signup transcripts and failure reason
 
 it('returns a staged free-account key from the broker without writing it to the vault', async () => {
   const apiKey = 'synthetic-free-account-key';
-  const url = 'https://console.groq.com/keys';
+  const url = 'https://aistudio.google.com/apikey';
   const { signupRuntime } = createRealSessionRuntime({
     onDrive: async (args, context, deps) => {
       const obs = await deps.startSession({ serviceUrl: args.url! });
@@ -547,11 +547,11 @@ it('returns a staged free-account key from the broker without writing it to the 
   const squire = new BrowserSquire({ directory, embeddedRuntime: { ensureSession, signupRuntime } });
   try {
     await squire.connect();
-    await expect(squire.captureFreeAccountKey('groq', url, 'Verify Free and capture the key')).resolves.toMatchObject({
-      base_url: 'https://api.groq.com', token: apiKey
+    await expect(squire.captureGeminiKey(url, 'Verify Free and capture the key')).resolves.toMatchObject({
+      base_url: 'https://generativelanguage.googleapis.com', token: apiKey
     });
-    expect(await readVaultEntry('groq', directory)).toBeUndefined();
-    expect((await squire.credentials.list()).some(entry => entry.service === 'groq')).toBe(false);
+    expect(await readVaultEntry('gemini', directory)).toBeUndefined();
+    expect((await squire.credentials.list()).some(entry => entry.service === 'gemini')).toBe(false);
   } finally { await squire.close(); }
 });
 

@@ -451,7 +451,8 @@ it('does not add unselected adapters when explicitly adding Kilo', async () => {
   await wizard('kilo', actions);
   expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo']);
 });
-it.each(['gemini', 'groq'])('uses Grunt signup and enrolls %s when explicitly added', async id => {
+it('uses Grunt signup and enrolls Gemini when explicitly added', async () => {
+  const id = 'gemini';
   const actions = stubActions([], { installedSources: async () => 'opencode' });
   await wizard(id, actions);
   expect(actions.connectSquire).toHaveBeenCalledOnce();
@@ -576,7 +577,7 @@ it.each(['refused', 'quota'] as const)('does not retry a settled %s provider whi
   expect(unavailable).toEqual(['opencode']);
 });
 
-it.each(['https://example.test/v1', 'cerebras', 'unknown'])('rejects an unsupported provider before setup (%s)', async input => {
+it.each(['https://example.test/v1', 'groq', 'cerebras', 'unknown'])('rejects an unsupported provider before setup (%s)', async input => {
   const actions = stubActions([]);
   await expect(wizard(input, actions)).rejects.toThrow('Choose a supported provider');
   expect(actions.preflight).not.toHaveBeenCalled();

@@ -244,7 +244,7 @@ it('keeps no active bundled promotional adapter past its configured expiry', () 
 
 it('reads shipped adapter modalities from the registry', () => {
   const beam = bundledRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')!;
-  const image = ['kilo', 'zro', 'tokenharbor', 'runcrate', 'cloudflare', 'gemini', 'groq'];
+  const image = ['kilo', 'tokenharbor', 'runcrate', 'cloudflare', 'gemini'];
   for (const id of image) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id)!;
     expect(adapter.modalities).toEqual(['text', 'image']);
@@ -260,10 +260,10 @@ it('reads shipped adapter modalities from the registry', () => {
 
 it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 feeds that usegrunt <= 0.10.25 validates', () => {
   const imageIds = (registry: { adapters: Adapter[] }) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
-  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'gemini', 'groq', 'kilo', 'runcrate', 'tokenharbor', 'zro']);
+  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'gemini', 'kilo', 'runcrate', 'tokenharbor']);
   for (const legacy of [publishedV2Registry(bundledRegistry), publishedV1Registry(bundledRegistry)]) {
     expect(imageIds(legacy)).toEqual(['kilo']);
-    const unknownBuiltins = ['cloudflare', 'gemini', 'groq'];
+    const unknownBuiltins = ['cloudflare', 'gemini'];
     expect(legacy.adapters.some(adapter => unknownBuiltins.includes(adapter.id))).toBe(false);
     expect(legacy.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['tokenharbor', 'runcrate']));
     expect(validateRegistry(legacy)).toEqual(legacy);

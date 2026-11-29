@@ -185,9 +185,9 @@ it('upgrades 0.10.24-0.10.25 v2 and 0.10.26–0.10.27 v3 and 0.10.28 v4 caches a
   expect(futureV3.adapters.some(adapter => adapter.id === 'copilot')).toBe(false);
   expect(canonical.adapters.some(adapter => adapter.id === 'copilot')).toBe(true);
 
-  expect(futureV4.adapters.some(adapter => adapter.id === 'gemini' || adapter.id === 'groq')).toBe(false);
-  expect(imageIds(futureV4)).not.toContain('zro');
-  expect(imageIds(canonical)).toEqual(expect.arrayContaining(['zro', 'gemini', 'groq']));
+  expect(futureV4.adapters.some(adapter => adapter.id === 'gemini')).toBe(false);
+  expect(imageIds(futureV4)).not.toContain('gemini');
+  expect(imageIds(canonical)).toEqual(expect.arrayContaining(['gemini', 'tokenharbor', 'runcrate']));
 
   for (const [legacy, feedNum] of [[futureV2, 2], [futureV3, 3], [futureV4, 4]] as const) {
     const dir = await directory();

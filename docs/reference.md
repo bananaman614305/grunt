@@ -1330,8 +1330,7 @@ The canonical registry is maintained in `registry/adapters.json`. The npm
 package bundles it at `dist/registry/adapters.json` after removing ended offers
 and rescaling the rest of their tier. The registry declares the input modalities
 of shipped adapters. Release `0.10.28` syncs the v4 compatibility projection
-from GitHub Pages, which keeps Zro text-only and omits the Gemini and Groq
-built-ins. Write this projection with
+from GitHub Pages, which omits the Gemini built-in. Write this projection with
 `tsx src/registry.ts registry/adapters.json --publish site/v4/registry.json`.
 Releases `0.10.26` and `0.10.27` sync `https://grunt.run/v3/registry.json` (`--publish-v3`),
 which omits `declarative:app` entries requiring `seedFiles` (such as `copilot`)

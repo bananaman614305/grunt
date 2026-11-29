@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { freeAccountApi, setupFreeAccountApi } from './free-account-api.js';
+import { GeminiApi, setupGemini } from './gemini.js';
 import { Sources } from './source.js';
 import { defaultProviderOrigin, writeVaultEntry } from './vault.js';
 
@@ -15,30 +15,28 @@ const first = { role: 'user', content: [{ type: 'text', text: 'Record the color 
 const upstreamCall = { id: 'call_upstream', type: 'function', function: { name: 'record_color', arguments: '{"color":"white"}' } };
 const google = { thought_signature: 'dGVzdC1zaWduYXR1cmU=' };
 
-it.each([
-  { id: 'gemini', model: 'gemini-3.5-flash-lite', path: '/v1beta/openai/chat/completions' },
-  { id: 'groq', model: 'qwen/qwen3.8-27b', path: '/openai/v1/chat/completions' }
-] as const)('requires a verified free key and routes image and function history to $id', async ({ id, model, path }) => {
+it('requires a verified free key and routes Gemini image input and function history', async () => {
+  const id = 'gemini', model = 'gemini-3.5-flash-lite';
   const directory = await mkdtemp(join(tmpdir(), 'grunt-free-account-'));
   const origin = defaultProviderOrigin(id);
   const grant = { base_url: origin, token: 'synthetic-free-key' };
   const replies = [
     { content: 'ready' },
-    { tool_calls: [{ ...upstreamCall, ...(id === 'gemini' ? { extra_content: { google } } : {}) }] },
+    { tool_calls: [{ ...upstreamCall, extra_content: { google } }] },
     { content: 'recorded' }
   ];
   const fetcher = vi.fn<typeof fetch>(async () => {
     const message = replies.shift()!;
     return Response.json({ model, choices: [{ message, finish_reason: message.tool_calls ? 'tool_calls' : 'stop' }] });
   });
-  const sources = new Sources([freeAccountApi(id, directory, { fetcher })], { registry: () => bundledRegistry });
+  const sources = new Sources([new GeminiApi(directory, { fetcher })], { registry: () => bundledRegistry });
   try {
     await recordDataSharingConsent(directory, [id]);
     await writeVaultEntry(id, { api_key: grant.token, origin, source: 'local' }, directory);
     expect(await sources.sources[0]!.available()).toBe(false);
     const signup = vi.fn(async (_goal: string) => grant);
     const signupUrl = bundledRegistry.adapters.find(adapter => adapter.id === id)!.signup!;
-    await setupFreeAccountApi(id, signupUrl, { directory, notify() {}, signup, fetcher });
+    await setupGemini(signupUrl, { directory, notify() {}, signup, fetcher });
     expect(signup.mock.calls[0]![0]).toContain('has no active billing or payment method');
     expect(await readFile(join(directory, `${id}-free.json`), 'utf8')).not.toContain(grant.token);
     expect(await sources.sources[0]!.available()).toBe(true);
@@ -58,13 +56,13 @@ it.each([
     const continuation = await request([first, assistant, { role: 'tool', tool_call_id: visibleCall.id, content: 'OK' }]);
     expect(continuation.status).toBe(200);
     const requests = fetcher.mock.calls.map(([url, options]) => {
-      expect(url).toBe(origin + path);
+      expect(url).toBe(origin + '/v1beta/openai/chat/completions');
       return JSON.parse(String(options?.body));
     });
     expect(requests[1]).toMatchObject({ model, messages: [first], tools });
     expect(requests[2].messages).toMatchObject([first, {
       role: 'assistant',
-      tool_calls: [{ ...upstreamCall, ...(id === 'gemini' ? { extra_content: { google } } : {}) }]
+      tool_calls: [{ ...upstreamCall, extra_content: { google } }]
     }, { role: 'tool', tool_call_id: upstreamCall.id, content: 'OK' }]);
 
     await writeVaultEntry(id, { api_key: 'other-key', origin, source: 'squire' }, directory);
