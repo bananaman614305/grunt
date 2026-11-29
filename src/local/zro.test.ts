@@ -46,6 +46,27 @@ it('routes the normal grunt alias through its pinned Zro model', async () => {
   await sources.close();
 });
 
+it('forwards images and function tools together on the pinned Zro route', async () => {
+  const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,AAA=' } };
+  const messages = [{ role: 'user', content: [image] }];
+  const tools = [{ type: 'function', function: { name: 'describe_image', parameters: { type: 'object' } } }];
+  const tool_calls = [{ id: 'call_zro', type: 'function', function: { name: 'describe_image', arguments: '{}' } }];
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json({
+    model: ZRO_DEEPSEEK, choices: [{ finish_reason: 'tool_calls', message: { tool_calls } }]
+  }));
+  const source = new Zro({ fetcher, loadGrant: async () => ({ ...grant, free_account_verified: true, verified_at: new Date().toISOString() }) });
+  const sources = new Sources([source], { registry: () => bundledRegistry });
+  try {
+    const result = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'zro', messages, tools })
+    });
+    expect(result.status).toBe(200);
+    expect(result.headers.get('x-grunt-source')).toBe('zro');
+    expect(await result.json()).toMatchObject({ choices: [{ message: { tool_calls } }] });
+    expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body))).toMatchObject({ model: ZRO_DEEPSEEK, messages, tools });
+  } finally { await sources.close(); }
+});
+
 it('requires a private Free-account verification receipt before making Zro available', async () => {
   const path = await directory(); const fetcher = vi.fn<typeof fetch>(async () => response());
   await writeFile(join(path, 'zro.json'), JSON.stringify(grant), { mode: 0o600 });

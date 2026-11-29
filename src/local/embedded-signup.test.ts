@@ -522,6 +522,39 @@ it('redacts captured secrets from embedded signup transcripts and failure reason
   });
 });
 
+it('returns a staged free-account key from the broker without writing it to the vault', async () => {
+  const apiKey = 'synthetic-free-account-key';
+  const url = 'https://console.groq.com/keys';
+  const { signupRuntime } = createRealSessionRuntime({
+    onDrive: async (args, context, deps) => {
+      const obs = await deps.startSession({ serviceUrl: args.url! });
+      await context.persistCredentials!({
+        url, credentials: { api_key: apiKey }, sources: []
+      } as Parameters<NonNullable<typeof context.persistCredentials>>[0]);
+      return {
+        status: 'complete', session_id: obs.session_id, done: 'captured', remaining: '',
+        steps: 2, seconds: 1, jev_calls: 1, trajectory: [],
+        observation: { session_id: obs.session_id, url, safe_table: [] }
+      };
+    }
+  });
+  const ensureSession = vi.fn(async () => ({
+    status: 'already_connected' as const,
+    session: embeddedSession,
+    providers: ['google' as const],
+    browserLocation: { kind: 'none' as const }
+  }));
+  const squire = new BrowserSquire({ directory, embeddedRuntime: { ensureSession, signupRuntime } });
+  try {
+    await squire.connect();
+    await expect(squire.captureFreeAccountKey('groq', url, 'Verify Free and capture the key')).resolves.toMatchObject({
+      base_url: 'https://api.groq.com', token: apiKey
+    });
+    expect(await readVaultEntry('groq', directory)).toBeUndefined();
+    expect((await squire.credentials.list()).some(entry => entry.service === 'groq')).toBe(false);
+  } finally { await squire.close(); }
+});
+
 it('captures OpenCode API keys in-process without Squire cloud vault and clears in-memory secrets on close', async () => {
   const opencodeSecret = 'sk-opencode-embedded-secret-445566';
   const { signupRuntime } = createRealSessionRuntime({

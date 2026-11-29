@@ -24,7 +24,9 @@ export const FREE_API_PROVIDERS = {
   goedel: { model: 'deepseek/deepseek-v4.1-flash', prefix: '/v1' },
   numes: { model: 'z-ai/glm-5.3-flash:free', prefix: '/api/v1' },
   // The Cloudflare source supplies a base that already names the account.
-  cloudflare: { model: '@cf/google/gemma-4-26b-a4b-it', prefix: '/v1' }
+  cloudflare: { model: '@cf/google/gemma-4-26b-a4b-it', prefix: '/v1' },
+  gemini: { model: 'gemini-3.5-flash-lite', prefix: '/v1beta/openai' },
+  groq: { model: 'qwen/qwen3.8-27b', prefix: '/openai/v1' }
 } as const;
 export type FreeApiProvider = keyof typeof FREE_API_PROVIDERS;
 export interface FreeApiGrant { base_url: string; token: string }

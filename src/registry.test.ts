@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, disabledAdapters, imageAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, disabledAdapters, imageAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, validateRegistry } from './registry.js';
 import type { Adapter } from './registry.js';
 import { PROMOTIONAL_PROVIDERS } from './local/promotional-api.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
@@ -118,23 +118,26 @@ it('ignores unknown adapter code and starts a route pass after every sync, chang
   expect(sync.enabled.map(adapter => adapter.id)).toEqual(['opencode']);
   await sync.sync(); expect(sync.enabled.map(adapter => adapter.id)).toEqual(['kilo']);
 });
-it('keeps site/registry.json (v1), site/v2/registry.json, site/v3/registry.json and site/v4/registry.json synced byte-for-byte with registry/adapters.json', async () => {
-  const [adaptersBytes, siteV1Bytes, siteV2Bytes, siteV3Bytes, siteV4Bytes] = await Promise.all([
+it('keeps the five published feeds synced byte-for-byte with registry/adapters.json', async () => {
+  const [adaptersBytes, siteV1Bytes, siteV2Bytes, siteV3Bytes, siteV4Bytes, siteV5Bytes] = await Promise.all([
     readFile(new URL('../registry/adapters.json', import.meta.url)),
     readFile(new URL('../site/registry.json', import.meta.url)),
     readFile(new URL('../site/v2/registry.json', import.meta.url)),
     readFile(new URL('../site/v3/registry.json', import.meta.url)),
     readFile(new URL('../site/v4/registry.json', import.meta.url)),
+    readFile(new URL('../site/v5/registry.json', import.meta.url)),
   ]);
   const source = JSON.parse(adaptersBytes.toString('utf8'));
   const publishedV1 = publishedV1Registry(source);
   const publishedV2 = publishedV2Registry(source);
   const publishedV3 = publishedV3Registry(source);
-  const publishedV4 = publishedRegistry(source);
+  const publishedV4 = publishedV4Registry(source);
+  const publishedV5 = publishedRegistry(source);
   expect(siteV1Bytes.equals(Buffer.from(`${JSON.stringify(publishedV1, null, 2)}\n`))).toBe(true);
   expect(siteV2Bytes.equals(Buffer.from(`${JSON.stringify(publishedV2, null, 2)}\n`))).toBe(true);
   expect(siteV3Bytes.equals(Buffer.from(`${JSON.stringify(publishedV3, null, 2)}\n`))).toBe(true);
   expect(siteV4Bytes.equals(Buffer.from(`${JSON.stringify(publishedV4, null, 2)}\n`))).toBe(true);
+  expect(siteV5Bytes.equals(Buffer.from(`${JSON.stringify(publishedV5, null, 2)}\n`))).toBe(true);
   expect(publishedV1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
   expect(validateRegistry(publishedV1)).toEqual(publishedV1);
   expect(publishedV2.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
@@ -147,7 +150,7 @@ it('reaches the raw GitHub fallback if the primary static registry fails', async
   const sync = new RegistrySync({ directory: await directory(), fetcher });
   await sync.sync();
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
-    'https://grunt.run/v4/registry.json',
+    'https://grunt.run/v5/registry.json',
     'https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json'
   ]);
   expect(sync.current).toEqual(bundledRegistry);
@@ -255,7 +258,7 @@ it('keeps no active bundled promotional adapter past its configured expiry', () 
 
 it('allows image modality for shipped adapters that explicitly support image input while locking text-only ones', () => {
   const beam = bundledRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')!;
-  const image = ['kilo', 'tokenharbor', 'runcrate', 'cloudflare'];
+  const image = ['kilo', 'zro', 'tokenharbor', 'runcrate', 'cloudflare', 'gemini', 'groq'];
   expect([...imageAdapters].sort()).toEqual([...image].sort());
   for (const id of image) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id)!;
@@ -271,19 +274,23 @@ it('allows image modality for shipped adapters that explicitly support image inp
 
 it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 feeds that usegrunt <= 0.10.25 validates', () => {
   const imageIds = (registry: { adapters: Adapter[] }) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
-  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'kilo', 'runcrate', 'tokenharbor']);
+  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'gemini', 'groq', 'kilo', 'runcrate', 'tokenharbor', 'zro']);
   for (const legacy of [publishedV2Registry(bundledRegistry), publishedV1Registry(bundledRegistry)]) {
     expect(imageIds(legacy)).toEqual(['kilo']);
-    expect(legacy.adapters.some(adapter => adapter.id === 'cloudflare')).toBe(false);
+    const unknownBuiltins = ['cloudflare', 'gemini', 'groq'];
+    expect(legacy.adapters.some(adapter => unknownBuiltins.includes(adapter.id))).toBe(false);
     expect(legacy.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['tokenharbor', 'runcrate']));
-    // Same validation 0.10.25 ran: only Kilo may list image, and Cloudflare is an unknown builtin.
-    imageAdapters.clear(); imageAdapters.add('kilo'); knownAdapters.delete('cloudflare');
+    // 0.10.25 allowed images only for Kilo and rejected unknown built-ins.
+    const priorImageAdapters = [...imageAdapters];
+    imageAdapters.clear(); imageAdapters.add('kilo');
+    for (const id of unknownBuiltins) knownAdapters.delete(id);
     try {
       expect(validateRegistry(legacy)).toEqual(legacy);
       expect(() => validateRegistry(publishedRegistry(bundledRegistry))).toThrow('Invalid adapter registry');
     } finally {
-      for (const id of ['tokenharbor', 'runcrate', 'cloudflare']) imageAdapters.add(id);
-      knownAdapters.add('cloudflare');
+      imageAdapters.clear();
+      for (const id of priorImageAdapters) imageAdapters.add(id);
+      for (const id of unknownBuiltins) knownAdapters.add(id);
     }
   }
 });

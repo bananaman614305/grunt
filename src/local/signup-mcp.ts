@@ -262,6 +262,7 @@ export async function persistCapturedCredential(input: {
   directory?: string;
   registry?: Registry;
   fallbackUrl?: string;
+  stageInMemory?: boolean;
   storeInMemory?: (grant: InMemoryCapturedGrant) => void;
 }): Promise<PersistedCaptureSummary | undefined> {
   if (input.credential.kind !== 'api_key') return undefined;
@@ -276,6 +277,11 @@ export async function persistCapturedCredential(input: {
 
   if (vaultProvider) {
     const origin = validateDirectOrigin(vaultProvider, defaultProviderOrigin(vaultProvider));
+    if (input.stageInMemory) {
+      if (!input.storeInMemory) throw new Error('Free account key capture requires an in-process signup');
+      input.storeInMemory({ provider: vaultProvider, base_url: origin, token: secret, label: 'grunt', allowed_hosts: [new URL(origin).hostname] });
+      return { provider: vaultProvider, origin, storedInVault: false };
+    }
     await writeVaultEntry(vaultProvider, { api_key: secret, origin, source: 'squire' }, directory);
     return { provider: vaultProvider, origin, storedInVault: true };
   }
@@ -446,6 +452,7 @@ export async function openEmbeddedSignupSession(
     session?: SignupSession;
     registry?: Registry;
     signal?: AbortSignal;
+    stageInMemory?: boolean;
     storeInMemory?: (grant: InMemoryCapturedGrant) => void;
     onCaptured?: (summary: PersistedCaptureSummary) => void;
     onProgress?: (message: string, data?: Record<string, unknown>) => Promise<void> | void;
@@ -484,6 +491,7 @@ export async function openEmbeddedSignupSession(
             directory,
             ...(options.registry ? { registry: options.registry } : {}),
             ...(options.url ? { fallbackUrl: options.url } : {}),
+            ...(options.stageInMemory ? { stageInMemory: true } : {}),
             ...(options.storeInMemory ? { storeInMemory: options.storeInMemory } : {})
           });
           if (summary) options.onCaptured?.(summary);

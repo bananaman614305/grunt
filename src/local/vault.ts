@@ -39,6 +39,7 @@ export const PROVIDER_DIRECT_ORIGINS = {
   millionseek: ['https://100milionseek.top'],
   ifm: ['https://api.ifm.ai'],
   cloudflare: ['https://api.cloudflare.com'],
+  gemini: ['https://generativelanguage.googleapis.com'],
   groq: ['https://api.groq.com'],
   cerebras: ['https://api.cerebras.ai']
 } as const satisfies Record<string, readonly string[]>;

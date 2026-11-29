@@ -24,6 +24,14 @@ export const NUMES_DEEPSEEK_FLASH_CONSENT = 'numes-deepseek-flash';
 // Keep these provider-specific. An unknown policy must not inherit consent to
 // another provider merely because both offer free inference.
 export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
+  provider: 'gemini', name: 'Google Gemini 3.5 Flash-Lite', version: '2026-11-29',
+  disclosure: 'Prompts, images, responses and tool context go to the Gemini Developer API. Google uses Free Tier content to improve its products, and human reviewers may read and annotate it. Do not submit sensitive or confidential information.',
+  url: 'https://aistudio.google.com/docs/terms', approval: 'explicit'
+}, {
+  provider: 'groq', name: 'GroqCloud Qwen 3.8 27B', version: '2026-11-29',
+  disclosure: 'Prompts, images, responses and tool context go to GroqCloud. Groq says inference content is not retained by default but may be retained for up to 30 days for infrastructure reliability and abuse monitoring unless Zero Data Retention is enabled.',
+  url: 'https://console.groq.com/docs/your-data'
+}, {
   provider: 'millionseek', name: '100milionseek DeepSeek V4.1 Flash', version: '2026-11-20',
   disclosure: 'The relay says prompts and replies are not stored, logged, trained on or sold. An unnamed model provider receives prompts without email or account ID; that provider’s retention and training practices remain unverified. Account and quota metadata are retained separately.',
   url: 'https://100milionseek.top/privacy'

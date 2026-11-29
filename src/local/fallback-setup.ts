@@ -12,6 +12,7 @@ import { DATA_SHARING_POLICIES, readDataSharingConsent, registryDataSharingPolic
 import type { Source } from './source.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { setupFailureReason } from './setup-failure.js';
+import { isFreeAccountApiProvider } from './free-account-api.js';
 
 export type Signup = Pick<BrowserSquire, 'signup' | 'credentials'>;
 export async function verifyOpenCode(source: Source = new OpenCode(), signal = AbortSignal.timeout(120000)) {
@@ -351,14 +352,14 @@ export async function setupFallbacks(options: {
             return;
           }
           const declarative = currentRegistry.adapters.find(adapter => adapter.id === id);
-          const task = tasks[id] ?? (isDeclarativeAdapter(declarative) || isDeclarativeAppAdapter(declarative) ? async () => { try {
+          const task = tasks[id] ?? (isDeclarativeAdapter(declarative) || isDeclarativeAppAdapter(declarative) || isFreeAccountApiProvider(id) ? async () => { try {
             await (options.setupProvider ?? setup)(options.notify, [id], { squire: squire as SetupSquire, directory: options.directory,
               connect, background: reuseOnly, dataSharingApproved: approved,
               ...(options.registry ? { registry: options.registry } : {}),
               ...(options.signal ? { signal: options.signal } : {}) });
           } catch (error) {
             failedSetup(id, error);
-            options.notify(`${id}: declarative free setup pending; other routes remain available.`);
+            options.notify(`${id}: ${isFreeAccountApiProvider(id) ? '' : 'declarative '}free setup pending; other routes remain available.`);
           } } : undefined);
           if (!task) throw new Error('Unsupported vetted adapter');
           await task();
