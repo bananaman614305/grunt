@@ -2,7 +2,12 @@
 
 ## [Unreleased]
 
-- Shorten the error shown when no route can serve a function-tools request to its first sentence.
+## 0.10.30 — 2026-11-29
+
+- Migrate the remaining compatible providers (`zro`, `tokenharbor`, `runcrate`, `cloudflare`, `fikra`, `reflection-beam`) onto registry-driven generalized adapters, and drive native browser auth for `mistral-vibe`, `livekit`, `perch`, `nous`, and `freepi` from the bundled registry (#304).
+- Shorten the error shown when no route can serve a function-tools request to its first sentence (#303).
+- Migrate six vetted providers (`kenari`, `goedel`, `aperture-ai`, `openference`, `darus`, `millionseek`) onto declarative adapters (#302).
+- Record the upstream model (`X-Grunt-Model` header, `model` on `request.finish` diagnostics events, and `upstreamModel` in `/v1/observe`) alongside the provider (`X-Grunt-Source`) on Grunt inference responses (#301).
 
 ## 0.10.29 — 2026-11-29
 
