@@ -3,9 +3,9 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DECLARATIVE_APP_INSTALL } from '../registry.js';
+import { DECLARATIVE_APP_INSTALL, bundledRegistry, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
-import { detectSandboxBackend } from './app-sandbox.js';
+import { cleanAppSandbox, detectSandboxBackend } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
 import { canReplay, Sources } from './source.js';
@@ -711,5 +711,108 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     expect(signup).toHaveBeenCalledTimes(1);
     expect(cancelSignup).toHaveBeenCalledWith('seed-app');
     expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(false);
+  });
+
+  it('Reproduction omi-squire-unavailable: recovers from Omi 2-device backoff with force, verifies available(), and runs omi logout on clean', async () => {
+    const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
+    expect(isDeclarativeAppAdapter(omi)).toBe(true);
+    if (!isDeclarativeAppAdapter(omi)) return;
+    expect(omi.declarativeApp.auth.type).toBe('device-code');
+    if (omi.declarativeApp.auth.type === 'device-code') {
+      expect(omi.declarativeApp.auth.logoutArgs).toEqual(['logout']);
+    }
+    expect(omi.hints).toContain('Reject');
+    expect(omi.hints).toContain('cli.builditomi.com/account');
+    expect(omi.hints).toContain('Sign out');
+
+    const backend = await detectSandboxBackend();
+    if (!backend || backend.kind !== 'bwrap') return;
+
+    const configDir = await makeTemp('grunt-dapp-omi-repro-');
+    const cliScript = [
+      '#!/usr/bin/env node',
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const credDir = path.join(process.env.HOME, ".omi");',
+      'const credPath = path.join(credDir, "credentials.json");',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "login") {',
+      '  console.log("Open https://cli.builditomi.com/device");',
+      '  console.log("  ABCD-1234  ");',
+      '  setTimeout(() => {',
+      '    fs.mkdirSync(credDir, { recursive: true, mode: 0o700 });',
+      '    fs.writeFileSync(credPath, JSON.stringify({ email: "user@example.com" }));',
+      '    process.exit(0);',
+      '  }, 100);',
+      '} else if (args[0] === "whoami") {',
+      '  if (!fs.existsSync(credPath)) process.exit(1);',
+      '  console.log("user@example.com");',
+      '} else if (args[0] === "logout") {',
+      '  fs.rmSync(credPath, { force: true });',
+      '  console.log("Signed out");',
+      '} else if (args[0] === "-p") {',
+      '  if (!fs.existsSync(credPath)) { console.error("not signed in"); process.exit(1); }',
+      '  const input = fs.readFileSync(0, "utf8").trim();',
+      '  console.log(JSON.stringify({ ok: true, result: "omi:" + input, sessionId: "omi-s1" }));',
+      '}'
+    ].join('\n') + '\n';
+    const archiveBytes = await packCliTarGz('omi-sim', cliScript);
+    const adapter: DeclarativeAppAdapter = {
+      ...omi,
+      id: 'omi-repro',
+      declarativeApp: {
+        ...omi.declarativeApp,
+        installer: {
+          type: 'archive',
+          urls: { 'linux-x64': 'https://releases.omi.example/omi-sim.tar.gz', 'linux-arm64': 'https://releases.omi.example/omi-sim.tar.gz' },
+          bin: 'omi-sim'
+        }
+      }
+    };
+    await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+
+    // Simulate the squire 2-device-cap timeout: source stays unavailable and backed off.
+    await expect(setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => { throw new Error('Your plan allows 2 signed-in devices'); } },
+      notify: () => {},
+      background: false,
+      backend,
+      fetcher: async () => new Response(archiveBytes, { status: 200 })
+    })).rejects.toThrow(/2 signed-in devices/);
+
+    const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
+    expect(await source.available()).toBe(false);
+    expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(true);
+
+    // Retrying with force: true bypasses backoff, completes login, and makes the source available.
+    let seenGoal = '';
+    await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: {
+        signup: async (_svc, _url, goal) => { seenGoal = goal; }
+      },
+      notify: () => {},
+      background: false,
+      force: true,
+      backend,
+      fetcher: async () => new Response(archiveBytes, { status: 200 })
+    });
+    expect(seenGoal).toContain('cli.builditomi.com/account');
+    expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(false);
+    expect(await source.available()).toBe(true);
+
+    const reply = await source.complete({
+      model: adapter.id,
+      cwd: configDir,
+      messages: [{ role: 'user', content: 'ping' }],
+      tools: [],
+      stream: false
+    }, AbortSignal.timeout(15000));
+    expect(reply.text).toBe('omi:ping');
+    await source.close();
+
+    // Teardown runs omi logout before deleting the sandbox directory.
+    expect(await cleanAppSandbox(adapter.id, configDir, { adapter, backend })).toBe(true);
   });
 });
