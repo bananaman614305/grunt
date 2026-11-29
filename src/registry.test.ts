@@ -472,7 +472,7 @@ it.each([
   expect(adapterErrors({ ...validDeclarativeApp, ...patch }).length).toBeGreaterThan(0);
 });
 
-it('leaves ended offers out of the published registry and the packaged copy', async () => {
+it('leaves ended offers out of all feeds and the packaged copy while preserving retirement', async () => {
   const now = Date.parse('2026-11-28T12:00:00Z');
   const ends: Record<string, string> = { zro: '2026-11-27', tokenharbor: '2026-11-28' };
   const registry = { ...structuredClone(bundledRegistry), adapters: bundledRegistry.adapters.map(adapter =>
@@ -482,7 +482,15 @@ it('leaves ended offers out of the published registry and the packaged copy', as
   expect(published.adapters.map(adapter => adapter.id)).not.toContain('zro');
   // An offer is still published through its last day.
   expect(published.adapters.map(adapter => adapter.id)).toContain('tokenharbor');
-  expect(published.adapters).toHaveLength(registry.adapters.length - 1);
+  expect(published.retired).toEqual(expect.arrayContaining(['fikra', 'nous', 'zro']));
+  expect(published.adapters).toHaveLength(registry.adapters.length - published.retired!.length);
+  expect(Date.parse(published.published)).toBeGreaterThan(Date.parse(registry.published));
+  expect(publishedRegistry(registry, now + 1000)).toEqual(published);
+  const next = publishedRegistry(registry, now + 24 * 60 * 60 * 1000);
+  expect(Date.parse(next.published)).toBeGreaterThan(Date.parse(published.published));
+  for (const project of [publishedV1Registry, publishedV2Registry]) {
+    expect(validateRegistry(project(registry, now)).retired).toEqual(published.retired);
+  }
   // The site workflow publishes registry.json through the same filter.
   const path = await directory();
   await writeFile(join(path, 'in.json'), JSON.stringify({

@@ -246,6 +246,7 @@ export interface Source {
   slowUpstream?: SlowUpstreamPolicy | undefined;
   availabilityTimeoutMs?: number | undefined;
   available(signal?: AbortSignal): Promise<boolean>;
+  accountRefused?(): boolean;
   acceptsRequest?(request: ModelRequest): boolean;
   quotaWindow?(): QuotaWindow | undefined;
   quotaObserved?(): ObservedQuota | undefined;
@@ -409,6 +410,7 @@ export class Sources {
   }
   openRoute(id: string) { return this.observation.observedAvailable(id) !== false && this.dispatchEligible(id); }
   needsSignup(id: string) {
+    if (this.sources.find(source => source.id === id)?.accountRefused?.()) return false;
     if (!this.observation.needsSignup(id)) return false;
     const cooldown = this.registeredRouter?.cooldown(id, false);
     if (cooldown && cooldown.until > (this.routing?.now ?? Date.now)()) {
@@ -519,6 +521,7 @@ export class Sources {
       }
     };
     const eligible = (): MaintenanceResult | undefined => {
+      if (source.accountRefused?.()) return { outcome: 'deferred', code: 'refused' };
       if (this.disabledModels.has(id) || this.router && !this.router.listed(id)) return { outcome: 'deferred', code: 'not_installed' };
       if (this.pending.has(id) || this.verifying.has(id)) return { outcome: 'deferred', code: 'foreground' };
       const snapshot = this.status(), state = snapshot.sources.find(source => source.id === id)!;
@@ -696,6 +699,10 @@ export class Sources {
     if (this.disabledModels.has(request.model)) {
       this.observeRoute(request.model, 'disabled', true);
       throw new SourceError('refused', `${request.model} routing is disabled`);
+    }
+    if (this.registeredRouter?.offerRetired(request.model)) {
+      this.observeRoute(request.model, 'retired', true);
+      throw new SourceError('refused', `${request.model}: free offer is retired`);
     }
     if (this.pending.has(request.model)) {
       if (!this.verifying.has(request.model)) {

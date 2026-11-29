@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-11-29T03:00:00.000Z",
+  "published": "2026-11-29T03:00:00.002Z",
   "adapters": [
     {
       "id": "opencode",
@@ -45,7 +45,7 @@
       "id": "tokenharbor",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -58,7 +58,7 @@
       "id": "runcrate",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -70,7 +70,7 @@
       "id": "mistral-vibe",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -83,7 +83,7 @@
       "id": "livekit",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -96,7 +96,7 @@
       "id": "pollinations",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -109,7 +109,7 @@
       "id": "beatapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -122,7 +122,7 @@
       "id": "perch",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -132,24 +132,10 @@
       "hints": "On chat.perchai.app (the sign-in page if you are signed out) press 'Continue with Google' and choose the Squire-connected Google account. On the Google 'Sign in to Perch AI' screen press 'Continue'. The account opens on chat.perchai.app already on Starter (free); the sidebar shows 'Starter' and the home text is 'Your first message or file starts your account on Starter (free).' There is no name field, terms checkbox, phone step or card. Leave the optional 'How'd you find Perch?' survey unused, or dismiss it with '×'. Dismiss any 'Unlimited DeepSeek' paid banner; never buy a pass.\n\nStarter includes the 'Starter Data Program' (deidentified training data, on by default). The home page says to opt out in Settings → Privacy. Press 'Open account settings', then 'Privacy', and turn the program off if a toggle is shown. On this walk Privacy showed 'Your plan is protected' with no visible toggle.\n\nAccount shows plan Starter and allowance '20,000 PT / month (up to $20 API usage)'. Stay on Starter. In 'Billing', never press 'Get Pro', 'Get Ultra', 'Get 30 days for $69.99', 'Pro pass', 'Ultra pass', 'ADD $5 · 5,000 PT' or 'ADD $20 · 20,000 PT', and leave the paid-plan Terms checkbox unchecked. There is no API Keys page and no public API key. 'Terminal' shows only 'npm install -g perchai-cli' and 'Desktop download'; the home page also links 'get the Desktop app'. Auth is the Google or GitHub session, not a key. In the chat model picker leave 'Standard' selected; never pick 'Pro' (Upgrade) or a DeepSeek 'Pass'."
     },
     {
-      "id": "nous",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.008695652173913044,
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:nous",
-      "signup": "https://portal.nousresearch.com/login",
-      "model": "qwen/qwen4-max:free",
-      "hints": "On portal.nousresearch.com/login type the Squire email in 'Email' and press 'Continue with email'. There is no separate signup page and no password. On the next page type the 6-digit code into 'Enter the 6-digit code' (from no-reply@auth-mail.nousresearch.com, subject 'Sign up for Nous Research', valid 10 minutes). If it does not arrive, press 'Resend code (30s)' and read the inbox again. The page text says 'By logging in I agree to the Terms & Privacy Policy'; there is no terms checkbox, name, phone or onboarding. The account lands on /orgs/.../billing at $0.00. Leave the optional 'Use your ChatGPT plan' banner unused. On API Keys the page says 'You need available funds to create or use API keys'. The Free Hermes plan is free models only; API keys always bill credits (Stripe top-up, minimum +$10). The free tier does not give a usable API key. Stop here. Never press a top-up or billing control, never add a card, and never buy credits. The shipped model id qwen/qwen4-max:free is paid. Current free model ids on /models are meituan/longcat-2.5:free, stepfun/step-3.7-flash:free, tencent/hy4-flash:free and upstage/solar-mini4:free.",
-      "status": "inactive"
-    },
-    {
       "id": "kenari",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -162,7 +148,7 @@
       "id": "numes",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -174,7 +160,7 @@
       "id": "goedel",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -184,24 +170,10 @@
       "hints": "On /keys type grunt in 'Key name', keep 'Free · prompts kept' selected, check the 'I agree to the Terms' checkbox, press 'Create key'. The new key (prefix sk-gm-free-) is shown with 'Copy key': press 'Copy key' so it is stored, then finish."
     },
     {
-      "id": "fikra",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.008695652173913044,
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:fikra",
-      "signup": "https://fikraapi.co.ke/account/signup",
-      "model": "deepseek-v4-1-flash-economy-free",
-      "status": "inactive",
-      "hints": "On /account/signup type the Squire email in the email field and a new password in the password field, choose 'Google Search' in the 'Select an option' list, press 'Create Account with $0.50 free-model credit', then complete the emailed verification and create one key named grunt; press its copy button so it is stored."
-    },
-    {
       "id": "openference",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -213,7 +185,7 @@
       "id": "darus",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -226,7 +198,7 @@
       "id": "aperture-ai",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -239,7 +211,7 @@
       "id": "reflection-beam",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -250,7 +222,7 @@
       "id": "millionseek",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -263,7 +235,7 @@
       "id": "freepi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -276,7 +248,7 @@
       "id": "omi",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -343,7 +315,7 @@
       "id": "exaone",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -368,7 +340,7 @@
       "id": "inferall",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -393,7 +365,7 @@
       "id": "anyapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -418,7 +390,7 @@
       "id": "orcarouter",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008695652173913044,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -482,5 +454,9 @@
       "hints": "On /login ('Welcome back') press 'Continue with Google' and choose the Squire-connected Google account. If that is not possible, press 'New here? Create an account' and use the Squire email, grunt as the name and a new password. The free plan is automatic: 50 credits every 30 days, no card. Install the Linux CLI from https://alysisai.com/ and sign in with that account. Never choose the Beta or Alpha plans, open checkout or add a card.",
       "notes": "Coding agent (desktop app + Linux CLI) by Alysis AI. Free plan: 50 credits per 30 days (up to $0.50 of usage), 4 hosted models, no card. Create-account form fields beyond 'Your name' were not seen."
     }
+  ],
+  "retired": [
+    "nous",
+    "fikra"
   ]
 }

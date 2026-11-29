@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { bundledRegistry, localOptInAdapters } from '../registry.js';
+import { bundledRegistry, localOptInAdapters, publishedRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { configure } from './main.js';
 import { recordDataSharingConsent, requiresDataSharing } from './data-sharing.js';
@@ -107,6 +107,17 @@ it('does not route a scout-retired (expiring or inactive) adapter', async () => 
   const sources = new Sources([a, b], { registry: () => listed, random: () => 0 });
   await expect(sources.complete(ask('hello'), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'kilo done' });
   expect(a.complete).not.toHaveBeenCalled();
+});
+
+it('refuses an explicit model whose ended offer was removed from the feed', async () => {
+  const listed = publishedRegistry(bundledRegistry);
+  const fallback = source('kilo');
+  const sources = new Sources([fallback], { registry: () => listed });
+  try {
+    await expect(sources.complete({ ...ask('hello'), model: 'nous' }, AbortSignal.timeout(1000)))
+      .rejects.toThrow('free offer is retired');
+    expect(fallback.complete).not.toHaveBeenCalled();
+  } finally { await sources.close(); }
 });
 
 function pass(ids: string[], opened: number, succeeds: (id: string) => boolean) {

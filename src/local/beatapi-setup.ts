@@ -4,7 +4,7 @@ import type { BeatAPIGrant } from './beatapi.js';
 import { resolveSquireGrant } from './provider-grant.js';
 import type { SquireGrantSource } from './provider-grant.js';
 import { readVaultGrant, writeVaultEntry } from './vault.js';
-import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { assertProviderNotRefused, isAccountRefusal, isAccountRefusalText, recordProviderRefusal } from './provider-refusal.js';
 export const BEATAPI_STORE = { service: 'beatapi', label: 'grunt', api_hosts: [new URL(BEATAPI_ORIGIN).hostname], auth_shape: 'bearer' };
 interface Credential { service: string | null; reference: string; field_names: string[]; auth_strategy?: string | null; label?: string; allowed_hosts?: string[] }
 export interface BeatAPISetupSquire extends SquireGrantSource {
@@ -61,7 +61,10 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<void> 
       // The authenticated catalog reports effective access for the already
       // verified key. A receipt migration does not renew its billing checks.
       // The account check above passed, so a catalog refusal limits this key, not the account.
-      const upgradable = await verifyBeatAPIModelAccess(verifiedLegacy, guards).catch(() => { throw failure(); });
+      const upgradable = await verifyBeatAPIModelAccess(verifiedLegacy, guards).catch(error => {
+        if (error instanceof Error && isAccountRefusalText(error.message)) throw error;
+        throw failure();
+      });
       if (upgradable) {
         signal.throwIfAborted();
         const upgraded: BeatAPIGrant = { ...verifiedLegacy, version: 2, models: BEATAPI_MODELS };

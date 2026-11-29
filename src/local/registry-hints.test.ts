@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { BrowserSquire, setupProviders, squireStore } from './setup.js';
-import { bundledRegistry, validateRegistry } from '../registry.js';
+import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 
 afterEach(() => { vi.restoreAllMocks(); });
@@ -79,7 +79,7 @@ it('drops the hints at runtime rather than exceed the 4000-character drive goal'
 });
 
 it('keeps every shipped hinted drive goal within the limit', async () => {
-  for (const entry of bundledRegistry.adapters.filter(a => a.hints)) {
+  for (const entry of publishedRegistry(bundledRegistry).adapters.filter(a => a.hints)) {
     const [first] = await driveCalls(entry.id, entry.signup ?? `https://${entry.id}.test/`);
     expect(String(first!.goal).length).toBeLessThanOrEqual(4000);
     expect(String(first!.goal)).toContain('Provider hints');
@@ -161,7 +161,6 @@ it.each([
   ['beatapi', 'grunt', 'api.beatapi.io'],
   ['kenari', 'Grunt Free', 'kenari.id'],
   ['goedel', 'Grunt Free', 'api.goedelmachines.com'],
-  ['fikra', 'Grunt Free', 'api.fikraapi.co.ke'],
   ['openference', 'Grunt Free', 'api.openference.com'],
   ['darus', 'Grunt Free', 'gateway.darusalfatah.id'],
   ['aperture-ai', 'Grunt Free', 'www.aperture-ai.run'],

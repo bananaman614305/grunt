@@ -141,7 +141,7 @@ export type DeclarativeAppAdapter = Adapter & {
 // A provider listed in the registry before Grunt ships an adapter for it. Every
 // client ignores this list; the provider scout ships adapters from it.
 export interface Candidate { id: string; signup: string; hints: string; name?: string; models?: string[]; docs?: string; notes?: string }
-export interface Registry { version: 1; published: string; adapters: Adapter[]; candidates?: Candidate[] }
+export interface Registry { version: 1; published: string; adapters: Adapter[]; candidates?: Candidate[]; retired?: string[] }
 export interface RegistryError { field: string; rule: string }
 // The schema constants below are shared by the validator and the published agent instructions.
 export const ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
@@ -573,7 +573,8 @@ export function validateRegistry(value: unknown): Registry {
   const fail = () => { throw new Error('Invalid adapter registry'); };
   const registry = record(value);
   if (!registry || registry.version !== 1 || typeof registry.published !== 'string' || !PUBLISHED_PATTERN.test(registry.published) || !Number.isFinite(Date.parse(registry.published))
-    || !Array.isArray(registry.adapters) || !registry.adapters.length || registry.adapters.length > ADAPTERS_MAX) return fail();
+    || !Array.isArray(registry.adapters) || registry.adapters.length > ADAPTERS_MAX
+    || (!registry.adapters.length && !Array.isArray(registry.retired))) return fail();
   const ids = new Set<string>();
   const weights = { stable: 0, experimental: 0 };
   for (const item of registry.adapters as unknown[]) {
@@ -582,6 +583,13 @@ export function validateRegistry(value: unknown): Registry {
     if (ids.has(a.id)) return fail();
     ids.add(a.id);
     weights[a.tier] += a.weight;
+  }
+  if ('retired' in registry) {
+    if (!Array.isArray(registry.retired) || !registry.retired.length || registry.retired.length > ADAPTERS_MAX) return fail();
+    for (const id of registry.retired) {
+      if (typeof id !== 'string' || !ID_PATTERN.test(id) || ids.has(id)) return fail();
+      ids.add(id);
+    }
   }
   if (weights.stable && weights.experimental && (Math.abs(weights.stable - TIER_TOTALS.stable) > 1e-9 || Math.abs(weights.experimental - TIER_TOTALS.experimental) > 1e-9)) return fail();
   if ('candidates' in registry) {
@@ -608,9 +616,24 @@ function projectPublishedRegistry(registry: Registry, keep: (adapter: Adapter) =
   }
   return { ...structuredClone(registry), adapters: kept };
 }
-const ended = (adapter: Adapter, now: number) => adapter.expires !== undefined && now >= Date.parse(adapter.expires) + 24 * 60 * 60 * 1000;
+const expiry = ({ expires }: Pick<Adapter, 'expires'>) => expires === undefined ? Infinity : Date.parse(expires) + 24 * 60 * 60 * 1000;
+const ended = (adapter: Pick<Adapter, 'status' | 'expires'>, now: number) => adapter.status === 'inactive' || now >= expiry(adapter);
+export function scoutRetired(adapter: Pick<Adapter, 'status' | 'expires'>, now = Date.now()): boolean {
+  return adapter.status === 'expiring' || ended(adapter, now);
+}
+export function isRegistryRetired(registry: Registry, id: string, now = Date.now()): boolean {
+  const adapter = registry.adapters.find(entry => entry.id === id);
+  return adapter ? scoutRetired(adapter, now) : registry.retired?.includes(id) ?? false;
+}
 export function publishedRegistry(registry: Registry, now = Date.now()): Registry {
-  return projectPublishedRegistry(registry, adapter => !ended(adapter, now));
+  const removed = registry.adapters.filter(adapter => ended(adapter, now));
+  const published = projectPublishedRegistry(registry, adapter => !ended(adapter, now));
+  if (!removed.length) return published;
+  // Daemons reject differing content at the same publication timestamp.
+  // Advance deterministically whenever another offer ends.
+  const deadline = Math.max(Date.parse(registry.published),
+    ...removed.filter(adapter => adapter.status !== 'inactive').map(expiry));
+  return { ...published, published: new Date(deadline + removed.length).toISOString(), retired: [...(registry.retired ?? []), ...removed.map(adapter => adapter.id)] };
 }
 function legacyModalities(registry: Registry): Registry {
   return { ...registry, adapters: registry.adapters.map(adapter => legacyImageAdapters.has(adapter.id) || !adapter.modalities.includes('image')
@@ -618,12 +641,12 @@ function legacyModalities(registry: Registry): Registry {
 }
 // Legacy v2 projection for daemons 0.10.22 to 0.10.25.
 export function publishedV2Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyModalities(projectPublishedRegistry(registry, adapter => !ended(adapter, now) && !postLegacyAdapters.has(adapter.id)));
+  return legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now), adapter => !postLegacyAdapters.has(adapter.id)));
 }
 // Legacy v1 projection for daemons <= 0.10.21 that also reject `declarative:app`.
 export function publishedV1Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyModalities(projectPublishedRegistry(registry, adapter => !ended(adapter, now)
-    && !postLegacyAdapters.has(adapter.id) && adapter.install !== DECLARATIVE_APP_INSTALL));
+  return legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
+    adapter => !postLegacyAdapters.has(adapter.id) && adapter.install !== DECLARATIVE_APP_INSTALL));
 }
 const packaged = new URL('./registry/adapters.json', import.meta.url);
 export const bundledRegistry = validateRegistry(JSON.parse(readFileSync(existsSync(packaged) ? packaged : new URL('../registry/adapters.json', import.meta.url), 'utf8')));
