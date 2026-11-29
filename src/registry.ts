@@ -174,7 +174,11 @@ export const knownAdapters = new Set(Object.keys(installers));
 // Shipped adapters with kind "model"; the other shipped adapters are agents.
 export const modelAdapters = new Set(['kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate', 'apinex', 'livekit', 'pollinations', 'beatapi', 'nous', 'kenari', 'numes', 'goedel', 'crowllm', 'fikra', 'openference', 'darus', 'aperture-ai', 'reflection-beam', 'antseed-vikey', 'millionseek', 'freepi', 'ifm']);
 // Shipped adapters whose code explicitly supports image input in addition to text.
-export const imageAdapters = new Set<string>(['kilo']);
+export const imageAdapters = new Set<string>(['kilo', 'tokenharbor', 'runcrate']);
+// The image adapters that usegrunt <= 0.10.25 accepts. Those releases reject the
+// whole registry when another shipped adapter lists image, so the v1 and v2 feeds
+// publish every other adapter as text only.
+export const legacyImageAdapters = new Set<string>(['kilo']);
 // Shipped adapters whose code serves exactly one model.
 export const pinnedModels: Readonly<Record<string, string>> = { 'aperture-ai': 'baidu/ernie-5.5-flash-preview:free', darus: 'darus/deepseek-v4.1-flash-1017-FREE', fikra: 'deepseek-v4-1-flash-economy-free', openference: 'DeepSeek-V4.1-Flash-1017-Free', crowllm: 'glm-5.3-flash:free', 'reflection-beam': 'reflection/beam-free', millionseek: 'deepseek-v4.1-flash-free', freepi: 'deepseek-v4.1-flash', ifm: 'IFM/K2-Horizon-375B-A23B', 'antseed-vikey': 'deepseek/deepseek-v4.1-flash-free', goedel: 'deepseek/deepseek-v4.1-flash', nous: 'qwen/qwen4-max:free' };
 // Explicit fallback descriptors do not enroll sources in the bundled registry.
@@ -605,23 +609,38 @@ export function publishedRegistry(registry: Registry, now = Date.now()): Registr
   const ended = (adapter: Adapter) => adapter.expires !== undefined && now >= Date.parse(adapter.expires) + 24 * 60 * 60 * 1000;
   return projectPublishedRegistry(registry, adapter => !ended(adapter));
 }
-// Legacy v1 projection for daemons <= 0.10.21 that reject `declarative:app`.
+function legacyModalities(registry: Registry): Registry {
+  return { ...registry, adapters: registry.adapters.map(adapter => legacyImageAdapters.has(adapter.id) || !adapter.modalities.includes('image')
+    ? adapter : { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') }) };
+}
+// Legacy v2 projection for daemons 0.10.22 to 0.10.25.
+export function publishedV2Registry(registry: Registry, now = Date.now()): Registry {
+  return legacyModalities(publishedRegistry(registry, now));
+}
+// Legacy v1 projection for daemons <= 0.10.21 that also reject `declarative:app`.
 export function publishedV1Registry(registry: Registry, now = Date.now()): Registry {
   const ended = (adapter: Adapter) => adapter.expires !== undefined && now >= Date.parse(adapter.expires) + 24 * 60 * 60 * 1000;
-  return projectPublishedRegistry(registry, adapter => !ended(adapter) && adapter.install !== DECLARATIVE_APP_INSTALL);
+  return legacyModalities(projectPublishedRegistry(registry, adapter => !ended(adapter) && adapter.install !== DECLARATIVE_APP_INSTALL));
 }
 const packaged = new URL('./registry/adapters.json', import.meta.url);
 export const bundledRegistry = validateRegistry(JSON.parse(readFileSync(existsSync(packaged) ? packaged : new URL('../registry/adapters.json', import.meta.url), 'utf8')));
 
 if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const registry = validateRegistry(JSON.parse(readFileSync(process.argv[2] ?? 'registry/adapters.json', 'utf8')));
-  // `tsx src/registry.ts <input> --publish <output>` writes the full v2 registry without ended offers.
+  // `tsx src/registry.ts <input> --publish <output>` writes the full v3 registry without ended offers.
+  // `tsx src/registry.ts <input> --publish-v2 <output>` lists image only for adapters 0.10.22 to 0.10.25 accept.
   // `tsx src/registry.ts <input> --publish-v1 <output>` also omits `declarative:app` entries for <= 0.10.21 daemons.
   const publish = process.argv.indexOf('--publish');
   if (publish > 0) {
     const output = process.argv[publish + 1];
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish <output>');
     writeFileSync(output, `${JSON.stringify(validateRegistry(publishedRegistry(registry)), null, 2)}\n`);
+  }
+  const publishV2 = process.argv.indexOf('--publish-v2');
+  if (publishV2 > 0) {
+    const output = process.argv[publishV2 + 1];
+    if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v2 <output>');
+    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedV2Registry(registry)), null, 2)}\n`);
   }
   const publishV1 = process.argv.indexOf('--publish-v1');
   if (publishV1 > 0) {

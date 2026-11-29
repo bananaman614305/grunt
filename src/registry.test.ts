@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, disabledAdapters, imageAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, disabledAdapters, imageAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, validateRegistry } from './registry.js';
 import type { Adapter } from './registry.js';
 import { PROMOTIONAL_PROVIDERS } from './local/promotional-api.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
@@ -116,20 +116,24 @@ it('ignores unknown adapter code and starts a route pass after every sync, chang
   expect(sync.enabled.map(adapter => adapter.id)).toEqual(['opencode']);
   await sync.sync(); expect(sync.enabled.map(adapter => adapter.id)).toEqual(['kilo']);
 });
-it('keeps site/registry.json v1-compatible (no declarative:app) and site/v2/registry.json synced byte-for-byte with registry/adapters.json', async () => {
-  const [adaptersBytes, siteV1Bytes, siteV2Bytes] = await Promise.all([
+it('keeps site/registry.json (v1), site/v2/registry.json and site/v3/registry.json synced byte-for-byte with registry/adapters.json', async () => {
+  const [adaptersBytes, siteV1Bytes, siteV2Bytes, siteV3Bytes] = await Promise.all([
     readFile(new URL('../registry/adapters.json', import.meta.url)),
     readFile(new URL('../site/registry.json', import.meta.url)),
     readFile(new URL('../site/v2/registry.json', import.meta.url)),
+    readFile(new URL('../site/v3/registry.json', import.meta.url)),
   ]);
   const source = JSON.parse(adaptersBytes.toString('utf8'));
   const publishedV1 = publishedV1Registry(source);
-  const publishedV2 = publishedRegistry(source);
+  const publishedV2 = publishedV2Registry(source);
+  const publishedV3 = publishedRegistry(source);
   expect(siteV1Bytes.equals(Buffer.from(`${JSON.stringify(publishedV1, null, 2)}\n`))).toBe(true);
   expect(siteV2Bytes.equals(Buffer.from(`${JSON.stringify(publishedV2, null, 2)}\n`))).toBe(true);
+  expect(siteV3Bytes.equals(Buffer.from(`${JSON.stringify(publishedV3, null, 2)}\n`))).toBe(true);
   expect(publishedV1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
   expect(validateRegistry(publishedV1)).toEqual(publishedV1);
   expect(publishedV2.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
+  expect(publishedV3.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
 });
 
 it('reaches the raw GitHub fallback if the primary static registry fails', async () => {
@@ -137,7 +141,7 @@ it('reaches the raw GitHub fallback if the primary static registry fails', async
   const sync = new RegistrySync({ directory: await directory(), fetcher });
   await sync.sync();
   expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
-    'https://grunt.run/v2/registry.json',
+    'https://grunt.run/v3/registry.json',
     'https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json'
   ]);
   expect(sync.current).toEqual(bundledRegistry);
@@ -240,28 +244,31 @@ it('keeps no active bundled promotional adapter past its configured expiry', () 
 });
 
 it('allows image modality for shipped adapters that explicitly support image input while locking text-only ones', () => {
-  const kilo = bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!;
   const beam = bundledRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')!;
-  const runcrate = bundledRegistry.adapters.find(adapter => adapter.id === 'runcrate')!;
-  expect(imageAdapters.has('kilo')).toBe(true);
-  expect(kilo.modalities).toEqual(['text', 'image']);
-  expect(adapterErrors(kilo)).toEqual([]);
+  const image = ['kilo', 'tokenharbor', 'runcrate'];
+  expect([...imageAdapters].sort()).toEqual([...image].sort());
+  for (const id of image) {
+    const adapter = bundledRegistry.adapters.find(entry => entry.id === id)!;
+    expect(adapter.modalities).toEqual(['text', 'image']);
+    expect(adapterErrors(adapter)).toEqual([]);
+  }
   expect(beam.modalities).toEqual(['text']);
   expect(adapterErrors({ ...beam, modalities: ['text', 'image'] })).toEqual([expect.objectContaining({ field: 'modalities' })]);
-  expect(adapterErrors({ ...runcrate, modalities: ['text', 'image'] })).toEqual([expect.objectContaining({ field: 'modalities' })]);
   for (const adapter of bundledRegistry.adapters) {
-    if (adapter.id !== 'kilo') expect(adapter.modalities).toEqual(['text']);
+    if (!image.includes(adapter.id)) expect(adapter.modalities).toEqual(['text']);
   }
-  imageAdapters.add('runcrate');
-  try {
-    expect(adapterErrors({ ...runcrate, modalities: ['text', 'image'] })).toEqual([]);
-    const updated = validateRegistry({
-      ...bundledRegistry,
-      adapters: bundledRegistry.adapters.map(a => a.id === 'runcrate' ? { ...a, modalities: ['text', 'image'] as ('text' | 'image')[] } : a)
-    });
-    expect(updated.adapters.find(a => a.id === 'runcrate')?.modalities).toEqual(['text', 'image']);
-  } finally {
-    imageAdapters.delete('runcrate');
+});
+
+it('publishes image only for Kilo in the v1 and v2 feeds that usegrunt <= 0.10.25 validates', () => {
+  const imageIds = (registry: { adapters: Adapter[] }) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
+  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['kilo', 'runcrate', 'tokenharbor']);
+  for (const legacy of [publishedV2Registry(bundledRegistry), publishedV1Registry(bundledRegistry)]) {
+    expect(imageIds(legacy)).toEqual(['kilo']);
+    // Same validation 0.10.25 ran: only Kilo may list image.
+    imageAdapters.clear(); imageAdapters.add('kilo');
+    try { expect(validateRegistry(legacy)).toEqual(legacy); }
+    finally { for (const id of ['tokenharbor', 'runcrate']) imageAdapters.add(id); }
+    expect(legacy.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['tokenharbor', 'runcrate']));
   }
 });
 

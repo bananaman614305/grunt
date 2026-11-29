@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Accept image input on Token Harbor (`deepseek-v4.1-flash:free`) and Runcrate (`deepseek-ai/DeepSeek-V4.1-Flash`), after live image-plus-function-tool checks on both free routes, so image requests with client tools no longer depend on Kilo alone. Publish the full registry at `https://grunt.run/v3/registry.json` and sync it first; `/v2/registry.json` and `/registry.json` keep image input only on Kilo so `usegrunt <= 0.10.25` still accepts them.
+
 ## 0.10.25 — 2026-11-28
 
 - Allow Free-Pi's provider-granted bonus balances (`bonus_credits` and `bonus_wallet_credits`, such as return bonuses) while still requiring non-negative bonus counts, keeping purchased, premium, USD, and every other recognized wallet strictly at zero before and after inference, and failing closed on unknown spending controls (#282).

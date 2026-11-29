@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-11-28T15:00:00.000Z",
+  "published": "2026-11-29T02:00:00.000Z",
   "adapters": [
     {
       "id": "opencode",
@@ -47,7 +47,8 @@
       "tier": "experimental",
       "weight": 0.010526315789473684,
       "modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "install": "builtin:tokenharbor",
       "signup": "https://tokenharbor.ai/dashboard",
@@ -60,7 +61,8 @@
       "tier": "experimental",
       "weight": 0.010526315789473684,
       "modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "install": "builtin:runcrate",
       "signup": "https://www.runcrate.ai/inference/free",
