@@ -1,16 +1,11 @@
-import { realpathSync } from 'node:fs';
-import { mkdtemp, rm, symlink } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import {
-  SignupProfileIsolationError,
-  SignupSessionIsolationError,
-  writeSignupSession
-} from '@trusty-squire/mcp/signup';
+import { writeSignupSession } from '@trusty-squire/mcp/signup';
 import type { SignupSession } from '@trusty-squire/mcp/signup';
 import { BrowserSquire } from './setup.js';
-import { GRUNT_BROWSER_PROFILE_DIR, GRUNT_SIGNUP_SESSION_FILE, gruntSignupPaths } from './signup-mcp.js';
+import { GRUNT_SIGNUP_SESSION_FILE } from './signup-mcp.js';
 
 let dir: string;
 const sampleSession: SignupSession = {
@@ -34,11 +29,10 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-it('connects in-process using Grunt-owned isolated browser-profile and signup-session.json paths', async () => {
-  const canonicalDir = realpathSync(dir);
-  const ensureSession = vi.fn(async options => {
-    expect(options.profileDir).toBe(join(canonicalDir, GRUNT_BROWSER_PROFILE_DIR));
-    expect(options.sessionPath).toBe(join(canonicalDir, GRUNT_SIGNUP_SESSION_FILE));
+it('connects through the machine broker with no Grunt browser profile', async () => {
+  const ensureSession = vi.fn(async (options: Record<string, unknown>) => {
+    expect(options).not.toHaveProperty('profileDir');
+    expect(options.sessionPath).toBe(join(dir, GRUNT_SIGNUP_SESSION_FILE));
     expect(options.agentIdentity).toBe('grunt');
     expect(options.consentOperatorInboxOtp).toBe(true);
     return {
@@ -56,34 +50,25 @@ it('connects in-process using Grunt-owned isolated browser-profile and signup-se
   await squire.close();
 });
 
-it('refuses paths aliasing Trusty Squire personal Chrome profile or personal session store', async () => {
-  const personalSquireConfig = join(homedir(), '.config', 'trusty-squire');
-  await expect(gruntSignupPaths(personalSquireConfig)).rejects.toThrow(SignupSessionIsolationError);
-
-  const symlinkDir = await mkdtemp(join(tmpdir(), 'grunt-squire-symlink-'));
-  try {
-    await symlink(join(homedir(), '.trusty-squire', 'chrome-profile'), join(symlinkDir, GRUNT_BROWSER_PROFILE_DIR));
-    await expect(gruntSignupPaths(symlinkDir)).rejects.toThrow(SignupProfileIsolationError);
-  } finally {
-    await rm(symlinkDir, { recursive: true, force: true });
-  }
-});
-
-it('stops before interactive sign-in when GRUNT_SETUP_NO_HUMAN=1 and no saved session exists', async () => {
+it('stops before a new interactive sign-in when GRUNT_SETUP_NO_HUMAN=1 and no session is live', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
-  const ensureSession = vi.fn();
+  // The kit finds no live session (Grunt's or the profile's account), so it
+  // starts a sign-in, which begins by issuing a machine token.
+  const ensureSession = vi.fn(async (_options: unknown, runtime?: { issueMachineToken?: (...args: never[]) => Promise<unknown> }) => {
+    await runtime!.issueMachineToken!();
+    throw new Error('unreachable');
+  });
   const squire = new BrowserSquire({ directory: dir, embeddedRuntime: { ensureSession } });
   await expect(squire.connect()).rejects.toThrow('Squire login needs human verification; stopped before onboarding');
-  expect(ensureSession).not.toHaveBeenCalled();
+  expect(ensureSession).toHaveBeenCalledOnce();
   await squire.close();
 });
 
-it('reuses a saved isolated session when GRUNT_SETUP_NO_HUMAN=1 without starting a browser ceremony', async () => {
+it('reuses a live session when GRUNT_SETUP_NO_HUMAN=1 without starting a browser ceremony', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
-  const { sessionPath } = await gruntSignupPaths(dir);
-  await writeSignupSession(sessionPath, sampleSession);
+  await writeSignupSession(join(dir, GRUNT_SIGNUP_SESSION_FILE), sampleSession);
 
-  const ensureSession = vi.fn(async (_options, runtime) => {
+  const ensureSession = vi.fn(async (_options: unknown, runtime?: { issueMachineToken?: unknown }) => {
     expect(runtime?.issueMachineToken).toBeTypeOf('function');
     return {
       status: 'already_connected' as const,

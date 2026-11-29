@@ -1,10 +1,9 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { SignupSession } from '@trusty-squire/mcp/signup';
 import { BrowserSquire, FREE_PLAN_ONLY } from './setup.js';
-import { signupIdentityEmail } from './signup-mcp.js';
 
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'signup-recovery-')); vi.stubEnv('GRUNT_SQUIRE_AUTO_UPDATE', '0'); });
@@ -29,7 +28,7 @@ it('fills a supplied email once when an unsure drive offers its field', async ()
   await squire.close();
 });
 
-it('presses a documented next control once, never while it is disabled', async () => {
+it('leaves a provider control on an unsure drive to the drive model', async () => {
   const squire = new BrowserSquire({ directory, background: true });
   const answers: unknown[] = [];
   let turn = 0;
@@ -37,14 +36,13 @@ it('presses a documented next control once, never while it is disabled', async (
     if (name !== 'operate_drive') return {};
     answers.push(args.answer);
     turn++;
-    if (turn === 1) return unsure({ kcreate_my_key_s_d_v_offscreen: 'Create my key', WAIT: 'Wait' });
-    if (turn === 2) return unsure({ kcreate_my_key_v_offscreen: 'Create my key', WAIT: 'Wait' });
-    if (turn === 3) return unsure({ kcreate_my_key_v_offscreen: 'Create my key', kcopy_key_b: 'Copy key' });
+    if (turn === 1) return unsure({ kcreate_my_key_v_offscreen: 'Create my key', WAIT: 'Wait' });
+    if (turn === 2) return unsure({ kcreate_my_key_v_offscreen: 'Create my key', kcopy_key_b: 'Copy key' });
     return { status: 'complete', session_id: 'tab' };
   });
   await squire.signup('100milionseek', 'https://100milionseek.top/signup', 'Create a free key');
-  // The disabled control waits; the enabled one is pressed once, then Copy key once.
-  expect(answers).toEqual([undefined, undefined, 'kcreate_my_key_v_offscreen', 'kcopy_key_b']);
+  // Grunt carries no per-provider control list: it never answers for the model.
+  expect(answers).toEqual([undefined, undefined, undefined]);
   await squire.close();
 });
 
@@ -86,37 +84,21 @@ it('observes after an unfinished turn so Squire can solve a gated CAPTCHA, unles
   await driven.close();
 });
 
-it('hands provider capture sources to the embedded drive', async () => {
-  await mkdir(join(directory, 'browser-profile'), { recursive: true });
+it('hands no provider capture pointers to the embedded drive', async () => {
   const session: SignupSession = { apiBaseUrl: 'https://api.example.test', registryBaseUrl: 'https://registry.example.test', accountId: 'a', agentSessionToken: 't', machineToken: 'm', savedAt: new Date().toISOString() };
-  const drive = vi.fn(async () => ({ status: 'completed' as const, service: '100milionseek', url: 'https://100milionseek.top/signup', captured: false, credentials: [] }));
+  const drive = vi.fn(async (_options: Record<string, unknown>) => ({ status: 'completed' as const, service: '100milionseek', url: 'https://100milionseek.top/signup', captured: false, credentials: [] }));
   const createSignupSession = vi.fn(async () => ({ service: '100milionseek', sessionId: 's', currentUrl: null, closed: false, credentials: [], drive, click: vi.fn(), observe: vi.fn(), close: vi.fn(async () => {}) }));
   const squire = new BrowserSquire({ directory, embeddedRuntime: { createSignupSession: createSignupSession as never } });
   (squire as unknown as { signupSession: SignupSession }).signupSession = session;
-  const drove = async (service: string, url: string) => {
+  for (const [service, url] of [['100milionseek', 'https://100milionseek.top/signup'], ['pollinations', 'https://enter.pollinations.ai/keys'], ['zro', 'https://zro.moonmath.ai/overview']] as const) {
     const result = await squire.call('operate_drive', { service, url, goal: 'Create a free key' });
-    // One embedded session holds the profile lease; finish it before the next provider.
+    // One embedded session holds Grunt's signup turn; finish it before the next provider.
     await squire.call('operate_finish', { session_id: result.session_id });
-  };
-  await drove('100milionseek', 'https://100milionseek.top/signup');
-  expect(drive).toHaveBeenLastCalledWith(expect.objectContaining({ captureSource: [{ selector: '#done [data-p="key"]' }, { selector: '#reissued [data-p="key"]' }] }));
-  await drove('pollinations', 'https://enter.pollinations.ai/keys');
-  expect(drive).toHaveBeenLastCalledWith(expect.objectContaining({ captureSource: [{ selector: 'button[aria-label="Copy secret key"] > span:first-child' }] }));
-  await drove('zro', 'https://zro.moonmath.ai/overview');
-  expect(drive).toHaveBeenLastCalledWith(expect.not.objectContaining({ captureSource: expect.anything() }));
+  }
+  expect(drive).toHaveBeenCalledTimes(3);
+  // The drive model points at the shown key itself.
+  for (const [options] of drive.mock.calls) expect(options).not.toHaveProperty('captureSource');
   await squire.close();
-});
-
-it('reads the single Google identity signed in to the Grunt profile', async () => {
-  const preferences = join(directory, 'browser-profile', 'Default', 'Preferences');
-  await mkdir(join(directory, 'browser-profile', 'Default'), { recursive: true });
-  expect(await signupIdentityEmail(directory)).toBeUndefined();
-  await writeFile(preferences, JSON.stringify({ account_info: [{ email: ' Person@Example.com ' }] }));
-  expect(await signupIdentityEmail(directory)).toBe('person@example.com');
-  await writeFile(preferences, JSON.stringify({ account_info: [{ email: 'a@example.com' }, { email: 'b@example.com' }] }));
-  expect(await signupIdentityEmail(directory)).toBeUndefined();
-  await writeFile(preferences, JSON.stringify({ account_info: [{ email: 'not an email' }] }));
-  expect(await signupIdentityEmail(directory)).toBeUndefined();
 });
 
 it('stops at once when Squire waits on verification mail this session may not read', async () => {
