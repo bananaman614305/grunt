@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { emitStreamText, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
+import { emitStreamText, NO_TOOL_SOURCE, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
 import { StickyRouter } from './routing.js';
 import type { ModelRequest, Source } from './source.js';
 import { bundledRegistry } from '../registry.js';
@@ -113,7 +113,9 @@ it.each([false, true])('reports a clear error when no tool-capable source exists
   const nativeAgent = { ...source('opencode'), supportsFunctionTools: false };
   const unmarked = source('kilo');
   const sources = new Sources([nativeAgent, unmarked], sticky ? { registry: () => launchRegistry, random: () => 0 } : undefined);
-  await expect(sources.complete({ ...request, tools: piTools }, AbortSignal.timeout(1000))).rejects.toThrow(/tool-capable/);
+  await expect(sources.complete({ ...request, tools: piTools }, AbortSignal.timeout(1000))).rejects.toMatchObject({
+    message: sticky ? `Grunt pool globally exhausted: ${NO_TOOL_SOURCE}.` : `Grunt pool globally exhausted: ${NO_TOOL_SOURCE} (unconfigured).`
+  });
   expect(nativeAgent.complete).not.toHaveBeenCalled();
   expect(unmarked.complete).not.toHaveBeenCalled();
 });

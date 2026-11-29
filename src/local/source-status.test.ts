@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { Sources, SourceError } from './source.js';
+import { NO_TOOL_SOURCE, Sources, SourceError } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
@@ -38,7 +38,7 @@ it('keeps the existing host and origin protections on cached status', async () =
   expect(source.available).not.toHaveBeenCalled();
 });
 
-it('names skipped routes and safe reasons in a streamed tool request’s 429 body', async () => {
+it('keeps a streamed tool request’s 429 message to its first sentence', async () => {
   const ids = ['beatapi', 'perch', 'mistral-vibe', 'reflection-beam', 'opencode'];
   const adapters = ids.map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!);
   const [beatapi, perch, vibe, reflection, opencode] = ids.map(id => ({ ...fake(id), supportsFunctionTools: id !== 'opencode' })) as [Source, Source, Source, Source, Source];
@@ -56,12 +56,7 @@ it('names skipped routes and safe reasons in a streamed tool request’s 429 bod
         tools: [{ type: 'function', function: { name: 'probe', parameters: { type: 'object', properties: {} } } }] }) });
     expect(response.status).toBe(429);
     const { error } = await response.json();
-    expect(error.message).toContain('beatapi (setup incomplete: Squire could not finish; check Squire and rerun usegrunt setup)');
-    expect(error.message).toContain('perch (startup isolation check failed; inspect startup config and rerun usegrunt setup)');
-    expect(error.message).toContain('mistral-vibe (route refused the request; check provider access or select another route)');
-    expect(error.message).toContain('reflection-beam (free quota or rate limit reached)');
-    expect(error.message).toContain('opencode (function tools unsupported)');
-    expect(error.message).not.toContain('private');
+    expect(error.message).toBe(NO_TOOL_SOURCE);
   } finally { await sources.close(); }
 });
 
