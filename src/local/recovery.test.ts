@@ -7,11 +7,14 @@ import { beginSetupSession, readSetupSession } from './setup-session.js';
 import { MAX_OPEN_ROUTES, SourceRecovery, codingCapableRoute } from './recovery.js';
 import { OpenCode } from './opencode.js';
 import { FreePi } from './freepi.js';
-import { Goedel } from './goedel.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { Kilo } from './kilo.js';
 import { SourceError, Sources } from './source.js';
 import { bundledRegistry } from '../registry.js';
 import type { Source } from './source.js';
+
+const adapter = migratedAdapter('goedel');
 
 const dirs: string[] = [];
 afterEach(async () => { vi.unstubAllEnvs(); await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
@@ -398,7 +401,7 @@ it('counts only coding-capable routes (excluding non-tool opencode and public-on
   const dir = await directory();
   expect(codingCapableRoute(new OpenCode(), dir)).toBe(false);
   expect(codingCapableRoute(new FreePi({ directory: dir }), dir)).toBe(false);
-  expect(codingCapableRoute(new Goedel({ directory: dir }), dir)).toBe(false);
+  expect(codingCapableRoute(new DeclarativeApi('goedel', { adapter: () => adapter, directory: dir }), dir)).toBe(false);
   expect(codingCapableRoute(new Kilo({ directory: dir }), dir)).toBe(true);
 });
 

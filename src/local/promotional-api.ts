@@ -1,22 +1,20 @@
 import { configRoot } from '../brand.js';
 import { readDataSharingConsent } from './data-sharing.js';
-import { observeAttemptDispatch, observeServedModel, diagnosticFetch, recordTransport } from './diagnostics.js';
+import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostics.js';
 import type { SafeDiagnosticMetadata } from './diagnostics.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import type { FreeApiGrant } from './free-api.js';
 import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { completionEnding, emitStreamText, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source.js';
+import { completionEnding, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
 
 export const PROMOTIONAL_PROVIDERS = {
-  fikra: { host: 'api.fikraapi.co.ke', signup: 'https://fikraapi.co.ke/account/signup', model: 'deepseek-v4-1-flash-economy-free', expires: '2026-11-25T00:00:00Z' },
-  openference: { host: 'api.openference.com', signup: 'https://openference.com/register', model: 'DeepSeek-V4.1-Flash-1017-Free', expires: '2027-01-01T00:00:00Z' }
+  fikra: { host: 'api.fikraapi.co.ke', signup: 'https://fikraapi.co.ke/account/signup', model: 'deepseek-v4-1-flash-economy-free', expires: '2026-11-25T00:00:00Z' }
 } as const;
 export type PromotionalProvider = keyof typeof PROMOTIONAL_PROVIDERS;
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-const zero = (value: unknown) => value === 0 || value === '0';
 const timestamp = (value: unknown) => typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value) ? Date.parse(value) : NaN;
 
 type FailureReason = NonNullable<SafeDiagnosticMetadata['failureReason']>;
@@ -36,11 +34,10 @@ export async function fikraFreeWindow(fetcher: typeof fetch = fetch, now = Date.
 }
 
 // These offers are temporary, not recurring free tiers. Never change aliases or
-// use a wallet when a promotion ends. Both exact aliases passed live qualification.
+// use a wallet when a promotion ends.
 export class PromotionalApi implements Source {
   readonly inferenceOnly = true;
   readonly supportsFunctionTools = true;
-  get reportsProgress() { return this.id === 'openference'; }
   private shutdown = new AbortController();
   constructor(readonly id: PromotionalProvider, private options: {
     directory?: string; fetcher?: typeof fetch; now?: () => number; loadGrant?: () => Promise<FreeApiGrant>;
@@ -58,12 +55,8 @@ export class PromotionalApi implements Source {
     if (url.origin === 'https://trusty-squire-api.fly.dev') {
       if (!/^\/v1\/egress\/g_[A-Za-z0-9_-]+$/.test(url.pathname)) return;
     } else if (grant.base_url !== `https://${this.spec.host}`) return;
-    let expires = Date.parse(this.spec.expires);
-    if (this.id === 'fikra') {
-      const liveExpiry = await fikraFreeWindow(this.options.fetcher ?? fetch, this.now, signal);
-      if (liveExpiry === undefined) return;
-      expires = liveExpiry;
-    }
+    const expires = await fikraFreeWindow(this.options.fetcher ?? fetch, this.now, signal);
+    if (expires === undefined) return;
     const read = async (endpoint: string) => {
       const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'models')(`${grant.base_url}${endpoint}`, {
         redirect: 'error', headers: { Authorization: `Bearer ${grant.token}` },
@@ -77,14 +70,8 @@ export class PromotionalApi implements Source {
     const offers = catalog.data.map(object).filter(row => row.id === this.spec.model);
     if (offers.length !== 1) return;
     const offer = offers[0]!, pricing = object(offer.pricing);
-    if (this.id === 'fikra') {
-      if (pricing.unit !== 'USD_PER_1M_TOKENS' || pricing.input !== 0 || pricing.output !== 0 || pricing.input_cached !== undefined && pricing.input_cached !== 0
-        || count(offer.context_window) === undefined || Number(offer.context_window) < 204096) return;
-    } else {
-      if (offer.is_free !== true || offer.free_until !== '2026-12-31' || offer.quota_multiplier !== 0
-        || !zero(pricing.prompt) || !zero(pricing.completion) || !zero(pricing.cache_read)
-        || object(offer.capabilities).tool_calling !== true || count(offer.context_length) === undefined || Number(offer.context_length) < 204096) return;
-    }
+    if (pricing.unit !== 'USD_PER_1M_TOKENS' || pricing.input !== 0 || pricing.output !== 0 || pricing.input_cached !== undefined && pricing.input_cached !== 0
+      || count(offer.context_window) === undefined || Number(offer.context_window) < 204096) return;
     // Recheck after all preflight I/O; the earlier deadline always wins.
     if (this.now >= expires) return;
     return grant;
@@ -103,7 +90,7 @@ export class PromotionalApi implements Source {
       return false;
     }
   }
-  async complete(request: ModelRequest, caller: AbortSignal, progress?: () => void): Promise<Completion> {
+  async complete(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
     caller.throwIfAborted();
     if (![this.id, 'grunt'].includes(request.model) || request.tools.some(tool => tool.type !== 'function')) throw new SourceError('refused', 'Unsupported promotional request');
     const grant = await this.freeGrant(caller).catch(() => undefined);
@@ -111,14 +98,13 @@ export class PromotionalApi implements Source {
     if (this.now >= Date.parse(this.spec.expires)) throw new SourceError('refused', `${this.id} vetted free promotion expired; select another free route`);
     if (!grant) throw new SourceError('refused', `${this.id} free offer could not be verified`);
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(180000)]);
-    let completionFailure: FailureReason | undefined;
     try {
       observeAttemptDispatch({ model: this.spec.model, account: 'vaulted', maxOutputTokens: request.maxTokens });
       const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}/v1/chat/completions`, {
         method: 'POST', redirect: 'error', signal,
         headers: { Authorization: `Bearer ${grant.token}`, 'Content-Type': 'application/json', 'User-Agent': 'grunt' },
         body: JSON.stringify({ model: this.spec.model, messages: request.messages, tools: request.tools.length ? request.tools : undefined,
-          stream: this.id === 'openference', ...(this.id === 'openference' ? { stream_options: { include_usage: true } } : {}),
+          stream: false,
           max_tokens: request.maxTokens })
       });
       if (!response.ok) {
@@ -131,10 +117,6 @@ export class PromotionalApi implements Source {
           endpointLabel: 'chat.completions'
         });
       }
-      if (this.id === 'openference') return await readPromotionalStream(response, this.spec.model, signal, { ...(progress ? { progress } : {}), ...(request.stream ? { text: delta => emitStreamText(delta) } : {}), failure: reason => { completionFailure = reason; }, cleanup: () => {
-        recordTransport({ source: this.id, outcome: 'failed', transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions',
-          httpStatus: response.status, failureReason: 'stream_cleanup' });
-      } });
       const body = object(await response.json());
       if (body.model !== this.spec.model) throw new Error('Unexpected model');
       const choice = object(Array.isArray(body.choices) ? body.choices[0] : null), message = object(choice.message);
@@ -148,11 +130,7 @@ export class PromotionalApi implements Source {
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Promotional source closed');
       if (signal.aborted) throw new SourceError('timeout', `${this.id} response timed out`);
       if (error instanceof SourceError) throw error;
-      const reason = completionFailure;
-      throw new SourceError('upstream', `${this.id} returned an invalid completion`, undefined, undefined, reason ? {
-        failureReason: reason,
-        transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions'
-      } : undefined);
+      throw new SourceError('upstream', `${this.id} returned an invalid completion`);
     }
   }
   async close() { this.shutdown.abort(); }

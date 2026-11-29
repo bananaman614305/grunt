@@ -1,10 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
-import { MILLIONSEEK_SLOW_UPSTREAM, MillionSeek } from './millionseek.js';
 import { RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { SourceStatus } from './source-status.js';
 import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
+
+const millionseekAdapter = migratedAdapter('millionseek');
+const MILLIONSEEK_SLOW_UPSTREAM = millionseekAdapter.declarative.streamTiming!.slowUpstream;
 
 const minute = 60000, request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: '/tmp', stream: false };
 const routers: StickyRouter[] = [];
@@ -95,8 +99,8 @@ it('flapping-outage-streak-reset counts alternating failures toward retirement',
   }
 });
 it('millionseek opts in with a longer first cooldown than the default and a bounded cap', () => {
-  const source = new MillionSeek();
-  expect(source.slowUpstream).toBe(MILLIONSEEK_SLOW_UPSTREAM);
+  const source = new DeclarativeApi('millionseek', { adapter: () => millionseekAdapter });
+  expect(source.slowUpstream).toEqual(MILLIONSEEK_SLOW_UPSTREAM);
   expect(source.reportsProgress).toBe(true);
   expect(source.firstOutputMs).toBeGreaterThan(48000);
   expect(source.firstOutputMs).toBeLessThan(125000);

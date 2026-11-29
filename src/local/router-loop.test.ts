@@ -297,9 +297,11 @@ it.each(['earlier signup', 'driver discovery', 'expiry'] as const)('rechecks rec
 
 it.each(['freepi', 'goedel'] as const)('excludes %s from private signup traffic while allowing reviewed public requests', async id => {
   const { FreePi } = await import('./freepi.js');
-  const { Goedel } = await import('./goedel.js');
+  const { DeclarativeApi } = await import('./declarative-api.js');
+  const { migratedAdapter } = await import('./fixtures/declarative-transport.js');
   const dir = await directory();
-  const route = id === 'freepi' ? new FreePi({ directory: dir }) : new Goedel({ directory: dir });
+  const route = id === 'freepi' ? new FreePi({ directory: dir })
+    : new DeclarativeApi('goedel', { directory: dir, adapter: () => migratedAdapter('goedel') });
   const sources = new Sources([route], { registry: () => bundledRegistry });
   const request = ask('Complete a provider signup', true);
   try {

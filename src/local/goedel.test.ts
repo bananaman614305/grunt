@@ -5,9 +5,12 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { approveDataSharing, recordDataSharingConsent } from './data-sharing.js';
-import { Goedel } from './goedel.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { RegistrySource } from './registry-source.js';
 import { SourceError, Sources, type ModelRequest } from './source.js';
+
+const adapter = migratedAdapter('goedel');
 
 let directory: string;
 const grant = { base_url: 'https://api.goedelmachines.com', token: 'sk-gm-free-test' };
@@ -27,7 +30,7 @@ afterEach(async () => { await rm(directory, { recursive: true, force: true }); }
 
 it('allows public-context automatic requests and normalizes native tool calls', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => String(url).endsWith('/v1/key') ? key() : reply());
-  const source = new Goedel({ directory, fetcher, loadGrant: async () => grant });
+  const source = new DeclarativeApi('goedel', { adapter: () => adapter, directory, fetcher, loadGrant: async () => grant });
   const sources = new Sources([source], { registry: () => bundledRegistry });
   const app = createLocalApp(sources, { cwd: directory });
   const call = (headers: Record<string, string>, payload: object) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
@@ -54,7 +57,7 @@ it('allows public-context automatic requests and normalizes native tool calls', 
 
 it.each([false, true])('skips Gödel before provider contact on unclassified traffic (mixed=%s)', async mixed => {
   const fetcher = vi.fn<typeof fetch>();
-  const source = new Goedel({ directory, fetcher, loadGrant: async () => grant });
+  const source = new DeclarativeApi('goedel', { adapter: () => adapter, directory, fetcher, loadGrant: async () => grant });
   const complete = vi.spyOn(source, 'complete');
   const registry = () => bundledRegistry;
   const sources = new Sources([mixed ? new RegistrySource(source, registry) : source,
@@ -69,8 +72,8 @@ it.each([false, true])('skips Gödel before provider contact on unclassified tra
 
 it('stops before sending messages with a paid key, revoked consent, or an unchecked handoff', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => key('paid'));
-  const squireGrant = { base_url: 'https://trusty-squire-api.fly.dev/test-grant', token: 'test' };
-  const source = new Goedel({ directory, fetcher, loadGrant: async () => squireGrant });
+  const squireGrant = { base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_test-grant', token: 'test' };
+  const source = new DeclarativeApi('goedel', { adapter: () => adapter, directory, fetcher, loadGrant: async () => squireGrant });
   const signal = AbortSignal.timeout(5000);
   const publicRequest = { ...request(), publicContext: true } as const;
   try {
@@ -86,7 +89,7 @@ it('stops before sending messages with a paid key, revoked consent, or an unchec
 
 it('rejects a different upstream model', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => String(url).endsWith('/v1/key') ? key() : reply('another-model'));
-  const source = new Goedel({ directory, fetcher, loadGrant: async () => grant });
+  const source = new DeclarativeApi('goedel', { adapter: () => adapter, directory, fetcher, loadGrant: async () => grant });
   try {
     await expect(source.complete({ ...request(), publicContext: true }, AbortSignal.timeout(5000))).rejects.toBeInstanceOf(SourceError);
   } finally { await source.close(); }
@@ -96,7 +99,7 @@ it('rejects a different upstream model', async () => {
 it('uses the fixed public probe for daily maintenance', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => String(url).endsWith('/v1/key') ? key()
     : Response.json({ model, choices: [{ message: { content: 'Hello.' } }] }));
-  const source = new Goedel({ directory, fetcher, loadGrant: async () => grant });
+  const source = new DeclarativeApi('goedel', { adapter: () => adapter, directory, fetcher, loadGrant: async () => grant });
   const sources = new Sources([source], { registry: () => bundledRegistry });
   try {
     await expect(sources.check('goedel', AbortSignal.timeout(5000))).resolves.toMatchObject({ outcome: 'passed', evidence: 'reply' });

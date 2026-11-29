@@ -4,8 +4,8 @@ import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { gruntEnv } from '../brand.js';
-import { isDeclarativeAdapter, isDeclarativeAppAdapter } from '../registry.js';
-import type { DeclarativeAdapter, DeclarativeAppAdapter, Registry } from '../registry.js';
+import { bundledRegistry, isDeclarativeAdapter, migratedAdapters, resolveRegistryMigrations, isDeclarativeAppAdapter } from '../registry.js';
+import type { DeclarativeAdapter, DeclarativeAppAdapter, DeclarativeOpenAiConfig, Registry } from '../registry.js';
 
 export interface DataSharingPolicy {
   provider: string;
@@ -27,11 +27,7 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   provider: 'gemini', name: 'Google Gemini 3.5 Flash-Lite', version: '2026-11-29',
   disclosure: 'Prompts, images, responses and tool context go to the Gemini Developer API. Google uses Free Tier content to improve its products, and human reviewers may read and annotate it. Do not submit sensitive or confidential information.',
   url: 'https://aistudio.google.com/docs/terms', approval: 'explicit'
-}, {
-  provider: 'millionseek', name: '100milionseek DeepSeek V4.1 Flash', version: '2026-11-20',
-  disclosure: 'The relay says prompts and replies are not stored, logged, trained on or sold. An unnamed model provider receives prompts without email or account ID; that provider’s retention and training practices remain unverified. Account and quota metadata are retained separately.',
-  url: 'https://100milionseek.top/privacy'
-}, {
+}, ...bundledMigrationPolicy('millionseek'), {
   provider: 'ifm', name: 'IFM K2 Horizon 375B (experimental, unverified terms)', version: '2026-11-25-unverified',
   disclosure: 'Prompts, code, tool definitions and tool results go to IFM (MBZUAI), which forwards them to third-party inference hosts; live replies named Cerebras, Nebius and AWS. Grunt could not read IFM’s API terms of service, pricing, acceptable use or any statement about prompt retention, staff review or training: its platform and legal pages sit behind human verification, and the only linked privacy policy covers website data. Whether the key stays free, whether coding-agent use is permitted, and every data practice are unverified. Approve only after you have read IFM’s terms yourself, confirmed the account has no payment method, and accept that anything sent may be retained or trained on.',
   url: 'https://mbzuai.ac.ae/privacy-policy', approval: 'material', manual: true
@@ -85,12 +81,7 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   disclosure: 'Prompts, outputs and tool context may be retained, shared with model providers and other partners, and used for training, product improvement and support. Nous offers optional Privacy Mode for some payloads. Upstream retention and training limits are unverified.',
   url: 'https://portal.nousresearch.com/privacy',
   approval: 'explicit'
-}, {
-  provider: 'kenari', name: 'Kenari ERNIE 5.5 Flash Free', version: '2026-11-18',
-  disclosure: 'Kenari records model and usage metadata and says it does not store prompt or response content. It forwards request and tool context to the upstream model provider. Upstream retention, review and training policies are unverified.',
-  url: 'https://kenari.id/privacy',
-  approval: 'explicit'
-}, {
+}, ...bundledMigrationPolicy('kenari'), {
   provider: 'numes', name: 'Numes GLM 5.3 Flash Free', version: '2026-11-18',
   disclosure: 'Numes records request, usage and routing metadata and says it does not store prompts or responses. The selected inference provider receives messages, media and tool context. Its retention, review and training policies vary by endpoint.',
   url: 'https://numes.ai/docs/privacy/data-retention',
@@ -100,33 +91,16 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   disclosure: 'Numes records request, usage and routing metadata and says it does not store prompts or responses. The Amazee.ai inference endpoint receives messages and tool context. Its retention, review and training policies are unverified.',
   url: 'https://numes.ai/docs/privacy/data-retention',
   approval: 'explicit'
-}, {
-  provider: 'aperture-ai', name: 'Aperture Free ERNIE 5.5 Flash', version: '2026-11-20',
-  disclosure: 'Prompts, code and tool context pass through Aperture, OpenRouter and the selected inference provider. Account and operational usage metadata may be retained. Upstream retention, staff review and training guarantees are not established for this route. Grunt uses only the exact zero-priced free alias on a verified Free account and never substitutes a paid model.',
-  url: 'https://www.aperture-ai.run/privacy.html', approval: 'explicit'
-}, {
-  provider: 'darus', name: 'Darus Gateway daily free DeepSeek V4.1 Flash', version: '2026-11-20',
-  disclosure: 'Prompts, code, tool definitions and tool results pass through Darus Gateway and its inference providers. Retention, staff review, training and deletion guarantees have not been established. Grunt uses only the exact -FREE route with Protect Balance enabled and stops when daily free tokens run out.',
-  url: 'https://gateway.darusalfatah.id/dokumentasi', approval: 'explicit'
-}, {
+}, ...bundledMigrationPolicy('aperture-ai'), ...bundledMigrationPolicy('darus'), {
   provider: 'fikra', name: 'Fikra temporary free DeepSeek V4.1 Flash Economy', version: '2026-11-20',
   disclosure: 'Prompts, code and tool context go through Fikra and upstream inference providers. Fikra caches responses briefly and retains operational metadata. Upstream retention, training and review policies vary. This temporary free offer ends at the earlier live gate deadline or shared budget limit.',
   url: 'https://fikraapi.co.ke/privacy', approval: 'explicit'
-}, {
-  provider: 'openference', name: 'Openference temporary free DeepSeek V4.1 Flash', version: '2026-11-20-on-demand',
-  disclosure: 'Prompts, code and tool context pass through Openference and its inference providers. Upstream training is permitted without an opt-out. Retention and review guarantees are unverified. This offer ends December 31, 2026 UTC. Grunt uses the exact zero-priced on-demand free alias, independently of subscription allowances, and stops when the offer ends.',
-  url: 'https://openference.com/terms-of-service', approval: 'explicit'
-}, {
+}, ...bundledMigrationPolicy('openference'), {
   provider: 'crowllm', name: 'CrowLLM GLM 5.3 Flash Free', version: '2026-11-20',
   disclosure: 'Prompts, code, tool definitions and tool results pass through CrowLLM and its inference upstream. Retention, staff review, training and deletion guarantees have not been verified. Grunt uses only the exact model with a zero price in the live catalog.',
   url: 'https://crowllm.com/docs',
   approval: 'explicit'
-}, {
-  provider: 'goedel', name: 'Gödel Machines DeepSeek V4.1 Flash Free', version: '2026-11-19',
-  disclosure: 'The free tier stores prompts and responses in India, permits staff review and training, and retains content until deletion is requested. It forbids sending secrets, confidential business information, or other people’s personal data. Grunt requires the client to confirm the entire request is safe to share.',
-  url: 'https://inference.goedelmachines.com/legal#free-tier',
-  approval: 'explicit'
-}, {
+}, ...bundledMigrationPolicy('goedel'), {
   provider: 'antseed-vikey', name: 'Antseed Vikey DeepSeek V4.1 Flash', version: '2026-11-18',
   disclosure: 'Prompts, code, and tool context go to the pinned Vikey seller and its inference upstream. Vikey may forward data to other providers. The final model host and its retention and training practices are unverified.',
   url: 'https://vikey.ai/en/terms/',
@@ -149,14 +123,23 @@ type Receipt = { version: 1; approved: Record<string, Approval> };
 const emptyReceipt = (): Receipt => ({ version: 1, approved: {} });
 const fingerprint = (policy: DataSharingPolicy) => createHash('sha256').update(JSON.stringify(policy)).digest('hex');
 
+function bundledMigrationPolicy(id: string): DataSharingPolicy[] {
+  const config = bundledRegistry.declarativeMigrations?.[id];
+  return config ? [apiDataSharingPolicy(id, config)] : [];
+}
+
 export function declarativeDataSharingPolicy(adapter: DeclarativeAdapter): DataSharingPolicy {
+  return apiDataSharingPolicy(adapter.id, adapter.declarative);
+}
+
+function apiDataSharingPolicy(id: string, config: DeclarativeOpenAiConfig): DataSharingPolicy {
   return {
-    provider: adapter.id,
-    name: adapter.declarative.name ?? adapter.id,
-    version: adapter.declarative.policyVersion,
-    disclosure: adapter.declarative.disclosure,
-    url: adapter.declarative.policyUrl,
-    approval: 'explicit'
+    provider: id,
+    name: config.name ?? id,
+    version: config.policyVersion,
+    disclosure: config.disclosure,
+    url: config.policyUrl,
+    ...(config.implicitConsent ? {} : { approval: 'explicit' as const })
   };
 }
 
@@ -173,21 +156,23 @@ export function declarativeAppDataSharingPolicy(adapter: DeclarativeAppAdapter):
 
 export function registryDataSharingPolicies(registry: Registry): DataSharingPolicy[] {
   return [
-    ...registry.adapters.filter(isDeclarativeAdapter).map(declarativeDataSharingPolicy),
+    ...resolveRegistryMigrations(registry).adapters.filter(isDeclarativeAdapter).map(declarativeDataSharingPolicy),
     ...registry.adapters.filter(isDeclarativeAppAdapter).map(declarativeAppDataSharingPolicy)
   ];
 }
 
 function allDataSharingPolicies(extraPolicies: readonly DataSharingPolicy[] = []): readonly DataSharingPolicy[] {
   if (!extraPolicies.length) return DATA_SHARING_POLICIES;
-  const known = new Set(DATA_SHARING_POLICIES.map(policy => policy.provider));
+  const defaults = DATA_SHARING_POLICIES.map(policy => migratedAdapters.has(policy.provider)
+    ? extraPolicies.find(extra => extra.provider === policy.provider) ?? policy : policy);
+  const known = new Set(defaults.map(policy => policy.provider));
   const extra: DataSharingPolicy[] = [];
   for (const policy of extraPolicies) {
     if (known.has(policy.provider)) continue;
     known.add(policy.provider);
     extra.push(policy);
   }
-  return [...DATA_SHARING_POLICIES, ...extra];
+  return [...defaults, ...extra];
 }
 
 export function dataSharingPolicies(providers: readonly string[], extraPolicies?: readonly DataSharingPolicy[]): DataSharingPolicy[] {

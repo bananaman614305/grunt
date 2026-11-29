@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { PromotionalApi, PROMOTIONAL_PROVIDERS, readPromotionalStream } from './promotional-api.js';
-import type { PromotionalProvider } from './promotional-api.js';
+import { PromotionalApi, PROMOTIONAL_PROVIDERS as BUILTIN_PROMOTIONS, readPromotionalStream } from './promotional-api.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { configure } from './main.js';
 import { createLocalApp } from './api.js';
@@ -13,6 +14,13 @@ import type { DiagnosticEvent, DiagnosticsStore } from './diagnostics.js';
 import { Sources, SourceError, endingOf } from './source.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
 import { setupPromotionalApi } from './promotional-setup.js';
+
+const openference = migratedAdapter('openference');
+const PROMOTIONAL_PROVIDERS = {
+  ...BUILTIN_PROMOTIONS,
+  openference: { host: new URL(openference.declarative.baseUrl).hostname, model: openference.model, expires: '2027-01-01T00:00:00Z' }
+};
+type PromotionalProvider = keyof typeof PROMOTIONAL_PROVIDERS;
 
 const now = Date.parse('2026-11-20T03:00:00Z');
 let directory: string;
@@ -41,7 +49,8 @@ function transport(id: PromotionalProvider, catalog = offer(id), status = gate()
   });
 }
 function source(id: PromotionalProvider, fetcher: typeof fetch, clock = () => now, access = grant(id)) {
-  return new PromotionalApi(id, { directory, fetcher, now: clock, loadGrant: async () => access });
+  const options = { directory, fetcher, now: clock, loadGrant: async () => access };
+  return id === 'openference' ? new DeclarativeApi(id, { ...options, adapter: () => openference }) : new PromotionalApi(id, options);
 }
 beforeEach(async () => { vi.spyOn(Date, 'now').mockReturnValue(now); directory = await mkdtemp(join(tmpdir(), 'promotional-api-')); });
 it('reports a locally expired Fikra promotion before connecting to Squire', async () => {
@@ -66,7 +75,7 @@ it.each(['fikra', 'openference'] as const)('%s sends nothing without provider-sp
 it.each(['fikra', 'openference'] as const)('%s pins free alias, records usage, and never calls paid quote APIs', async id => {
   await recordDataSharingConsent(directory, [id]);
   const fetcher = transport(id);
-  await expect(source(id, fetcher).complete(request(id), AbortSignal.timeout(2000))).resolves.toEqual({ text: 'Hello', inputTokens: 200123, outputTokens: 2 });
+  await expect(source(id, fetcher).complete(request(id), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Hello', inputTokens: 200123, outputTokens: 2 });
   const body = JSON.parse(String(fetcher.mock.calls.at(-1)![1]?.body));
   expect(body).not.toHaveProperty('max_tokens');
   expect(body.model).toBe(PROMOTIONAL_PROVIDERS[id].model);
@@ -237,12 +246,13 @@ it('routes Fikra native tools through the Grunt HTTP interface with a mixed sour
   await recordDataSharingConsent(directory, ['fikra']);
   await writePrivateProviderGrant('fikra', grant('fikra'), directory);
   const normal = transport('fikra');
-  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url, init) => {
+  const configuredFetch = vi.fn<typeof fetch>(async (url, init) => {
     if (String(url).endsWith('/status.json')) return Response.json({ ...gate(), checked_at: new Date(now).toISOString(), expires_at: gate().expires_at });
     if (!String(url).endsWith('/chat/completions')) return normal(url, init);
     return Response.json({ model: PROMOTIONAL_PROVIDERS.fikra.model, choices: [{ message: { content: null,
       tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'ready', arguments: '{}' } }] } }] });
-  }));
+  });
+  vi.stubGlobal('fetch', configuredFetch);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'codex,fikra' }, () => preExpiryRegistry);
   try {
     const response = await createLocalApp(sources, { cwd: directory }).request('http://127.0.0.1:8788/v1/chat/completions', {
@@ -279,7 +289,7 @@ it('Openference streams native tools through Grunt HTTP and automatic selection'
     return streamResponse(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0,
       delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'ready', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] }]));
   });
-  vi.stubGlobal('fetch', fetcher);
+  mockDeclarativeFetch(fetcher);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'openference' });
   const app = createLocalApp(sources, { cwd: directory });
   try {
@@ -301,14 +311,16 @@ it('falls back from an Openference upstream rejection to free Fikra automaticall
   for (const id of ['fikra', 'openference'] as const) await writePrivateProviderGrant(id, grant(id), directory);
   vi.spyOn(Math, 'random').mockReturnValue(0);
   const sent: string[] = [];
-  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url, init) => {
+  const configuredFetch = vi.fn<typeof fetch>(async (url, init) => {
     const id = String(url).includes('openference') ? 'openference' : 'fikra';
     if (String(url).endsWith('/status.json')) return Response.json(gate());
     if (String(url).endsWith('/models')) return Response.json({ data: [offer(id)] });
     const body = JSON.parse(String(init?.body)); sent.push(body.model);
     return id === 'openference' ? Response.json({ error: { code: 'invalid_request_error' } }, { status: 422 })
       : Response.json({ model: PROMOTIONAL_PROVIDERS.fikra.model, choices: [{ message: { content: 'Hello' } }] });
-  }));
+  });
+  vi.stubGlobal('fetch', configuredFetch);
+  mockDeclarativeFetch(configuredFetch);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'openference,fikra' }, () => preExpiryRegistry);
   try {
     // Routing may use the first ready source without waiting for slower metadata.

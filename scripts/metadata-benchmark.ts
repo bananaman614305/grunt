@@ -6,9 +6,15 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { BeatAPI, BEATAPI_MODEL, BEATAPI_ORIGIN } from '../src/local/beatapi.js';
-import { Darus, DARUS_HOST, DARUS_MODEL } from '../src/local/darus.js';
+import { DeclarativeApi } from '../src/local/declarative-api.js';
+import type { DeclarativeApiOptions } from '../src/local/declarative-api.js';
+import { bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../src/registry.js';
 import { recordDataSharingConsent } from '../src/local/data-sharing.js';
 import type { Completion, ModelRequest } from '../src/local/source.js';
+
+const darus = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === 'darus');
+if (!isDeclarativeAdapter(darus)) throw new Error('Missing Darus benchmark adapter');
+const DARUS_HOST = new URL(darus.declarative.baseUrl).hostname, DARUS_MODEL = darus.model;
 
 interface MetadataSource {
   available(): Promise<boolean>;
@@ -17,9 +23,10 @@ interface MetadataSource {
 }
 export interface MetadataRuntime {
   BeatAPI: new (options: ConstructorParameters<typeof BeatAPI>[0]) => MetadataSource;
-  Darus: new (options: ConstructorParameters<typeof Darus>[0]) => MetadataSource;
+  createDarus(options: DeclarativeApiOptions): MetadataSource;
 }
-const current: MetadataRuntime = { BeatAPI, Darus };
+const current: MetadataRuntime = { BeatAPI, createDarus: options => new DeclarativeApi('darus', { ...options, adapter: () => darus }) };
+export const measureCurrentMetadata = (provider: 'beatapi' | 'darus', callers = 8, dispatch = false) => measureMetadata(current, provider, callers, dispatch);
 export interface MetadataMeasurement {
   provider: 'beatapi' | 'darus'; scenario: 'availability-burst' | 'availability-with-dispatch'; callers: number;
   metadataRequests: number; completionRequests: number; verifiedResults: number; elapsedMs: number;
@@ -51,7 +58,7 @@ export async function measureMetadata(runtime: MetadataRuntime, provider: 'beata
       countLoad(); return { version: 1, base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop', token: 'synthetic-private-grant', upstream_origin: BEATAPI_ORIGIN,
         model: BEATAPI_MODEL, verified_at: new Date().toISOString(), free_account_verified: true, lifetime_paid: 0, payment_method_present: false,
         auto_recharge: false, credit_provenance: 'signup', baseline_balance: 2 };
-    } }) : new runtime.Darus({ directory, fetcher, loadGrant: async () => {
+    } }) : runtime.createDarus({ directory, fetcher, loadGrant: async () => {
       countLoad(); return { base_url: `https://${DARUS_HOST}`, token: 'synthetic-private-grant' };
     } });
     const started = performance.now(), pending = Array.from({ length: callers }, () => source!.available());
@@ -82,16 +89,16 @@ export async function runMetadataBenchmark(args: string[]) {
     else throw new Error('Unknown metadata benchmark option.');
   }
   if (!Number.isSafeInteger(iterations) || iterations < 1 || iterations > 20 || !Number.isSafeInteger(callers) || callers < 2 || callers > 32) throw new Error('Invalid metadata benchmark bounds.');
-  const identity = async (root: string) => Object.fromEntries(await Promise.all(['beatapi.ts', 'darus.ts', 'metadata-flight.ts'].map(async file =>
+  const identity = async (root: string, adapterFile: string) => Object.fromEntries(await Promise.all(['beatapi.ts', adapterFile, 'metadata-flight.ts'].map(async file =>
     [file, createHash('sha256').update(await readFile(join(root, 'src/local', file))).digest('hex')])));
-  const sourceIdentity = { current: await identity(resolve(fileURLToPath(new URL('..', import.meta.url)))) } as { current: Record<string, string>; baseline?: Record<string, string> };
+  const sourceIdentity = { current: await identity(resolve(fileURLToPath(new URL('..', import.meta.url))), 'declarative-api.ts') } as { current: Record<string, string>; baseline?: Record<string, string> };
   let before: MetadataRuntime | undefined;
   if (baseline) {
     const root = await realpath(resolve(baseline));
-    sourceIdentity.baseline = await identity(root);
+    sourceIdentity.baseline = await identity(root, 'darus.ts');
     // Explicit developer invocation trusts the local checkout code, never a URL.
     const [beat, darus] = await Promise.all([import(pathToFileURL(join(root, 'src/local/beatapi.ts')).href), import(pathToFileURL(join(root, 'src/local/darus.ts')).href)]);
-    before = { BeatAPI: beat.BeatAPI, Darus: darus.Darus };
+    before = { BeatAPI: beat.BeatAPI, createDarus: options => new darus.Darus(options) };
   }
   const measurements: Array<MetadataMeasurement & { implementation: string; iteration: number }> = [];
   const implementations = [...(before ? [{ name: 'baseline', runtime: before }] : []), { name: 'current', runtime: current }];

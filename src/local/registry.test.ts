@@ -83,6 +83,7 @@ it('refuses changed data at an existing publication timestamp without adopting i
 
 it('accepts identical same-time publications regardless of object-key order or ISO formatting', async () => {
   const equivalent = {
+    ...(bundledRegistry.declarativeMigrations ? { declarativeMigrations: structuredClone(bundledRegistry.declarativeMigrations) } : {}),
     ...(bundledRegistry.candidates ? { candidates: structuredClone(bundledRegistry.candidates) } : {}),
     adapters: structuredClone(bundledRegistry.adapters),
     published: new Date(Date.parse(bundledRegistry.published)).toISOString().replace(/Z$/, '0Z'),

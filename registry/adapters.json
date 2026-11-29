@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-11-29T12:17:09.629Z",
+  "published": "2026-11-29T14:39:07.409Z",
   "adapters": [
     {
       "id": "opencode",
@@ -209,7 +209,8 @@
       ],
       "install": "builtin:openference",
       "signup": "https://openference.com/register",
-      "model": "DeepSeek-V4.1-Flash-1017-Free"
+      "model": "DeepSeek-V4.1-Flash-1017-Free",
+      "expires": "2026-12-31"
     },
     {
       "id": "darus",
@@ -220,7 +221,7 @@
         "text"
       ],
       "install": "builtin:darus",
-      "signup": "https://gateway.darusalfatah.id/",
+      "signup": "https://gateway.darusalfatah.id/masuk",
       "model": "darus/deepseek-v4.1-flash-1017-FREE",
       "hints": "On the home page press 'Mulai Gratis' (start free). On /masuk?mode=register type grunt in 'Nama Anda' (name), the Squire email in the email field and press 'Kirim OTP' (send code). After 'Kirim OTP' read the inbox now, never type first: the six-digit Darus OTP is in the email, and reading the inbox fills the code field '______'. Then type grunt in 'username', a new password in 'Min. 12 karakter, kuat', leave the referral field 'Mis. 5UHRWNL8' empty, and press 'Daftar sekarang' (register)."
     },
@@ -581,5 +582,265 @@
       "hints": "On /login ('Welcome back') press 'Continue with Google' and choose the Squire-connected Google account. If that is not possible, press 'New here? Create an account' and use the Squire email, grunt as the name and a new password. The free plan is automatic: 50 credits every 30 days, no card. Install the Linux CLI from https://alysisai.com/ and sign in with that account. Never choose the Beta or Alpha plans, open checkout or add a card.",
       "notes": "Coding agent (desktop app + Linux CLI) by Alysis AI. Free plan: 50 credits per 30 days (up to $0.50 of usage), 4 hosted models, no card. Create-account form fields beyond 'Your name' were not seen."
     }
-  ]
+  ],
+  "declarativeMigrations": {
+    "kenari": {
+      "baseUrl": "https://kenari.id",
+      "apiPath": "/v1/chat/completions",
+      "modelsEndpoint": "/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": true,
+      "streamFallback": true,
+      "relaxedStreamFinish": true,
+      "timeoutMs": 120000,
+      "minContextLength": 200000,
+      "account": {
+        "path": "/v1/usage",
+        "availabilityOnly": true
+      },
+      "catalog": {
+        "equals": {
+          "pricing.free": true,
+          "tool_call": true
+        }
+      },
+      "dailyQuotaError": "free_quota_daily",
+      "setupKeyName": "grunt",
+      "setupInstructions": "Use the connected Google identity. Disable paid capabilities on the dedicated key.",
+      "disclosure": "Kenari records model and usage metadata and says it does not store prompt or response content. It forwards request and tool context to the upstream model provider. Upstream retention, review and training policies are unverified.",
+      "policyVersion": "2026-11-18",
+      "policyUrl": "https://kenari.id/privacy",
+      "name": "Kenari ERNIE 5.5 Flash Free",
+      "requirePrimaryHost": true,
+      "vaultHosts": [
+        "www.kenari.id"
+      ]
+    },
+    "goedel": {
+      "baseUrl": "https://api.goedelmachines.com",
+      "apiPath": "/v1/chat/completions",
+      "zeroPriceCheck": "none",
+      "stream": true,
+      "streamFallback": true,
+      "relaxedStreamFinish": true,
+      "publicContextOnly": true,
+      "directKeyPrefix": "sk-gm-free-",
+      "account": {
+        "path": "/v1/key",
+        "equals": {
+          "data.tier": "free"
+        },
+        "headers": {
+          "x-data-policy": "retained",
+          "x-goedel-credit-remaining": null
+        }
+      },
+      "vaultHosts": [
+        "goedelmachines.com",
+        "*.goedelmachines.com"
+      ],
+      "legacyCredential": {
+        "service": "goedel machines",
+        "label": "Grunt free diagnostics"
+      },
+      "setupKeyName": "grunt",
+      "setupInstructions": "Verify the key type is Free and the shown prefix is sk-gm-free-. Keep the Free · prompts kept option. Never use a student or paid key.",
+      "disclosure": "The free tier stores prompts and responses in India, permits staff review and training, and retains content until deletion is requested. It forbids sending secrets, confidential business information, or other people’s personal data. Grunt requires the client to confirm the entire request is safe to share.",
+      "policyVersion": "2026-11-19",
+      "policyUrl": "https://inference.goedelmachines.com/legal#free-tier",
+      "name": "Gödel Machines DeepSeek V4.1 Flash Free",
+      "requirePrimaryHost": true
+    },
+    "aperture-ai": {
+      "baseUrl": "https://www.aperture-ai.run",
+      "apiPath": "/api/v1/chat/completions",
+      "modelsEndpoint": "/api/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": true,
+      "streamFallback": true,
+      "minContextLength": 204096,
+      "account": {
+        "path": "/auth/me",
+        "equals": {
+          "valid": true,
+          "plan": "free"
+        },
+        "maxBytes": 8192
+      },
+      "catalog": {
+        "equals": {
+          "expiration_date": null
+        },
+        "includes": {
+          "supported_parameters": "tools"
+        },
+        "zero": [
+          "pricing.prompt",
+          "pricing.completion"
+        ],
+        "includesIfPresent": {
+          "endpoints": "/api/v1/chat/completions"
+        }
+      },
+      "dailyQuotaError": "daily_quota_exceeded",
+      "vaultHosts": [
+        "aperture-ai.run",
+        "*.aperture-ai.run"
+      ],
+      "setupInstructions": "After signing in, open /chat.html and its ordinary Dashboard control. Capture the existing account API key and complete any verification the account requests. Verify the Free plan and leave paid routing and BYOK disabled.",
+      "disclosure": "Prompts, code and tool context pass through Aperture, OpenRouter and the selected inference provider. Account and operational usage metadata may be retained. Upstream retention, staff review and training guarantees are not established for this route. Grunt uses only the exact zero-priced free alias on a verified Free account and never substitutes a paid model.",
+      "policyVersion": "2026-11-20",
+      "policyUrl": "https://www.aperture-ai.run/privacy.html",
+      "name": "Aperture Free ERNIE 5.5 Flash",
+      "strictJsonFinish": true,
+      "reuseAccountKey": true
+    },
+    "openference": {
+      "baseUrl": "https://api.openference.com",
+      "apiPath": "/v1/chat/completions",
+      "modelsEndpoint": "/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": true,
+      "minContextLength": 204096,
+      "catalog": {
+        "equals": {
+          "is_free": true,
+          "free_until": "2026-12-31",
+          "quota_multiplier": 0,
+          "capabilities.tool_calling": true
+        },
+        "zero": [
+          "pricing.prompt",
+          "pricing.completion",
+          "pricing.cache_read"
+        ]
+      },
+      "setupInstructions": "Use the connected Google or GitHub identity and follow the authorization popup. Leave paid BYOK routing disabled. This offer is temporary.",
+      "disclosure": "Prompts, code and tool context pass through Openference and its inference providers. Upstream training is permitted without an opt-out. Retention and review guarantees are unverified. This offer ends December 31, 2026 UTC. Grunt uses the exact zero-priced on-demand free alias, independently of subscription allowances, and stops when the offer ends.",
+      "policyVersion": "2026-11-20-on-demand",
+      "policyUrl": "https://openference.com/terms-of-service",
+      "name": "Openference temporary free DeepSeek V4.1 Flash"
+    },
+    "darus": {
+      "baseUrl": "https://gateway.darusalfatah.id",
+      "apiPath": "/v1/chat/completions",
+      "modelsEndpoint": "/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": false,
+      "streamFallback": true,
+      "strictJsonFinish": true,
+      "account": {
+        "path": "/v1/tpd",
+        "equals": {
+          "status.eligible": true,
+          "status.protectBalance": true,
+          "status.tier.key": "FREE",
+          "status.tier.minBalance": 0,
+          "status.tier.tpd": 10000000,
+          "status.multiplier": 1
+        },
+        "minInteger": {
+          "status.balance": 0
+        }
+      },
+      "catalog": {
+        "equals": {
+          "free": true,
+          "owned_by": "Darus Gateway"
+        }
+      },
+      "dailyQuota": {
+        "from": "account",
+        "limit": "status.allowance",
+        "used": "status.used",
+        "remaining": "status.remaining",
+        "reset": "status.day",
+        "tokens": 10000000,
+        "boundedRequest": true
+      },
+      "rejectResponseHeaders": [
+        "x-darus-model-failover"
+      ],
+      "vaultHosts": [
+        "darusalfatah.id",
+        "*.darusalfatah.id"
+      ],
+      "legacyCredential": {
+        "service": "darus",
+        "label": "personal-free"
+      },
+      "setupInstructions": "If the connected email already has an account but its password is unknown, use the site's own email reset ('Lupa password?' on /masuk) instead of registering again. Create an account only if the reset finds none. In dashboard AI turn Simpan Saldo / Protect Balance ON and keep it on. Reuse the existing API key when available. Stop if access needs payment, SMS, Discord or Telegram. Do not perform check-in, referral or wallet reward actions.",
+      "disclosure": "Prompts, code, tool definitions and tool results pass through Darus Gateway and its inference providers. Retention, staff review, training and deletion guarantees have not been established. Grunt uses only the exact -FREE route with Protect Balance enabled and stops when daily free tokens run out.",
+      "policyVersion": "2026-11-20",
+      "policyUrl": "https://gateway.darusalfatah.id/dokumentasi",
+      "name": "Darus Gateway daily free DeepSeek V4.1 Flash",
+      "reuseAccountKey": true
+    },
+    "millionseek": {
+      "baseUrl": "https://100milionseek.top",
+      "apiPath": "/v1/chat/completions",
+      "modelsEndpoint": "/v1/models",
+      "zeroPriceCheck": "models_catalog",
+      "stream": true,
+      "streamFallback": true,
+      "strictJsonFinish": true,
+      "timeoutMs": 300000,
+      "verifyToolSchema": true,
+      "verifyTokenUsage": true,
+      "maxRequestBytes": 4194304,
+      "streamTiming": {
+        "firstOutputMs": 90000,
+        "idleMs": 45000,
+        "slowUpstream": {
+          "baseSeconds": 1800,
+          "maxSeconds": 7200
+        }
+      },
+      "preflightCacheMs": 60000,
+      "account": {
+        "path": "/api/status",
+        "freshness": {
+          "path": "updated_at",
+          "maxAgeMs": 60000
+        },
+        "equals": {
+          "base_daily_tokens": 100000000,
+          "model.id": "deepseek-v4.1-flash-free",
+          "model.context_length": 198000,
+          "model.max_output_tokens": 65536,
+          "model.tools": true,
+          "allowance.reset": "00:00 UTC",
+          "allowance.session_limit": 5
+        },
+        "minInteger": {
+          "allowance.daily_tokens": 100000000
+        }
+      },
+      "catalog": {
+        "equals": {
+          "owned_by": "100milionseek",
+          "context_length": 198000,
+          "max_output_tokens": 65536,
+          "quota_multiplier": 1
+        }
+      },
+      "dailyQuota": {
+        "from": "modelsHeaders",
+        "limit": "x-quota-limit",
+        "used": "x-quota-used",
+        "remaining": "x-quota-remaining",
+        "reset": "x-quota-reset",
+        "tokens": 100000000
+      },
+      "dailyQuotaError": "daily_quota_exceeded",
+      "vaultService": "100milionseek",
+      "setupInstructions": "Use the email of the identity connected to Squire. If an existing key is lost, recover access to that same account by email through the site. Do not create aliases, redeem token-reset vouchers or resell access. Stop if access needs payment, SMS, Discord or Telegram, or if new sign-ups are closed and the account does not already exist.",
+      "disclosure": "The relay says prompts and replies are not stored, logged, trained on or sold. An unnamed model provider receives prompts without email or account ID; that provider’s retention and training practices remain unverified. Account and quota metadata are retained separately.",
+      "policyVersion": "2026-11-20",
+      "policyUrl": "https://100milionseek.top/privacy",
+      "name": "100milionseek DeepSeek V4.1 Flash",
+      "implicitConsent": true,
+      "reuseAccountKey": true
+    }
+  }
 }

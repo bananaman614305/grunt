@@ -4,7 +4,7 @@ import { constants } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { ID_PATTERN, disabledAdapters, knownAdapters, safePublicHttpsOrigin } from '../registry.js';
+import { ID_PATTERN, disabledAdapters, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
 import type { FreeApiGrant } from './free-api.js';
 import {
   credentialFingerprint,
@@ -248,7 +248,7 @@ export async function writePrivateProviderGrant(provider: Provider, value: Recor
 }
 
 function declarativeProviderName(id: string): string {
-  if (!ID_PATTERN.test(id) || knownAdapters.has(id) || disabledAdapters.has(id)) throw new Error('Invalid declarative provider');
+  if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !migratedAdapters.has(id) || disabledAdapters.has(id)) throw new Error('Invalid declarative provider');
   return id;
 }
 
@@ -265,6 +265,10 @@ export function declarativeGrantAllowed(grant: FreeApiGrant, baseUrl: string): b
 
 export async function readDeclarativeProviderGrant(id: string, location: string): Promise<unknown> {
   const valid = declarativeProviderName(id);
+  if (migratedAdapters.has(id) && isVaultProvider(id)) {
+    const vaulted = await readVaultGrant(id, location);
+    if (vaulted) return { base_url: vaulted.base_url, token: vaulted.token };
+  }
   const file = await openPrivateFile(join(location, `${valid}.json`), constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = await file.stat();

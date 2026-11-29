@@ -2,20 +2,14 @@ import { ZRO_STORE } from './zro.js';
 import { TOKENHARBOR_STORE } from './tokenharbor.js';
 import { POLLINATIONS_STORE } from './pollinations-setup.js';
 import { BEATAPI_STORE } from './beatapi-setup.js';
-import { KENARI_STORE } from './kenari-setup.js';
-import { GOEDEL_STORE } from './goedel-setup.js';
 import { PROMOTIONAL_STORES } from './promotional-setup.js';
-import { DARUS_STORE } from './darus-setup.js';
-import { APERTURE_STORE } from './aperture-setup.js';
-import { MILLIONSEEK_STORE } from './millionseek-setup.js';
-import { MILLIONSEEK_SERVICE } from './millionseek.js';
 import { IFM_STORE } from './ifm-setup.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { rm } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, localOptInAdapterIds } from '../registry.js';
+import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, localOptInAdapterIds } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { BROWSER_CONCURRENCY } from './parallel.js';
 import { Nvidia, writeNvidiaGrant } from './nvidia.js';
@@ -29,19 +23,14 @@ import { setupPollinations } from './pollinations-setup.js';
 import { setupBeatAPI } from './beatapi-setup.js';
 import { setupPerch } from './perch-setup.js';
 import { setupNous } from './nous-setup.js';
-import { setupKenari } from './kenari-setup.js';
 import { setupPromotionalApi } from './promotional-setup.js';
 import { declarativeSquireStore, setupDeclarativeApi } from './declarative-api.js';
 import { setupDeclarativeApp } from './declarative-app.js';
 import { setupCrowLLM } from './crowllm-setup.js';
-import { setupAperture } from './aperture-setup.js';
 import { setupAntseedVikey } from './antseed-vikey-setup.js';
-import { setupDarus } from './darus-setup.js';
-import { setupMillionSeek } from './millionseek-setup.js';
 import { setupIfm } from './ifm-setup.js';
 import { setupCloudflare } from './cloudflare-setup.js';
 import { setupFreePi } from './freepi-setup.js';
-import { setupGoedel } from './goedel-setup.js';
 import { setupNumes } from './numes-setup.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { verifyKiloAccess } from './kilo.js';
@@ -354,11 +343,12 @@ function keyNameField(label: string, url: unknown) {
   if (/^(?:(?:api )?(?:key|token) )?(?:alias|label)$|^(?:api )?(?:key|token) name$/.test(field)) return true;
   return field === 'name' && typeof url === 'string' && URL.canParse(url) && /key|token/i.test(new URL(url).pathname);
 }
-export function squireStore(service: string, registry?: Registry) {
+export function squireStore(service: string, registry: Registry = bundledRegistry) {
   if (service === 'gemini') return GEMINI_STORE;
-  const builtin = [ZRO_STORE, TOKENHARBOR_STORE, POLLINATIONS_STORE, BEATAPI_STORE, KENARI_STORE, GOEDEL_STORE, ...Object.values(PROMOTIONAL_STORES), DARUS_STORE, APERTURE_STORE, MILLIONSEEK_STORE, IFM_STORE].find(store => store.service === service);
+  const builtin = [ZRO_STORE, TOKENHARBOR_STORE, POLLINATIONS_STORE, BEATAPI_STORE, ...Object.values(PROMOTIONAL_STORES), IFM_STORE].find(store => store.service === service);
   if (builtin) return builtin;
-  const entry = registry?.adapters.find(adapter => adapter.id === service);
+  const entry = resolveRegistryMigrations(registry).adapters.find(adapter => adapter.id === service
+    || isDeclarativeAdapter(adapter) && adapter.declarative.vaultService === service);
   return isDeclarativeAdapter(entry) ? declarativeSquireStore(entry) : undefined;
 }
 
@@ -493,9 +483,8 @@ export class BrowserSquire implements SetupSquire {
   private metadata: Promise<Credential[]> | undefined;
   private grants = new Map<string, Promise<{ base_url: string; token: string }>>();
   private localVaultSummary(provider: VaultProvider, origin: string) {
-    const service = provider === 'millionseek' ? MILLIONSEEK_SERVICE : provider;
-    const registry = this.options.registry?.();
-    const store = squireStore(service, registry) ?? squireStore(provider, registry);
+    const store = squireStore(provider, this.options.registry?.());
+    const service = store?.service ?? provider;
     const label = store?.label ?? (GRUNT_FREE_LABELED_PROVIDERS.has(provider) ? 'Grunt Free' : 'grunt');
     const primaryHost = new URL(origin).hostname;
     const extraHosts = providerAllowedRequestOrigins(provider).map(item => new URL(item).hostname);
@@ -1426,7 +1415,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
   const retired = providers.find(provider => disabledAdapters.has(provider));
   if (retired) throw new Error(`${retired} routing is disabled`);
   const location = options.directory ?? configRoot();
-  const currentRegistry = options.registry?.() ?? bundledRegistry;
+  const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
   const ended = providers.find(id => isRegistryRetired(currentRegistry, id));
   if (ended) throw new Error(`${ended}: free offer is retired`);
   const unsupported = providers.find(id => {
@@ -1509,12 +1498,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       notify('Kilo: free model access verified; no account or API key required');
       providers = providers.filter(provider => provider !== 'kilo');
     }
-    if (providers.includes('millionseek')) {
-      await setupMillionSeek({ directory: location, squire, notify, background: options.background ?? false,
-        connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-        ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'millionseek');
-    }
     if (providers.includes('ifm')) {
       await setupIfm({ directory: location, squire, notify, background: options.background ?? false,
         connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
@@ -1541,48 +1524,24 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         ...(options.signal ? { signal: options.signal } : {}) });
       providers = providers.filter(provider => provider !== 'nous');
     }
-    if (providers.includes('kenari')) {
-      await setupKenari({ directory: location, squire, notify, background: options.background ?? false,
-        connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-        ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'kenari');
-    }
     if (providers.includes('numes')) {
       await setupNumes({ directory: location, squire, notify, background: options.background ?? false,
         connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
         ...(options.signal ? { signal: options.signal } : {}) });
       providers = providers.filter(provider => provider !== 'numes');
     }
-    for (const id of ['fikra', 'openference'] as const) {
+    for (const id of ['fikra'] as const) {
       if (!providers.includes(id)) continue;
       await setupPromotionalApi(id, { directory: location, squire, notify, background: options.background ?? false,
         connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
         ...(options.signal ? { signal: options.signal } : {}) });
       providers = providers.filter(provider => provider !== id);
     }
-    if (providers.includes('aperture-ai')) {
-      await setupAperture({ directory: location, squire, notify, background: options.background ?? false,
-        connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-        ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'aperture-ai');
-    }
-    if (providers.includes('darus')) {
-      await setupDarus({ directory: location, squire, notify, background: options.background ?? false,
-        connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-        ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'darus');
-    }
     if (providers.includes('crowllm')) {
       await setupCrowLLM({ directory: location, squire, notify, background: options.background ?? false,
         connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
         ...(options.signal ? { signal: options.signal } : {}) });
       providers = providers.filter(provider => provider !== 'crowllm');
-    }
-    if (providers.includes('goedel')) {
-      await setupGoedel({ directory: location, squire, notify, background: options.background ?? false,
-        connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-        ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'goedel');
     }
     // Pollinations and Perch retain reuse-only background checks here;
     // BeatAPI can provision missing access while preserving its earlier receipt.
