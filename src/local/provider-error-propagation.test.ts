@@ -241,6 +241,27 @@ it('tracks pool state transitions (idle, working, switching, transient_error, gl
   expect(partial.pool?.detail).toContain('1 route exhausted');
   expect(sources.needsSignup('opencode')).toBe(false);
 
+  // 4b. working while kilo serves a request and opencode remains quota-limited
+  let finishWorkingB!: (value: Completion) => void;
+  vi.mocked(b.complete).mockImplementationOnce(() => new Promise<Completion>(resolve => { finishWorkingB = resolve; }));
+  const turn2b = sources.complete({ ...request, userMessages: ['second-b'] }, AbortSignal.timeout(2000));
+  await vi.waitFor(() => expect(b.complete).toHaveBeenCalledTimes(2));
+  const workingPartial = sources.status();
+  expect(workingPartial.poolState).toBe('working');
+  expect(workingPartial.pool).toMatchObject({
+    state: 'working',
+    exhaustedCount: 1,
+    readyCount: 1,
+    unconfiguredCount: 0,
+    errorCount: 0
+  });
+  expect(workingPartial.pool?.earliestResetAt).toBeGreaterThan(now);
+  expect(workingPartial.pool?.detail).toContain('Routing 1 active request');
+  expect(workingPartial.pool?.detail).toContain('1 route ready');
+  expect(workingPartial.pool?.detail).toContain('1 route exhausted');
+  finishWorkingB({ text: 'kilo ok again' });
+  await turn2b;
+
   // 5. transient_error (second provider hits short 30s limit while first is limited for 1h -> earliest is 30s)
   vi.mocked(b.complete).mockRejectedValueOnce(new SourceError('quota', 'burst', 30));
   await expect(sources.complete({ ...request, userMessages: ['third'] }, AbortSignal.timeout(2000))).rejects.toThrow();
