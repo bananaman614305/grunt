@@ -56,11 +56,9 @@ Set it only when the full text and tool
 payload can be retained, reviewed by staff and used for training, and contains
 no secrets, confidential business information or other people’s personal data.
 
-An image in a conversation (a user turn, a tool result such as a Read of a PNG, or
-older history) no longer ends the conversation: no free source takes images, so the
-local API replaces each image with a short text note and routes the request as text,
-unless an eligible adapter lists image input
-([details](router.md#2-score-back-off-retirement)).
+An image in the newest user message or a tool result the assistant still needs
+to act on requires an image-capable adapter. Text-only adapters get short
+placeholders for earlier images. See the [routing details](router.md#2-score-back-off-retirement).
 
 Automatic selection (`grunt`) sends requests containing function tools
 only to sources that return tool calls to the caller's harness. Native API
@@ -1269,8 +1267,7 @@ In registry routing, other upstream failures, timeouts and provider refusals
 switch immediately under the [router back-off and retirement policy](router.md#2-score-back-off-retirement).
 Caller cancellation stops the chain.
 When no eligible adapter remains, the API distinguishes short transient waits
-from hard global exhaustion: if a route will recover within 60 seconds (or
-`IMAGE_WAIT_SECONDS` for an image request), the API returns HTTP 429 with
+from hard global exhaustion: if a route will recover within 60 seconds, the API returns HTTP 429 with
 `Retry-After` and `X-Grunt-Pool-State: transient_error`; otherwise it fails
 fast with HTTP 402, `x-should-retry: false`, no `Retry-After`,
 `X-Grunt-Pool-State: globally_exhausted`, and `error.code: "globally_exhausted"`

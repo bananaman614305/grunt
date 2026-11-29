@@ -10,6 +10,7 @@ import { localRequestRefusal } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
 import type { ProviderFailureCause } from './provider-error.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
+import { textOnlyImageHistory } from './image-input.js';
 export class SourceError extends Error {
   replay?: 'safe' | 'unsafe';
   failureCause?: ProviderFailureCause;
@@ -259,8 +260,6 @@ export interface Source {
 // keeps the agent loop. Automatic selection skips sources that run their own
 // tools instead (OpenCode). A source the caller names explicitly stays eligible.
 export const needsFunctionTools = (request: ModelRequest) => request.tools.some(tool => tool.type === 'function');
-export const hasImageInput = (request: ModelRequest) => request.imageInput === true
-  || request.messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'));
 // Hosted or native tool types (web_search, custom, ...) that no source can run.
 // Only the type name reaches the message, and only if it looks like a plain identifier.
 export const unsupportedToolTypes = (request: ModelRequest) =>
@@ -638,16 +637,6 @@ export class Sources {
     if (!current) return work();
     return streamObserverStorage.run((id, text) => allow() ? current(id, text) : false, work);
   }
-  // Whether some source could take this request with its image kept: one that lists image input, is set up, and is not
-  // benched for long (an explicitly named source only counts itself; a tools request needs a tool-capable one).
-  // Without a registry each source decides for itself, so this stays true and nothing is rewritten.
-  acceptsImages(request: ModelRequest): boolean {
-    const router = this.registeredRouter;
-    if (!router) return true;
-    const named = this.sources.some(source => source.id === request.model);
-    const toolsRequired = !named && needsFunctionTools(request);
-    return this.sources.some(source => (!named || source.id === request.model) && (!toolsRequired || toolCapable(source)) && !this.unrouted(source.id) && router.imageUsable(source.id));
-  }
   async complete(request: ModelRequest, signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> {
     const parent = currentDiagnosticContext();
     const actor = parent?.actor ? { actor: parent.actor } : {};
@@ -716,10 +705,11 @@ export class Sources {
       const source = this.sources.find(source => source.id === request.model);
       if (!source) throw new SourceError('not_installed', `No source for model ${this.safeModel(request.model)}`);
       if (this.router && !this.router.listed(source.id)) throw new SourceError('not_installed', `${request.model} is not in the current provider registry`);
-      if (this.router && !this.router.supportsInput(source.id, hasImageInput(request))) throw new SourceError('refused', `${request.model} does not support this input modality`);
+      const payload = this.router && !this.router.supportsInput(source.id, true) ? textOnlyImageHistory(request) : request;
+      if (!payload || this.router && !this.router.supportsInput(source.id)) throw new SourceError('refused', `${request.model} does not support this input modality`);
       // A setup probe is one exact-source call, never sticky failover or a
       // retry of a provider refusal. The source retains every normal guard.
-      const completion = await this.observation.complete(source, request, signal);
+      const completion = await this.observation.complete(source, payload, signal);
       signal.throwIfAborted();
       this.registeredRouter?.verified(source.id);
       answeredBy.set(completion, source.id);
@@ -742,7 +732,8 @@ export class Sources {
     const automatic = request.model === 'grunt' || !known;
     if (automatic && request.model !== 'grunt') console.error('grunt model mapping: unrecognized model -> grunt');
     const toolsRequired = automatic && needsFunctionTools(request);
-    const imageRequest = hasImageInput(request);
+    const router = this.registeredRouter;
+    const textRequest = router ? textOnlyImageHistory(request) : request;
     const candidates = automatic ? pool : pool.filter(s => s.id === request.model);
     let last = routedFailure ?? new SourceError('not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
     // A routed pool may report quota for general exhaustion without a retry
@@ -752,12 +743,11 @@ export class Sources {
     let imageBlocked = false;
     for (const source of candidates) {
       signal.throwIfAborted();
-      // Never dispatch an image-bearing request to an unregistered or text-only source
-      // when a registry-backed router governs this pool (including legacy fallbacks).
-      const imageUnsupported = imageRequest && this.registeredRouter !== undefined && !this.registeredRouter.supportsInput(source.id, true);
+      // In the absence of a registry each source decides which input it accepts.
+      const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const blocked = toolsRequired && !toolCapable(source) ? 'tools_unsupported' : this.pending.has(source.id) ? 'pending_setup'
         : this.retired(source.id) ? 'retired' : this.registeredRouter?.trialBusy(source.id) ? 'trial_in_progress'
-        : imageUnsupported ? 'input_unsupported'
+        : imageUnsupported && !textRequest ? 'input_unsupported'
         : this.chainRouter && this.chainRouter.registered(source.id) && !this.dispatchEligible(source.id)
           ? !this.chainRouter.listed(source.id) ? 'not_listed' : this.disabledModels.has(source.id) ? 'disabled' : 'cooldown' : undefined;
       if (blocked) {
@@ -768,7 +758,8 @@ export class Sources {
         if (detail) skipped.set(source.id, detail);
         continue;
       }
-      if (source.acceptsRequest && !source.acceptsRequest(request)) {
+      const payload = imageUnsupported && textRequest ? textRequest : request;
+      if (source.acceptsRequest && !source.acceptsRequest(payload)) {
         this.observeRoute(source.id, 'context_not_approved', true);
         if (!automatic) throw new SourceError('refused', `${source.id} requires approved request context`);
         skipped.set(source.id, 'request context needs approval');
@@ -778,7 +769,7 @@ export class Sources {
       attempted = true;
       let completion: Completion;
       const release = this.registeredRouter?.claimTrial(source.id) ?? (() => {});
-      try { completion = await this.attempt(source, request, signal); }
+      try { completion = await this.attempt(source, payload, signal); }
       catch (error) {
         if (signal.aborted || (error instanceof SourceError && error.code === 'cancelled')) {
           console.error(`grunt source: ${source.id} cancelled for model ${this.safeModel(request.model)}`);

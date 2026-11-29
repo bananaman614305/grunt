@@ -4,19 +4,19 @@ import { createLocalApp, decode } from './api.js';
 import { RequestError, SourceError, Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 
-// An image in a conversation used to set imageInput, which filtered every adapter out (none lists image input) and made the
-// whole conversation fail with a misleading 429 for as long as the image stayed in history. With no source that could take
-// the image, each image block is now a short deterministic text note and the request routes as text.
 const png = 'AAAA'; // three bytes
 const NOTE = '[image omitted (image/png, 3 bytes): no free source on this route accepts images; inspect it with tools instead]';
 const pools: Sources[] = [];
 afterEach(async () => { await Promise.all(pools.splice(0).map(pool => pool.close())); vi.useRealTimers(); });
 const source = (id: string): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: `${id} done` })) });
-function pool(options: { image?: string[]; ids?: string[]; now?: () => number } = {}) {
+function pool(options: { image?: string[]; ids?: string[]; now?: () => number; fixedChain?: boolean; hedgeAfterMs?: number } = {}) {
   const items = (options.ids ?? ['kilo', 'runcrate']).map(source);
   const registry = { ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1,
     modalities: options.image?.includes(item.id) ? ['text', 'image'] as const : ['text'] as const })) } as typeof bundledRegistry;
-  const sources = new Sources(items, { registry: () => registry, random: () => 0, ...(options.now ? { now: options.now } : {}) });
+  const routing = { registry: () => registry, random: () => 0, ...(options.now ? { now: options.now } : {}),
+    ...(options.hedgeAfterMs === undefined ? {} : { hedgeAfterMs: options.hedgeAfterMs }) };
+  const sources = new Sources(items, options.fixedChain ? undefined : routing);
+  if (options.fixedChain) sources.setChainRegistry(routing.registry);
   pools.push(sources);
   return { items, sources, app: createLocalApp(sources) };
 }
@@ -79,22 +79,29 @@ it.each([
   ['messages', 'messages', (blocks: unknown[]) => messagesBody([{ type: 'text', text: 'describe' }, ...blocks]), image],
   ['chat', 'chat/completions', (blocks: unknown[]) => ({ model: 'grunt', tools: [{ type: 'function', function: { name: 'Read', parameters: {} } }], messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, ...blocks] }] }), chatImage],
   ['responses', 'responses', (blocks: unknown[]) => ({ model: 'grunt', tools: [{ type: 'function', name: 'Read', parameters: {} }], input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'describe' }, ...blocks] }] }), responsesImage]
-] as const)('serves a conversation with an image as text when no source takes images (%s route)', async (_name, path, build, block) => {
+] as const)('only substitutes an image from an earlier user turn (%s)', async (_api, path, build, block) => {
   const { items, app } = pool();
-  const response = await post(app, path, build([block]));
+  const fresh = build([block]);
+  const blocked = await post(app, path, fresh);
+  expect(blocked.status).toBe(400);
+  expect(items.flatMap(seen)).toHaveLength(0);
+
+  const followUp = { role: 'user', content: 'continue' };
+  const history = 'input' in fresh
+    ? { ...fresh, input: [...fresh.input, { type: 'message', ...followUp }] }
+    : { ...fresh, messages: [...fresh.messages, followUp] };
+  const response = await post(app, path, history);
   expect(response.status).toBe(200);
   const request = items.flatMap(seen)[0]!;
   expect(request.imageInput).toBeUndefined();
-  expect(request.messages.map(m => m.content).join('\n')).toContain(NOTE);
-  // The same conversation again, with the image still in its history, keeps working and keeps its source.
-  const first = response.headers.get('x-grunt-source');
-  const next = await post(app, path, build([block]));
-  expect(next.status).toBe(200); expect(next.headers.get('x-grunt-source')).toBe(first);
+  expect(request.messages).toEqual([
+    { role: 'user', content: 'describe\n[image omitted]' },
+    { role: 'user', content: 'continue' }
+  ]);
 });
 
-it('leaves the image alone when an adapter that takes images is listed, so the request is routed as sent', async () => {
-  const { items, app, sources } = pool({ image: ['runcrate'] });
-  expect(sources.acceptsImages({ model: 'grunt', messages: [], tools: [], cwd: '/tmp', stream: false, imageInput: true })).toBe(true);
+it('routes a fresh image to an adapter that supports images', async () => {
+  const { items, app } = pool({ image: ['runcrate'] });
   const response = await post(app, 'messages', messagesBody([{ type: 'text', text: 'describe' }, image]));
   expect(response.status).toBe(200);
   const request = items.flatMap(seen)[0]!;
@@ -106,12 +113,16 @@ it('requires a tool-capable image source for a tools request', async () => {
   const items = [source('kilo'), { ...source('runcrate'), supportsFunctionTools: false }];
   const registry = { ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1, modalities: item.id === 'runcrate' ? ['text', 'image'] : ['text'] })) } as typeof bundledRegistry;
   const sources = new Sources(items, { registry: () => registry }); pools.push(sources);
-  const request = { model: 'grunt', messages: [], cwd: '/tmp', stream: false, imageInput: true as const };
-  expect(sources.acceptsImages({ ...request, tools: [] })).toBe(true);
-  expect(sources.acceptsImages({ ...request, tools: [{ type: 'function', function: { name: 'Read', parameters: {} } }] })).toBe(false);
+  const app = createLocalApp(sources);
+  const response = await post(app, 'messages', messagesBody([image]));
+  expect(response.status).toBe(400);
+  expect(items.flatMap(seen)).toHaveLength(0);
+  const withoutTools = await post(app, 'messages', messagesBody([image], { tools: undefined }));
+  expect(withoutTools.status).toBe(200);
+  expect(items[1]!.complete).toHaveBeenCalledOnce();
 });
 
-it('keeps the image for a briefly benched image source (a true 429 with its retry time) and substitutes when it is gone for long', async () => {
+it('retains fresh images during quota waits and lets history use the pool', async () => {
   let now = 1_000_000;
   const { items, sources, app } = pool({ image: ['runcrate'], now: () => now });
   const request = { model: 'grunt', messages: [{ role: 'user', content: 'x' }], tools: [], cwd: '/tmp', stream: false, imageInput: true as const };
@@ -119,28 +130,86 @@ it('keeps the image for a briefly benched image source (a true 429 with its retr
   // A short quota window (<= 60s): waiting is honest, so the image stays and the answer is a real 429.
   vi.mocked(capable.complete).mockRejectedValue(new SourceError('quota', 'limit', 45));
   await sources.complete({ ...request, tools: [], messages: [{ role: 'user', content: 'prime' }] }, AbortSignal.timeout(2000)).catch(() => undefined);
-  expect(sources.acceptsImages(request)).toBe(true);
   const kept = await post(app, 'messages', messagesBody([{ type: 'text', text: 'describe' }, image], { tools: undefined }));
   expect(kept.status).toBe(429); expect(Number(kept.headers.get('retry-after'))).toBeGreaterThan(0);
   expect(Number(kept.headers.get('retry-after'))).toBeLessThanOrEqual(60);
   expect(JSON.stringify(vi.mocked(capable.complete).mock.calls.at(-1)?.[0].messages ?? '')).not.toContain('image omitted');
-  // Once it is benched beyond the 60s window (e.g. hours), the image no longer holds the conversation: it is answered as text.
+  // Long cooldowns still preserve the current image and return pool exhaustion.
   now += 200_000;
   vi.mocked(capable.complete).mockRejectedValue(new SourceError('quota', 'daily limit', 6 * 3600));
   await sources.complete({ ...request, messages: [{ role: 'user', content: 'prime again' }] }, AbortSignal.timeout(2000)).catch(() => undefined);
-  expect(sources.acceptsImages(request)).toBe(false);
-  const text = await post(app, 'messages', messagesBody([{ type: 'text', text: 'describe' }, image], { tools: undefined }));
-  expect(text.status).toBe(200);
+  const fresh = await post(app, 'messages', messagesBody([image]));
+  expect(fresh.status).toBe(402);
+  expect(seen(items[0]!)).toHaveLength(0);
+  const history = messagesBody([image]);
+  const next = await post(app, 'messages', { ...history, messages: [...history.messages, { role: 'user', content: 'continue' }] });
+  expect(next.status).toBe(200);
+  expect(seen(items[0]!)[0]!.messages[0]!.content).toBe('[image omitted]');
 });
 
-it('does not break an explicit request for an image-capable source, and answers text-only named sources as text', async () => {
-  const { items, app } = pool({ image: ['runcrate'] });
-  const capable = await post(app, 'messages', messagesBody([{ type: 'text', text: 'describe' }, image], { model: 'runcrate', tools: undefined }));
+it.each([false, true])('passes original history to a named vision source and uses a label on a named text source (fixed chain: %s)', async fixedChain => {
+  const { items, app } = pool({ image: ['runcrate'], fixedChain });
+  const history = messagesBody([{ type: 'text', text: 'describe' }, { ...image, filename: 'diagram.png' }]);
+  history.messages.push({ role: 'user', content: 'continue' });
+  const capable = await post(app, 'messages', { ...history, model: 'runcrate' });
   expect(capable.status).toBe(200);
-  expect(seen(items.find(item => item.id === 'runcrate')!)[0]!.imageInput).toBe(true);
-  const plain = await post(app, 'messages', messagesBody([{ type: 'text', text: 'describe' }, image], { model: 'kilo', tools: undefined }));
+  expect(seen(items[1]!)[0]).toMatchObject({
+    imageInput: true,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, chatImage] }, { role: 'user', content: 'continue' }]
+  });
+  const plain = await post(app, 'messages', { ...history, model: 'kilo' });
   expect(plain.status).toBe(200);
-  expect(seen(items.find(item => item.id === 'kilo')!)[0]!.imageInput).toBeUndefined();
+  expect(seen(items[0]!)[0]!.imageInput).toBeUndefined();
+  expect(seen(items[0]!)[0]!.messages[0]!.content).toBe('describe\n[image omitted: diagram.png]');
+});
+
+it('requires vision for the current tool result, then omits the image once an assistant has acted on it', async () => {
+  const { items, app } = pool({ image: ['runcrate'] });
+  const messages = [
+    { role: 'user', content: 'inspect the image' },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Read', input: {} }] },
+    { role: 'user', content: [
+      { type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'screenshot' }, image] },
+      { type: 'text', text: 'use it for the report' }
+    ] }
+  ];
+  const current = await post(app, 'messages', messagesBody('', { messages }));
+  expect(current.status).toBe(200);
+  expect(items[0]!.complete).not.toHaveBeenCalled();
+  expect(seen(items[1]!)[0]!.messages[2]).toEqual({ role: 'tool', tool_call_id: 'toolu_1', content: [{ type: 'text', text: 'screenshot' }, chatImage] });
+
+  const next = await post(app, 'messages', messagesBody('', { model: 'kilo', messages: [
+    ...messages, { role: 'assistant', content: 'The screenshot shows a chart' }, { role: 'user', content: 'summarize your findings' }
+  ] }));
+  expect(next.status).toBe(200);
+  expect(seen(items[0]!)[0]!.messages[2]).toEqual({ role: 'tool', tool_call_id: 'toolu_1', content: 'screenshot\n[image omitted]' });
+});
+
+it('uses the text-only history on same-request failover from a vision source', async () => {
+  const { items, app } = pool({ image: ['kilo'] });
+  vi.mocked(items[0]!.complete).mockRejectedValue(new SourceError('quota', 'hourly limit', 3600));
+  const body = messagesBody([image]);
+  body.messages.push({ role: 'user', content: 'continue' });
+  const response = await post(app, 'messages', body);
+  expect(response.status).toBe(200);
+  expect(seen(items[0]!)[0]!.messages[0]!.content).toEqual([chatImage]);
+  expect(seen(items[1]!)[0]!.messages[0]!.content).toBe('[image omitted]');
+});
+
+it.each(['kilo', 'runcrate'])('chooses the history per route when hedging to %s', async backup => {
+  const ids = backup === 'kilo' ? ['runcrate', 'kilo'] : ['kilo', 'runcrate'];
+  const { items: [primary, secondary], app } = pool({ ids, image: ['kilo'], hedgeAfterMs: 10 });
+  vi.mocked(primary!.complete).mockImplementation((_request, signal) => new Promise((_resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }));
+  const body = messagesBody([image]);
+  body.messages.push({ role: 'user', content: 'continue' });
+  const response = await post(app, 'messages', body);
+  expect(response.status).toBe(200);
+  expect(response.headers.get('x-grunt-source')).toBe(backup);
+  for (const item of [primary!, secondary!]) {
+    expect(seen(item)[0]!.messages[0]!.content).toEqual(item.id === 'kilo' ? [chatImage] : '[image omitted]');
+  }
 });
 
 it('answers an image request that reaches the router unchanged with an invalid-request error, not a quota error', async () => {

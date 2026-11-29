@@ -12,6 +12,7 @@ import { currentDiagnosticContext, withDiagnosticContext } from './diagnostics.j
 import type { DiagnosticContext } from './diagnostics.js';
 import { OBSERVATION_PATH, observationLimit, observeDaemon } from './observe.js';
 import type { ObservationRuntime } from './observe.js';
+import { rememberImageLabel } from './image-input.js';
 type Obj = Record<string, unknown>;
 const object = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
 const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
@@ -32,10 +33,7 @@ function historicalCalls(calls: unknown): ToolCall[] | undefined {
     return fn && typeof fn === 'object' && !Array.isArray(fn) ? { ...call, function: { ...fn, arguments: historicalArguments((fn as Obj).arguments) } } : call;
   });
 }
-// Image blocks of the three wire formats. A conversation that holds an image is preserved as structured
-// OpenAI-style content parts when an image-capable route can serve it. When no source on the route accepts
-// images, each image block is replaced by a short, deterministic note instead of failing the conversation:
-// the same bytes always give the same note, and the note never carries data, a URL or a path.
+// Normalize images from all three wire formats into OpenAI-style content parts.
 const IMAGE_BLOCKS = new Set(['image', 'input_image', 'image_url']);
 const IMAGE_DATA_URL = /^data:image\/[a-z0-9.+-]{1,40}(?:;[^,;]*)*;base64,[A-Za-z0-9+/=\s]+$/i;
 const IMAGE_MEDIA_TYPE = /^image\/[a-z0-9.+-]{1,40}$/i;
@@ -128,7 +126,12 @@ function decodeContent(v: unknown): MessageContent {
       if (value) parts.push({ type: 'text', text: value });
     } else if (isImage(p)) {
       const part = imagePart(p);
-      if (part) { parts.push(part); hasValidImage = true; }
+      if (part) {
+        const ref = object(p.image_url), source = object(p.source);
+        rememberImageLabel(part, p.alt, p.filename, ref.alt, ref.filename, source.alt, source.filename);
+        parts.push(part);
+        hasValidImage = true;
+      }
     } else if (p.type === 'tool_result') {
       const nested = decodeContent(p.content);
       if (typeof nested === 'string') { if (nested) parts.push({ type: 'text', text: nested }); }
@@ -409,8 +412,8 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       try {
         const body = object(await c.req.json());
         request = decode(body, api, options.cwd);
-        // Same conversation as text when no source could take the image, or when an image block carried no forwardable data/URL.
-        if (request.imageInput && !sources.acceptsImages(request) || !request.imageInput && bodyHasImage(body, api)) {
+        // Keep the text note for image references that carry no forwardable data or URL.
+        if (!request.imageInput && bodyHasImage(body, api)) {
           request = decode(body, api, options.cwd, { omitImages: true });
         }
         includeUsage = api === 'chat' && object(body.stream_options).include_usage === true;

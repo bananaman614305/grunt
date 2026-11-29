@@ -5,7 +5,8 @@ import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { Sources, RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, hasImageInput, needsFunctionTools, toolCapable, withAttemptStream, NO_TOOL_SOURCE } from './source.js';
+import { Sources, RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, needsFunctionTools, toolCapable, withAttemptStream, NO_TOOL_SOURCE } from './source.js';
+import { textOnlyImageHistory } from './image-input.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { formatResetCountdown } from './provider-error.js';
 import type { Completion, ErrorCode, ModelRequest, SlowUpstreamPolicy, Source } from './source.js';
@@ -49,9 +50,6 @@ export const FIRST_DRAW_IDLE_WAIT_MS = 3000;
 // Total wall-clock budget for cold admission probes when zero sources are immediately eligible.
 // Prevents a dead or exhausted pool from stalling for tens of seconds before failing fast.
 export const COLD_POOL_PROBE_BUDGET_MS = 6000;
-// An image-capable source benched for longer than this no longer keeps the image in the conversation (see imageUsable).
-export const IMAGE_WAIT_SECONDS = TRANSIENT_RETRY_WINDOW_SECONDS;
-
 export const HEDGE_AFTER_MS = 8000;
 const backupUnavailable = Symbol('backup eligibility changed');
 const attemptProgress = new AsyncLocalStorage<{ commit: () => boolean; progress: () => void }>();
@@ -229,14 +227,6 @@ export class StickyRouter {
   private imageListed(id: string) {
     return this.registered(id) && this.options.registry().adapters.some(adapter => adapter.id === id && adapter.modalities.includes('text') && adapter.modalities.includes('image') && !scoutRetired(adapter, this.now()));
   }
-  // An image-capable source that can serve soon: listed, set up, not retired, and not benched longer than
-  // IMAGE_WAIT_SECONDS. The caller keeps the image for it (a short wait or a true 429 retry is honest); beyond that
-  // the conversation is better served as text now than held for a source that is gone for hours.
-  imageUsable(id: string) {
-    if (!this.imageListed(id) || this.options.disabled?.has(id) || this.options.pending?.has(id) || this.retired(id)) return false;
-    const until = this.cooldown(id)?.until;
-    return until === undefined || until <= this.now() + IMAGE_WAIT_SECONDS * 1000;
-  }
   private async git(cwd: string, args: string[], signal: AbortSignal) {
     return (await exec('git', ['-C', cwd, ...args], { signal, timeout: 10000, maxBuffer: 1024 * 1024 })).stdout.trim();
   }
@@ -246,17 +236,16 @@ export class StickyRouter {
     catch { /* Non-git and unborn directories use prompt/output handoff only. */ }
     return task;
   }
-  private async handoff(request: ModelRequest, task: Task, signal: AbortSignal) {
+  private async handoff(cwd: string, task: Task, signal: AbortSignal) {
     let work = '';
     if (task.checkpoint) {
       try {
-        const status = await this.git(request.cwd, ['status', '--short'], signal);
-        const diff = await this.git(request.cwd, ['diff', task.checkpoint, '--'], signal);
+        const status = await this.git(cwd, ['status', '--short'], signal);
+        const diff = await this.git(cwd, ['diff', task.checkpoint, '--'], signal);
         work = `\nWorking tree status:\n${status}\nChanges since task start:\n${diff}\n`;
       } catch { work = '\nWorking tree snapshot unavailable. Inspect the current files before continuing.\n'; }
     }
-    const prompt = `Original task:\n${task.original}\n${work}\nPrevious adapter output (last 4 KB):\n${Buffer.from(task.output).subarray(-4096).toString('utf8')}\nContinue this task from the current state. Do not restart.`;
-    return { ...request, messages: [...request.messages, { role: 'user', content: prompt }], handoffPrompt: prompt };
+    return `Original task:\n${task.original}\n${work}\nPrevious adapter output (last 4 KB):\n${Buffer.from(task.output).subarray(-4096).toString('utf8')}\nContinue this task from the current state. Do not restart.`;
   }
   private exhausted(
     toolsRequired: boolean,
@@ -442,7 +431,9 @@ export class StickyRouter {
     // A turn bound to a source without function-tool support switches (with handoff)
     // when the client attaches tools, unless the caller named that source explicitly.
     const toolsRequired = needsFunctionTools(request) && !explicit;
-    const imageRequest = hasImageInput(request);
+    const textRequest = textOnlyImageHistory(request);
+    const imageRequired = textRequest === undefined;
+    const requestFor = (id: string) => textRequest && textRequest !== request && !this.supportsInput(id, true) ? textRequest : request;
     const attempted = new Set<string>(), refused = new Set<string>();
     let imageRefusal: SourceError | undefined;
     const observedEligible = new Set<string>();
@@ -466,7 +457,7 @@ export class StickyRouter {
       const adapter = this.options.registry().adapters.find(a => a.id === id
         && this.registered(a.id));
       if (!adapter) return 'not_listed';
-      if (!adapter.modalities.includes('text') || imageRequest && !adapter.modalities.includes('image')) return 'input_unsupported';
+      if (!adapter.modalities.includes('text') || imageRequired && !adapter.modalities.includes('image')) return 'input_unsupported';
       if (scoutRetired(adapter, this.now()) || this.retired(id)) return 'retired';
       if (this.trialBusy(id)) return 'trial_in_progress';
       if (this.options.disabled?.has(id)) return 'disabled';
@@ -477,14 +468,14 @@ export class StickyRouter {
     const stopObserving = context?.sink && observeEligible ? observation.observePositiveAvailability((id, at) => {
       const source = checking.get(id);
       if (!source || signal.aborted || attempted.has(id) || dispatchBlockReason(id)
-        || (this.cooldown(id)?.until ?? 0) > at || source.acceptsRequest && !source.acceptsRequest(request)) return;
+        || (this.cooldown(id)?.until ?? 0) > at || source.acceptsRequest && !source.acceptsRequest(requestFor(id))) return;
       reportEligible(id, at);
     }) : undefined;
     try {
       for (;;) {
         signal.throwIfAborted();
         const registered = this.options.registry().adapters.filter(a => this.registered(a.id));
-        const adapters = registered.filter(a => a.modalities.includes('text') && (!imageRequest || a.modalities.includes('image')));
+        const adapters = registered.filter(a => a.modalities.includes('text') && (!imageRequired || a.modalities.includes('image')));
         let eligible: Candidate[] = [];
         const unknown: Source[] = [];
         const retryTimes: number[] = [];
@@ -506,7 +497,7 @@ export class StickyRouter {
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
             continue;
           }
-          if (source.acceptsRequest && !source.acceptsRequest(request)) {
+          if (source.acceptsRequest && !source.acceptsRequest(requestFor(source.id))) {
             skip(source.id, 'context_not_approved');
             if (source.id === request.model) throw new SourceError('refused', `${source.id} requires approved request context`);
             continue;
@@ -607,8 +598,8 @@ export class StickyRouter {
             }
           }
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
-          const imageRefused = imageRequest && !this.sources.some(source => (!explicit || source.id === request.model) && !this.options.unrouted?.has(source.id) && this.imageListed(source.id));
-          const failure = imageRefused ? new RequestError('This conversation contains an image, but no source on this route accepts image input; remove the image or continue in text')
+          const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model) && !this.options.unrouted?.has(source.id) && (!toolsRequired || toolCapable(source)) && this.imageListed(source.id));
+          const failure = imageRefused ? new RequestError('This request needs an image, but no source on this route accepts image input; remove the image or continue in text')
             : imageRefusal && !transient ? new SourceError('refused', imageRefusal.message, undefined, undefined, imageRefusal.diagnostics)
             : this.exhausted(toolsRequired, retryTimes, refused.size, transient, pendingWait, counts);
           // Keep the task reserved until its fallback has settled.
@@ -685,7 +676,7 @@ export class StickyRouter {
           // payload. Handoff would append an unchecked local diff and prior output.
           const handoff = switched && !explicit && !selected.source.acceptsRequest;
           if (handoff) observeRequestPhase('preparing_handoff', selected.source.id);
-          const input = handoff ? await this.handoff({ ...request, cwd }, task, signal) : { ...request, cwd };
+          const handoffPrompt = handoff ? await this.handoff(cwd, task, signal) : undefined;
           // Availability and handoff can yield while maintenance records a newer cooldown.
           if ((this.cooldown(selected.source.id)?.until ?? 0) > this.now()) {
             skip(selected.source.id, 'cooldown');
@@ -705,7 +696,7 @@ export class StickyRouter {
           const safeToRace = (source: Source) => source.inferenceOnly || adapters.some(a => a.id === source.id && a.kind === 'model');
           const backupEligible = (source: Source) => safeToRace(source) && !this.options.unrouted?.has(source.id)
             && !dispatchBlockReason(source.id) && !this.awaitingProbe(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
-            && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(request))
+            && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
             && (!toolsRequired || toolCapable(source) && (!NATIVE_TOOL_SOURCES_FIRST || bridgedTools(source) === bridgedTools(primary)));
           const backup = () => {
             const source = this.sources.find(source => !attempted.has(source.id) && !this.busy(source.id) && backupEligible(source));
@@ -713,14 +704,17 @@ export class StickyRouter {
             return source;
           };
           const run = async (source: Source, child: AbortSignal) => {
-            let payload = input;
+            let continuation = handoffPrompt;
             if (source !== primary) {
-              if (source.acceptsRequest) payload = { ...request, cwd };
-              else if (!handoff && (switched || bound)) payload = await this.handoff({ ...request, cwd }, task, child);
+              if (source.acceptsRequest) continuation = undefined;
+              else if (!handoff && (switched || bound)) continuation = await this.handoff(cwd, task, child);
               child.throwIfAborted();
               if (!backupEligible(source) || this.busy(source.id, 1)) throw backupUnavailable;
               this.options.observe?.(source.id, 'fallback');
             }
+            const input = requestFor(source.id);
+            const payload: ModelRequest = continuation === undefined ? { ...input, cwd }
+              : { ...input, cwd, messages: [...input.messages, { role: 'user', content: continuation }], handoffPrompt: continuation };
             return this.options.attempt ? this.options.attempt(source, payload, child)
               : withAttemptStream(source.id, () => observation.complete(source, payload, child));
           };
@@ -728,7 +722,7 @@ export class StickyRouter {
             if (failure.code === 'cancelled') return;
             if (localRequestRefusal(failure)) {
               refused.add(source.id);
-              if (imageRequest && failure.diagnostics?.failureReason === 'request_body') {
+              if (textRequest !== request && failure.diagnostics?.failureReason === 'request_body' && this.supportsInput(source.id, true)) {
                 imageRefusal ??= failure;
                 skipped.set(source.id, 'no free vision model is currently available');
               } else {
