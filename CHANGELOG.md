@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## 0.10.31 — 2026-11-29
+
+- Improve coding reliability across deadlines, Pi context, and routing: raise the first-output, idle, and backup-hedge deadlines (`45s`, `25s`, and `20s`), fail over after `60s` of reasoning-only streaming without visible text or tool calls, raise Pi's default working context window to `128,000` tokens (migrating existing managed `65,536`-token configs), promote Token Harbor and Runcrate (`DeepSeek V4.1 Flash`) to `stable` tier weights, and exclude Kilo's `reflection/beam-free` from tool-calling rotations (#307).
+- Fail over on empty final completions (`response_empty`) when a source finishes with no tool calls and only empty or whitespace text (unless truncated by `length`), and hold leading whitespace until non-whitespace text arrives before committing streamed output (#306).
+
 ## 0.10.30 — 2026-11-29
 
 - Migrate the remaining compatible providers (`zro`, `tokenharbor`, `runcrate`, `cloudflare`, `fikra`, `reflection-beam`) onto registry-driven generalized adapters, and drive native browser auth for `mistral-vibe`, `livekit`, `perch`, `nous`, and `freepi` from the bundled registry (#304).
