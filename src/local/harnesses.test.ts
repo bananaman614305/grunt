@@ -2,12 +2,12 @@ import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { HARNESSES, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, opencodeProfilePath, runHarness } from './harnesses.js';
+import { HARNESSES, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, opencodeProfilePath, runHarness } from './harnesses.js';
 
 let dir: string;
 afterEach(async () => { vi.unstubAllEnvs(); if (dir) await rm(dir, { recursive: true, force: true }); });
 const backups = async (directory: string) => (await readdir(directory)).filter(name => name.includes('.grunt-backup-'));
-const managedPi = (port = 19878, contextWindow = 128000) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
+const managedPi = (port = 19878, contextWindow = 65536) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
   models: [{ id: 'grunt', name: 'grunt', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: 4096 }] });
 async function piFixture(provider = managedPi()) {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-test-'));
@@ -19,13 +19,14 @@ async function piFixture(provider = managedPi()) {
 }
 
 it('Pi: uses an efficient working window without changing global compaction settings', async () => {
+  expect(PI_WORKING_CONTEXT_TOKENS).toBe(128000);
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-default-'));
   vi.stubEnv('PI_CODING_AGENT_DIR', dir);
   const env = { PI_CODING_AGENT_DIR: dir }, settings = '{"defaultProvider":"other","compaction":{"keepRecentTokens":12000}}';
   await writeFile(join(dir, 'settings.json'), settings, { mode: 0o600 });
   await configurePi(19878, { env });
   const written = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text', 'image'], contextWindow: 65536, maxTokens: 65536 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text', 'image'], contextWindow: 128000, maxTokens: 65536 });
   expect(await readFile(join(dir, 'settings.json'), 'utf8')).toBe(settings);
   expect((await stat(join(dir, 'models.json'))).mode & 0o777).toBe(0o600);
 });
@@ -48,16 +49,17 @@ it('Pi migration updates the managed legacy working window and output budget and
   const f = await piFixture();
   const first = await migrateManagedPiWorkingContext(19878, f.env);
   expect(first.changed).toBe(true);
+  expect(first.contextChanged).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result).toEqual({ ...f.saved, providers: { ...f.saved.providers, grunt: { ...f.saved.providers.grunt,
-    models: [{ ...f.saved.providers.grunt.models[0], input: ['text', 'image'], contextWindow: 65536, maxTokens: 65536 }] } } });
+    models: [{ ...f.saved.providers.grunt.models[0], input: ['text', 'image'], contextWindow: 128000, maxTokens: 65536 }] } } });
   expect(first.changed && first.backup && JSON.parse(await readFile(first.backup, 'utf8'))).toEqual(f.saved);
   expect(first.changed && first.backup && (await stat(first.backup)).mode & 0o777).toBe(0o600);
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
   expect(await backups(dir)).toHaveLength(1);
 });
 
-it.each([65536, 200000])('Pi migration replaces the old output budget while keeping the working window (%s)', async contextWindow => {
+it.each([128000, 200000])('Pi migration replaces the old output budget while keeping the working window (%s)', async contextWindow => {
   const f = await piFixture(managedPi(19878, contextWindow));
   expect((await migrateManagedPiWorkingContext(19878, f.env)).changed).toBe(true);
   const written = JSON.parse(await readFile(f.path, 'utf8'));
@@ -66,7 +68,7 @@ it.each([65536, 200000])('Pi migration replaces the old output budget while keep
 });
 
 it('Pi setup and migration upgrade managed input modalities from text-only to text+image without clobbering customizations', async () => {
-  const existing = managedPi(19878, 65536);
+  const existing = managedPi(19878, 128000);
   existing.models[0]!.maxTokens = 65536;
   const f = await piFixture(existing);
   const migrated = await migrateManagedPiWorkingContext(19878, f.env);
@@ -74,14 +76,16 @@ it('Pi setup and migration upgrade managed input modalities from text-only to te
   expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0].input).toEqual(['text', 'image']);
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
 
-  // configurePi also upgrades managed input: ['text'] cleanly and stays idempotent.
-  const f2 = await piFixture(existing);
+  // configurePi upgrades managed legacy 65536 context and input: ['text'] cleanly and stays idempotent.
+  const legacy64k = managedPi(19878, 65536);
+  legacy64k.models[0]!.maxTokens = 65536;
+  const f2 = await piFixture(legacy64k);
   expect((await configurePi(19878, { env: f2.env })).changed).toBe(true);
-  expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0].input).toEqual(['text', 'image']);
+  expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text', 'image'], contextWindow: 128000 });
   expect(await configurePi(19878, { env: f2.env })).toEqual({ changed: false });
 
   // User-customized input modalities are preserved untouched.
-  const custom = { ...managedPi(19878, 65536), models: [{ ...managedPi(19878, 65536).models[0], maxTokens: 65536, input: ['text', 'audio'] }] };
+  const custom = { ...managedPi(19878, 128000), models: [{ ...managedPi(19878, 128000).models[0], maxTokens: 65536, input: ['text', 'audio'] }] };
   const f3 = await piFixture(custom as ReturnType<typeof managedPi>);
   expect(await migrateManagedPiWorkingContext(19878, f3.env)).toEqual({ changed: false });
   await configurePi(19878, { env: f3.env });
@@ -172,11 +176,11 @@ it.each(['', 'nonsense', '1', '65535', '200001', '1.5'])('Pi validates the expli
   expect(await readFile(f.path, 'utf8')).toBe(original);
 });
 
-it('Pi honors an explicit supported working window without changing unrelated providers', async () => {
-  const f = await piFixture();
-  await configurePi(19878, { env: { ...f.env, GRUNT_WORKING_CONTEXT_TOKENS: '100000' } });
+it.each(['65536', '100000'])('Pi honors an explicit supported working window (%s) without changing unrelated providers', async value => {
+  const f = await piFixture(managedPi(19878, 128000));
+  await configurePi(19878, { env: { ...f.env, GRUNT_WORKING_CONTEXT_TOKENS: value } });
   const result = JSON.parse(await readFile(f.path, 'utf8'));
-  expect(result.providers.grunt.models[0].contextWindow).toBe(100000);
+  expect(result.providers.grunt.models[0].contextWindow).toBe(Number(value));
   expect(result.providers.other).toEqual(f.saved.providers.other);
 });
 

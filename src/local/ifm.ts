@@ -260,7 +260,7 @@ export class Ifm implements Source {
           emitStreamText(text);
         } : undefined;
         reply = await readPromotionalStream(response, IFM_MODEL, signal, { ...(progress ? { progress } : {}), ...(onText ? { text: onText } : {}), failure: reason => { streamFailure ??= reason; }, cleanup: () => {},
-          maxBytes: IFM_STREAM_BYTES, reasoning: delta => { if (thinking.length < IFM_REASONING_CHARS) thinking += delta; },
+          maxBytes: IFM_STREAM_BYTES, maxReasoningOnlyMs: IFM_FIRST_OUTPUT_MS, reasoning: delta => { if (thinking.length < IFM_REASONING_CHARS) thinking += delta; },
           // A stream without usage is not accepted: the token counts and the zero-charge check need it.
           result: usage => { if (!usable(usage)) throw new Error('Invalid completion'); } });
         reasoning = thinking;

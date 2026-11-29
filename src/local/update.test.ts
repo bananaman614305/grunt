@@ -150,7 +150,7 @@ async function fixture(settings: Settings = {}) {
   return { directory, runtime, piDirectory, options, calls, urls, metadata, preserved, replacement, legacyFile: settings.platform === 'darwin' ? plist : unit, counts: () => ({ stops, starts, active }) };
 }
 
-async function legacyPi(directory: string, port = 18792, contextWindow = 128000) {
+async function legacyPi(directory: string, port = 18792, contextWindow = 65536) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, 'models.json');
   const saved = { defaultProvider: 'other', providers: { other: { apiKey: 'synthetic-private-other' }, grunt: {
@@ -182,7 +182,7 @@ it.each([true, false])('migrates the matching managed Pi window only after a suc
   const result = await updateRuntime({ ...f.options, notify: line => lines.push(line) });
   expect(result.active).toBe(active);
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 65536, maxTokens: 65536 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 128000, maxTokens: 65536 });
   expect(written.providers.grunt.baseUrl).toBe('http://127.0.0.1:18792/v1');
   expect(written.providers.grunt.models[1]).toEqual(pi.saved.providers.grunt.models[1]);
   expect(written.providers.other).toEqual(pi.saved.providers.other);

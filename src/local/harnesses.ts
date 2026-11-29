@@ -42,7 +42,8 @@ async function readJson(path: string, what: string) {
   }
 }
 
-export const PI_WORKING_CONTEXT_TOKENS = 65536;
+export const PI_WORKING_CONTEXT_TOKENS = 128000;
+const PI_MIN_WORKING_CONTEXT_TOKENS = 65536;
 // The native output limit of Zro's DeepSeek model. Pi uses 16384 if omitted.
 const PI_MAX_OUTPUT_TOKENS = 65536;
 const PI_MODEL_INPUT = ['text', 'image'] as const;
@@ -56,7 +57,7 @@ const privatePiMode = (mode: number) => process.platform === 'win32' || (mode & 
 function piContext(env: NodeJS.ProcessEnv, explicit?: number) {
   const setting = explicit ?? (env.GRUNT_WORKING_CONTEXT_TOKENS === undefined ? PI_WORKING_CONTEXT_TOKENS
     : /^\d+$/.test(env.GRUNT_WORKING_CONTEXT_TOKENS) ? Number(env.GRUNT_WORKING_CONTEXT_TOKENS) : NaN);
-  if (!Number.isSafeInteger(setting) || setting < PI_WORKING_CONTEXT_TOKENS || setting > 200000) {
+  if (!Number.isSafeInteger(setting) || setting < PI_MIN_WORKING_CONTEXT_TOKENS || setting > 200000) {
     throw new Error('GRUNT_WORKING_CONTEXT_TOKENS must be an integer from 65536 to 200000');
   }
   return setting;
@@ -172,7 +173,7 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
     if (model.id !== 'grunt') return model;
     const managed = managedPiModel(model);
     return { ...model, ...(managed ? { input: [...PI_MODEL_INPUT], maxTokens: PI_MAX_OUTPUT_TOKENS } : {}),
-      ...(explicit || managed && model.contextWindow === 128000 ? { contextWindow } : {}) };
+      ...(explicit || managed && model.contextWindow === 65536 ? { contextWindow } : {}) };
   });
   if (!primary.length) merged.push(generated.models[0]!);
   return writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...generated, models: merged } } });
@@ -185,7 +186,7 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
   if (!localPiProvider(provider, port)) return { changed: false };
   const selected = provider as Record<string, unknown>, models = piModels(selected), primary = models.filter(model => model.id === 'grunt');
   if (primary.length !== 1) return { changed: false };
-  const model = primary[0]!, from = options.fromContextWindows ?? [128000];
+  const model = primary[0]!, from = options.fromContextWindows ?? [65536];
   if (!managedPiModel(model)) return { changed: false };
   const contextWindow = typeof model.contextWindow === 'number' && from.includes(model.contextWindow) ? target : model.contextWindow;
   if (model.maxTokens === PI_MAX_OUTPUT_TOKENS && model.contextWindow === contextWindow && hasCurrentPiModelInput(model.input)) return { changed: false };

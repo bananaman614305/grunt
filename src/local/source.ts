@@ -283,8 +283,8 @@ export const toolCapable = (source: Source) => source.supportsFunctionTools === 
 export const bridgedTools = (source: Source) => source.jsonToolBridge === true;
 export const NO_TOOL_SOURCE = 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets';
 // A source that has not produced first output by this time counts as failed.
-export const FIRST_OUTPUT_MS = 12000;
-export const DEFAULT_IDLE_MS = 15000;
+export const FIRST_OUTPUT_MS = 45000;
+export const DEFAULT_IDLE_MS = 25000;
 export class Sources {
   private router: StickyRouter | undefined;
   // Registry-aware retirement and back-off state for a fixed source chain (no routed pool).

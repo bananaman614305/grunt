@@ -389,29 +389,29 @@ it('lists exact free models with Particle, then Reflection Beam, then catalog or
 });
 const LFM = 'liquid/lfm-3-1.7b:free';
 const toolRotation = () => [model(LFM), model('nvidia/nemotron-3.5-lightning:free'), model(KILO_BEAM), model()];
-it('keeps the 1.7B liquid model out of the rotation for tool requests only, with evidence recorded', async () => {
-  expect([...KILO_NOT_FOR_TOOL_WORK]).toEqual([LFM]);
+it('keeps excluded models out of the rotation for tool requests only, with evidence recorded', async () => {
+  expect([...KILO_NOT_FOR_TOOL_WORK]).toEqual([LFM, KILO_BEAM]);
   const sent = async (tools: unknown[]) => {
     const f = fixture({ catalogRows: toolRotation(), infer: () => new Response('limited', { status: 429, headers: { 'retry-after': '60' } }) });
     await expect(f.source.complete({ ...request(), tools: tools as ModelRequest['tools'] }, new AbortController().signal)).rejects.toMatchObject({ code: 'quota' });
     return f.posts().map(([, init]) => sentModel(init));
   };
-  // Every model limited: a tool request never reaches the small model, a text request still does (the old rotation).
-  expect(await sent([tool])).toEqual([KILO_PARTICLE, KILO_BEAM, 'nvidia/nemotron-3.5-lightning:free']);
+  // Every model limited: a tool request skips both excluded models, while a text request keeps the full rotation.
+  expect(await sent([tool])).toEqual([KILO_PARTICLE, 'nvidia/nemotron-3.5-lightning:free']);
   expect(await sent([])).toEqual([KILO_PARTICLE, KILO_BEAM, LFM, 'nvidia/nemotron-3.5-lightning:free']);
 });
-it('falls back to the whole rotation for a tool request when only excluded models remain', async () => {
-  const f = fixture({ catalogRows: [model(LFM)], infer: init => Response.json(result({ model: sentModel(init) })) });
-  await expect(f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).resolves.toMatchObject({ servedModel: LFM });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([LFM]);
+it.each([LFM, KILO_BEAM])('falls back to the whole rotation for a tool request when only excluded model %s remains', async excluded => {
+  const f = fixture({ catalogRows: [model(excluded)], infer: init => Response.json(result({ model: sentModel(init) })) });
+  await expect(f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).resolves.toMatchObject({ servedModel: excluded });
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([excluded]);
 });
-it('does not change the listed free models or availability, and never selects the small model as the remembered first choice for tools', async () => {
+it.each([LFM, KILO_BEAM])('does not change listed free models or availability, and never selects %s as the remembered first choice for tools', async excluded => {
   const rows = toolRotation(), fetcher = async () => Response.json({ data: rows });
-  expect(await verifyKiloAccess({ fetcher })).toContain(LFM);
-  // A text request answered by the small model makes it the remembered first choice; a later tool request skips it.
-  const f = fixture({ catalogRows: [model(LFM), model(KILO_PARTICLE)], infer: init => sentModel(init) === KILO_PARTICLE ? new Response('limited', { status: 429, headers: { 'retry-after': '60' } }) : Response.json(result({ model: sentModel(init) })) });
+  expect(await verifyKiloAccess({ fetcher })).toContain(excluded);
+  // A text request answered by an excluded model makes it the remembered first choice; a later tool request skips it.
+  const f = fixture({ catalogRows: [model(excluded), model(KILO_PARTICLE)], infer: init => sentModel(init) === KILO_PARTICLE ? new Response('limited', { status: 429, headers: { 'retry-after': '60' } }) : Response.json(result({ model: sentModel(init) })) });
   await f.source.complete(request(), new AbortController().signal);
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, LFM]);
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, excluded]);
   await expect(f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).rejects.toMatchObject({ code: 'quota' });
   expect(f.posts().slice(2).map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE]);
 });

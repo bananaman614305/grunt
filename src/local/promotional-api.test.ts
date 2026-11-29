@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { readPromotionalStream } from './promotional-api.js';
+import { MAX_REASONING_ONLY_MS, readPromotionalStream } from './promotional-api.js';
 import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
@@ -11,7 +11,7 @@ import { configure } from './main.js';
 import { createLocalApp } from './api.js';
 import { withDiagnosticContext } from './diagnostics.js';
 import type { DiagnosticEvent, DiagnosticsStore } from './diagnostics.js';
-import { Sources, SourceError, endingOf } from './source.js';
+import { Sources, SourceError, canReplay, endingOf } from './source.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
 
 const openference = migratedAdapter('openference');
@@ -409,4 +409,107 @@ it('records a content-free ending for a streamed reply and still refuses an unkn
   expect(endingOf(stopped)).toEqual({ finish: 'stop', providerFinish: 'stop', toolCalls: false, reasoningTokens: 2 });
   expect(stopped).toEqual({ text: 'Hello', inputTokens: 3, outputTokens: 4 });
   await expect(readPromotionalStream(stream('PRIVATE_REASON'), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).rejects.toBeDefined();
+});
+
+it('aborts a reasoning-only stream after MAX_REASONING_ONLY_MS with a replay-safe deadline timeout and fails over', async () => {
+  expect(MAX_REASONING_ONLY_MS).toBe(60000);
+  await recordDataSharingConsent(directory, ['openference']);
+  let tick: ReturnType<typeof setInterval> | undefined;
+  const cancel = vi.fn(() => clearInterval(tick));
+  const normal = transport('openference');
+  const fetcher = vi.fn<typeof fetch>((url, init) => String(url).endsWith('/chat/completions')
+    ? Promise.resolve(new Response(new ReadableStream({ start(controller) {
+      let step = 0;
+      tick = setInterval(() => {
+        step++;
+        const delta = step % 3 === 0 ? { reasoning_content: `step ${step}`, content: '\n' } : { reasoning_content: `step ${step}` };
+        controller.enqueue(new TextEncoder().encode(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model,
+          choices: [{ index: 0, delta, finish_reason: null }] }], false)));
+      }, 15);
+    }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } })) : normal(url, init));
+  const primary = new DeclarativeApi('openference', { directory, fetcher, now: () => now, loadGrant: async () => grant('openference'), adapter: () => openference, maxReasoningOnlyMs: 80 });
+  const failed = vi.fn();
+  const observedPrimary = Object.assign(primary, { failed });
+  const fallback = { id: 'fikra', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
+  // Idle timeout (250ms) is much larger than reasoning-only cap (80ms) so continuous reasoning only stops because of the reasoning cap.
+  const sources = new Sources([observedPrimary, fallback], undefined, new Set(), 250);
+  try {
+    await expect(sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'fallback' });
+    expect(fallback.complete).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(failed).toHaveBeenCalledOnce();
+    const error = failed.mock.calls[0]![0] as SourceError;
+    expect(error).toBeInstanceOf(SourceError);
+    expect(error).toMatchObject({ code: 'timeout', diagnostics: { failureReason: 'deadline' } });
+    expect(canReplay(error)).toBe(true);
+  } finally { clearInterval(tick); await sources.close(); }
+});
+
+it('aborts a stalled stream that emitted only a single reasoning chunk when the reasoning-only timer fires', async () => {
+  const cancel = vi.fn(), failure = vi.fn(), cleanup = vi.fn();
+  const response = new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(new TextEncoder().encode(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model,
+      choices: [{ index: 0, delta: { reasoning: 'Initial thought' }, finish_reason: null }] }], false)));
+  }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } });
+  const error = await readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
+    failure, cleanup, maxReasoningOnlyMs: 60
+  }).catch(err => err);
+  expect(error).toBeInstanceOf(SourceError);
+  expect(error).toMatchObject({ code: 'timeout', diagnostics: { failureReason: 'deadline' } });
+  expect(canReplay(error as SourceError)).toBe(true);
+  expect(failure).toHaveBeenCalledWith('deadline');
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(cleanup).not.toHaveBeenCalled();
+});
+
+it.each(['content', 'tool_calls'] as const)('allows reasoning that transitions to visible %s before maxReasoningOnlyMs to finish past the cap', async mode => {
+  const response = new Response(new ReadableStream({ async start(controller) {
+    const push = (chunks: unknown[], done = false) => controller.enqueue(new TextEncoder().encode(sse(chunks, done)));
+    push([{ model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { reasoning_content: 'Planning...' }, finish_reason: null }] }]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    if (mode === 'content') {
+      push([{ choices: [{ index: 0, delta: { content: 'Answer ' }, finish_reason: null }] }]);
+      await new Promise(resolve => setTimeout(resolve, 90));
+      push([{ choices: [{ index: 0, delta: { content: 'complete.' }, finish_reason: 'stop' }] }], true);
+    } else {
+      push([{ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'ready', arguments: '{' } }] }, finish_reason: null }] }]);
+      await new Promise(resolve => setTimeout(resolve, 90));
+      push([{ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '}' } }] }, finish_reason: 'tool_calls' }] }], true);
+    }
+    controller.close();
+  } }), { headers: { 'Content-Type': 'text/event-stream' } });
+  const reply = await readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
+    failure: vi.fn(), cleanup: vi.fn(), maxReasoningOnlyMs: 70
+  });
+  if (mode === 'content') expect(reply).toMatchObject({ text: 'Answer complete.' });
+  else expect(reply).toMatchObject({ calls: [{ id: 'call_1', function: { name: 'ready', arguments: '{}' } }] });
+});
+
+it('keeps the reasoning-only deadline armed after an index-only or empty tool fragment', async () => {
+  let tick: ReturnType<typeof setInterval> | undefined;
+  const cancel = vi.fn(() => clearInterval(tick));
+  const failure = vi.fn(), cleanup = vi.fn();
+  const response = new Response(new ReadableStream({ start(controller) {
+    const push = (chunks: unknown[]) => controller.enqueue(new TextEncoder().encode(sse(chunks, false)));
+    push([
+      { model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { tool_calls: [{ index: 0 }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, type: 'function', function: { name: '', arguments: '   ' } }] }, finish_reason: null }] }
+    ]);
+    let step = 0;
+    tick = setInterval(() => {
+      step++;
+      push([{ choices: [{ index: 0, delta: { reasoning_content: `still thinking ${step}` }, finish_reason: null }] }]);
+    }, 15);
+  }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } });
+  try {
+    const error = await readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
+      failure, cleanup, maxReasoningOnlyMs: 75
+    }).catch(err => err);
+    expect(error).toBeInstanceOf(SourceError);
+    expect(error).toMatchObject({ code: 'timeout', diagnostics: { failureReason: 'deadline' } });
+    expect(canReplay(error as SourceError)).toBe(true);
+    expect(failure).toHaveBeenCalledWith('deadline');
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(cleanup).not.toHaveBeenCalled();
+  } finally { clearInterval(tick); }
 });
