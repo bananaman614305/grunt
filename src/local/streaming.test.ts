@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
+import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { DiagnosticsStore } from './diagnostics.js';
@@ -138,6 +139,44 @@ it('fails over cleanly on pre-first-delta 429 before committing SSE headers', as
   expect(wire).toContain('Recovered ');
   expect(wire).toContain('stream');
   expect(wire).toContain('data: [DONE]');
+});
+
+it.each([false, true])('falls back when a provider stops after reasoning and whitespace (stream=%s)', async stream => {
+  const grant = { base_url: 'https://grant.test/zro', token: 'synthetic-grant', free_account_verified: true as const, verified_at: '2026-11-24T00:00:00Z' };
+  const fetcher = vi.fn<typeof fetch>(async () => sse([
+    JSON.stringify({ model: ZRO_DEEPSEEK, choices: [{ index: 0, delta: { reasoning_content: 'Private reasoning' }, finish_reason: null }] }),
+    JSON.stringify({ model: ZRO_DEEPSEEK, choices: [{ index: 0, delta: { content: '\n\n' }, finish_reason: 'stop' }] }),
+    '[DONE]'
+  ]));
+  const primary = new DeclarativeApi('zro', { loadGrant: async () => grant, fetcher });
+  vi.spyOn(primary, 'available').mockResolvedValue(true);
+  const complete = vi.fn(async () => {
+    if (stream) {
+      emitStreamText('  ');
+      emitStreamText('Recovered');
+    }
+    return { text: '  Recovered' };
+  });
+  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['zro', 'runcrate'].includes(adapter.id)) };
+  const pool = new Sources([primary, { id: 'runcrate', available: async () => true, complete }],
+    stream ? { registry: () => registry, random: () => 0 } : undefined);
+  const local = await startLocal(pool);
+  const response = await fetch(local.url('chat/completions'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }], stream })
+  });
+  expect(response.status).toBe(200);
+  expect(response.headers.get('x-grunt-source')).toBe('runcrate');
+  if (stream) {
+    const wire = await response.text();
+    expect(wire).toContain('"content":"  Recovered"');
+    expect(wire).toContain('data: [DONE]');
+  } else {
+    expect((await response.json()).choices[0].message.content).toBe('  Recovered');
+  }
+  expect(pool.status().sources.find(source => source.id === 'zro')?.errorCode).toBe('upstream');
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(complete).toHaveBeenCalledOnce();
 });
 
 it('buffers streamed tool-call arguments until validated by guardToolCalls, and rejects malformed tool calls before committing headers', async () => {

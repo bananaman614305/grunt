@@ -568,6 +568,9 @@ export class SourceStatus {
       const progress = routingProgress ? () => { routingProgress(); output?.(); } : output;
       const reply = progress ? await source.complete(request, signal, progress) : await source.complete(request, signal);
       const result = guardToolCalls(reply, request);
+      if (result.finishReason !== 'length' && !result.calls?.length && !result.text.trim()) {
+        throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, { failureReason: 'response_empty', httpStatus: 200 });
+      }
       if (!acceptRoutingCompletion()) signal.throwIfAborted();
       const attemptModel = currentDiagnosticContext()?.attemptModel;
       const model = attemptModel?.served ?? (isDiagnosticModel(result.servedModel) ? result.servedModel : attemptModel?.dispatched);
