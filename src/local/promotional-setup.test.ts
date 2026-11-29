@@ -3,9 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
+import { setupDeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { setupPromotionalApi } from './promotional-setup.js';
 import { PROMOTIONAL_PROVIDERS } from './promotional-api.js';
-import type { PromotionalProvider } from './promotional-api.js';
+type PromotionalProvider = 'fikra' | 'openference';
 
 const now = Date.parse('2026-11-20T03:00:00Z');
 let directory: string;
@@ -14,7 +16,7 @@ beforeEach(async () => { vi.spyOn(Date, 'now').mockReturnValue(now); directory =
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); });
 function squire(id: PromotionalProvider) {
   return { call: vi.fn(async () => ({ credentials: [{ service: id, label: 'Grunt Free', reference: 'vault://synthetic-key',
-    allowed_hosts: [PROMOTIONAL_PROVIDERS[id].host, new URL(PROMOTIONAL_PROVIDERS[id].signup).hostname, `*.${new URL(PROMOTIONAL_PROVIDERS[id].signup).hostname}`], field_names: ['value'] }] })), signup: vi.fn(async () => {}),
+    allowed_hosts: [(id === 'fikra' ? PROMOTIONAL_PROVIDERS.fikra.host : new URL(migratedAdapter(id).declarative.baseUrl).hostname), new URL(PROMOTIONAL_PROVIDERS[id].signup).hostname, `*.${new URL(PROMOTIONAL_PROVIDERS[id].signup).hostname}`], field_names: ['value'] }] })), signup: vi.fn(async () => {}),
   credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => ({ base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_synthetic', token: 'synthetic-grant' })) } };
 }
 it('requires foreground source consent before any signup or vault access', async () => {
@@ -48,7 +50,7 @@ it('stops when signup cannot produce an eligible key, without persisting a grant
   await recordDataSharingConsent(directory, ['openference']);
   const browser = squire('openference');
   browser.call.mockResolvedValue({ credentials: [] });
-  await expect(setupPromotionalApi('openference', { directory, squire: browser, notify, background: false })).rejects.toThrow('unambiguous');
+  await expect(setupDeclarativeApi(migratedAdapter('openference'), { directory, squire: browser, notify, background: false })).rejects.toThrow('unambiguous');
   expect(browser.signup).toHaveBeenCalledWith('openference', 'https://openference.com/register', expect.stringContaining("Use Squire's configured verification tools"));
   expect(browser.credentials.grant).not.toHaveBeenCalled();
   await expect(stat(join(directory, 'openference.json'))).rejects.toThrow();

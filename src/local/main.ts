@@ -11,7 +11,6 @@ import { OBSERVATION_PATH } from './observe.js';
 import type { ObservationRuntime } from './observe.js';
 import { positive } from './numbers.js';
 import { SourceError, Sources } from './source.js';
-import { MillionSeek } from './millionseek.js';
 import { FreePi } from './freepi.js';
 import { Nvidia } from './nvidia.js';
 import { Zro } from './zro.js';
@@ -25,7 +24,6 @@ import { AntseedVikey } from './antseed-vikey.js';
 import { Kilo } from './kilo.js';
 import { Perch } from './perch.js';
 import { Nous } from './nous.js';
-import { Kenari } from './kenari.js';
 import { PromotionalApi } from './promotional-api.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff } from './declarative-app.js';
@@ -33,9 +31,6 @@ import { CrowLLM } from './crowllm.js';
 import { Ifm } from './ifm.js';
 import { Cloudflare } from './cloudflare.js';
 import { GeminiApi } from './gemini.js';
-import { Aperture } from './aperture.js';
-import { Darus } from './darus.js';
-import { Goedel } from './goedel.js';
 import { Numes, NUMES_DEEPSEEK_FLASH_MODEL } from './numes.js';
 import { FREE_API_PROVIDERS } from './free-api.js';
 import { RegistrySource } from './registry-source.js';
@@ -46,7 +41,7 @@ import { Codex } from './codex.js';
 import { OpenCode, DEFAULT_OPENCODE_MODELS } from './opencode.js';
 import type { Source } from './source.js';
 import { toolCapable } from './source.js';
-import { bundledRegistry } from '../registry.js';
+import { bundledRegistry, migratedAdapters, resolveRegistryMigrations } from '../registry.js';
 import type { Adapter, Registry } from '../registry.js';
 import { RegistrySync } from './registry.js';
 import { PostHogTelemetry } from './telemetry.js';
@@ -59,7 +54,8 @@ import { installedRuntimeVersion } from './runtime-version.js';
 import { automaticPoolSelection } from './automatic-pool.js';
 import { createRuntimeRoutingHistory } from './runtime-routing.js';
 export const HOST = '127.0.0.1';
-export function configure(env = process.env, registry: () => Registry = () => bundledRegistry, anonymousKilo = () => false) {
+export function configure(env = process.env, registryFeed: () => Registry = () => bundledRegistry, anonymousKilo = () => false) {
+  const registry = () => resolveRegistryMigrations(registryFeed());
   const opencodeModels = () => {
     const override = gruntEnv('OPENCODE_MODEL', env);
     if (override) return [override];
@@ -71,7 +67,7 @@ export function configure(env = process.env, registry: () => Registry = () => bu
   const codexModel = gruntEnv('CODEX_MODEL', env), opencodeURL = gruntEnv('OPENCODE_URL', env);
   const numesModel = gruntEnv('NUMES_MODEL', env);
   const deepSeekFlash = numesModel === NUMES_DEEPSEEK_FLASH_MODEL;
-  const registered: Source[] = [new Codex(codexModel ? { model: codexModel } : {}), new Kilo({ directory: configDir(env), anonymous: anonymousKilo }), new Nvidia({ directory: configDir(env) }), new Zro({ directory: configDir(env) }), new TokenHarbor({ directory: configDir(env) }), new Runcrate({ directory: configDir(env) }), new MistralVibe({ directory: configDir(env) }), new LiveKit({ directory: configDir(env) }), new Pollinations({ directory: configDir(env) }), new BeatAPI({ directory: configDir(env) }), new Perch({ directory: configDir(env) }), new Nous({ directory: configDir(env), env }), new Kenari({ directory: configDir(env) }), new Numes({ directory: configDir(env), deepSeekFlash }), new Goedel({ directory: configDir(env) }), new Darus({ directory: configDir(env) }), new Aperture({ directory: configDir(env) }), new CrowLLM({ directory: configDir(env) }), new MillionSeek({ directory: configDir(env) }), new Ifm({ directory: configDir(env) }), new Cloudflare({ directory: configDir(env) }), new GeminiApi(configDir(env)), new FreePi({ directory: configDir(env) }), new PromotionalApi('fikra', { directory: configDir(env) }), new PromotionalApi('openference', { directory: configDir(env) }), new OpenCode({ models: opencodeModels, configFile: join(configDir(env), 'opencode-free.json'), ...(opencodeURL ? { url: opencodeURL } : {}) })];
+  const registered: Source[] = [new Codex(codexModel ? { model: codexModel } : {}), new Kilo({ directory: configDir(env), anonymous: anonymousKilo }), new Nvidia({ directory: configDir(env) }), new Zro({ directory: configDir(env) }), new TokenHarbor({ directory: configDir(env) }), new Runcrate({ directory: configDir(env) }), new MistralVibe({ directory: configDir(env) }), new LiveKit({ directory: configDir(env) }), new Pollinations({ directory: configDir(env) }), new BeatAPI({ directory: configDir(env) }), new Perch({ directory: configDir(env) }), new Nous({ directory: configDir(env), env }), new Numes({ directory: configDir(env), deepSeekFlash }), new CrowLLM({ directory: configDir(env) }), new Ifm({ directory: configDir(env) }), new Cloudflare({ directory: configDir(env) }), new GeminiApi(configDir(env)), new FreePi({ directory: configDir(env) }), new PromotionalApi('fikra', { directory: configDir(env) }), new OpenCode({ models: opencodeModels, configFile: join(configDir(env), 'opencode-free.json'), ...(opencodeURL ? { url: opencodeURL } : {}) })];
   const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);
   const managed = gruntEnv('DAEMON', env) === '1';
   const serviceSources = declared && [...new Set(declared)];
@@ -84,6 +80,7 @@ export function configure(env = process.env, registry: () => Registry = () => bu
     .filter(id => localOptInAdapters.some(adapter => adapter.id === id) || id === 'reflection-beam');
   const selection = select(registry());
   const supported = (id: string, current: Registry) => !disabledAdapters.has(id)
+    && (!migratedAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isDeclarativeAdapter(adapter)))
     && (!managed || id === 'codex' || knownAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isSupportedAdapter(adapter)));
   const ids = [...new Set([...selection.sources, ...optedIn])].filter(id => supported(id, registry()));
   if (numesModel !== undefined && (!deepSeekFlash || ids.length !== 1 || ids[0] !== 'numes')) {
@@ -142,7 +139,7 @@ export function configure(env = process.env, registry: () => Registry = () => bu
     if (!source && declarativeApp) source = new DeclarativeApp(id, { directory: configDir(env), registry: routingRegistry });
     if (source && !registered.includes(source)) registered.push(source);
     if (!source) throw new Error(`Unknown grunt source: ${id}`);
-    const consent = requiresDataSharing(id) && !['tokenharbor', 'nous', 'goedel', 'crowllm', 'fikra', 'openference', 'darus', 'aperture-ai'].includes(id) ? new ConsentSource(source, configDir(env)) : source;
+    const consent = !declarative && requiresDataSharing(id) && !['tokenharbor', 'nous', 'crowllm', 'fikra'].includes(id) ? new ConsentSource(source, configDir(env)) : source;
     // A provider that refused this account stays off until `usegrunt add <id> --force` clears it.
     const guarded = new RefusalSource(consent, configDir(env));
     return !routing && (knownAdapters.has(id) || localOptIns.has(id) || declarative || declarativeApp) ? new RegistrySource(guarded, routingRegistry) : guarded;
@@ -150,7 +147,8 @@ export function configure(env = process.env, registry: () => Registry = () => bu
   const sources = new Sources(ids.map(id => build(id)), routing, disabledAdapters);
   sources.setChainRegistry(routingRegistry, localOptIns);
   // The managed pool can enroll sources through its setup receipt or a registry publication.
-  const adopt = (current: Registry) => {
+  const adopt = (incoming: Registry) => {
+    const current = resolveRegistryMigrations(incoming);
     const selected = select(current);
     updateOptIns(selected);
     if (!selected.automatic) return;
@@ -272,11 +270,12 @@ export function start(env = process.env) {
     changed: current => {
       // A newer publication that changes a retired route's entry gives it a fresh try.
       // A weight-only change does not; every write rescales its tier's weights.
+      const previousAdapters = resolveRegistryMigrations(registry).adapters;
       const same = (adapter: Adapter) => {
-        const previous = registry.adapters.find(item => item.id === adapter.id);
+        const previous = previousAdapters.find(item => item.id === adapter.id);
         return !!previous && isDeepStrictEqual({ ...previous, weight: 0 }, { ...adapter, weight: 0 });
       };
-      if (published !== undefined && Date.parse(current.published) > Date.parse(published)) sources.unretire(current.adapters.filter(adapter => !same(adapter)).map(adapter => adapter.id));
+      if (published !== undefined && Date.parse(current.published) > Date.parse(published)) sources.unretire(resolveRegistryMigrations(current).adapters.filter(adapter => !same(adapter)).map(adapter => adapter.id));
       published = current.published;
       registry = current;
       sources.adopt(current);

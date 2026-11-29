@@ -4,9 +4,14 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BeatAPI, BEATAPI_MODEL, BEATAPI_ORIGIN } from './beatapi.js';
 import type { BeatAPIGrant } from './beatapi.js';
-import { Darus, DARUS_HOST, DARUS_MODEL } from './darus.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { measureMetadata } from '../../scripts/metadata-benchmark.js';
+import { measureCurrentMetadata } from '../../scripts/metadata-benchmark.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
+
+const darusAdapter = migratedAdapter('darus');
+const DARUS_HOST = new URL(darusAdapter.declarative.baseUrl).hostname;
+const DARUS_MODEL = darusAdapter.model;
 
 let directory: string;
 beforeEach(async () => {
@@ -35,7 +40,7 @@ function gate() {
 function fixture(kind: 'beatapi' | 'darus', custom?: (url: string, init?: RequestInit) => Promise<Response>) {
   const fetcher = vi.fn<typeof fetch>(async (url, init) => custom ? custom(String(url), init) : reply(String(url)));
   const source = kind === 'beatapi' ? new BeatAPI({ directory, fetcher, loadGrant: async () => beatGrant() })
-    : new Darus({ directory, fetcher, loadGrant: async () => darusGrant() });
+    : new DeclarativeApi('darus', { adapter: () => darusAdapter, directory, fetcher, loadGrant: async () => darusGrant() });
   return { source, fetcher };
 }
 
@@ -87,7 +92,7 @@ it.each(['beatapi', 'darus'] as const)('separates overlapping %s checks after cr
   let token = 'first-key'; const held = gate();
   const fetcher = vi.fn<typeof fetch>(async url => { await held.pending; return reply(String(url)); });
   const source = kind === 'beatapi' ? new BeatAPI({ directory, fetcher, loadGrant: async () => ({ ...beatGrant(), token }) })
-    : new Darus({ directory, fetcher, loadGrant: async () => ({ ...darusGrant(), token }) });
+    : new DeclarativeApi('darus', { adapter: () => darusAdapter, directory, fetcher, loadGrant: async () => ({ ...darusGrant(), token }) });
   const first = source.available(); await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1)); token = 'second-key';
   const second = source.available(); await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
   held.release(); expect(await Promise.all([first, second])).toEqual([true, true]);
@@ -153,9 +158,9 @@ it.each(['beatapi', 'darus'] as const)('cancels %s shared metadata on shutdown a
 
 
 it.each(['beatapi', 'darus'] as const)('verifies offline %s benchmark outcomes and fresh evidence', async kind => {
-  const available = await measureMetadata({ BeatAPI, Darus }, kind, 4);
+  const available = await measureCurrentMetadata( kind, 4);
   expect(available).toMatchObject({ verifiedResults: 4, metadataRequests: kind === 'beatapi' ? 1 : 2, completionRequests: 0, laterCheckFresh: true });
-  const dispatch = await measureMetadata({ BeatAPI, Darus }, kind, 4, true);
+  const dispatch = await measureCurrentMetadata( kind, 4, true);
   expect(dispatch).toMatchObject({ verifiedResults: 5, metadataRequests: 2, completionRequests: 1 });
   expect(dispatch.elapsedMs).toBeGreaterThan(0);
 });

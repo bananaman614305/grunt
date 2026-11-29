@@ -3,12 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-// The Free Key's live verification is out of scope here: a granted key verifies.
-vi.mock('./goedel.js', () => ({
-  Goedel: class { constructor(private options: { loadGrant?: unknown } = {}) {} async available() { return this.options.loadGrant !== undefined; } }
-}));
-const { setupGoedel } = await import('./goedel-setup.js');
-const { recordDataSharingConsent } = await import('./data-sharing.js');
+import { setupDeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
+import { recordDataSharingConsent } from './data-sharing.js';
+
+const adapter = migratedAdapter('goedel');
+const fetcher = async () => Response.json({ data: { tier: 'free' } }, { headers: { 'x-data-policy': 'retained' } });
 
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'goedel-setup-')); await recordDataSharingConsent(directory, ['goedel']); });
@@ -22,7 +22,7 @@ function squire(credential: ReturnType<typeof key>) {
     credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => ({ base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop', token: 'synthetic-grant' })) },
   };
 }
-const run = (s: ReturnType<typeof squire>) => setupGoedel({ directory, squire: s as never, notify: () => {}, background: false });
+const run = (s: ReturnType<typeof squire>) => setupDeclarativeApi(adapter, { fetcher, directory, squire: s as never, notify: () => {}, background: false });
 
 it.each([
   [['api.goedelmachines.com']],

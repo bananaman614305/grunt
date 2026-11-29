@@ -8,8 +8,7 @@ import type { BrowserSquire, SetupSquire } from './setup.js';
 import { SetupRefusal } from './setup-failure.js';
 
 export const PROMOTIONAL_STORES = {
-  fikra: { service: 'fikra', label: 'Grunt Free', api_hosts: [PROMOTIONAL_PROVIDERS.fikra.host], auth_shape: 'bearer' },
-  openference: { service: 'openference', label: 'Grunt Free', api_hosts: [PROMOTIONAL_PROVIDERS.openference.host], auth_shape: 'bearer' }
+  fikra: { service: 'fikra', label: 'Grunt Free', api_hosts: [PROMOTIONAL_PROVIDERS.fikra.host], auth_shape: 'bearer' }
 } as const satisfies Record<PromotionalProvider, { service: PromotionalProvider; label: string; api_hosts: readonly string[]; auth_shape: string }>;
 export const PROMOTIONAL_STORE = PROMOTIONAL_STORES.fikra;
 type Squire = SetupSquire & Partial<Pick<BrowserSquire, 'signup' | 'call'>>;

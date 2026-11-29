@@ -9,8 +9,6 @@ import { DiagnosticsStore } from './diagnostics.js';
 import { parseStatus } from './dashboard.js';
 import { observedQuota } from './quota-policy.js';
 import { DelegatingSource } from './delegating-source.js';
-import { Darus, DARUS_MODEL } from './darus.js';
-import { MillionSeek, MILLIONSEEK_MODEL } from './millionseek.js';
 import { FreePi, FREEPI_CLIENT_VERSION, FREEPI_MODEL } from './freepi.js';
 import { Pollinations, POLLINATIONS_MODEL, POLLINATIONS_ORIGIN } from './pollinations.js';
 import { recordDataSharingConsent } from './data-sharing.js';
@@ -18,6 +16,13 @@ import { collectUiSnapshot } from './ui-data.js';
 import { createUiApp, detectTailscaleIpv4, isHeadlessEnvironment, startUiServer, uiCommand, validateBindHost } from './ui-server.js';
 import { renderStaticSnapshotHtml, UI_CLIENT_JS, UI_CSS } from './ui-assets.js';
 import { encodeQrMatrix, renderTerminalQr } from './ui-qr.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
+
+const darusAdapter = migratedAdapter('darus');
+const DARUS_MODEL = darusAdapter.model;
+const millionseekAdapter = migratedAdapter('millionseek');
+const MILLIONSEEK_MODEL = millionseekAdapter.model;
 
 const tempDirs: string[] = [];
 const closers: (() => Promise<void>)[] = [];
@@ -225,7 +230,7 @@ describe('daemon reasoningTokens and quotaObserved additions', () => {
     const nextReset = Date.UTC(2026, 10, 28, 0, 0, 0);
     await recordDataSharingConsent(dir, ['darus', 'millionseek', 'freepi', 'pollinations']);
 
-    const darus = new Darus({
+    const darus = new DeclarativeApi('darus', { adapter: () => darusAdapter,
       directory: dir,
       now: () => now,
       loadGrant: async () => ({ base_url: 'https://gateway.darusalfatah.id', token: 'darus-test-token' }),
@@ -239,7 +244,7 @@ describe('daemon reasoningTokens and quotaObserved additions', () => {
     expect(await darus.available()).toBe(true);
     expect(new DelegatingSource(darus).quotaObserved()).toEqual({ unit: 'tokens', limit: 10000000, used: 2500000, remaining: 7500000, observedAt: now, source: 'provider_api' });
 
-    const ms = new MillionSeek({
+    const ms = new DeclarativeApi('millionseek', { adapter: () => millionseekAdapter,
       directory: dir,
       now: () => now,
       loadGrant: async () => ({ base_url: 'https://100milionseek.top', token: 'ms-test-token' }),

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-11-29T12:17:09.631Z",
+  "published": "2026-11-29T14:39:07.411Z",
   "adapters": [
     {
       "id": "opencode",
@@ -181,7 +181,8 @@
       ],
       "install": "builtin:openference",
       "signup": "https://openference.com/register",
-      "model": "DeepSeek-V4.1-Flash-1017-Free"
+      "model": "DeepSeek-V4.1-Flash-1017-Free",
+      "expires": "2026-12-31"
     },
     {
       "id": "darus",
@@ -192,7 +193,7 @@
         "text"
       ],
       "install": "builtin:darus",
-      "signup": "https://gateway.darusalfatah.id/",
+      "signup": "https://gateway.darusalfatah.id/masuk",
       "model": "darus/deepseek-v4.1-flash-1017-FREE",
       "hints": "On the home page press 'Mulai Gratis' (start free). On /masuk?mode=register type grunt in 'Nama Anda' (name), the Squire email in the email field and press 'Kirim OTP' (send code). After 'Kirim OTP' read the inbox now, never type first: the six-digit Darus OTP is in the email, and reading the inbox fills the code field '______'. Then type grunt in 'username', a new password in 'Min. 12 karakter, kuat', leave the referral field 'Mis. 5UHRWNL8' empty, and press 'Daftar sekarang' (register)."
     },

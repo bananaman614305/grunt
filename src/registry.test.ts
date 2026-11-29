@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, resolveRegistryMigrations, validateRegistry } from './registry.js';
 import type { Adapter } from './registry.js';
 import { PROMOTIONAL_PROVIDERS } from './local/promotional-api.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
@@ -140,6 +140,26 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
   expect(publishedV2.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV3.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV4.adapters.some(adapter => adapter.id === 'copilot' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
+});
+
+it('runs migrated providers with the same model and tier from canonical and legacy feeds', () => {
+  const ids = ['kenari', 'goedel', 'aperture-ai', 'openference', 'darus', 'millionseek'];
+  const previousFeed = publishedV4Registry(bundledRegistry, Date.parse('2026-11-29'));
+  expect(previousFeed.declarativeMigrations).toBeUndefined();
+  for (const feed of [bundledRegistry, previousFeed]) {
+    const runtime = resolveRegistryMigrations(validateRegistry(feed));
+    for (const id of ids) {
+      const descriptor = feed.adapters.find(adapter => adapter.id === id)!;
+      expect(descriptor.install).toBe(`builtin:${id}`);
+      expect(runtime.adapters.find(adapter => adapter.id === id)).toMatchObject({
+        install: DECLARATIVE_OPENAI_INSTALL, model: descriptor.model, weight: descriptor.weight, tier: descriptor.tier,
+        declarative: bundledRegistry.declarativeMigrations![id]
+      });
+    }
+  }
+  const retired = publishedRegistry(bundledRegistry, Date.parse('2027-01-01'));
+  expect(retired.retired).toContain('openference');
+  expect(resolveRegistryMigrations(retired).adapters.some(adapter => adapter.id === 'openference')).toBe(false);
 });
 
 it('incorporates live Fly registry updates and advances published past legacy daemon caches', async () => {

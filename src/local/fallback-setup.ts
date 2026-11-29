@@ -4,7 +4,7 @@ import { bootstrapKilo, BrowserSquire, setup } from './setup.js';
 import type { SetupSquire } from './setup.js';
 import type { SignupAgent } from './signup-mcp.js';
 import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
-import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
+import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { OpenCode } from './opencode.js';
 import { SourceError, Sources } from './source.js';
@@ -53,7 +53,7 @@ export async function setupFallbacks(options: {
   const execution = [...anonymous.filter(id => requested.includes(id)), ...requested.filter(id => !anonymous.includes(id))];
   const unavailable = requested.filter(id => disabledAdapters.has(id));
   for (const id of unavailable) options.notify(`${id}: routing is disabled; other free services continue`);
-  const currentRegistry = options.registry?.() ?? bundledRegistry;
+  const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
   const extraPolicies = registryDataSharingPolicies(currentRegistry);
   const allPolicies = [...DATA_SHARING_POLICIES, ...extraPolicies];
   const approved = [...new Set([...(options.dataSharingApproved ?? []).filter(id => !requiresExplicitDataSharing(id, extraPolicies)),
@@ -128,15 +128,6 @@ export async function setupFallbacks(options: {
         failedSetup('antseed-vikey', error);
         options.notify('Antseed Vikey setup unavailable on this platform or buyer configuration; other routes remain available.');
       } },
-      millionseek: async () => { try {
-        if (!reuseOnly) await connect();
-        await (options.setupProvider ?? setup)(options.notify, ['millionseek'], { squire: squire as SetupSquire, directory: options.directory,
-          background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('100milionseek: recurring free DeepSeek access connected');
-      } catch (error) {
-        failedSetup('millionseek', error);
-        options.notify('100milionseek setup needs attention; other free sources continue.');
-      } },
       freepi: async () => { try {
         if (!reuseOnly) await connect();
         await (options.setupProvider ?? setup)(options.notify, ['freepi'], { squire: squire as SetupSquire, directory: options.directory,
@@ -175,33 +166,12 @@ export async function setupFallbacks(options: {
         failedSetup('zro', error);
         options.notify('Zro setup incomplete. Rerun usegrunt setup to resume; other routes remain available.');
       } },
-      'aperture-ai': async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['aperture-ai'], { squire: squire as SetupSquire, directory: options.directory,
-          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-      } catch (error) {
-        failedSetup('aperture-ai', error);
-        options.notify('Aperture Free setup is pending. Other routes remain available.');
-      } },
-      darus: async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['darus'], { squire: squire as SetupSquire, directory: options.directory,
-          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-      } catch (error) {
-        failedSetup('darus', error);
-        options.notify('Darus protected free setup is pending. Other routes remain available.');
-      } },
       fikra: async () => { try {
         await (options.setupProvider ?? setup)(options.notify, ['fikra'], { squire: squire as SetupSquire, directory: options.directory,
           connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
       } catch (error) {
         failedSetup('fikra', error);
         options.notify('fikra: temporary free setup pending; other routes remain available.');
-      } },
-      openference: async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['openference'], { squire: squire as SetupSquire, directory: options.directory,
-          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-      } catch (error) {
-        failedSetup('openference', error);
-        options.notify('openference: temporary free setup pending; other routes remain available.');
       } },
       cloudflare: async () => { try {
         await (options.setupProvider ?? setup)(options.notify, ['cloudflare'], { squire: squire as SetupSquire, directory: options.directory,
@@ -224,26 +194,12 @@ export async function setupFallbacks(options: {
         failedSetup('crowllm', error);
         options.notify('CrowLLM free setup is pending. Other routes remain available.');
       } },
-      goedel: async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['goedel'], { squire: squire as SetupSquire, directory: options.directory,
-          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-      } catch (error) {
-        failedSetup('goedel', error);
-        options.notify('Gödel free setup is pending. Other routes remain available.');
-      } },
       numes: async () => { try {
         await (options.setupProvider ?? setup)(options.notify, ['numes'], { squire: squire as SetupSquire, directory: options.directory,
           connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
       } catch (error) {
         failedSetup('numes', error);
         options.notify('Numes free setup is pending. Other routes remain available.');
-      } },
-      kenari: async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['kenari'], { squire: squire as SetupSquire, directory: options.directory,
-          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-      } catch (error) {
-        failedSetup('kenari', error);
-        options.notify('Kenari free setup is pending. Other routes remain available.');
       } },
       tokenharbor: async () => { try {
         await connect();

@@ -13,8 +13,8 @@ import { BEATAPI_MODELS, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant } fr
 import { setupBeatAPI } from './beatapi-setup.js';
 import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, pollinationsGrantPath, readPollinationsGrant } from './pollinations.js';
 import { setupPollinations } from './pollinations-setup.js';
-import { setupGoedel } from './goedel-setup.js';
-import { Goedel } from './goedel.js';
+import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
 
 let directory: string;
 
@@ -452,18 +452,18 @@ it('wires embedded capture into local Grunt vault for BeatAPI, Pollinations, and
     expect(await readPollinationsGrant(directory, {})).toMatchObject({ base_url: POLLINATIONS_ORIGIN, token: keys.pollinations });
 
     // Goedel (stores directly in vault.json and does not leave a legacy goedel.json file)
-    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url, init) => {
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
       expect(String(url)).toBe('https://api.goedelmachines.com/v1/key');
       expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${keys.goedel}`);
       return Response.json({ data: { tier: 'free' } }, { headers: { 'X-Data-Policy': 'retained' } });
-    }));
-    const goedelNotes: string[] = [];
-    await setupGoedel({ directory, squire, notify: line => goedelNotes.push(line), background: false });
+    });
+    const adapter = migratedAdapter('goedel'), goedelNotes: string[] = [];
+    await setupDeclarativeApi(adapter, { directory, squire, fetcher, notify: line => goedelNotes.push(line), background: false });
     expect(await readVaultEntry('goedel', directory)).toMatchObject({ api_key: keys.goedel, origin: 'https://api.goedelmachines.com' });
     await expect(readFile(join(directory, 'goedel.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     expect(goedelNotes.join('\n')).toContain('local Grunt vault');
     expect(goedelNotes.join('\n')).not.toContain(keys.goedel);
-    expect(await new Goedel({ directory }).available()).toBe(true);
+    expect(await new DeclarativeApi('goedel', { directory, fetcher, adapter: () => adapter }).available()).toBe(true);
   } finally {
     await squire.close();
   }

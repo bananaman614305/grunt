@@ -3,14 +3,18 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { setupKenari } from './kenari-setup.js';
 import { setupFallbacks } from './fallback-setup.js';
-import { KENARI_FREE_MODEL } from './kenari.js';
 import { planSteps } from './fixtures/key-only-goal.js';
+import { setupDeclarativeApi } from './declarative-api.js';
+import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
+
+const adapter = migratedAdapter('kenari');
+const KENARI_FREE_MODEL = adapter.model;
+
 
 let directory: string;
 const notify = vi.fn();
-const grant = { base_url: 'https://example.invalid/egress', token: 'synthetic' };
+const grant = { base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_test-kenari', token: 'synthetic' };
 const metadata = { reference: 'vault://synthetic-kenari', service: 'kenari', label: 'Grunt Free',
   field_names: ['api_key'], allowed_hosts: ['kenari.id'] };
 function squireClient() {
@@ -25,18 +29,18 @@ function squireClient() {
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'grunt-kenari-setup-'));
   notify.mockClear();
-  vi.stubGlobal('fetch', vi.fn(async (url: string) => url.endsWith('/v1/usage')
+  mockDeclarativeFetch(vi.fn(async (url: string) => url.endsWith('/v1/usage')
     ? Response.json({ object: 'usage.summary' })
     : Response.json({ data: [{ id: KENARI_FREE_MODEL, context_length: 1_024_000, pricing: { free: true }, tool_call: true }] })));
 });
 afterEach(async () => {
-  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   await rm(directory, { recursive: true, force: true });
 });
 
 it('keeps signup and grant requests behind current consent', async () => {
   const squire = squireClient();
-  await expect(setupKenari({ directory, squire, notify })).rejects.toThrow('data-sharing approval');
+  await expect(setupDeclarativeApi(adapter, { directory, squire, notify, background: false })).rejects.toThrow('data-sharing approval');
   expect(squire.call).not.toHaveBeenCalled();
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.credentials.grant).not.toHaveBeenCalled();
@@ -45,7 +49,7 @@ it('keeps signup and grant requests behind current consent', async () => {
 it('reuses a scoped credential and writes a private grant', async () => {
   const squire = squireClient();
   await recordDataSharingConsent(directory, ['kenari']);
-  await setupKenari({ directory, squire, notify });
+  await setupDeclarativeApi(adapter, { directory, squire, notify, background: false });
   expect(squire.call).toHaveBeenCalledExactlyOnceWith('list_credentials', { service: 'kenari', fields: 'summary' });
   expect(squire.credentials.grant).toHaveBeenCalledExactlyOnceWith(metadata.reference);
   expect(squire.signup).not.toHaveBeenCalled();
@@ -58,7 +62,7 @@ it('accepts the extra hosts Squire stores after kenari.id', async () => {
   const squire = squireClient();
   squire.call.mockResolvedValueOnce({ credentials: [{ ...metadata, allowed_hosts: ['kenari.id', 'www.kenari.id'] }] });
   await recordDataSharingConsent(directory, ['kenari']);
-  await setupKenari({ directory, squire, notify });
+  await setupDeclarativeApi(adapter, { directory, squire, notify, background: false });
   expect(squire.credentials.grant).toHaveBeenCalledExactlyOnceWith(metadata.reference);
 });
 
@@ -66,7 +70,7 @@ it('provisions once on the ordinary cold-start flow and grants only after scoped
   const squire = squireClient();
   squire.call.mockResolvedValueOnce({ credentials: [] });
   await recordDataSharingConsent(directory, ['kenari']);
-  await setupKenari({ directory, squire, notify });
+  await setupDeclarativeApi(adapter, { directory, squire, notify, background: false });
   expect(squire.signup).toHaveBeenCalledExactlyOnceWith('kenari', 'https://kenari.id/login', expect.stringContaining(KENARI_FREE_MODEL),
     { model: KENARI_FREE_MODEL, key_name: 'grunt' });
   expect(planSteps(String((squire.signup.mock.calls[0] as unknown[])[2]))).toEqual([]);
@@ -78,7 +82,7 @@ it('uses the first of several credentials that passes the free check, in backgro
   const squire = squireClient();
   await recordDataSharingConsent(directory, ['kenari']);
   squire.call.mockResolvedValueOnce({ credentials: [metadata, { ...metadata, reference: 'vault://other-synthetic' }] });
-  await setupKenari({ directory, squire, notify, background: true });
+  await setupDeclarativeApi(adapter, { directory, squire, notify, background: true });
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.credentials.grant).toHaveBeenCalledExactlyOnceWith(metadata.reference);
 });
@@ -90,7 +94,7 @@ it.each([
   const squire = squireClient();
   squire.call.mockResolvedValueOnce({ credentials: [{ ...metadata, ...invalid }] });
   await recordDataSharingConsent(directory, ['kenari']);
-  await expect(setupKenari({ directory, squire, notify })).rejects.toThrow('kenari.id as its first host');
+  await expect(setupDeclarativeApi(adapter, { directory, squire, notify, background: false })).rejects.toThrow('kenari.id as its first host');
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.credentials.grant).not.toHaveBeenCalled();
 });

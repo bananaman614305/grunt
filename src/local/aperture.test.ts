@@ -3,13 +3,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { bundledRegistry, validateRegistry } from '../registry.js';
-import { Aperture, APERTURE_ID, APERTURE_MODEL } from './aperture.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { configure } from './main.js';
 import { createLocalApp } from './api.js';
 import { Sources } from './source.js';
 import type { ModelRequest } from './source.js';
+
+const adapter = migratedAdapter('aperture-ai');
+const APERTURE_ID = adapter.id, APERTURE_MODEL = adapter.model;
 
 const now = Date.parse('2026-11-20T04:30:00Z');
 let directory: string;
@@ -25,7 +29,7 @@ function transport(account: unknown = { valid: true, plan: 'free' }, catalog: un
     return reply();
   });
 }
-const source = (fetcher: typeof fetch, access = grant) => new Aperture({ directory, fetcher, now: () => now, loadGrant: async () => access });
+const source = (fetcher: typeof fetch, access = grant) => new DeclarativeApi('aperture-ai', { adapter: () => adapter, directory, fetcher, now: () => now, loadGrant: async () => access });
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'aperture-test-')); });
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); });
 
@@ -38,7 +42,7 @@ it('requires its own current source consent before account, catalog or inference
 it('checks the Free plan and zero-price exact alias before each native JSON request', async () => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   const fetcher = transport(), adapter = source(fetcher);
-  await expect(adapter.complete(request(), AbortSignal.timeout(2000))).resolves.toEqual({ text: 'Hello', inputTokens: 200123, outputTokens: 66 });
+  await expect(adapter.complete(request(), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Hello', inputTokens: 200123, outputTokens: 66 });
   expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([
     'https://www.aperture-ai.run/auth/me', 'https://www.aperture-ai.run/api/v1/models', 'https://www.aperture-ai.run/api/v1/chat/completions'
   ]);
@@ -59,7 +63,7 @@ it.each([APERTURE_MODEL, 'other-model'])('verifies the SSE model and reports pro
   try {
     const pending = adapter.complete(request(), AbortSignal.timeout(1000), progress);
     if (model === APERTURE_MODEL) {
-      await expect(pending).resolves.toEqual({ text: 'Hello', inputTokens: 5, outputTokens: 1 });
+      await expect(pending).resolves.toMatchObject({ text: 'Hello', inputTokens: 5, outputTokens: 1 });
       expect(progress).toHaveBeenCalledOnce();
     } else {
       await expect(pending).rejects.toMatchObject({ code: 'upstream' });
@@ -101,7 +105,7 @@ it('returns correlated native tool calls without executing them', async () => {
   const fetcher = transport(undefined, undefined, () => Response.json({ model: APERTURE_MODEL,
     choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: calls } }] }));
   const tools = [{ type: 'function', function: { name: 'scout_probe', parameters: { type: 'object' } } }];
-  await expect(source(fetcher).complete({ ...request(), tools }, AbortSignal.timeout(2000))).resolves.toEqual({ text: '', calls });
+  await expect(source(fetcher).complete({ ...request(), tools }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: '', calls });
   expect(JSON.parse(String(fetcher.mock.calls[2]![1]?.body)).tools).toEqual(tools);
 });
 it.each([
@@ -155,7 +159,7 @@ it('bounds account metadata and cancels a pending completion body', async () => 
 it('reaches the exact source through Grunt and includes it in candidate automatic onboarding', async () => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   await writePrivateProviderGrant(APERTURE_ID, grant, directory);
-  vi.stubGlobal('fetch', transport());
+  mockDeclarativeFetch(transport());
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: APERTURE_ID });
   try {
     const response = await createLocalApp(sources, { cwd: directory }).request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' },
