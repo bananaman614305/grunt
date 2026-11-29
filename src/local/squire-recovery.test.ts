@@ -49,6 +49,8 @@ it('removes a cancelled queued provider before dispatch and lets the next provid
   const client = (squire as unknown as { client: { callTool(...args: unknown[]): Promise<unknown>; close(): Promise<void> } }).client;
   const release = deferred<void>();
   const urls: unknown[] = [];
+  const onQueue = vi.fn();
+  squire.onBrowserQueue(onQueue);
   vi.spyOn(client, 'callTool').mockImplementation(async request => {
     const { name, arguments: args } = request as { name: string; arguments: Record<string, unknown> };
     if (name === 'operate_drive') {
@@ -59,15 +61,29 @@ it('removes a cancelled queued provider before dispatch and lets the next provid
     return { content: [], structuredContent: {} };
   });
   vi.spyOn(client, 'close').mockResolvedValue();
-  const first = Array.from({ length: 3 }, (_, i) => squire.signup(`first-${i}`, `https://first-${i}.test`, 'Sign in'));
-  const cancelled = squire.signup('queued', 'https://queued.test', 'Sign in').catch(error => error);
-  const other = squire.signup('other', 'https://other.test', 'Sign in');
-  await vi.waitFor(() => expect(urls).toHaveLength(3));
-  await squire.cancelSignup('queued');
-  expect(await cancelled).toBeInstanceOf(Error);
-  release.resolve(); await Promise.all([...first, other]);
-  expect(urls).toEqual(['https://first-0.test', 'https://first-1.test', 'https://first-2.test', 'https://other.test']);
-  await squire.close();
+  const initialUrls = Array.from({ length: BROWSER_CONCURRENCY }, (_, i) => `https://first-${i}.test`);
+  const jobs: Promise<unknown>[] = initialUrls.map((url, i) => squire.signup(`first-${i}`, url, 'Sign in'));
+  try {
+    // Refusal checks finish asynchronously. Wait for all slots to fill before
+    // launching the two providers that must enter the queue.
+    await vi.waitFor(() => expect([...urls].sort()).toEqual(initialUrls));
+    const cancelled = squire.signup('queued', 'https://queued.test', 'Sign in').catch(error => error);
+    const other = squire.signup('other', 'https://other.test', 'Sign in');
+    jobs.push(cancelled, other);
+    await vi.waitFor(() => {
+      expect(onQueue).toHaveBeenCalledWith('queued', 'waiting');
+      expect(onQueue).toHaveBeenCalledWith('other', 'waiting');
+    });
+    await squire.cancelSignup('queued');
+    expect(await cancelled).toBeInstanceOf(Error);
+    release.resolve();
+    await Promise.all(jobs);
+    expect(urls.slice(initialUrls.length)).toEqual(['https://other.test']);
+  } finally {
+    release.resolve();
+    await Promise.allSettled(jobs);
+    await squire.close();
+  }
 });
 
 it('keeps a dispatched initial RPC in its browser slot until late session cleanup is possible', async () => {

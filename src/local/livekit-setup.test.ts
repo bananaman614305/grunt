@@ -242,8 +242,11 @@ it('starts LiveKit with the other native free routes in parallel and isolates a 
   });
   const pending = setupFallbacks({ directory, adapters: ['livekit', 'zro', 'mistral-vibe'], dataSharingApproved: ['mistral-vibe'],
     run: vi.fn(), notify: vi.fn(), squire, connect, setupProvider });
-  await vi.waitFor(() => expect(started).toEqual(['livekit', 'zro', 'mistral-vibe']));
-  release();
-  expect(await pending).toEqual({ unavailable: ['livekit'] });
+  try {
+    await vi.waitFor(() => expect([...started].sort()).toEqual(['livekit', 'mistral-vibe', 'zro']));
+  } finally {
+    release();
+    await expect(pending).resolves.toEqual({ unavailable: ['livekit'] });
+  }
   expect(connect).toHaveBeenCalledOnce();
 });
