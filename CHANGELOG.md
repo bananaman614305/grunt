@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.32 — 2026-11-29
+
+- Reset per-draw probe and wait budgets (`coldProbeEnds`, `idleWaitEnds`, and `yieldedMetadata`) across `StickyRouter` failovers, and report a short transient wait (HTTP `429` with `Retry-After`) instead of terminal `402 globally_exhausted` when pending cold availability probes exceed a draw's probe budget (#309, `a285a20e`).
+
 ## 0.10.31 — 2026-11-29
 
 - Improve coding reliability across deadlines, Pi context, and routing: raise the first-output, idle, and backup-hedge deadlines (`45s`, `25s`, and `20s`), fail over after `60s` of reasoning-only streaming without visible text or tool calls, raise Pi's default working context window to `128,000` tokens (migrating existing managed `65,536`-token configs), promote Token Harbor and Runcrate (`DeepSeek V4.1 Flash`) to `stable` tier weights, and exclude Kilo's `reflection/beam-free` from tool-calling rotations (#307).
