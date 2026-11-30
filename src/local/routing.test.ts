@@ -636,9 +636,9 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
   const third = asyncToolSource('kilo');
   const threeRouteRegistry = {
     ...bundledRegistry,
-    adapters: ['tokenharbor', 'runcrate', 'kilo'].map(id => ({
+    adapters: ['tokenharbor', 'runcrate', 'kilo'].map((id, index) => ({
       ...bundledRegistry.adapters.find(adapter => adapter.id === id)!,
-      weight: 1
+      weight: 3 - index
     }))
   };
   const router = new StickyRouter([first, second, third], {
