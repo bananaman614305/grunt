@@ -206,3 +206,32 @@ it('upgrades a cached Big Pickle default to the pool and retains an explicit dae
     expect(fake.calls.map(call => call.model)).toEqual([DEFAULT_OPENCODE_MODELS[0], 'big-pickle']);
   } finally { await pool.close(); await explicit.close(); await rm(directory, { recursive: true, force: true }); }
 });
+
+it('pins subsequent turns and big-pickle-sticky sessions to deepseek-v4.1-flash-free when the live registry narrows opencode.models', async () => {
+  const fake = backend(); vi.stubGlobal('fetch', fake.fetcher);
+  const previous = structuredClone(bundledRegistry);
+  previous.adapters.find(adapter => adapter.id === 'opencode')!.models = ['deepseek-v4.1-flash-free', 'big-pickle'];
+  let current = previous;
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-opencode-pin-'));
+  await recordDataSharingConsent(directory, ['opencode']);
+  const env = { GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'opencode', GRUNT_OPENCODE_URL: 'http://127.0.0.1:4096' };
+  const pool = configure(env, () => current);
+  try {
+    await pool.complete(request('turn-a'), signal());
+    await pool.complete(request('turn-b'), signal());
+    expect(fake.calls.map(call => call.model)).toEqual(['deepseek-v4.1-flash-free', 'big-pickle']);
+    const stickySession = fake.calls[1]!.session;
+
+    current = bundledRegistry;
+    await pool.complete(request('follow-up-b', 'turn-b'), signal());
+    await pool.complete(request('turn-c'), signal());
+    await pool.complete(request('turn-d'), signal());
+
+    expect(fake.calls.slice(2).map(call => call.model)).toEqual([
+      'deepseek-v4.1-flash-free',
+      'deepseek-v4.1-flash-free',
+      'deepseek-v4.1-flash-free'
+    ]);
+    expect(fake.calls[2]!.session).toBe(stickySession);
+  } finally { await pool.close(); await rm(directory, { recursive: true, force: true }); }
+});

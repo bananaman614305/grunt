@@ -59,7 +59,8 @@ it.each([
 
 it('validates OpenCode model pools without ambiguous scalar settings', () => {
   const opencode = bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
-  expect(opencode.models).toEqual(['deepseek-v4.1-flash-free', 'big-pickle']);
+  expect(opencode.models).toEqual(['deepseek-v4.1-flash-free']);
+  expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(Date.parse('2026-11-30T15:27:00.000Z'));
   for (const invalid of [[], [''], ['big-pickle', 'big-pickle'], [123], ['valid', null]]) {
     expect(() => validateRegistry({ ...bundledRegistry, adapters: [{ ...opencode, models: invalid }] })).toThrow();
   }
@@ -159,6 +160,9 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
     const beam = feed.adapters.find(adapter => adapter.id === 'reflection-beam');
     expect(beam?.fit).toBe('poor');
     expect(isLastResortAdapter(beam!)).toBe(true);
+    const opencode = feed.adapters.find(adapter => adapter.id === 'opencode');
+    expect(opencode?.models).toEqual(['deepseek-v4.1-flash-free']);
+    expect(Date.parse(feed.published)).toBeGreaterThan(Date.parse('2026-11-30T15:27:00.000Z'));
   }
 });
 

@@ -1073,15 +1073,17 @@ your configuration files and saved login are preserved. Trusty Squire still
 handles provider signup separately during setup. A server supplied through
 `GRUNT_OPENCODE_URL` keeps its own MCP connections.
 
-New conversations rotate across `deepseek-v4.1-flash-free`,
-`glm-5.3-flash-free` and `big-pickle`. Follow-ups stay with their successful
-model and session. A model that returns a quota error cools down while another
-pool member is tried; the other Grunt sources remain available when the pool
-is exhausted. OpenCode's shared per-IP free-limit signal stops the request
-immediately and cools down every model in the pool until its reported reset
-(or one minute when no reset is reported). The pool does not provide independent
-credit balances. CLI signup driver selection and failure handling follow the
-[router rules](router.md#1-greedy-first-pass-driver-cap).
+The live registry pins the primary-tier `opencode` route to
+`deepseek-v4.1-flash-free` rather than rotating `big-pickle`. Follow-ups stay
+with their session and active pool model; when the live registry narrows the
+pool, sessions move onto the remaining configured model on their next turn. When
+a multi-model pool is configured, a model that returns a quota error cools down
+while another pool member is tried; the other Grunt sources remain available
+when the pool is exhausted. OpenCode's shared per-IP free-limit signal stops the
+request immediately and cools down every model in the pool until its reported
+reset (or one minute when no reset is reported). The pool does not provide
+independent credit balances. CLI signup driver selection and failure handling
+follow the [router rules](router.md#1-greedy-first-pass-driver-cap).
 
 `GRUNT_OPENCODE_MODEL` overrides the pool with one explicit model.
 Use a currently free model from your OpenCode catalog; grunt does not buy credits
