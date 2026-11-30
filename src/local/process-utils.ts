@@ -1,5 +1,3 @@
-import type { ChildProcess } from 'node:child_process';
-
 export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
@@ -17,12 +15,4 @@ export function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals
   } catch {
     try { process.kill(pid, signal); } catch { /* Process already exited. */ }
   }
-}
-
-export function terminateProcessGroup(child: Pick<ChildProcess, 'pid' | 'kill' | 'once'>, graceMs = 1000): NodeJS.Timeout | undefined {
-  killProcessGroup(child.pid, 'SIGTERM');
-  const timer = setTimeout(() => killProcessGroup(child.pid, 'SIGKILL'), graceMs);
-  timer.unref();
-  child.once('close', () => clearTimeout(timer));
-  return timer;
 }

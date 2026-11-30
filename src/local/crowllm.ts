@@ -4,6 +4,7 @@ import { readDataSharingConsent } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
+import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
@@ -16,10 +17,15 @@ interface Offer {
   completion_ratio?: unknown; enable_groups?: unknown; supported_endpoint_types?: unknown;
 }
 
-function preflightStatusError(response: Response) {
-  if (response.status === 429) return new SourceError('quota', 'CrowLLM quota reached', quotaRetryAfter(response.headers.get('retry-after')), undefined, { httpStatus: 429 });
-  if (response.status === 401 || response.status === 403) return new SourceError('logged_out', 'CrowLLM credentials were rejected', undefined, undefined, { httpStatus: response.status });
-  return new SourceError('upstream', 'CrowLLM verification endpoint is unavailable', undefined, undefined, { httpStatus: response.status });
+function preflightStatusError(response: Response, endpointLabel: 'account' | 'models') {
+  const retry = response.status === 429 ? quotaRetryAfter(response.headers.get('retry-after')) : undefined;
+  return classifyHttpFailure({
+    source: 'CrowLLM',
+    status: response.status,
+    endpointLabel,
+    httpMethod: 'GET',
+    ...(retry === undefined ? {} : { retryAfter: retry })
+  });
 }
 
 export class CrowLLM implements Source {
@@ -36,6 +42,29 @@ export class CrowLLM implements Source {
     this.client = new FreeApi(this.id, { expectedModel: model, ...(options.fetcher ? { fetcher: options.fetcher } : {}) });
   }
 
+  private async fetchPreflightJson<T>(url: string, token: string, endpointLabel: 'account' | 'models', signal?: AbortSignal): Promise<T> {
+    const timeout = AbortSignal.timeout(5000);
+    const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
+    let response: Response;
+    try {
+      response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, endpointLabel)(url, {
+        method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${token}` },
+        signal: combined
+      });
+    } catch {
+      signal?.throwIfAborted();
+      if (timeout.aborted) throw new SourceError('timeout', 'CrowLLM verification timed out', undefined, undefined, { transport: 'http', httpMethod: 'GET', endpointLabel });
+      throw new SourceError('upstream', 'CrowLLM verification endpoint is unavailable', undefined, undefined, { transport: 'http', httpMethod: 'GET', endpointLabel });
+    }
+    if (!response.ok) { await response.body?.cancel(); throw preflightStatusError(response, endpointLabel); }
+    try { return await response.json() as T; }
+    catch {
+      signal?.throwIfAborted();
+      if (timeout.aborted) throw new SourceError('timeout', 'CrowLLM verification timed out', undefined, undefined, { transport: 'http', httpMethod: 'GET', endpointLabel });
+      throw new SourceError('upstream', 'CrowLLM verification endpoint returned invalid JSON', undefined, undefined, { transport: 'http', httpMethod: 'GET', endpointLabel });
+    }
+  }
+
   private async verifyFreeGrant(signal?: AbortSignal): Promise<FreeApiGrant> {
     if (!(await readDataSharingConsent(this.directory, [this.id])).includes(this.id)) throw new SourceError('refused', REFUSED);
     let grant: FreeApiGrant;
@@ -43,38 +72,16 @@ export class CrowLLM implements Source {
     catch { throw new SourceError('refused', REFUSED); }
     const origin = new URL(grant.base_url).origin;
     if (grant.base_url !== 'https://crowllm.com' && origin !== SQUIRE_EGRESS_ORIGIN) throw new SourceError('refused', REFUSED);
-    let checked: Response;
-    try {
-      checked = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'account')(`${grant.base_url}/api/usage/token/`, {
-        method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${grant.token}` },
-        signal: AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])])
-      });
-    } catch {
-      signal?.throwIfAborted();
-      throw new SourceError('upstream', 'CrowLLM verification endpoint is unavailable');
-    }
-    if (!checked.ok) { await checked.body?.cancel(); throw preflightStatusError(checked); }
-    let key: { code?: unknown; data?: { object?: unknown; expires_at?: unknown } };
-    try { key = await checked.json() as typeof key; }
-    catch { throw new SourceError('upstream', 'CrowLLM verification endpoint returned invalid JSON'); }
+    const key = await this.fetchPreflightJson<{ code?: unknown; data?: { object?: unknown; expires_at?: unknown } }>(
+      `${grant.base_url}/api/usage/token/`, grant.token, 'account', signal
+    );
     if (key.code !== true || key.data?.object !== 'token_usage' || typeof key.data.expires_at !== 'number'
       || !Number.isFinite(key.data.expires_at) || key.data.expires_at !== 0 && key.data.expires_at <= Date.now() / 1000) {
       throw new SourceError('refused', REFUSED);
     }
-    let response: Response;
-    try {
-      response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'models')(`${grant.base_url}/api/pricing`, {
-        method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${grant.token}` },
-        signal: AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])])
-      });
-    } catch {
-      signal?.throwIfAborted();
-      throw new SourceError('upstream', 'CrowLLM verification endpoint is unavailable');
-    }
-    if (!response.ok) { await response.body?.cancel(); throw preflightStatusError(response); }
-    let catalog: { success?: unknown; data?: Offer[] };
-    try { catalog = await response.json() as typeof catalog; }
-    catch { throw new SourceError('upstream', 'CrowLLM pricing endpoint returned invalid JSON'); }
+    const catalog = await this.fetchPreflightJson<{ success?: unknown; data?: Offer[] }>(
+      `${grant.base_url}/api/pricing`, grant.token, 'models', signal
+    );
     if (catalog.success !== true || !Array.isArray(catalog.data)) throw new SourceError('refused', REFUSED);
     const matches = catalog.data.filter(offer => offer?.model_name === model);
     const offer = matches.length === 1 ? matches[0] : undefined;
@@ -85,8 +92,14 @@ export class CrowLLM implements Source {
     throw new SourceError('refused', REFUSED);
   }
 
-  async available() {
-    try { await this.verifyFreeGrant(); return true; } catch { return false; }
+  async available(signal?: AbortSignal) {
+    try { await this.verifyFreeGrant(signal); return true; }
+    catch (error) {
+      signal?.throwIfAborted();
+      observeAvailabilityFailure(error);
+      if (error instanceof SourceError && error.code === 'quota') throw error;
+      return false;
+    }
   }
 
   async complete(request: ModelRequest, signal: AbortSignal, output?: () => void) {

@@ -356,7 +356,7 @@ const COMPAT_SQUIRE_EGRESS_PATH = /^\/v1\/egress\/g_[A-Za-z0-9_-]+\/?$/;
 const DISALLOWED_API_HOSTS = new Set(['localhost', SQUIRE_EGRESS_HOST]);
 
 export function isSquireEgressEndpoint(url: URL, strictLength = false): boolean {
-  if (url.origin !== SQUIRE_EGRESS_ORIGIN) return false;
+  if (url.origin !== SQUIRE_EGRESS_ORIGIN || url.username || url.password || url.search || url.hash) return false;
   return (strictLength ? STRICT_SQUIRE_EGRESS_PATH : COMPAT_SQUIRE_EGRESS_PATH).test(url.pathname);
 }
 
@@ -444,7 +444,7 @@ function safeBinPath(value: unknown): value is string {
   return typeof value === 'string' && SAFE_BIN_PATTERN.test(value) && !value.split('/').some(segment => segment === '.' || segment === '..');
 }
 
-function safeRelFilePath(value: unknown): value is string {
+export function safeRelFilePath(value: unknown): value is string {
   if (typeof value !== 'string' || !SAFE_REL_FILE_PATTERN.test(value) || value.endsWith('/') || value.includes('//')) return false;
   return !value.split('/').some(segment => segment === '' || segment === '.' || segment === '..');
 }

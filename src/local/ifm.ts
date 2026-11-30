@@ -8,7 +8,7 @@ import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeAtt
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { readPromotionalStream } from './promotional-api.js';
 import type { FreeApiGrant } from './free-api.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter, quotaSeconds } from './quota-timing.js';
 import { completionEnding, endingOf, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
@@ -205,7 +205,7 @@ export class Ifm implements Source {
     // Only the OpenAI chat fields are sent. IFM's gateway answers HTTP 422 to any assistant turn that carries text and
     // no thinking field, so every assistant turn gets one: the remembered reasoning when this process produced the
     // reply, otherwise the empty string, which IFM documents as valid (history that came from another source).
-    const messages = request.messages.map(message => {
+    const messages = coalesceParallelToolCalls(request.messages).map(message => {
       const role = message.role === 'developer' ? 'system' : message.role;
       return { role, content: typeof message.content === 'string' ? message.content : '',
         ...(role === 'assistant' ? { reasoning_content: this.memory.recall(message) ?? '' } : {}),

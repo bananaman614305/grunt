@@ -44,7 +44,7 @@ export interface SquireCredentialSummary {
   label?: string;
   field_names?: string[];
   allowed_hosts?: string[];
-  auth_strategy?: string;
+  auth_strategy?: string | null;
 }
 
 export type SquireDiagnostic = {
@@ -109,11 +109,13 @@ export async function listSquireApiKeyCredentials(
   if (!Array.isArray(result.credentials)) throw new Error(`${displayName} vault lookup did not complete`);
   const isValid = (item: SquireCredentialSummary) => typeof item.reference === 'string'
     && item.reference.startsWith('vault://')
+    && Array.isArray(item.allowed_hosts)
     && (lookup.exactHost
-      ? item.allowed_hosts?.length === 1 && item.allowed_hosts[0] === lookup.host
-      : item.allowed_hosts?.[0] === lookup.host)
-    && (item.auth_strategy === undefined || item.auth_strategy === 'api_key')
-    && item.field_names?.length === 1
+      ? item.allowed_hosts.length === 1 && item.allowed_hosts[0] === lookup.host
+      : item.allowed_hosts[0] === lookup.host)
+    && (item.auth_strategy == null || item.auth_strategy === 'api_key')
+    && Array.isArray(item.field_names)
+    && item.field_names.length === 1
     && /^(value|api_?key|token|key)$/i.test(item.field_names[0]!);
   const labeled = (result.credentials as SquireCredentialSummary[]).filter(item =>
     item?.service?.trim().toLowerCase() === lookup.service && item.label === lookup.label

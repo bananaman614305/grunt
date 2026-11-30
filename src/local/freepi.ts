@@ -165,7 +165,7 @@ export class FreePi implements Source {
       if (message.refusal) throw new SourceError('refused', 'Free-Pi refused this request');
       if (message.content !== undefined && message.content !== null && typeof message.content !== 'string') throw new Error('Invalid Free-Pi content');
       if (lengthLimited(choice.finish_reason)) return truncatedCompletion(message?.content, usage, choice.finish_reason);
-      const checkedCalls = calls == null ? [] : validatedCalls(calls, prepared.validators, request);
+      const checkedCalls = validatedCalls(calls, prepared.validators, request);
       if (!['stop', 'tool_calls'].includes(String(choice.finish_reason))
         || choice.finish_reason === 'tool_calls' && !checkedCalls.length || typeof message.content !== 'string' && !checkedCalls.length || !message.content && !checkedCalls.length) throw new Error('Invalid Free-Pi completion');
       return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(checkedCalls.length ? { calls: checkedCalls } : {}),

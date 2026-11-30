@@ -3,18 +3,15 @@ import type { ModelRequest, Source, SourceError } from './source-contract.js';
 /** Preserve adapter capabilities when adding a guard around dispatch. */
 export class DelegatingSource implements Source {
   readonly acceptsRequest?: NonNullable<Source['acceptsRequest']>;
-  readonly supportsFunctionTools?: boolean;
-  readonly jsonToolBridge?: boolean;
-  readonly metadataOnlyMaintenance?: boolean;
 
   constructor(readonly source: Source) {
     if (source.acceptsRequest) this.acceptsRequest = source.acceptsRequest.bind(source);
-    if (source.supportsFunctionTools !== undefined) this.supportsFunctionTools = source.supportsFunctionTools;
-    if (source.jsonToolBridge !== undefined) this.jsonToolBridge = source.jsonToolBridge;
-    if (source.metadataOnlyMaintenance !== undefined) this.metadataOnlyMaintenance = source.metadataOnlyMaintenance;
   }
 
   get id() { return this.source.id; }
+  get supportsFunctionTools() { return this.source.supportsFunctionTools ?? false; }
+  get jsonToolBridge() { return this.source.jsonToolBridge ?? false; }
+  get metadataOnlyMaintenance() { return this.source.metadataOnlyMaintenance ?? false; }
   get inferenceOnly() { return this.source.inferenceOnly ?? false; }
   get reportsOutput() { return this.source.reportsOutput ?? false; }
   get reportsProgress() { return this.source.reportsProgress ?? false; }

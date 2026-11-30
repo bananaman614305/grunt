@@ -27,17 +27,12 @@ export async function openPrivateFile(path: string, flags: number, mode?: number
   }
 }
 
-export async function ensurePrivateDir(dir: string): Promise<void> {
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-}
-
 export async function writePrivateFileAtomic(
   path: string,
   content: string | Uint8Array,
   options: { mode?: number | undefined; signal?: AbortSignal | undefined } = {}
 ): Promise<void> {
-  const dir = dirname(path);
-  await ensurePrivateDir(dir);
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     await writeFile(temporary, content, { mode: options.mode ?? 0o600, flag: 'wx' });

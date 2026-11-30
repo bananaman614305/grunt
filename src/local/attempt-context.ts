@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { preventReplay } from './source-contract.js';
+import { SourceError, preventReplay } from './source-contract.js';
 
 // Per-request and per-attempt incremental text streaming context. Only adapters
 // that have verified the upstream HTTP 200 and model identity call emitStreamText;
@@ -70,8 +70,9 @@ export async function withAttemptStream<T>(source: string, work: () => Promise<T
   try {
     return await attemptStreamStorage.run(attempt, work);
   } catch (error) {
-    if (attempt.emitted && !(error instanceof Error && error.name === 'AbortError')) {
-      throw preventReplay(error, error instanceof Error ? error.message : 'Stream failed after output started');
+    if (attempt.emitted && !(error instanceof Error && error.name === 'AbortError')
+      && !(error instanceof SourceError && error.code === 'cancelled')) {
+      throw preventReplay(error, 'Stream failed after output started');
     }
     throw error;
   } finally {

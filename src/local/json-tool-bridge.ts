@@ -12,8 +12,8 @@ export function coalesceParallelToolCalls(messages: readonly Message[]): Message
   const coalesced: Message[] = [];
   for (const message of messages) {
     const previous = coalesced.at(-1);
-    if (message.role === 'assistant' && message.content === '' && message.tool_calls?.length && !message.tool_call_id
-      && previous?.role === 'assistant' && previous.content === '' && previous.tool_calls?.length && !previous.tool_call_id) {
+    if (message.role === 'assistant' && message.content === '' && Array.isArray(message.tool_calls) && message.tool_calls.length && !message.tool_call_id
+      && previous?.role === 'assistant' && previous.content === '' && Array.isArray(previous.tool_calls) && previous.tool_calls.length && !previous.tool_call_id) {
       coalesced[coalesced.length - 1] = { ...previous, tool_calls: [...previous.tool_calls, ...message.tool_calls] };
       continue;
     }

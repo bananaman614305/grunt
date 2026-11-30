@@ -1,6 +1,6 @@
 import type { DiagnosticMetrics } from './diagnostic-metrics.js';
 import { gruntEnv } from '../brand.js';
-import { installedPort, parsePort } from './daemon-client.js';
+import { fetchBoundedJson, installedPort, parsePort } from './daemon-client.js';
 
 export interface EfficiencyCommandDependencies {
   fetcher?: typeof fetch;
@@ -29,20 +29,16 @@ export async function efficiencyCommand(args: string[], dependencies: Efficiency
   }
   const url = new URL(`http://127.0.0.1:${port}/v1/diagnostics/metrics`);
   for (const [key, value] of Object.entries(times)) url.searchParams.set(key, String(value));
-  const response = await (dependencies.fetcher ?? fetch)(url, { signal: AbortSignal.timeout(5000), redirect: 'error' });
-  if (!response.ok) { await response.body?.cancel(); throw new Error('Local efficiency measurements are unavailable'); }
-  // Bound response reading as well as the request; no content from provider errors is printed.
-  if (!response.body) throw new Error('Invalid efficiency report');
-  const reader = response.body.getReader(), chunks: Uint8Array[] = []; let bytes = 0;
+  let report: DiagnosticMetrics;
   try {
-    while (true) {
-      const next = await reader.read(); if (next.done) break;
-      bytes += next.value.byteLength;
-      if (bytes > 16 * 1024 * 1024) throw new Error('Efficiency report exceeds the bounded output size');
-      chunks.push(next.value);
+    report = await fetchBoundedJson(url.href, dependencies.fetcher ?? fetch, 16 * 1024 * 1024, undefined, { timeoutMs: 5000 }) as DiagnosticMetrics;
+  } catch (error) {
+    if (error instanceof Error && error.message === 'Response exceeded size bound') {
+      throw new Error('Efficiency report exceeds the bounded output size');
     }
-  } finally { await reader.cancel().catch(() => {}); }
-  const report = JSON.parse(Buffer.concat(chunks).toString('utf8')) as DiagnosticMetrics;
+    if (error instanceof SyntaxError) throw error;
+    throw new Error('Local efficiency measurements are unavailable');
+  }
   if (report.version !== 1 || !Array.isArray(report.buckets) || report.coverage?.available !== true) throw new Error('Invalid efficiency report');
   (dependencies.output ?? console.log)(JSON.stringify(report, null, 2));
   return report;

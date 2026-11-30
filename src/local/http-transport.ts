@@ -1,6 +1,6 @@
 import { SourceError } from './source-contract.js';
 
-export function asRecord(value: unknown): Record<string, unknown> {
+function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
@@ -18,7 +18,6 @@ export function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<
 
 export interface ActivityTimeout {
   readonly signal: AbortSignal;
-  readonly timedOut: boolean;
   touch(): void;
   clear(): void;
 }
@@ -33,17 +32,18 @@ export function createActivityTimeout(
   shutdown: AbortSignal,
   timeoutMs: number
 ): ActivityTimeout {
+  if (caller.aborted || shutdown.aborted) {
+    return { signal: caller.aborted ? caller : shutdown, touch() {}, clear() {} };
+  }
   const controller = new AbortController();
   const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.ceil(timeoutMs) : 180000;
   let initialSignal: AbortSignal | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let timedOut = false;
   let cleared = false;
 
   const fireTimeout = () => {
     timer = undefined;
     if (cleared || controller.signal.aborted) return;
-    timedOut = true;
     controller.abort(new SourceError('timeout', 'Request timed out'));
   };
 
@@ -81,7 +81,6 @@ export function createActivityTimeout(
 
   return {
     signal,
-    get timedOut() { return timedOut; },
     touch,
     clear() {
       clear();

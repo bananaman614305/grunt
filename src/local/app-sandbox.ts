@@ -8,7 +8,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { configRoot } from '../brand.js';
-import { ID_PATTERN, isDeclarativeAppAdapter, safePublicHttpsUrl } from '../registry.js';
+import { ID_PATTERN, isDeclarativeAppAdapter, safePublicHttpsUrl, safeRelFilePath } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
 import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { shellQuote } from './process-utils.js';
@@ -99,8 +99,6 @@ export async function prepareAppDirectories(id: string, directory = configRoot()
   return paths;
 }
 
-const SAFE_SEED_REL_PATH = /^(?!\/)(?!.*\.\.)[A-Za-z0-9._/-]{1,160}$/;
-
 /** Write non-secret initial configuration files into the sandbox home if absent. */
 export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<string, string>): Promise<void> {
   if (!seedFiles) return;
@@ -108,13 +106,10 @@ export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<strin
   if (!entries.length) return;
   const realHome = await realpath(homeDir);
   for (const [relPath, content] of entries) {
-    if (!SAFE_SEED_REL_PATH.test(relPath) || relPath.endsWith('/') || relPath.includes('//')) {
+    if (!safeRelFilePath(relPath)) {
       throw new SourceError('refused', `Unsafe declarative app seed file path: ${relPath}`);
     }
     const segments = relPath.split('/');
-    if (segments.some(seg => !seg || seg === '.' || seg === '..')) {
-      throw new SourceError('refused', `Unsafe declarative app seed file path: ${relPath}`);
-    }
     let current = realHome;
     for (const dirSeg of segments.slice(0, -1)) {
       current = join(current, dirSeg);

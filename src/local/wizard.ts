@@ -13,7 +13,7 @@ import { withTerminal } from './terminal.js';
 import { BrowserSquire, PROVIDERS, setup } from './setup.js';
 import { copyDaemon, daemonFile, legacyDaemonFile } from './daemon-files.js';
 import { readEffectiveRegistry, RegistrySync } from './registry.js';
-import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, isSupportedRuntimeAdapter, knownAdapters } from '../registry.js';
+import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, isSupportedRuntimeAdapter, knownAdapters, resolveRegistryMigrations } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { AUTOMATIC_POOL_FILE, writeAutomaticPool } from './automatic-pool.js';
 import { banner } from './banner.js';
@@ -93,6 +93,11 @@ async function enableLinger(signal?: AbortSignal) {
     console.log('– local service: stops at logout until lingering is enabled; run loginctl enable-linger');
   }
 }
+const isPublicContextSource = (source: string) => {
+  if (source === 'freepi') return true;
+  const entry = resolveRegistryMigrations(readEffectiveRegistry(installedConfigRoot())).adapters.find(adapter => adapter.id === source);
+  return isDeclarativeAdapter(entry) && entry.declarative.publicContextOnly === true;
+};
 const supportedSourceId = (id: string, registry: Registry = bundledRegistry) => isSupportedRuntimeAdapter(id, registry);
 const supportedAddIds = (registry: Registry) => [
   ...new Set([
@@ -460,7 +465,7 @@ export async function checkFallbackServices(unavailable: string[], port = 8788, 
         let preparing = false;
         try {
           const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json', ...(['goedel', 'freepi'].includes(source) ? { 'X-Grunt-Context': 'public' } : {}) },
+            method: 'POST', headers: { 'Content-Type': 'application/json', ...(isPublicContextSource(source) ? { 'X-Grunt-Context': 'public' } : {}) },
             body: JSON.stringify({ model: source, cwd: directory, messages: [{ role: 'user', content: `Reply only: grunt is ready (${source}). Do not use tools or change files. Check ${attempt}.` }], stream: false, max_tokens: 256 }),
             signal: AbortSignal.any([AbortSignal.timeout(120000), ...(wait.signal ? [wait.signal] : [])])
           });
@@ -523,7 +528,7 @@ export class OperatorProbeFailure extends Error {}
 // with the reason otherwise, so setup can say why a source cannot drive.
 export async function probeSetupOperator(port: number, source: string, signal: AbortSignal) {
   const response = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', ...(['goedel', 'freepi'].includes(source) ? { 'X-Grunt-Context': 'public' } : {}) },
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(isPublicContextSource(source) ? { 'X-Grunt-Context': 'public' } : {}) },
     signal: AbortSignal.any([signal, AbortSignal.timeout(45000)]),
     body: JSON.stringify({ model: source, max_tokens: 256, messages: [
       { role: 'user', content: `Call the setup_ready tool once with no arguments. Check ${randomUUID()}.` }

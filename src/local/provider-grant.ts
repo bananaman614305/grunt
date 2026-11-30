@@ -179,10 +179,6 @@ export async function firstWorkingGrant<T extends FreeApiGrant = FreeApiGrant>(
   }
   return undefined;
 }
-export async function readPrivateProviderGrantFile(provider: Provider, location: string): Promise<unknown> {
-  return readGrantFile(name(provider), location);
-}
-
 async function readGrantFile(id: string, location: string): Promise<unknown> {
   const file = await openPrivateFile(join(location, `${id}.json`), constants.O_RDONLY | constants.O_NOFOLLOW);
   try {

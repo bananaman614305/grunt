@@ -77,7 +77,7 @@ export function validateReturnedToolCalls(
   validators: ReadonlyMap<string, ValidateFunction>,
   options: ValidateReturnedToolCallsOptions
 ): ToolCall[] {
-  if (rawCalls === undefined) return [];
+  if (rawCalls === undefined || rawCalls === null) return [];
   const maxCalls = options.maxCalls ?? 16;
   const maxIdLength = options.maxIdLength ?? 256;
   if (!Array.isArray(rawCalls) || rawCalls.length > maxCalls) options.onInvalidCalls();
@@ -92,16 +92,17 @@ export function validateReturnedToolCalls(
   for (const value of rawCalls) {
     const call = value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
     const fn = call.function !== null && typeof call.function === 'object' && !Array.isArray(call.function) ? call.function as Record<string, unknown> : {};
+    if (call.type !== 'function' || typeof call.id !== 'string' || !call.id || call.id.length > maxIdLength
+      || seen.has(call.id) || historical.has(call.id)
+      || typeof fn.name !== 'string' || typeof fn.arguments !== 'string') {
+      options.onInvalidCalls();
+    }
     let parsed: unknown;
-    try { parsed = JSON.parse(String(fn.arguments)); } catch {
+    try { parsed = JSON.parse(fn.arguments); } catch {
       if (options.onInvalidArguments) options.onInvalidArguments();
       options.onInvalidCalls();
     }
-    if (call.type !== 'function' || typeof call.id !== 'string' || !call.id || call.id.length > maxIdLength
-      || seen.has(call.id) || historical.has(call.id)
-      || typeof fn.name !== 'string' || typeof fn.arguments !== 'string'
-      || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)
-      || !validators.get(fn.name)?.(parsed)) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !validators.get(fn.name)?.(parsed)) {
       options.onInvalidCalls();
     }
     seen.add(call.id);

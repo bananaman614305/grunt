@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { basename } from 'node:path';
 import { serve } from '@hono/node-server';
 import { createLocalApp } from './api.js';
-import { OBSERVATION_PATH, positiveInt as positive } from './daemon-client.js';
+import { OBSERVATION_PATH } from './daemon-client.js';
 import type { ObservationRuntime } from './observe.js';
 import { SourceError, toolCapable } from './source-contract.js';
 import type { Source } from './source-contract.js';
@@ -28,6 +28,11 @@ import { configure } from './source-factory.js';
 
 export { configure } from './source-factory.js';
 export const HOST = '127.0.0.1';
+function positive(value: string | undefined, fallback: number): number {
+  const number = value === undefined ? fallback : Number(value);
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error('Pool size and timeout must be positive integers');
+  return number;
+}
 export function start(env = process.env) {
   const startedAt = Date.now();
   let registry = structuredClone(bundledRegistry);

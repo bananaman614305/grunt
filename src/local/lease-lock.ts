@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { link, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { asRecord } from './http-transport.js';
 
 export interface ProcessLease {
   ownerPid: number;
@@ -12,7 +11,7 @@ export interface ProcessLease {
 const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 export function parseProcessLease(value: unknown, invalidError: () => Error): ProcessLease {
-  const v = asRecord(value);
+  const v = value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
   if (!Number.isSafeInteger(v.ownerPid) || Number(v.ownerPid) <= 0 || typeof v.token !== 'string' || !uuidPattern.test(v.token)
     || v.startTicks !== undefined && (typeof v.startTicks !== 'string' || !/^\d+$/.test(v.startTicks))) {
     throw invalidError();

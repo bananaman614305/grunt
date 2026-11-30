@@ -1,7 +1,6 @@
 import { constants } from 'node:fs';
 import { lstat, open, readdir, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
 import { HostRefusal, publicationMarker, safeRelative } from './publication.js';
 import type { PublicationPolicy, PublicationRecord, PublicationTransport } from './publication.js';
 import { privateProjectPath } from './project-paths.js';
@@ -64,11 +63,6 @@ export async function readPublicationArtifacts(policy: PublicationPolicy): Promi
   } finally { await Promise.all(handles.reverse().map(handle => handle.close())); }
   if (!files.some(file => file.path === 'index.html')) throw new Error('Pages requires a verified index.html artifact.');
   return files;
-}
-
-/** Hash useful for callers whose verification plan uses this canonical artifact projection. */
-export function publicationArtifactDigest(files: readonly PublicationArtifact[]) {
-  return createHash('sha256').update(JSON.stringify(files.map(file => ({ path: file.path, sha256: createHash('sha256').update(file.content).digest('hex') })).sort((a, b) => a.path.localeCompare(b.path)))).digest('hex');
 }
 
 const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((done, fail) => {

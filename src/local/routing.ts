@@ -624,14 +624,26 @@ export class StickyRouter {
           continue;
         }
         const boundMain = eligible.some(candidate => candidate.source.id === task.source);
+        // A task that is not bound yet (a first draw or a fallback) takes a native tool source when one is eligible, so
+        // a model that must be asked in prose to call tools is not drawn while a provider-native one could answer. A
+        // bound task keeps its source: it is mid-session, and leaving costs a handoff for no known failure.
+        const native = NATIVE_TOOL_SOURCES_FIRST && toolsRequired && !boundMain && eligible.some(candidate => !bridgedTools(candidate.source));
+        const draw = native ? eligible.filter(candidate => !bridgedTools(candidate.source)) : eligible;
+        if (native) for (const candidate of eligible) if (bridgedTools(candidate.source)) skip(candidate.source.id, 'native_tools_preferred');
+        // Only bridged sources are ready, but a native one is still being checked: wait for that check (deadline
+        // bounded) instead of drawing a bridged source on a cold cache.
+        if (NATIVE_TOOL_SOURCES_FIRST && toolsRequired && !boundMain && !native && unknown.some(source => toolCapable(source) && !bridgedTools(source)) && this.availability.hasPending()) {
+          observeRequestPhase('checking_routes'); await this.availability.changed(signal); continue;
+        }
         // When a cold or fallback draw gets its first ready candidate while a strictly
         // higher-ranked peer probe from the same batch is still in flight, wait a short
         // bounded grace window so a fast lower-weight route cannot monopolize cold draws.
         if (!boundMain && unknownCandidates.length && this.availability.hasPending()) {
-          const bestEligible = eligible.reduce((best, cur) => compareRouteQuality(cur, best) < 0 ? cur : best);
+          const bestEligible = draw.reduce((best, cur) => compareRouteQuality(cur, best) < 0 ? cur : best);
           const betterPending = unknownCandidates.some(candidate =>
             this.availability.isPending(candidate.source.id)
-            && (!NATIVE_TOOL_SOURCES_FIRST || !toolsRequired || !bridgedTools(candidate.source))
+            && (!open.length || !this.awaitingProbe(candidate.source.id))
+            && (!native || !bridgedTools(candidate.source))
             && compareRouteQuality(candidate, bestEligible) < 0
           );
           if (betterPending) {
@@ -645,17 +657,6 @@ export class StickyRouter {
               continue;
             }
           }
-        }
-        // A task that is not bound yet (a first draw or a fallback) takes a native tool source when one is eligible, so
-        // a model that must be asked in prose to call tools is not drawn while a provider-native one could answer. A
-        // bound task keeps its source: it is mid-session, and leaving costs a handoff for no known failure.
-        const native = NATIVE_TOOL_SOURCES_FIRST && toolsRequired && !boundMain && eligible.some(candidate => !bridgedTools(candidate.source));
-        const draw = native ? eligible.filter(candidate => !bridgedTools(candidate.source)) : eligible;
-        if (native) for (const candidate of eligible) if (bridgedTools(candidate.source)) skip(candidate.source.id, 'native_tools_preferred');
-        // Only bridged sources are ready, but a native one is still being checked: wait for that check (deadline
-        // bounded) instead of drawing a bridged source on a cold cache.
-        if (NATIVE_TOOL_SOURCES_FIRST && toolsRequired && !boundMain && !native && unknown.some(source => toolCapable(source) && !bridgedTools(source)) && this.availability.hasPending()) {
-          observeRequestPhase('checking_routes'); await this.availability.changed(signal); continue;
         }
         const idle = draw.filter(candidate => !this.busy(candidate.source.id));
         // Main requests may overlap a read-only/maintenance observation. They

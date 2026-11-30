@@ -37,6 +37,7 @@ import {
   defaultProviderOrigin,
   deleteVaultEntry,
   extractCredentialSecret,
+  isApiKeyFieldName,
   isVaultProvider,
   listVaultEntries,
   providerAllowedRequestOrigins,
@@ -75,11 +76,7 @@ export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.clo
 export type Provider = keyof typeof PROVIDERS;
 const sameService = (credential: Credential, service: string) => credential.service?.trim().toLowerCase() === service.trim().toLowerCase();
 function apiKeyField(credential: Credential, provider: Provider): string | undefined {
-  return credential.field_names.find(field => {
-    const normalized = field.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const name = normalized.startsWith(provider) ? normalized.slice(provider.length) : normalized;
-    return ['apikey', 'key', 'token', 'value', 'secret', 'apitoken', 'accesstoken'].includes(name);
-  });
+  return credential.field_names.find(field => isApiKeyFieldName(field, provider));
 }
 // Select only diagnostic text, never serialize the browser result or vault data.
 function setupReason(...values: unknown[]): string {
@@ -1660,7 +1657,11 @@ export async function setup(notify = console.log, providers: string[] = [], opti
               await writeNvidiaGrant(grant, location);
             }
           }
-        }, { providers: ['nvidia'], notify, directory: location, ...(options.background !== undefined ? { background: options.background } : {}) });
+        }, {
+          providers: ['nvidia'], notify, directory: location, ...signalOpt,
+          ...(options.background !== undefined ? { background: options.background } : {}),
+          ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {})
+        });
         if (result.dropped.length) throw new Error('NVIDIA setup incomplete; rerun usegrunt setup');
       } finally { await source.close(); }
     });

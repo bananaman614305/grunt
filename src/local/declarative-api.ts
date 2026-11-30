@@ -25,7 +25,7 @@ import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
 import { FreeApi, isDeepSeekV41Model } from './free-api.js';
 import { verifiedDeepSeekFetch } from './deepseek-response.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { createActivityTimeout, readBoundedJson } from './http-transport.js';
@@ -43,7 +43,7 @@ import {
 } from './provider-grant.js';
 import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import type { ObservedQuota } from './quota-policy.js';
-import { compileToolSchemas } from './tool-schema.js';
+import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant } from './vault.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
@@ -870,11 +870,13 @@ export class DeclarativeApi implements Source {
     const { adapter: current, grant, allowance, offerDeadline } = verified;
     const config = current.declarative;
     const model = migratedAdapters.has(this.id) ? undefined : current.model;
+    const messages = coalesceParallelToolCalls(request.messages);
     const checkedCalls = (calls: ToolCall[]) => {
       if (!validators) return;
-      if (calls.length > 16 || !validCalls(calls) || calls.some(call =>
-        request.messages.some(message => message.tool_calls?.some(old => old.id === call.id))
-        || !validators.get(call.function.name)?.(JSON.parse(call.function.arguments)))) throw new Error('Invalid tools');
+      validateReturnedToolCalls(calls, validators, {
+        historyMessages: [messages],
+        onInvalidCalls: () => { throw new Error('Invalid tools'); }
+      });
     };
     const assertZero = (record: Record<string, unknown>) => {
       if (!isUsageZeroCost(record)) throw new SourceError(config.verifyTokenUsage ? 'upstream' : 'refused',
@@ -887,7 +889,7 @@ export class DeclarativeApi implements Source {
     };
     const payload = JSON.stringify({
       model: current.model,
-      messages: request.messages,
+      messages,
       tools: request.tools.length ? request.tools : undefined,
       stream: Boolean(config.stream),
       ...(config.stream ? { stream_options: { include_usage: true } } : {}),
@@ -895,7 +897,7 @@ export class DeclarativeApi implements Source {
     });
     if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`);
     if (allowance && config.dailyQuota?.boundedRequest) {
-      const bound = Buffer.byteLength(JSON.stringify({ messages: request.messages, tools: request.tools })) + 4096 + (request.maxTokens ?? 0);
+      const bound = Buffer.byteLength(JSON.stringify({ messages, tools: request.tools })) + 4096 + (request.maxTokens ?? 0);
       if (allowance.remaining < bound) throw this.exhausted(allowance);
     }
     const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? config.timeoutMs ?? 180000);

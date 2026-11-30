@@ -250,4 +250,3 @@ export class PublicationQueue {
 
 /** Stable marker permits reconciliation after a network reply is lost, without replaying a different release. */
 export const publicationMarker = (value: PublicationRecord, kind: 'merge' | 'pages') => `Grunt ${kind} ${value.id}\n\nsource=${value.snapshot.head}\nartifact=${value.snapshot.artifactDigest}`;
-export const publicationBodyDigest = (value: PublicationRequest) => createHash('sha256').update(value.body).digest('hex');

@@ -48,12 +48,6 @@ export function providerDisplayName(id: string): string {
   return PROVIDER_DISPLAY_NAMES[id] ?? id;
 }
 
-export function positiveInt(value: string | undefined, fallback: number): number {
-  const number = value === undefined ? fallback : Number(value);
-  if (!Number.isSafeInteger(number) || number < 1) throw new Error('Pool size and timeout must be positive integers');
-  return number;
-}
-
 export function parsePort(
   raw: string,
   options: { min?: number; max?: number; errorMessage?: string } = {}
@@ -222,6 +216,10 @@ export function parseStatus(value: unknown): PoolSnapshot {
     if (source.routable !== undefined) {
       if (typeof source.routable !== 'boolean') throw new Error('Invalid local source status');
       result.routable = source.routable;
+    }
+    if (source.supportsFunctionTools !== undefined) {
+      if (typeof source.supportsFunctionTools !== 'boolean') throw new Error('Invalid local source status');
+      result.supportsFunctionTools = source.supportsFunctionTools;
     }
     if (source.probeFresh !== undefined) {
       if (typeof source.probeFresh !== 'boolean') throw new Error('Invalid local source status');

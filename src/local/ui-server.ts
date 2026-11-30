@@ -9,7 +9,7 @@ import { hostname, networkInterfaces, userInfo } from 'node:os';
 import { parseArgs } from 'node:util';
 import ipaddr from 'ipaddr.js';
 import { gruntEnv } from '../brand.js';
-import { installedPort } from './daemon-client.js';
+import { installedPort, parsePort as parseDaemonPort } from './daemon-client.js';
 import { installedRuntimeVersion } from './runtime-version.js';
 import { collectUiSnapshot, parseUiWindow } from './ui-data.js';
 import type { UiSnapshot, UiWindow } from './ui-data.js';
@@ -127,6 +127,7 @@ function createWindowHub(options: {
   const tick = async () => {
     if (closed || running || !listeners.size) return;
     running = true;
+    let busy = false;
     try {
       const snap = await collectUiSnapshot({
         daemonPort: options.daemonPort,
@@ -142,10 +143,12 @@ function createWindowHub(options: {
           try { send(snap); } catch { /* Closed client stream cleans up on abort. */ }
         }
       }
-      const busy = snap.activeRequests > 0 || snap.poolState === 'switching' || snap.poolState === 'transient_error';
-      scheduleNext(busy);
+      busy = snap.activeRequests > 0 || snap.poolState === 'switching' || snap.poolState === 'transient_error';
+    } catch {
+      busy = false;
     } finally {
       running = false;
+      scheduleNext(busy);
     }
   };
 
@@ -396,15 +399,6 @@ function openBrowser(url: string, platform: NodeJS.Platform = process.platform):
   } catch { /* Non-fatal if no browser opener exists. */ }
 }
 
-function parsePort(value: string, label: string, allowZero = false): number {
-  if (!/^\d+$/.test(value)) throw new Error(`Invalid ${label}; expected a port number`);
-  const num = Number(value);
-  if (!Number.isInteger(num) || num < (allowZero ? 0 : 1) || num > 65535) {
-    throw new Error(`Invalid ${label}; must be between ${allowZero ? 0 : 1} and 65535`);
-  }
-  return num;
-}
-
 export interface UiCommandDeps {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
@@ -436,7 +430,7 @@ export async function uiCommand(args: string[], deps: UiCommandDeps = {}): Promi
   const env = deps.env ?? process.env;
   const platform = deps.platform ?? process.platform;
   const portText = values.port ?? gruntEnv('PORT', env) ?? String(await installedPort(env));
-  const daemonPort = parsePort(portText, 'Grunt daemon port');
+  const daemonPort = parseDaemonPort(portText, { min: 1, errorMessage: 'Invalid Grunt daemon port; must be between 1 and 65535' });
 
   if (values.snapshot !== undefined) {
     if (!values.snapshot.trim()) throw new Error('Provide a file path for --snapshot');
@@ -463,7 +457,7 @@ export async function uiCommand(args: string[], deps: UiCommandDeps = {}): Promi
   }
 
   const explicitUiPort = values['ui-port'] !== undefined;
-  const uiPort = explicitUiPort ? parsePort(values['ui-port']!, 'UI port', true) : DEFAULT_UI_PORT;
+  const uiPort = explicitUiPort ? parseDaemonPort(values['ui-port']!, { min: 0, errorMessage: 'Invalid UI port; must be between 0 and 65535' }) : DEFAULT_UI_PORT;
 
   const started = await startUiServer({
     daemonPort,
