@@ -821,3 +821,89 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
   }
   await source.close();
 });
+
+it('lets an active compatibleApi stream finish on the old client when a registry refresh replaces it for new requests', async () => {
+  let currentModel = 'deepseek-v4.1-v1';
+  const makeEntry = (): DeclarativeAdapter => promoAdapter({
+    id: 'runcrate',
+    model: currentModel,
+    declarative: {
+      ...promoAdapter().declarative,
+      baseUrl: 'https://api.runcrate.ai',
+      zeroPriceCheck: 'none',
+      stream: true,
+      compatibleApi: {
+        reportStream: true,
+        noConsent: true
+      }
+    }
+  });
+  const encoder = new TextEncoder();
+  let releaseFirstStream!: () => void;
+  const firstStreamRelease = new Promise<void>(resolve => { releaseFirstStream = resolve; });
+  let firstChunkSent!: () => void;
+  const firstChunkReady = new Promise<void>(resolve => { firstChunkSent = resolve; });
+  const seenModels: string[] = [];
+
+  const fetcher: typeof fetch = vi.fn(async (_input, init) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+    const model = parsed.model ?? '';
+    seenModels.push(model);
+    if (model === 'deepseek-v4.1-v1') {
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: 'part1-' }, finish_reason: null }] })}\n\n`));
+          firstChunkSent();
+          await firstStreamRelease;
+          if (init?.signal?.aborted) {
+            controller.error(init.signal.reason ?? new Error('aborted'));
+            return;
+          }
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: 'part2' }, finish_reason: 'stop' }] })}\n\n`));
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        }
+      });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: `from-${model}` }, finish_reason: 'stop' }] })}\n\n`));
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      }
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const source = new DeclarativeApi('runcrate', {
+    directory,
+    adapter: () => makeEntry(),
+    loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' }),
+    fetcher,
+    now: () => NOW
+  });
+  try {
+    const request: ModelRequest = {
+      model: 'runcrate',
+      messages: [{ role: 'user', content: 'hello' }],
+      cwd: directory,
+      tools: [],
+      stream: true
+    };
+    const first = source.complete(request, AbortSignal.timeout(5000));
+    await firstChunkReady;
+
+    // Refresh the registry model while the first stream is still active.
+    currentModel = 'deepseek-v4.1-v2';
+    const second = await source.complete(request, AbortSignal.timeout(5000));
+    expect(second.text).toBe('from-deepseek-v4.1-v2');
+
+    // The in-flight stream must complete uninterrupted on the old client.
+    releaseFirstStream();
+    await expect(first).resolves.toMatchObject({ text: 'part1-part2' });
+    expect(seenModels).toEqual(['deepseek-v4.1-v1', 'deepseek-v4.1-v2']);
+  } finally {
+    await source.close();
+  }
+});

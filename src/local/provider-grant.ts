@@ -1,12 +1,13 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { ID_PATTERN, disabledAdapters, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
+import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, disabledAdapters, isSquireEgressEndpoint, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
 import type { DeclarativeGrantReceipt } from '../registry.js';
 import type { FreeApiGrant } from './free-api.js';
+import type { SquireGrantSource } from './setup-squire.js';
+export { listSquireApiKeyCredentials } from './setup-squire.js';
+export type { SquireApiKeyLookup, SquireGrantSource } from './setup-squire.js';
 import {
   credentialFingerprint,
   defaultProviderOrigin,
@@ -34,26 +35,6 @@ export function parseLocalVaultReference(reference: string): string | undefined 
   return id.length > 0 && !id.includes('/') ? id : undefined;
 }
 type Provider = 'kilo' | 'goedel' | 'crowllm' | 'fikra' | 'openference' | 'darus' | 'aperture-ai' | 'millionseek' | 'ifm';
-export interface SquireGrantSource {
-  credentials: { grant(reference: string): Promise<{ base_url: string; token: string }> };
-  materializeDirectVaultGrant?(
-    provider: VaultProvider,
-    reference: string,
-    options?: {
-      directory?: string;
-      origin?: string;
-      field?: string;
-      reason?: string;
-      onApproval?: (info: { approvalId: string; approvalUrl: string }) => Promise<void> | void;
-      waitForApproval?: boolean;
-      pollIntervalMs?: number;
-      timeoutMs?: number;
-      signal?: AbortSignal;
-      // Return the approved key without writing the local vault, so the caller can verify it first.
-      stage?: boolean;
-    }
-  ): Promise<{ base_url: string; token: string }>;
-}
 export interface ResolvedSquireGrant extends FreeApiGrant {
   transport: 'direct' | 'egress';
   storedInVault: boolean;
@@ -198,10 +179,6 @@ export async function firstWorkingGrant<T extends FreeApiGrant = FreeApiGrant>(
   }
   return undefined;
 }
-export async function readPrivateProviderGrantFile(provider: Provider, location: string): Promise<unknown> {
-  return readGrantFile(name(provider), location);
-}
-
 async function readGrantFile(id: string, location: string): Promise<unknown> {
   const file = await openPrivateFile(join(location, `${id}.json`), constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -224,12 +201,7 @@ export async function writePrivateProviderGrant(provider: Provider, value: Recor
 }
 
 async function writeGrantFile(id: string, value: Record<string, unknown> | FreeApiGrant, location: string) {
-  const temporary = join(location, `${id}.${randomUUID()}.tmp`);
-  await mkdir(location, { recursive: true, mode: 0o700 });
-  try {
-    await writeFile(temporary, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
-    await rename(temporary, join(location, `${id}.json`));
-  } finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(join(location, `${id}.json`), JSON.stringify(value));
 }
 
 function declarativeProviderName(id: string): string {
@@ -242,8 +214,8 @@ export function declarativeGrantAllowed(grant: FreeApiGrant, baseUrl: string): b
   if (!expectedOrigin) return false;
   let url: URL;
   try { url = new URL(grant.base_url); } catch { return false; }
-  if (url.origin === 'https://trusty-squire-api.fly.dev') {
-    return /^\/v1\/egress\/g_[A-Za-z0-9_-]+$/.test(url.pathname);
+  if (url.origin === SQUIRE_EGRESS_ORIGIN) {
+    return !url.pathname.endsWith('/') && isSquireEgressEndpoint(url);
   }
   return grant.base_url === expectedOrigin;
 }

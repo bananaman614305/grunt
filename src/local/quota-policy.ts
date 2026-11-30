@@ -8,6 +8,7 @@ type QuotaLimit = {
   unit: 'requests' | 'tokens' | 'credits' | 'PT';
   period: 'minute' | 'hour' | 'day' | 'month';
   scope: 'account' | 'workspace' | 'ip' | 'free projects';
+  tokenScope?: 'input' | 'combined';
 };
 interface QuotaPolicy {
   refill: Refill;
@@ -66,7 +67,7 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
   openference: { refill: 'provider-reported', detail: 'Temporary DeepSeek free alias through December 31, 2026 UTC. Numeric daily and concurrency allowances are unpublished. Daily exhaustion reports resets_at; concurrent-request limits clear when a request finishes. No paid fallback.', documentation: 'https://openference.com/free-ai-api' },
   crowllm: { refill: 'provider-reported', detail: 'The pinned GLM free route has zero model pricing in the live catalog. Request caps and reset schedules are unpublished. Welcome account credit is separate and is not used by this route.',
     documentation: 'https://crowllm.com/models/glm-5.3-flash:free' },
-  goedel: { refill: 'utc-daily', limits: [{ amount: 600000, unit: 'tokens', period: 'day', scope: 'account' },
+  goedel: { refill: 'utc-daily', limits: [{ amount: 600000, unit: 'tokens', period: 'day', scope: 'account', tokenScope: 'input' },
     { amount: 150000, unit: 'tokens', period: 'day', scope: 'account' }],
     detail: 'Separate daily allowances are 600,000 uncached input tokens and 150,000 output tokens. They reset at 00:00 UTC. The free key also has a 100,000 uncached input token per minute refill rate and two concurrent requests.',
     documentation: 'https://inference.goedelmachines.com/docs' },

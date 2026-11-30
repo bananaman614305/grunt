@@ -1,16 +1,19 @@
 import { createHash } from 'node:crypto';
-import { compileToolSchemas } from './tool-schema.js';
+import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
+import { readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
+import { isSquireEgressEndpoint } from '../registry.js';
 import { readDataSharingConsent } from './data-sharing.js';
-import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeAttemptQueue } from './diagnostics.js';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
+import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeAttemptQueue } from './diagnostic-types.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { readPromotionalStream } from './promotional-api.js';
 import type { FreeApiGrant } from './free-api.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter, quotaSeconds } from './quota-timing.js';
-import { completionEnding, emitStreamText, endingOf, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source.js';
-import type { Completion, Message, ModelRequest, Source, ToolCall } from './source.js';
+import { completionEnding, endingOf, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
+import { emitStreamText } from './attempt-context.js';
+import type { Completion, Message, ModelRequest, Source, ToolCall } from './source-contract.js';
 
 export const IFM_MODEL = 'IFM/K2-Horizon-375B-A23B';
 export const IFM_HOST = 'api.ifm.ai';
@@ -43,17 +46,7 @@ const integer = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v
 
 async function json(response: Response, signal: AbortSignal, limit = 4 * 1024 * 1024) {
   if (!response.body) throw new Error('Missing response');
-  const reader = response.body.getReader(), chunks: Uint8Array[] = [];
-  let size = 0;
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    for (;;) {
-      signal.throwIfAborted(); const part = await reader.read(); if (part.done) break;
-      size += part.value.byteLength; if (size > limit) throw new Error('Oversized response'); chunks.push(part.value);
-    }
-    signal.throwIfAborted(); return object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-  } finally { signal.removeEventListener('abort', abort); await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  return readBoundedJson(response, signal, limit);
 }
 
 // IFM sends Go-style durations in its reset headers: "1s", "250ms", "1m30s", "24h0m0s".
@@ -163,7 +156,7 @@ export class Ifm implements Source {
     if (!(await readDataSharingConsent(directory, [this.id])).includes(this.id)) return;
     const grant = validateProviderGrant(await (this.options.loadGrant?.() ?? readPrivateProviderGrant(this.id, directory)));
     const url = new URL(grant.base_url);
-    if (grant.base_url !== `https://${IFM_HOST}` && !(url.origin === 'https://trusty-squire-api.fly.dev' && /^\/v1\/egress\/g_[A-Za-z0-9_-]+$/.test(url.pathname))) return;
+    if (grant.base_url !== `https://${IFM_HOST}` && (url.pathname.endsWith('/') || !isSquireEgressEndpoint(url))) return;
     const key = `${grant.base_url}\n${grant.token}`;
     if (this.verified?.key === key && this.now >= this.verified.at && this.now - this.verified.at < IFM_PREFLIGHT_MS) return grant;
     this.verified = undefined;
@@ -212,7 +205,7 @@ export class Ifm implements Source {
     // Only the OpenAI chat fields are sent. IFM's gateway answers HTTP 422 to any assistant turn that carries text and
     // no thinking field, so every assistant turn gets one: the remembered reasoning when this process produced the
     // reply, otherwise the empty string, which IFM documents as valid (history that came from another source).
-    const messages = request.messages.map(message => {
+    const messages = coalesceParallelToolCalls(request.messages).map(message => {
       const role = message.role === 'developer' ? 'system' : message.role;
       return { role, content: typeof message.content === 'string' ? message.content : '',
         ...(role === 'assistant' ? { reasoning_content: this.memory.recall(message) ?? '' } : {}),
@@ -290,14 +283,10 @@ export class Ifm implements Source {
       // A reply cut off by its token budget keeps its visible text; an unfinished tool call is dropped. The template's
       // newline before the answer is not part of it.
       if (reply.finishReason === 'length') return { ...reply, text: reply.text.replace(/^\n+/, '') };
-      const calls: ToolCall[] = [], ids = new Set<string>();
-      if (reply.calls && reply.calls.length > 16) throw new Error('Invalid tools');
-      for (const call of reply.calls ?? []) {
-        const args: unknown = JSON.parse(call.function.arguments);
-        if (!call.id || ids.has(call.id) || request.messages.some(m => m.tool_calls?.some(old => old.id === call.id))
-          || !validators.get(call.function.name)?.(args) || !args || typeof args !== 'object' || Array.isArray(args)) throw new Error('Invalid tools');
-        ids.add(call.id); calls.push({ id: call.id, type: 'function', function: { name: call.function.name, arguments: call.function.arguments } });
-      }
+      const calls = validateReturnedToolCalls(reply.calls, validators, {
+        historyMessages: [request.messages],
+        onInvalidCalls: () => { throw new Error('Invalid tools'); }
+      });
       const text = reply.text.replace(/^\n+/, '');
       // Nothing but reasoning is an empty answer; the router treats it as a bad sample, not a reply.
       if (!text && !calls.length) throw new Error('Empty answer');

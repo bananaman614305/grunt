@@ -1,11 +1,10 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
-import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { bundledRegistry, isSupportedAdapter, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { hasOwnerMode } from './private-file.js';
+import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
@@ -92,12 +91,7 @@ export class RegistrySync {
         const registry = this.options.url ? source : publishedRegistry(source);
         if (!this.accepts(registry, true)) throw new Error('Registry unavailable');
         const etag = response.headers.get('ETag') ?? undefined;
-        const temporary = join(this.options.directory, `registry.${randomUUID()}.tmp`);
-        try {
-          await mkdir(this.options.directory, { recursive: true, mode: 0o700 });
-          await writeFile(temporary, JSON.stringify({ registry, etag, feed: 'canonical' }), { mode: 0o600, flag: 'wx' });
-          await rename(temporary, join(this.options.directory, 'registry.json'));
-        } finally { await rm(temporary, { force: true }); }
+        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: 'canonical' }));
         this.current = registry; this.etag = etag; this.legacyFeed = undefined;
         this.options.changed?.(registry);
       } else if (response.status !== 304) {

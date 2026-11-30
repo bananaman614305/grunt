@@ -1,7 +1,6 @@
 import { constants } from 'node:fs';
 import { lstat, open, readdir, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
 import { HostRefusal, publicationMarker, safeRelative } from './publication.js';
 import type { PublicationPolicy, PublicationRecord, PublicationTransport } from './publication.js';
 import { privateProjectPath } from './project-paths.js';
@@ -66,11 +65,6 @@ export async function readPublicationArtifacts(policy: PublicationPolicy): Promi
   return files;
 }
 
-/** Hash useful for callers whose verification plan uses this canonical artifact projection. */
-export function publicationArtifactDigest(files: readonly PublicationArtifact[]) {
-  return createHash('sha256').update(JSON.stringify(files.map(file => ({ path: file.path, sha256: createHash('sha256').update(file.content).digest('hex') })).sort((a, b) => a.path.localeCompare(b.path)))).digest('hex');
-}
-
 const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((done, fail) => {
   const timer = setTimeout(() => { signal?.removeEventListener('abort', abort); done(); }, ms);
   const abort = () => { clearTimeout(timer); fail(signal!.reason); };
@@ -87,13 +81,12 @@ export class GithubPublicationTransport implements PublicationTransport {
     /** GitHub reports a pushed head on its pull request a moment after the push; bounded re-reads absorb that lag. Tests inject a no-op sleep. */
     pullRequestSettle?: { attempts?: number; delayMs?: number; sleep?: (ms: number, signal?: AbortSignal) => Promise<void> };
   }) {}
-  private async api(policy: PublicationPolicy, path: string, method = 'GET', body?: unknown, signal?: AbortSignal, missing = false): Promise<Json | Json[]> {
+  private async api(policy: PublicationPolicy, path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<Json | Json[]> {
     if (path !== '' && !/^\/[A-Za-z0-9_./?=&%:-]+$/.test(path) || path.includes('..')) throw new Error('Invalid fixed GitHub API path.');
     const args = ['api', '--method', method, 'repos/' + policy.repository + path, ...(body === undefined ? [] : ['--input', '-'])];
     const result = await this.options.exec(args, body === undefined ? undefined : JSON.stringify(body), signal);
     if (result.code !== 0) {
       // A missing branch is not automatically created and a failed mutation is never treated as success.
-      if (missing && result.code === 44) return {};
       throw new Error('GitHub publication operation failed; reconcile the retained release before retrying.');
     }
     const value: unknown = JSON.parse(result.stdout);

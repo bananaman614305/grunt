@@ -5,8 +5,8 @@ import { lstat, mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Client, Transaction } from '@libsql/client';
-import { sanitizeSafeDiagnosticMetadata } from './diagnostics.js';
-import type { ErrorCode, ModelRequest, SourceError } from './source.js';
+import { sanitizeSafeDiagnosticMetadata } from './diagnostic-types.js';
+import type { ErrorCode, ModelRequest, SourceError } from './source-contract.js';
 
 export const RETIRE_AFTER_FAILURES = 5;
 export const ROUTING_HISTORY_TTL_MS = 6 * 60 * 60 * 1000;

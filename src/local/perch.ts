@@ -1,5 +1,5 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observeAttemptDispatch, observeServedModel } from './diagnostics.js';
+import { observeAttemptDispatch, observeServedModel } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -9,19 +9,18 @@ import { dirname, join, resolve } from 'node:path';
 import { compileToolSchemas } from './tool-schema.js';
 import { readDataSharingConsent } from './data-sharing.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
-import { completionEnding, preventReplay, replayTimeout, SourceError, requestRefusal, withEnding } from './source.js';
-import type { Completion, ModelRequest, Source } from './source.js';
-import { openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
+import { completionEnding, preventReplay, replayTimeout, SourceError, requestRefusal, withEnding } from './source-contract.js';
+import type { Completion, ModelRequest, Source } from './source-contract.js';
+import { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcessOptions, PerchProcesses } from './perch-process.js';
-export { openPerchACP, runPerchCommand, runPerchMemorySettings } from './perch-process.js';
+export { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings } from './perch-process.js';
 export type { PerchACP, PerchProcessOptions, PerchProcesses } from './perch-process.js';
 
-export const PERCH_VERSION = '2.4.132';
 export const PERCH_MODEL_ALIAS = 'deepseek-flash-starter';
 export const PERCH_MODEL_OPTION_ID = 'openrouter-deepseek-deepseek-v4-1-flash-crusoe';
 export const PERCH_MODEL_ID = 'deepseek/deepseek-v4.1-flash';
 export const PERCH_MODEL_LABEL = 'DeepSeek V4.1 Flash 1017 (Starter)';
-export const PERCH_NPM_TARBALL_URL = 'https://registry.npmjs.org/perchai-cli/-/perchai-cli-2.4.132.tgz';
+export const PERCH_NPM_TARBALL_URL = `https://registry.npmjs.org/perchai-cli/-/perchai-cli-${PERCH_VERSION}.tgz`;
 export const PERCH_NPM_INTEGRITY = 'sha512-eQJWzHXhlBGKho1yFwjBCLNi7ttl23NyCumRMCO5j/oT0oM7DkuJZeSVUxlKqyf5ntM9JeN9z5/Goe9vE+SLqw==';
 export const PERCH_TARBALL_SHA256 = '01966bb687db6b2ac5a66540a41e2723291791b385f05cc06796e1c50f79f4cc';
 export const PERCH_CORE_SHA256 = {
@@ -256,14 +255,7 @@ function snapshotUsage(snapshot: Record<string, unknown>, limit: number | undefi
 }
 function validatedBridge(request: ModelRequest) {
   try {
-    const messages: ModelRequest['messages'] = [];
-    for (const message of request.messages) {
-      const previous = messages.at(-1);
-      if (message.role === 'assistant' && message.content === '' && message.tool_calls?.length && !message.tool_call_id && previous?.role === 'assistant' && previous.content === '' && previous.tool_calls?.length && !previous.tool_call_id) {
-        previous.tool_calls = [...previous.tool_calls, ...message.tool_calls];
-      } else messages.push({ ...message });
-    }
-    const bridge = new JsonToolBridge({ ...request, messages });
+    const bridge = new JsonToolBridge(request);
     compileToolSchemas(request.tools, 'Perch rejected a function tool schema');
     return bridge;
   } catch (error) { throw error instanceof SourceError ? error : requestRefusal('Perch rejected unsupported function definitions or an invalid tool conversation'); }
@@ -316,7 +308,7 @@ export class Perch implements Source {
       const lines = bridge.prompt().split('\n'), payload = lines.pop();
       // Change only our adapter instructions. The caller's JSON payload stays byte-for-byte intact.
       const prompt = `This is a Grunt caller request using the account owner's official Perch CLI.${limit === undefined ? '' : ` Keep total output, including the JSON envelope, below ${limit} tokens.`}\n`
-        + lines.map(line => line.replaceAll('Freebuff', 'Perch')).join('\n') + '\n' + payload;
+        + lines.join('\n') + '\n' + payload;
       if (Buffer.byteLength(prompt) > 2 * 1024 * 1024) throw new SourceError('refused', 'Perch prompt exceeds the supported size');
       const r = await this.ready(signal);
       if ((await verifyPerchMemory(this.directory, signal, this.processes)).email !== r.email) throw eligibilityError();

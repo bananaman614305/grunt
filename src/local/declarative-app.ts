@@ -32,12 +32,13 @@ import {
 } from './app-sandbox.js';
 import type { DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
-import { observeAttemptDispatch } from './diagnostics.js';
+import { observeAttemptDispatch } from './diagnostic-types.js';
 import { userTurns } from './harness.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, completionEnding, messageText, preventReplay, replayTimeout, requestRefusal, withEnding } from './source.js';
-import type { Completion, ModelRequest, Source } from './source.js';
+import { SourceError, completionEnding, messageText, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
+import type { Completion, ModelRequest, Source } from './source-contract.js';
+import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { compileToolSchemas } from './tool-schema.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -45,7 +46,7 @@ const SIGNUP_BACKOFF_MS = 12 * 60 * 60 * 1000;
 const SAFE_SESSION_ID = /^[A-Za-z0-9._:][A-Za-z0-9._:-]{0,127}$/;
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-const stripAnsi = (value: string) => value.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replaceAll('\r', '');
+const stripAnsi = (value: string) => stripAnsiCodes(value).replaceAll('\r', '');
 
 export function declarativeAppRetired(adapter: Pick<Adapter, 'status' | 'expires'>, now = Date.now()): boolean {
   if (adapter.status === 'inactive' || adapter.status === 'expiring') return true;

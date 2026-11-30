@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { runInNewContext } from 'node:vm';
 import { createReplaySource } from './fallback-replay.js';
-import type { Completion, ModelRequest, Source } from './source.js';
+import type { Completion, ModelRequest, Source } from './source-contract.js';
 import type { ReplayObservation, ReplayRuntime } from './fallback-replay.js';
 
 /** A synthetic workload exercises the runtime, not an autonomous coding model. */

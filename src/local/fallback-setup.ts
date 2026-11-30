@@ -7,13 +7,111 @@ import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
 import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { OpenCode } from './opencode.js';
-import { SourceError, Sources } from './source.js';
+import { Sources } from './source.js';
+import { SourceError } from './source-contract.js';
 import { DATA_SHARING_POLICIES, readDataSharingConsent, registryDataSharingPolicies, requiresDataSharing, requiresExplicitDataSharing } from './data-sharing.js';
-import type { Source } from './source.js';
+import type { Source } from './source-contract.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { setupFailureReason } from './setup-failure.js';
 
 export type Signup = Pick<BrowserSquire, 'signup' | 'credentials'>;
+interface FallbackProviderSpec {
+  connect?: 'always' | 'unlessReuseOnly' | 'pass';
+  requireRuns?: boolean;
+  passBackground?: boolean;
+  passApproved?: boolean;
+  preferDirectFailureReason?: boolean;
+  success?: string;
+  failure: string | ((reason: string | undefined) => string);
+}
+
+const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
+  'antseed-vikey': {
+    passApproved: true,
+    success: 'Antseed Vikey: private zero-price buyer connected; functional verification remains required',
+    failure: 'Antseed Vikey setup unavailable on this platform or buyer configuration; other routes remain available.'
+  },
+  freepi: {
+    connect: 'unlessReuseOnly', passBackground: true, passApproved: true,
+    success: 'Free-Pi: public-project free access connected under the approved data terms',
+    failure: 'Free-Pi setup needs attention; other free sources continue.'
+  },
+  'reflection-beam': {
+    passApproved: true,
+    success: 'Reflection Beam: anonymous free access verified',
+    failure: 'Reflection Beam free check failed; other routes remain available.'
+  },
+  zro: {
+    connect: 'always', requireRuns: true,
+    success: 'Zro: daily free DeepSeek V4.1 Flash access connected through Squire',
+    failure: 'Zro setup incomplete. Rerun usegrunt setup to resume; other routes remain available.'
+  },
+  fikra: {
+    connect: 'pass', passBackground: true, passApproved: true,
+    failure: 'fikra: temporary free setup pending; other routes remain available.'
+  },
+  cloudflare: {
+    connect: 'pass', passBackground: true, passApproved: true,
+    failure: 'Cloudflare Workers AI setup is pending: it needs a Cloudflare API token with Workers AI access in the local Grunt vault (usegrunt vault set cloudflare). Other routes remain available.'
+  },
+  ifm: {
+    connect: 'pass', passBackground: true, passApproved: true,
+    failure: 'IFM setup is pending: it needs a key you created yourself in Trusty Squire. Other routes remain available.'
+  },
+  crowllm: {
+    connect: 'pass', passBackground: true, passApproved: true,
+    failure: 'CrowLLM free setup is pending. Other routes remain available.'
+  },
+  numes: {
+    connect: 'pass', passBackground: true, passApproved: true,
+    failure: 'Numes free setup is pending. Other routes remain available.'
+  },
+  tokenharbor: {
+    connect: 'always', requireRuns: true, passApproved: true,
+    success: 'Token Harbor: approved free DeepSeek V4.1 Flash access connected through Squire',
+    failure: 'Token Harbor setup incomplete or data sharing not approved. Run usegrunt setup to finish; other routes remain available.'
+  },
+  runcrate: {
+    connect: 'always', requireRuns: true, passApproved: true,
+    success: 'Runcrate: GitHub-verified weekly free DeepSeek V4.1 Flash access connected through Squire',
+    failure: reason => `Runcrate free setup incomplete (${reason}); rerun usegrunt setup to resume. Other routes remain available.`
+  },
+  'mistral-vibe': {
+    connect: 'always', passApproved: true,
+    success: 'Mistral Vibe: native free GLM 5.3 Flash access connected through Squire',
+    failure: 'Mistral Vibe native free setup incomplete. Install uv or Python 3.12+ if missing, then rerun usegrunt setup; other routes remain available.'
+  },
+  livekit: {
+    connect: 'always',
+    success: 'LiveKit: native free Build DeepSeek V4.1 Flash access connected through Squire',
+    failure: 'LiveKit free Build signup or native CLI pairing incomplete. Rerun usegrunt setup; other routes remain available.'
+  },
+  pollinations: {
+    connect: 'unlessReuseOnly', passBackground: true, passApproved: true,
+    success: 'Pollinations: community GLM 5.3 Flash access connected through Squire',
+    failure: 'Pollinations free setup incomplete. Rerun usegrunt setup to resume; other routes remain available.'
+  },
+  beatapi: {
+    connect: 'unlessReuseOnly', passBackground: true, passApproved: true,
+    success: 'BeatAPI: verified free access connected through Squire',
+    failure: 'BeatAPI free setup incomplete. Rerun usegrunt setup to resume; other routes remain available.'
+  },
+  perch: {
+    connect: 'unlessReuseOnly', passBackground: true, passApproved: true,
+    success: 'Perch: Starter DeepSeek access connected with optional data sharing and account memory off',
+    failure: 'Perch Starter setup needs attention. Rerun usegrunt setup; other free routes continue.'
+  },
+  nous: {
+    connect: 'pass', passBackground: true, passApproved: true, preferDirectFailureReason: true,
+    failure: 'Nous setup needs Hermes device approval or an official Hermes installation; other free routes continue.'
+  },
+  nvidia: {
+    connect: 'always', requireRuns: true,
+    success: 'NVIDIA: free DeepSeek V4.1 Flash API access connected through Squire',
+    failure: 'NVIDIA setup incomplete. Rerun usegrunt setup to resume; other routes remain available.'
+  }
+};
+
 export async function verifyOpenCode(source: Source = new OpenCode(), signal = AbortSignal.timeout(120000)) {
   const sources = new Sources([source]);
   try {
@@ -90,7 +188,33 @@ export async function setupFallbacks(options: {
   };
   options.notify('Free routes run their own tools with your filesystem permissions in the working directory. Free model providers may retain prompts.');
   try {
+    const runSpec = async (id: string, spec: FallbackProviderSpec) => {
+      try {
+        if (spec.connect === 'always' || (spec.connect === 'unlessReuseOnly' && !reuseOnly)) await connect();
+        if (spec.requireRuns && !squire.runs) throw new Error('Provider signup requires Squire');
+        await (options.setupProvider ?? setup)(options.notify, [id], {
+          squire: squire as SetupSquire,
+          directory: options.directory,
+          ...(spec.connect === 'pass' ? { connect } : {}),
+          ...(spec.passBackground ? { background: reuseOnly } : {}),
+          ...(spec.passApproved ? { dataSharingApproved: approved } : {}),
+          ...(options.signal ? { signal: options.signal } : {})
+        });
+        if (spec.success) options.notify(spec.success);
+      } catch (error) {
+        if (spec.preferDirectFailureReason) {
+          unavailable.push(id);
+          // Prefer the Nous reason over Squire's browser reason: the table shows
+          // that the person needs to finish the Nous login.
+          failures.set(id, setupFailureReason(error));
+        } else {
+          failedSetup(id, error);
+        }
+        options.notify(typeof spec.failure === 'function' ? spec.failure(failures.get(id)) : spec.failure);
+      }
+    };
     const tasks: Record<string, () => Promise<void>> = {
+      ...Object.fromEntries(Object.entries(FALLBACK_SPECS).map(([id, spec]) => [id, () => runSpec(id, spec)])),
       opencode: async () => { try {
         await install('opencode', 'opencode-ai');
         const verify = options.verify ?? (() => verifyOpenCode(new OpenCode(), options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000)));
@@ -120,31 +244,6 @@ export async function setupFallbacks(options: {
         failedSetup('opencode', error);
         options.notify('OpenCode free model check failed or signup was refused. Rerun usegrunt setup after repairing OpenCode; other routes remain available.');
       } },
-      'antseed-vikey': async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['antseed-vikey'], { squire: squire as SetupSquire, directory: options.directory,
-          dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('Antseed Vikey: private zero-price buyer connected; functional verification remains required');
-      } catch (error) {
-        failedSetup('antseed-vikey', error);
-        options.notify('Antseed Vikey setup unavailable on this platform or buyer configuration; other routes remain available.');
-      } },
-      freepi: async () => { try {
-        if (!reuseOnly) await connect();
-        await (options.setupProvider ?? setup)(options.notify, ['freepi'], { squire: squire as SetupSquire, directory: options.directory,
-          background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('Free-Pi: public-project free access connected under the approved data terms');
-      } catch (error) {
-        failedSetup('freepi', error);
-        options.notify('Free-Pi setup needs attention; other free sources continue.');
-      } },
-      'reflection-beam': async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['reflection-beam'], { squire: squire as SetupSquire, directory: options.directory,
-          dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('Reflection Beam: anonymous free access verified');
-      } catch (error) {
-        failedSetup('reflection-beam', error);
-        options.notify('Reflection Beam free check failed; other routes remain available.');
-      } },
       kilo: async () => { try {
         if (options.kiloAccount) {
           await connect();
@@ -156,136 +255,8 @@ export async function setupFallbacks(options: {
       } catch (error) {
         failedSetup('kilo', error);
         options.notify('Kilo setup incomplete. Rerun usegrunt setup to resume; other routes remain available.');
-      } },
-      zro: async () => { try {
-        await connect();
-        if (!squire.runs) throw new Error('Provider signup requires Squire');
-        await (options.setupProvider ?? setup)(options.notify, ['zro'], { squire: squire as SetupSquire, directory: options.directory, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('Zro: daily free DeepSeek V4.1 Flash access connected through Squire');
-      } catch (error) {
-        failedSetup('zro', error);
-        options.notify('Zro setup incomplete. Rerun usegrunt setup to resume; other routes remain available.');
-      } },
-      fikra: async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['fikra'], { squire: squire as SetupSquire, directory: options.directory,
-          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-      } catch (error) {
-        failedSetup('fikra', error);
-        options.notify('fikra: temporary free setup pending; other routes remain available.');
-      } },
-      cloudflare: async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['cloudflare'], { squire: squire as SetupSquire, directory: options.directory,
-          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-      } catch (error) {
-        failedSetup('cloudflare', error);
-        options.notify('Cloudflare Workers AI setup is pending: it needs a Cloudflare API token with Workers AI access in the local Grunt vault (usegrunt vault set cloudflare). Other routes remain available.');
-      } },
-      ifm: async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['ifm'], { squire: squire as SetupSquire, directory: options.directory,
-          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-      } catch (error) {
-        failedSetup('ifm', error);
-        options.notify('IFM setup is pending: it needs a key you created yourself in Trusty Squire. Other routes remain available.');
-      } },
-      crowllm: async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['crowllm'], { squire: squire as SetupSquire, directory: options.directory,
-          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-      } catch (error) {
-        failedSetup('crowllm', error);
-        options.notify('CrowLLM free setup is pending. Other routes remain available.');
-      } },
-      numes: async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['numes'], { squire: squire as SetupSquire, directory: options.directory,
-          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-      } catch (error) {
-        failedSetup('numes', error);
-        options.notify('Numes free setup is pending. Other routes remain available.');
-      } },
-      tokenharbor: async () => { try {
-        await connect();
-        if (!squire.runs) throw new Error('Provider signup requires Squire');
-        await (options.setupProvider ?? setup)(options.notify, ['tokenharbor'], { squire: squire as SetupSquire, directory: options.directory,
-          dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('Token Harbor: approved free DeepSeek V4.1 Flash access connected through Squire');
-      } catch (error) {
-        failedSetup('tokenharbor', error);
-        options.notify('Token Harbor setup incomplete or data sharing not approved. Run usegrunt setup to finish; other routes remain available.');
-      } },
-      runcrate: async () => { try {
-        await connect();
-        if (!squire.runs) throw new Error('Provider signup requires Squire');
-        await (options.setupProvider ?? setup)(options.notify, ['runcrate'], { squire: squire as SetupSquire, directory: options.directory,
-          dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('Runcrate: GitHub-verified weekly free DeepSeek V4.1 Flash access connected through Squire');
-      } catch (error) {
-        failedSetup('runcrate', error);
-        options.notify(`Runcrate free setup incomplete (${failures.get('runcrate')}); rerun usegrunt setup to resume. Other routes remain available.`);
-      } },
-      'mistral-vibe': async () => { try {
-        await connect();
-        await (options.setupProvider ?? setup)(options.notify, ['mistral-vibe'], { squire: squire as SetupSquire, directory: options.directory,
-          dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('Mistral Vibe: native free GLM 5.3 Flash access connected through Squire');
-      } catch (error) {
-        failedSetup('mistral-vibe', error);
-        options.notify('Mistral Vibe native free setup incomplete. Install uv or Python 3.12+ if missing, then rerun usegrunt setup; other routes remain available.');
-      } },
-      livekit: async () => { try {
-        await connect();
-        await (options.setupProvider ?? setup)(options.notify, ['livekit'], { squire: squire as SetupSquire, directory: options.directory,
-          ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('LiveKit: native free Build DeepSeek V4.1 Flash access connected through Squire');
-      } catch (error) {
-        failedSetup('livekit', error);
-        options.notify('LiveKit free Build signup or native CLI pairing incomplete. Rerun usegrunt setup; other routes remain available.');
-      } },
-      pollinations: async () => { try {
-        if (!reuseOnly) await connect();
-        await (options.setupProvider ?? setup)(options.notify, ['pollinations'], { squire: squire as SetupSquire, directory: options.directory,
-          background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('Pollinations: community GLM 5.3 Flash access connected through Squire');
-      } catch (error) {
-        failedSetup('pollinations', error);
-        options.notify('Pollinations free setup incomplete. Rerun usegrunt setup to resume; other routes remain available.');
-      } },
-      beatapi: async () => { try {
-        if (!reuseOnly) await connect();
-        await (options.setupProvider ?? setup)(options.notify, ['beatapi'], { squire: squire as SetupSquire, directory: options.directory,
-          background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('BeatAPI: verified free access connected through Squire');
-      } catch (error) {
-        failedSetup('beatapi', error);
-        options.notify('BeatAPI free setup incomplete. Rerun usegrunt setup to resume; other routes remain available.');
-      } },
-      perch: async () => { try {
-        if (!reuseOnly) await connect();
-        await (options.setupProvider ?? setup)(options.notify, ['perch'], { squire: squire as SetupSquire, directory: options.directory,
-          background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('Perch: Starter DeepSeek access connected with optional data sharing and account memory off');
-      } catch (error) {
-        failedSetup('perch', error);
-        options.notify('Perch Starter setup needs attention. Rerun usegrunt setup; other free routes continue.');
-      } },
-      nous: async () => { try {
-        await (options.setupProvider ?? setup)(options.notify, ['nous'], { squire: squire as SetupSquire, directory: options.directory,
-          connect, background: reuseOnly, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
-      } catch (error) {
-        unavailable.push('nous');
-        // Prefer the Nous reason over Squire's browser reason: the table shows
-        // that the person needs to finish the Nous login.
-        failures.set('nous', setupFailureReason(error));
-        options.notify('Nous setup needs Hermes device approval or an official Hermes installation; other free routes continue.');
-      } },
-      nvidia: async () => { try {
-        await connect();
-        if (!squire.runs) throw new Error('Provider signup requires Squire');
-        await (options.setupProvider ?? setup)(options.notify, ['nvidia'], { squire: squire as SetupSquire, ...(options.signal ? { signal: options.signal } : {}) });
-        options.notify('NVIDIA: free DeepSeek V4.1 Flash API access connected through Squire');
-      } catch (error) {
-        failedSetup('nvidia', error);
-        options.notify('NVIDIA setup incomplete. Rerun usegrunt setup to resume; other routes remain available.');
       } }
-      };
+    };
     let failure: { error: unknown } | undefined;
     try {
       await parallelMap(execution, async id => {

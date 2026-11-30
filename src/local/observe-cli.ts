@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 import { gruntEnv } from '../brand.js';
-import { installedPort } from './dashboard.js';
-import { OBSERVATION_LIMIT, OBSERVATION_PATH, observationLimit } from './observe.js';
+import { installedPort, OBSERVATION_PATH, parsePort } from './daemon-client.js';
+import { OBSERVATION_LIMIT, observationLimit } from './observe.js';
 import type { Observation } from './observe.js';
 
 const help = `Usage: usegrunt observe [--limit <N>] [--json] [--port <port>]
@@ -62,9 +62,8 @@ export async function observeCommand(args: string[], dependencies: { env?: NodeJ
   const output = dependencies.output ?? console.log;
   if (values.help) { output(help); return; }
   const limit = observationLimit(values.limit), env = dependencies.env ?? process.env;
-  const port = values.port ?? gruntEnv('PORT', env) ?? String(await installedPort(env));
-  if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Invalid observation port');
-  const url = new URL(`http://127.0.0.1:${Number(port)}${OBSERVATION_PATH}?limit=${limit}`);
+  const port = parsePort(values.port ?? gruntEnv('PORT', env) ?? String(await installedPort(env)), { errorMessage: 'Invalid observation port' });
+  const url = new URL(`http://127.0.0.1:${port}${OBSERVATION_PATH}?limit=${limit}`);
   const response = await (dependencies.fetcher ?? fetch)(url, { redirect: 'error' });
   if (!response.ok) { await response.body?.cancel(); throw new Error('Local Grunt observation is unavailable'); }
   const report = await response.json() as Observation;

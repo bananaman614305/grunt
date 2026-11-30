@@ -2,8 +2,8 @@ import { Ajv } from 'ajv';
 import { Ajv2019 } from 'ajv/dist/2019.js';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { AnySchema, Options, ValidateFunction } from 'ajv';
-import { requestRefusal } from './source.js';
-import type { Tool } from './source.js';
+import { requestRefusal } from './source-contract.js';
+import type { Message, Tool, ToolCall } from './source-contract.js';
 
 // Harness tools declare their JSON Schema dialect. Claude Code 2.1.x emits
 // `"$schema": "https://json-schema.org/draft/2020-12/schema"` on every tool; the
@@ -57,4 +57,56 @@ export function compileToolSchemas(tools: readonly Tool[], message: string): Map
     }
   } catch { throw requestRefusal(message, 'request_tool_schema'); }
   return validators;
+}
+
+export interface ValidateReturnedToolCallsOptions {
+  maxCalls?: number;
+  maxIdLength?: number;
+  historyMessages?: readonly (readonly Message[])[];
+  onInvalidArguments?: () => never;
+  onInvalidCalls: () => never;
+}
+
+/**
+ * Canonical validator for provider-returned function tool calls: bounds call count,
+ * checks non-empty unique IDs that do not collide with prior conversation turns,
+ * verifies JSON-object arguments, and checks each call against compiled Ajv tool schemas.
+ */
+export function validateReturnedToolCalls(
+  rawCalls: unknown,
+  validators: ReadonlyMap<string, ValidateFunction>,
+  options: ValidateReturnedToolCallsOptions
+): ToolCall[] {
+  if (rawCalls === undefined || rawCalls === null) return [];
+  const maxCalls = options.maxCalls ?? 16;
+  const maxIdLength = options.maxIdLength ?? 256;
+  if (!Array.isArray(rawCalls) || rawCalls.length > maxCalls) options.onInvalidCalls();
+  const seen = new Set<string>();
+  const historical = new Set<string>();
+  for (const list of options.historyMessages ?? []) {
+    for (const message of list) {
+      for (const old of message.tool_calls ?? []) historical.add(old.id);
+    }
+  }
+  const calls: ToolCall[] = [];
+  for (const value of rawCalls) {
+    const call = value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+    const fn = call.function !== null && typeof call.function === 'object' && !Array.isArray(call.function) ? call.function as Record<string, unknown> : {};
+    if (call.type !== 'function' || typeof call.id !== 'string' || !call.id || call.id.length > maxIdLength
+      || seen.has(call.id) || historical.has(call.id)
+      || typeof fn.name !== 'string' || typeof fn.arguments !== 'string') {
+      options.onInvalidCalls();
+    }
+    let parsed: unknown;
+    try { parsed = JSON.parse(fn.arguments); } catch {
+      if (options.onInvalidArguments) options.onInvalidArguments();
+      options.onInvalidCalls();
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !validators.get(fn.name)?.(parsed)) {
+      options.onInvalidCalls();
+    }
+    seen.add(call.id);
+    calls.push({ id: call.id, type: 'function', function: { name: fn.name, arguments: fn.arguments } });
+  }
+  return calls;
 }

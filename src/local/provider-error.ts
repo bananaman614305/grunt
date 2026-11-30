@@ -1,27 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
-import { SourceError } from './source.js';
-import type { ErrorCode } from './source.js';
+import { SourceError, providerFailureCauses } from './source-contract.js';
+import type { ErrorCode, ProviderFailureCause } from './source-contract.js';
 
 export { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
-
-export type ProviderFailureCause =
-  | 'transient'
-  | 'exhausted'
-  | 'auth_invalid'
-  | 'banned'
-  | 'offer_ended'
-  | 'unconfigured';
-
-export const providerFailureCauses = new Set<ProviderFailureCause>([
-  'transient',
-  'exhausted',
-  'auth_invalid',
-  'banned',
-  'offer_ended',
-  'unconfigured'
-]);
+export { providerFailureCauses };
+export type { ProviderFailureCause };
 
 export function classifyHttpStatus(
   status: number,

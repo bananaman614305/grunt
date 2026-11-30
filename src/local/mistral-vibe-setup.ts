@@ -4,6 +4,7 @@ import { access, chmod, lstat, mkdir, rm, symlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { executable } from './multiplexer.js';
+import { killProcessGroup } from './process-utils.js';
 import {
   MISTRAL_VIBE_VERSION, mistralVibeEnvironment, mistralVibePaths,
   readMistralVibeFreePlanReceipt, writeMistralVibeFreePlanReceipt
@@ -107,11 +108,9 @@ const nativeSteps = new Set(['start', 'read_saved_key', 'start_pairing', 'comple
 
 /** Kill only a subprocess group created by this module, including its children. */
 function stop(child: ReturnType<typeof spawn>, force = false) {
-  if (!child.pid) return;
-  try {
-    if (process.platform === 'win32') child.kill(force ? 'SIGKILL' : 'SIGTERM');
-    else process.kill(-child.pid, force ? 'SIGKILL' : 'SIGTERM');
-  } catch { /* The owned process group has already exited. */ }
+  const signal = force ? 'SIGKILL' : 'SIGTERM';
+  if (process.platform === 'win32') { try { child.kill(signal); } catch { /* Already exited. */ } }
+  else killProcessGroup(child.pid, signal);
 }
 async function command(binary: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal, cwd?: string) {
   signal?.throwIfAborted();

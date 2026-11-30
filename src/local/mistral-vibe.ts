@@ -1,15 +1,15 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observeAttemptDispatch, recordAttemptFailure, recordTransport } from './diagnostics.js';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
+import { observeAttemptDispatch, recordAttemptFailure, recordTransport } from './diagnostic-types.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { messageText, replayTimeout, SourceError, requestRefusal } from './source.js';
+import { messageText, replayTimeout, SourceError, requestRefusal } from './source-contract.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
-import type { Completion, ModelRequest, Source } from './source.js';
+import type { Completion, ModelRequest, Source } from './source-contract.js';
 
 export const MISTRAL_VIBE_VERSION = '3.1.2';
 export const MISTRAL_VIBE_MODEL = 'zai-glm-5-3-flash';

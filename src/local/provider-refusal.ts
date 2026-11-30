@@ -1,11 +1,11 @@
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { DelegatingSource } from './delegating-source.js';
+import { writePrivateFileAtomic } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError } from './source.js';
-import type { ModelRequest, Source } from './source.js';
+import { SourceError } from './source-contract.js';
+import type { ModelRequest, Source } from './source-contract.js';
 import { observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
 
 // A provider that answers a saved key with HTTP 403, or says the account is
@@ -79,13 +79,7 @@ export async function recordProviderRefusal(directory: string, provider: string,
     ...(status !== undefined ? { http_status: status } : {}),
     refused_at: new Date().toISOString()
   };
-  const path = markerPath(directory, provider);
-  await mkdir(join(directory, DIRECTORY), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporary, JSON.stringify(refusal), { mode: 0o600, flag: 'wx' });
-    await rename(temporary, path);
-  } finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(refusal));
   return new ProviderRefusedError(provider, refusal);
 }
 export async function clearProviderRefusal(directory: string, provider: string): Promise<boolean> {

@@ -1,7 +1,6 @@
-import { fetchBoundedJson } from './daemon-json.js';
-import { isDiagnosticModel } from './diagnostics.js';
+import { fetchBoundedJson, isSnapshotStale, OBSERVATION_PATH } from './daemon-client.js';
+import { isDiagnosticModel } from './diagnostic-types.js';
 import type { DiagnosticMetrics } from './diagnostics.js';
-import { OBSERVATION_PATH } from './observe.js';
 import type { Observation } from './observe.js';
 import { buildRemainingUsage, requiredPolicyWindowStart } from './quota-usage.js';
 import type { RemainingUsage } from './quota-usage.js';
@@ -91,7 +90,7 @@ function quotaMetrics(value: unknown, until: number): DiagnosticMetrics | null {
 
 export async function statusReport(snapshot: PoolSnapshot, port: number, fetcher: typeof fetch, signal?: AbortSignal) {
   const now = Date.now();
-  if (now - snapshot.updatedAt > 15000 || snapshot.updatedAt > now + 60000) {
+  if (isSnapshotStale(snapshot, now)) {
     return 'Grunt status is stale. Current provider, provider states, and quota are unknown.';
   }
 

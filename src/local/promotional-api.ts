@@ -1,7 +1,7 @@
-import { observeServedModel } from './diagnostics.js';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
-import { completionEnding, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source.js';
-import type { Completion, ToolCall } from './source.js';
+import { observeServedModel } from './diagnostic-types.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
+import { completionEnding, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
+import type { Completion, ToolCall } from './source-contract.js';
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;

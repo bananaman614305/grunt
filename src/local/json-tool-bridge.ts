@@ -1,8 +1,26 @@
 import { createHash } from 'node:crypto';
 import { ToolSchemaCompiler } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
-import { SourceError, requestRefusal } from './source.js';
-import type { Completion, ModelRequest, ToolCall } from './source.js';
+import { SourceError, requestRefusal } from './source-contract.js';
+import type { Completion, Message, ModelRequest, ToolCall } from './source-contract.js';
+
+/**
+ * Coalesce adjacent assistant messages that carry only parallel function tool_calls
+ * (as produced by the Responses wire format) into a single assistant turn.
+ */
+export function coalesceParallelToolCalls(messages: readonly Message[]): Message[] {
+  const coalesced: Message[] = [];
+  for (const message of messages) {
+    const previous = coalesced.at(-1);
+    if (message.role === 'assistant' && message.content === '' && Array.isArray(message.tool_calls) && message.tool_calls.length && !message.tool_call_id
+      && previous?.role === 'assistant' && previous.content === '' && Array.isArray(previous.tool_calls) && previous.tool_calls.length && !previous.tool_call_id) {
+      coalesced[coalesced.length - 1] = { ...previous, tool_calls: [...previous.tool_calls, ...message.tool_calls] };
+      continue;
+    }
+    coalesced.push(message);
+  }
+  return coalesced;
+}
 
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const exact = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -15,13 +33,15 @@ function canonical(value: unknown): string {
 }
 
 export class JsonToolBridge {
+  private request: ModelRequest;
   private validators = new Map<string, ValidateFunction>();
   private fingerprint: string;
-  constructor(private request: ModelRequest) {
+  constructor(request: ModelRequest) {
+    this.request = { ...request, messages: coalesceParallelToolCalls(request.messages) };
     // Ajv retains schema objects in its cache. Keep that cache request-local.
     // Draft 7 only. No remote refs, coercion, defaults, or removal of extra properties.
     const ajv = new ToolSchemaCompiler();
-    for (const tool of request.tools) {
+    for (const tool of this.request.tools) {
       const fn = tool.function;
       if (tool.type !== 'function' || !object(fn) || typeof fn.name !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(fn.name) || this.validators.has(fn.name) || !object(fn.parameters)) throw refuse();
       // A schema Ajv cannot compile still reaches the model; the client validates the call it receives.
@@ -30,7 +50,7 @@ export class JsonToolBridge {
     }
     // Results are data supplied by the client, never model-authored bridge envelopes.
     const pending = new Set<string>();
-    for (const message of request.messages) {
+    for (const message of this.request.messages) {
       if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(message.role) || typeof message.content !== 'string') throw refuse();
       if (message.role === 'tool') {
         if (!message.tool_call_id || !pending.delete(message.tool_call_id) || message.tool_calls?.length) throw refuse();
@@ -50,7 +70,7 @@ export class JsonToolBridge {
       }
     }
     if (pending.size) throw refuse();
-    this.fingerprint = createHash('sha256').update(canonical({ cwd: request.cwd, messages: request.messages, tools: request.tools })).digest('hex');
+    this.fingerprint = createHash('sha256').update(canonical({ cwd: this.request.cwd, messages: this.request.messages, tools: this.request.tools })).digest('hex');
   }
   prompt(repair = false, nativeTools = 'native tools') {
     return [

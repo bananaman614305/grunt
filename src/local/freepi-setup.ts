@@ -1,10 +1,9 @@
 import { nativeBrowserAuth } from './native-browser-auth.js';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readDataSharingConsent } from './data-sharing.js';
 import { FreePi, FREEPI_BASE, FREEPI_CLIENT_VERSION, FREEPI_CONSENT_VERSION, readFreePiJson } from './freepi.js';
+import { writePrivateFileAtomic } from './private-file.js';
 
 // The provider's pinned official device OAuth protocol (free-pi-cli 0.6.28).
 // No guest credentials, browser cookie extraction, third-party proxy or paid plan.
@@ -29,7 +28,7 @@ export async function setupFreePi({ directory, squire, signal: caller, backgroun
     || device.verification_uri !== nativeBrowserAuth('freepi').url || typeof device.expires_in !== 'number' || device.expires_in <= 0 || device.expires_in > 900
     || typeof device.interval !== 'number' || device.interval < 1 || device.interval > 60) throw new Error('Free-Pi device response contract changed');
   // The saved provider-specific approval is required before accepting consent v4.
-  await post('/auth/consent', { session_id: device.session_id, consent_version: FREEPI_CONSENT_VERSION, readFreePiJson });
+  await post('/auth/consent', { session_id: device.session_id, consent_version: FREEPI_CONSENT_VERSION });
   const deadline = Date.now() + device.expires_in * 1000;
   // The drive can approve the device on GitHub and still end unsure on the success
   // page, so Free-Pi's own token answer decides; a failed drive only stops a pending poll.
@@ -51,12 +50,6 @@ export async function setupFreePi({ directory, squire, signal: caller, backgroun
   if (!token) throw new Error('Free-Pi device code expired; retry foreground setup');
   if (!await new FreePi({ directory, fetcher, loadToken: async () => token! }).available()) throw new Error('Free-Pi exact free model and zero-wallet account could not be verified');
   signal.throwIfAborted();
-  const root = join(directory, 'freepi');
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  const temporary = join(root, `credentials.${randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, JSON.stringify({ token, issuer: FREEPI_BASE }), { mode: 0o600, flag: 'wx' });
-    await rename(temporary, join(root, 'credentials.json'));
-  } finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(join(directory, 'freepi', 'credentials.json'), JSON.stringify({ token, issuer: FREEPI_BASE }), { signal });
   notify('Free-Pi: account connected; Grunt will verify a public-only live reply.');
 }

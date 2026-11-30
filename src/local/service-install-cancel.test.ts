@@ -28,7 +28,7 @@ import { AntseedVikey } from './antseed-vikey.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { installedPort } from './dashboard.js';
 import { start } from './main.js';
-import { serviceEnvironment } from './service-environment.js';
+import { serviceEnvironment } from './service-migration.js';
 
 let directory: string;
 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;

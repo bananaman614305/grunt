@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { currentDiagnosticContext, withDiagnosticContext } from './diagnostics.js';
-import { SourceError } from './source.js';
-import type { Source } from './source.js';
+import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
+import { SourceError } from './source-contract.js';
+import type { Source } from './source-contract.js';
 import { AVAILABILITY_NEGATIVE_MS, AVAILABILITY_POSITIVE_MS, type SourceStatus } from './source-status.js';
 export { AVAILABILITY_NEGATIVE_MS, AVAILABILITY_POSITIVE_MS } from './source-status.js';
 
@@ -76,6 +76,7 @@ export class SourceAvailability {
   }
 
   hasPending() { return this.active.size > 0; }
+  isPending(id: string) { return this.active.has(id); }
 
   // Resolves when a check settles, the caller aborts (rejects), or `maxMs` passes (resolves, so the caller can stop waiting).
   async changed(signal: AbortSignal, maxMs?: number) {

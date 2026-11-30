@@ -1,14 +1,17 @@
-import { compileToolSchemas } from './tool-schema.js';
+import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { readDataSharingConsent } from './data-sharing.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
+import { abortable, createActivityTimeout } from './http-transport.js';
+import { quotaRetryAfter } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { completionEnding, emitStreamText, endingOf, hasEmittedStreamText, messageText, resetUncommittedStreamReply, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source.js';
+import { completionEnding, endingOf, messageText, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source-contract.js';
+import { emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { observeAvailabilityFailure } from './provider-error.js';
-import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostics.js';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
-import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
+import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
+import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
 import type { DeclarativeAdapter } from '../registry.js';
 
 export const KILO_PARTICLE = 'particle-ai/particle-1:free';
@@ -28,15 +31,6 @@ export const KILO_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 export const KILO_NOT_FOR_TOOL_WORK: ReadonlySet<string> = new Set(['liquid/lfm-3-1.7b:free', KILO_BEAM]);
 export const KILO_ORIGIN = 'https://ai-gateway.kilo.ai/api/v1';
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-async function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  signal.throwIfAborted();
-  let abort: (() => void) | undefined;
-  try {
-    return await Promise.race([promise, new Promise<never>((_resolve, reject) => {
-      abort = () => reject(signal.reason); signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
-    })]);
-  } finally { if (abort) signal.removeEventListener('abort', abort); }
-}
 function requestFailure(message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size') {
   // No transport or HTTP status: these checks reject locally before dispatch.
   return new SourceError('refused', message, undefined, undefined, { failureReason });
@@ -64,11 +58,11 @@ async function json(response: Response, signal: AbortSignal, limit: number, endp
 }
 function status(response: Response) {
   if (response.ok) return;
-  const raw = response.headers.get('retry-after'), seconds = raw === null ? NaN : /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : (Date.parse(raw) - Date.now()) / 1000;
+  const retry = quotaRetryAfter(response.headers.get('retry-after'));
   void response.body?.cancel().catch(() => {});
   // 401 means Kilo rejected the saved sign-in token, not the request.
   throw new SourceError(response.status === 429 ? 'quota' : response.status === 401 ? 'logged_out' : [402, 403].includes(response.status) ? 'refused' : 'upstream',
-    `Kilo returned HTTP ${response.status}`, response.status === 429 ? Math.max(1, Number.isFinite(seconds) ? Math.ceil(seconds) : 60) : undefined, undefined,
+    `Kilo returned HTTP ${response.status}`, response.status === 429 ? (retry ?? 60) : undefined, undefined,
     { httpStatus: response.status, transport: 'http' });
 }
 export interface KiloCatalog {
@@ -150,21 +144,14 @@ function hasImageParts(messages: readonly ModelRequest['messages'][number][]): b
   return messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'));
 }
 function conversation(request: ModelRequest) {
-  const messages: ModelRequest['messages'] = [];
   for (const message of request.messages) {
     if (typeof message.content !== 'string' && (!Array.isArray(message.content) || !message.content.length || !message.content.every(validContentPart))) {
       throw requestFailure('Kilo rejected invalid message content', 'request_body');
     }
   }
+  let messages: ModelRequest['messages'];
   try {
-    for (const message of request.messages) {
-      const previous = messages.at(-1);
-      // Responses expresses parallel calls as separate assistant items.
-      if (message.role === 'assistant' && message.content === '' && message.tool_calls?.length && !message.tool_call_id
-        && previous?.role === 'assistant' && previous.content === '' && previous.tool_calls?.length && !previous.tool_call_id) {
-        previous.tool_calls = [...previous.tool_calls, ...message.tool_calls];
-      } else messages.push({ ...message });
-    }
+    messages = coalesceParallelToolCalls(request.messages).map(message => ({ ...message }));
     // Some upstream sources reuse call IDs across completed turns. Preserve each
     // exact pair on this request's native wire without accepting ambiguous IDs.
     const reserved = new Set(messages.flatMap(message => [...(message.tool_calls?.map(call => call.id) ?? []), ...(message.tool_call_id ? [message.tool_call_id] : [])]));
@@ -246,7 +233,10 @@ export class Kilo implements Source {
     }
   }
   private async once(request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
-    const timeout = this.options.timeout, signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0 ? Math.min(180000, Math.ceil(timeout)) : 180000)]);
+    const timeout = this.options.timeout;
+    const deadline = createActivityTimeout(caller, this.shutdown.signal, typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0 ? Math.min(180000, Math.ceil(timeout)) : 180000);
+    const signal = deadline.signal;
+    const touchProgress = () => { deadline.touch(); output?.(); };
     try {
       signal.throwIfAborted();
       const wantsImage = request.imageInput === true || hasImageParts(request.messages);
@@ -284,7 +274,7 @@ export class Kilo implements Source {
       for (let index = 0; index < order.length; index++) {
         const model = order[index]!;
         try {
-          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model)), endpoint, grant, request, messages, validators, limit, signal, output);
+          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model)), endpoint, grant, request, messages, validators, limit, signal, touchProgress);
           this.preferred = model; return completion;
         } catch (error) {
           // A revoked or expired saved token gets HTTP 401. Anonymous free access
@@ -312,6 +302,8 @@ export class Kilo implements Source {
       if (signal.aborted) throw new SourceError('timeout', 'Kilo request timed out');
       if (error instanceof SourceError) throw error;
       throw new SourceError('upstream', 'Kilo request failed');
+    } finally {
+      deadline.clear();
     }
   }
   private async ask(model: string, { body, constrained }: { body: string; constrained: boolean }, endpoint: string, grant: { token: string } | undefined, request: ModelRequest, messages: ModelRequest['messages'],
@@ -340,21 +332,11 @@ export class Kilo implements Source {
       if (!Number.isSafeInteger(usage.prompt_tokens) || Number(usage.prompt_tokens) < 1 || !Number.isSafeInteger(usage.completion_tokens)
         || Number(usage.completion_tokens) < 1 || limit !== undefined && Number(usage.completion_tokens) > limit) throw fail('refused', unverifiedUsage, 'completion_usage');
     };
-    const validateToolCalls = (rawCalls: unknown): ToolCall[] => {
-      const calls: ToolCall[] = [], ids = new Set<string>();
-      if (rawCalls !== undefined) {
-        if (!Array.isArray(rawCalls) || rawCalls.length > 16) throw fail('upstream', 'Kilo returned invalid function calls', 'response_tools');
-        for (const value of rawCalls) {
-          const call = object(value), fn = object(call.function); let args: unknown;
-          try { args = JSON.parse(String(fn.arguments)); } catch { throw fail('upstream', 'Kilo returned invalid function arguments', 'response_tools'); }
-          if (call.type !== 'function' || typeof call.id !== 'string' || !call.id || call.id.length > 256 || ids.has(call.id)
-            || request.messages.some(m => m.tool_calls?.some(old => old.id === call.id)) || messages.some(m => m.tool_calls?.some(old => old.id === call.id)) || typeof fn.name !== 'string' || typeof fn.arguments !== 'string'
-            || !args || typeof args !== 'object' || Array.isArray(args) || !validators.get(fn.name)?.(args)) throw fail('upstream', 'Kilo returned invalid function calls', 'response_tools');
-          ids.add(call.id); calls.push({ id: call.id, type: 'function', function: { name: fn.name, arguments: fn.arguments } });
-        }
-      }
-      return calls;
-    };
+    const validateToolCalls = (rawCalls: unknown): ToolCall[] => validateReturnedToolCalls(rawCalls, validators, {
+      historyMessages: [request.messages, messages],
+      onInvalidArguments: () => { throw fail('upstream', 'Kilo returned invalid function arguments', 'response_tools'); },
+      onInvalidCalls: () => { throw fail('upstream', 'Kilo returned invalid function calls', 'response_tools'); }
+    });
     if (response.headers.get('content-type')?.includes('text/event-stream')) {
       let streamUsage: Record<string, unknown> = {};
       let streamFailure: SafeDiagnosticMetadata['failureReason'];

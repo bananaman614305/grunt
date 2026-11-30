@@ -1,21 +1,21 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { Sources, RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, needsFunctionTools, toolCapable, withAttemptStream, NO_TOOL_SOURCE } from './source.js';
+import { RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, needsFunctionTools, toolCapable, NO_TOOL_SOURCE } from './source-contract.js';
+import type { Completion, ErrorCode, ModelRequest, SlowUpstreamPolicy, Source } from './source-contract.js';
+import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { formatResetCountdown } from './provider-error.js';
-import type { Completion, ErrorCode, ModelRequest, SlowUpstreamPolicy, Source } from './source.js';
 import type { Adapter, Registry } from '../registry.js';
 import { isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, scoutRetired, TIER_TOTALS } from '../registry.js';
 import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
-import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostics.js';
-import type { DiagnosticEvent } from './diagnostics.js';
+import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticEvent } from './diagnostic-types.js';
 import type { RoutingWorkload } from './routing-history.js';
 import { RETIRE_AFTER_FAILURES, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 
@@ -46,11 +46,13 @@ export const FIRST_DRAW_IDLE_WAIT_MS = 3000;
 // Total wall-clock budget for cold admission probes when zero sources are immediately eligible.
 // Prevents a dead or exhausted pool from stalling for tens of seconds before failing fast.
 export const COLD_POOL_PROBE_BUDGET_MS = 6000;
+// Brief settlement grace window when a cold/fallback probe returns first while
+// higher-ranked peer probes in the same batch are still running.
+export const COLD_PROBE_SETTLE_MS = 350;
 export const HEDGE_AFTER_MS = 20000;
+const fitRank = (fit: Adapter['fit']) => fit === 'great' ? 0 : fit === 'possible' ? 1 : 2;
+const compareRouteQuality = (a: Candidate, b: Candidate) => fitRank(a.adapter.fit) - fitRank(b.adapter.fit) || b.weight - a.weight;
 const backupUnavailable = Symbol('backup eligibility changed');
-const attemptProgress = new AsyncLocalStorage<{ commit: () => boolean; progress: () => void }>();
-export const acceptRoutingCompletion = () => attemptProgress.getStore()?.commit() ?? true;
-export const routingOutputProgress = () => attemptProgress.getStore()?.progress;
 
 export interface RoutingOptions { hedgeAfterMs?: number; coldProbeBudgetMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
@@ -375,7 +377,7 @@ export class StickyRouter {
           return winner === source;
         };
         try {
-          const result = await attemptProgress.run({ commit, progress: () => clearTimeout(timer) }, () => Sources.withStreamTextGate(commit, () => run(source, controller.signal)));
+          const result = await withRoutingAttemptProgress({ commit, progress: () => clearTimeout(timer) }, () => withStreamTextGate(commit, () => run(source, controller.signal)));
           if (commit()) { active.delete(source); resolve(result); finish(); }
         } catch (error) {
           if (done || controller.signal.aborted) return;
@@ -444,7 +446,7 @@ export class StickyRouter {
       withDiagnosticContext(context, () => observeEligible(id, at));
     };
     let hedged = false;
-    let yieldedMetadata = false, idleWaitEnds: number | undefined, coldProbeEnds: number | undefined;
+    let yieldedMetadata = false, idleWaitEnds: number | undefined, coldProbeEnds: number | undefined, coldSettleEnds: number | undefined;
     const observation = this.observation;
     const skip = (source: string, reason: NonNullable<DiagnosticEvent['reason']>) => {
       this.options.observe?.(source, reason, true);
@@ -476,7 +478,7 @@ export class StickyRouter {
         const registered = this.options.registry().adapters.filter(a => this.registered(a.id));
         const adapters = registered.filter(a => a.modalities.includes('text') && (!imageRequired || a.modalities.includes('image')));
         let eligible: Candidate[] = [];
-        const unknown: Source[] = [];
+        const unknownCandidates: Candidate[] = [];
         const retryTimes: number[] = [];
         let transient = false;
         let pendingWait: number | undefined;
@@ -541,11 +543,12 @@ export class StickyRouter {
             continue;
           }
           const available = this.availability.peek(source.id);
+          const candidate: Candidate = { source, adapter, weight: adapter.weight * observation.routingWeight(source.id, false, workload) };
           if (source.id === task.source || available === true) {
-            eligible.push({ source, adapter, weight: adapter.weight * observation.routingWeight(source.id, false, workload) });
+            eligible.push(candidate);
             if (available === true) reportEligible(source.id, this.now());
           }
-          else if (available === undefined) unknown.push(source);
+          else if (available === undefined) unknownCandidates.push(candidate);
           else {
             // This live allowance check can discover a reset the router did not know at entry.
             const checked = this.cooldown(source.id);
@@ -570,6 +573,8 @@ export class StickyRouter {
           }
         }
         signal.throwIfAborted();
+        unknownCandidates.sort(compareRouteQuality);
+        const unknown = unknownCandidates.map(candidate => candidate.source);
         // At most four read-only admission checks run together. A ready source
         // can answer immediately while unrelated checks finish in the background.
         // Checks never replace the selected adapter's fresh dispatch guards.
@@ -628,6 +633,29 @@ export class StickyRouter {
         // bounded) instead of drawing a bridged source on a cold cache.
         if (NATIVE_TOOL_SOURCES_FIRST && toolsRequired && !boundMain && !native && unknown.some(source => toolCapable(source) && !bridgedTools(source)) && this.availability.hasPending()) {
           observeRequestPhase('checking_routes'); await this.availability.changed(signal); continue;
+        }
+        // When a cold or fallback draw gets its first ready candidate while a strictly
+        // higher-ranked peer probe from the same batch is still in flight, wait a short
+        // bounded grace window so a fast lower-weight route cannot monopolize cold draws.
+        if (!boundMain && unknownCandidates.length && this.availability.hasPending()) {
+          const bestEligible = draw.reduce((best, cur) => compareRouteQuality(cur, best) < 0 ? cur : best);
+          const betterPending = unknownCandidates.some(candidate =>
+            this.availability.isPending(candidate.source.id)
+            && (!open.length || !this.awaitingProbe(candidate.source.id))
+            && (!native || !bridgedTools(candidate.source))
+            && compareRouteQuality(candidate, bestEligible) < 0
+          );
+          if (betterPending) {
+            const nowMs = Date.now();
+            const cap = coldProbeEnds ?? (nowMs + COLD_PROBE_SETTLE_MS);
+            coldSettleEnds ??= Math.min(cap, nowMs + COLD_PROBE_SETTLE_MS);
+            const waitLeft = coldSettleEnds - nowMs;
+            if (waitLeft > 0) {
+              observeRequestPhase('checking_routes');
+              await this.availability.changed(signal, waitLeft);
+              continue;
+            }
+          }
         }
         const idle = draw.filter(candidate => !this.busy(candidate.source.id));
         // Main requests may overlap a read-only/maintenance observation. They
@@ -721,7 +749,7 @@ export class StickyRouter {
             const payload: ModelRequest = continuation === undefined ? { ...input, cwd }
               : { ...input, cwd, messages: [...input.messages, { role: 'user', content: continuation }], handoffPrompt: continuation };
             return this.options.attempt ? this.options.attempt(source, payload, child)
-              : withAttemptStream(source.id, () => observation.complete(source, payload, child));
+              : observation.complete(source, payload, child);
           };
           const fail = async (source: Source, failure: SourceError) => {
             if (failure.code === 'cancelled') return;
@@ -751,6 +779,7 @@ export class StickyRouter {
           yieldedMetadata = false;
           idleWaitEnds = undefined;
           coldProbeEnds = undefined;
+          coldSettleEnds = undefined;
         } finally { release(); unreserve(); endSwitch(); }
       }
     } finally {

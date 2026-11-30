@@ -128,7 +128,7 @@ it('cleans up raw mode, screen, handlers and paused stdin when the user quits', 
 });
 it('suspends passive rendering for terminal prompts without ever listening to stdin', async () => {
   const output = new Output(), input = new Input();
-  const dashboard = startDashboard({ port: 8792, input, output, fetcher: fetcher(), setup: true, env: {} });
+  const dashboard = startDashboard({ port: 8792, input, output, fetcher: fetcher(), env: {} });
   await vi.waitFor(() => expect(output.write).toHaveBeenCalled());
   dashboard.pause(); const pausedWrites = output.write.mock.calls.length;
   output.emit('resize');
@@ -160,7 +160,7 @@ it('shows all ten sources in a normal 80 by 24 setup terminal', () => {
   const data = snapshot();
   data.sources = ['opencode', 'kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'pollinations', 'beatapi', 'perch'].map(id => ({ id, state: 'ready', active: 0 }));
   data.sources.push({ id: 'freebuff', state: 'disabled', active: 0 });
-  const view = renderDashboard(data, { width: 80, height: 24, now, interactive: false, setup: true });
+  const view = renderDashboard(data, { width: 80, height: 24, now, interactive: false });
   expect(view).toContain('Perch'); expect(view).toContain('OpenCode');
   expect(view).not.toContain('to scroll'); expect(view.split('\n').length).toBeLessThanOrEqual(24);
 });

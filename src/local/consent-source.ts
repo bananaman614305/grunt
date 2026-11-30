@@ -1,7 +1,7 @@
 import { DelegatingSource } from './delegating-source.js';
 import { readDataSharingConsent } from './data-sharing.js';
-import { SourceError } from './source.js';
-import type { ModelRequest, Source } from './source.js';
+import { SourceError } from './source-contract.js';
+import type { ModelRequest, Source } from './source-contract.js';
 
 // Every request rechecks the policy receipt, including requests made with an
 // existing grant. A daemon cannot silently keep sharing after approval changes.

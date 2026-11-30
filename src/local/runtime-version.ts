@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { OBSERVATION_PATH } from './observe.js';
+import { OBSERVATION_PATH } from './daemon-client.js';
 
 const versionString = (value: unknown) => typeof value === 'string' && /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[a-zA-Z0-9][a-zA-Z0-9.-]{0,39})?$/.test(value) ? value : undefined;
 

@@ -1,7 +1,6 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { constants } from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { gruntEnv } from '../brand.js';
 import { bundledRegistry, isDeclarativeAdapter, migratedAdapters, resolveRegistryMigrations, isDeclarativeAppAdapter } from '../registry.js';
@@ -185,12 +184,7 @@ export async function readDataSharingConsent(directory: string, providers: reado
 }
 
 async function writeReceipt(directory: string, saved: Receipt) {
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  const temporary = join(directory, `${fileName}.${randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, JSON.stringify(saved), { mode: 0o600, flag: 'wx' });
-    await rename(temporary, join(directory, fileName));
-  } finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(join(directory, fileName), JSON.stringify(saved));
 }
 
 export async function recordDataSharingConsent(directory: string, providers: readonly string[], extraPolicies?: readonly DataSharingPolicy[]): Promise<void> {

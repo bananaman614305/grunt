@@ -1,8 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { bindReview, parseReviewRecord } from './publication-review.js';
+import type { PublicationReview } from './publication-review.js';
+import { linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
+import type { ProcessLease } from './lease-lock.js';
+export type { PublicationReview } from './publication-review.js';
 
 const sha = /^[a-f0-9]{40}$/, digest = /^[a-f0-9]{64}$/, id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const branch = /^(?!\/)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[a-zA-Z0-9][a-zA-Z0-9._/-]{0,120}(?<!\/)(?<!\.lock)$/;
@@ -27,12 +31,6 @@ export interface PublicationSnapshot {
 export interface PublicationVerification {
   verified: true; id: string; projectRoot: string; head: string; treeDigest: string; artifactDigest: string;
   checkId: string; mode: 'release'; state: 'completed'; exitCode: 0; unchanged: true;
-}
-/** Review evidence recorded by the builder over the channel (the host runs no reviewer). Records written before that
- * carry extra reviewer fields; only `verdict` is read from them. */
-export interface PublicationReview {
-  source: 'builder'; verdict: 'approve' | 'changes_requested'; head: string; gitTree: string;
-  treeDigest: string; artifactDigest: string; summary: string; recordedAt: number;
 }
 export interface PublicationRequest { head: string; branch: string; title: string; body: string; verificationIds: string[] }
 export type PublicationPhase = 'awaiting_review' | 'reviewing' | 'ready' | 'publishing' | 'pull_request' | 'merging' | 'deploying' | 'deployed' | 'blocked';
@@ -103,41 +101,25 @@ async function read(path: string): Promise<PublicationRecord> {
   try { const st = await file.stat(); if (!st.isFile() || st.size > 128 * 1024 || process.getuid && st.uid !== process.getuid() || (st.mode & 0o077) !== 0) throw new Error('Unsafe publication record.'); return JSON.parse(await file.readFile('utf8')) as PublicationRecord; }
   finally { await file.close(); }
 }
-interface Lease { ownerPid: number; token: string; startTicks?: string }
-function lease(value: unknown): Lease {
-  const v = record(value);
-  if (!Number.isSafeInteger(v.ownerPid) || Number(v.ownerPid) <= 0 || typeof v.token !== 'string' || !id.test(v.token)
-    || v.startTicks !== undefined && (typeof v.startTicks !== 'string' || !/^\d+$/.test(v.startTicks))) throw new Error('Invalid publication owner lease; inspect it before recovery.');
-  return { ownerPid: Number(v.ownerPid), token: v.token, ...(typeof v.startTicks === 'string' ? { startTicks: v.startTicks } : {}) };
-}
-async function startTicks(pid: number) { try { return (await readFile(`/proc/${pid}/stat`, 'utf8')).split(') ').at(-1)?.split(' ')[19]; } catch { return undefined; } }
-async function alive(owner: Lease) {
-  try { process.kill(owner.ownerPid, 0); } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
-  const ticks = owner.startTicks ? await startTicks(owner.ownerPid) : undefined;
-  return !owner.startTicks || ticks === undefined || ticks === owner.startTicks;
-}
-async function exclusive(path: string, value: unknown) {
-  const staged = join(dirname(path), '.owner-' + randomUUID());
-  try { await writeFile(staged, JSON.stringify(value), { mode: 0o600, flag: 'wx' }); await link(staged, path); }
-  finally { await unlink(staged).catch(() => {}); }
-}
-async function recoverLock(directory: string, path: string, previous: Lease, next: Lease) {
-  if (await alive(previous)) throw new Error('Publication already has a live advancement owner.');
-  const claims = join(directory, 'lock-claims'); await privateDirectory(claims);
-  let observed = previous;
-  for (let depth = 0; depth < 128; depth++) {
-    const claim = join(claims, createHash('sha256').update(JSON.stringify(observed)).digest('hex') + '.json');
-    try { await exclusive(claim, next); break; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      observed = lease(await read(claim));
-      if (await alive(observed)) throw new Error('Another publication process is recovering this owner.');
-      if (depth === 127) throw new Error('Publication owner recovery limit exceeded.');
+const invalidLease = () => new Error('Invalid publication owner lease; inspect it before recovery.');
+const lease = (value: unknown): ProcessLease => parseProcessLease(value, invalidLease);
+async function recoverLock(directory: string, path: string, previous: ProcessLease, next: ProcessLease) {
+  await recoverProcessLease({
+    claimsDirectory: join(directory, 'lock-claims'),
+    lockPath: path,
+    previous,
+    next,
+    ensureClaimsDir: privateDirectory,
+    readJson: read,
+    invalidLease,
+    stagedPrefix: '.owner-',
+    messages: {
+      liveOwner: 'Publication already has a live advancement owner.',
+      liveRecovery: 'Another publication process is recovering this owner.',
+      recoveryLimit: 'Publication owner recovery limit exceeded.',
+      ownerChanged: 'Publication owner changed during recovery.'
     }
-  }
-  const current = lease(await read(path));
-  if (current.token !== previous.token || await alive(current)) throw new Error('Publication owner changed during recovery.');
-  await unlink(path); await exclusive(path, next);
+  });
 }
 export function publicationView(value: PublicationRecord) {
   return { id: value.id, head: value.snapshot.head, phase: value.phase, updatedAt: value.updatedAt,
@@ -167,8 +149,8 @@ export class PublicationQueue {
     finally { await unlink(temp).catch(() => {}); }
   }
   private async locked<T>(action: () => Promise<T>) {
-    const path = join(this.options.directory, 'queue.lock'), ticks = await startTicks(process.pid), owner: Lease = { ownerPid: process.pid, token: randomUUID(), ...(ticks ? { startTicks: ticks } : {}) };
-    try { await exclusive(path, owner); }
+    const path = join(this.options.directory, 'queue.lock'), ticks = await readProcessStartTicks(process.pid), owner: ProcessLease = { ownerPid: process.pid, token: randomUUID(), ...(ticks ? { startTicks: ticks } : {}) };
+    try { await linkExclusiveJson(path, owner, '.owner-'); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; await recoverLock(this.options.directory, path, lease(await read(path)), owner); }
     try { return await action(); }
     finally { const current = lease(await read(path)); if (current.token === owner.token) await unlink(path); }
@@ -268,4 +250,3 @@ export class PublicationQueue {
 
 /** Stable marker permits reconciliation after a network reply is lost, without replaying a different release. */
 export const publicationMarker = (value: PublicationRecord, kind: 'merge' | 'pages') => `Grunt ${kind} ${value.id}\n\nsource=${value.snapshot.head}\nartifact=${value.snapshot.artifactDigest}`;
-export const publicationBodyDigest = (value: PublicationRequest) => createHash('sha256').update(value.body).digest('hex');

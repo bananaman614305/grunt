@@ -349,9 +349,19 @@ const TEXT_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const RESERVED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa', '.localdomain', '.lan', '.arpa'];
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const PUBLIC_TLD = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/;
-const DISALLOWED_API_HOSTS = new Set(['localhost', 'trusty-squire-api.fly.dev']);
+export const SQUIRE_EGRESS_HOST = 'trusty-squire-api.fly.dev';
+export const SQUIRE_EGRESS_ORIGIN = `https://${SQUIRE_EGRESS_HOST}`;
+const STRICT_SQUIRE_EGRESS_PATH = /^\/v1\/egress\/g_[A-Za-z0-9_-]{16,64}\/?$/;
+const COMPAT_SQUIRE_EGRESS_PATH = /^\/v1\/egress\/g_[A-Za-z0-9_-]+\/?$/;
+const DISALLOWED_API_HOSTS = new Set(['localhost', SQUIRE_EGRESS_HOST]);
+
+export function isSquireEgressEndpoint(url: URL, strictLength = false): boolean {
+  if (url.origin !== SQUIRE_EGRESS_ORIGIN || url.username || url.password || url.search || url.hash) return false;
+  return (strictLength ? STRICT_SQUIRE_EGRESS_PATH : COMPAT_SQUIRE_EGRESS_PATH).test(url.pathname);
+}
 
 export function isPublicDnsHostname(hostname: string): boolean {
+  if (typeof hostname !== 'string') return false;
   const host = hostname.toLowerCase();
   if (!host || host.length > 253 || host.endsWith('.') || host.startsWith('[') || host.includes(':')) return false;
   if (ipaddr.isValid(host)) return false;
@@ -399,6 +409,11 @@ export function isSupportedAdapter(adapter: Adapter): boolean {
   return !disabledAdapters.has(adapter.id) && (knownAdapters.has(adapter.id) || isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter));
 }
 
+export function isSupportedRuntimeAdapter(id: string, registry: Registry = bundledRegistry): boolean {
+  return !disabledAdapters.has(id)
+    && (knownAdapters.has(id) || localOptInAdapterIds.has(id) || registry.adapters.some(adapter => adapter.id === id && isSupportedAdapter(adapter)));
+}
+
 const REGEX_MAX = 256;
 const SAFE_BIN_PATTERN = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+){0,4}$/;
 const SAFE_PACKAGE_PATTERN = /^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]{0,127}$/i;
@@ -430,7 +445,7 @@ function safeBinPath(value: unknown): value is string {
   return typeof value === 'string' && SAFE_BIN_PATTERN.test(value) && !value.split('/').some(segment => segment === '.' || segment === '..');
 }
 
-function safeRelFilePath(value: unknown): value is string {
+export function safeRelFilePath(value: unknown): value is string {
   if (typeof value !== 'string' || !SAFE_REL_FILE_PATTERN.test(value) || value.endsWith('/') || value.includes('//')) return false;
   return !value.split('/').some(segment => segment === '' || segment === '.' || segment === '..');
 }
@@ -612,7 +627,7 @@ function compatibleApiValid(value: unknown): boolean {
     && (config.dailyAllocationError === undefined || boundedInteger(config.dailyAllocationError, 1, Number.MAX_SAFE_INTEGER))
     && (config.setup === undefined || !!setup && Object.keys(setup).every(key => ['label', 'hosts', 'oauth', 'keyName'].includes(key))
       && typeof setup.label === 'string' && VAULT_SERVICE_PATTERN.test(setup.label)
-      && Array.isArray(setup.hosts) && setup.hosts.length > 0 && setup.hosts.length <= 4 && setup.hosts.every(isPublicDnsHostname)
+      && Array.isArray(setup.hosts) && setup.hosts.length > 0 && setup.hosts.length <= 4 && setup.hosts.every(host => typeof host === 'string' && isPublicDnsHostname(host))
       && (setup.oauth === undefined || setup.oauth === 'github' || setup.oauth === 'google')
       && (setup.keyName === undefined || setup.keyName === 'utc-minute'))
     && !(config.receipt && config.accountPath);

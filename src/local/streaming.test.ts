@@ -413,3 +413,38 @@ it.each([
     .rejects.toMatchObject({ code: 'refused', diagnostics: { failureReason: 'completion_billing' } });
   await kilo.close();
 });
+
+it('records replaySafe: false in attempt.failure diagnostics when a committed SSE stream times out', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'grunt-stream-replay-diag-'));
+  dirs.push(dir);
+  const store = await DiagnosticsStore.open({ directory: dir });
+  onTestFinished(() => store.close());
+  const encoder = new TextEncoder();
+  const stalling = new FreeApi('cloudflare', {
+    loadGrant: async () => ({ base_url: 'https://grant.test/cf', token: 'synthetic' }),
+    fetcher: async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        // Emit >256 bytes so the HTTP 200 SSE stream commits before stalling.
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: '@cf/google/gemma-4-26b-a4b-it', choices: [{ index: 0, delta: { content: 'x'.repeat(300) }, finish_reason: null }] })}\n\n`));
+      }
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+  });
+  const backup = vi.fn(async () => ({ text: 'backup' }));
+  const pool = new Sources([stalling, { id: 'backup', supportsFunctionTools: true, available: async () => true, complete: backup }], undefined, new Set(), 80);
+  pool.setDiagnostics(store);
+  const local = await startLocal(pool);
+  const response = await fetch(local.url('chat/completions'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(2000),
+    body: JSON.stringify({ model: 'grunt', stream: true, messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }] })
+  });
+  const wire = await response.text();
+  expect(wire).toContain('x'.repeat(300));
+  expect(wire).toContain('"code":"timeout"');
+  expect(backup).not.toHaveBeenCalled();
+  await store.flush();
+  const { events } = await store.list({ includeDetails: true });
+  const failure = events.find(event => event.type === 'attempt.failure' && event.source === 'cloudflare');
+  expect(failure).toBeDefined();
+  expect(failure?.replaySafe).toBe(false);
+});

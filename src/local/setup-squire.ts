@@ -1,0 +1,127 @@
+import type { VaultProvider } from './vault.js';
+
+export interface SquireGrantSource {
+  credentials: { grant(reference: string): Promise<{ base_url: string; token: string }> };
+  materializeDirectVaultGrant?(
+    provider: VaultProvider,
+    reference: string,
+    options?: {
+      directory?: string;
+      origin?: string;
+      field?: string;
+      reason?: string;
+      onApproval?: (info: { approvalId: string; approvalUrl: string }) => Promise<void> | void;
+      waitForApproval?: boolean;
+      pollIntervalMs?: number;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      // Return the approved key without writing the local vault, so the caller can verify it first.
+      stage?: boolean;
+    }
+  ): Promise<{ base_url: string; token: string }>;
+}
+
+export interface ProvisionInput {
+  service: string;
+  plan: string;
+  project_name: string;
+  category: string;
+  cost_cents: number;
+  recurrence: 'one_time' | 'monthly' | 'yearly' | 'none';
+  idempotency_key?: string;
+}
+
+export interface SquireCredential {
+  service: string | null;
+  reference: string;
+  field_names: string[];
+  auth_strategy?: string | null;
+}
+
+export interface SquireCredentialSummary {
+  reference: string;
+  service?: string;
+  label?: string;
+  field_names?: string[];
+  allowed_hosts?: string[];
+  auth_strategy?: string | null;
+}
+
+export type SquireDiagnostic = {
+  question?: string;
+  confidence?: number;
+  reason?: string;
+};
+
+export interface SquireRun {
+  run: { id: string; state: string };
+  decision: 'silent' | 'needs_approval' | 'reject' | 'drop';
+  approval_url?: string;
+  reason?: string;
+  diagnostic?: SquireDiagnostic;
+}
+
+export type SquireCredentialExportResult =
+  | { status: 'credential_fetched'; fields: Record<string, unknown> }
+  | { status: 'approval_pending'; approval_id: string; approval_url: string; expires_at?: string }
+  | { status: 'refused'; reason: string };
+
+// The browser adapter implements this narrow setup contract. It does not use
+// the SDK's legacy runs API: signup is driven by local operate_drive calls.
+export interface SetupSquire extends SquireGrantSource {
+  credentials: {
+    list(): Promise<SquireCredential[]>;
+    grant(reference: string): Promise<{ base_url: string; token: string }>;
+  };
+  runs: {
+    start(input: ProvisionInput): Promise<SquireRun>;
+    get(id: string): Promise<{ state: string; approval_url?: string; reason?: string; diagnostic?: SquireDiagnostic }>;
+    timeout?(id: string): Promise<void>;
+  };
+}
+
+export interface SquireBrowserCapabilities {
+  call(name: string, args: Record<string, unknown>, connectionCheck?: boolean): Promise<Record<string, unknown>>;
+  signup(service: string, url: string, goal: string, facts?: Record<string, string>): Promise<void>;
+}
+
+export type SquireSetupClient = SetupSquire & {
+  call?: SquireBrowserCapabilities['call'];
+  signup?: SquireBrowserCapabilities['signup'];
+};
+
+export interface SquireApiKeyLookup {
+  service: string;
+  label: string;
+  host: string;
+  exactHost?: boolean;
+  displayName?: string;
+  rejectMalformedMessage?: string;
+}
+
+export async function listSquireApiKeyCredentials(
+  squire: Pick<SquireSetupClient, 'call'>,
+  lookup: SquireApiKeyLookup
+): Promise<SquireCredentialSummary[]> {
+  const displayName = lookup.displayName ?? lookup.service;
+  if (!squire.call) throw new Error(`${displayName} requires service-scoped vault lookup`);
+  const result = await squire.call('list_credentials', { service: lookup.service, fields: 'summary' });
+  if (!Array.isArray(result.credentials)) throw new Error(`${displayName} vault lookup did not complete`);
+  const isValid = (item: SquireCredentialSummary) => typeof item.reference === 'string'
+    && item.reference.startsWith('vault://')
+    && Array.isArray(item.allowed_hosts)
+    && (lookup.exactHost
+      ? item.allowed_hosts.length === 1 && item.allowed_hosts[0] === lookup.host
+      : item.allowed_hosts[0] === lookup.host)
+    && (item.auth_strategy == null || item.auth_strategy === 'api_key')
+    && Array.isArray(item.field_names)
+    && item.field_names.length === 1
+    && /^(value|api_?key|token|key)$/i.test(item.field_names[0]!);
+  const labeled = (result.credentials as SquireCredentialSummary[]).filter(item =>
+    item?.service?.trim().toLowerCase() === lookup.service && item.label === lookup.label
+  );
+  if (lookup.rejectMalformedMessage && labeled.some(item => !isValid(item))) {
+    throw new Error(lookup.rejectMalformedMessage);
+  }
+  return labeled.filter(isValid);
+}

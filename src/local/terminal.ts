@@ -3,7 +3,6 @@
 let tail: Promise<unknown> = Promise.resolve();
 let active = false;
 const observers = new Set<(busy: boolean) => void>();
-export const terminalBusy = () => active;
 // Status displays may observe terminal ownership, but never receive the prompt,
 // browser capability link, or any data entered by the user.
 export function observeTerminal(observer: (busy: boolean) => void) {

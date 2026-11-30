@@ -1,10 +1,9 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { constants, lstatSync, openSync, closeSync, fstatSync, readFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { bundledRegistry, disabledAdapters, isSupportedAdapter, knownAdapters, localOptInAdapterIds } from '../registry.js';
+import { bundledRegistry, disabledAdapters, isSupportedRuntimeAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { readEffectiveRegistry } from './registry.js';
 
@@ -13,8 +12,7 @@ interface AutomaticPool { version: 1; mode: 'automatic'; serviceSources: string[
 const ids = (value: unknown): value is string[] => Array.isArray(value) && value.length > 0 && value.length <= 100
   && value.every(id => typeof id === 'string' && /^[a-z][a-z0-9-]{0,63}$/.test(id)) && new Set(value).size === value.length;
 const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((id, i) => b[i] === id);
-const supported = (id: string, registry: Registry = bundledRegistry) => !disabledAdapters.has(id)
-  && (knownAdapters.has(id) || localOptInAdapterIds.has(id) || registry.adapters.some(adapter => adapter.id === id && isSupportedAdapter(adapter)));
+const supported = isSupportedRuntimeAdapter;
 const owned = (stat: Stats, mode: number) => !stat.isSymbolicLink() && hasOwnerMode(stat, mode);
 const serialized = (serviceSources: readonly string[], selectedSources: readonly string[] = serviceSources, registry: Registry = bundledRegistry) => {
   if (!ids(serviceSources) || (selectedSources.length > 0 && !ids(selectedSources)) || selectedSources.some(id => !supported(id, registry))) throw new Error('Invalid managed Grunt source selection');
@@ -57,11 +55,7 @@ export async function writeAutomaticPool(directory: string, serviceSources: read
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const parent = lstatSync(directory);
   if (!parent.isDirectory() || !owned(parent, 0o700)) throw new Error('Automatic pool selection requires private owned state');
-  const temporary = join(directory, `.${AUTOMATIC_POOL_FILE}-${randomUUID()}`);
-  try {
-    await writeFile(temporary, value, { mode: 0o600, flag: 'wx' });
-    await rename(temporary, join(directory, AUTOMATIC_POOL_FILE));
-  } finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(join(directory, AUTOMATIC_POOL_FILE), value);
 }
 
 // Only a service already verified by the managed-runtime updater may supply

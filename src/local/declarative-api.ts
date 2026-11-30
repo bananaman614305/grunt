@@ -7,6 +7,7 @@ import { configRoot, gruntEnv } from '../brand.js';
 import {
   DAY_PATTERN,
   ID_PATTERN,
+  SQUIRE_EGRESS_HOST,
   bundledRegistry,
   disabledAdapters,
   isDeclarativeAdapter,
@@ -19,14 +20,15 @@ import {
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
 import { declarativeDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
-import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostics.js';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
+import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
 import { FreeApi, isDeepSeekV41Model } from './free-api.js';
 import { verifiedDeepSeekFetch } from './deepseek-response.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { readPromotionalStream } from './promotional-api.js';
+import { createActivityTimeout, readBoundedJson } from './http-transport.js';
 import {
   declarativeGrantAllowed,
   firstWorkingGrant,
@@ -41,27 +43,19 @@ import {
 } from './provider-grant.js';
 import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import type { ObservedQuota } from './quota-policy.js';
-import { compileToolSchemas } from './tool-schema.js';
+import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant } from './vault.js';
-import type { BrowserSquire, SetupSquire } from './setup.js';
+import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import {
-  SourceError,
-  completionEnding,
-  emitStreamText,
-  lengthLimited,
-  requestRefusal,
-  truncatedCompletion,
-  withEnding
-} from './source.js';
-import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source.js';
+import { SourceError, completionEnding, lengthLimited, requestRefusal, truncatedCompletion, withEnding } from './source-contract.js';
+import { emitStreamText } from './attempt-context.js';
+import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
 export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
 const COMPLETION_MAX_BYTES = 4 * 1024 * 1024;
-const SQUIRE_EGRESS_HOST = 'trusty-squire-api.fly.dev';
 const MONETARY_KEY_PATTERN = /(?:^|[_-])(?:cost|price|pricing|fee|fees|rate|rates|charge|charged|charges|usd|cents|billed|billing|credit|credits|multiplier|per_1m|per_1k|per_token|per_million)(?:$|[_-])/i;
 const PRICING_METADATA_KEYS = new Set(['unit', 'currency']);
 const PRICING_PRIMARY_KEYS = new Set(['prompt', 'completion', 'input', 'output', 'request', 'token', 'input_token', 'output_token']);
@@ -390,31 +384,6 @@ export function declarativeSquireStore(adapter: DeclarativeAdapter) {
   };
 }
 
-async function readBoundedJson(response: Response, signal: AbortSignal, limit: number): Promise<Record<string, unknown>> {
-  if (!response.body) throw new Error('Missing response body');
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    while (true) {
-      signal.throwIfAborted();
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      size += chunk.value.length;
-      if (size > limit) throw new Error('Oversized response');
-      chunks.push(chunk.value);
-    }
-    signal.throwIfAborted();
-    return object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-  } finally {
-    signal.removeEventListener('abort', abort);
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
-}
-
 function validCalls(value: unknown): value is ToolCall[] {
   if (!Array.isArray(value) || value.length > 128) return false;
   const ids = new Set<string>();
@@ -522,7 +491,8 @@ export class DeclarativeApi implements Source {
   private cached: { key: string; at: number; access: VerifiedAccess } | undefined;
   private accountAllowance: { key: string; value: AccountAllowance } | undefined;
   private allowanceKey: string | undefined;
-  private compatibleClient?: FreeApi;
+  private compatibleClient: { key: string; client: FreeApi; active: number } | undefined;
+  private readonly retiringClients = new Set<FreeApi>();
 
   constructor(readonly id: string, private options: DeclarativeApiOptions = {}) {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !migratedAdapters.has(id) || disabledAdapters.has(id)) {
@@ -678,23 +648,40 @@ export class DeclarativeApi implements Source {
     if (config.allowance && last?.value.exhausted && last.value.window && last.value.window.resetAt > this.now
       && last.key === credentialFingerprint(grant)) throw this.allowanceExhausted(config.allowance, last.value);
     const attested = config.modelAttestation === 'deepseek-v4.1';
-    this.compatibleClient ??= new FreeApi(this.id, {
-      endpoint: { model: adapter.model, path: adapter.declarative.apiPath },
-      allowStream: adapter.declarative.stream === true,
-      preserveFinish: config.preserveFinish === true,
-      ...(this.options.timeout !== undefined ? { timeout: this.options.timeout } : {}),
-      ...(config.dailyAllocationError !== undefined ? { dailyAllocationError: config.dailyAllocationError } : {}),
-      ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
-        : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: model => model === adapter.model })
-    });
+    const clientKey = JSON.stringify(declarativeFingerprint(adapter));
+    if (this.compatibleClient && this.compatibleClient.key !== clientKey) {
+      const previous = this.compatibleClient;
+      this.compatibleClient = undefined;
+      if (previous.active === 0) void previous.client.close().catch(() => {});
+      else this.retiringClients.add(previous.client);
+    }
+    const entry = this.compatibleClient ??= {
+      key: clientKey,
+      active: 0,
+      client: new FreeApi(this.id, {
+        endpoint: { model: adapter.model, path: adapter.declarative.apiPath },
+        allowStream: adapter.declarative.stream === true,
+        preserveFinish: config.preserveFinish === true,
+        ...((this.options.timeout ?? adapter.declarative.timeoutMs) !== undefined ? { timeout: this.options.timeout ?? adapter.declarative.timeoutMs } : {}),
+        ...(config.dailyAllocationError !== undefined ? { dailyAllocationError: config.dailyAllocationError } : {}),
+        ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
+          : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: model => model === adapter.model })
+      })
+    };
+    entry.active += 1;
     try {
-      return await this.compatibleClient.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined);
+      return await entry.client.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined);
     } catch (error) {
       if (!config.allowance || !(error instanceof SourceError) || error.code !== 'quota' || signal.aborted) throw error;
       const allowance = await this.compatibleAllowance(config.allowance, grant, signal).catch(() => undefined);
       signal.throwIfAborted();
       if (allowance?.enabled && allowance.exhausted) throw this.allowanceExhausted(config.allowance, allowance, error);
       throw error;
+    } finally {
+      entry.active -= 1;
+      if (entry.active === 0 && this.retiringClients.delete(entry.client)) {
+        void entry.client.close().catch(() => {});
+      }
     }
   }
 
@@ -901,11 +888,13 @@ export class DeclarativeApi implements Source {
     const { adapter: current, grant, allowance, offerDeadline } = verified;
     const config = current.declarative;
     const model = migratedAdapters.has(this.id) ? undefined : current.model;
+    const messages = coalesceParallelToolCalls(request.messages);
     const checkedCalls = (calls: ToolCall[]) => {
       if (!validators) return;
-      if (calls.length > 16 || !validCalls(calls) || calls.some(call =>
-        request.messages.some(message => message.tool_calls?.some(old => old.id === call.id))
-        || !validators.get(call.function.name)?.(JSON.parse(call.function.arguments)))) throw new Error('Invalid tools');
+      validateReturnedToolCalls(calls, validators, {
+        historyMessages: [messages],
+        onInvalidCalls: () => { throw new Error('Invalid tools'); }
+      });
     };
     const assertZero = (record: Record<string, unknown>) => {
       if (!isUsageZeroCost(record)) throw new SourceError(config.verifyTokenUsage ? 'upstream' : 'refused',
@@ -918,7 +907,7 @@ export class DeclarativeApi implements Source {
     };
     const payload = JSON.stringify({
       model: current.model,
-      messages: request.messages,
+      messages,
       tools: request.tools.length ? request.tools : undefined,
       stream: Boolean(config.stream),
       ...(config.stream ? { stream_options: { include_usage: true } } : {}),
@@ -926,11 +915,13 @@ export class DeclarativeApi implements Source {
     });
     if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`);
     if (allowance && config.dailyQuota?.boundedRequest) {
-      const bound = Buffer.byteLength(JSON.stringify({ messages: request.messages, tools: request.tools })) + 4096 + (request.maxTokens ?? 0);
+      const bound = Buffer.byteLength(JSON.stringify({ messages, tools: request.tools })) + 4096 + (request.maxTokens ?? 0);
       if (allowance.remaining < bound) throw this.exhausted(allowance);
     }
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? config.timeoutMs ?? 180000)]);
+    const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? config.timeoutMs ?? 180000);
+    const signal = deadline.signal;
     let completionFailure: FailureReason | undefined;
+    let streamingResponse = false;
     try {
       observeAttemptDispatch({ model: current.model, account: 'vaulted', maxOutputTokens: request.maxTokens });
       const beforeConnect = () => {
@@ -965,8 +956,10 @@ export class DeclarativeApi implements Source {
       const isStream = response.headers.get('content-type')?.includes('text/event-stream');
       const verifyModel = (value: unknown) => matchesDeclarativeModel(value, current.model, model ? response.headers : undefined);
       if (config.streamFallback ? isStream : config.stream) {
+        streamingResponse = true;
+        deadline.touch();
         const result = await readPromotionalStream(response, current.model, signal, {
-          ...(progress ? { progress } : {}),
+          progress: () => { deadline.touch(); progress?.(); },
           ...(request.stream && this.reportsOutput ? { text: emitStreamText } : {}),
           ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
           ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
@@ -1020,11 +1013,16 @@ export class DeclarativeApi implements Source {
       this.cached = undefined;
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
-      if (signal.aborted) throw new SourceError('timeout', `${this.id} response timed out`);
+      if (signal.aborted) {
+        throw new SourceError('timeout', `${this.id} ${streamingResponse ? 'stream' : 'response'} timed out`, undefined, undefined, {
+          transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions',
+          ...(streamingResponse ? { httpStatus: 200 } : {}),
+          failureReason: 'deadline'
+        });
+      }
       if (error instanceof SourceError) throw error;
       const reason = completionFailure;
-      const network = object(error).code ?? object(object(error).cause).code;
-      const networkCode = diagnosticNetworks.find(code => code === network);
+      const networkCode = extractNetworkCode(error);
       throw new SourceError('upstream', `${this.id} returned an invalid completion`, undefined, undefined, reason || networkCode ? {
         ...(reason ? { failureReason: reason } : {}),
         ...(networkCode ? { networkCode } : {}),
@@ -1032,17 +1030,22 @@ export class DeclarativeApi implements Source {
         httpMethod: 'POST',
         endpointLabel: 'chat.completions'
       } : undefined);
+    } finally {
+      deadline.clear();
     }
   }
 
   async close(): Promise<void> {
     this.shutdown.abort();
     this.metadata.close();
-    await this.compatibleClient?.close();
+    const clients = [...this.retiringClients, ...(this.compatibleClient ? [this.compatibleClient.client] : [])];
+    this.retiringClients.clear();
+    this.compatibleClient = undefined;
+    await Promise.all(clients.map(client => client.close()));
   }
 }
 
-type DeclarativeSetupSquire = SetupSquire & Partial<Pick<BrowserSquire, 'signup' | 'call'>>;
+type DeclarativeSetupSquire = SquireSetupClient;
 
 export async function setupAccountPath(adapter: DeclarativeAdapter, { directory, signal, notify, env = process.env, fetcher = fetch }: {
   directory: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv; fetcher?: typeof fetch; notify(line: string): void;

@@ -1,4 +1,4 @@
-import { SourceError } from './source.js';
+import { SourceError } from './source-contract.js';
 
 interface Flight {
   controller: AbortController;

@@ -6,13 +6,12 @@ import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { isSquireEgressEndpoint, SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 
-export const SQUIRE_EGRESS_ORIGIN = 'https://trusty-squire-api.fly.dev';
+export { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 const MAX_VAULT_BYTES = 512 * 1024;
 const VAULT_LOCK_TIMEOUT_MS = 10_000;
 const TOKEN_PATTERN = /^[\x21-\x7e]{1,16384}$/;
-const STRICT_EGRESS_PATH = /^\/v1\/egress\/g_[A-Za-z0-9_-]{16,64}\/?$/;
-const COMPAT_EGRESS_PATH = /^\/v1\/egress\/g_[A-Za-z0-9_-]+\/?$/;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 
 /**
@@ -141,10 +140,6 @@ export function vaultEnvKeyName(provider: VaultProvider): string {
   return `GRUNT_VAULT_${envSlug(assertVaultProvider(provider))}_KEY`;
 }
 
-export function vaultEnvOriginName(provider: VaultProvider): string {
-  return `GRUNT_VAULT_${envSlug(assertVaultProvider(provider))}_ORIGIN`;
-}
-
 export function validateVaultToken(value: unknown): string {
   if (typeof value !== 'string' || !TOKEN_PATTERN.test(value)) {
     throw new Error('Invalid local vault API key');
@@ -213,16 +208,6 @@ export function validateProviderRequestUrl(
   return url.href;
 }
 
-export function isSquireEgressEndpoint(baseUrl: string, strictLength = true): boolean {
-  if (typeof baseUrl !== 'string' || /[?#]/.test(baseUrl)) return false;
-  let url: URL;
-  try { url = new URL(baseUrl); } catch { return false; }
-  const pattern = strictLength ? STRICT_EGRESS_PATH : COMPAT_EGRESS_PATH;
-  return url.origin === SQUIRE_EGRESS_ORIGIN
-    && !url.username && !url.password && !url.search && !url.hash
-    && pattern.test(url.pathname);
-}
-
 /**
  * Validates either a pinned direct HTTPS provider origin or a backwards-compatible
  * Trusty Squire egress grant URL. Rejects all other origins, schemes, paths, or
@@ -243,8 +228,7 @@ export function validateProviderEndpoint(
     throw new Error(`Invalid endpoint for ${provider}`);
   }
   if (url.origin === SQUIRE_EGRESS_ORIGIN) {
-    const pattern = strictLength ? STRICT_EGRESS_PATH : COMPAT_EGRESS_PATH;
-    if (!pattern.test(url.pathname)) throw new Error(`Invalid egress endpoint for ${provider}`);
+    if (!isSquireEgressEndpoint(url, strictLength)) throw new Error(`Invalid egress endpoint for ${provider}`);
     return { base_url: url.href.replace(/\/$/, ''), transport: 'egress' };
   }
   return { base_url: validateDirectOrigin(provider, baseUrl), transport: 'direct' };
@@ -562,6 +546,15 @@ export async function listVaultEntries(
   return [...summaries.values()].sort((a, b) => a.provider.localeCompare(b.provider));
 }
 
+const API_KEY_FIELD_NAMES = new Set(['apikey', 'key', 'token', 'value', 'secret', 'apitoken', 'accesstoken']);
+
+export function isApiKeyFieldName(field: string, provider: string): boolean {
+  const prefix = provider.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const normalized = field.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const stripped = prefix && normalized.startsWith(prefix) ? normalized.slice(prefix.length) : normalized;
+  return API_KEY_FIELD_NAMES.has(stripped);
+}
+
 /**
  * Extracts a single API key field from a Squire credential payload without
  * logging or echoing the secret.
@@ -570,15 +563,10 @@ export function extractCredentialSecret(
   fields: Record<string, unknown>,
   provider: string
 ): string | undefined {
-  const prefix = provider.toLowerCase().replace(/[^a-z0-9]/g, '');
   const entries = Object.entries(fields).filter(
     (entry): entry is [string, string] => typeof entry[1] === 'string' && TOKEN_PATTERN.test(entry[1])
   );
-  const match = entries.find(([field]) => {
-    const normalized = field.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const stripped = normalized.startsWith(prefix) ? normalized.slice(prefix.length) : normalized;
-    return ['apikey', 'key', 'token', 'value', 'secret', 'apitoken', 'accesstoken'].includes(stripped);
-  });
+  const match = entries.find(([field]) => isApiKeyFieldName(field, provider));
   if (match) return match[1];
   return entries.length === 1 ? entries[0]![1] : undefined;
 }

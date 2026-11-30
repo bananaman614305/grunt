@@ -1,10 +1,10 @@
-import { observeAttemptDispatch, diagnosticFetch } from './diagnostics.js';
+import { observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
 import { isDeepSeekV41Model } from './free-api.js';
 import { sellerQuota } from './quota-policy.js';
 import type { SellerQuota } from './quota-policy.js';
 import { quotaRetryAfter, quotaSeconds, readQuotaError } from './quota-timing.js';
-import { SourceError } from './source.js';
-import type { ModelRequest, Source } from './source.js';
+import { SourceError } from './source-contract.js';
+import type { ModelRequest, Source } from './source-contract.js';
 import { object as record, selectedReply, selectedStatus } from './selected-chat.js';
 
 const seller = 'e4c4129c86752a2a8d092ddb0eb1c27cc4933c7b';
