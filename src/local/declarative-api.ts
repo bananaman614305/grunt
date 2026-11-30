@@ -491,7 +491,8 @@ export class DeclarativeApi implements Source {
   private cached: { key: string; at: number; access: VerifiedAccess } | undefined;
   private accountAllowance: { key: string; value: AccountAllowance } | undefined;
   private allowanceKey: string | undefined;
-  private compatibleClient: { key: string; client: FreeApi } | undefined;
+  private compatibleClient: { key: string; client: FreeApi; active: number } | undefined;
+  private readonly retiringClients = new Set<FreeApi>();
 
   constructor(readonly id: string, private options: DeclarativeApiOptions = {}) {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !migratedAdapters.has(id) || disabledAdapters.has(id)) {
@@ -649,11 +650,14 @@ export class DeclarativeApi implements Source {
     const attested = config.modelAttestation === 'deepseek-v4.1';
     const clientKey = JSON.stringify(declarativeFingerprint(adapter));
     if (this.compatibleClient && this.compatibleClient.key !== clientKey) {
-      void this.compatibleClient.client.close().catch(() => {});
+      const previous = this.compatibleClient;
       this.compatibleClient = undefined;
+      if (previous.active === 0) void previous.client.close().catch(() => {});
+      else this.retiringClients.add(previous.client);
     }
-    this.compatibleClient ??= {
+    const entry = this.compatibleClient ??= {
       key: clientKey,
+      active: 0,
       client: new FreeApi(this.id, {
         endpoint: { model: adapter.model, path: adapter.declarative.apiPath },
         allowStream: adapter.declarative.stream === true,
@@ -664,14 +668,20 @@ export class DeclarativeApi implements Source {
           : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: model => model === adapter.model })
       })
     };
+    entry.active += 1;
     try {
-      return await this.compatibleClient.client.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined);
+      return await entry.client.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined);
     } catch (error) {
       if (!config.allowance || !(error instanceof SourceError) || error.code !== 'quota' || signal.aborted) throw error;
       const allowance = await this.compatibleAllowance(config.allowance, grant, signal).catch(() => undefined);
       signal.throwIfAborted();
       if (allowance?.enabled && allowance.exhausted) throw this.allowanceExhausted(config.allowance, allowance, error);
       throw error;
+    } finally {
+      entry.active -= 1;
+      if (entry.active === 0 && this.retiringClients.delete(entry.client)) {
+        void entry.client.close().catch(() => {});
+      }
     }
   }
 
@@ -1028,7 +1038,10 @@ export class DeclarativeApi implements Source {
   async close(): Promise<void> {
     this.shutdown.abort();
     this.metadata.close();
-    await this.compatibleClient?.client.close();
+    const clients = [...this.retiringClients, ...(this.compatibleClient ? [this.compatibleClient.client] : [])];
+    this.retiringClients.clear();
+    this.compatibleClient = undefined;
+    await Promise.all(clients.map(client => client.close()));
   }
 }
 
