@@ -214,7 +214,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
       }
     }
     const matching = async () => (await squire.credentials.list()).filter(c => sameService(c, provider) && c.auth_strategy !== 'username_password' && apiKeyField(c, provider));
-    const connect = async (credentials: Credential[]) => {
+    const connect = async (credentials: Credential[], newlyCaptured = false) => {
       for (const credential of credentials) {
         options.signal?.throwIfAborted();
         let materialized = false;
@@ -227,8 +227,8 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
             ...(options.stageExport ? { stageExport: true } : {}),
             notify: options.notify
           });
-          // Only a key this call newly exported into the vault may be removed again on failure.
-          materialized = !isLocalVaultReference(credential.reference) && resolved.storedInVault;
+          // Only a key this run newly exported or captured into the vault may be removed again on failure.
+          materialized = (newlyCaptured || !isLocalVaultReference(credential.reference)) && resolved.storedInVault;
           const keyField = apiKeyField(credential, provider);
           const secretPlaceholder = credential.field_names.length > 1 && keyField ? `\${SECRET.${keyField}}` : '${SECRET}';
           const context: GrantContext = { reference: credential.reference, secretPlaceholder };
@@ -282,7 +282,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
     if (!['completed', 'failed', 'rejected', 'dropped'].includes(state)) await squire.runs.timeout?.(result.run.id);
     if (state === 'failed' || state === 'rejected') throw setupStopped(`Squire could not provision ${provider}; setup stopped`, reason);
     if (state !== 'completed') { drop(provider, reason, diagnostic); continue; }
-    if (!await connect(await matching())) { drop(provider, 'No working provider access was created'); continue; }
+    if (!await connect(await matching(), true)) { drop(provider, 'No working provider access was created'); continue; }
   }
   return { pending, dropped };
 }

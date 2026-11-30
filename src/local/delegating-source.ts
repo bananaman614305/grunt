@@ -3,15 +3,24 @@ import type { ModelRequest, Source, SourceError } from './source-contract.js';
 /** Preserve adapter capabilities when adding a guard around dispatch. */
 export class DelegatingSource implements Source {
   readonly acceptsRequest?: NonNullable<Source['acceptsRequest']>;
+  private supportsFunctionToolsOverride?: boolean | undefined;
+  private hasSupportsFunctionToolsOverride = false;
+  private jsonToolBridgeOverride?: boolean | undefined;
+  private hasJsonToolBridgeOverride = false;
+  private metadataOnlyMaintenanceOverride?: boolean | undefined;
+  private hasMetadataOnlyMaintenanceOverride = false;
 
   constructor(readonly source: Source) {
     if (source.acceptsRequest) this.acceptsRequest = source.acceptsRequest.bind(source);
   }
 
   get id() { return this.source.id; }
-  get supportsFunctionTools() { return this.source.supportsFunctionTools ?? false; }
-  get jsonToolBridge() { return this.source.jsonToolBridge ?? false; }
-  get metadataOnlyMaintenance() { return this.source.metadataOnlyMaintenance ?? false; }
+  get supportsFunctionTools() { return this.hasSupportsFunctionToolsOverride ? this.supportsFunctionToolsOverride : this.source.supportsFunctionTools; }
+  set supportsFunctionTools(value: boolean | undefined) { this.supportsFunctionToolsOverride = value; this.hasSupportsFunctionToolsOverride = true; }
+  get jsonToolBridge() { return this.hasJsonToolBridgeOverride ? this.jsonToolBridgeOverride : this.source.jsonToolBridge; }
+  set jsonToolBridge(value: boolean | undefined) { this.jsonToolBridgeOverride = value; this.hasJsonToolBridgeOverride = true; }
+  get metadataOnlyMaintenance() { return this.hasMetadataOnlyMaintenanceOverride ? this.metadataOnlyMaintenanceOverride : this.source.metadataOnlyMaintenance; }
+  set metadataOnlyMaintenance(value: boolean | undefined) { this.metadataOnlyMaintenanceOverride = value; this.hasMetadataOnlyMaintenanceOverride = true; }
   get inferenceOnly() { return this.source.inferenceOnly ?? false; }
   get reportsOutput() { return this.source.reportsOutput ?? false; }
   get reportsProgress() { return this.source.reportsProgress ?? false; }

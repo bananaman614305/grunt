@@ -211,16 +211,16 @@ export interface SlowUpstreamPolicy { baseSeconds: number; maxSeconds: number }
 
 export interface Source {
   id: string;
-  supportsFunctionTools?: boolean;
+  supportsFunctionTools?: boolean | undefined;
   // Function tools reach the model as a JSON envelope inside a prompt (JsonToolBridge) instead of the provider's own
   // tool-calling interface. Such a model can only be told, not made, to call tools, so routing tries sources with
   // native tool calling first. See docs/router.md.
-  jsonToolBridge?: boolean;
+  jsonToolBridge?: boolean | undefined;
   // Receives inference and returns buffered text or caller-owned tool calls.
   // Aborting may consume quota but cannot execute the caller's tools.
   inferenceOnly?: boolean;
   // Daily maintenance checks use read-only metadata/healthCheck instead of sending synthetic inference prompts.
-  metadataOnlyMaintenance?: boolean;
+  metadataOnlyMaintenance?: boolean | undefined;
   // A source that calls output() when it first produces output gets the
   // first-output deadline. An inference-only adapter can also be bounded
   // while its entire response is buffered.
