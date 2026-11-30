@@ -110,6 +110,8 @@ export interface ModelRequest {
   stream: boolean;
   maxTokens?: number;
   imageInput?: boolean;
+  // Explicitly requires an image-capable route; never falls back to text-only image substitution.
+  requireImage?: boolean;
   handoffPrompt?: string;
   // Optional caller/harness session identifier for cross-turn route pinning.
   sessionId?: string;

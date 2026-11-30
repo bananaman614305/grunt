@@ -1,8 +1,9 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { serve } from '@hono/node-server';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
@@ -734,6 +735,380 @@ it('Pi reads a PNG using Grunt models.json without sending any image part to Gru
     expect(toolMessage).toBeDefined();
     expect(typeof toolMessage!.content).toBe('string');
     expect(toolMessage!.content).toContain('Current model does not support images');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 30_000);
+
+it('Pi setup and migration upgrade older managed grunt-session extensions to the look-enabled version', async () => {
+  const existing = managedPi(19878, 128000);
+  existing.models[0]!.maxTokens = 65536;
+  (existing.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
+  const f = await piFixture(existing);
+  const extPath = join(dir, 'extensions', PI_SESSION_EXTENSION_FILE);
+  await mkdir(join(dir, 'extensions'), { recursive: true, mode: 0o700 });
+  const oldManaged = '// Managed by Grunt: sends the active Pi session ID.\nexport default function () {}\n';
+  await writeFile(extPath, oldManaged, { mode: 0o600 });
+
+  const migrated = await migrateManagedPiWorkingContext(19878, f.env);
+  expect(migrated).toMatchObject({ changed: true, contextChanged: false });
+  expect(await readFile(extPath, 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
+  expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
+
+  await writeFile(extPath, oldManaged, { mode: 0o600 });
+  const configured = await configurePi(19878, { env: f.env });
+  expect(configured.changed).toBe(true);
+  expect(await readFile(extPath, 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
+  expect(await configurePi(19878, { env: f.env })).toEqual({ changed: false });
+});
+
+it('Pi managed extension registers look, enforces Grunt-only visibility, validates files, and degrades cleanly without vision routes', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-look-unit-'));
+  const extPath = join(dir, 'grunt-session.mjs');
+  await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(`${pathToFileURL(extPath).href}?t=${Date.now()}`) as { default: (pi: Record<string, unknown>) => void };
+
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const tools: Array<Record<string, unknown>> = [];
+  let activeTools = ['read', 'bash', 'look'];
+  mod.default({
+    on: (event: string, handler: (...args: unknown[]) => unknown) => { handlers.set(event, handler); },
+    registerTool: (tool: Record<string, unknown>) => { tools.push(tool); },
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (next: string[]) => { activeTools = [...next]; }
+  });
+
+  expect(tools).toHaveLength(1);
+  const look = tools[0] as {
+    name: string;
+    description: string;
+    promptSnippet: string;
+    parameters: { required: string[]; properties: Record<string, unknown> };
+    execute: (id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, ctx: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text: string }> }>;
+  };
+  expect(look.name).toBe('look');
+  expect(look.description).toMatch(/screenshot/i);
+  expect(look.description).toMatch(/specific question/i);
+  expect(look.promptSnippet).toMatch(/screenshot/i);
+  expect(look.parameters.required).toEqual(['image_path', 'question']);
+  expect(Object.keys(look.parameters.properties)).toEqual(['image_path', 'question']);
+
+  // Non-Grunt models hide look from active tools and restore it when switching back to Grunt.
+  handlers.get('session_start')!({}, { model: { provider: 'anthropic' } });
+  expect(activeTools).toEqual(['read', 'bash']);
+  handlers.get('model_select')!({ model: { provider: 'grunt' } });
+  expect(activeTools).toEqual(['read', 'bash', 'look']);
+
+  // before_provider_headers still attaches X-Grunt-Session-Id for Grunt only.
+  const gruntHeaders: Record<string, string> = {};
+  handlers.get('before_provider_headers')!({ headers: gruntHeaders }, { model: { provider: 'grunt' }, sessionManager: { getSessionId: () => 'sess-123' } });
+  expect(gruntHeaders['X-Grunt-Session-Id']).toBe('sess-123');
+
+  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+  await writeFile(join(dir, 'shot.png'), pngBytes);
+  await writeFile(join(dir, 'notes.txt'), 'not an image');
+  await mkdir(join(dir, 'subdir'));
+
+  // Mock local Grunt server responses.
+  let nextStatus = 200;
+  let nextBody: unknown = { choices: [{ message: { content: 'Yes, units are on the road.' } }] };
+  const received: Array<{ headers: Record<string, string | string[] | undefined>; body: unknown }> = [];
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.on('data', chunk => { raw += chunk.toString(); });
+    req.on('end', () => {
+      received.push({ headers: req.headers, body: JSON.parse(raw) });
+      res.writeHead(nextStatus, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(nextBody));
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}/v1`;
+  const gruntCtx = { cwd: dir, model: { provider: 'grunt', baseUrl } };
+
+  try {
+    // Success with relative path + modelRegistry fallback.
+    const ok = await look.execute('call_1', { image_path: 'shot.png', question: 'are the units drawn on the road?' }, undefined, undefined, {
+      cwd: dir,
+      model: { provider: 'grunt' },
+      modelRegistry: { find: (p: string, m: string) => p === 'grunt' && m === 'grunt' ? { baseUrl } : undefined }
+    });
+    expect(ok).toEqual({ content: [{ type: 'text', text: 'Yes, units are on the road.' }] });
+    expect(received).toHaveLength(1);
+    expect(received[0]!.headers['x-grunt-require-image']).toBe('1');
+    expect(received[0]!.headers['x-grunt-session-id']).toBeUndefined();
+    expect(received[0]!.body).toEqual({
+      model: 'grunt',
+      stream: false,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: 'are the units drawn on the road?' },
+          { type: 'image_url', image_url: { url: `data:image/png;base64,${pngBytes.toString('base64')}` } }
+        ]
+      }]
+    });
+
+    // HTTP 400 / 402 / 429 / 503 and empty text all degrade cleanly to the plain message.
+    for (const status of [400, 402, 429, 503]) {
+      nextStatus = status;
+      nextBody = { error: { message: 'unavailable' } };
+      expect(await look.execute('call_err', { image_path: 'shot.png', question: 'check HUD' }, undefined, undefined, gruntCtx))
+        .toEqual({ content: [{ type: 'text', text: 'no vision model available right now' }] });
+    }
+    nextStatus = 200;
+    nextBody = { choices: [{ message: { content: '   ' } }] };
+    expect(await look.execute('call_empty', { image_path: 'shot.png', question: 'check HUD' }, undefined, undefined, gruntCtx))
+      .toEqual({ content: [{ type: 'text', text: 'no vision model available right now' }] });
+
+    // Non-image, missing file, directory, oversized file, FIFO named pipe, and non-Grunt model return plain text without throwing or hanging.
+    expect((await look.execute('call_txt', { image_path: 'notes.txt', question: 'check' }, undefined, undefined, gruntCtx)).content[0]!.text).toMatch(/unsupported image format/i);
+    expect((await look.execute('call_missing', { image_path: 'missing.png', question: 'check' }, undefined, undefined, gruntCtx)).content[0]!.text).toMatch(/file not found/i);
+    expect((await look.execute('call_dir', { image_path: 'subdir', question: 'check' }, undefined, undefined, gruntCtx)).content[0]!.text).toMatch(/not a file/i);
+    const hugePath = join(dir, 'huge.png');
+    await writeFile(hugePath, pngBytes);
+    await truncate(hugePath, 16 * 1024 * 1024 + 1);
+    expect((await look.execute('call_huge', { image_path: 'huge.png', question: 'check' }, undefined, undefined, gruntCtx)).content[0]!.text).toMatch(/16 MiB limit/i);
+    if (process.platform !== 'win32') {
+      const fifoPath = join(dir, 'pipe.png');
+      const mk = spawnSync('mkfifo', [fifoPath]);
+      if (mk.status === 0) {
+        const started = Date.now();
+        const fifoResult = await look.execute('call_fifo', { image_path: 'pipe.png', question: 'check' }, undefined, undefined, gruntCtx);
+        expect(Date.now() - started).toBeLessThan(2000);
+        expect(fifoResult.content[0]!.text).toMatch(/not a file/i);
+      }
+    }
+    expect(await look.execute('call_other', { image_path: 'shot.png', question: 'check' }, undefined, undefined, { cwd: dir, model: { provider: 'anthropic' } }))
+      .toEqual({ content: [{ type: 'text', text: 'no vision model available right now' }] });
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+
+  // Unreachable Grunt daemon also degrades cleanly without throwing.
+  expect(await look.execute('call_down', { image_path: 'shot.png', question: 'check' }, undefined, undefined, gruntCtx))
+    .toEqual({ content: [{ type: 'text', text: 'no vision model available right now' }] });
+});
+
+it('Pi saves a screenshot, calls look via Grunt managed extension, gets the vision route answer, and stays pinned to the primary text route', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-look-e2e-'));
+  const sessionDir = join(dir, 'sessions');
+  const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const expectedVisionAnswer = 'Yes, three infantry units are drawn on the road near the bridge.';
+
+  const zroRequests: ModelRequest[] = [];
+  const kiloRequests: ModelRequest[] = [];
+  const httpLog: Array<{ requireImage: string | null; sessionId: string | null }> = [];
+  let zroTurn = 0;
+
+  const zroSource: Source = {
+    id: 'zro',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async (req: ModelRequest) => {
+      zroRequests.push(req);
+      zroTurn += 1;
+      if (zroTurn === 1) {
+        return {
+          text: '',
+          finishReason: 'tool_calls' as const,
+          calls: [{
+            id: 'call_save_png',
+            type: 'function' as const,
+            function: {
+              name: 'bash',
+              arguments: JSON.stringify({ command: `node -e "require('node:fs').writeFileSync('render.png', Buffer.from('${pngBase64}', 'base64'))"` })
+            }
+          }]
+        };
+      }
+      if (zroTurn === 2) {
+        return {
+          text: '',
+          finishReason: 'tool_calls' as const,
+          calls: [{
+            id: 'call_look_png',
+            type: 'function' as const,
+            function: {
+              name: 'look',
+              arguments: JSON.stringify({ image_path: 'render.png', question: 'are the units drawn on the road?' })
+            }
+          }]
+        };
+      }
+      const lookResult = req.messages.filter(m => m.role === 'tool').at(-1);
+      return { text: `Vision check: ${typeof lookResult?.content === 'string' ? lookResult.content : ''}` };
+    })
+  };
+  const kiloSource: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async (req: ModelRequest) => {
+      kiloRequests.push(req);
+      return { text: expectedVisionAnswer };
+    })
+  };
+
+  const registry = {
+    ...bundledRegistry,
+    adapters: [
+      { ...bundledRegistry.adapters.find(a => a.id === 'zro')!, weight: 100, modalities: ['text'] as const },
+      { ...bundledRegistry.adapters.find(a => a.id === 'kilo')!, weight: 1, modalities: ['text', 'image'] as const }
+    ]
+  } as typeof bundledRegistry;
+  const pool = new Sources([zroSource, kiloSource], { registry: () => registry, random: () => 0 });
+  const port = await new Promise<number>((resolve, reject) => {
+    const probe = createServer();
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const chosen = typeof address === 'object' && address ? address.port : 0;
+      probe.close(() => resolve(chosen));
+    });
+    probe.on('error', reject);
+  });
+  const app = createLocalApp(pool, { cwd: dir, port });
+  const wrapped = app.fetch.bind(app);
+  const server = serve({
+    hostname: '127.0.0.1',
+    port,
+    fetch: async (req, env) => {
+      if (new URL(req.url).pathname === '/v1/chat/completions') {
+        httpLog.push({
+          requireImage: req.headers.get('x-grunt-require-image'),
+          sessionId: req.headers.get('x-grunt-session-id')
+        });
+      }
+      return wrapped(req, env);
+    }
+  });
+
+  try {
+    await configurePi(port, { env: { PI_CODING_AGENT_DIR: dir } });
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir,
+        '-p', 'Save render.png and check whether the units are drawn on the road.'
+      ], { cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+      child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+      const timer = setTimeout(() => { child.kill(); reject(new Error(`pi timed out: ${stderr}`)); }, 20_000);
+      child.on('error', error => { clearTimeout(timer); reject(error); });
+      child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    });
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain(expectedVisionAnswer);
+
+    // Main coding turns stayed on zro (text-only primary); look exposed in tools and system prompt.
+    expect(zroRequests).toHaveLength(3);
+    const lookToolDef = zroRequests[0]!.tools.find(tool => tool.type === 'function' && tool.function.name === 'look');
+    expect(lookToolDef).toBeDefined();
+    const systemPrompt = zroRequests[0]!.messages.filter(m => m.role === 'system').map(m => typeof m.content === 'string' ? m.content : '').join('\n');
+    expect(systemPrompt).toContain('look');
+
+    // Vision route received only the single look call with the saved PNG pixels and exact question.
+    expect(kiloRequests).toHaveLength(1);
+    expect(kiloRequests[0]!).toMatchObject({
+      imageInput: true,
+      requireImage: true,
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: 'are the units drawn on the road?' },
+          { type: 'image_url', image_url: { url: `data:image/png;base64,${pngBase64}` } }
+        ]
+      }]
+    });
+
+    // Main turns shared one X-Grunt-Session-Id; look call omitted X-Grunt-Session-Id and set X-Grunt-Require-Image: 1.
+    const mainCalls = httpLog.filter(entry => entry.requireImage !== '1');
+    const lookCalls = httpLog.filter(entry => entry.requireImage === '1');
+    expect(mainCalls).toHaveLength(3);
+    expect(lookCalls).toHaveLength(1);
+    expect(lookCalls[0]!.sessionId).toBeNull();
+    expect(mainCalls[0]!.sessionId).toBeTruthy();
+    expect(new Set(mainCalls.map(entry => entry.sessionId)).size).toBe(1);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 30_000);
+
+it('Pi continues cleanly on the primary text route when look has no vision model available', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-look-novision-'));
+  const sessionDir = join(dir, 'sessions');
+  const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  await writeFile(join(dir, 'render.png'), Buffer.from(pngBase64, 'base64'));
+
+  let turn = 0;
+  const zroSource: Source = {
+    id: 'zro',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async (req: ModelRequest) => {
+      turn += 1;
+      if (turn === 1) {
+        return {
+          text: '',
+          finishReason: 'tool_calls' as const,
+          calls: [{
+            id: 'call_look_novision',
+            type: 'function' as const,
+            function: { name: 'look', arguments: JSON.stringify({ image_path: 'render.png', question: 'are the units drawn on the road?' }) }
+          }]
+        };
+      }
+      const toolMsg = req.messages.filter(m => m.role === 'tool').at(-1);
+      return { text: `Fallback result: ${typeof toolMsg?.content === 'string' ? toolMsg.content : ''}` };
+    })
+  };
+  const registry = {
+    ...bundledRegistry,
+    adapters: [{ ...bundledRegistry.adapters.find(a => a.id === 'zro')!, weight: 100, modalities: ['text'] as const }]
+  } as typeof bundledRegistry;
+  const pool = new Sources([zroSource], { registry: () => registry, random: () => 0 });
+  const port = await new Promise<number>((resolve, reject) => {
+    const probe = createServer();
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const chosen = typeof address === 'object' && address ? address.port : 0;
+      probe.close(() => resolve(chosen));
+    });
+    probe.on('error', reject);
+  });
+  const app = createLocalApp(pool, { cwd: dir, port });
+  const server = serve({ hostname: '127.0.0.1', port, fetch: app.fetch.bind(app) });
+
+  try {
+    await configurePi(port, { env: { PI_CODING_AGENT_DIR: dir } });
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir,
+        '-p', 'Check render.png.'
+      ], { cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+      child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+      const timer = setTimeout(() => { child.kill(); reject(new Error(`pi timed out: ${stderr}`)); }, 20_000);
+      child.on('error', error => { clearTimeout(timer); reject(error); });
+      child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    });
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain('Fallback result: no vision model available right now');
+    expect(turn).toBe(2);
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.close();

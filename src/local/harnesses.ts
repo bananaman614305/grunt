@@ -49,13 +49,199 @@ const PI_MAX_OUTPUT_TOKENS = 65536;
 const PI_MODEL_INPUT = ['text'] as const;
 export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openrouter' } as const;
 export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
-export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning.
+export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning and registers the Grunt look tool.
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { resolve } from 'node:path';
+
+const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
+const OPEN_READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK || 0);
+const NO_VISION_MESSAGE = 'no vision model available right now';
+
+function textResult(text) {
+  return { content: [{ type: 'text', text }] };
+}
+
+async function readBoundedFile(file, maxBytes, signal) {
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+    const buffer = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, maxBytes - total + 1));
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) return null;
+    chunks.push(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function detectImageMime(bytes) {
+  if (bytes.length >= 8
+    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+    return 'image/png';
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (bytes.length >= 6) {
+    const header = bytes.subarray(0, 6).toString('ascii');
+    if (header === 'GIF87a' || header === 'GIF89a') return 'image/gif';
+  }
+  if (bytes.length >= 12
+    && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+    && bytes.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function resolveGruntBaseUrl(ctx) {
+  if (ctx?.model?.provider !== 'grunt') return null;
+  const candidate = typeof ctx.model.baseUrl === 'string' && ctx.model.baseUrl.trim()
+    ? ctx.model.baseUrl.trim()
+    : ctx.modelRegistry?.find?.('grunt', 'grunt')?.baseUrl;
+  if (typeof candidate !== 'string' || !candidate.trim()) return null;
+  try {
+    const url = new URL(candidate.trim());
+    if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(url.hostname)
+      || url.username || url.password || url.search || url.hash) {
+      return null;
+    }
+    return candidate.trim().replace(/\\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
 export default function gruntSessionExtension(pi) {
   pi.on('before_provider_headers', (event, ctx) => {
     if (ctx.model?.provider !== 'grunt') return;
     const sessionId = ctx.sessionManager?.getSessionId?.();
     if (typeof sessionId === 'string' && sessionId.trim()) {
       event.headers['X-Grunt-Session-Id'] = sessionId.trim();
+    }
+  });
+
+  if (typeof pi.registerTool !== 'function') return;
+
+  let hiddenLook = false;
+  const syncLookTool = (model) => {
+    if (typeof pi.getActiveTools !== 'function' || typeof pi.setActiveTools !== 'function') return;
+    const active = pi.getActiveTools();
+    const isGrunt = model?.provider === 'grunt';
+    if (!isGrunt && active.includes('look')) {
+      hiddenLook = true;
+      pi.setActiveTools(active.filter(name => name !== 'look'));
+    } else if (isGrunt && hiddenLook && !active.includes('look')) {
+      hiddenLook = false;
+      pi.setActiveTools([...active, 'look']);
+    }
+  };
+  pi.on('session_start', (_event, ctx) => syncLookTool(ctx?.model));
+  pi.on('model_select', (event) => syncLookTool(event?.model));
+
+  pi.registerTool({
+    name: 'look',
+    label: 'Look',
+    description: 'Inspect a local screenshot or image with a vision model and return a text answer. Use this to check screenshots of your own work with one specific question (for example, "are the units drawn on the road?" or "does the HUD overlap the minimap?").',
+    promptSnippet: 'Inspect a screenshot of your own work with one specific question',
+    parameters: {
+      type: 'object',
+      properties: {
+        image_path: {
+          type: 'string',
+          description: 'Path to the local PNG, JPEG, WEBP, or GIF image file (absolute or relative to the working directory).'
+        },
+        question: {
+          type: 'string',
+          description: 'One specific question to answer about the image.'
+        }
+      },
+      required: ['image_path', 'question']
+    },
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const imagePath = typeof params?.image_path === 'string' ? params.image_path.trim() : '';
+      const question = typeof params?.question === 'string' ? params.question.trim() : '';
+      if (!imagePath) return textResult('Provide an image_path to inspect.');
+      if (!question) return textResult('Provide a specific question to answer about the image.');
+
+      const baseUrl = resolveGruntBaseUrl(ctx);
+      if (!baseUrl) return textResult(NO_VISION_MESSAGE);
+
+      const fullPath = resolve(ctx?.cwd || process.cwd(), imagePath);
+      let file;
+      let bytes;
+      try {
+        file = await open(fullPath, OPEN_READ_FLAGS);
+        const info = await file.stat();
+        if (!info.isFile()) return textResult('Cannot inspect ' + imagePath + ': path is not a file.');
+        if (info.size === 0) return textResult('Cannot inspect ' + imagePath + ': image file is empty.');
+        if (info.size > MAX_IMAGE_BYTES) return textResult('Cannot inspect ' + imagePath + ': image exceeds the 16 MiB limit.');
+        bytes = await readBoundedFile(file, MAX_IMAGE_BYTES, signal);
+        if (bytes === null) return textResult('Cannot inspect ' + imagePath + ': image exceeds the 16 MiB limit.');
+        if (bytes.length === 0) return textResult('Cannot inspect ' + imagePath + ': image file is empty.');
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        const code = error && typeof error === 'object' ? error.code : undefined;
+        if (code === 'ENOENT') return textResult('Cannot inspect ' + imagePath + ': file not found.');
+        return textResult('Cannot inspect ' + imagePath + ': file could not be read.');
+      } finally {
+        await file?.close().catch(() => {});
+      }
+
+      const mime = detectImageMime(bytes);
+      if (!mime) return textResult('Cannot inspect ' + imagePath + ': unsupported image format (expected PNG, JPEG, WEBP, or GIF).');
+
+      let response;
+      try {
+        response = await fetch(baseUrl + '/chat/completions', {
+          method: 'POST',
+          redirect: 'error',
+          signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Grunt-Require-Image': '1',
+            'X-Grunt-Caller': 'pi'
+          },
+          body: JSON.stringify({
+            model: 'grunt',
+            stream: false,
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: question },
+                  { type: 'image_url', image_url: { url: 'data:' + mime + ';base64,' + bytes.toString('base64') } }
+                ]
+              }
+            ]
+          })
+        });
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return textResult(NO_VISION_MESSAGE);
+      }
+
+      if (!response.ok) return textResult(NO_VISION_MESSAGE);
+
+      let payload;
+      try {
+        payload = await response.json();
+      } catch {
+        return textResult(NO_VISION_MESSAGE);
+      }
+
+      const content = payload?.choices?.[0]?.message?.content;
+      const answer = typeof content === 'string'
+        ? content.trim()
+        : Array.isArray(content)
+          ? content.filter(part => part && part.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\\n').trim()
+          : '';
+      return textResult(answer || NO_VISION_MESSAGE);
     }
   });
 }

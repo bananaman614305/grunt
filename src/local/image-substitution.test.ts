@@ -22,7 +22,8 @@ function pool(options: { image?: string[]; ids?: string[]; now?: () => number; f
   return { items, sources, app: createLocalApp(sources) };
 }
 const read = { name: 'Read', description: 'read', input_schema: { type: 'object' } };
-const post = (app: ReturnType<typeof createLocalApp>, path: string, body: unknown) => app.request(`http://localhost:8788/v1/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+const post = (app: ReturnType<typeof createLocalApp>, path: string, body: unknown, headers: Record<string, string> = {}) =>
+  app.request(`http://localhost:8788/v1/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
 const seen = (item: Source) => vi.mocked(item.complete).mock.calls.map(call => call[0] as ModelRequest);
 
 const messagesBody = (content: unknown, extra: Record<string, unknown> = {}) => ({ model: 'grunt', max_tokens: 100, tools: [read], messages: [{ role: 'user', content }], ...extra });
@@ -398,4 +399,90 @@ it('substitutes unforwardable image block references with deterministic notes on
     expect(p.items.flatMap(seen)[0]!.messages[0]!.content).toContain('[image omitted:');
     expect(p.items.flatMap(seen)[0]!.imageInput).toBeUndefined();
   }
+});
+
+it('requires an image-capable route when requireImage is set and skips text-only fallback', () => {
+  const request: ModelRequest = {
+    model: 'grunt',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'are the units drawn on the road?' }, chatImage] }],
+    tools: [],
+    cwd: '/tmp',
+    stream: false,
+    imageInput: true,
+    requireImage: true
+  };
+  expect(textOnlyImageHistory(request)).toBeUndefined();
+});
+
+it('routes X-Grunt-Require-Image: 1 only to image-capable routes with normal failover and leaves session pinning on text-only primary untouched', async () => {
+  // zro is higher quality text-only; gemini and kilo are image-capable.
+  const { items, app } = pool({ ids: ['zro', 'gemini', 'kilo'], image: ['gemini', 'kilo'] });
+  const zro = items.find(item => item.id === 'zro')!;
+  const gemini = items.find(item => item.id === 'gemini')!;
+  const kilo = items.find(item => item.id === 'kilo')!;
+
+  // 1. Main coding session pins to zro with X-Grunt-Session-Id.
+  const sessionTurn1 = await post(app, 'chat/completions', {
+    model: 'grunt',
+    messages: [{ role: 'user', content: 'build the minimap' }]
+  }, { 'X-Grunt-Session-Id': 'pi-session-1' });
+  expect(sessionTurn1.status).toBe(200);
+  expect(sessionTurn1.headers.get('x-grunt-source')).toBe('zro');
+
+  // 2. First vision route (kilo) fails -> fails over to second image route (gemini), never touches text-only zro.
+  vi.mocked(kilo.complete).mockRejectedValueOnce(new SourceError('quota', 'limit', 3600));
+  vi.mocked(gemini.complete).mockResolvedValueOnce({ text: 'Yes, three units are drawn on the road.' });
+  const lookResponse = await post(app, 'chat/completions', {
+    model: 'grunt',
+    stream: false,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'are the units drawn on the road?' }, chatImage] }]
+  }, { 'X-Grunt-Require-Image': '1' });
+  expect(lookResponse.status).toBe(200);
+  expect(lookResponse.headers.get('x-grunt-source')).toBe('gemini');
+  expect(await lookResponse.json()).toMatchObject({
+    choices: [{ message: { content: 'Yes, three units are drawn on the road.' } }]
+  });
+  expect(seen(kilo)).toHaveLength(1);
+  expect(seen(gemini)).toHaveLength(1);
+  expect(seen(gemini)[0]).toMatchObject({ imageInput: true, requireImage: true });
+  expect(seen(gemini)[0]!.messages[0]).toEqual({
+    role: 'user',
+    content: [{ type: 'text', text: 'are the units drawn on the road?' }, chatImage]
+  });
+
+  // 3. Main coding session stays pinned to zro after the look call.
+  const sessionTurn2 = await post(app, 'chat/completions', {
+    model: 'grunt',
+    messages: [
+      { role: 'user', content: 'build the minimap' },
+      { role: 'assistant', content: 'zro done' },
+      { role: 'user', content: 'great, keep going' }
+    ]
+  }, { 'X-Grunt-Session-Id': 'pi-session-1' });
+  expect(sessionTurn2.status).toBe(200);
+  expect(sessionTurn2.headers.get('x-grunt-source')).toBe('zro');
+  expect(seen(zro)).toHaveLength(2);
+});
+
+it('rejects X-Grunt-Require-Image: 1 when no image-capable route is available instead of falling back to text-only', async () => {
+  // Pool with only text-only routes -> HTTP 400 RequestError.
+  const textOnly = pool({ ids: ['zro', 'runcrate'] });
+  const noVision = await post(textOnly.app, 'chat/completions', {
+    model: 'grunt',
+    stream: false,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'are the units drawn on the road?' }, chatImage] }]
+  }, { 'X-Grunt-Require-Image': '1' });
+  expect(noVision.status).toBe(400);
+  expect(textOnly.items.flatMap(seen)).toHaveLength(0);
+
+  // Pool where the only image-capable route is exhausted -> HTTP 402, healthy text-only route is never tried.
+  const exhausted = pool({ ids: ['zro', 'kilo'], image: ['kilo'] });
+  vi.mocked(exhausted.items.find(item => item.id === 'kilo')!.complete).mockRejectedValue(new SourceError('quota', 'daily limit', 6 * 3600));
+  const blocked = await post(exhausted.app, 'chat/completions', {
+    model: 'grunt',
+    stream: false,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'are the units drawn on the road?' }, chatImage] }]
+  }, { 'X-Grunt-Require-Image': '1' });
+  expect(blocked.status).toBe(402);
+  expect(seen(exhausted.items.find(item => item.id === 'zro')!)).toHaveLength(0);
 });
