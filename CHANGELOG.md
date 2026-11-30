@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.33 — 2026-11-29
+
+- Untangle the Grunt codebase and harden streaming, failover, and routing: refresh activity-aware deadlines (`createActivityTimeout`) while SSE streams make progress and report post-headers stream timeouts as `<provider> stream timed out` instead of `endpoint is unavailable`; add a short (`350ms`) peer-settlement window to cold and fallback availability probes so fast lower-ranked routes do not preempt healthier peers after cache expiry; unify stream-commit replay safety in `attempt-context.ts`, let active `DeclarativeApi` streams drain cleanly on their original client across registry refreshes, and eliminate all production circular imports via extracted leaf contracts, unified HTTP transport, daemon client, lease locks, and descriptor-driven setup/source factories (#311, `58a35ea`).
+
 ## 0.10.32 — 2026-11-29
 
 - Reset per-draw probe and wait budgets (`coldProbeEnds`, `idleWaitEnds`, and `yieldedMetadata`) across `StickyRouter` failovers, and report a short transient wait (HTTP `429` with `Retry-After`) instead of terminal `402 globally_exhausted` when pending cold availability probes exceed a draw's probe budget (#309, `a285a20e`).
