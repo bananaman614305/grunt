@@ -19,7 +19,7 @@ import {
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
 import { declarativeDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
-import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
+import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
 import { FreeApi, isDeepSeekV41Model } from './free-api.js';
@@ -27,7 +27,7 @@ import { verifiedDeepSeekFetch } from './deepseek-response.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { createActivityTimeout } from './http-transport.js';
+import { createActivityTimeout, readBoundedJson } from './http-transport.js';
 import {
   declarativeGrantAllowed,
   firstWorkingGrant,
@@ -382,31 +382,6 @@ export function declarativeSquireStore(adapter: DeclarativeAdapter) {
     api_hosts: setup?.hosts ?? [new URL(origin).hostname],
     auth_shape: 'bearer' as const
   };
-}
-
-async function readBoundedJson(response: Response, signal: AbortSignal, limit: number): Promise<Record<string, unknown>> {
-  if (!response.body) throw new Error('Missing response body');
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    while (true) {
-      signal.throwIfAborted();
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      size += chunk.value.length;
-      if (size > limit) throw new Error('Oversized response');
-      chunks.push(chunk.value);
-    }
-    signal.throwIfAborted();
-    return object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-  } finally {
-    signal.removeEventListener('abort', abort);
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-  }
 }
 
 function validCalls(value: unknown): value is ToolCall[] {
@@ -1027,8 +1002,7 @@ export class DeclarativeApi implements Source {
       }
       if (error instanceof SourceError) throw error;
       const reason = completionFailure;
-      const network = object(error).code ?? object(object(error).cause).code;
-      const networkCode = diagnosticNetworks.find(code => code === network);
+      const networkCode = extractNetworkCode(error);
       throw new SourceError('upstream', `${this.id} returned an invalid completion`, undefined, undefined, reason || networkCode ? {
         ...(reason ? { failureReason: reason } : {}),
         ...(networkCode ? { networkCode } : {}),

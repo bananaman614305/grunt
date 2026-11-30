@@ -1,7 +1,8 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { compileToolSchemas } from './tool-schema.js';
+import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
+import { readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 
@@ -60,21 +61,8 @@ export async function readFreePiToken(directory: string): Promise<string> {
 }
 
 export async function readFreePiJson(response: Response, signal: AbortSignal, limit = 4 * 1024 * 1024) {
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error('Missing Free-Pi response');
-  const chunks: Uint8Array[] = []; let size = 0;
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      const chunk = await reader.read(); if (chunk.done) break;
-      size += chunk.value.length; if (size > limit) throw new Error('Oversized Free-Pi response');
-      chunks.push(chunk.value);
-    }
-    signal.throwIfAborted();
-    return object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-  } finally { signal.removeEventListener('abort', abort); await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  if (!response.body) throw new Error('Missing Free-Pi response');
+  return readBoundedJson(response, signal, limit);
 }
 
 export class FreePi implements Source {
@@ -194,29 +182,16 @@ export class FreePi implements Source {
   async close() { this.shutdown.abort(); }
 }
 function prepareTools(request: ModelRequest) {
-  const messages: ModelRequest['messages'] = [];
+  const messages = coalesceParallelToolCalls(request.messages);
   try {
-    for (const message of request.messages) {
-      const previous = messages.at(-1);
-      if (message.role === 'assistant' && message.content === '' && message.tool_calls?.length && !message.tool_call_id
-        && previous?.role === 'assistant' && previous.content === '' && previous.tool_calls?.length && !previous.tool_call_id) previous.tool_calls = [...previous.tool_calls, ...message.tool_calls];
-      else messages.push({ ...message });
-    }
     // Validation only: never render a bridge prompt or execute a tool.
     new JsonToolBridge({ ...request, messages });
   } catch { throw requestRefusal('Free-Pi rejected invalid tools or an uncorrelated conversation'); }
   return { messages, validators: compileToolSchemas(request.tools, 'Free-Pi rejected a function tool schema') };
 }
 function validatedCalls(value: unknown, validators: Map<string, ValidateFunction>, request: ModelRequest): ToolCall[] {
-  if (!Array.isArray(value) || value.length > 16) throw new Error('Invalid Free-Pi tools');
-  const ids = new Set<string>();
-  return value.map(item => {
-    const call = object(item), fn = object(call.function);
-    if (typeof call.id !== 'string' || !call.id || call.id.length > 256 || ids.has(call.id) || call.type !== 'function' || typeof fn.name !== 'string' || !fn.name || typeof fn.arguments !== 'string'
-      || request.messages.some(message => message.tool_calls?.some(old => old.id === call.id))) throw new Error('Invalid Free-Pi tool call');
-    const args: unknown = JSON.parse(fn.arguments);
-    if (!args || typeof args !== 'object' || Array.isArray(args) || !validators.get(fn.name)?.(args)) throw new Error('Invalid Free-Pi tool arguments');
-    ids.add(call.id);
-    return { id: call.id, type: 'function', function: { name: fn.name, arguments: fn.arguments } };
+  return validateReturnedToolCalls(value, validators, {
+    historyMessages: [request.messages],
+    onInvalidCalls: () => { throw new Error('Invalid Free-Pi tools'); }
   });
 }

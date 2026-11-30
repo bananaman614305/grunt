@@ -315,7 +315,7 @@ export class Sources {
     };
     const signal = AbortSignal.any([caller, AbortSignal.timeout(MAINTENANCE_CHECK_TIMEOUT)]);
     try {
-      if (source.metadataOnlyMaintenance || id === 'freepi') {
+      if (source.metadataOnlyMaintenance) {
         guard = this.observation.guard(id);
         // Metadata-only sources must not send synthetic prompts during idle checks.
         const available = await (source.healthCheck?.(signal) ?? source.available(signal));

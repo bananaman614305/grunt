@@ -10,7 +10,8 @@ import { promisify } from 'node:util';
 import { configRoot } from '../brand.js';
 import { ID_PATTERN, isDeclarativeAppAdapter, safePublicHttpsUrl } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { shellQuote } from './process-utils.js';
 import { readEffectiveRegistry } from './registry.js';
 import { SourceError } from './source-contract.js';
 
@@ -158,11 +159,7 @@ export async function readAppState(id: string, directory = configRoot()): Promis
 export async function writeAppState(id: string, state: DeclarativeAppState, directory = configRoot()): Promise<void> {
   const paths = appSandboxPaths(id, directory);
   await ensurePrivateDir(paths.appsRoot);
-  const temporary = join(paths.appsRoot, `.${id}.state.${randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, JSON.stringify(state), { mode: 0o600, flag: 'wx' });
-    await rename(temporary, paths.stateFile);
-  } finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(paths.stateFile, JSON.stringify(state));
 }
 
 export async function listInstalledApps(directory = configRoot()): Promise<{ id: string; state?: DeclarativeAppState }[]> {
@@ -899,10 +896,6 @@ export async function resolveInstalledBinary(pkgDir: string, binaryRelPath: stri
     }
   }
   return undefined;
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll('\'', '\'\\\'\'')}'`;
 }
 
 /**

@@ -1,10 +1,10 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observeAttemptDispatch, currentDiagnosticContext, diagnosticFetch } from './diagnostic-types.js';
+import { observeAccountAvailable, observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
 import { constants } from 'node:fs';
 import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { compileToolSchemas } from './tool-schema.js';
+import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import { readDataSharingConsent } from './data-sharing.js';
 import { providerGrantDirectory } from './provider-grant.js';
 import {
@@ -16,12 +16,14 @@ import {
   validateVaultToken,
   writeVaultEntry
 } from './vault.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
+import { abortable, readBoundedJson } from './http-transport.js';
+import { quotaRetryAfter } from './quota-timing.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
 import { bannedResponse } from './provider-refusal.js';
-import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
+import type { Completion, ModelRequest, Source } from './source-contract.js';
 
 export const BEATAPI_MODEL = 'deepseek-v4.1-flash-free';
 export const BEATAPI_GLM_MODEL = 'glm-5.3-flash-free';
@@ -136,28 +138,22 @@ export async function writeBeatAPIGrant(
   }
   await persistBeatAPIFile(value as unknown as Record<string, unknown>, directory);
 }
-async function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  let abort: (() => void) | undefined;
-  try {
-    return await Promise.race([promise, new Promise<never>((_resolve, reject) => {
-      abort = () => reject(signal.reason); signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
-    })]);
-  } finally { if (abort) signal.removeEventListener('abort', abort); }
-}
 async function json(response: Response, signal: AbortSignal, limit: number): Promise<Record<string, unknown>> {
-  if (!response.body || Number(response.headers.get('content-length')) > limit) { void response.body?.cancel().catch(() => {}); throw new SourceError('upstream', 'BeatAPI response exceeded the supported size'); }
-  const reader = response.body.getReader(), chunks: Uint8Array[] = []; let size = 0;
-  try {
-    for (;;) {
-      const part = await abortable(reader.read(), signal); signal.throwIfAborted(); if (part.done) break;
-      size += part.value.byteLength; if (size > limit) throw new SourceError('upstream', 'BeatAPI response exceeded the supported size'); chunks.push(part.value);
+  if (!response.body || Number(response.headers.get('content-length')) > limit) {
+    void response.body?.cancel().catch(() => {});
+    throw new SourceError('upstream', 'BeatAPI response exceeded the supported size');
+  }
+  try { return await readBoundedJson(response, signal, limit); }
+  catch (error) {
+    if (error instanceof Error && error.message === 'Response body too large') {
+      throw new SourceError('upstream', 'BeatAPI response exceeded the supported size');
     }
-    return obj(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-  } finally { void reader.cancel().catch(() => {}); }
+    throw error;
+  }
 }
 async function status(response: Response): Promise<void> {
   if (response.ok) return;
-  const raw = response.headers.get('retry-after'), retry = raw === null ? NaN : /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : (Date.parse(raw) - Date.now()) / 1000;
+  const retry = quotaRetryAfter(response.headers.get('retry-after'));
   // A banned account must stop setup. Only that fact is kept, never the body text.
   let banned = false;
   if (response.status >= 400 && response.status < 500 && response.status !== 429) banned = await bannedResponse(response);
@@ -166,7 +162,7 @@ async function status(response: Response): Promise<void> {
     source: 'BeatAPI',
     status: response.status,
     ...(banned ? { message: `BeatAPI returned HTTP ${response.status} (account banned)` } : {}),
-    ...(response.status === 429 ? { retryAfter: Math.max(1, Number.isFinite(retry) ? Math.ceil(retry) : 60) } : {}),
+    ...(response.status === 429 ? { retryAfter: retry ?? 60 } : {}),
     paymentAsRefusal: true
   });
   if (banned) error.code = 'refused';
@@ -216,17 +212,7 @@ export async function verifyBeatAPIModelAccess(grant: BeatAPIAccess, options: { 
 }
 function tools(request: ModelRequest) {
   try {
-    // Responses encodes parallel function calls as adjacent assistant items.
-    // Reassemble their single native assistant turn before correlation checks
-    // and forwarding, preserving every call ID, argument and result.
-    const messages: ModelRequest['messages'] = [];
-    for (const message of request.messages) {
-      const previous = messages.at(-1);
-      if (message.role === 'assistant' && message.content === '' && message.tool_calls?.length && !message.tool_call_id
-        && previous?.role === 'assistant' && previous.content === '' && previous.tool_calls?.length && !previous.tool_call_id) {
-        previous.tool_calls = [...previous.tool_calls, ...message.tool_calls];
-      } else messages.push({ ...message });
-    }
+    const messages = coalesceParallelToolCalls(request.messages);
     // Validation only; this does not prompt a bridge or execute a function.
     new JsonToolBridge({ ...request, messages });
     return { validators: compileToolSchemas(request.tools, 'BeatAPI rejected a function tool schema'), messages };
@@ -266,11 +252,7 @@ export class BeatAPI implements Source {
       const grant = await this.grant(), usage = await this.preflightUsage(grant, signal);
       signal.throwIfAborted();
       if (usage.credit_balance !== grant.baseline_balance) return false;
-      const context = currentDiagnosticContext();
-      try {
-        context?.sink?.record({ version: 1, id: randomUUID(), at: Date.now(), type: 'account.available',
-          requestId: context.requestId, kind: context.kind, source: this.id });
-      } catch { /* Observation cannot change account eligibility. */ }
+      try { observeAccountAvailable(this.id); } catch { /* Observation cannot change account eligibility. */ }
       return true;
     } catch (error) { observeAvailabilityFailure(error); return false; } })());
   }
@@ -310,16 +292,11 @@ export class BeatAPI implements Source {
       if (!(message.content === undefined || message.content === null || typeof message.content === 'string') || !Number.isSafeInteger(usage.prompt_tokens) || Number(usage.prompt_tokens) < 0
         || !Number.isSafeInteger(usage.completion_tokens) || Number(usage.completion_tokens) < 0 || ['cost', 'total_cost', 'credits_charged'].some(key => key in usage && usage[key] !== 0)) throw new SourceError('upstream', 'BeatAPI returned an invalid completion or usage');
       const truncated = lengthLimited(choice.finish_reason);
-      const calls: ToolCall[] = [], ids = new Set<string>();
-      if (!truncated && message.tool_calls !== undefined) {
-        if (!Array.isArray(message.tool_calls) || message.tool_calls.length > 16) throw new SourceError('upstream', 'BeatAPI returned invalid function calls');
-        for (const raw of message.tool_calls) {
-          const c = obj(raw), fn = obj(c.function); let args: unknown; try { args = JSON.parse(String(fn.arguments)); } catch { throw new SourceError('upstream', 'BeatAPI returned invalid function arguments'); }
-          if (c.type !== 'function' || typeof c.id !== 'string' || !c.id || ids.has(c.id) || request.messages.some(m => m.tool_calls?.some(old => old.id === c.id))
-            || typeof fn.name !== 'string' || typeof fn.arguments !== 'string' || !validators.get(fn.name)?.(args) || !args || typeof args !== 'object' || Array.isArray(args)) throw new SourceError('upstream', 'BeatAPI returned invalid function calls');
-          ids.add(c.id); calls.push({ id: c.id, type: 'function', function: { name: fn.name, arguments: fn.arguments } });
-        }
-      }
+      const calls = truncated ? [] : validateReturnedToolCalls(message.tool_calls, validators, {
+        historyMessages: [request.messages],
+        onInvalidArguments: () => { throw new SourceError('upstream', 'BeatAPI returned invalid function arguments'); },
+        onInvalidCalls: () => { throw new SourceError('upstream', 'BeatAPI returned invalid function calls'); }
+      });
       if (!truncated && !message.content && !calls.length) throw new SourceError('upstream', 'BeatAPI returned an empty completion');
       this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
       this.nextModel = grant.version === 2 && model === BEATAPI_MODEL ? 1 : 0;

@@ -8,6 +8,7 @@ import { lstat, realpath } from 'node:fs/promises';
 import { userTurns } from './harness.js';
 import { executable } from './multiplexer.js';
 import { ManagedOpenCodeProcess } from './managed-opencode-process.js';
+import { quotaRetryAfter } from './quota-timing.js';
 import { lengthLimited, preventReplay, replayTimeout, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
@@ -243,9 +244,8 @@ export class OpenCode implements Source {
       ...(process.env.OPENCODE_SERVER_PASSWORD ? { Authorization: `Basic ${Buffer.from(`${process.env.OPENCODE_SERVER_USERNAME ?? 'opencode'}:${process.env.OPENCODE_SERVER_PASSWORD}`).toString('base64')}` } : {}) };
     const check = (res: Response) => {
       if (!res.ok) {
-        const header = res.headers.get('Retry-After');
-        const seconds = header === null ? NaN : /^\d+(?:\.\d+)?$/.test(header) ? Number(header) : (Date.parse(header) - Date.now()) / 1000;
-        throw new SourceError(res.status === 403 ? 'refused' : res.status === 401 ? 'logged_out' : res.status === 429 ? 'quota' : 'upstream', `OpenCode returned HTTP ${res.status}`, Number.isFinite(seconds) ? Math.max(1, seconds) : undefined, undefined,
+        const retry = quotaRetryAfter(res.headers.get('Retry-After'));
+        throw new SourceError(res.status === 403 ? 'refused' : res.status === 401 ? 'logged_out' : res.status === 429 ? 'quota' : 'upstream', `OpenCode returned HTTP ${res.status}`, retry, undefined,
           { httpStatus: res.status, transport: 'http', endpointLabel: 'local.opencode' });
       }
     };

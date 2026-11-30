@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readDataSharingConsent } from './data-sharing.js';
 import { Numes } from './numes.js';
+import { writePrivateFileAtomic } from './private-file.js';
 
 import { firstWorkingGrant, resolveSquireGrant } from './provider-grant.js';
 import type { SquireCredentialSummary, SquireSetupClient } from './setup-squire.js';
@@ -67,12 +67,6 @@ export async function setupNumes(options: {
     notify('Numes: verified free route connected through local Grunt vault');
     return;
   }
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  const temporary = join(directory, `numes.${randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, JSON.stringify({ base_url: grant.base_url, token: grant.token }), { flag: 'wx', mode: 0o600 });
-    signal?.throwIfAborted();
-    await rename(temporary, join(directory, 'numes.json'));
-  } finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(join(directory, 'numes.json'), JSON.stringify({ base_url: grant.base_url, token: grant.token }), { signal });
   notify('Numes: verified free route connected through Trusty Squire');
 }

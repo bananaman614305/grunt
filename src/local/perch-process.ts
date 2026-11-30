@@ -8,6 +8,8 @@ import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { SourceError } from './source-contract.js';
 
+export const PERCH_VERSION = '2.4.132';
+
 type Json = Record<string, unknown>;
 export interface PerchProcessOptions {
   cwd: string;
@@ -138,7 +140,7 @@ export async function runPerchMemorySettings(binary: string, options: PerchProce
         if (!stage) {
           const clean = output.replaceAll('\r', ''), matches = [...clean.matchAll(/^\s*signed in as ([^\s@]+@[^\s@]+\.[^\s@]+) · saffron · ask · plan\s*$/gm)];
           const versions = [...clean.matchAll(/^perch · field terminal\s+v([^\s]+)\s*$/gm)];
-          if (matches.length !== 1 || versions.length !== 1 || versions[0]![1] !== '2.4.132') { fail(new SourceError('logged_out', 'Perch memory settings identity is unavailable')); return; }
+          if (matches.length !== 1 || versions.length !== 1 || versions[0]![1] !== PERCH_VERSION) { fail(new SourceError('logged_out', 'Perch memory settings identity is unavailable')); return; }
           identity = { email: matches[0]![1]!.toLowerCase() };
         } else if (commands[stage - 1] === '/settings memory') {
           const use = response.split('\n').filter(line => /^\s*Use memory\s+/.test(line)), learn = response.split('\n').filter(line => /^\s*Learn new memories\s+/.test(line));

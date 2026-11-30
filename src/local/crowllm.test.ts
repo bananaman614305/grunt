@@ -93,3 +93,11 @@ it.each(['crowllm', 'codex,crowllm'])('returns native calls through configured r
     expect((await response.json()).choices[0].finish_reason).toBe('tool_calls');
   } finally { await sources.close(); }
 });
+
+it('classifies transient preflight 503 and 429 errors without falsely refusing CrowLLM', async () => {
+  await recordDataSharingConsent(directory, ['crowllm']);
+  const serverError = vi.fn<typeof fetch>(async () => new Response('down', { status: 503 }));
+  await expect(source(serverError).complete(request(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'upstream' });
+  const rateLimited = vi.fn<typeof fetch>(async () => new Response('slow down', { status: 429, headers: { 'Retry-After': '15' } }));
+  await expect(source(rateLimited).complete(request(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota', retryAfter: 15 });
+});

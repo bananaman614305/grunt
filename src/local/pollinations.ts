@@ -8,6 +8,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { compileToolSchemas } from './tool-schema.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
+import { readBoundedJson } from './http-transport.js';
+import { quotaRetryAfter } from './quota-timing.js';
 import { readDataSharingConsent } from './data-sharing.js';
 import {
   credentialFingerprint,
@@ -140,41 +142,22 @@ async function readJSON(response: Response, signal: AbortSignal, limit: number):
     void response.body?.cancel().catch(() => {});
     throw new SourceError('upstream', 'Pollinations returned an unsupported response');
   }
-  const reader = response.body.getReader(), chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      let abort: (() => void) | undefined;
-      const cancellation = new Promise<never>((_resolve, reject) => {
-        abort = () => { void reader.cancel().catch(() => {}); reject(signal.reason); };
-        signal.addEventListener('abort', abort, { once: true });
-        if (signal.aborted) abort();
-      });
-      let part: ReadableStreamReadResult<Uint8Array>;
-      try { part = await Promise.race([reader.read(), cancellation]); }
-      finally { if (abort) signal.removeEventListener('abort', abort); }
-      if (part.done) break;
-      size += part.value.byteLength;
-      if (size > limit) throw new SourceError('upstream', 'Pollinations response exceeded the supported size');
-      chunks.push(part.value);
+  try { return await readBoundedJson(response, signal, limit); }
+  catch (error) {
+    if (error instanceof Error && error.message === 'Response body too large') {
+      throw new SourceError('upstream', 'Pollinations response exceeded the supported size');
     }
-    signal.throwIfAborted();
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } finally {
-    void reader.cancel().catch(() => {});
-    try { reader.releaseLock(); } catch { /* An aborted reader may still be closing. */ }
+    throw error;
   }
 }
 function status(response: Response) {
   if (response.ok) return;
-  const raw = response.headers.get('retry-after');
-  const seconds = raw === null ? NaN : /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : (Date.parse(raw) - Date.now()) / 1000;
+  const retry = quotaRetryAfter(response.headers.get('retry-after'));
   void response.body?.cancel().catch(() => {});
   throw classifyHttpFailure({
     source: 'Pollinations',
     status: response.status,
-    ...(Number.isFinite(seconds) ? { retryAfter: Math.max(1, seconds) } : {})
+    ...(retry !== undefined ? { retryAfter: retry } : {})
   });
 }
 // Nonbillable metadata only. The authoritative server's zero-budget rule
@@ -234,17 +217,7 @@ function requestBridge(request: ModelRequest): JsonToolBridge {
   if (request.tools.some(tool => tool.type !== 'function' || !object(tool.function).parameters)) throw requestRefusal('Pollinations rejected unsupported tool definitions or an invalid tool conversation');
   compileToolSchemas(request.tools, 'Pollinations rejected a function tool schema');
   try {
-    // Responses represents simultaneous calls as adjacent assistant items.
-    // Group those call-only items before enforcing complete result correlation.
-    const messages: ModelRequest['messages'] = [];
-    for (const message of request.messages) {
-      const previous = messages.at(-1);
-      if (message.role === 'assistant' && message.content === '' && message.tool_calls?.length
-        && previous?.role === 'assistant' && previous.content === '' && previous.tool_calls?.length) {
-        previous.tool_calls = [...previous.tool_calls, ...message.tool_calls];
-      } else messages.push({ ...message });
-    }
-    return new JsonToolBridge({ ...request, messages });
+    return new JsonToolBridge(request);
   } catch { throw requestRefusal('Pollinations rejected unsupported tool definitions or an invalid tool conversation'); }
 }
 export function stripPollinationsThinking(text: string): string {

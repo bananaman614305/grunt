@@ -6,7 +6,7 @@ import * as Perch from './perch.js';
 import { runPerchCommand, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcesses } from './perch-process.js';
 import { DATA_SHARING_POLICIES, readDataSharingConsent } from './data-sharing.js';
-import { removeGroupWrite } from './private-tree.js';
+import { removeGroupWrite } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
 
 export interface PerchSignup {
