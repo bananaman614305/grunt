@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## 0.10.34 — 2026-11-30
+
+- Add the on-demand `look(image_path, question)` tool to Grunt's managed Pi extension for screenshot inspection over image-capable routes only: requests send `X-Grunt-Require-Image: 1` without a session ID so the main coding session stays pinned on its primary route, bypass local housekeeping and text-only image substitution, read local image files with nonblocking bounded chunk reads, and return `"no vision model available right now"` when no image-capable route can serve the request (#315, `1b55397`).
+- Configure Pi's managed `grunt` model with `input: ["text"]` (migrating existing managed `["text", "image"]` entries in `models.json` on setup and update) so Pi's `read` tool stops attaching raw pixels to text-only sessions, and substitute fresh user and tool-result images with plain-words notes (`[image, not viewable by this model]`) on text-only routes while still sending original pixels to image-capable routes (#314, `25b5a8e`).
+- Quarantine weak models (`gemini`, `cloudflare`, `kenari`, `aperture-ai`, `anyapi`) as last-resort routes (`fit: "poor"`), add cross-harness session pinning across Pi (via the managed `X-Grunt-Session-Id` extension), Claude Code, Codex, OpenCode, and a generic conversation-anchor fallback, and simplify route switching to failure-only while yielding last-resort pins when primary routes recover (#313, `5e0133c`).
+
 ## 0.10.33 — 2026-11-29
 
 - Untangle the Grunt codebase and harden streaming, failover, and routing: refresh activity-aware deadlines (`createActivityTimeout`) while SSE streams make progress and report post-headers stream timeouts as `<provider> stream timed out` instead of `endpoint is unavailable`; add a short (`350ms`) peer-settlement window to cold and fallback availability probes so fast lower-ranked routes do not preempt healthier peers after cache expiry; unify stream-commit replay safety in `attempt-context.ts`, let active `DeclarativeApi` streams drain cleanly on their original client across registry refreshes, and eliminate all production circular imports via extracted leaf contracts, unified HTTP transport, daemon client, lease locks, and descriptor-driven setup/source factories (#311, `58a35ea`).
