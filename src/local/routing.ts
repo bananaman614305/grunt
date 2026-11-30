@@ -610,10 +610,15 @@ export class StickyRouter {
           await this.availability.changed(signal);
           continue;
         }
-        const boundMain = eligible.some(candidate => candidate.source.id === task.source);
-        // Quality tier is strictly enforced on fresh draws and failovers: great > possible > poor (last-resort).
+        const boundCandidate = eligible.find(candidate => candidate.source.id === task.source);
+        // Quality tier is strictly enforced on fresh draws, failovers, and last-resort pins:
+        // great > possible > poor (last-resort). A healthy primary pin stays bound, whereas a
+        // last-resort (fit: "poor") pin yields as soon as any primary-quality route is eligible
+        // or probing within the cold settle window.
         // Latency and weight only rank routes within the same quality tier and can never promote a weaker tier.
         const bestFit = eligible.reduce((best, candidate) => Math.min(best, fitRank(candidate.adapter.fit)), Infinity);
+        const boundIsLastResort = boundCandidate !== undefined && fitRank(boundCandidate.adapter.fit) >= 2;
+        const boundMain = boundCandidate !== undefined && (!boundIsLastResort || bestFit >= 2);
         const tierEligible = boundMain ? eligible : eligible.filter(candidate => fitRank(candidate.adapter.fit) === bestFit);
         if (!boundMain && tierEligible.length < eligible.length) {
           for (const candidate of eligible) if (fitRank(candidate.adapter.fit) > bestFit) skip(candidate.source.id, 'quality_tier_preferred');
@@ -631,16 +636,19 @@ export class StickyRouter {
           && this.availability.hasPending()) {
           observeRequestPhase('checking_routes'); await this.availability.changed(signal); continue;
         }
-        // When a cold or fallback draw gets its first ready candidate while a strictly
+        // When a cold/fallback draw or a last-resort pin is ready while a strictly
         // higher-ranked peer probe from the same batch is still in flight, wait a short
-        // bounded grace window so a fast lower-tier or lower-weight route cannot monopolize cold draws.
-        if (!boundMain && unknownCandidates.length && this.availability.hasPending()) {
-          const bestEligible = draw.reduce((best, cur) => compareRouteQuality(cur, best) < 0 ? cur : best);
+        // bounded grace window so a fast lower-tier or lower-weight route cannot monopolize draws
+        // and a last-resort pin yields to a recovering primary route.
+        if ((!boundMain || boundIsLastResort) && unknownCandidates.length && this.availability.hasPending()) {
+          const bestEligible = boundMain ? boundCandidate! : draw.reduce((best, cur) => compareRouteQuality(cur, best) < 0 ? cur : best);
           const betterPending = unknownCandidates.some(candidate =>
             this.availability.isPending(candidate.source.id)
             && (!open.length || !this.awaitingProbe(candidate.source.id))
-            && (fitRank(candidate.adapter.fit) < fitRank(bestEligible.adapter.fit) || !native || !bridgedTools(candidate.source))
-            && compareRouteQuality(candidate, bestEligible) < 0
+            && (boundMain
+              ? fitRank(candidate.adapter.fit) < fitRank(bestEligible.adapter.fit)
+              : (fitRank(candidate.adapter.fit) < fitRank(bestEligible.adapter.fit) || !native || !bridgedTools(candidate.source))
+                && compareRouteQuality(candidate, bestEligible) < 0)
           );
           if (betterPending) {
             const nowMs = Date.now();

@@ -71,6 +71,9 @@ function headerSessionId(c: Context): string | undefined {
   }
   return undefined;
 }
+function scratchCwd(seed: string): string {
+  return join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'grunt/scratch', createHash('sha256').update(seed).digest('hex').slice(0, 24));
+}
 // A saved conversation can hold a call whose arguments were never a JSON object: a reply cut off by its
 // output limit and stored by the client, or an empty or non-object value. The client already ran or
 // rejected that call, so only the unusable arguments are replaced, by "{}"; id, name and result stay.
@@ -273,8 +276,9 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
   const namedCwd = typeof body.cwd === 'string' ? body.cwd : (inferred?.[1] ?? inferred?.[2])?.trim();
   const rawTurns = api === 'responses' ? (typeof original.input === 'string' ? [{ role: 'user', content: original.input }] : array(original.input)) : array(original.messages);
   const userMessages = rawTurns.map(object).filter(m => (m.role === 'user' || (api === 'responses' && !m.role && !m.type))).map(m => typeof m.content === 'string' ? userText(m.content) : array(m.content).map(object).filter(b => b.type === 'text' || b.type === 'input_text').map(b => userText(String(b.text ?? ''))).filter(t => t.length > 0).join('\n')).filter(t => t.length > 0);
+  const sessionId = bodySessionId(original);
   const cwdSource = namedCwd !== undefined ? 'request' : fallback !== undefined ? 'fallback' : 'scratch';
-  const cwd = namedCwd ?? fallback ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'grunt/scratch', createHash('sha256').update(userMessages[0] ?? '').digest('hex').slice(0, 24));
+  const cwd = namedCwd ?? fallback ?? scratchCwd(sessionId ? `session:${sessionId}` : (userMessages[0] ?? ''));
   if (!isAbsolute(cwd)) throw new Error('Working directory must be an absolute path');
   const tokens = body.max_tokens ?? body.max_output_tokens ?? body.max_completion_tokens;
   const imageInput = !options.omitImages && messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'));
@@ -286,7 +290,6 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
     : api === 'messages' && choice.type === 'tool' ? choice.name : undefined;
   const namedFunction = typeof selectedName === 'string' && tools.some(tool => tool.type === 'function' && object(tool.function).name === selectedName);
   const expectedFunctionCall = namedFunction ? { name: selectedName } : anyFunction ? {} : undefined;
-  const sessionId = bodySessionId(original);
   return { model, messages, userMessages, tools, cwd, cwdSource, ...(sessionId ? { sessionId } : {}), ...(expectedFunctionCall ? { expectedFunctionCall } : {}), ...(responseNamespaces.size ? { responseNamespaces } : {}), stream: body.stream === true, ...(imageInput ? { imageInput: true } : {}), ...(typeof tokens === 'number' ? { maxTokens: tokens } : {}) };
 }
 function toolInput(arguments_: string): unknown {
@@ -376,14 +379,15 @@ const callerAgents = [['claude-code', /\bclaude-cli\b|\bclaude-code\b/i], ['code
 export function createLocalApp(sources: Sources, options: { cwd?: string; port?: number; log?: (cwd: string) => void; observation?: () => ObservationRuntime } = {}) {
   const app = new Hono<{ Variables: { streamFinished?: Promise<boolean> } }>();
   const startedAt = Date.now();
-  // Maps Responses API response IDs (resp_...) back to their root session or conversation anchor
-  // so multi-turn previous_response_id chains stay pinned to the same provider.
-  const responseSessions = new Map<string, { sessionId?: string; conversationAnchor?: string }>();
-  const rememberResponseSession = (respId: string, request: ModelRequest) => {
+  // Maps Responses API response IDs (resp_...) back to their root session, conversation anchor,
+  // and scratch directory so multi-turn previous_response_id chains stay pinned under daemon defaults.
+  const responseSessions = new Map<string, { sessionId?: string; conversationAnchor?: string; scratchCwd?: string }>();
+  const rememberResponseSession = (respId: string, request: ModelRequest & { cwdSource?: 'request' | 'fallback' | 'scratch' }) => {
     const anchor = request.conversationAnchor ?? taskTurns(request)[0];
     responseSessions.set(respId, {
       ...(request.sessionId ? { sessionId: request.sessionId } : {}),
-      ...(anchor ? { conversationAnchor: anchor } : {})
+      ...(anchor !== undefined ? { conversationAnchor: anchor } : {}),
+      ...(request.cwdSource === 'scratch' ? { scratchCwd: request.cwd } : {})
     });
     if (responseSessions.size > 1024) {
       const oldest = responseSessions.keys().next().value;
@@ -494,15 +498,18 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       observeRequestInput(request);
       if (c.req.header('x-grunt-context') === 'public') request.publicContext = true;
       const fromHeader = headerSessionId(c);
-      if (fromHeader) request.sessionId = fromHeader;
-      else if (previousResponseId && request.sessionId === previousResponseId) {
+      if (fromHeader) {
+        request.sessionId = fromHeader;
+        if (request.cwdSource === 'scratch') request.cwd = scratchCwd(`session:${fromHeader}`);
+      } else if (previousResponseId && request.sessionId === previousResponseId) {
         const linked = responseSessions.get(previousResponseId);
         if (linked) {
           if (linked.sessionId) request.sessionId = linked.sessionId;
-          else if (linked.conversationAnchor) {
+          else {
             delete request.sessionId;
-            request.conversationAnchor = linked.conversationAnchor;
+            request.conversationAnchor = linked.conversationAnchor ?? '';
           }
+          if (request.cwdSource === 'scratch' && linked.scratchCwd) request.cwd = linked.scratchCwd;
         }
       }
       const local = housekeeping(request);

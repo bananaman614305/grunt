@@ -9,7 +9,7 @@ import type { Adapter } from '../registry.js';
 import { createLocalApp, decode } from './api.js';
 import { configurePi, onPath } from './harnesses.js';
 import { SESSION_IDLE_TTL_MS, StickyRouter, fitRank } from './routing.js';
-import { SourceStatus } from './source-status.js';
+import { AVAILABILITY_NEGATIVE_MS, SourceStatus } from './source-status.js';
 import { SourceError, Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 import { serve } from '@hono/node-server';
@@ -23,6 +23,7 @@ afterEach(async () => {
   await Promise.all(routers.splice(0).map(router => router.close()));
   await Promise.all(pools.splice(0).map(pool => pool.close()));
   await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -93,6 +94,66 @@ it('falls back to last-resort (fit: poor) routes only when all primary routes ar
   const result = await router.complete(ask('all primary down'), AbortSignal.timeout(2000));
   expect(result.text).toBe('gemini');
   expect(primary.complete).toHaveBeenCalledOnce();
+  expect(lastResort.complete).toHaveBeenCalledOnce();
+});
+
+it('leaves a last-resort (fit: poor) pin as soon as a primary route recovers on a follow-up in the same session', async () => {
+  let now = 50_000;
+  const primary = makeSource('zro');
+  const lastResort = makeSource('gemini');
+  primary.complete.mockRejectedValueOnce(new SourceError('quota', 'zro quota exhausted', 60));
+  const skipped: Array<{ source: string; reason: string }> = [];
+  const router = new StickyRouter([primary, lastResort], {
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro'), adapterOf('gemini')] }),
+    random: () => 0,
+    now: () => now,
+    observe: (source, reason, isSkipped) => { if (isSkipped) skipped.push({ source, reason }); }
+  });
+  routers.push(router);
+
+  // Turn 1: primary hits quota cooldown -> session temporarily served by last-resort gemini.
+  const turn1 = await router.complete(ask('outage turn 1', { sessionId: 'recover-sess-1' }), AbortSignal.timeout(2000));
+  expect(turn1.text).toBe('gemini');
+
+  // Primary cooldown expires while session is still well within its 30-min idle TTL.
+  now += 61_000;
+  const turn2 = await router.complete(ask('follow up after recovery', { sessionId: 'recover-sess-1' }), AbortSignal.timeout(2000));
+  expect(turn2.text).toBe('zro');
+  expect(skipped.some(entry => entry.source === 'gemini' && entry.reason === 'quality_tier_preferred')).toBe(true);
+
+  // Turn 3 stays pinned on the recovered primary route.
+  const turn3 = await router.complete(ask('follow up 3', { sessionId: 'recover-sess-1' }), AbortSignal.timeout(2000));
+  expect(turn3.text).toBe('zro');
+  expect(lastResort.complete).toHaveBeenCalledOnce();
+});
+
+it('waits within the cold settle window for a probing primary route before honoring a last-resort pin', async () => {
+  let now = 100_000;
+  let primaryUp = false;
+  const primary = makeSource('zro', {
+    available: async () => {
+      if (!primaryUp) return false;
+      await new Promise(r => setTimeout(r, 50));
+      return true;
+    }
+  });
+  const lastResort = makeSource('gemini');
+  const router = new StickyRouter([primary, lastResort], {
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro'), adapterOf('gemini')] }),
+    random: () => 0,
+    now: () => now
+  });
+  routers.push(router);
+
+  // Turn 1: primary is unavailable -> session falls back to last-resort gemini.
+  const turn1 = await router.complete(ask('probe outage turn 1', { sessionId: 'recover-probe-1' }), AbortSignal.timeout(2000));
+  expect(turn1.text).toBe('gemini');
+
+  // Primary comes back online after negative availability cache expires, with an async probe (< COLD_PROBE_SETTLE_MS).
+  primaryUp = true;
+  now += AVAILABILITY_NEGATIVE_MS + 1;
+  const turn2 = await router.complete(ask('probe recovery turn 2', { sessionId: 'recover-probe-1' }), AbortSignal.timeout(3000));
+  expect(turn2.text).toBe('zro');
   expect(lastResort.complete).toHaveBeenCalledOnce();
 });
 
@@ -302,6 +363,89 @@ it('pins multi-turn sessions across Claude Code (/v1/messages), Codex (/v1/respo
   // Distinct generic conversation in the same cwd draws fresh (kilo).
   const genOther = await postTo('chat/completions', { messages: [{ role: 'user', content: 'generic conversation beta' }] });
   expect(genOther.headers.get('X-Grunt-Source')).toBe('kilo');
+});
+
+it('preserves scratch cwd and session pin under daemon defaults (no cwd option) for Responses chains and explicit session IDs', async () => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'grunt-daemon-defaults-'));
+  dirs.push(stateDir);
+  vi.stubEnv('XDG_STATE_HOME', stateDir);
+
+  let draw = 0;
+  const observedCwds: string[] = [];
+  const a = makeSource('zro', { complete: async req => { observedCwds.push(req.cwd); return { text: 'zro' }; } });
+  const b = makeSource('kilo', { complete: async req => { observedCwds.push(req.cwd); return { text: 'kilo' }; } });
+  const pool = new Sources([a, b], {
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    random: () => draw
+  });
+  pools.push(pool);
+  // Daemon defaults: no options.cwd and no cwd in requests.
+  const app = createLocalApp(pool);
+  const postTo = (path: string, body: Record<string, unknown>, headers: Record<string, string> = {}) =>
+    app.request(`http://127.0.0.1:8788/v1/${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ model: 'grunt', ...body })
+    });
+
+  // 1. Responses previous_response_id chain sending ONLY new input on follow-ups (no cwd, no session header).
+  draw = 0;
+  const resp1 = await postTo('responses', { input: 'daemon chain turn 1' });
+  expect(resp1.status).toBe(200);
+  expect(resp1.headers.get('X-Grunt-Source')).toBe('zro');
+  const resp1Body = await resp1.json() as { id: string };
+
+  draw = 0.99;
+  const resp2 = await postTo('responses', { input: 'daemon chain turn 2', previous_response_id: resp1Body.id });
+  expect(resp2.status).toBe(200);
+  expect(resp2.headers.get('X-Grunt-Source')).toBe('zro');
+  const resp2Body = await resp2.json() as { id: string };
+
+  const resp3 = await postTo('responses', { input: 'daemon chain turn 3', previous_response_id: resp2Body.id });
+  expect(resp3.status).toBe(200);
+  expect(resp3.headers.get('X-Grunt-Source')).toBe('zro');
+  expect(observedCwds).toHaveLength(3);
+  expect(observedCwds[1]).toBe(observedCwds[0]);
+  expect(observedCwds[2]).toBe(observedCwds[0]);
+
+  // 2. Explicit session ID header (X-Grunt-Session-Id) without cwd when Turn 2 sends only a new user message.
+  observedCwds.length = 0;
+  draw = 0;
+  const s1 = await postTo('chat/completions', { messages: [{ role: 'user', content: 'session alpha turn 1' }] }, { 'X-Grunt-Session-Id': 'daemon-sess-1' });
+  expect(s1.headers.get('X-Grunt-Source')).toBe('zro');
+  draw = 0.99;
+  const s2 = await postTo('chat/completions', { messages: [{ role: 'user', content: 'completely different turn 2' }] }, { 'X-Grunt-Session-Id': 'daemon-sess-1' });
+  expect(s2.headers.get('X-Grunt-Source')).toBe('zro');
+  expect(observedCwds).toHaveLength(2);
+  expect(observedCwds[1]).toBe(observedCwds[0]);
+
+  // Distinct session ID with the same opening message gets a distinct scratch cwd and fresh draw.
+  const sNew = await postTo('chat/completions', { messages: [{ role: 'user', content: 'session alpha turn 1' }] }, { 'X-Grunt-Session-Id': 'daemon-sess-2' });
+  expect(sNew.headers.get('X-Grunt-Source')).toBe('kilo');
+  expect(observedCwds[2]).not.toBe(observedCwds[0]);
+
+  // 3. Body session key (prompt_cache_key) without cwd when Turn 2 sends only a new input string.
+  observedCwds.length = 0;
+  draw = 0;
+  const p1 = await postTo('responses', { input: 'codex turn 1', prompt_cache_key: 'daemon-pk-1' });
+  expect(p1.headers.get('X-Grunt-Source')).toBe('zro');
+  draw = 0.99;
+  const p2 = await postTo('responses', { input: 'codex turn 2 only', prompt_cache_key: 'daemon-pk-1' });
+  expect(p2.headers.get('X-Grunt-Source')).toBe('zro');
+  expect(observedCwds).toHaveLength(2);
+  expect(observedCwds[1]).toBe(observedCwds[0]);
+
+  // 4. Responses chain where Turn 1 used X-Grunt-Session-Id and Turn 2 omits the header, sending only previous_response_id.
+  observedCwds.length = 0;
+  draw = 0;
+  const h1 = await postTo('responses', { input: 'header chain start' }, { 'X-Grunt-Session-Id': 'daemon-hdr-chain' });
+  expect(h1.headers.get('X-Grunt-Source')).toBe('zro');
+  const h1Body = await h1.json() as { id: string };
+  draw = 0.99;
+  const h2 = await postTo('responses', { input: 'header chain follow up', previous_response_id: h1Body.id });
+  expect(h2.headers.get('X-Grunt-Source')).toBe('zro');
+  expect(observedCwds).toHaveLength(2);
+  expect(observedCwds[1]).toBe(observedCwds[0]);
 });
 
 it('pins multi-turn HTTP conversations by X-Grunt-Session-Id and native headers, isolates concurrent sessions, and expires idle sessions', async () => {

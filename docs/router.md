@@ -132,13 +132,20 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
      plus working directory) rather than hashing every user message, so even
      generic clients that send no session ID stay pinned across follow-up turns
      while preserving isolation between distinct conversations in the same `cwd`.
-3. **Switch only on failure, expiry, or a new session.**
-   Once a session is pinned to a healthy provider, it stays pinned across turns
-   without mid-session speed-chasing or performance switches. It switches
-   providers **only** when:
+     When no `cwd` is supplied (daemon default), the scratch working directory
+     is derived from the session ID (or preserved across Responses
+     `previous_response_id` chains) so follow-ups keep both their scratch path
+     and provider pin.
+3. **Switch only on failure, primary recovery from last-resort, expiry, or a new session.**
+   Once a session is pinned to a healthy primary provider, it stays pinned
+   across turns without mid-session speed-chasing or performance switches. It
+   switches providers **only** when:
    - the pinned provider fails, hits quota, becomes unavailable/retired, or
      cannot satisfy the turn's required capability (function tools or image
      input) before stream commit;
+   - the session was temporarily served by a last-resort (`fit: "poor"`) route
+     during an outage and a primary-quality route becomes eligible (or probes
+     ready within `COLD_PROBE_SETTLE_MS`);
    - the session sits idle past `SESSION_IDLE_TTL_MS` (30 minutes), expiring
      the stale binding so the next request draws fresh; or
    - a new session ID starts.
