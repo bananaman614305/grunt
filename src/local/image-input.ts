@@ -35,7 +35,7 @@ export function textOnlyImageHistory(request: ModelRequest): ModelRequest | unde
     const content = message.content.map(part => {
       if (part.type === 'text') return part.text;
       const label = labels.get(part);
-      if (fresh) return label ? `[image: ${label}, not viewable by this model]` : '[image, not viewable by this model]';
+      if (fresh) return `[${label ? `image ${label}` : 'an image'} was not shown to you. Do not guess its contents; use the look tool if available, or say you cannot see it.]`;
       return label ? `[image omitted: ${label}]` : '[image omitted]';
     }).join('\n');
     textMessages[index] = { ...message, content };

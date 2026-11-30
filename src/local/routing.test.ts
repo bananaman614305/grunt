@@ -311,7 +311,7 @@ it('substitutes fresh user images on text-only routes while keeping pixels for v
   expect(textFallback.status).toBe(200);
   expect(a.complete).toHaveBeenCalledTimes(2);
   expect(vi.mocked(a.complete).mock.calls[1]![0].imageInput).toBeUndefined();
-  expect(vi.mocked(a.complete).mock.calls[1]![0].messages).toEqual([{ role: 'user', content: 'describe\n[image, not viewable by this model]' }]);
+  expect(vi.mocked(a.complete).mock.calls[1]![0].messages).toEqual([{ role: 'user', content: 'describe\n[an image was not shown to you. Do not guess its contents; use the look tool if available, or say you cannot see it.]' }]);
 
   // Selecting an image-capable route (kilo) still delivers the original image pixels.
   const vision = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...imagePayload, model: 'kilo' }) });
@@ -333,7 +333,7 @@ it('substitutes fresh user images on text-only routes while keeping pixels for v
     const userOk = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
     expect(userOk.status).toBe(200);
     expect(vi.mocked(textOnly.complete).mock.calls[0]![0].imageInput).toBeUndefined();
-    expect(vi.mocked(textOnly.complete).mock.calls[0]![0].messages).toEqual([{ role: 'user', content: 'describe\n[image, not viewable by this model]' }]);
+    expect(vi.mocked(textOnly.complete).mock.calls[0]![0].messages).toEqual([{ role: 'user', content: 'describe\n[an image was not shown to you. Do not guess its contents; use the look tool if available, or say you cannot see it.]' }]);
 
     const blocked = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(systemImagePayload) });
     expect(blocked.status).toBe(400);
@@ -592,7 +592,7 @@ it.each(['quota', 'upstream'] as const)('never forwards raw image pixels to an u
     await expect(pool.complete(userImageRequest, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'legacy done' });
     expect(legacy.complete).toHaveBeenCalledOnce();
     expect(vi.mocked(legacy.complete).mock.calls[0]![0].imageInput).toBeUndefined();
-    expect(vi.mocked(legacy.complete).mock.calls[0]![0].messages).toEqual([{ role: 'user', content: 'describe\n[image, not viewable by this model]' }]);
+    expect(vi.mocked(legacy.complete).mock.calls[0]![0].messages).toEqual([{ role: 'user', content: 'describe\n[an image was not shown to you. Do not guess its contents; use the look tool if available, or say you cannot see it.]' }]);
   } finally { await pool.close(); }
 });
 
