@@ -47,8 +47,21 @@ const PI_MIN_WORKING_CONTEXT_TOKENS = 65536;
 // The native output limit of Zro's DeepSeek model. Pi uses 16384 if omitted.
 const PI_MAX_OUTPUT_TOKENS = 65536;
 const PI_MODEL_INPUT = ['text', 'image'] as const;
+export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openrouter' } as const;
+export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
+export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning.
+export default function gruntSessionExtension(pi) {
+  pi.on('before_provider_headers', (event, ctx) => {
+    if (ctx.model?.provider !== 'grunt') return;
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    if (typeof sessionId === 'string' && sessionId.trim()) {
+      event.headers['X-Grunt-Session-Id'] = sessionId.trim();
+    }
+  });
+}
+`;
 const piProvider = (port: number, contextWindow = PI_WORKING_CONTEXT_TOKENS) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
-  models: [{ id: 'grunt', name: 'grunt', reasoning: false, input: [...PI_MODEL_INPUT], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS }] });
+  models: [{ id: 'grunt', name: 'grunt', reasoning: false, input: [...PI_MODEL_INPUT], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: { ...PI_MODEL_COMPAT } }] });
 interface PiContextOptions { workingContextTokens?: number; fromContextWindows?: readonly number[] }
 interface PiConfigureOptions extends PiContextOptions { env?: NodeJS.ProcessEnv }
 const piFailure = (reason: string) => new SetupRefusal(reason, `Cannot safely update Pi models config: ${reason}. Repair it before retrying setup`);
@@ -147,6 +160,48 @@ function managedPiModelInput(input: unknown) {
 function hasCurrentPiModelInput(input: unknown) {
   return Array.isArray(input) && input.length === 2 && input[0] === 'text' && input[1] === 'image';
 }
+function hasCurrentPiCompat(compat: unknown) {
+  return Boolean(compat && typeof compat === 'object' && !Array.isArray(compat) && 'sendSessionAffinityHeaders' in compat);
+}
+function mergeManagedPiCompat(compat: unknown): Record<string, unknown> {
+  const existing = compat && typeof compat === 'object' && !Array.isArray(compat) ? compat as Record<string, unknown> : {};
+  return { ...PI_MODEL_COMPAT, ...existing };
+}
+async function readPiSessionExtension(directory: string) {
+  const extensionsDir = join(directory, 'extensions'), path = join(extensionsDir, PI_SESSION_EXTENSION_FILE);
+  if (!await piDirectory(extensionsDir, false)) return { extensionsDir, path, text: undefined as string | undefined };
+  let file;
+  try {
+    if ((await lstat(path)).isSymbolicLink()) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is a symbolic link`);
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await file.stat();
+    if (!info.isFile()) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is not a file`);
+    if (process.getuid && info.uid !== process.getuid()) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is owned by another user`);
+    if (!privatePiMode(info.mode)) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is writable by every user`);
+    if (info.size > 64 * 1024) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is larger than 64 KiB`);
+    return { extensionsDir, path, text: await file.readFile('utf8') };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { extensionsDir, path, text: undefined as string | undefined };
+    if (error instanceof SetupRefusal) throw error;
+    throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is unreadable`);
+  } finally { await file?.close(); }
+}
+async function writePiSessionExtension(directory: string): Promise<Change> {
+  const current = await readPiSessionExtension(directory);
+  if (current.text === PI_SESSION_EXTENSION_SOURCE) return { changed: false };
+  // Never overwrite a custom user-authored extension file with the same name.
+  if (current.text !== undefined && !current.text.startsWith('// Managed by Grunt:')) return { changed: false };
+  await piDirectory(current.extensionsDir, true);
+  const suffix = `${process.pid}-${randomInt(100000, 1000000)}`;
+  const temporary = `${current.path}.${suffix}.tmp`;
+  try {
+    await writeFile(temporary, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600, flag: 'wx' });
+    const latest = await readPiSessionExtension(directory);
+    if (latest.text !== current.text) throw new SetupRefusal('Pi session extension changed during setup', 'Pi session extension changed during setup; retry without overwriting it');
+    await rename(temporary, current.path);
+    return { changed: true, backup: undefined };
+  } finally { await rm(temporary, { force: true }); }
+}
 function managedPiModel(model: Record<string, unknown>) {
   const cost = model.cost && typeof model.cost === 'object' && !Array.isArray(model.cost) ? model.cost as Record<string, unknown> : {};
   return model.id === 'grunt' && model.name === 'grunt' && model.reasoning === false && (model.maxTokens === 4096 || model.maxTokens === PI_MAX_OUTPUT_TOKENS)
@@ -172,13 +227,15 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
   const merged = models.map(model => {
     if (model.id !== 'grunt') return model;
     const managed = managedPiModel(model);
-    return { ...model, ...(managed ? { input: [...PI_MODEL_INPUT], maxTokens: PI_MAX_OUTPUT_TOKENS } : {}),
+    return { ...model, ...(managed ? { input: [...PI_MODEL_INPUT], maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(model.compat) } : {}),
       ...(explicit || managed && model.contextWindow === 65536 ? { contextWindow } : {}) };
   });
   if (!primary.length) merged.push(generated.models[0]!);
-  return writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...generated, models: merged } } });
+  const configChange = await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...generated, models: merged } } });
+  const extensionChange = await writePiSessionExtension(current.directory);
+  return combine(configChange, extensionChange);
 }
-/** Update the output budget, input modalities, and legacy context of an existing managed profile on this daemon's endpoint. */
+/** Update the output budget, input modalities, session pinning hooks, and legacy context of an existing managed profile on this daemon's endpoint. */
 export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.ProcessEnv = process.env, options: PiContextOptions = {}): Promise<Change & { contextChanged?: boolean }> {
   const target = piContext(env, options.workingContextTokens), current = await readPiConfig(env);
   if (current.text === undefined) return { changed: false };
@@ -189,10 +246,14 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
   const model = primary[0]!, from = options.fromContextWindows ?? [65536];
   if (!managedPiModel(model)) return { changed: false };
   const contextWindow = typeof model.contextWindow === 'number' && from.includes(model.contextWindow) ? target : model.contextWindow;
-  if (model.maxTokens === PI_MAX_OUTPUT_TOKENS && model.contextWindow === contextWindow && hasCurrentPiModelInput(model.input)) return { changed: false };
-  const change = await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...selected,
-    models: models.map(item => item === model ? { ...item, input: [...PI_MODEL_INPUT], contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS } : item) } } });
-  return { ...change, contextChanged: contextWindow !== model.contextWindow };
+  const configNeedsUpdate = model.maxTokens !== PI_MAX_OUTPUT_TOKENS || model.contextWindow !== contextWindow || !hasCurrentPiModelInput(model.input) || !hasCurrentPiCompat(model.compat);
+  const configChange: Change = configNeedsUpdate
+    ? await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...selected,
+      models: models.map(item => item === model ? { ...item, input: [...PI_MODEL_INPUT], contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(item.compat) } : item) } } })
+    : { changed: false };
+  const extensionChange = await writePiSessionExtension(current.directory);
+  const combined = combine(configChange, extensionChange);
+  return combined.changed ? { ...combined, contextChanged: contextWindow !== model.contextWindow } : { changed: false };
 }
 // Codex layers $CODEX_HOME/<name>.config.toml over config.toml for `codex --profile <name>`,
 // so grunt gets its own file and the user's config.toml is never edited. Native subagents

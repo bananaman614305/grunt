@@ -239,7 +239,7 @@ export interface Adapter {
   signup?: string;
   model?: string;
   models?: string[];
-  // Set by the daily provider scout (docs/router.md). Missing means possible/active.
+  // Registry-level capability/quality tier (docs/router.md): 'great' > 'possible' (default) > 'poor' (last-resort).
   fit?: 'great' | 'possible' | 'poor';
   status?: 'active' | 'expiring' | 'inactive';
   expires?: string;
@@ -302,6 +302,13 @@ export const KINDS = ['agent', 'model'] as const;
 export const TIERS = ['stable', 'experimental'] as const;
 export const MODALITIES = ['text', 'image'] as const;
 export const FITS = ['great', 'possible', 'poor'] as const;
+export type AdapterFit = typeof FITS[number];
+export function adapterFit(adapter: Pick<Adapter, 'fit'>): AdapterFit {
+  return adapter.fit ?? 'possible';
+}
+export function isLastResortAdapter(adapter: Pick<Adapter, 'fit'>): boolean {
+  return adapter.fit === 'poor';
+}
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
 export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'fit', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
 export const DECLARATIVE_FIELDS = [

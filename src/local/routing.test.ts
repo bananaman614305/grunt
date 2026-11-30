@@ -131,13 +131,14 @@ it('moves a task bound to a native-tool agent once Pi attaches tools', async () 
   expect(vi.mocked(fallback.complete).mock.calls[0][0].handoffPrompt).toContain('Finish the task');
 });
 afterEach(() => vi.restoreAllMocks());
-it('sticky within task, tool results and retries; draws again for the next user turn', async () => {
+it('sticky across tool results, retries and follow-up turns in the same conversation; draws again for a new conversation', async () => {
   const random = vi.fn().mockReturnValueOnce(0).mockReturnValue(0.99);
   const { a, b, sources } = routed(random);
   await sources.complete(request, AbortSignal.timeout(1000));
   await sources.complete({ ...request, messages: [...request.messages, { role: 'tool', content: 'result' }] }, AbortSignal.timeout(1000));
-  expect(a.complete).toHaveBeenCalledTimes(2); expect(b.complete).not.toHaveBeenCalled(); expect(random).toHaveBeenCalledOnce();
-  await sources.complete({ ...request, messages: [...request.messages, { role: 'user', content: 'Next task' }] }, AbortSignal.timeout(1000));
+  await sources.complete({ ...request, messages: [...request.messages, { role: 'user', content: 'Follow up in same conversation' }] }, AbortSignal.timeout(1000));
+  expect(a.complete).toHaveBeenCalledTimes(3); expect(b.complete).not.toHaveBeenCalled(); expect(random).toHaveBeenCalledOnce();
+  await sources.complete({ ...request, messages: [{ role: 'user', content: 'Brand new conversation' }] }, AbortSignal.timeout(1000));
   expect(b.complete).toHaveBeenCalledOnce();
 });
 it.each([[0.49, 'opencode'], [0.5, 'kilo']] as const)('renormalizes equal launch weights at draw %s', async (draw, id) => {
@@ -425,11 +426,13 @@ it.each([['codex', codexNote], ['claude', claudeNote]])('keeps the task and sour
   expect(a.complete).toHaveBeenCalledTimes(3); expect(b.complete).not.toHaveBeenCalled(); expect(random).toHaveBeenCalledOnce();
   // The model still sees the notification.
   expect(vi.mocked(a.complete).mock.calls[1][0].messages.at(-1)!.content).toBe(note);
-  // A real new user turn still starts a new task and draws again.
-  await sources.complete({ ...withNote, messages: [...withNote.messages, { role: 'user', content: 'Next task' }] }, AbortSignal.timeout(1000));
+  // A follow-up user turn in the same conversation stays pinned; a brand-new conversation draws again.
+  await sources.complete({ ...withNote, messages: [...withNote.messages, { role: 'user', content: 'Follow up' }] }, AbortSignal.timeout(1000));
+  expect(a.complete).toHaveBeenCalledTimes(4); expect(b.complete).not.toHaveBeenCalled();
+  await sources.complete({ ...request, messages: [{ role: 'user', content: 'Next task' }] }, AbortSignal.timeout(1000));
   expect(b.complete).toHaveBeenCalledOnce();
 });
-it('keeps real user text mixed with a notification as a new turn', async () => {
+it('keeps real user text mixed with a notification as a separate taskTurn while anchoring the conversation to its first turn', async () => {
   const { taskTurns } = await import('./harness.js');
   const base = { ...request, messages: [] as ModelRequest['messages'] };
   expect(taskTurns({ ...base, userMessages: ['Orchestrate', `${codexNote}\n`, `${claudeNote}\nNow also fix the tests`, `<system-reminder>x</system-reminder>\n${codexNote}`] }))
@@ -438,7 +441,9 @@ it('keeps real user text mixed with a notification as a new turn', async () => {
   const { a, b, sources } = routed(vi.fn().mockReturnValueOnce(0).mockReturnValue(0.99));
   await sources.complete({ ...request, userMessages: ['Orchestrate'] }, AbortSignal.timeout(1000));
   await sources.complete({ ...request, userMessages: ['Orchestrate', `${claudeNote}\nNow also fix the tests`] }, AbortSignal.timeout(1000));
-  expect(a.complete).toHaveBeenCalledOnce(); expect(b.complete).toHaveBeenCalledOnce();
+  expect(a.complete).toHaveBeenCalledTimes(2); expect(b.complete).not.toHaveBeenCalled();
+  await sources.complete({ ...request, userMessages: [`${claudeNote}\nNew independent conversation`] }, AbortSignal.timeout(1000));
+  expect(b.complete).toHaveBeenCalledOnce();
 });
 // A client's unsupported tool type is a request problem, never source quota.
 it.each([false, true])('rejects an unsupported tool type with 400 and records no source failure (sticky=%s)', async sticky => {
@@ -627,11 +632,11 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
     complete: vi.fn(async () => ({ text: `${id} done` }))
   });
   const first = asyncToolSource('tokenharbor');
-  const second = asyncToolSource('cloudflare');
+  const second = asyncToolSource('runcrate');
   const third = asyncToolSource('kilo');
   const threeRouteRegistry = {
     ...bundledRegistry,
-    adapters: ['tokenharbor', 'cloudflare', 'kilo'].map(id => ({
+    adapters: ['tokenharbor', 'runcrate', 'kilo'].map(id => ({
       ...bundledRegistry.adapters.find(adapter => adapter.id === id)!,
       weight: 1
     }))
@@ -644,7 +649,7 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
     // Warm up the first route so Attempt 1 starts with cached availability.
     await expect(router.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'tokenharbor done' });
 
-    // Attempt 1 times out past AVAILABILITY_POSITIVE_MS; Failover 1 initializes coldProbeEnds and picks cloudflare.
+    // Attempt 1 times out past AVAILABILITY_POSITIVE_MS; Failover 1 initializes coldProbeEnds and picks runcrate.
     vi.mocked(first.complete).mockImplementationOnce(async () => {
       now += AVAILABILITY_POSITIVE_MS + COLD_POOL_PROBE_BUDGET_MS + 10_000;
       throw replayTimeout('First-output deadline elapsed', true);

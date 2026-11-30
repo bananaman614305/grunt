@@ -116,7 +116,7 @@ it('falls through from a registered Kenari quota error to another free source', 
   const fallback = { id: 'kilo', supportsFunctionTools: true,
     available: async () => true, complete: vi.fn(async () => ({ text: 'fallback reply' })) };
   const registry = { ...bundledRegistry, adapters: ['kenari', 'kilo'].map(id => ({
-    ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, tier: 'stable' as const, weight: 0.5
+    ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, tier: 'stable' as const, fit: 'possible' as const, weight: 0.5
   })) };
   const sources = new Sources([source(fetcher), fallback], { registry: () => registry, random: () => 0 });
   try {

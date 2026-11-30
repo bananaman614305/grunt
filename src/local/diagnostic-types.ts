@@ -10,7 +10,7 @@ export const diagnosticStages = ['task', 'queue', 'setup', 'tool', 'verification
 export const diagnosticWorkDispositions = ['fresh', 'reused', 'deduplicated'] as const;
 export const diagnosticKinds = ['user', 'setup', 'maintenance', 'diagnostic'] as const;
 export const diagnosticReasons = ['not_listed', 'disabled', 'retired', 'trial_in_progress', 'pending_setup', 'cooldown', 'tools_unsupported',
-  'input_unsupported', 'context_not_approved', 'unavailable', 'already_attempted', 'request_refused', 'native_tools_preferred',
+  'input_unsupported', 'context_not_approved', 'unavailable', 'already_attempted', 'request_refused', 'quality_tier_preferred', 'native_tools_preferred',
   'idle_route_preferred', 'weighted_draw', 'sticky_binding', 'sticky', 'weighted', 'explicit', 'fallback', 'local'] as const;
 export const diagnosticErrors = ['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'] as const;
 export const diagnosticEndpoints = ['chat.completions', 'models', 'account', 'local.opencode', 'cli'] as const;

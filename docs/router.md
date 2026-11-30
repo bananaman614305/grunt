@@ -90,59 +90,125 @@ enables acquisition.
   defers the failed signup, switching drivers before subsequent signups and the
   deferred retry pass.
 
-## 2. Score, back-off, retirement
+## 2. Switching model, score, back-off, retirement
+
+### Four-rule switching model
+
+Grunt uses one simple, failure-only switching model for automatic (`model: "grunt"`) routing:
+
+1. **Quality tier first (`fit: "great" > "possible" > "poor"`).**
+   Capability tier is declared on each adapter in `registry/adapters.json` via
+   `fit` (missing `fit` defaults to `possible`). On every fresh draw or
+   failover, the router restricts the draw strictly to the highest eligible
+   quality tier. Weak/tiny routes classified `fit: "poor"` (such as
+   `gemini-3.5-flash-lite`, `cloudflare` `gemma-4-26b`, `kenari` and
+   `aperture-ai` `ernie-5.5-flash`, `anyapi` `nemotron-3.5-lightning`) are
+   quarantined as a strict last-resort tier: they never enter the draw while
+   any primary-quality route is eligible or probing within `COLD_PROBE_SETTLE_MS`
+   (350 ms), and they only answer when all primary routes are down,
+   quota-exhausted or unavailable. Observed latency and speed metrics only
+   weight routes **within the same quality tier** and can never promote a lower
+   tier over a higher tier.
+2. **Pin each session to one provider.**
+   Conversations across all three local API surfaces (`/v1/chat/completions`,
+   `/v1/messages`, `/v1/responses`) are keyed by an explicit session ID when
+   provided:
+   - Explicit headers (highest precedence): `X-Grunt-Session-Id`,
+     `x-claude-code-session-id` (Claude Code), `x-opencode-session-id` /
+     `x-opencode-session` (OpenCode), `x-session-id`, `session-id` /
+     `session_id` / `thread-id` (Codex), and `x-session-affinity`.
+   - Native body session/cache keys: `session_id`, `prompt_cache_key` (Codex /
+     OpenAI Responses & Chat Completions), `conversation` (string or `{ id }`),
+     `metadata.session_id`, Claude Code's `metadata.user_id` session ID (JSON
+     `session_id` or `_session_<id>` suffix), `client_metadata.session_id`
+     (Codex), and Responses API `previous_response_id` chains.
+   - `usegrunt setup` wires Pi's literal session ID into both
+     `X-Grunt-Session-Id` (via `$PI_CODING_AGENT_DIR/extensions/grunt-session.js`)
+     and `x-session-id` (via `models.json` `compat.sendSessionAffinityHeaders`).
+     Claude Code, Codex, and OpenCode emit their native session headers/fields
+     out of the box with no extra setup wiring required.
+   - Clean fallback when no explicit session key is present: Grunt anchors the
+     binding to `[cwd, firstUserTurn]` (the conversation's opening user turn
+     plus working directory) rather than hashing every user message, so even
+     generic clients that send no session ID stay pinned across follow-up turns
+     while preserving isolation between distinct conversations in the same `cwd`.
+3. **Switch only on failure, expiry, or a new session.**
+   Once a session is pinned to a healthy provider, it stays pinned across turns
+   without mid-session speed-chasing or performance switches. It switches
+   providers **only** when:
+   - the pinned provider fails, hits quota, becomes unavailable/retired, or
+     cannot satisfy the turn's required capability (function tools or image
+     input) before stream commit;
+   - the session sits idle past `SESSION_IDLE_TTL_MS` (30 minutes), expiring
+     the stale binding so the next request draws fresh; or
+   - a new session ID starts.
+4. **Fail over cleanly within tier order.**
+   When a pinned provider fails before stream commit (replay-safe error), Grunt
+   benches that provider according to its cooldown rules and draws the next
+   eligible idle route in strict quality-tier order (`great`, then `possible`,
+   then `poor` last-resort; native function-tool routes before JSON-bridged
+   routes within the tier), carrying a working-tree/output handoff when needed.
+
+### Details
 
 - **Score.** Each success or failure updates the route's reliability, latency
   and failure cost in `SourceStatus`, and this persists in routing history.
-  The weighted draw uses `registry weight × routingWeight`: the static adapter
-  weight from the git registry times the route's local observations. The
-  daemon reads no remote score.
+  Within the winning quality tier, the weighted draw uses
+  `registry weight × routingWeight`: the static adapter weight from the git
+  registry times the route's local observations. The daemon reads no remote
+  score, and speed never overrides quality tier.
 - **Idle first.** A first draw and a fallback (the bound source failed or is
-  benched) prefer routes with no active request and use a busy route only when
-  no idle one is eligible. Both wait for pending admission checks of sources that
-  would join the draw (each check bounded at five seconds) before sharing a busy
-  route; a first draw waits at most `FIRST_DRAW_IDLE_WAIT_MS` (3 s) in total, and
-  a pending check of a bridged source does not hold a tools request. A healthy
-  bound task keeps its route even when it is busy and never waits. Admission
-  checks are cached for 30 s and start only while a request is routed, at most
-  four at a time, most promising first (answered positively most recently, then
-  never checked, then last denied), so parallel subagents that start on a cold
-  or half-expired cache still spread. A draw claims its route in the same
-  tick, before any await (the fallback handoff runs git status and diff) and
-  until the attempt ends, so tasks starting together spread over distinct idle
-  routes; with fewer idle routes than tasks the rest share as before. The claim
-  is released when the attempt succeeds, fails or is cancelled, or the selection
-  is dropped.
-- **Stalled inference.** An automatic inference request that stays silent for
-  eight seconds may race one idle backup with fresh positive availability in
-  the same tool draw tier. Both routes retain their dispatch and consent
-  guards. The first valid stream text or completion binds the task. Grunt
-  cancels the other attempt without counting a failure. Named sources and
-  agents that may perform local work keep a single attempt.
+  benched) prefer routes with no active request within the winning quality tier
+  and use a busy route only when no idle route in that tier is eligible. Both
+  wait for pending admission checks of sources that would join the draw (each
+  check bounded at five seconds) before sharing a busy route; a first draw
+  waits at most `FIRST_DRAW_IDLE_WAIT_MS` (3 s) in total, and a pending check
+  of a lower-tier or bridged source does not hold a higher-tier or native-tools
+  request. A healthy bound session keeps its route even when it is busy and
+  never waits. Admission checks are cached for 30 s and start only while a
+  request is routed, at most four at a time, ordered by quality tier first
+  (`great`, `possible`, then `poor`) and most promising first within each tier
+  (answered positively most recently, then never checked, then last denied),
+  so parallel subagents that start on a cold or half-expired cache still spread.
+  A draw claims its route in the same tick, before any await (the fallback
+  handoff runs git status and diff) and until the attempt ends, so tasks
+  starting together spread over distinct idle routes; with fewer idle routes
+  than tasks the rest share as before. The claim is released when the attempt
+  succeeds, fails or is cancelled, or the selection is dropped.
+- **Stalled inference.** An unbound automatic inference request (first draw or
+  failover) that stays silent for `HEDGE_AFTER_MS` (20 seconds) may race one
+  idle backup with fresh positive availability in the same or higher quality
+  tier and the same tool draw tier. Both routes retain their dispatch and
+  consent guards. The first valid stream text or completion binds the session.
+  Grunt cancels the other attempt without counting a failure. Named sources,
+  already-pinned continuations, and agents that may perform local work keep a
+  single attempt.
 - **Native tool sources first.** For a request with function tools that names no
-  source, a first draw and a fallback pick among the eligible sources that call
-  tools through the provider's own interface before any JSON-bridged source
-  (`mistral-vibe`, `perch`, `pollinations`; a source marks itself with
-  `jsonToolBridge`). The bridged model is only told in prose to answer with a tool
-  envelope, and one declined to use the Agent tool, so it serves tool work only
-  when no native source is eligible: all are benched, limited, unavailable or
-  already tried by this call. A bridged-only pool works as before. When a bridged
-  source is ready but a native tool source's admission check is still running,
-  the draw waits for that check (bounded like any admission check). Only the draw
-  set narrows, in the tier order idle native, busy native, then bridged. Weights,
-  scores, consent, quota and cooldown are unchanged, and the weighted draw inside the
-  chosen set is the same. The 0.10.5 and 0.10.6 spreading holds: parallel subagents
-  each claim a distinct idle native source. With more subagents than idle native
-  sources the rest share busy native sources (as the idle-first rule already shared
-  busy routes) and do not move to an idle bridged one; a native source that is
-  limited by that load returns 429, is benched and the fallback reaches the next
-  native source, then a bridged one. A task already bound to a bridged source keeps
-  it while it answers: it is mid-session, a switch costs a handoff for no
-  observed failure, and the bridged route has already returned valid envelopes for
-  that task. It leaves only when it fails (or by the usual performance switch).
-  Text-only requests, explicit source selection and routes with no tool support
-  are unaffected. The switch is the `NATIVE_TOOL_SOURCES_FIRST` constant in
-  `src/local/routing.ts`.
+  source, a first draw and a fallback pick among the eligible sources in the
+  winning quality tier that call tools through the provider's own interface
+  before any JSON-bridged source (`mistral-vibe`, `perch`, `pollinations`; a
+  source marks itself with `jsonToolBridge`). The bridged model is only told in
+  prose to answer with a tool envelope, and one declined to use the Agent tool,
+  so it serves tool work only when no native source in that quality tier is
+  eligible: all are benched, limited, unavailable or already tried by this
+  call. A bridged-only pool works as before. When a bridged source is ready but
+  a native tool source of equal or better quality tier is still being checked,
+  the draw waits for that check (bounded like any admission check). Only the
+  draw set narrows, in the order quality tier (`great`, `possible`, `poor`),
+  then idle native, busy native, then bridged. Weights, scores, consent, quota
+  and cooldown are unchanged, and the weighted draw inside the chosen set is
+  the same. The 0.10.5 and 0.10.6 spreading holds: parallel subagents each
+  claim a distinct idle native source. With more subagents than idle native
+  sources the rest share busy native sources (as the idle-first rule already
+  shared busy routes) and do not move to an idle bridged one; a native source
+  that is limited by that load returns 429, is benched and the fallback reaches
+  the next native source, then a bridged one. A session already bound to a
+  bridged source keeps it while it answers: it is mid-session, a switch costs a
+  handoff for no observed failure, and the bridged route has already returned
+  valid envelopes for that session. It leaves only on failure, quota,
+  unavailability, idle expiry, or a new session ID. Text-only requests,
+  explicit source selection and routes with no tool support are unaffected. The
+  switch is the `NATIVE_TOOL_SOURCES_FIRST` constant in `src/local/routing.ts`.
 - **Images.** A request with an image in the newest user message or a tool
   result that the assistant has yet to act on requires an adapter that supports
   image input. If none can handle the request's tools and modality, the router
@@ -220,7 +286,7 @@ enables acquisition.
 
 | Scout column | Registry field | Effect in the daemon |
 |---|---|---|
-| Fit Great / Possible / Poor | `fit: "great" \| "possible" \| "poor"` | Great and Possible are opened, in that order. Poor routes are never opened, but still route if already open. A missing `fit` counts as Possible. |
+| Fit Great / Possible / Poor | `fit: "great" \| "possible" \| "poor"` | Great and Possible are opened, in that order, and form the primary routing tiers (`great` strictly ahead of `possible`). Poor routes are never opened and stay quarantined as a strict last-resort routing tier, used only when no primary route is eligible. A missing `fit` counts as Possible. |
 | Status Active / Expiring soon / Inactive | `status: "active" \| "expiring" \| "inactive"` | Expiring and Inactive retire the route and are never opened. A missing `status` counts as Active. |
 | Expiry date | `expires: "YYYY-MM-DD"` | After that UTC day, the route counts as Inactive. |
 

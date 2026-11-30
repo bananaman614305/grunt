@@ -111,6 +111,10 @@ export interface ModelRequest {
   maxTokens?: number;
   imageInput?: boolean;
   handoffPrompt?: string;
+  // Optional caller/harness session identifier for cross-turn route pinning.
+  sessionId?: string;
+  // Optional fallback anchor (first user turn from an earlier Responses API turn via previous_response_id).
+  conversationAnchor?: string;
   // The local client reviewed the entire request for public-only providers.
   publicContext?: true;
 }

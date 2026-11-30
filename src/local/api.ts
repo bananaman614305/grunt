@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { housekeeping, userText } from './harness.js';
+import { housekeeping, taskTurns, userText } from './harness.js';
 import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
 import { currentStreamReplyId } from './attempt-context.js';
 import type { Sources } from './source.js';
@@ -19,6 +19,58 @@ import { rememberImageLabel } from './image-input.js';
 type Obj = Record<string, unknown>;
 const object = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
 const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
+const SESSION_ID_MAX = 256;
+const SESSION_ID_CONTROL = /[\u0000-\u001f\u007f]/;
+const SESSION_HEADERS = [
+  'x-grunt-session-id',
+  'x-claude-code-session-id',
+  'x-opencode-session-id',
+  'x-opencode-session',
+  'x-session-id',
+  'session-id',
+  'session_id',
+  'x-session-affinity',
+  'thread-id'
+] as const;
+function cleanSessionId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > SESSION_ID_MAX || SESSION_ID_CONTROL.test(trimmed)) return undefined;
+  return trimmed;
+}
+function claudeMetadataSessionId(userId: unknown): string | undefined {
+  if (typeof userId !== 'string') return undefined;
+  const trimmed = userId.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('{')) {
+    try { return cleanSessionId(object(JSON.parse(trimmed)).session_id); }
+    catch { return undefined; }
+  }
+  const match = /_session_([^\s]+)$/.exec(trimmed);
+  return match ? cleanSessionId(match[1]) : undefined;
+}
+function conversationSessionId(value: unknown): string | undefined {
+  if (typeof value === 'string') return cleanSessionId(value);
+  return cleanSessionId(object(value).id);
+}
+function bodySessionId(body: Obj): string | undefined {
+  const metadata = object(body.metadata);
+  const clientMetadata = object(body.client_metadata);
+  return cleanSessionId(body.session_id)
+    ?? cleanSessionId(body.prompt_cache_key)
+    ?? conversationSessionId(body.conversation)
+    ?? cleanSessionId(metadata.session_id)
+    ?? claudeMetadataSessionId(metadata.user_id)
+    ?? cleanSessionId(clientMetadata.session_id)
+    ?? cleanSessionId(body.previous_response_id);
+}
+function headerSessionId(c: Context): string | undefined {
+  for (const name of SESSION_HEADERS) {
+    const value = cleanSessionId(c.req.header(name));
+    if (value) return value;
+  }
+  return undefined;
+}
 // A saved conversation can hold a call whose arguments were never a JSON object: a reply cut off by its
 // output limit and stored by the client, or an empty or non-object value. The client already ran or
 // rejected that call, so only the unusable arguments are replaced, by "{}"; id, name and result stay.
@@ -234,7 +286,8 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
     : api === 'messages' && choice.type === 'tool' ? choice.name : undefined;
   const namedFunction = typeof selectedName === 'string' && tools.some(tool => tool.type === 'function' && object(tool.function).name === selectedName);
   const expectedFunctionCall = namedFunction ? { name: selectedName } : anyFunction ? {} : undefined;
-  return { model, messages, userMessages, tools, cwd, cwdSource, ...(expectedFunctionCall ? { expectedFunctionCall } : {}), ...(responseNamespaces.size ? { responseNamespaces } : {}), stream: body.stream === true, ...(imageInput ? { imageInput: true } : {}), ...(typeof tokens === 'number' ? { maxTokens: tokens } : {}) };
+  const sessionId = bodySessionId(original);
+  return { model, messages, userMessages, tools, cwd, cwdSource, ...(sessionId ? { sessionId } : {}), ...(expectedFunctionCall ? { expectedFunctionCall } : {}), ...(responseNamespaces.size ? { responseNamespaces } : {}), stream: body.stream === true, ...(imageInput ? { imageInput: true } : {}), ...(typeof tokens === 'number' ? { maxTokens: tokens } : {}) };
 }
 function toolInput(arguments_: string): unknown {
   try { return JSON.parse(arguments_ || '{}'); } catch { return arguments_; }
@@ -323,6 +376,20 @@ const callerAgents = [['claude-code', /\bclaude-cli\b|\bclaude-code\b/i], ['code
 export function createLocalApp(sources: Sources, options: { cwd?: string; port?: number; log?: (cwd: string) => void; observation?: () => ObservationRuntime } = {}) {
   const app = new Hono<{ Variables: { streamFinished?: Promise<boolean> } }>();
   const startedAt = Date.now();
+  // Maps Responses API response IDs (resp_...) back to their root session or conversation anchor
+  // so multi-turn previous_response_id chains stay pinned to the same provider.
+  const responseSessions = new Map<string, { sessionId?: string; conversationAnchor?: string }>();
+  const rememberResponseSession = (respId: string, request: ModelRequest) => {
+    const anchor = request.conversationAnchor ?? taskTurns(request)[0];
+    responseSessions.set(respId, {
+      ...(request.sessionId ? { sessionId: request.sessionId } : {}),
+      ...(anchor ? { conversationAnchor: anchor } : {})
+    });
+    if (responseSessions.size > 1024) {
+      const oldest = responseSessions.keys().next().value;
+      if (oldest !== undefined) responseSessions.delete(oldest);
+    }
+  };
   app.use('*', async (c, next) => {
     const port = options.port ?? 8788;
     const host = c.req.header('host') ?? new URL(c.req.url).host;
@@ -412,8 +479,10 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     app.post(`/v1/${path}`, async c => {
       let request: ReturnType<typeof decode>;
       let includeUsage = false;
+      let previousResponseId: string | undefined;
       try {
         const body = object(await c.req.json());
+        previousResponseId = api === 'responses' ? cleanSessionId(body.previous_response_id) : undefined;
         request = decode(body, api, options.cwd);
         // Keep the text note for image references that carry no forwardable data or URL.
         if (!request.imageInput && bodyHasImage(body, api)) {
@@ -424,6 +493,18 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       catch (e) { return c.json({ ...(api === 'messages' ? { type: 'error' } : {}), error: { type: 'invalid_request_error', message: e instanceof Error ? e.message : 'Invalid request' } }, 400); }
       observeRequestInput(request);
       if (c.req.header('x-grunt-context') === 'public') request.publicContext = true;
+      const fromHeader = headerSessionId(c);
+      if (fromHeader) request.sessionId = fromHeader;
+      else if (previousResponseId && request.sessionId === previousResponseId) {
+        const linked = responseSessions.get(previousResponseId);
+        if (linked) {
+          if (linked.sessionId) request.sessionId = linked.sessionId;
+          else if (linked.conversationAnchor) {
+            delete request.sessionId;
+            request.conversationAnchor = linked.conversationAnchor;
+          }
+        }
+      }
       const local = housekeeping(request);
       if (local !== undefined) { const context = currentDiagnosticContext(); if (context) context.local = true; }
       options.log?.(`${request.cwd}; cwd=${request.cwdSource}; classification=${local === undefined ? 'user' : 'housekeeping'}`);
@@ -514,6 +595,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             if (context) context.responseBytes = Buffer.byteLength(completion.text);
             replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
             const result = encode(completion, request.model, api, request.responseNamespaces);
+            if (api === 'responses' && typeof result.id === 'string') rememberResponseSession(result.id, request);
             return sendStream(async stream => {
               for (const event of events(result, api, { includeUsage })) await stream.writeSSE(event);
             });
@@ -583,6 +665,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             } else {
               let seq = 0;
               const respId = `resp_${id}`, msgId = `msg_${id}`;
+              rememberResponseSession(respId, request);
               const push = (event: string, data: Obj) => stream.writeSSE({ event, data: JSON.stringify({ ...data, sequence_number: seq++ }) });
               const inProgress = { id: respId, object: 'response', created_at: created, status: 'in_progress', error: null, incomplete_details: null, model: request.model, output: [], usage: null, parallel_tool_calls: true, tools: [], tool_choice: 'auto' };
               await push('response.created', { type: 'response.created', response: inProgress });
@@ -628,6 +711,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         if (context) context.responseBytes = Buffer.byteLength(completion.text);
         replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
         const result = encode(completion, request.model, api, request.responseNamespaces);
+        if (api === 'responses' && typeof result.id === 'string') rememberResponseSession(result.id, request);
         if (request.stream) return sendStream(async stream => {
           for (const event of events(result, api, { includeUsage })) await stream.writeSSE(event);
         });
