@@ -8,7 +8,7 @@ import type { FreeApiGrant } from './free-api.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { credentialFingerprint, defaultProviderOrigin, readVaultGrant, validateDirectOrigin, withNamedLock, writeVaultEntry } from './vault.js';
 
-import type { ModelRequest, ToolCall } from './source.js';
+import type { ModelRequest, ToolCall } from './source-contract.js';
 
 const id = 'gemini';
 export const GEMINI_STORE = { service: id, label: 'grunt', api_hosts: [new URL(defaultProviderOrigin(id)).hostname], auth_shape: 'bearer' };

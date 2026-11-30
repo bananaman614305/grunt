@@ -11,10 +11,10 @@ import { join } from 'node:path';
 import { readDataSharingConsent } from './data-sharing.js';
 import { acquireFreePiAccountLease } from './freepi-lock.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostics.js';
+import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source.js';
-import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source.js';
+import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
+import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 
 export const FREEPI_ID = 'freepi';

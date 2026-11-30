@@ -1,5 +1,5 @@
 import { DiagnosticsStore } from './diagnostics.js';
-import type { DiagnosticEvent } from './diagnostics.js';
+import type { DiagnosticEvent } from './diagnostic-types.js';
 import { installedRuntimeVersion } from './runtime-version.js';
 import { createWorkTimingObserver } from './work-timing.js';
 

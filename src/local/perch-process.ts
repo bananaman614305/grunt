@@ -1,12 +1,12 @@
 import { openAcpClient } from './acp-client.js';
-import { recordTransport } from './diagnostics.js';
+import { recordTransport } from './diagnostic-types.js';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { SourceError } from './source.js';
+import { SourceError } from './source-contract.js';
 
 type Json = Record<string, unknown>;
 export interface PerchProcessOptions {

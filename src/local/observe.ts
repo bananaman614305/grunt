@@ -1,4 +1,4 @@
-import type { DiagnosticEvent } from './diagnostics.js';
+import type { DiagnosticEvent } from './diagnostic-types.js';
 import type { Sources } from './source.js';
 
 export const OBSERVATION_PATH = '/v1/observe';

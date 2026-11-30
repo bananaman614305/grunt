@@ -3,6 +3,8 @@ import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { bindReview, parseReviewRecord } from './publication-review.js';
+import type { PublicationReview } from './publication-review.js';
+export type { PublicationReview } from './publication-review.js';
 
 const sha = /^[a-f0-9]{40}$/, digest = /^[a-f0-9]{64}$/, id = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const branch = /^(?!\/)(?!.*\.\.)(?!.*\/\/)(?!.*@\{)[a-zA-Z0-9][a-zA-Z0-9._/-]{0,120}(?<!\/)(?<!\.lock)$/;
@@ -27,12 +29,6 @@ export interface PublicationSnapshot {
 export interface PublicationVerification {
   verified: true; id: string; projectRoot: string; head: string; treeDigest: string; artifactDigest: string;
   checkId: string; mode: 'release'; state: 'completed'; exitCode: 0; unchanged: true;
-}
-/** Review evidence recorded by the builder over the channel (the host runs no reviewer). Records written before that
- * carry extra reviewer fields; only `verdict` is read from them. */
-export interface PublicationReview {
-  source: 'builder'; verdict: 'approve' | 'changes_requested'; head: string; gitTree: string;
-  treeDigest: string; artifactDigest: string; summary: string; recordedAt: number;
 }
 export interface PublicationRequest { head: string; branch: string; title: string; body: string; verificationIds: string[] }
 export type PublicationPhase = 'awaiting_review' | 'reviewing' | 'ready' | 'publishing' | 'pull_request' | 'merging' | 'deploying' | 'deployed' | 'blocked';

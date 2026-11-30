@@ -1,11 +1,11 @@
-import { observeAttemptDispatch } from './diagnostics.js';
+import { observeAttemptDispatch } from './diagnostic-types.js';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { userTurns } from './harness.js';
 import { executable } from './multiplexer.js';
-import { preventReplay, replayTimeout, SourceError } from './source.js';
-import type { ModelRequest } from './source.js';
+import { preventReplay, replayTimeout, SourceError } from './source-contract.js';
+import type { ModelRequest } from './source-contract.js';
 
 function failure(output: string) {
   const code = /usage.limit|quota|rate.limit|limit.reached|too many requests|credits.*exhausted/i.test(output) ? 'quota'

@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { ToolSchemaCompiler } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
-import { SourceError, requestRefusal } from './source.js';
-import type { Completion, ModelRequest, ToolCall } from './source.js';
+import { SourceError, requestRefusal } from './source-contract.js';
+import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
 
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const exact = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));

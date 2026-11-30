@@ -1,13 +1,13 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { configRoot } from '../brand.js';
-import { diagnosticFetch, observeAttemptDispatch } from './diagnostics.js';
+import { diagnosticFetch, observeAttemptDispatch } from './diagnostic-types.js';
 import { constants } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { classifyHttpFailure } from './provider-error.js';
-import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source.js';
-import type { ModelRequest, Source, ToolCall } from './source.js';
+import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
+import type { ModelRequest, Source, ToolCall } from './source-contract.js';
 import { readVaultGrant } from './vault.js';
 
 export const NVIDIA_DEEPSEEK = 'deepseek-ai/deepseek-v4.1-flash';

@@ -1,6 +1,6 @@
 import { hasOwnerMode } from './private-file.js';
 import { spawn } from 'node:child_process';
-import { observeAttemptDispatch, diagnosticFetch } from './diagnostics.js';
+import { observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -8,8 +8,8 @@ import { lstat, realpath } from 'node:fs/promises';
 import { userTurns } from './harness.js';
 import { executable } from './multiplexer.js';
 import { ManagedOpenCodeProcess } from './managed-opencode-process.js';
-import { lengthLimited, preventReplay, replayTimeout, withObservedEnding, SourceError } from './source.js';
-import type { ModelRequest, Source } from './source.js';
+import { lengthLimited, preventReplay, replayTimeout, withObservedEnding, SourceError } from './source-contract.js';
+import type { ModelRequest, Source } from './source-contract.js';
 
 export const DEFAULT_OPENCODE_MODELS = ['deepseek-v4.1-flash-free', 'big-pickle'] as const;
 const MODEL_QUOTA_COOLDOWN_MS = 60000;

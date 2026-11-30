@@ -1,7 +1,7 @@
 import type { DeclarativeAdapter, DeclarativeBillingCheck } from '../registry.js';
-import { diagnosticFetch } from './diagnostics.js';
+import { diagnosticFetch } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
-import { SourceError } from './source.js';
+import { SourceError } from './source-contract.js';
 import { validateGrantReceipt, validateProviderGrant } from './provider-grant.js';
 import { credentialFingerprint, isVaultProvider, providerVerificationOrigins, validateDirectOrigin, validateProviderRequestUrl } from './vault.js';
 

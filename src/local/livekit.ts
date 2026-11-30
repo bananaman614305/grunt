@@ -7,9 +7,10 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { FreeApi, isDeepSeekV41Model } from './free-api.js';
+import { createActivityTimeout } from './http-transport.js';
 import { verifiedDeepSeekFetch } from './deepseek-response.js';
-import { SourceError } from './source.js';
-import type { ModelRequest, Source } from './source.js';
+import { SourceError } from './source-contract.js';
+import type { ModelRequest, Source } from './source-contract.js';
 
 export const LIVEKIT_CLI_VERSION = '2.19.4';
 export const LIVEKIT_DEEPSEEK = 'deepseek-ai/deepseek-v4.1-flash';
@@ -134,6 +135,8 @@ async function inferenceToken(binary: string, receipt: LiveKitFreeBuildReceipt, 
 }
 export class LiveKit implements Source {
   readonly inferenceOnly = true;
+  readonly reportsOutput = true;
+  readonly reportsProgress = true;
   readonly id = 'livekit';
   readonly supportsFunctionTools = true;
   private shutdown = new AbortController();
@@ -163,7 +166,9 @@ export class LiveKit implements Source {
     finally { this.pending.delete(task); }
   }
   private async completeOnce(request: ModelRequest, caller: AbortSignal, output?: () => void) {
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? 180000)]);
+    const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? 180000);
+    const signal = deadline.signal;
+    const touchProgress = () => { deadline.touch(); output?.(); };
     let temporary: string | undefined;
     try {
       signal.throwIfAborted();
@@ -185,7 +190,7 @@ export class LiveKit implements Source {
       signal.throwIfAborted();
       const source = new FreeApi('livekit', { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model, timeout: this.options.timeout ?? 180000,
         loadGrant: async () => ({ base_url: LIVEKIT_GATEWAY, token }) });
-      try { return await source.complete({ ...request, model: this.id }, signal, output); }
+      try { return await source.complete({ ...request, model: this.id }, signal, touchProgress); }
       finally { await source.close(); }
     } catch (error) {
       if (error instanceof SourceError && (error.code === 'logged_out' || error.diagnostics?.httpStatus === 401)) {
@@ -196,7 +201,10 @@ export class LiveKit implements Source {
       if (signal.aborted) throw new SourceError('timeout', 'LiveKit request timed out');
       if (error instanceof SourceError) throw error;
       throw new SourceError('upstream', 'LiveKit request failed; rerun usegrunt setup');
-    } finally { if (temporary) await rm(temporary, { recursive: true, force: true }); }
+    } finally {
+      deadline.clear();
+      if (temporary) await rm(temporary, { recursive: true, force: true });
+    }
   }
   async close() { this.cachedToken = undefined; this.shutdown.abort(); await Promise.allSettled([...this.pending]); }
 }

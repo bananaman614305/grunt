@@ -1,5 +1,5 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observeAttemptDispatch, observeServedModel } from './diagnostics.js';
+import { observeAttemptDispatch, observeServedModel } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 import { access, lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -9,8 +9,8 @@ import { dirname, join, resolve } from 'node:path';
 import { compileToolSchemas } from './tool-schema.js';
 import { readDataSharingConsent } from './data-sharing.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
-import { completionEnding, preventReplay, replayTimeout, SourceError, requestRefusal, withEnding } from './source.js';
-import type { Completion, ModelRequest, Source } from './source.js';
+import { completionEnding, preventReplay, replayTimeout, SourceError, requestRefusal, withEnding } from './source-contract.js';
+import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcessOptions, PerchProcesses } from './perch-process.js';
 export { openPerchACP, runPerchCommand, runPerchMemorySettings } from './perch-process.js';

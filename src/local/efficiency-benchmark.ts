@@ -2,8 +2,9 @@ import { performance } from 'node:perf_hooks';
 import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import type { Completion, ModelRequest, Source } from './source.js';
-import { Sources, SourceError } from './source.js';
+import type { Completion, ModelRequest, Source } from './source-contract.js';
+import { Sources } from './source.js';
+import { SourceError } from './source-contract.js';
 import { currentReplayRuntime, fallbackReplayScenarios, runFallbackReplay } from './fallback-replay.js';
 import type { ReplayRuntime } from './fallback-replay.js';
 

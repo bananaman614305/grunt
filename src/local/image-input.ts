@@ -1,4 +1,4 @@
-import type { ContentPart, ImageContentPart, Message, ModelRequest } from './source.js';
+import type { ContentPart, ImageContentPart, Message, ModelRequest } from './source-contract.js';
 
 const labels = new WeakMap<ImageContentPart, string>();
 

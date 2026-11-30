@@ -2,8 +2,8 @@ import { Ajv } from 'ajv';
 import { Ajv2019 } from 'ajv/dist/2019.js';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { AnySchema, Options, ValidateFunction } from 'ajv';
-import { requestRefusal } from './source.js';
-import type { Tool } from './source.js';
+import { requestRefusal } from './source-contract.js';
+import type { Tool } from './source-contract.js';
 
 // Harness tools declare their JSON Schema dialect. Claude Code 2.1.x emits
 // `"$schema": "https://json-schema.org/draft/2020-12/schema"` on every tool; the

@@ -1,11 +1,11 @@
 import { configRoot } from '../brand.js';
 import { readDataSharingConsent } from './data-sharing.js';
-import { diagnosticFetch } from './diagnostics.js';
+import { diagnosticFetch } from './diagnostic-types.js';
 import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
 import { validateProviderGrant } from './provider-grant.js';
-import { SourceError } from './source.js';
-import type { ModelRequest, Source } from './source.js';
+import { SourceError } from './source-contract.js';
+import type { ModelRequest, Source } from './source-contract.js';
 
 const { model } = FREE_API_PROVIDERS.crowllm;
 interface Offer {
@@ -15,6 +15,8 @@ interface Offer {
 
 export class CrowLLM implements Source {
   readonly inferenceOnly = true;
+  readonly reportsOutput = true;
+  readonly reportsProgress = true;
   readonly id = 'crowllm';
   readonly supportsFunctionTools = true;
   private readonly directory: string;
@@ -57,12 +59,12 @@ export class CrowLLM implements Source {
     try { return !!await this.freeGrant(); } catch { return false; }
   }
 
-  async complete(request: ModelRequest, signal: AbortSignal) {
+  async complete(request: ModelRequest, signal: AbortSignal, output?: () => void) {
     signal.throwIfAborted();
     const grant = await this.freeGrant(signal).catch(() => undefined);
     signal.throwIfAborted();
     if (!grant) throw new SourceError('refused', 'CrowLLM could not verify the approved zero-price GLM route');
-    return this.client.completeWithGrant({ ...request, model: this.id }, signal, grant);
+    return this.client.completeWithGrant({ ...request, model: this.id }, signal, grant, output);
   }
 
   async close() { await this.client.close(); }

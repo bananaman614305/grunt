@@ -3,17 +3,10 @@ import { join } from 'node:path';
 import { readDataSharingConsent } from './data-sharing.js';
 import { CrowLLM } from './crowllm.js';
 import { firstWorkingGrant, resolveSquireGrant, writePrivateProviderGrant } from './provider-grant.js';
-import type { BrowserSquire, SetupSquire } from './setup.js';
+import type { SquireCredentialSummary, SquireSetupClient } from './setup-squire.js';
 
-type Squire = SetupSquire & Partial<Pick<BrowserSquire, 'signup' | 'call'>>;
-interface SummaryCredential {
-  reference: string;
-  service?: string;
-  label?: string;
-  field_names?: string[];
-  allowed_hosts?: string[];
-  auth_strategy?: string;
-}
+type Squire = SquireSetupClient;
+type SummaryCredential = SquireCredentialSummary;
 
 export async function setupCrowLLM({ directory, squire, notify, connect, signal, background }: {
   directory: string;

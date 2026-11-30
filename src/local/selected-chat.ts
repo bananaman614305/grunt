@@ -1,7 +1,7 @@
-import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source.js';
-import type { Completion, ModelRequest, ToolCall } from './source.js';
+import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
+import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
 import { classifyHttpFailure } from './provider-error.js';
-import { observeServedModel } from './diagnostics.js';
+import { observeServedModel } from './diagnostic-types.js';
 
 export const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const tokens = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;

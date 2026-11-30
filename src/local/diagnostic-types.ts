@@ -1,0 +1,251 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
+import { quotaRetryAfter } from './quota-timing.js';
+
+export const detailTypes = ['request.output', 'attempt.failure', 'route.eligible', 'account.available'] as const;
+export const observationTypes = ['request.input', 'request.phase', 'attempt.progress', 'attempt.queue', 'attempt.dequeue', 'attempt.dispatch'] as const;
+export const traceDetailTypes = new Set<string>([...detailTypes, ...observationTypes]);
+export const diagnosticTypes = ['request.start', 'request.finish', 'attempt.start', 'attempt.finish', 'route.selection', 'route.skip', 'transport.finish', 'work.start', 'work.finish', 'release.marker', ...detailTypes, ...observationTypes] as const;
+export const diagnosticStages = ['task', 'queue', 'setup', 'tool', 'verification', 'collection', 'capture'] as const;
+export const diagnosticWorkDispositions = ['fresh', 'reused', 'deduplicated'] as const;
+export const diagnosticKinds = ['user', 'setup', 'maintenance', 'diagnostic'] as const;
+export const diagnosticReasons = ['not_listed', 'disabled', 'retired', 'trial_in_progress', 'pending_setup', 'cooldown', 'tools_unsupported',
+  'input_unsupported', 'context_not_approved', 'unavailable', 'already_attempted', 'request_refused', 'native_tools_preferred',
+  'idle_route_preferred', 'weighted_draw', 'sticky_binding', 'sticky', 'weighted', 'explicit', 'fallback', 'local'] as const;
+export const diagnosticErrors = ['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled'] as const;
+export const diagnosticEndpoints = ['chat.completions', 'models', 'account', 'local.opencode', 'cli'] as const;
+export const diagnosticNetworks = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'] as const;
+export const diagnosticFailureReasons = [
+  'request_body', 'request_tools', 'request_tool_schema', 'request_size',
+  'response_body', 'response_json', 'response_choices', 'response_content', 'response_empty', 'response_tools',
+  'completion_model', 'completion_billing', 'completion_usage', 'completion_attestation', 'completion_protocol',
+  'stream_read', 'stream_format', 'stream_incomplete', 'stream_cleanup',
+  'turn_limit', 'token_limit', 'price_limit', 'deadline', 'terminated', 'length', 'refusal'
+] as const;
+// How a successful reply ended, as a fixed set. Any other provider value is recorded as 'other', never as text.
+export const diagnosticFinishReasons = ['stop', 'length', 'tool_calls', 'content_filter', 'function_call', 'other'] as const;
+// Exact wire values from supported protocols. Unexpected values can contain
+// arbitrary provider data and are represented by the normalized 'other'.
+export const providerFinishReasons = ['stop', 'length', 'tool_calls', 'content_filter', 'function_call', 'max_tokens',
+  'end_turn', 'stop_sequence', 'tool_use', 'tool-calls', 'content-filter', 'error', 'unknown', 'other', 'model_context_window_exceeded',
+  'refusal', 'eos', 'eos_token', 'cancelled', 'canceled', 'max_output_tokens'] as const;
+const requestPhases = ['routing', 'checking_routes', 'preparing_handoff'] as const;
+const accountSlots = ['configured', 'anonymous', 'vaulted', 'local_session', 'managed'] as const;
+
+export interface SafeDiagnosticMetadata {
+  httpStatus?: number; transport?: 'http' | 'cli'; httpMethod?: 'GET' | 'POST';
+  endpointLabel?: typeof diagnosticEndpoints[number]; networkCode?: typeof diagnosticNetworks[number]; exitCode?: number;
+  failureReason?: typeof diagnosticFailureReasons[number];
+}
+export interface DiagnosticEvent extends SafeDiagnosticMetadata {
+  version: 1; id: string; at: number; type: typeof diagnosticTypes[number]; requestId: string;
+  kind: typeof diagnosticKinds[number]; seq?: number; attemptId?: string; source?: string; model?: string;
+  outcome?: 'passed' | 'failed' | 'cancelled' | 'skipped'; durationMs?: number;
+  errorCode?: typeof diagnosticErrors[number]; retryAfterSeconds?: number; inputTokens?: number; outputTokens?: number; free?: boolean;
+  // Content-free reply ending on a successful attempt.finish: mapped finish_reason, whether the reply held tool calls, reasoning tokens when reported.
+  codingToolTurn?: boolean; dispatchedToolCallPassed?: boolean; firstOutputMs?: number;
+  finishReason?: typeof diagnosticFinishReasons[number]; hadToolCalls?: boolean; reasoningTokens?: number;
+  providerFinishReason?: typeof providerFinishReasons[number];
+  caller?: string; endpoint?: 'chat' | 'messages' | 'responses';
+  promptBytes?: number; responseBytes?: number; maxOutputTokens?: number; lastProgressAt?: number;
+  phase?: typeof requestPhases[number];
+  account?: typeof accountSlots[number];
+  reason?: typeof diagnosticReasons[number];
+  actor?: 'client' | 'worker'; workerId?: string;
+  stage?: typeof diagnosticStages[number]; parentId?: string; runtimeVersion?: string;
+  workDisposition?: typeof diagnosticWorkDispositions[number];
+  replaySafe?: boolean;
+}
+export type StoredDiagnosticEvent = DiagnosticEvent & { seq: number };
+export interface DiagnosticHealth { enabled: true; available: boolean; queued: number; droppedEvents: number; lastWriteAt?: number; error?: 'storage_unavailable' | 'write_failed' | 'queue_full' }
+export interface DiagnosticSink {
+  record(input: DiagnosticEvent): void;
+  setQueuePosition(requestId: string, attemptId: string, position: () => number | null): void;
+  setAttemptProgress(requestId: string, attemptId: string, at: number): void;
+}
+export interface DiagnosticContext {
+  toolChoiceEvidence?: { allConstrained?: boolean };
+  attemptModel?: { dispatched?: string; served?: string };
+  requestId: string;
+  kind: typeof diagnosticKinds[number];
+  attemptId?: string;
+  sink?: DiagnosticSink;
+  requestRecorded?: boolean;
+  local?: boolean;
+  incomplete?: boolean;
+  responseBytes?: number;
+  errorCode?: DiagnosticEvent['errorCode'];
+  actor?: DiagnosticEvent['actor'];
+  workerId?: string;
+}
+
+const context = new AsyncLocalStorage<DiagnosticContext>();
+export const currentDiagnosticContext = () => context.getStore();
+export const withDiagnosticContext = <T>(value: DiagnosticContext, fn: () => T): T => context.run(value, fn);
+
+export const diagnosticUuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
+export const diagnosticIdentifier = /^[a-z][a-z0-9-]{0,63}$/;
+const publicModel = /^[a-zA-Z0-9][a-zA-Z0-9._:/+-]{0,159}$/;
+export const diagnosticRuntimeVersion = /^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-[a-zA-Z0-9][a-zA-Z0-9.-]{0,39})?$/;
+const secret = /(?:sk-[a-zA-Z0-9_-]{12,}|gh[pousr]_[a-zA-Z0-9]{12,}|AKIA[a-zA-Z0-9]{12,}|vault:|bearer|https?:|[?@\\\s])/i;
+const integer = (n: unknown): n is number => Number.isSafeInteger(n) && Number(n) >= 0;
+const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= Number.MAX_SAFE_INTEGER;
+const member = <T extends string>(values: readonly T[], n: unknown): n is T => typeof n === 'string' && values.includes(n as T);
+const object = (n: unknown): Record<string, unknown> | undefined => n && typeof n === 'object' && !Array.isArray(n) ? n as Record<string, unknown> : undefined;
+
+export function isDiagnosticModel(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  // Cloudflare's public model IDs use the literal @cf/ namespace.
+  const id = value.startsWith('@cf/') ? value.slice(4) : value;
+  return publicModel.test(id) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(id) && !secret.test(id);
+}
+
+export function extractNetworkCode(error: unknown): SafeDiagnosticMetadata['networkCode'] {
+  const value = object(error), cause = object(value?.cause), code = value?.code ?? cause?.code;
+  return member(diagnosticNetworks, code) ? code : undefined;
+}
+
+/** Construct an allowlisted projection. Never serialize request/error objects. */
+export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null {
+  const v = object(input);
+  if (!v || v.version !== 1 || typeof v.id !== 'string' || !diagnosticUuid.test(v.id) || !integer(v.at) || v.at > 8640000000000000
+    || typeof v.requestId !== 'string' || !diagnosticUuid.test(v.requestId) || !member(diagnosticTypes, v.type) || !member(diagnosticKinds, v.kind)) return null;
+  const result: DiagnosticEvent = { version: 1, id: v.id, at: v.at, type: v.type, requestId: v.requestId, kind: v.kind };
+  if (member(['client', 'worker'] as const, v.actor)) result.actor = v.actor;
+  if (result.actor === 'worker' && typeof v.workerId === 'string' && diagnosticUuid.test(v.workerId)) result.workerId = v.workerId;
+  if (integer(v.seq) && v.seq > 0) result.seq = v.seq;
+  if (typeof v.attemptId === 'string' && diagnosticUuid.test(v.attemptId)) result.attemptId = v.attemptId;
+  if (typeof v.parentId === 'string' && diagnosticUuid.test(v.parentId)) result.parentId = v.parentId;
+  if (typeof v.runtimeVersion === 'string' && diagnosticRuntimeVersion.test(v.runtimeVersion)) result.runtimeVersion = v.runtimeVersion;
+  if (member(diagnosticStages, v.stage)) result.stage = v.stage;
+  if (member(diagnosticWorkDispositions, v.workDisposition)) result.workDisposition = v.workDisposition;
+  if (typeof v.source === 'string' && diagnosticIdentifier.test(v.source) && !secret.test(v.source)) result.source = v.source;
+  if (isDiagnosticModel(v.model)) result.model = v.model;
+  if (member(['passed', 'failed', 'cancelled', 'skipped'] as const, v.outcome)) result.outcome = v.outcome;
+  if (member(diagnosticErrors, v.errorCode)) result.errorCode = v.errorCode;
+  if (member(diagnosticReasons, v.reason)) result.reason = v.reason;
+  if (result.type === 'attempt.failure' && typeof v.replaySafe === 'boolean') result.replaySafe = v.replaySafe;
+  Object.assign(result, sanitizeSafeDiagnosticMetadata(v));
+  if (typeof v.free === 'boolean') result.free = v.free;
+  for (const field of ['inputTokens', 'outputTokens', 'reasoningTokens'] as const) if (integer(v[field])) result[field] = v[field];
+  if (member(diagnosticFinishReasons, v.finishReason)) result.finishReason = v.finishReason;
+  if (member(providerFinishReasons, v.providerFinishReason)) result.providerFinishReason = v.providerFinishReason;
+  if (member(requestPhases, v.phase)) result.phase = v.phase;
+  if (member(accountSlots, v.account)) result.account = v.account;
+  if (result.type === 'request.start' && typeof v.caller === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(v.caller)
+    && !secret.test(v.caller) && !/^(sk-|gsk-|nvapi-|xox[baprs]-|eyj)/.test(v.caller)) result.caller = v.caller;
+  if (member(['chat', 'messages', 'responses'] as const, v.endpoint)) result.endpoint = v.endpoint;
+  for (const field of ['promptBytes', 'responseBytes', 'maxOutputTokens'] as const) if (integer(v[field])) result[field] = v[field];
+  if (integer(v.lastProgressAt) && v.lastProgressAt <= 8640000000000000) result.lastProgressAt = v.lastProgressAt;
+  if (result.type === 'attempt.finish') {
+    if (typeof v.dispatchedToolCallPassed === 'boolean') result.dispatchedToolCallPassed = v.dispatchedToolCallPassed;
+    if (typeof v.codingToolTurn === 'boolean') result.codingToolTurn = v.codingToolTurn;
+    if (finite(v.firstOutputMs)) result.firstOutputMs = v.firstOutputMs;
+  }
+  if (typeof v.hadToolCalls === 'boolean') result.hadToolCalls = v.hadToolCalls;
+  for (const field of ['durationMs', 'retryAfterSeconds'] as const) if (finite(v[field])) result[field] = v[field];
+  return result;
+}
+
+export function observeRequestPhase(phase: NonNullable<DiagnosticEvent['phase']>, source?: string) {
+  const current = currentDiagnosticContext();
+  current?.sink?.record({ version: 1, id: randomUUID(), at: Date.now(), type: 'request.phase', phase,
+    requestId: current.requestId, kind: current.kind, ...(source ? { source } : {}) });
+}
+
+export function observeAccountAvailable(source: string) {
+  const current = currentDiagnosticContext();
+  current?.sink?.record({ version: 1, id: randomUUID(), at: Date.now(), type: 'account.available',
+    requestId: current.requestId, kind: current.kind, ...(current.attemptId ? { attemptId: current.attemptId } : {}), source });
+}
+
+export function observeAttemptDispatch({ maxOutputTokens, constrained = false, ...details }: Pick<DiagnosticEvent, 'model' | 'account'> & { maxOutputTokens?: number | undefined; constrained?: boolean }) {
+  const current = currentDiagnosticContext();
+  if (current?.attemptModel) {
+    delete current.attemptModel.served;
+    if (isDiagnosticModel(details.model)) current.attemptModel.dispatched = details.model;
+    else delete current.attemptModel.dispatched;
+  }
+  if (!current?.sink || !current.attemptId) return;
+  // A retry or model rotation can issue several inference requests for one attempt.
+  if (current.toolChoiceEvidence) current.toolChoiceEvidence.allConstrained = current.toolChoiceEvidence.allConstrained !== false && constrained;
+  current.sink.record({ ...details, version: 1, id: randomUUID(), at: Date.now(), type: 'attempt.dispatch',
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+    requestId: current.requestId, kind: current.kind, attemptId: current.attemptId });
+}
+
+export function observeServedModel(value: unknown) {
+  const model = currentDiagnosticContext()?.attemptModel;
+  if (model && model.served === undefined && isDiagnosticModel(value)) model.served = value;
+}
+
+/** The existing queue owns order. Sample it when observing rather than maintaining a second queue. */
+export function observeAttemptQueue(position: () => number | null) {
+  const current = currentDiagnosticContext();
+  if (!current?.sink || !current.attemptId) return;
+  current.sink.setQueuePosition(current.requestId, current.attemptId, position);
+  current.sink.record({ version: 1, id: randomUUID(), at: Date.now(), type: 'attempt.queue',
+    requestId: current.requestId, kind: current.kind, attemptId: current.attemptId });
+}
+
+export function observeAttemptDequeue() {
+  const current = currentDiagnosticContext();
+  if (!current?.sink || !current.attemptId) return;
+  current.sink.record({ version: 1, id: randomUUID(), at: Date.now(), type: 'attempt.dequeue',
+    requestId: current.requestId, kind: current.kind, attemptId: current.attemptId });
+}
+
+// Record the first validated failure or an explicit replay guard at the adapter
+// boundary. Untyped errors and ordinary transport observations carry no verdict.
+export function recordAttemptFailure(source: string, metadata: SafeDiagnosticMetadata | undefined, replaySafe: boolean) {
+  const current = currentDiagnosticContext();
+  if (!current?.sink || !current.attemptId) return;
+  try {
+    current.sink.record({ ...sanitizeSafeDiagnosticMetadata(metadata), version: 1, id: randomUUID(), at: Date.now(),
+      type: 'attempt.failure', requestId: current.requestId, kind: current.kind, attemptId: current.attemptId, source, replaySafe });
+  } catch { /* Observation cannot change an adapter failure. */ }
+}
+
+export function sanitizeSafeDiagnosticMetadata(input: unknown): SafeDiagnosticMetadata {
+  const value = object(input), result: SafeDiagnosticMetadata = {};
+  if (!value) return result;
+  if (member(['http', 'cli'] as const, value.transport)) result.transport = value.transport;
+  if (member(['GET', 'POST'] as const, value.httpMethod)) result.httpMethod = value.httpMethod;
+  if (member(diagnosticEndpoints, value.endpointLabel)) result.endpointLabel = value.endpointLabel;
+  if (member(diagnosticNetworks, value.networkCode)) result.networkCode = value.networkCode;
+  if (integer(value.httpStatus) && value.httpStatus >= 100 && value.httpStatus <= 599) result.httpStatus = value.httpStatus;
+  if (Number.isInteger(value.exitCode) && Number(value.exitCode) >= -255 && Number(value.exitCode) <= 255) result.exitCode = Number(value.exitCode);
+  if (member(diagnosticFailureReasons, value.failureReason)) result.failureReason = value.failureReason;
+  return result;
+}
+
+export function recordTransport(input: SafeDiagnosticMetadata & { source: string; durationMs?: number; outcome?: DiagnosticEvent['outcome']; errorCode?: DiagnosticEvent['errorCode']; retryAfterSeconds?: number }) {
+  const current = currentDiagnosticContext();
+  if (!current?.sink) return;
+  try { current.sink.record({ ...sanitizeSafeDiagnosticMetadata(input), version: 1, id: randomUUID(), at: Date.now(), type: 'transport.finish',
+    requestId: current.requestId, kind: current.kind, source: input.source, ...(current.attemptId ? { attemptId: current.attemptId } : {}),
+    ...(input.durationMs === undefined ? {} : { durationMs: input.durationMs }), ...(input.outcome ? { outcome: input.outcome } : {}),
+    ...(input.errorCode ? { errorCode: input.errorCode } : {}), ...(input.retryAfterSeconds === undefined ? {} : { retryAfterSeconds: input.retryAfterSeconds }) }); }
+  catch { /* Observation cannot alter an HTTP or CLI operation. */ }
+}
+
+/** Observe metadata only; the fetch input and payload never enter diagnostics. */
+export function diagnosticFetch(fetcher: typeof fetch, source: string, endpointLabel: SafeDiagnosticMetadata['endpointLabel']): typeof fetch {
+  return async (input, init) => {
+    const started = performance.now(), rawMethod = init?.method ?? (input instanceof Request ? input.method : 'GET');
+    const method = rawMethod.toUpperCase();
+    const base: SafeDiagnosticMetadata & { source: string } = { source, transport: 'http', ...(method === 'GET' || method === 'POST' ? { httpMethod: method } : {}), ...(endpointLabel ? { endpointLabel } : {}) };
+    try {
+      const response = await fetcher(input, init);
+      const retry = quotaRetryAfter(response.headers.get('retry-after'));
+      recordTransport({ ...base, httpStatus: response.status, durationMs: Math.max(0, performance.now() - started), outcome: response.ok ? 'passed' : 'failed',
+        ...(!response.ok ? { errorCode: response.status === 401 ? 'logged_out' : response.status === 403 ? 'refused' : [402, 429].includes(response.status) ? 'quota' : 'upstream' } as const : {}),
+        ...(retry !== undefined ? { retryAfterSeconds: retry } : {}) });
+      return response;
+    } catch (error) {
+      const networkCode = extractNetworkCode(error);
+      recordTransport({ ...base, durationMs: Math.max(0, performance.now() - started), outcome: 'failed', errorCode: networkCode === 'ETIMEDOUT' ? 'timeout' : 'upstream', ...(networkCode ? { networkCode } : {}) });
+      throw error;
+    }
+  };
+}

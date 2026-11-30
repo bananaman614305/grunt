@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { ErrorCode } from './source.js';
+import type { ErrorCode } from './source-contract.js';
 import { POSTHOG_KEY } from './telemetry-key.js';
 
 // Anonymous usage telemetry sent to US PostHog (docs/router.md#4-usage-telemetry).

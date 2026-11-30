@@ -1,5 +1,5 @@
 import { fetchBoundedJson } from './daemon-json.js';
-import { isDiagnosticModel } from './diagnostics.js';
+import { isDiagnosticModel } from './diagnostic-types.js';
 import type { DiagnosticMetrics } from './diagnostics.js';
 import { OBSERVATION_PATH } from './observe.js';
 import type { Observation } from './observe.js';

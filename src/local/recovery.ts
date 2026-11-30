@@ -4,8 +4,8 @@ import { beginSetupSession } from './setup-session.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { approveDataSharing, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
 import { setupFailureReason } from './setup-failure.js';
-import { toolCapable } from './source.js';
-import type { ModelRequest, Source } from './source.js';
+import { toolCapable } from './source-contract.js';
+import type { ModelRequest, Source } from './source-contract.js';
 import type { SignupAgent } from './signup-mcp.js';
 import type { Registry } from '../registry.js';
 

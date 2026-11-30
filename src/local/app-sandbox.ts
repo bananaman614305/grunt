@@ -12,7 +12,7 @@ import { ID_PATTERN, isDeclarativeAppAdapter, safePublicHttpsUrl } from '../regi
 import type { DeclarativeAppAdapter, DeclarativeAppInstaller, DeclarativeAppPlatform } from '../registry.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { readEffectiveRegistry } from './registry.js';
-import { SourceError } from './source.js';
+import { SourceError } from './source-contract.js';
 
 const execFileAsync = promisify(execFile);
 

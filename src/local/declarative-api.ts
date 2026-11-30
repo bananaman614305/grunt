@@ -19,14 +19,15 @@ import {
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
 import { declarativeDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
-import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostics.js';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
+import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
 import { FreeApi, isDeepSeekV41Model } from './free-api.js';
 import { verifiedDeepSeekFetch } from './deepseek-response.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { readPromotionalStream } from './promotional-api.js';
+import { createActivityTimeout } from './http-transport.js';
 import {
   declarativeGrantAllowed,
   firstWorkingGrant,
@@ -43,19 +44,12 @@ import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import type { ObservedQuota } from './quota-policy.js';
 import { compileToolSchemas } from './tool-schema.js';
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant } from './vault.js';
-import type { BrowserSquire, SetupSquire } from './setup.js';
+import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import {
-  SourceError,
-  completionEnding,
-  emitStreamText,
-  lengthLimited,
-  requestRefusal,
-  truncatedCompletion,
-  withEnding
-} from './source.js';
-import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source.js';
+import { SourceError, completionEnding, lengthLimited, requestRefusal, truncatedCompletion, withEnding } from './source-contract.js';
+import { emitStreamText } from './attempt-context.js';
+import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
 export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -682,7 +676,7 @@ export class DeclarativeApi implements Source {
       endpoint: { model: adapter.model, path: adapter.declarative.apiPath },
       allowStream: adapter.declarative.stream === true,
       preserveFinish: config.preserveFinish === true,
-      ...(this.options.timeout !== undefined ? { timeout: this.options.timeout } : {}),
+      ...((this.options.timeout ?? adapter.declarative.timeoutMs) !== undefined ? { timeout: this.options.timeout ?? adapter.declarative.timeoutMs } : {}),
       ...(config.dailyAllocationError !== undefined ? { dailyAllocationError: config.dailyAllocationError } : {}),
       ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
         : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: model => model === adapter.model })
@@ -929,8 +923,10 @@ export class DeclarativeApi implements Source {
       const bound = Buffer.byteLength(JSON.stringify({ messages: request.messages, tools: request.tools })) + 4096 + (request.maxTokens ?? 0);
       if (allowance.remaining < bound) throw this.exhausted(allowance);
     }
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? config.timeoutMs ?? 180000)]);
+    const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? config.timeoutMs ?? 180000);
+    const signal = deadline.signal;
     let completionFailure: FailureReason | undefined;
+    let streamingResponse = false;
     try {
       observeAttemptDispatch({ model: current.model, account: 'vaulted', maxOutputTokens: request.maxTokens });
       const beforeConnect = () => {
@@ -965,8 +961,10 @@ export class DeclarativeApi implements Source {
       const isStream = response.headers.get('content-type')?.includes('text/event-stream');
       const verifyModel = (value: unknown) => matchesDeclarativeModel(value, current.model, model ? response.headers : undefined);
       if (config.streamFallback ? isStream : config.stream) {
+        streamingResponse = true;
+        deadline.touch();
         const result = await readPromotionalStream(response, current.model, signal, {
-          ...(progress ? { progress } : {}),
+          progress: () => { deadline.touch(); progress?.(); },
           ...(request.stream && this.reportsOutput ? { text: emitStreamText } : {}),
           ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
           ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
@@ -1020,7 +1018,13 @@ export class DeclarativeApi implements Source {
       this.cached = undefined;
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
-      if (signal.aborted) throw new SourceError('timeout', `${this.id} response timed out`);
+      if (signal.aborted) {
+        throw new SourceError('timeout', `${this.id} ${streamingResponse ? 'stream' : 'response'} timed out`, undefined, undefined, {
+          transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions',
+          ...(streamingResponse ? { httpStatus: 200 } : {}),
+          failureReason: 'deadline'
+        });
+      }
       if (error instanceof SourceError) throw error;
       const reason = completionFailure;
       const network = object(error).code ?? object(object(error).cause).code;
@@ -1032,6 +1036,8 @@ export class DeclarativeApi implements Source {
         httpMethod: 'POST',
         endpointLabel: 'chat.completions'
       } : undefined);
+    } finally {
+      deadline.clear();
     }
   }
 
@@ -1042,7 +1048,7 @@ export class DeclarativeApi implements Source {
   }
 }
 
-type DeclarativeSetupSquire = SetupSquire & Partial<Pick<BrowserSquire, 'signup' | 'call'>>;
+type DeclarativeSetupSquire = SquireSetupClient;
 
 export async function setupAccountPath(adapter: DeclarativeAdapter, { directory, signal, notify, env = process.env, fetcher = fetch }: {
   directory: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv; fetcher?: typeof fetch; notify(line: string): void;

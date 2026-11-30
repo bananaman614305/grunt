@@ -32,12 +32,12 @@ import {
 } from './app-sandbox.js';
 import type { DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
-import { observeAttemptDispatch } from './diagnostics.js';
+import { observeAttemptDispatch } from './diagnostic-types.js';
 import { userTurns } from './harness.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, completionEnding, messageText, preventReplay, replayTimeout, requestRefusal, withEnding } from './source.js';
-import type { Completion, ModelRequest, Source } from './source.js';
+import { SourceError, completionEnding, messageText, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
+import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { compileToolSchemas } from './tool-schema.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;

@@ -3,18 +3,11 @@ import { join } from 'node:path';
 import { readDataSharingConsent } from './data-sharing.js';
 import { Ifm, IFM_HOST, IFM_SERVICE } from './ifm.js';
 import { firstWorkingGrant, resolveSquireGrant, writePrivateProviderGrant } from './provider-grant.js';
-import type { BrowserSquire, SetupSquire } from './setup.js';
+import type { SquireCredentialSummary, SquireSetupClient } from './setup-squire.js';
 
 export const IFM_STORE = { service: IFM_SERVICE, label: 'Grunt Free', api_hosts: [IFM_HOST], auth_shape: 'bearer' } as const;
-type Squire = SetupSquire & Partial<Pick<BrowserSquire, 'call'>>;
-interface SummaryCredential {
-  reference: string;
-  service?: string;
-  label?: string;
-  field_names?: string[];
-  allowed_hosts?: string[];
-  auth_strategy?: string;
-}
+type Squire = SquireSetupClient;
+type SummaryCredential = SquireCredentialSummary;
 
 /**
  * Connects an IFM key the person already holds. Unlike the other sources, this setup never signs up: IFM's

@@ -1,4 +1,4 @@
-import { SourceError } from './source.js';
+import { SourceError } from './source-contract.js';
 
 // Setup can display these fixed messages on screen and in local logs. Upstream
 // error text is only matched in memory and is never copied into either output.

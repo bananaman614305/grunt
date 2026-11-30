@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { SourceError } from './source.js';
+import { SourceError } from './source-contract.js';
 
 // SQLite owns the write lock. The OS releases it on process death; we never
 // steal a live owner's lease based on time, PID files, or deletion of a path.

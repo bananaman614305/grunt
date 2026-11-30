@@ -7,9 +7,10 @@ import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
 import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { OpenCode } from './opencode.js';
-import { SourceError, Sources } from './source.js';
+import { Sources } from './source.js';
+import { SourceError } from './source-contract.js';
 import { DATA_SHARING_POLICIES, readDataSharingConsent, registryDataSharingPolicies, requiresDataSharing, requiresExplicitDataSharing } from './data-sharing.js';
-import type { Source } from './source.js';
+import type { Source } from './source-contract.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { setupFailureReason } from './setup-failure.js';
 

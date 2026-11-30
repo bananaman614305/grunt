@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { SourceError } from './source.js';
+import { SourceError } from './source-contract.js';
 const exec = promisify(execFile);
 export async function executable(name: string) {
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {

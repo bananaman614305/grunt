@@ -1,6 +1,6 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostics.js';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
+import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -19,8 +19,8 @@ import {
   writeVaultEntry
 } from './vault.js';
 import { classifyHttpFailure } from './provider-error.js';
-import { lengthLimited, SourceError, requestRefusal } from './source.js';
-import type { Completion, ModelRequest, Source } from './source.js';
+import { lengthLimited, SourceError, requestRefusal } from './source-contract.js';
+import type { Completion, ModelRequest, Source } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 import { MetadataFlights } from './metadata-flight.js';
 

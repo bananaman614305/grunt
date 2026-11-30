@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { recordTransport } from './diagnostics.js';
-import { SourceError } from './source.js';
+import { recordTransport } from './diagnostic-types.js';
+import { SourceError } from './source-contract.js';
 
 export type AcpJson = Record<string, unknown>;
 

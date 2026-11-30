@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DelegatingSource } from './delegating-source.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError } from './source.js';
-import type { ModelRequest, Source } from './source.js';
+import { SourceError } from './source-contract.js';
+import type { ModelRequest, Source } from './source-contract.js';
 import { observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
 
 // A provider that answers a saved key with HTTP 403, or says the account is

@@ -6,11 +6,13 @@ import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { configRoot, gruntEnv } from '../brand.js';
 import { readDataSharingConsent } from './data-sharing.js';
-import { diagnosticFetch } from './diagnostics.js';
+import { diagnosticFetch } from './diagnostic-types.js';
 import { FREE_API_PROVIDERS, FreeApi } from './free-api.js';
-import { SourceError } from './source.js';
+import { createActivityTimeout } from './http-transport.js';
+import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
+import { SourceError } from './source-contract.js';
 import type { FreeApiGrant } from './free-api.js';
-import type { ModelRequest, Source } from './source.js';
+import type { ModelRequest, Source } from './source-contract.js';
 
 const origin = 'https://inference-api.nousresearch.com';
 export const NOUS_FREE_MODEL = FREE_API_PROVIDERS.nous.model;
@@ -131,7 +133,7 @@ async def request():
     await runner.setup()
     try:
         await web.UnixSite(runner, path).start()
-        async with ClientSession(connector=UnixConnector(path=path), timeout=ClientTimeout(total=150)) as client:
+        async with ClientSession(connector=UnixConnector(path=path), timeout=ClientTimeout(total=None, sock_connect=30, sock_read=150)) as client:
             async with client.post("http://localhost/v1/chat/completions", data=data,
                                    headers={"Content-Type": "application/json"}, allow_redirects=False) as response:
                 result = {"status": response.status}
@@ -216,10 +218,11 @@ async function makeHermesSocketDirectory() {
 async function hermesRequest(directory: string, mode: 'check' | 'complete', signal: AbortSignal, env?: NodeJS.ProcessEnv, body?: string): Promise<Response> {
   signal.throwIfAborted();
   const paths = nousHermesPaths(directory, env);
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(mode === 'check' ? 20_000 : 165_000)]);
+  const timer = createActivityTimeout(signal, new AbortController().signal, mode === 'check' ? 20_000 : 165_000);
+  const deadline = timer.signal;
   const socketDirectory = mode === 'complete' ? await makeHermesSocketDirectory() : undefined;
   // The parent owns the socket directory so it can remove it even after killing Hermes.
-  const release = async () => { if (socketDirectory) await rm(socketDirectory, { recursive: true, force: true }).catch(() => {}); };
+  const release = async () => { timer.clear(); if (socketDirectory) await rm(socketDirectory, { recursive: true, force: true }).catch(() => {}); };
   let stop = release;
   const invalid = () => new Error('Hermes subscription proxy returned an invalid response');
   try {
@@ -241,7 +244,7 @@ async function hermesRequest(directory: string, mode: 'check' | 'complete', sign
       deadline.throwIfAborted();
       const next = await stdout.next();
       deadline.throwIfAborted();
-      if (!next.done) return next.value;
+      if (!next.done) { timer.touch(); return next.value; }
       if (await closed !== 0) throw new Error('Hermes subscription proxy failed');
     };
     const header: Buffer[] = [];
@@ -328,6 +331,7 @@ export class Nous implements Source {
     this.directory = options.directory ?? configRoot(options.env);
     this.source = new FreeApi('nous', {
       loadGrant: () => this.grant(),
+      parseQuotaDelay: async response => nousQuotaDelay(response.headers, await readQuotaError(response)),
       fetcher: options.fetcher ?? (async (input, init) => {
         if (String(input) !== completionURL || init?.method !== 'POST' || typeof init.body !== 'string' || !init.signal) {
           throw new Error('Unexpected Nous completion transport request');

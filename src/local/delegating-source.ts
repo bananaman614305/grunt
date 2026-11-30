@@ -1,4 +1,4 @@
-import type { ModelRequest, Source, SourceError } from './source.js';
+import type { ModelRequest, Source, SourceError } from './source-contract.js';
 
 /** Preserve adapter capabilities when adding a guard around dispatch. */
 export class DelegatingSource implements Source {

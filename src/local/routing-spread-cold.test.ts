@@ -181,3 +181,20 @@ it('marks a ready source not routable while a fresh negative check bars it', asy
   clock += 31_000;
   expect(row().routable).toBe(false); // state is now unavailable until a positive check
 });
+
+it('lets a higher-ranked cold-fallback probe settle before committing to a faster lower-weight route', async () => {
+  const cloudflare = make('cloudflare', delayed(10));
+  const kilo = make('kilo', delayed(60));
+  const picked: string[] = [];
+  const cfAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'cloudflare')!, fit: 'possible' as const, weight: 0.1 };
+  const kiloAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'kilo')!, fit: 'great' as const, weight: 0.9 };
+  const router = new StickyRouter([cloudflare, kilo], {
+    registry: () => ({ ...bundledRegistry, adapters: [cfAdapter, kiloAdapter] }),
+    // Draw from the front of the weighted list so kilo wins whenever it joins the draw.
+    random: () => 0.5,
+    attempt: async source => { picked.push(source.id); return { text: source.id }; }
+  });
+  routers.push(router);
+  await expect(router.complete(ask('fallback task'), AbortSignal.timeout(5000))).resolves.toEqual({ text: 'kilo' });
+  expect(picked).toEqual(['kilo']);
+});

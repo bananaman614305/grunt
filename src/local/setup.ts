@@ -29,7 +29,6 @@ import { configRoot, gruntEnv } from '../brand.js';
 import { verifyKiloAccess } from './kilo.js';
 import { DATA_SHARING_POLICIES, dataSharingPolicies, readDataSharingConsent, registryDataSharingPolicies, requiresExplicitDataSharing } from './data-sharing.js';
 import { isLocalVaultReference, localVaultReference, parseLocalVaultReference, resolveSquireGrant, readGrantReceipt, validateProviderGrant, writeDeclarativeProviderGrant, writeGrantReceipt, writePrivateProviderGrant } from './provider-grant.js';
-import type { SquireGrantSource } from './provider-grant.js';
 import type { FreeApiGrant } from './free-api.js';
 import { assertProviderNotRefused, clearProviderRefusal, isAccountRefusal, isAccountRefusalText, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
 import {
@@ -65,23 +64,15 @@ import type {
   SignupSession
 } from './signup-mcp.js';
 import { setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
-import { SourceError } from './source.js';
-import type { Source } from './source.js';
+import { SourceError } from './source-contract.js';
+import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
 
-export interface ProvisionInput {
-  service: string;
-  plan: string;
-  project_name: string;
-  category: string;
-  cost_cents: number;
-  recurrence: 'one_time' | 'monthly' | 'yearly' | 'none';
-  idempotency_key?: string;
-}
+import type { ProvisionInput, SetupSquire, SquireCredential as Credential, SquireCredentialExportResult, SquireDiagnostic, SquireRun as Run } from './setup-squire.js';
+export type { ProvisionInput, SetupSquire, SquireCredentialExportResult } from './setup-squire.js';
 export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.cloudflare.com/profile/api-tokens', groq: 'https://console.groq.com/keys', gemini: 'https://aistudio.google.com/apikey', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gateway.darusalfatah.id/', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
 export type Provider = keyof typeof PROVIDERS;
 export { NVIDIA_DEEPSEEK } from './nvidia.js';
-type Credential = { service: string | null; reference: string; field_names: string[]; auth_strategy?: string | null };
 const sameService = (credential: Credential, service: string) => credential.service?.trim().toLowerCase() === service.trim().toLowerCase();
 function apiKeyField(credential: Credential, provider: Provider): string | undefined {
   return credential.field_names.find(field => {
@@ -90,8 +81,6 @@ function apiKeyField(credential: Credential, provider: Provider): string | undef
     return ['apikey', 'key', 'token', 'value', 'secret', 'apitoken', 'accesstoken'].includes(name);
   });
 }
-type SquireDiagnostic = { question?: string; confidence?: number; reason?: string };
-type Run = { run: { id: string; state: string }; decision: 'silent' | 'needs_approval' | 'reject' | 'drop'; approval_url?: string; reason?: string; diagnostic?: SquireDiagnostic };
 // Select only diagnostic text, never serialize the browser result or vault data.
 function setupReason(...values: unknown[]): string {
   return [...new Set(values.filter((value): value is string => typeof value === 'string')
@@ -152,19 +141,6 @@ function connectionReason(value: string): string {
     .replace(/[A-Za-z0-9_+/-]{32,}={0,2}/g, '[redacted]')
     .replace(/\p{Cc}|\p{Cf}/gu, ' ').replace(/\s+/g, ' ').trim();
 }
-// The browser adapter implements this narrow setup contract. It does not use
-// the SDK's legacy runs API: signup is driven by local operate_drive calls.
-export interface SetupSquire extends SquireGrantSource {
-  credentials: {
-    list(): Promise<Credential[]>;
-    grant(reference: string): Promise<{ base_url: string; token: string }>;
-  };
-  runs: { start(input: ProvisionInput): Promise<Run>; get(id: string): Promise<{ state: string; approval_url?: string; reason?: string; diagnostic?: SquireDiagnostic }>; timeout?(id: string): Promise<void> };
-}
-export type SquireCredentialExportResult =
-  | { status: 'credential_fetched'; fields: Record<string, unknown> }
-  | { status: 'approval_pending'; approval_id: string; approval_url: string; expires_at?: string }
-  | { status: 'refused'; reason: string };
 export class SetupPending extends Error {}
 export class SetupFailure extends Error {}
 

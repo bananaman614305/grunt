@@ -1,5 +1,5 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observeAttemptDispatch, currentDiagnosticContext, diagnosticFetch } from './diagnostics.js';
+import { observeAttemptDispatch, currentDiagnosticContext, diagnosticFetch } from './diagnostic-types.js';
 import { constants } from 'node:fs';
 import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
@@ -19,9 +19,9 @@ import {
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source.js';
+import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
 import { bannedResponse } from './provider-refusal.js';
-import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
+import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
 
 export const BEATAPI_MODEL = 'deepseek-v4.1-flash-free';
 export const BEATAPI_GLM_MODEL = 'glm-5.3-flash-free';

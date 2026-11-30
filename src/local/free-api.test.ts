@@ -225,3 +225,47 @@ it('records a content-free ending on a free-API reply', async () => {
   expect(result).toEqual({ text: 'hi', inputTokens: 3, outputTokens: 2 });
   expect(endingOf(result)).toEqual({ finish: 'other', toolCalls: false, reasoningTokens: 1 });
 });
+
+it('keeps an actively progressing SSE stream alive past the initial connect timeout and reports stream timeout accurately on stall', async () => {
+  const encoder = new TextEncoder();
+  const active = new FreeApi('cloudflare', {
+    loadGrant: async () => grant,
+    timeout: 60,
+    fetcher: async () => new Response(new ReadableStream<Uint8Array>({
+      async start(controller) {
+        for (const chunk of ['part-1 ', 'part-2 ', 'part-3 ', 'part-4']) {
+          await new Promise(resolve => setTimeout(resolve, 35));
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: '@cf/google/gemma-4-26b-a4b-it', choices: [{ index: 0, delta: { content: chunk }, finish_reason: null }] })}\n\n`));
+        }
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: '@cf/google/gemma-4-26b-a4b-it', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`));
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      }
+    }), { headers: { 'content-type': 'text/event-stream' } })
+  });
+  await expect(active.complete({ ...request, model: 'cloudflare', stream: true }, AbortSignal.timeout(2000)))
+    .resolves.toMatchObject({ text: 'part-1 part-2 part-3 part-4' });
+  await active.close();
+
+  const stalled = new FreeApi('cloudflare', {
+    loadGrant: async () => grant,
+    timeout: 45,
+    fetcher: async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: '@cf/google/gemma-4-26b-a4b-it', choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] })}\n\n`));
+      }
+    }), { headers: { 'content-type': 'text/event-stream' } })
+  });
+  await expect(stalled.complete({ ...request, model: 'cloudflare', stream: true }, AbortSignal.timeout(2000)))
+    .rejects.toMatchObject({ code: 'timeout', message: 'cloudflare stream timed out', diagnostics: { httpStatus: 200, failureReason: 'deadline' } });
+  await stalled.close();
+});
+
+it('does not advertise streaming progress capabilities when allowStream is false', () => {
+  const nonStreaming = new FreeApi('gemini', { allowStream: false });
+  expect(nonStreaming.reportsOutput).toBe(false);
+  expect(nonStreaming.reportsProgress).toBe(false);
+  const streaming = new FreeApi('cloudflare');
+  expect(streaming.reportsOutput).toBe(true);
+  expect(streaming.reportsProgress).toBe(true);
+});

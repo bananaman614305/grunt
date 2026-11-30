@@ -1,11 +1,11 @@
-import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source.js';
-import { SourceError, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure } from './source.js';
+import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
+import { SourceError, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure } from './source-contract.js';
+import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
-import { routingOutputProgress, acceptRoutingCompletion } from './routing.js';
 import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
-import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostics.js';
-import type { DiagnosticContext, DiagnosticEvent, DiagnosticsStore } from './diagnostics.js';
+import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 import { routingFailureSignature, toolFailureSignature, currentRoutingWorkload, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
 import type { RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
@@ -93,7 +93,7 @@ const detail: Record<SourceState, string> = {
 // snapshot never calls a provider, reads credentials, or stores request content.
 export class SourceStatus {
   private observations = new Map<string, Observation>();
-  private diagnostics: DiagnosticsStore | undefined;
+  private diagnostics: DiagnosticSink | undefined;
   private history: RoutingHistory | undefined;
   private notifyRestoredHold?: (id: string, at: number) => void;
   get schedulesRecovery() { return this.notifyRestoredHold !== undefined; }
@@ -130,7 +130,7 @@ export class SourceStatus {
     if (backoff && backoff.until > this.now()) return false;
     return true;
   }
-  setDiagnostics(store: DiagnosticsStore) { this.diagnostics = store; }
+  setDiagnostics(store: DiagnosticSink) { this.diagnostics = store; }
   observePositiveAvailability(observer: (id: string, at: number) => void) {
     this.availabilityObservers.add(observer);
     return () => this.availabilityObservers.delete(observer);
@@ -505,7 +505,7 @@ export class SourceStatus {
   async complete(source: Source, request: ModelRequest, signal: AbortSignal, guard?: ObservationGuard): Promise<Completion> {
     const parent = currentDiagnosticContext() ?? { requestId: randomUUID(), kind: 'diagnostic' as const };
     const attemptModel: NonNullable<DiagnosticContext['attemptModel']> = {};
-    if (!this.diagnostics) return withDiagnosticContext({ ...parent, attemptModel }, () => this.observedComplete(source, request, signal, guard));
+    if (!this.diagnostics) return withDiagnosticContext({ ...parent, attemptModel }, () => withAttemptStream(source.id, () => this.observedComplete(source, request, signal, guard)));
     const attemptId = randomUUID(), started = this.now(), startedMono = performance.now();
     const base = { version: 1 as const, requestId: parent.requestId, kind: parent.kind, attemptId, source: source.id };
     this.diagnostics.record({ ...base, id: randomUUID(), at: started, type: 'attempt.start',
@@ -524,7 +524,7 @@ export class SourceStatus {
         this.diagnostics!.setAttemptProgress(base.requestId, attemptId, at);
       };
       try {
-        const result = await this.observedComplete(source, request, signal, guard, output), ending = endingOf(result);
+        const result = await withAttemptStream(source.id, () => this.observedComplete(source, request, signal, guard, output)), ending = endingOf(result);
         const model = answeredModel.get(result);
         this.diagnostics!.record({ ...sanitizeSafeDiagnosticMetadata(result.diagnostics), ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
           ...(firstProgressAt === undefined ? {} : { firstOutputMs: Math.max(0, firstProgressAt - started) }),

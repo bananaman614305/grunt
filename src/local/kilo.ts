@@ -3,12 +3,14 @@ import type { ValidateFunction } from 'ajv';
 import { readDataSharingConsent } from './data-sharing.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
+import { createActivityTimeout } from './http-transport.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { completionEnding, emitStreamText, endingOf, hasEmittedStreamText, messageText, resetUncommittedStreamReply, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source.js';
+import { completionEnding, endingOf, messageText, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source-contract.js';
+import { emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { observeAvailabilityFailure } from './provider-error.js';
-import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostics.js';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
-import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
+import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
+import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
 import type { DeclarativeAdapter } from '../registry.js';
 
 export const KILO_PARTICLE = 'particle-ai/particle-1:free';
@@ -246,7 +248,10 @@ export class Kilo implements Source {
     }
   }
   private async once(request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
-    const timeout = this.options.timeout, signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0 ? Math.min(180000, Math.ceil(timeout)) : 180000)]);
+    const timeout = this.options.timeout;
+    const deadline = createActivityTimeout(caller, this.shutdown.signal, typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0 ? Math.min(180000, Math.ceil(timeout)) : 180000);
+    const signal = deadline.signal;
+    const touchProgress = () => { deadline.touch(); output?.(); };
     try {
       signal.throwIfAborted();
       const wantsImage = request.imageInput === true || hasImageParts(request.messages);
@@ -284,7 +289,7 @@ export class Kilo implements Source {
       for (let index = 0; index < order.length; index++) {
         const model = order[index]!;
         try {
-          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model)), endpoint, grant, request, messages, validators, limit, signal, output);
+          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model)), endpoint, grant, request, messages, validators, limit, signal, touchProgress);
           this.preferred = model; return completion;
         } catch (error) {
           // A revoked or expired saved token gets HTTP 401. Anonymous free access
@@ -312,6 +317,8 @@ export class Kilo implements Source {
       if (signal.aborted) throw new SourceError('timeout', 'Kilo request timed out');
       if (error instanceof SourceError) throw error;
       throw new SourceError('upstream', 'Kilo request failed');
+    } finally {
+      deadline.clear();
     }
   }
   private async ask(model: string, { body, constrained }: { body: string; constrained: boolean }, endpoint: string, grant: { token: string } | undefined, request: ModelRequest, messages: ModelRequest['messages'],
