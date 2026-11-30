@@ -50,14 +50,32 @@ const PI_MODEL_INPUT = ['text'] as const;
 export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openrouter' } as const;
 export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
 export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning and registers the Grunt look tool.
+import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
+const OPEN_READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK || 0);
 const NO_VISION_MESSAGE = 'no vision model available right now';
 
 function textResult(text) {
   return { content: [{ type: 'text', text }] };
+}
+
+async function readBoundedFile(file, maxBytes, signal) {
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+    const buffer = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, maxBytes - total + 1));
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) return null;
+    chunks.push(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+  }
+  return Buffer.concat(chunks, total);
 }
 
 function detectImageMime(bytes) {
@@ -158,14 +176,16 @@ export default function gruntSessionExtension(pi) {
       let file;
       let bytes;
       try {
-        file = await open(fullPath, 'r');
+        file = await open(fullPath, OPEN_READ_FLAGS);
         const info = await file.stat();
         if (!info.isFile()) return textResult('Cannot inspect ' + imagePath + ': path is not a file.');
         if (info.size === 0) return textResult('Cannot inspect ' + imagePath + ': image file is empty.');
         if (info.size > MAX_IMAGE_BYTES) return textResult('Cannot inspect ' + imagePath + ': image exceeds the 16 MiB limit.');
-        bytes = await file.readFile();
-        if (bytes.length > MAX_IMAGE_BYTES) return textResult('Cannot inspect ' + imagePath + ': image exceeds the 16 MiB limit.');
+        bytes = await readBoundedFile(file, MAX_IMAGE_BYTES, signal);
+        if (bytes === null) return textResult('Cannot inspect ' + imagePath + ': image exceeds the 16 MiB limit.');
+        if (bytes.length === 0) return textResult('Cannot inspect ' + imagePath + ': image file is empty.');
       } catch (error) {
+        if (signal?.aborted) throw error;
         const code = error && typeof error === 'object' ? error.code : undefined;
         if (code === 'ENOENT') return textResult('Cannot inspect ' + imagePath + ': file not found.');
         return textResult('Cannot inspect ' + imagePath + ': file could not be read.');

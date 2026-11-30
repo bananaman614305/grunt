@@ -1,6 +1,6 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -864,10 +864,24 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
     expect(await look.execute('call_empty', { image_path: 'shot.png', question: 'check HUD' }, undefined, undefined, gruntCtx))
       .toEqual({ content: [{ type: 'text', text: 'no vision model available right now' }] });
 
-    // Non-image, missing file, directory, and non-Grunt model return plain text without throwing.
+    // Non-image, missing file, directory, oversized file, FIFO named pipe, and non-Grunt model return plain text without throwing or hanging.
     expect((await look.execute('call_txt', { image_path: 'notes.txt', question: 'check' }, undefined, undefined, gruntCtx)).content[0]!.text).toMatch(/unsupported image format/i);
     expect((await look.execute('call_missing', { image_path: 'missing.png', question: 'check' }, undefined, undefined, gruntCtx)).content[0]!.text).toMatch(/file not found/i);
     expect((await look.execute('call_dir', { image_path: 'subdir', question: 'check' }, undefined, undefined, gruntCtx)).content[0]!.text).toMatch(/not a file/i);
+    const hugePath = join(dir, 'huge.png');
+    await writeFile(hugePath, pngBytes);
+    await truncate(hugePath, 16 * 1024 * 1024 + 1);
+    expect((await look.execute('call_huge', { image_path: 'huge.png', question: 'check' }, undefined, undefined, gruntCtx)).content[0]!.text).toMatch(/16 MiB limit/i);
+    if (process.platform !== 'win32') {
+      const fifoPath = join(dir, 'pipe.png');
+      const mk = spawnSync('mkfifo', [fifoPath]);
+      if (mk.status === 0) {
+        const started = Date.now();
+        const fifoResult = await look.execute('call_fifo', { image_path: 'pipe.png', question: 'check' }, undefined, undefined, gruntCtx);
+        expect(Date.now() - started).toBeLessThan(2000);
+        expect(fifoResult.content[0]!.text).toMatch(/not a file/i);
+      }
+    }
     expect(await look.execute('call_other', { image_path: 'shot.png', question: 'check' }, undefined, undefined, { cwd: dir, model: { provider: 'anthropic' } }))
       .toEqual({ content: [{ type: 'text', text: 'no vision model available right now' }] });
   } finally {
