@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-11-29T21:07:52.292Z",
+  "published": "2026-11-30T03:25:00.000Z",
   "adapters": [
     {
       "id": "opencode",
@@ -158,6 +158,7 @@
       "install": "builtin:kenari",
       "signup": "https://kenari.id/login",
       "model": "ernie-5-5-flash-preview:free",
+      "fit": "poor",
       "hints": "On /overview open 'API Keys' (/keys). Press 'Buat API Key', type the supplied key_name in 'Label (opsional)', then open 'Pengaturan lanjutan', choose 'Model tertentu' and tick the checkbox 'ernie-5-5-flash-preview:free' (scroll to it; do not type into 'Cari model...'). Press 'Buat Key'. The new key is shown once: press its copy button so it is stored, then finish. Never press 'Ganti key' (rotate) or 'Cabut key' (revoke)."
     },
     {
@@ -237,6 +238,7 @@
       "install": "builtin:aperture-ai",
       "signup": "https://www.aperture-ai.run/login.html",
       "model": "baidu/ernie-5.5-flash-preview:free",
+      "fit": "poor",
       "hints": "On /login.html press 'Continue with Google' and choose the Squire-connected account. Then open 'Chat' (/chat-app/) and press 'Dashboard': the account API key is shown there with a 'Copy' button. Press 'Copy' so it is stored, then finish; there is no create step."
     },
     {
@@ -475,6 +477,7 @@
       "install": "declarative:openai",
       "signup": "https://dash.anyapi.ai/sign-in",
       "model": "nvidia/nemotron-3.5-lightning:free",
+      "fit": "poor",
       "expires": "2027-02-28",
       "hints": "On dash.anyapi.ai/sign-in press 'Continue with Google' and choose the Squire-connected Google account (or press 'Sign Up', type the Squire email and a new password twice, and press 'Sign Up'). If the 'Welcome to AnyAPI' tour modal appears, step through 'Start the tour' -> 'Next: your API key' -> 'Next: your team' -> 'Next: plans' -> 'Done' (do NOT choose any paid plan). Stay strictly on the Free plan ($0/mo, 100K ANY tokens/day). Open 'API Keys' in the sidebar (https://dash.anyapi.ai/?page=api-keys), press 'Create New Key', keep defaults ('You', 'All Team Models', 'Default'), press 'Create Key', and press the copy button next to the generated sk- key so it is stored, then finish. Never choose Pay-as-you-go, Developer, Pro or Enterprise, never press Top Up, upgrade or billing, never add a card, and never revoke keys.",
       "declarative": {
@@ -525,7 +528,8 @@
       ],
       "install": "builtin:cloudflare",
       "signup": "https://dash.cloudflare.com/profile/api-tokens",
-      "model": "@cf/google/gemma-4-26b-a4b-it"
+      "model": "@cf/google/gemma-4-26b-a4b-it",
+      "fit": "poor"
     },
     {
       "id": "gemini",
@@ -538,7 +542,8 @@
       ],
       "install": "builtin:gemini",
       "signup": "https://aistudio.google.com/apikey",
-      "model": "gemini-3.5-flash-lite"
+      "model": "gemini-3.5-flash-lite",
+      "fit": "poor"
     }
   ],
   "candidates": [

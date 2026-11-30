@@ -2,7 +2,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { HARNESSES, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, opencodeProfilePath, runHarness } from './harnesses.js';
+import { HARNESSES, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, opencodeProfilePath, runHarness } from './harnesses.js';
 
 let dir: string;
 afterEach(async () => { vi.unstubAllEnvs(); if (dir) await rm(dir, { recursive: true, force: true }); });
@@ -26,7 +26,9 @@ it('Pi: uses an efficient working window without changing global compaction sett
   await writeFile(join(dir, 'settings.json'), settings, { mode: 0o600 });
   await configurePi(19878, { env });
   const written = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text', 'image'], contextWindow: 128000, maxTokens: 65536 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text', 'image'], contextWindow: 128000, maxTokens: 65536, compat: PI_MODEL_COMPAT });
+  expect(await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
+  expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
   expect(await readFile(join(dir, 'settings.json'), 'utf8')).toBe(settings);
   expect((await stat(join(dir, 'models.json'))).mode & 0o777).toBe(0o600);
 });
@@ -52,7 +54,8 @@ it('Pi migration updates the managed legacy working window and output budget and
   expect(first.contextChanged).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result).toEqual({ ...f.saved, providers: { ...f.saved.providers, grunt: { ...f.saved.providers.grunt,
-    models: [{ ...f.saved.providers.grunt.models[0], input: ['text', 'image'], contextWindow: 128000, maxTokens: 65536 }] } } });
+    models: [{ ...f.saved.providers.grunt.models[0], input: ['text', 'image'], contextWindow: 128000, maxTokens: 65536, compat: PI_MODEL_COMPAT }] } } });
+  expect(await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect(first.changed && first.backup && JSON.parse(await readFile(first.backup, 'utf8'))).toEqual(f.saved);
   expect(first.changed && first.backup && (await stat(first.backup)).mode & 0o777).toBe(0o600);
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
@@ -124,13 +127,31 @@ it('Pi migration can explicitly change an authorized owner window while preservi
   const provider = managedPi(8793, 200000);
   provider.models[0]!.maxTokens = 65536;
   provider.models[0]!.input = ['text', 'image'];
+  (provider.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
   const f = await piFixture(provider);
+  await mkdir(join(dir, 'extensions'), { recursive: true, mode: 0o700 });
+  await writeFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
   expect(await migrateManagedPiWorkingContext(8792, f.env, { fromContextWindows: [200000] })).toEqual({ changed: false });
   expect(await migrateManagedPiWorkingContext(8793, f.env)).toEqual({ changed: false });
   expect((await migrateManagedPiWorkingContext(8793, f.env, { workingContextTokens: 65536, fromContextWindows: [200000] })).changed).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result.providers.grunt.baseUrl).toBe('http://127.0.0.1:8793/v1');
   expect(result.providers.grunt.models[0].contextWindow).toBe(65536);
+});
+
+it('Pi setup preserves custom compat overrides and unmanaged grunt-session extensions', async () => {
+  const provider = managedPi(19878, 128000);
+  provider.models[0]!.maxTokens = 65536;
+  provider.models[0]!.input = ['text', 'image'];
+  (provider.models[0] as Record<string, unknown>).compat = { sendSessionAffinityHeaders: false, customFlag: true };
+  const f = await piFixture(provider);
+  await mkdir(join(dir, 'extensions'), { recursive: true, mode: 0o700 });
+  const customExt = '// Custom user extension\nexport default function () {}\n';
+  await writeFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), customExt, { mode: 0o600 });
+  await configurePi(19878, { env: f.env });
+  const written = JSON.parse(await readFile(f.path, 'utf8'));
+  expect(written.providers.grunt.models[0].compat).toMatchObject({ sendSessionAffinityHeaders: false, customFlag: true });
+  expect(await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8')).toBe(customExt);
 });
 
 it('Pi migration does not create a missing profile or configuration directory', async () => {

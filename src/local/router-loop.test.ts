@@ -36,10 +36,10 @@ const tools = [{ type: 'function' as const, function: { name: 'operate_drive', p
 const ask = (content: string, withTools = false): ModelRequest => ({ model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: withTools ? tools : [], stream: false });
 const source = (id: string, fail?: () => SourceError): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true),
   complete: vi.fn(async () => { if (fail) throw fail(); return { text: `${id} done` }; }) });
-function pool(fail: () => SourceError) {
+function pool(fail: () => SourceError, options: { sessionIdleTtlMs?: number } = {}) {
   let now = Date.parse('2026-11-20T00:00:00Z');
   const a = source('opencode', fail), b = source('kilo');
-  const sources = new Sources([a, b], { registry: () => registry, random: () => 0, now: () => now });
+  const sources = new Sources([a, b], { registry: () => registry, random: () => 0, now: () => now, ...options });
   return { a, b, sources, advance: (ms: number) => { now += ms; } };
 }
 // Each failure lands after the previous bench (<= 2 h) and within the 6 h window.
@@ -90,7 +90,9 @@ it('never retires a route for quota, which is availability rather than failure',
 });
 
 it('hands the driver\'s task to the next tool-capable route when its bound route is retired', async () => {
-  const routes = pool(() => new SourceError('upstream', 'Synthetic outage'));
+  // failRepeatedly advances the synthetic clock across multi-hour cooldowns to retire opencode;
+  // keep the task's binding alive across that simulated retirement window.
+  const routes = pool(() => new SourceError('upstream', 'Synthetic outage'), { sessionIdleTtlMs: 24 * 60 * 60 * 1000 });
   vi.mocked(routes.a.complete).mockResolvedValueOnce({ text: 'opencode drives' });
   const turn = ask('Set up the free zro provider', true);
   await expect(routes.sources.complete(turn, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode drives' });

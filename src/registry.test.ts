@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, resolveRegistryMigrations, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, adapterFit, bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isLastResortAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, resolveRegistryMigrations, validateRegistry } from './registry.js';
 import type { Adapter } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
@@ -26,6 +26,20 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   expect(bundledRegistry.adapters.some(a => /qwen|freebuff|apinex/.test(a.id))).toBe(false);
   // The owner excludes Cloudflare Qwen; the Cloudflare route pins Gemma 4.
   expect(bundledRegistry.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
+  // Weak/tiny models stay configured in the registry strictly as last-resort (`fit: 'poor'`).
+  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi'];
+  for (const id of lastResortIds) {
+    const adapter = bundledRegistry.adapters.find(a => a.id === id);
+    expect(adapter, id).toBeDefined();
+    expect(adapter?.fit, id).toBe('poor');
+    expect(adapterFit(adapter!), id).toBe('poor');
+    expect(isLastResortAdapter(adapter!), id).toBe(true);
+  }
+  for (const id of ['zro', 'tokenharbor', 'runcrate', 'kilo', 'opencode', 'livekit', 'beatapi', 'darus', 'millionseek', 'inferall']) {
+    const adapter = bundledRegistry.adapters.find(a => a.id === id)!;
+    expect(isLastResortAdapter(adapter), id).toBe(false);
+    expect(adapterFit(adapter), id).toBe('possible');
+  }
   expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').map(a => [a.id, a.weight])).toEqual([
     ['opencode', 0.12], ['kilo', 0.10], ['zro', 0.16], ['tokenharbor', 0.24], ['runcrate', 0.18]
   ]);
