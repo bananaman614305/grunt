@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { rm } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
-import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, localOptInAdapterIds } from '../registry.js';
+import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedRuntimeAdapter } from '../registry.js';
 import type { DeclarativeAdapter, Registry } from '../registry.js';
 import { BROWSER_CONCURRENCY } from './parallel.js';
 import { Nvidia, writeNvidiaGrant } from './nvidia.js';
@@ -135,10 +135,7 @@ function setupStopped(message: string, ...values: unknown[]): Error {
 }
 // Connection diagnostics are untrusted child output. Redact before truncating.
 function connectionReason(value: string): string {
-  return value
-    .replace(/\bBearer\s+\S+/gi, '[redacted]')
-    .replace(/(?:sk-|gsk_|ghp_|eyJ)[A-Za-z0-9_+/.=-]*/g, '[redacted]')
-    .replace(/[A-Za-z0-9_+/-]{32,}={0,2}/g, '[redacted]')
+  return redactVaultSecrets(value)
     .replace(/\p{Cc}|\p{Cf}/gu, ' ').replace(/\s+/g, ' ').trim();
 }
 export class SetupPending extends Error {}
@@ -427,7 +424,12 @@ interface InProcessSignupClient {
   callTool(
     request: { name: string; arguments?: ObjectValue },
     _schema?: unknown,
-    options?: { timeout?: number; signal?: AbortSignal }
+    options?: {
+      timeout?: number;
+      signal?: AbortSignal;
+      provider?: string;
+      takeSlotRelease?: () => (() => void) | undefined;
+    }
   ): Promise<{ content: { type: string; text?: string }[]; structuredContent?: ObjectValue; isError?: boolean }>;
   listTools(): Promise<{ tools: Tool[] }>;
   close(): Promise<void>;
@@ -525,12 +527,8 @@ export class BrowserSquire implements SetupSquire {
     goal: string;
     handle: ManagedEmbeddedSignupSession;
   }>();
-  private callProviders = new WeakMap<ObjectValue, string>();
-  private callSlotReleases = new WeakMap<ObjectValue, () => (() => void) | undefined>();
   private sessions = new Map<string, string>();
   private services = new Map<string, AbortController>();
-  private callSignals = new WeakMap<ObjectValue, AbortSignal>();
-  private queueSignals = new WeakMap<ObjectValue, AbortSignal>();
   private browserActive = 0;
   private browserQueue: { grant(): void }[] = [];
   private initialDriveSignal = new AbortController().signal;
@@ -626,15 +624,15 @@ export class BrowserSquire implements SetupSquire {
             throw new Error(`Embedded signup session ${existingId} is closed or unavailable`);
           }
           const storeObj = object(args.store);
-          const provider = this.callProviders.get(args)
+          const provider = options?.provider
             ?? (typeof args.service === 'string' ? args.service : undefined)
             ?? (typeof storeObj.service === 'string' ? storeObj.service : undefined)
             ?? tracked?.provider
             ?? 'unknown';
           const url = (typeof args.url === 'string' && args.url)
             || tracked?.url
-            || PROVIDERS[provider]
-            || registryEntry(this.options.registry?.() ?? bundledRegistry, provider, undefined)?.signup;
+            || registryEntry(this.options.registry?.() ?? bundledRegistry, provider, undefined)?.signup
+            || PROVIDERS[provider];
           if (!url) throw new Error(`No signup URL configured for ${provider}`);
           const goal = typeof args.goal === 'string' && args.goal.trim()
             ? args.goal
@@ -684,7 +682,7 @@ export class BrowserSquire implements SetupSquire {
             // Keep the browser slot bound to this live embedded session for as
             // long as it holds Grunt's signup turn so paused signups never
             // deadlock behind queued signups waiting on that same turn.
-            releaseSlot = this.callSlotReleases.get(args)?.();
+            releaseSlot = options?.takeSlotRelease?.();
             this.embeddedSessions.set(sessionId, { provider, url, goal, handle });
           }
           try {
@@ -772,17 +770,14 @@ export class BrowserSquire implements SetupSquire {
     // Let that one bounded create/drive finish, then close any late session.
     // Known-session calls can be aborted immediately and cleaned up by ID.
     const initial = name === 'operate_drive' && !args.session_id;
-    this.callSignals.set(args, initial ? this.initialDriveSignal : this.serviceSignal(provider));
-    // Waiting work must remain cancellable even when its eventual first call
-    // needs to retain a late response containing the owned browser session ID.
-    this.queueSignals.set(args, this.serviceSignal(provider));
-    this.callProviders.set(args, provider);
-    try { return await this.call(name, args); }
-    finally {
-      this.callSignals.delete(args);
-      this.queueSignals.delete(args);
-      this.callProviders.delete(args);
-    }
+    const serviceSignal = this.serviceSignal(provider);
+    return this.call(name, args, false, {
+      provider,
+      signal: initial ? this.initialDriveSignal : serviceSignal,
+      // Waiting work must remain cancellable even when its eventual first call
+      // needs to retain a late response containing the owned browser session ID.
+      queueSignal: serviceSignal
+    });
   }
   private async browserSlot(signal: AbortSignal, provider?: string): Promise<() => void> {
     signal.throwIfAborted();
@@ -851,26 +846,38 @@ export class BrowserSquire implements SetupSquire {
       throw new Error((reason ? `${instruction}: ${reason}` : instruction).slice(0, 300));
     }
   }
-  async call(name: string, args: ObjectValue, connectionCheck = false): Promise<ObjectValue> {
-    const provider = this.callProviders.get(args)
+  async call(
+    name: string,
+    args: ObjectValue,
+    connectionCheck = false,
+    callContext?: { provider?: string; signal?: AbortSignal; queueSignal?: AbortSignal }
+  ): Promise<ObjectValue> {
+    const provider = callContext?.provider
       ?? (typeof args.service === 'string' ? args.service : [...this.sessions].find(([, id]) => id === args.session_id)?.[0]);
-    const queueSignal = this.queueSignals.get(args) ?? (provider ? this.serviceSignal(provider) : this.signal);
+    const queueSignal = callContext?.queueSignal ?? (provider ? this.serviceSignal(provider) : this.signal);
     const sessionId = typeof args.session_id === 'string' && args.session_id.trim() ? args.session_id.trim() : undefined;
     const resumingOpenSession = name === 'operate_drive' && sessionId !== undefined && this.hasOpenEmbeddedSession(sessionId);
     let release = (name === 'operate_drive' || name === 'operate_start') && !resumingOpenSession
       ? await this.browserSlot(queueSignal, provider)
       : undefined;
-    if (release) {
-      this.callSlotReleases.set(args, () => {
-        const owned = release;
-        release = undefined;
-        return owned;
-      });
-    }
+    const takeSlotRelease = release ? () => {
+      const owned = release;
+      release = undefined;
+      return owned;
+    } : undefined;
     try {
       // A slot can be granted just before cancellation. Recheck before dispatch.
       if (release || resumingOpenSession) queueSignal.throwIfAborted();
-      const result = await this.client.callTool({ name, arguments: args }, undefined, { timeout: name === 'operate_finish' ? 10000 : 60000, ...(name === 'operate_finish' ? {} : { signal: this.callSignals.get(args) ?? queueSignal }) }).catch(error => {
+      const result = await this.client.callTool(
+        { name, arguments: args },
+        undefined,
+        {
+          timeout: name === 'operate_finish' ? 10000 : 60000,
+          ...(name === 'operate_finish' ? {} : { signal: callContext?.signal ?? queueSignal }),
+          ...(provider ? { provider } : {}),
+          ...(takeSlotRelease ? { takeSlotRelease } : {})
+        }
+      ).catch(error => {
         if (connectionCheck || isSignupConfigError(error)) throw error;
         throw new Error(`Squire ${name} is unavailable; resume setup after reconnecting Squire`);
       });
@@ -885,7 +892,6 @@ export class BrowserSquire implements SetupSquire {
       }
       throw new Error(`Squire ${name} returned an unsupported result`);
     } finally {
-      this.callSlotReleases.delete(args);
       release?.();
     }
   }
@@ -1039,7 +1045,7 @@ export class BrowserSquire implements SetupSquire {
   private async drive(provider: string, url?: string, goal?: string): Promise<Run> {
     if (this.closed) throw new Error('Squire setup is closed');
     const currentRegistry = this.options.registry?.() ?? bundledRegistry;
-    const resolvedUrl = url ?? PROVIDERS[provider] ?? registryEntry(currentRegistry, provider, undefined)?.signup;
+    const resolvedUrl = url ?? registryEntry(currentRegistry, provider, undefined)?.signup ?? PROVIDERS[provider];
     const id = registryEntry(currentRegistry, provider, resolvedUrl)?.id ?? provider;
     if (isRegistryRetired(currentRegistry, id)) throw new Error(`${id}: free offer is retired`);
     await assertProviderNotRefused(this.options.directory ?? configRoot(), id);
@@ -1491,10 +1497,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
   const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
   const ended = providers.find(id => isRegistryRetired(currentRegistry, id));
   if (ended) throw new Error(`${ended}: free offer is retired`);
-  const unsupported = providers.find(id => {
-    const entry = currentRegistry.adapters.find(adapter => adapter.id === id);
-    return !knownAdapters.has(id) && !localOptInAdapterIds.has(id) && !isDeclarativeAdapter(entry) && !isDeclarativeAppAdapter(entry);
-  });
+  const unsupported = providers.find(id => !isSupportedRuntimeAdapter(id, currentRegistry));
   if (unsupported) throw new Error('Choose a supported Grunt provider');
   // A provider that refused this account gets no new signup until the person
   // clears the refusal with `usegrunt add <provider> --force`.
@@ -1520,6 +1523,13 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     if (options.registry) options.squire.useRegistry(options.registry);
   }
   const squire = options.squire ?? owned!;
+  const ensureConnected = async () => { if (options.connect) await options.connect(); else await owned?.connect(); };
+  const signalOpt = options.signal ? { signal: options.signal } : {};
+  const consume = async (id: string, task: () => Promise<unknown>) => {
+    if (!providers.includes(id)) return;
+    await task();
+    providers = providers.filter(provider => provider !== id);
+  };
   try {
     for (const provider of [...providers]) {
       const declarative = currentRegistry.adapters.find(adapter => adapter.id === provider) ?? bundledDeclarativeEntry(provider);
@@ -1530,25 +1540,24 @@ export async function setup(notify = console.log, providers: string[] = [], opti
           signup: async goal => {
             const capture = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'captureGeminiKey'>>).captureGeminiKey;
             if (!capture) throw new Error(`${provider} requires browser-capable Trusty Squire`);
-            if (options.connect) await options.connect(); else await owned?.connect();
+            await ensureConnected();
             return capture.call(squire, signupUrl, goal);
           },
           ...(options.background !== undefined ? { background: options.background } : {}),
-          ...(options.signal ? { signal: options.signal } : {})
+          ...signalOpt
         });
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAdapter(declarative) && declarative.declarative.anonymousGateway === 'kilo') {
-        await verifyKiloAccess({ pinned: declarative, ...(options.signal ? { signal: options.signal } : {}) });
+        await verifyKiloAccess({ pinned: declarative, ...signalOpt });
         notify(`${declarative.declarative.name ?? provider}: exact free access verified; no account or API key required`);
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAdapter(declarative) && declarative.declarative.compatibleApi?.accountPath) {
-        await setupAccountPath(declarative, { directory: location, notify, ...(options.signal ? { signal: options.signal } : {}) });
+        await setupAccountPath(declarative, { directory: location, notify, ...signalOpt });
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAdapter(declarative) && !declarative.declarative.compatibleApi) {
         await setupDeclarativeApi(declarative, {
           directory: location, squire, notify, background: options.background ?? false,
-          connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-          ...(options.signal ? { signal: options.signal } : {})
+          connect: ensureConnected, ...signalOpt
         });
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAppAdapter(declarative)) {
@@ -1558,103 +1567,89 @@ export async function setup(notify = console.log, providers: string[] = [], opti
           notify,
           background: options.background ?? false,
           ...(options.force ? { force: true } : {}),
-          connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-          ...(options.signal ? { signal: options.signal } : {})
+          connect: ensureConnected, ...signalOpt
         });
         providers = providers.filter(id => id !== provider);
       }
     }
-    if (providers.includes('antseed-vikey')) {
-      await setupAntseedVikey({ directory: location, dataSharingApproved: approved, notify, ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'antseed-vikey');
-    }
-    if (providers.includes('kilo')) {
-      await verifyKiloAccess({ ...(options.signal ? { signal: options.signal } : {}) });
-      notify('Kilo: free model access verified; no account or API key required');
-      providers = providers.filter(provider => provider !== 'kilo');
-    }
-    if (providers.includes('ifm')) {
-      await setupIfm({ directory: location, squire, notify, background: options.background ?? false,
-        connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-        ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'ifm');
-    }
-    if (providers.includes('freepi')) {
-      await setupFreePi({ directory: location, squire: { signup: async (service, url, instructions, facts) => {
-        const signup = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'signup'>>).signup;
-        if (!signup) throw new Error('Free-Pi requires browser-capable Trusty Squire');
-        if (options.connect) await options.connect(); else await owned?.connect();
-        // The device code is a fact Squire types; dropping it left the field empty.
-        await signup.call(squire, service, url, instructions, facts);
-      } }, notify, background: options.background ?? false, ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'freepi');
-    }
-    if (providers.includes('nous')) {
-      await setupNous({ directory: location, notify, background: options.background ?? false, squire: squire as SetupSquire & Pick<BrowserSquire, 'signup'>,
+    const standaloneHandlers: [string, () => Promise<unknown>][] = [
+      ['antseed-vikey', () => setupAntseedVikey({ directory: location, dataSharingApproved: approved, notify, ...signalOpt })],
+      ['kilo', async () => {
+        await verifyKiloAccess({ ...signalOpt });
+        notify('Kilo: free model access verified; no account or API key required');
+      }],
+      ['ifm', () => setupIfm({ directory: location, squire, notify, background: options.background ?? false, connect: ensureConnected, ...signalOpt })],
+      ['freepi', () => setupFreePi({
+        directory: location,
+        squire: {
+          signup: async (service, url, instructions, facts) => {
+            const signup = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'signup'>>).signup;
+            if (!signup) throw new Error('Free-Pi requires browser-capable Trusty Squire');
+            await ensureConnected();
+            // The device code is a fact Squire types; dropping it left the field empty.
+            await signup.call(squire, service, url, instructions, facts);
+          }
+        },
+        notify, background: options.background ?? false, ...signalOpt
+      })],
+      ['nous', () => setupNous({
+        directory: location, notify, background: options.background ?? false,
+        squire: squire as SetupSquire & Pick<BrowserSquire, 'signup'>,
         connect: async () => { if (options.connect) await options.connect(); else if (owned) await owned.connect(); else if (squire instanceof BrowserSquire) await squire.connect(); },
-        ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'nous');
-    }
-    if (providers.includes('numes')) {
-      await setupNumes({ directory: location, squire, notify, background: options.background ?? false,
-        connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-        ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'numes');
-    }
-    if (providers.includes('crowllm')) {
-      await setupCrowLLM({ directory: location, squire, notify, background: options.background ?? false,
-        connect: async () => { if (options.connect) await options.connect(); else await owned?.connect(); },
-        ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'crowllm');
-    }
+        ...signalOpt
+      })],
+      ['numes', () => setupNumes({ directory: location, squire, notify, background: options.background ?? false, connect: ensureConnected, ...signalOpt })],
+      ['crowllm', () => setupCrowLLM({ directory: location, squire, notify, background: options.background ?? false, connect: ensureConnected, ...signalOpt })]
+    ];
+    for (const [id, task] of standaloneHandlers) await consume(id, task);
+
+    const browser = squire as SetupSquire & Pick<BrowserSquire, 'signup' | 'call' | 'cancelSignup'>;
+    const hybridSetups = { pollinations: setupPollinations, beatapi: setupBeatAPI, perch: setupPerch } as const;
     // Pollinations and Perch retain reuse-only background checks here;
     // BeatAPI can provision missing access while preserving its earlier receipt.
     if (options.background) {
-      const browser = squire as SetupSquire & Pick<BrowserSquire, 'signup' | 'call' | 'cancelSignup'>;
       for (const provider of ['pollinations', 'beatapi', 'perch'] as const) {
-        if (!providers.includes(provider)) continue;
-        await (provider === 'pollinations' ? setupPollinations : provider === 'beatapi' ? setupBeatAPI : setupPerch)({ directory: location, squire: browser, background: true,
-          dataSharingApproved: approved, notify, ...(options.signal ? { signal: options.signal } : {}) });
-        providers = providers.filter(id => id !== provider);
+        await consume(provider, () => hybridSetups[provider]({
+          directory: location, squire: browser, background: true, dataSharingApproved: approved, notify, ...signalOpt
+        }));
       }
     }
     if (!providers.length) return {};
     await owned?.connect();
     options.signal?.throwIfAborted();
     for (const provider of ['pollinations', 'beatapi', 'perch'] as const) {
-      if (!providers.includes(provider)) continue;
-      const browser = squire as SetupSquire & Pick<BrowserSquire, 'signup' | 'call' | 'cancelSignup'>;
-      if (typeof browser.signup !== 'function') throw new Error(`${provider} signup requires a browser-capable Squire client`);
-      await (provider === 'pollinations' ? setupPollinations : provider === 'beatapi' ? setupBeatAPI : setupPerch)({ directory: location, squire: browser,
-        dataSharingApproved: approved, notify, ...(options.signal ? { signal: options.signal } : {}),
-        ...(provider !== 'perch' && options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
-        ...(provider === 'beatapi' && options.upgradeBeatAPI ? { upgradeExisting: true } : {}) });
-      providers = providers.filter(id => id !== provider);
+      await consume(provider, async () => {
+        if (typeof browser.signup !== 'function') throw new Error(`${provider} signup requires a browser-capable Squire client`);
+        await hybridSetups[provider]({
+          directory: location, squire: browser, dataSharingApproved: approved, notify, ...signalOpt,
+          ...(provider !== 'perch' && options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
+          ...(provider === 'beatapi' && options.upgradeBeatAPI ? { upgradeExisting: true } : {})
+        });
+      });
     }
-    if (providers.includes('livekit')) {
-      const browser = squire as SetupSquire & Pick<BrowserSquire, 'signup'>;
-      if (typeof browser.signup !== 'function') throw new Error('LiveKit native signup requires a browser-capable Squire client');
-      await setupLiveKit({ directory: location, squire: browser, notify, ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'livekit');
-    }
-    if (providers.includes('mistral-vibe')) {
-      const browser = squire as SetupSquire & Pick<BrowserSquire, 'signup'>;
-      if (typeof browser.signup !== 'function') throw new Error('Mistral Vibe native signup requires a browser-capable Squire client');
-      await setupMistralVibe({ directory: location, squire: browser, notify, ...(options.signal ? { signal: options.signal } : {}) });
-      providers = providers.filter(provider => provider !== 'mistral-vibe');
+    const nativeBrowserSetups = [
+      ['livekit', 'LiveKit', setupLiveKit],
+      ['mistral-vibe', 'Mistral Vibe', setupMistralVibe]
+    ] as const;
+    for (const [provider, label, runSetup] of nativeBrowserSetups) {
+      await consume(provider, async () => {
+        if (typeof browser.signup !== 'function') throw new Error(`${label} native signup requires a browser-capable Squire client`);
+        await runSetup({ directory: location, squire: browser, notify, ...signalOpt });
+      });
     }
     const compatible = providers.map(id => currentRegistry.adapters.find(entry => entry.id === id) ?? bundledDeclarativeEntry(id))
       .filter(isDeclarativeAdapter).filter(entry => entry.declarative.compatibleApi?.setup);
     const setupOrder = ({ declarative }: DeclarativeAdapter) =>
       declarative.compatibleApi?.billingChecks ? 0 : declarative.compatibleApi?.receipt ? 1 : 2;
     for (const entry of compatible.sort((a, b) => setupOrder(a) - setupOrder(b))) {
-      await setupCompatibleApi(entry, squire, { directory: location, notify, signal: options.signal,
+      await consume(entry.id, () => setupCompatibleApi(entry, squire, {
+        directory: location, notify, signal: options.signal,
         ...(options.background !== undefined ? { background: options.background } : {}),
-        ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}) });
-      providers = providers.filter(id => id !== entry.id);
+        ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {})
+      }));
     }
     if (!providers.length) return {};
-    if (providers.includes('nvidia')) {
+    await consume('nvidia', async () => {
       const source = new Nvidia({ directory: location });
       try {
         const result = await setupProviders(squire, {
@@ -1671,9 +1666,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         }, { providers: ['nvidia'], notify, directory: location, ...(options.background !== undefined ? { background: options.background } : {}) });
         if (result.dropped.length) throw new Error('NVIDIA setup incomplete; rerun usegrunt setup');
       } finally { await source.close(); }
-      providers = providers.filter(provider => provider !== 'nvidia');
-      if (!providers.length) return {};
-    }
+    });
     if (providers.length) throw new Error(`Setup is unavailable for ${providers.join(', ')}`);
     return {};
   } catch (error) {

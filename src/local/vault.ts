@@ -6,8 +6,9 @@ import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 
-export const SQUIRE_EGRESS_ORIGIN = 'https://trusty-squire-api.fly.dev';
+export { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 const MAX_VAULT_BYTES = 512 * 1024;
 const VAULT_LOCK_TIMEOUT_MS = 10_000;
 const TOKEN_PATTERN = /^[\x21-\x7e]{1,16384}$/;

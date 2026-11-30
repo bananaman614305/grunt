@@ -7,6 +7,7 @@ import { configRoot, gruntEnv } from '../brand.js';
 import {
   DAY_PATTERN,
   ID_PATTERN,
+  SQUIRE_EGRESS_HOST,
   bundledRegistry,
   disabledAdapters,
   isDeclarativeAdapter,
@@ -55,7 +56,6 @@ export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
 const COMPLETION_MAX_BYTES = 4 * 1024 * 1024;
-const SQUIRE_EGRESS_HOST = 'trusty-squire-api.fly.dev';
 const MONETARY_KEY_PATTERN = /(?:^|[_-])(?:cost|price|pricing|fee|fees|rate|rates|charge|charged|charges|usd|cents|billed|billing|credit|credits|multiplier|per_1m|per_1k|per_token|per_million)(?:$|[_-])/i;
 const PRICING_METADATA_KEYS = new Set(['unit', 'currency']);
 const PRICING_PRIMARY_KEYS = new Set(['prompt', 'completion', 'input', 'output', 'request', 'token', 'input_token', 'output_token']);

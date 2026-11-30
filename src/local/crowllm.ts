@@ -1,4 +1,5 @@
 import { configRoot } from '../brand.js';
+import { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 import { readDataSharingConsent } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
@@ -41,7 +42,7 @@ export class CrowLLM implements Source {
     try { grant = validateProviderGrant(await (this.options.loadGrant?.() ?? readFreeApiGrant(this.id, this.directory))); }
     catch { throw new SourceError('refused', REFUSED); }
     const origin = new URL(grant.base_url).origin;
-    if (grant.base_url !== 'https://crowllm.com' && origin !== 'https://trusty-squire-api.fly.dev') throw new SourceError('refused', REFUSED);
+    if (grant.base_url !== 'https://crowllm.com' && origin !== SQUIRE_EGRESS_ORIGIN) throw new SourceError('refused', REFUSED);
     let checked: Response;
     try {
       checked = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'account')(`${grant.base_url}/api/usage/token/`, {

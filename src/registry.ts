@@ -349,7 +349,16 @@ const TEXT_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const RESERVED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa', '.localdomain', '.lan', '.arpa'];
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const PUBLIC_TLD = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/;
-const DISALLOWED_API_HOSTS = new Set(['localhost', 'trusty-squire-api.fly.dev']);
+export const SQUIRE_EGRESS_HOST = 'trusty-squire-api.fly.dev';
+export const SQUIRE_EGRESS_ORIGIN = `https://${SQUIRE_EGRESS_HOST}`;
+const STRICT_SQUIRE_EGRESS_PATH = /^\/v1\/egress\/g_[A-Za-z0-9_-]{16,64}\/?$/;
+const COMPAT_SQUIRE_EGRESS_PATH = /^\/v1\/egress\/g_[A-Za-z0-9_-]+\/?$/;
+const DISALLOWED_API_HOSTS = new Set(['localhost', SQUIRE_EGRESS_HOST]);
+
+export function isSquireEgressEndpoint(url: URL, strictLength = false): boolean {
+  if (url.origin !== SQUIRE_EGRESS_ORIGIN) return false;
+  return (strictLength ? STRICT_SQUIRE_EGRESS_PATH : COMPAT_SQUIRE_EGRESS_PATH).test(url.pathname);
+}
 
 export function isPublicDnsHostname(hostname: string): boolean {
   const host = hostname.toLowerCase();
@@ -397,6 +406,11 @@ export function isDeclarativeAppAdapter(adapter: Pick<Adapter, 'install' | 'decl
 
 export function isSupportedAdapter(adapter: Adapter): boolean {
   return !disabledAdapters.has(adapter.id) && (knownAdapters.has(adapter.id) || isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter));
+}
+
+export function isSupportedRuntimeAdapter(id: string, registry: Registry = bundledRegistry): boolean {
+  return !disabledAdapters.has(id)
+    && (knownAdapters.has(id) || localOptInAdapterIds.has(id) || registry.adapters.some(adapter => adapter.id === id && isSupportedAdapter(adapter)));
 }
 
 const REGEX_MAX = 256;

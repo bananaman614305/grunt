@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { rename, rm, writeFile } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { daemonFile } from './daemon-files.js';
-import { openPrivateFile } from './private-file.js';
+import { openPrivateFile, writePrivateFileAtomic } from './private-file.js';
+import { xml } from './service-migration.js';
 
 type Run = (command: string, args: string[]) => Promise<string>;
 const launcher = 'launch.mjs';
@@ -13,16 +14,12 @@ export const taskScheduler = 'schtasks.exe';
 const taskName = (directory: string) => 'Grunt-' + createHash('sha256').update(resolve(directory).toLowerCase()).digest('hex').slice(0, 16);
 const runtime = (directory: string) => join(directory, 'runtime');
 const argumentsFor = (directory: string) => `"${join(runtime(directory), launcher)}"`;
-const xml = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 
 export async function writeWindowsLauncher(target: string, env: Record<string, string>) {
-  const path = join(target, launcher), temporary = join(target, `.${launcher}-${randomUUID()}`);
+  const path = join(target, launcher);
   const daemonImport = JSON.stringify('./' + daemonFile);
   const script = `${prefix}${JSON.stringify(env)};\nObject.assign(process.env, environment);\nconst { start } = await import(${daemonImport});\nstart();\n`;
-  try {
-    await writeFile(temporary, script, { mode: 0o600, flag: 'wx' });
-    await rename(temporary, path);
-  } finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(path, script);
 }
 
 async function launcherEnvironment(directory: string): Promise<Record<string, string>> {

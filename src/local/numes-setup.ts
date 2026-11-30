@@ -4,11 +4,10 @@ import { readDataSharingConsent } from './data-sharing.js';
 import { Numes } from './numes.js';
 import { writePrivateFileAtomic } from './private-file.js';
 
-import { firstWorkingGrant, resolveSquireGrant } from './provider-grant.js';
-import type { SquireCredentialSummary, SquireSetupClient } from './setup-squire.js';
+import { firstWorkingGrant, listSquireApiKeyCredentials, resolveSquireGrant } from './provider-grant.js';
+import type { SquireSetupClient } from './setup-squire.js';
 
 type Squire = SquireSetupClient;
-type SummaryCredential = SquireCredentialSummary;
 
 export async function setupNumes(options: {
   directory: string; squire: Squire; signal?: AbortSignal; background?: boolean; connect?: () => Promise<void>; notify(line: string): void;
@@ -24,20 +23,13 @@ export async function setupNumes(options: {
   await options.connect?.();
   signal?.throwIfAborted();
 
-  const select = async () => {
-    if (!squire.call) throw new Error('Numes requires service-scoped vault lookup');
-    const result = await squire.call('list_credentials', { service: id, fields: 'summary' });
-    if (!Array.isArray(result.credentials)) throw new Error('Numes vault lookup did not complete');
-    const dedicated = (result.credentials as SummaryCredential[]).filter(credential =>
-      credential?.service?.trim().toLowerCase() === id && credential.label === 'Grunt Free');
-    if (dedicated.some(credential => credential.allowed_hosts?.[0] !== 'api.numes.ai'
-      || typeof credential.reference !== 'string' || !credential.reference.startsWith('vault://')
-      || (credential.auth_strategy !== undefined && credential.auth_strategy !== 'api_key')
-      || credential.field_names?.length !== 1 || !/^(value|api_?key|token|key)$/i.test(credential.field_names[0]!))) {
-      throw new Error('Numes Grunt Free credential needs a single API key with api.numes.ai as its first host');
-    }
-    return dedicated;
-  };
+  const select = () => listSquireApiKeyCredentials(squire, {
+    service: id,
+    label: 'Grunt Free',
+    host: 'api.numes.ai',
+    displayName: 'Numes',
+    rejectMalformedMessage: 'Numes Grunt Free credential needs a single API key with api.numes.ai as its first host'
+  });
   let matches = await select();
   if (!matches.length) {
     if (!squire.signup) throw new Error('Numes setup requires a browser-capable Trusty Squire');

@@ -1,12 +1,11 @@
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { ID_PATTERN, disabledAdapters, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
+import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, disabledAdapters, isSquireEgressEndpoint, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
 import type { DeclarativeGrantReceipt } from '../registry.js';
 import type { FreeApiGrant } from './free-api.js';
+import type { SquireCredentialSummary, SquireSetupClient } from './setup-squire.js';
 import {
   credentialFingerprint,
   defaultProviderOrigin,
@@ -198,6 +197,40 @@ export async function firstWorkingGrant<T extends FreeApiGrant = FreeApiGrant>(
   }
   return undefined;
 }
+export interface SquireApiKeyLookup {
+  service: string;
+  label: string;
+  host: string;
+  exactHost?: boolean;
+  displayName?: string;
+  rejectMalformedMessage?: string;
+}
+
+export async function listSquireApiKeyCredentials(
+  squire: Pick<SquireSetupClient, 'call'>,
+  lookup: SquireApiKeyLookup
+): Promise<SquireCredentialSummary[]> {
+  const displayName = lookup.displayName ?? lookup.service;
+  if (!squire.call) throw new Error(`${displayName} requires service-scoped vault lookup`);
+  const result = await squire.call('list_credentials', { service: lookup.service, fields: 'summary' });
+  if (!Array.isArray(result.credentials)) throw new Error(`${displayName} vault lookup did not complete`);
+  const isValid = (item: SquireCredentialSummary) => typeof item.reference === 'string'
+    && item.reference.startsWith('vault://')
+    && (lookup.exactHost
+      ? item.allowed_hosts?.length === 1 && item.allowed_hosts[0] === lookup.host
+      : item.allowed_hosts?.[0] === lookup.host)
+    && (item.auth_strategy === undefined || item.auth_strategy === 'api_key')
+    && item.field_names?.length === 1
+    && /^(value|api_?key|token|key)$/i.test(item.field_names[0]!);
+  const labeled = (result.credentials as SquireCredentialSummary[]).filter(item =>
+    item?.service?.trim().toLowerCase() === lookup.service && item.label === lookup.label
+  );
+  if (lookup.rejectMalformedMessage && labeled.some(item => !isValid(item))) {
+    throw new Error(lookup.rejectMalformedMessage);
+  }
+  return labeled.filter(isValid);
+}
+
 export async function readPrivateProviderGrantFile(provider: Provider, location: string): Promise<unknown> {
   return readGrantFile(name(provider), location);
 }
@@ -224,12 +257,7 @@ export async function writePrivateProviderGrant(provider: Provider, value: Recor
 }
 
 async function writeGrantFile(id: string, value: Record<string, unknown> | FreeApiGrant, location: string) {
-  const temporary = join(location, `${id}.${randomUUID()}.tmp`);
-  await mkdir(location, { recursive: true, mode: 0o700 });
-  try {
-    await writeFile(temporary, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
-    await rename(temporary, join(location, `${id}.json`));
-  } finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(join(location, `${id}.json`), JSON.stringify(value));
 }
 
 function declarativeProviderName(id: string): string {
@@ -242,8 +270,8 @@ export function declarativeGrantAllowed(grant: FreeApiGrant, baseUrl: string): b
   if (!expectedOrigin) return false;
   let url: URL;
   try { url = new URL(grant.base_url); } catch { return false; }
-  if (url.origin === 'https://trusty-squire-api.fly.dev') {
-    return /^\/v1\/egress\/g_[A-Za-z0-9_-]+$/.test(url.pathname);
+  if (url.origin === SQUIRE_EGRESS_ORIGIN) {
+    return !url.pathname.endsWith('/') && isSquireEgressEndpoint(url);
   }
   return grant.base_url === expectedOrigin;
 }

@@ -2,11 +2,10 @@ import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readDataSharingConsent } from './data-sharing.js';
 import { CrowLLM } from './crowllm.js';
-import { firstWorkingGrant, resolveSquireGrant, writePrivateProviderGrant } from './provider-grant.js';
-import type { SquireCredentialSummary, SquireSetupClient } from './setup-squire.js';
+import { firstWorkingGrant, listSquireApiKeyCredentials, resolveSquireGrant, writePrivateProviderGrant } from './provider-grant.js';
+import type { SquireSetupClient } from './setup-squire.js';
 
 type Squire = SquireSetupClient;
-type SummaryCredential = SquireCredentialSummary;
 
 export async function setupCrowLLM({ directory, squire, notify, connect, signal, background }: {
   directory: string;
@@ -26,17 +25,12 @@ export async function setupCrowLLM({ directory, squire, notify, connect, signal,
   await connect?.();
   signal?.throwIfAborted();
 
-  const select = async () => {
-    if (!squire.call) throw new Error('CrowLLM requires service-scoped vault lookup');
-    const result = await squire.call('list_credentials', { service: id, fields: 'summary' });
-    if (!Array.isArray(result.credentials)) throw new Error('CrowLLM vault lookup did not complete');
-    return (result.credentials as SummaryCredential[]).filter(item => item
-      && item.service === id && item.label === 'Grunt Free'
-      && item.reference?.startsWith('vault://')
-      && item.allowed_hosts?.[0] === 'crowllm.com'
-      && (item.auth_strategy === undefined || item.auth_strategy === 'api_key')
-      && item.field_names?.length === 1 && /^(value|api_?key|token|key)$/i.test(item.field_names[0]!));
-  };
+  const select = () => listSquireApiKeyCredentials(squire, {
+    service: id,
+    label: 'Grunt Free',
+    host: 'crowllm.com',
+    displayName: 'CrowLLM'
+  });
 
   let matches = await select();
   if (!matches.length) {

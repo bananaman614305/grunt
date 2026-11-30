@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import { readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
+import { isSquireEgressEndpoint } from '../registry.js';
 import { readDataSharingConsent } from './data-sharing.js';
 import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeAttemptQueue } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -155,7 +156,7 @@ export class Ifm implements Source {
     if (!(await readDataSharingConsent(directory, [this.id])).includes(this.id)) return;
     const grant = validateProviderGrant(await (this.options.loadGrant?.() ?? readPrivateProviderGrant(this.id, directory)));
     const url = new URL(grant.base_url);
-    if (grant.base_url !== `https://${IFM_HOST}` && !(url.origin === 'https://trusty-squire-api.fly.dev' && /^\/v1\/egress\/g_[A-Za-z0-9_-]+$/.test(url.pathname))) return;
+    if (grant.base_url !== `https://${IFM_HOST}` && (url.pathname.endsWith('/') || !isSquireEgressEndpoint(url))) return;
     const key = `${grant.base_url}\n${grant.token}`;
     if (this.verified?.key === key && this.now >= this.verified.at && this.now - this.verified.at < IFM_PREFLIGHT_MS) return grant;
     this.verified = undefined;
