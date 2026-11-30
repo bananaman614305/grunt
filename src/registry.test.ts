@@ -26,8 +26,8 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   expect(bundledRegistry.adapters.some(a => /qwen|freebuff|apinex/.test(a.id))).toBe(false);
   // The owner excludes Cloudflare Qwen; the Cloudflare route pins Gemma 4.
   expect(bundledRegistry.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
-  // Weak/tiny models stay configured in the registry strictly as last-resort (`fit: 'poor'`).
-  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi'];
+  // Weak/tiny and unmeasured non-DeepSeek routes stay configured in the registry strictly as last-resort (`fit: 'poor'`).
+  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'omi', 'copilot'];
   for (const id of lastResortIds) {
     const adapter = bundledRegistry.adapters.find(a => a.id === id);
     expect(adapter, id).toBeDefined();
@@ -35,7 +35,7 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(adapterFit(adapter!), id).toBe('poor');
     expect(isLastResortAdapter(adapter!), id).toBe(true);
   }
-  for (const id of ['zro', 'tokenharbor', 'runcrate', 'kilo', 'opencode', 'livekit', 'beatapi', 'darus', 'millionseek', 'inferall']) {
+  for (const id of ['opencode', 'kilo', 'zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'perch', 'numes', 'goedel', 'openference', 'darus', 'millionseek', 'freepi', 'mistral-vibe', 'pollinations']) {
     const adapter = bundledRegistry.adapters.find(a => a.id === id)!;
     expect(isLastResortAdapter(adapter), id).toBe(false);
     expect(adapterFit(adapter), id).toBe('possible');
@@ -155,6 +155,11 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
   expect(publishedV2.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV3.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV4.adapters.some(adapter => adapter.id === 'copilot' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
+  for (const feed of [publishedV1, publishedV2, publishedV3, publishedV4]) {
+    const beam = feed.adapters.find(adapter => adapter.id === 'reflection-beam');
+    expect(beam?.fit).toBe('poor');
+    expect(isLastResortAdapter(beam!)).toBe(true);
+  }
 });
 
 it('runs migrated providers with the same model and tier from canonical and legacy feeds', () => {

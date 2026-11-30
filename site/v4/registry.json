@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-11-30T03:25:00.002Z",
+  "published": "2026-11-30T15:27:00.002Z",
   "adapters": [
     {
       "id": "opencode",
@@ -221,7 +221,8 @@
         "text"
       ],
       "install": "builtin:reflection-beam",
-      "model": "reflection/beam-free"
+      "model": "reflection/beam-free",
+      "fit": "poor"
     },
     {
       "id": "millionseek",
@@ -259,6 +260,7 @@
       ],
       "install": "declarative:app",
       "signup": "https://cli.builditomi.com/device",
+      "fit": "poor",
       "hints": "On auth.builditomi.com/login press 'Continue with Google' and choose the Squire-connected Google account. If a cookie banner appears, press 'Reject'. On cli.builditomi.com/device type the verification code from user_code into 'Code shown in your terminal' and press 'Approve'. Once the page shows 'Back to your terminal: it's signed in.', choose DONE. If the page says 'Your plan allows 2 signed-in devices', open cli.builditomi.com/account, press 'Sign out' on an older device without changing plans, then return to cli.builditomi.com/device and approve the code. Never choose Pro, Pro+, Max, Black Friday offers, checkout, or add a payment method.",
       "declarativeApp": {
         "execution": "delegated",
@@ -330,6 +332,7 @@
       ],
       "install": "declarative:app",
       "signup": "https://github.com/login/device",
+      "fit": "poor",
       "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On github.com/login/device type the code from user_code into the verification boxes, press 'Continue', then press 'Authorize github'. If the page says Copilot Free is not enabled, open github.com/settings/copilot/features and press 'Start using Copilot Free', then finish. Never buy Copilot Pro, Pro+, Enterprise, or add a payment method.",
       "declarativeApp": {
         "execution": "inference",
@@ -398,6 +401,7 @@
       "install": "declarative:openai",
       "signup": "https://id.exaone.ai/signup",
       "model": "k-exaone_v2.5",
+      "fit": "poor",
       "expires": "2027-02-28",
       "hints": "On id.exaone.ai/signup complete the Korean signup form: type the Squire email in '회사 이메일' and press '중복확인' to verify availability; type a new 16-character password twice (must include a character from !@#$%^~+-_), and type grunt in '닉네임' (permanent, 25-char max). Press '국가 선택', pick the account country (e.g. '미국') and press '확인'. Check '다음 사항에 모두 동의합니다.' (or both required Terms and 19+ boxes) and press '이메일로 인증번호 받기'. Dismiss the confirmation dialog, read the Squire inbox for the 6-digit code from exaone@lgresearch.ai, type it into the code boxes and press '확인'. Press '로그인 하기' and sign in at id.exaone.ai/login with the email and password. Open https://docs.exaone.ai/en/my-profile/api-key; when prompted for API Platform terms consent, accept ONLY the required EXAONE API Platform Terms of Use box (leave optional consent unchecked) and press 'Done'. Press 'Create new API Key', type the supplied key_name in 'Name', press 'Create API Key', press 'Copy' so the key is stored (keys expire after 30 days), then finish. Never add a card or open billing.",
       "declarative": {
@@ -423,6 +427,7 @@
       "install": "declarative:openai",
       "signup": "https://inferall.ai/auth?next=/keys",
       "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "fit": "poor",
       "expires": "2027-02-28",
       "hints": "On inferall.ai/auth?next=/keys press 'Continue with Google' and choose the Squire-connected Google account (or type the Squire email in 'Email', press 'Continue with email', and complete the emailed sign-in from the Squire inbox). After sign-in you land on /keys at $0.00 balance with 25 free calls/day on open NVIDIA NIM models: type the supplied key_name in 'Key name', press 'Create', and press 'Copy' next to the new key (starts with ifu_) so it is stored, then finish. Stay strictly on the Free plan. Never buy the '$5 activation' or starter pack, never press Add $5, Starter, Pro, upgrade or billing, never add a card, and never revoke or rotate keys.",
       "declarative": {
@@ -474,6 +479,7 @@
       "install": "declarative:openai",
       "signup": "https://www.orcarouter.ai/register",
       "model": "tencent/hy4-preview-free",
+      "fit": "poor",
       "expires": "2027-02-28",
       "hints": "On www.orcarouter.ai/register (or /login) press 'GitHub' ('Continue with GitHub') and authorize the Squire-connected GitHub account — OrcaRouter requires an established linked GitHub account for free-model access (Google or email alone returns err_free_access_denied). Then open API Keys (/console/token), press '+ Create key', type the supplied key_name in the dialog's Name input ('e.g. Chatbot Key', NOT 'Search by key name'), leave Credit limit blank and Expiration at 'No expiration', press 'Create key', and press 'Copy key' in the 'API key created' dialog so the sk-orca- key is stored, then finish. Call only model ids ending in -free; the same id without -free bills. Never top up, join a deposit-match offer or hackathon, or add a card.",
       "declarative": {

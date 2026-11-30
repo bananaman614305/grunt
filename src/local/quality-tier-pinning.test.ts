@@ -8,6 +8,7 @@ import { bundledRegistry } from '../registry.js';
 import type { Adapter } from '../registry.js';
 import { createLocalApp, decode } from './api.js';
 import { configurePi, onPath } from './harnesses.js';
+import { RegistrySync } from './registry.js';
 import { SESSION_IDLE_TTL_MS, StickyRouter, fitRank } from './routing.js';
 import { AVAILABILITY_NEGATIVE_MS, SourceStatus } from './source-status.js';
 import { SourceError, Sources } from './source.js';
@@ -155,6 +156,94 @@ it('waits within the cold settle window for a probing primary route before honor
   const turn2 = await router.complete(ask('probe recovery turn 2', { sessionId: 'recover-probe-1' }), AbortSignal.timeout(3000));
   expect(turn2.text).toBe('zro');
   expect(lastResort.complete).toHaveBeenCalledOnce();
+});
+
+it('moves a session already pinned to reflection-beam onto a primary route after a live registry downgrade to fit poor', async () => {
+  const syncDir = await mkdtemp(join(tmpdir(), 'grunt-live-downgrade-'));
+  dirs.push(syncDir);
+  const previousPublished = '2026-11-30T03:25:00.000Z';
+  expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(Date.parse(previousPublished));
+
+  // Start with a 0.10.34-era registry snapshot where reflection-beam has no fit rating (possible).
+  const preFixRegistry = {
+    ...structuredClone(bundledRegistry),
+    published: previousPublished,
+    adapters: bundledRegistry.adapters.map(adapter => {
+      if (adapter.id !== 'reflection-beam') return adapter;
+      const { fit: _fit, ...withoutFit } = adapter;
+      return withoutFit;
+    })
+  };
+  let liveRegistry = preFixRegistry;
+  const sync = new RegistrySync({
+    directory: syncDir,
+    fetcher: async () => Response.json(bundledRegistry, { headers: { ETag: '"quarantine-unproven"' } }),
+    changed: updated => { liveRegistry = updated; }
+  });
+  // Seed RegistrySync with the pre-fix floor as a running 0.10.34 daemon would have before the live pull.
+  sync.current = preFixRegistry;
+
+  try {
+    // Case 1: primary route (beatapi) is already ready when the live registry downgrade lands.
+    const beamReady = makeSource('reflection-beam');
+    const beatapi = makeSource('beatapi');
+    const skipped: Array<{ source: string; reason: string }> = [];
+    const readyRouter = new StickyRouter([beamReady, beatapi], {
+      registry: () => liveRegistry,
+      random: () => 0,
+      observe: (source, reason, isSkipped) => { if (isSkipped) skipped.push({ source, reason }); }
+    });
+    routers.push(readyRouter);
+
+    // Turn 1 pins the session to reflection-beam while fit is still possible.
+    const readyTurn1 = await readyRouter.complete(ask('apm turn 1', { sessionId: 'apm-pinned-ready' }), AbortSignal.timeout(2000));
+    expect(readyTurn1.text).toBe('reflection-beam');
+
+    // Case 2: primary route (tokenharbor) is unprobed/cold and resolves asynchronously within COLD_PROBE_SETTLE_MS.
+    const beamProbe = makeSource('reflection-beam');
+    let probePrimary = false;
+    const tokenharbor = makeSource('tokenharbor', {
+      available: async () => {
+        if (!probePrimary) return false;
+        await new Promise(r => setTimeout(r, 50));
+        return true;
+      }
+    });
+    let now = 200_000;
+    const probeRouter = new StickyRouter([beamProbe, tokenharbor], {
+      registry: () => liveRegistry,
+      random: () => 0,
+      now: () => now
+    });
+    routers.push(probeRouter);
+
+    const probeTurn1 = await probeRouter.complete(ask('apm cold turn 1', { sessionId: 'apm-pinned-probe' }), AbortSignal.timeout(2000));
+    expect(probeTurn1.text).toBe('reflection-beam');
+
+    // Live RegistrySync refresh pulls the updated registry marking reflection-beam fit: 'poor'.
+    await sync.sync();
+    expect(Date.parse(liveRegistry.published)).toBeGreaterThan(Date.parse(previousPublished));
+    expect(liveRegistry.adapters.find(a => a.id === 'reflection-beam')?.fit).toBe('poor');
+
+    // Next turn on Case 1 immediately leaves reflection-beam for already-ready primary beatapi and stays pinned there.
+    const readyTurn2 = await readyRouter.complete(ask('apm turn 2', { sessionId: 'apm-pinned-ready' }), AbortSignal.timeout(2000));
+    expect(readyTurn2.text).toBe('beatapi');
+    expect(skipped.some(entry => entry.source === 'reflection-beam' && entry.reason === 'quality_tier_preferred')).toBe(true);
+    const readyTurn3 = await readyRouter.complete(ask('apm turn 3', { sessionId: 'apm-pinned-ready' }), AbortSignal.timeout(2000));
+    expect(readyTurn3.text).toBe('beatapi');
+    expect(beamReady.complete).toHaveBeenCalledOnce();
+
+    // Next turn on Case 2 waits within COLD_PROBE_SETTLE_MS for tokenharbor's probe and moves off reflection-beam.
+    probePrimary = true;
+    now += AVAILABILITY_NEGATIVE_MS + 1;
+    const probeTurn2 = await probeRouter.complete(ask('apm cold turn 2', { sessionId: 'apm-pinned-probe' }), AbortSignal.timeout(3000));
+    expect(probeTurn2.text).toBe('tokenharbor');
+    const probeTurn3 = await probeRouter.complete(ask('apm cold turn 3', { sessionId: 'apm-pinned-probe' }), AbortSignal.timeout(2000));
+    expect(probeTurn3.text).toBe('tokenharbor');
+    expect(beamProbe.complete).toHaveBeenCalledOnce();
+  } finally {
+    await sync.close();
+  }
 });
 
 it('waits within the cold settle window so a fast last-resort probe never beats a probing primary route', async () => {

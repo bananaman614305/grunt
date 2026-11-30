@@ -100,10 +100,12 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
    Capability tier is declared on each adapter in `registry/adapters.json` via
    `fit` (missing `fit` defaults to `possible`). On every fresh draw or
    failover, the router restricts the draw strictly to the highest eligible
-   quality tier. Weak/tiny routes classified `fit: "poor"` (such as
-   `gemini-3.5-flash-lite`, `cloudflare` `gemma-4-26b`, `kenari` and
-   `aperture-ai` `ernie-5.5-flash`, `anyapi` `nemotron-3.5-lightning`) are
-   quarantined as a strict last-resort tier: they never enter the draw while
+   quality tier. Weak/tiny and unmeasured non-DeepSeek routes classified
+   `fit: "poor"` (such as `reflection-beam`, `gemini-3.5-flash-lite`,
+   `cloudflare` `gemma-4-26b`, `kenari` and `aperture-ai` `ernie-5.5-flash`,
+   `anyapi` `nemotron-3.5-lightning`, and unmeasured non-DeepSeek routes like
+   `exaone`, `inferall`, `orcarouter`, `omi`, and `copilot`) are quarantined as
+   a strict last-resort tier: they never enter the draw while
    any primary-quality route is eligible or probing within `COLD_PROBE_SETTLE_MS`
    (350 ms), and they only answer when all primary routes are down,
    quota-exhausted or unavailable. Observed latency and speed metrics only
