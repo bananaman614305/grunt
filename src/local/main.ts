@@ -1,44 +1,20 @@
 #!/usr/bin/env node
 import { configRoot as configDir, gruntEnv } from '../brand.js';
-import { disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, knownAdapters, localOptInAdapters } from '../registry.js';
+import { bundledRegistry, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, resolveRegistryMigrations } from '../registry.js';
+import type { Adapter } from '../registry.js';
 import { recommendedAdapters, scoutRetired } from './routing.js';
 import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { basename, join } from 'node:path';
+import { basename } from 'node:path';
 import { serve } from '@hono/node-server';
 import { createLocalApp } from './api.js';
-import { OBSERVATION_PATH } from './observe.js';
+import { OBSERVATION_PATH, positiveInt as positive } from './daemon-client.js';
 import type { ObservationRuntime } from './observe.js';
-import { positive } from './numbers.js';
-import { Sources } from './source.js';
-import { SourceError } from './source-contract.js';
-import { FreePi } from './freepi.js';
-import { Nvidia } from './nvidia.js';
-import { MistralVibe } from './mistral-vibe.js';
-import { LiveKit } from './livekit.js';
-import { Pollinations } from './pollinations.js';
-import { BeatAPI } from './beatapi.js';
-import { AntseedVikey } from './antseed-vikey.js';
-import { Kilo } from './kilo.js';
-import { Perch } from './perch.js';
-import { Nous } from './nous.js';
-import { bundledDeclarativeEntry, DeclarativeApi } from './declarative-api.js';
-import { DeclarativeApp, isDeclarativeAppBackedOff } from './declarative-app.js';
-import { CrowLLM } from './crowllm.js';
-import { Ifm } from './ifm.js';
-import { GeminiApi } from './gemini.js';
-import { Numes, NUMES_DEEPSEEK_FLASH_MODEL } from './numes.js';
-import { FREE_API_PROVIDERS } from './free-api.js';
-import { RegistrySource } from './registry-source.js';
-import { ConsentSource } from './consent-source.js';
-import { readProviderRefusal, RefusalSource } from './provider-refusal.js';
-import { DATA_SHARING_OPT_OUT, readDataSharingConsent, refreshDataSharingConsent, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
-import { Codex } from './codex.js';
-import { OpenCode, DEFAULT_OPENCODE_MODELS } from './opencode.js';
+import { SourceError, toolCapable } from './source-contract.js';
 import type { Source } from './source-contract.js';
-import { toolCapable } from './source-contract.js';
-import { bundledRegistry, migratedAdapters, resolveRegistryMigrations } from '../registry.js';
-import type { Adapter, Registry } from '../registry.js';
+import { isDeclarativeAppBackedOff } from './declarative-app.js';
+import { readProviderRefusal } from './provider-refusal.js';
+import { DATA_SHARING_OPT_OUT, readDataSharingConsent, refreshDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
 import { RegistrySync } from './registry.js';
 import { PostHogTelemetry } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -47,119 +23,11 @@ import { MAX_OPEN_ROUTES, SourceRecovery, codingCapableRoute } from './recovery.
 import { readKiloRoute, readSetupSession } from './setup-session.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { installedRuntimeVersion } from './runtime-version.js';
-import { automaticPoolSelection } from './automatic-pool.js';
 import { createRuntimeRoutingHistory } from './runtime-routing.js';
+import { configure } from './source-factory.js';
+
+export { configure } from './source-factory.js';
 export const HOST = '127.0.0.1';
-export function configure(env = process.env, registryFeed: () => Registry = () => bundledRegistry, anonymousKilo = () => false) {
-  const registry = () => resolveRegistryMigrations(registryFeed());
-  const opencodeModels = () => {
-    const override = gruntEnv('OPENCODE_MODEL', env);
-    if (override) return [override];
-    const adapter = registry().adapters.find(a => a.id === 'opencode');
-    // Older published registries pinned the original default. Upgrade that
-    // default while retaining explicit environment and custom-model overrides.
-    return adapter?.models ?? (adapter?.model && adapter.model !== 'big-pickle' ? [adapter.model] : DEFAULT_OPENCODE_MODELS);
-  };
-  const codexModel = gruntEnv('CODEX_MODEL', env), opencodeURL = gruntEnv('OPENCODE_URL', env);
-  const numesModel = gruntEnv('NUMES_MODEL', env);
-  const deepSeekFlash = numesModel === NUMES_DEEPSEEK_FLASH_MODEL;
-  const registered: Source[] = [new Codex(codexModel ? { model: codexModel } : {}), new Kilo({ directory: configDir(env), anonymous: anonymousKilo }), new Nvidia({ directory: configDir(env) }), new MistralVibe({ directory: configDir(env) }), new LiveKit({ directory: configDir(env) }), new Pollinations({ directory: configDir(env) }), new BeatAPI({ directory: configDir(env) }), new Perch({ directory: configDir(env) }), new Nous({ directory: configDir(env), env }), new Numes({ directory: configDir(env), deepSeekFlash }), new CrowLLM({ directory: configDir(env) }), new Ifm({ directory: configDir(env) }), new GeminiApi(configDir(env)), new FreePi({ directory: configDir(env) }), new OpenCode({ models: opencodeModels, configFile: join(configDir(env), 'opencode-free.json'), ...(opencodeURL ? { url: opencodeURL } : {}) })];
-  const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);
-  const managed = gruntEnv('DAEMON', env) === '1';
-  const serviceSources = declared && [...new Set(declared)];
-  const select = (current: Registry) => {
-    const curated = current.adapters.filter(isSupportedAdapter).map(adapter => adapter.id);
-    return serviceSources ? automaticPoolSelection(configDir(env), serviceSources, curated, managed, current)
-      : { sources: curated, automatic: true, explicit: [] };
-  };
-  const optedIn = (gruntEnv('OPT_IN_SOURCES', env)?.split(',') ?? []).map(id => id.trim())
-    .filter(id => localOptInAdapters.some(adapter => adapter.id === id) || id === 'reflection-beam');
-  const selection = select(registry());
-  const retiredMigration = (id: string, current: Registry) =>
-    Object.hasOwn(bundledRegistry.openAiMigrations ?? {}, id) && isRegistryRetired(current, id);
-  const supported = (id: string, current: Registry) => !disabledAdapters.has(id)
-    && (!migratedAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isDeclarativeAdapter(adapter))
-      || retiredMigration(id, current) || bundledDeclarativeEntry(id)?.declarative.anonymousGateway && !isRegistryRetired(current, id))
-    && (!managed || id === 'codex' || knownAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isSupportedAdapter(adapter)));
-  const ids = [...new Set([...selection.sources, ...optedIn])].filter(id => supported(id, registry()));
-  if (numesModel !== undefined && (!deepSeekFlash || ids.length !== 1 || ids[0] !== 'numes')) {
-    throw new Error('The Numes qualification model requires the exact Numes-only source');
-  }
-  const localOptIns = new Set<string>();
-  const updateOptIns = (selected: typeof selection) => {
-    const explicit = new Set([...(selected.explicit ?? declared ?? []), ...optedIn]);
-    localOptIns.clear();
-    for (const adapter of localOptInAdapters) if (explicit.has(adapter.id)) localOptIns.add(adapter.id);
-  };
-  updateOptIns(selection);
-  const routingRegistry = () => {
-    const current = registry();
-    const adapters = current.adapters.filter(adapter => !localOptIns.has(adapter.id)).map(adapter => {
-      if (adapter.id !== 'numes') return adapter;
-      if (deepSeekFlash) return { ...adapter, model: NUMES_DEEPSEEK_FLASH_MODEL };
-      const numes = { ...adapter, models: [NUMES_DEEPSEEK_FLASH_MODEL, FREE_API_PROVIDERS.numes.model] };
-      delete numes.model;
-      return numes;
-    });
-    return { ...current, adapters: [...adapters, ...localOptInAdapters.filter(adapter => localOptIns.has(adapter.id)).map(adapter => {
-      const published = current.adapters.find(item => item.id === adapter.id);
-      return { ...adapter,
-        ...(published?.fit !== undefined ? { fit: published.fit } : {}),
-        ...(current.retired?.includes(adapter.id) ? { status: 'inactive' as const }
-          : published?.status !== undefined ? { status: published.status } : {}),
-        ...(published?.expires !== undefined ? { expires: published.expires } : {}) };
-    })] };
-  };
-  // A manual GRUNT_SOURCES list containing an unregistered source like Codex
-  // deliberately keeps its ordered chain: the person chose that order (docs/reference.md).
-  // A managed automatic pool must not lose weighted, sticky routing because one preserved
-  // source has no registry entry. Those sources stay
-  // selectable by model id and run only after every routed source fails.
-  const isDeclarative = (id: string, current: Registry = routingRegistry()) =>
-    isDeclarativeAdapter(current.adapters.find(adapter => adapter.id === id));
-  const isDeclarativeApp = (id: string, current: Registry = routingRegistry()) =>
-    isDeclarativeAppAdapter(current.adapters.find(adapter => adapter.id === id));
-  const unrouted = new Set(ids.filter(id => !knownAdapters.has(id) && !localOptIns.has(id) && !isDeclarative(id) && !isDeclarativeApp(id)));
-  const routing = !unrouted.size || selection.automatic
-    ? { registry: routingRegistry, localOptIns, ...(unrouted.size ? { unrouted } : {}) } : undefined;
-  if (routing && unrouted.size) {
-    console.error(`grunt routing: ${[...unrouted].join(', ')} ${unrouted.size === 1 ? 'is' : 'are'} not in the provider registry, so ${unrouted.size === 1 ? 'it is' : 'they are'} not weighted or sticky-routed; ${unrouted.size === 1 ? 'it runs' : 'they run'} only when named as a model or after every routed source fails.`);
-  }
-  const build = (id: string, current: Registry = routingRegistry()) => {
-    let source = registered.find(source => source.id === id);
-    if (!source && id === 'antseed-vikey') {
-      const port = gruntEnv('ANTSEED_VIKEY_PORT', env);
-      source = new AntseedVikey(port ? { port } : {});
-    }
-    const entry = current.adapters.find(adapter => adapter.id === id) ?? bundledDeclarativeEntry(id);
-    if (!source && isDeclarativeAdapter(entry) && entry.declarative.anonymousGateway === 'kilo') {
-      source = new Kilo({ directory: configDir(env), pinned: entry });
-    }
-    const declarative = isDeclarative(id, current) || retiredMigration(id, current);
-    const declarativeApp = isDeclarativeApp(id, current);
-    if (!source && declarative) source = new DeclarativeApi(id, { directory: configDir(env), registry: routingRegistry });
-    if (!source && declarativeApp) source = new DeclarativeApp(id, { directory: configDir(env), registry: routingRegistry });
-    if (source && !registered.includes(source)) registered.push(source);
-    if (!source) throw new Error(`Unknown grunt source: ${id}`);
-    const consent = !declarative && requiresDataSharing(id) && !['nous', 'crowllm'].includes(id) ? new ConsentSource(source, configDir(env)) : source;
-    // A provider that refused this account stays off until `usegrunt add <id> --force` clears it.
-    const guarded = new RefusalSource(consent, configDir(env));
-    return !routing && (knownAdapters.has(id) || localOptIns.has(id) || declarative || declarativeApp) ? new RegistrySource(guarded, routingRegistry) : guarded;
-  };
-  const sources = new Sources(ids.map(id => build(id)), routing, disabledAdapters);
-  sources.setChainRegistry(routingRegistry, localOptIns);
-  // The managed pool can enroll sources through its setup receipt or a registry publication.
-  const adopt = (incoming: Registry) => {
-    const current = resolveRegistryMigrations(incoming);
-    const selected = select(current);
-    updateOptIns(selected);
-    if (!selected.automatic) return;
-    for (const id of selected.sources) {
-      if (!sources.sources.some(source => source.id === id) && supported(id, current)) sources.add(build(id, current));
-    }
-  };
-  return Object.assign(sources, { adopt, refreshPool: () => { if (managed && declared) adopt(registry()); } });
-}
 export function start(env = process.env) {
   const startedAt = Date.now();
   let registry = structuredClone(bundledRegistry);

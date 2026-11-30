@@ -72,7 +72,6 @@ import type { ProvisionInput, SetupSquire, SquireCredential as Credential, Squir
 export type { ProvisionInput, SetupSquire, SquireCredentialExportResult } from './setup-squire.js';
 export const PROVIDERS: Record<string, string> = { cloudflare: 'https://dash.cloudflare.com/profile/api-tokens', groq: 'https://console.groq.com/keys', gemini: 'https://aistudio.google.com/apikey', cerebras: 'https://cloud.cerebras.ai/platform/api-keys', kilo: 'https://app.kilo.ai/profile', nvidia: 'https://build.nvidia.com/settings/api-keys', zro: 'https://zro.moonmath.ai/overview', tokenharbor: 'https://tokenharbor.ai/dashboard', runcrate: 'https://www.runcrate.ai/auth/signup', 'mistral-vibe': 'https://console.mistral.ai', livekit: 'https://cloud.livekit.io', pollinations: 'https://enter.pollinations.ai', beatapi: 'https://beatapi.io', perch: 'https://www.perchai.app', nous: 'https://portal.nousresearch.com/login', kenari: 'https://kenari.id/login', numes: 'https://numes.ai/dashboard', goedel: 'https://inference.goedelmachines.com/keys', crowllm: 'https://crowllm.com/keys', fikra: 'https://fikraapi.co.ke/account/signup', openference: 'https://openference.com/register', darus: 'https://gateway.darusalfatah.id/', 'aperture-ai': 'https://www.aperture-ai.run/login.html', 'reflection-beam': 'https://kilo.ai/docs/getting-started/using-kilo-for-free', 'antseed-vikey': 'https://antseed.com/docs/', millionseek: 'https://100milionseek.top/signup', freepi: 'https://freepi.ai', ifm: 'https://platform.ifm.ai/api-keys' };
 export type Provider = keyof typeof PROVIDERS;
-export { NVIDIA_DEEPSEEK } from './nvidia.js';
 const sameService = (credential: Credential, service: string) => credential.service?.trim().toLowerCase() === service.trim().toLowerCase();
 function apiKeyField(credential: Credential, provider: Provider): string | undefined {
   return credential.field_names.find(field => {
@@ -138,7 +137,6 @@ function connectionReason(value: string): string {
   return redactVaultSecrets(value)
     .replace(/\p{Cc}|\p{Cf}/gu, ' ').replace(/\s+/g, ' ').trim();
 }
-export class SetupPending extends Error {}
 export class SetupFailure extends Error {}
 
 // The provider's own HTTP 401 or 403 to a request with the saved key.
@@ -1670,7 +1668,6 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     if (providers.length) throw new Error(`Setup is unavailable for ${providers.join(', ')}`);
     return {};
   } catch (error) {
-    if (error instanceof SetupPending) throw new Error('Squire approval remains pending; resume usegrunt setup after approval');
     if (error instanceof Error && !('cmd' in error)) throw error;
     throw new Error('Provider setup failed; run npx usegrunt setup again');
   } finally { await owned?.close(); }

@@ -1,6 +1,6 @@
 import type { DiagnosticMetrics } from './diagnostic-metrics.js';
 import { gruntEnv } from '../brand.js';
-import { installedPort } from './dashboard.js';
+import { installedPort, parsePort } from './daemon-client.js';
 
 export interface EfficiencyCommandDependencies {
   fetcher?: typeof fetch;
@@ -25,8 +25,7 @@ export async function efficiencyCommand(args: string[], dependencies: Efficiency
   if (port === undefined) {
     const env = dependencies.env ?? process.env;
     const text = gruntEnv('PORT', env) ?? String(await installedPort(env));
-    port = Number(text);
-    if (!/^\d+$/.test(text) || !Number.isSafeInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid efficiency port');
+    port = parsePort(text, { min: 1024, errorMessage: 'Invalid efficiency port' });
   }
   const url = new URL(`http://127.0.0.1:${port}/v1/diagnostics/metrics`);
   for (const [key, value] of Object.entries(times)) url.searchParams.set(key, String(value));

@@ -266,6 +266,14 @@ export async function configureClaude(port = 8788): Promise<Change> {
 
 // Free services refuse a message repeated word for word as automated use, so each check differs.
 const prompt = (tool: string) => `Reply only: grunt is ready for ${tool} (check ${randomInt(1000, 10000)}). Do not use tools or change files.`;
+export interface SignupPreparationInput {
+  directory: string;
+  port: number;
+  endpoint: { url: string; authorization: string };
+  prompt: string;
+  model?: string;
+}
+
 export interface Harness {
   id: 'pi' | 'codex' | 'opencode' | 'claude';
   name: string;
@@ -277,23 +285,70 @@ export interface Harness {
   launch(port: number): string;
   // Grunt-owned file `configure` writes, when the harness has one; Pi has none.
   profile?(): string;
+  // Prepares a temporary isolated signup invocation for this harness.
+  prepareSignup?(input: SignupPreparationInput): Promise<{ args: string[]; env: Record<string, string | undefined> }>;
 }
+const writeSignupJson = (directory: string, name: string, content: unknown) =>
+  writeFile(join(directory, name), JSON.stringify(content), { mode: 0o600 });
 export const HARNESSES: Harness[] = [
   { id: 'pi', name: 'Pi', binary: 'pi', configure: configurePi,
     check: () => ({ args: ['-p', '--provider', 'grunt', '--model', 'grunt', '--no-session', prompt('Pi')] }),
-    launch: () => 'pi --provider grunt --model grunt' },
+    launch: () => 'pi --provider grunt --model grunt',
+    prepareSignup: async ({ directory, port, endpoint, prompt: text, model }) => {
+      if (model) await ownPiConfig(directory);
+      else await writeSignupJson(directory, 'models.json', { providers: { grunt: piProvider(port) } });
+      const config = { url: endpoint.url, headers: { Authorization: `Bearer ${endpoint.authorization}` } };
+      await writeSignupJson(directory, 'mcp.json', { mcpServers: { squire: { ...config, exposure: 'direct' } } });
+      return { args: [...piArgs(model ?? 'grunt/grunt'), text], env: { PI_CODING_AGENT_DIR: directory } };
+    } },
   { id: 'codex', name: 'Codex', binary: 'codex', configure: configureCodex,
     check: port => ({ args: ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', '-c', 'model="grunt"',
       '-c', 'model_provider="grunt"', '-c', 'model_providers.grunt.name="grunt"', '-c', 'model_providers.grunt.wire_api="responses"',
       '-c', `model_providers.grunt.base_url="http://127.0.0.1:${port}/v1"`, '-c', 'model_providers.grunt.request_max_retries=0', prompt('Codex')] }),
-    launch: () => 'codex --profile grunt', profile: codexProfilePath },
+    launch: () => 'codex --profile grunt', profile: codexProfilePath,
+    prepareSignup: async ({ directory, port, endpoint, prompt: text }) => {
+      await writeFile(join(directory, 'config.toml'), [
+        'model = "grunt"', 'model_provider = "grunt"', 'approval_policy = "never"', 'web_search = "disabled"',
+        '[features]', 'shell_tool = false', 'multi_agent = false', 'goals = false', 'plugins = false', '[model_providers.grunt]', 'name = "grunt"', 'wire_api = "responses"',
+        `base_url = "http://127.0.0.1:${port}/v1"`, '[mcp_servers.squire]', `url = "${endpoint.url}"`,
+        'bearer_token_env_var = "GRUNT_SIGNUP_MCP_TOKEN"', 'default_tools_approval_mode = "approve"'
+      ].join('\n'), { mode: 0o600 });
+      return {
+        args: ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', text],
+        env: { GRUNT_SIGNUP_MCP_TOKEN: endpoint.authorization, CODEX_HOME: directory }
+      };
+    } },
   { id: 'opencode', name: 'OpenCode', binary: 'opencode', configure: configureOpenCode,
     // grunt's own OpenCode source sets OPENCODE_CONFIG; check the user's config without it.
     check: () => ({ args: ['run', '--pure', '-m', 'grunt/grunt', prompt('OpenCode')], env: { OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_CONTENT: undefined } }),
-    launch: () => `OPENCODE_CONFIG=${quoted(opencodeProfilePath())} opencode`, profile: opencodeProfilePath },
+    launch: () => `OPENCODE_CONFIG=${quoted(opencodeProfilePath())} opencode`, profile: opencodeProfilePath,
+    prepareSignup: async ({ directory, port, endpoint, prompt: text, model }) => {
+      const config = { url: endpoint.url, headers: { Authorization: `Bearer ${endpoint.authorization}` } };
+      await writeSignupJson(directory, 'opencode.json', {
+        provider: { grunt: openCodeProvider(port) },
+        mcp: { squire: { type: 'remote', ...config } },
+        // OpenCode's free tier refuses requests that carry none of its own tools,
+        // so keep read; outside this temporary directory it stays denied.
+        permission: { '*': 'deny', read: 'allow', 'squire_*': 'allow' },
+        share: 'disabled'
+      });
+      // --print-logs puts OpenCode's free-limit error on stderr, so runHarness can stop at once.
+      return {
+        args: ['run', '--pure', '--print-logs', '-m', model ?? 'grunt/grunt', text],
+        env: { ...openCodeAlone(directory), OPENCODE_CONFIG: join(directory, 'opencode.json') }
+      };
+    } },
   { id: 'claude', name: 'Claude Code', binary: 'claude', configure: configureClaude,
     check: port => ({ args: ['-p', '--model', 'grunt', prompt('Claude Code')], env: { ...claudeEnv(port), ANTHROPIC_API_KEY: undefined } }),
-    launch: () => `claude --settings ${quoted(claudeProfilePath())} --model grunt`, profile: claudeProfilePath }
+    launch: () => `claude --settings ${quoted(claudeProfilePath())} --model grunt`, profile: claudeProfilePath,
+    prepareSignup: async ({ directory, port, endpoint, prompt: text }) => {
+      const config = { url: endpoint.url, headers: { Authorization: `Bearer ${endpoint.authorization}` } };
+      await writeSignupJson(directory, 'mcp.json', { mcpServers: { squire: { type: 'http', ...config } } });
+      return {
+        args: ['-p', '--model', 'grunt', '--tools', '', '--strict-mcp-config', '--mcp-config', join(directory, 'mcp.json'), '--allowedTools', 'mcp__squire__*', '--no-session-persistence', '--', text],
+        env: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ANTHROPIC_AUTH_TOKEN: 'local', ANTHROPIC_API_KEY: undefined }
+      };
+    } }
 ];
 
 export async function onPath(binary: string, path = process.env.PATH ?? '') {
@@ -460,9 +515,6 @@ export const signupHarness = (harness: Harness, port: number, run = runHarness, 
   const directory = await mkdtemp(join(tmpdir(), 'grunt-signup-'));
   const endpoint = await signupMcp(input);
   try {
-    const headers = { Authorization: `Bearer ${endpoint.authorization}` };
-    const config = { url: endpoint.url, headers };
-    const env: Record<string, string | undefined> = {};
     const prompt = [
       `Set up the free ${input.service} provider at ${new URL(input.url).origin}.`, input.goal,
       'Call Squire operate_drive first. If Jev is unsure or needs a value, observe the current page and choose an offered answer or take one observed browser step. Resume operate_drive.',
@@ -473,45 +525,9 @@ export const signupHarness = (harness: Harness, port: number, run = runHarness, 
       'Capture any requested key directly into the Squire vault with operate_extract store. If no value is found, pass capture {store, source: {role: "textbox" or "code", name}} for the revealed key field; if storage is unresolved, retry with the returned capture write_id. Never read or return a raw secret. Report only whether Squire completed.',
       'When operate_drive returns status complete, Squire has already stored any requested key in the vault: stop calling tools and report completion. Use operate_extract only when Squire says a key was not stored.'
     ].join('\n');
-    const write = (name: string, content: unknown) => writeFile(join(directory, name), JSON.stringify(content), { mode: 0o600 });
-    let args: string[];
-    switch (harness.id) {
-      case 'pi':
-        if (model) await ownPiConfig(directory);
-        else await write('models.json', { providers: { grunt: piProvider(port) } });
-        await write('mcp.json', { mcpServers: { squire: { ...config, exposure: 'direct' } } });
-        env.PI_CODING_AGENT_DIR = directory;
-        args = [...piArgs(model ?? 'grunt/grunt'), prompt];
-        break;
-      case 'claude':
-        await write('mcp.json', { mcpServers: { squire: { type: 'http', ...config } } });
-        env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`;
-        env.ANTHROPIC_AUTH_TOKEN = 'local';
-        env.ANTHROPIC_API_KEY = undefined;
-        args = ['-p', '--model', 'grunt', '--tools', '', '--strict-mcp-config', '--mcp-config', join(directory, 'mcp.json'), '--allowedTools', 'mcp__squire__*', '--no-session-persistence', '--', prompt];
-        break;
-      case 'codex':
-        await writeFile(join(directory, 'config.toml'), [
-          'model = "grunt"', 'model_provider = "grunt"', 'approval_policy = "never"', 'web_search = "disabled"',
-          '[features]', 'shell_tool = false', 'multi_agent = false', 'goals = false', 'plugins = false', '[model_providers.grunt]', 'name = "grunt"', 'wire_api = "responses"',
-          `base_url = "http://127.0.0.1:${port}/v1"`, '[mcp_servers.squire]', `url = "${endpoint.url}"`,
-          'bearer_token_env_var = "GRUNT_SIGNUP_MCP_TOKEN"', 'default_tools_approval_mode = "approve"'
-        ].join('\n'), { mode: 0o600 });
-        env.GRUNT_SIGNUP_MCP_TOKEN = endpoint.authorization;
-        env.CODEX_HOME = directory;
-        args = ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', prompt];
-        break;
-      case 'opencode':
-        await write('opencode.json', { provider: { grunt: openCodeProvider(port) }, mcp: { squire: { type: 'remote', ...config } },
-          // OpenCode's free tier refuses requests that carry none of its own tools,
-          // so keep read; outside this temporary directory it stays denied.
-          permission: { '*': 'deny', read: 'allow', 'squire_*': 'allow' }, share: 'disabled' });
-        Object.assign(env, openCodeAlone(directory));
-        env.OPENCODE_CONFIG = join(directory, 'opencode.json');
-        // --print-logs puts OpenCode's free-limit error on stderr, so runHarness can stop at once.
-        args = ['run', '--pure', '--print-logs', '-m', model ?? 'grunt/grunt', prompt];
-        break;
-    }
+    const prepare = harness.prepareSignup ?? HARNESSES.find(item => item.id === harness.id)?.prepareSignup;
+    if (!prepare) throw new Error(`Unsupported signup harness: ${harness.id}`);
+    const { args, env } = await prepare({ directory, port, endpoint, prompt, ...(model !== undefined ? { model } : {}) });
     await run(harness.binary, args, env, 240000, { cwd: directory, signal: input.signal });
   } finally {
     endpoint.close();

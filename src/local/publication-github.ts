@@ -87,13 +87,12 @@ export class GithubPublicationTransport implements PublicationTransport {
     /** GitHub reports a pushed head on its pull request a moment after the push; bounded re-reads absorb that lag. Tests inject a no-op sleep. */
     pullRequestSettle?: { attempts?: number; delayMs?: number; sleep?: (ms: number, signal?: AbortSignal) => Promise<void> };
   }) {}
-  private async api(policy: PublicationPolicy, path: string, method = 'GET', body?: unknown, signal?: AbortSignal, missing = false): Promise<Json | Json[]> {
+  private async api(policy: PublicationPolicy, path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<Json | Json[]> {
     if (path !== '' && !/^\/[A-Za-z0-9_./?=&%:-]+$/.test(path) || path.includes('..')) throw new Error('Invalid fixed GitHub API path.');
     const args = ['api', '--method', method, 'repos/' + policy.repository + path, ...(body === undefined ? [] : ['--input', '-'])];
     const result = await this.options.exec(args, body === undefined ? undefined : JSON.stringify(body), signal);
     if (result.code !== 0) {
       // A missing branch is not automatically created and a failed mutation is never treated as success.
-      if (missing && result.code === 44) return {};
       throw new Error('GitHub publication operation failed; reconcile the retained release before retrying.');
     }
     const value: unknown = JSON.parse(result.stdout);

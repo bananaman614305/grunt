@@ -27,7 +27,7 @@ import { bootoutService, installedConfigRoot, launchAgent, legacyService, migrat
 import { SetupTable } from './setup-table.js';
 import { setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
 import { assertProviderNotRefused, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
-import { fetchStatus } from './dashboard.js';
+import { fetchStatus } from './daemon-client.js';
 import { postHogKey, queueSetupCompleted } from './telemetry.js';
 import { installedRuntimeVersion, runningRuntimeVersion } from './runtime-version.js';
 import { select, isCancel } from '@clack/prompts';

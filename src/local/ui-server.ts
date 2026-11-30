@@ -9,7 +9,7 @@ import { hostname, networkInterfaces, userInfo } from 'node:os';
 import { parseArgs } from 'node:util';
 import ipaddr from 'ipaddr.js';
 import { gruntEnv } from '../brand.js';
-import { installedPort } from './dashboard.js';
+import { installedPort } from './daemon-client.js';
 import { installedRuntimeVersion } from './runtime-version.js';
 import { collectUiSnapshot, parseUiWindow } from './ui-data.js';
 import type { UiSnapshot, UiWindow } from './ui-data.js';

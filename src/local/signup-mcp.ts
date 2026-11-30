@@ -53,7 +53,6 @@ export type {
 };
 
 export const GRUNT_SIGNUP_SESSION_FILE = 'signup-session.json';
-export const EMBEDDED_DRIVE_GOAL_LIMIT = 4000;
 
 type SignupSdk = typeof SignupSdkModule;
 

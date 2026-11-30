@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { ID_PATTERN, SQUIRE_EGRESS_ORIGIN, disabledAdapters, isSquireEgressEndpoint, knownAdapters, migratedAdapters, safePublicHttpsOrigin } from '../registry.js';
 import type { DeclarativeGrantReceipt } from '../registry.js';
 import type { FreeApiGrant } from './free-api.js';
-import type { SquireCredentialSummary, SquireSetupClient } from './setup-squire.js';
+import type { SquireGrantSource } from './setup-squire.js';
+export { listSquireApiKeyCredentials } from './setup-squire.js';
+export type { SquireApiKeyLookup, SquireGrantSource } from './setup-squire.js';
 import {
   credentialFingerprint,
   defaultProviderOrigin,
@@ -33,26 +35,6 @@ export function parseLocalVaultReference(reference: string): string | undefined 
   return id.length > 0 && !id.includes('/') ? id : undefined;
 }
 type Provider = 'kilo' | 'goedel' | 'crowllm' | 'fikra' | 'openference' | 'darus' | 'aperture-ai' | 'millionseek' | 'ifm';
-export interface SquireGrantSource {
-  credentials: { grant(reference: string): Promise<{ base_url: string; token: string }> };
-  materializeDirectVaultGrant?(
-    provider: VaultProvider,
-    reference: string,
-    options?: {
-      directory?: string;
-      origin?: string;
-      field?: string;
-      reason?: string;
-      onApproval?: (info: { approvalId: string; approvalUrl: string }) => Promise<void> | void;
-      waitForApproval?: boolean;
-      pollIntervalMs?: number;
-      timeoutMs?: number;
-      signal?: AbortSignal;
-      // Return the approved key without writing the local vault, so the caller can verify it first.
-      stage?: boolean;
-    }
-  ): Promise<{ base_url: string; token: string }>;
-}
 export interface ResolvedSquireGrant extends FreeApiGrant {
   transport: 'direct' | 'egress';
   storedInVault: boolean;
@@ -197,40 +179,6 @@ export async function firstWorkingGrant<T extends FreeApiGrant = FreeApiGrant>(
   }
   return undefined;
 }
-export interface SquireApiKeyLookup {
-  service: string;
-  label: string;
-  host: string;
-  exactHost?: boolean;
-  displayName?: string;
-  rejectMalformedMessage?: string;
-}
-
-export async function listSquireApiKeyCredentials(
-  squire: Pick<SquireSetupClient, 'call'>,
-  lookup: SquireApiKeyLookup
-): Promise<SquireCredentialSummary[]> {
-  const displayName = lookup.displayName ?? lookup.service;
-  if (!squire.call) throw new Error(`${displayName} requires service-scoped vault lookup`);
-  const result = await squire.call('list_credentials', { service: lookup.service, fields: 'summary' });
-  if (!Array.isArray(result.credentials)) throw new Error(`${displayName} vault lookup did not complete`);
-  const isValid = (item: SquireCredentialSummary) => typeof item.reference === 'string'
-    && item.reference.startsWith('vault://')
-    && (lookup.exactHost
-      ? item.allowed_hosts?.length === 1 && item.allowed_hosts[0] === lookup.host
-      : item.allowed_hosts?.[0] === lookup.host)
-    && (item.auth_strategy === undefined || item.auth_strategy === 'api_key')
-    && item.field_names?.length === 1
-    && /^(value|api_?key|token|key)$/i.test(item.field_names[0]!);
-  const labeled = (result.credentials as SquireCredentialSummary[]).filter(item =>
-    item?.service?.trim().toLowerCase() === lookup.service && item.label === lookup.label
-  );
-  if (lookup.rejectMalformedMessage && labeled.some(item => !isValid(item))) {
-    throw new Error(lookup.rejectMalformedMessage);
-  }
-  return labeled.filter(isValid);
-}
-
 export async function readPrivateProviderGrantFile(provider: Provider, location: string): Promise<unknown> {
   return readGrantFile(name(provider), location);
 }

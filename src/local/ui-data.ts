@@ -1,13 +1,11 @@
 import type { DiagnosticMetrics, DiagnosticSummary } from './diagnostics.js';
 import type { Observation } from './observe.js';
-import { OBSERVATION_PATH } from './observe.js';
 import { DIAGNOSTIC_LATENCY_BOUNDS_MS } from './diagnostic-metrics.js';
 import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill } from './quota-policy.js';
 import { buildRemainingUsage, requiredPolicyWindowStart } from './quota-usage.js';
 import type { RemainingUsage } from './quota-usage.js';
-import { fetchBoundedJson } from './daemon-json.js';
+import { fetchBoundedJson, OBSERVATION_PATH, parseStatus, PROVIDER_DISPLAY_NAMES } from './daemon-client.js';
 import type { PoolSnapshot, SourceSnapshot, SourceState } from './source-status.js';
-import { parseStatus } from './dashboard.js';
 
 export type UiWindow = '1h' | '24h' | '7d' | '30d';
 export type UiPoolState = 'idle' | 'working' | 'switching' | 'transient_error' | 'provider_exhausted' | 'globally_exhausted';
@@ -131,40 +129,8 @@ export interface UiSnapshot {
   completed: UiRequestView[];
 }
 
-const ROUTE_NAMES: Readonly<Record<string, string>> = {
-  opencode: 'OpenCode',
-  kilo: 'Kilo',
-  zro: 'Zro',
-  tokenharbor: 'TokenHarbor',
-  runcrate: 'Runcrate',
-  'mistral-vibe': 'Mistral Vibe',
-  livekit: 'LiveKit',
-  pollinations: 'Pollinations',
-  beatapi: 'BeatAPI',
-  perch: 'Perch',
-  nous: 'Nous',
-  kenari: 'Kenari',
-  'aperture-ai': 'Aperture AI',
-  darus: 'Darus',
-  fikra: 'Fikra',
-  openference: 'Openference',
-  crowllm: 'CrowLLM',
-  goedel: 'Goedel',
-  millionseek: 'MillionSeek',
-  ifm: 'IFM',
-  cloudflare: 'Cloudflare Workers AI',
-  numes: 'Numes',
-  freepi: 'Free-Pi',
-  'antseed-vikey': 'Antseed Vikey',
-  'reflection-beam': 'Reflection Beam',
-  nvidia: 'NVIDIA',
-  freebuff: 'Freebuff',
-  apinex: 'APInex',
-  codex: 'Codex'
-};
-
 function displayName(id: string): string {
-  return ROUTE_NAMES[id] ?? id.replace(/(^|-)([a-z])/g, (_, sep: string, ch: string) => `${sep ? ' ' : ''}${ch.toUpperCase()}`);
+  return PROVIDER_DISPLAY_NAMES[id] ?? id.replace(/(^|-)([a-z])/g, (_, sep: string, ch: string) => `${sep ? ' ' : ''}${ch.toUpperCase()}`);
 }
 
 const emptyTokens = (): UiTokenCounts => ({
@@ -346,11 +312,11 @@ export async function collectUiSnapshot(options: {
   }
   const needSeparateQuotaMetrics = earliestPolicySince !== null && earliestPolicySince < since;
 
-  // Fetch observe + display metrics + summary (and independent policy-window metrics when wider) in parallel.
-  const [observeRes, metricsRes, summaryRes, quotaMetricsRes] = await Promise.allSettled([
+  // Fetch observe + display metrics (and independent policy-window metrics when wider) in parallel.
+  // Only fall back to /v1/diagnostics/summary when metrics are unavailable or lack hourly reasoning fields.
+  const [observeRes, metricsRes, quotaMetricsRes] = await Promise.allSettled([
     fetchBoundedJson(`${base}${OBSERVATION_PATH}?limit=25`, fetcher, 2 * 1024 * 1024, options.signal) as Promise<Observation>,
     fetchBoundedJson(`${base}/v1/diagnostics/metrics?since=${since}&until=${now}`, fetcher, 8 * 1024 * 1024, options.signal) as Promise<DiagnosticMetrics>,
-    fetchBoundedJson(`${base}/v1/diagnostics/summary?since=${since}`, fetcher, 2 * 1024 * 1024, options.signal) as Promise<DiagnosticSummary>,
     needSeparateQuotaMetrics
       ? fetchBoundedJson(`${base}/v1/diagnostics/metrics?since=${earliestPolicySince}&until=${now}`, fetcher, 8 * 1024 * 1024, options.signal) as Promise<DiagnosticMetrics>
       : Promise.resolve(null)
@@ -358,10 +324,17 @@ export async function collectUiSnapshot(options: {
 
   const observation = observeRes.status === 'fulfilled' ? observeRes.value : null;
   const metrics = metricsRes.status === 'fulfilled' && metricsRes.value?.version === 1 ? metricsRes.value : null;
-  const summary = summaryRes.status === 'fulfilled' ? summaryRes.value : null;
   const quotaMetrics = needSeparateQuotaMetrics
     ? (quotaMetricsRes.status === 'fulfilled' && quotaMetricsRes.value?.version === 1 ? quotaMetricsRes.value : null)
     : metrics;
+  const metricsNeedSummary = !metrics?.coverage.available || metrics.buckets.some(
+    bucket => bucket.dimensions.type === 'attempt.finish'
+      && typeof bucket.reasoningTokens !== 'number'
+      && typeof bucket.unknownReasoning !== 'number'
+  );
+  const summary = metricsNeedSummary
+    ? await (fetchBoundedJson(`${base}/v1/diagnostics/summary?since=${since}`, fetcher, 2 * 1024 * 1024, options.signal) as Promise<DiagnosticSummary>).catch(() => null)
+    : null;
 
   const obsRouteMap = new Map<string, Observation['routes'][number]>();
   for (const r of observation?.routes ?? []) obsRouteMap.set(r.id, r);

@@ -1,7 +1,7 @@
 import type { DiagnosticEvent } from './diagnostic-types.js';
 import type { Sources } from './source.js';
+export { OBSERVATION_PATH } from './daemon-client.js';
 
-export const OBSERVATION_PATH = '/v1/observe';
 export const OBSERVATION_LIMIT = 10;
 
 export function observationLimit(value: string | undefined) {
