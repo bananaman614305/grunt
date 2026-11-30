@@ -212,8 +212,20 @@ it('updates the managed Pi output budget without changing a custom working conte
   const f = await fixture(), pi = await legacyPi(f.piDirectory, 18792, 200000), lines: string[] = [];
   await updateRuntime({ ...f.options, notify: line => lines.push(line) });
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 200000, maxTokens: 65536 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 200000, maxTokens: 65536 });
   expect(lines).not.toContain('Updated the managed Pi working context');
+  await f.preserved();
+});
+
+it('migrates a managed Pi profile with legacy text+image input to text-only on update', async () => {
+  const f = await fixture(), pi = await legacyPi(f.piDirectory, 18792, 128000);
+  const current = JSON.parse(await readFile(pi.path, 'utf8'));
+  current.providers.grunt.models[0].input = ['text', 'image'];
+  current.providers.grunt.models[0].maxTokens = 65536;
+  await writeFile(pi.path, JSON.stringify(current), { mode: 0o600 });
+  await updateRuntime(f.options);
+  const written = JSON.parse(await readFile(pi.path, 'utf8'));
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 128000, maxTokens: 65536 });
   await f.preserved();
 });
 

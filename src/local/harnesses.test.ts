@@ -1,8 +1,15 @@
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { serve } from '@hono/node-server';
 import { afterEach, expect, it, vi } from 'vitest';
-import { HARNESSES, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, opencodeProfilePath, runHarness } from './harnesses.js';
+import { bundledRegistry } from '../registry.js';
+import { createLocalApp } from './api.js';
+import { HARNESSES, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
+import { Sources } from './source.js';
+import type { ModelRequest, Source } from './source.js';
 
 let dir: string;
 afterEach(async () => { vi.unstubAllEnvs(); if (dir) await rm(dir, { recursive: true, force: true }); });
@@ -26,7 +33,7 @@ it('Pi: uses an efficient working window without changing global compaction sett
   await writeFile(join(dir, 'settings.json'), settings, { mode: 0o600 });
   await configurePi(19878, { env });
   const written = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text', 'image'], contextWindow: 128000, maxTokens: 65536, compat: PI_MODEL_COMPAT });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 128000, maxTokens: 65536, compat: PI_MODEL_COMPAT });
   expect(await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
   expect(await readFile(join(dir, 'settings.json'), 'utf8')).toBe(settings);
@@ -54,7 +61,7 @@ it('Pi migration updates the managed legacy working window and output budget and
   expect(first.contextChanged).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result).toEqual({ ...f.saved, providers: { ...f.saved.providers, grunt: { ...f.saved.providers.grunt,
-    models: [{ ...f.saved.providers.grunt.models[0], input: ['text', 'image'], contextWindow: 128000, maxTokens: 65536, compat: PI_MODEL_COMPAT }] } } });
+    models: [{ ...f.saved.providers.grunt.models[0], input: ['text'], contextWindow: 128000, maxTokens: 65536, compat: PI_MODEL_COMPAT }] } } });
   expect(await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect(first.changed && first.backup && JSON.parse(await readFile(first.backup, 'utf8'))).toEqual(f.saved);
   expect(first.changed && first.backup && (await stat(first.backup)).mode & 0o777).toBe(0o600);
@@ -66,25 +73,30 @@ it.each([128000, 200000])('Pi migration replaces the old output budget while kee
   const f = await piFixture(managedPi(19878, contextWindow));
   expect((await migrateManagedPiWorkingContext(19878, f.env)).changed).toBe(true);
   const written = JSON.parse(await readFile(f.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text', 'image'], contextWindow, maxTokens: 65536 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow, maxTokens: 65536 });
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
 });
 
-it('Pi setup and migration upgrade managed input modalities from text-only to text+image without clobbering customizations', async () => {
+it('Pi setup and migration migrate managed input modalities from text+image to text-only without clobbering customizations', async () => {
   const existing = managedPi(19878, 128000);
   existing.models[0]!.maxTokens = 65536;
+  existing.models[0]!.input = ['text', 'image'];
+  (existing.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
   const f = await piFixture(existing);
+  await mkdir(join(dir, 'extensions'), { recursive: true, mode: 0o700 });
+  await writeFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
   const migrated = await migrateManagedPiWorkingContext(19878, f.env);
   expect(migrated).toMatchObject({ changed: true, contextChanged: false });
-  expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0].input).toEqual(['text', 'image']);
+  expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0].input).toEqual(['text']);
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
 
-  // configurePi upgrades managed legacy 65536 context and input: ['text'] cleanly and stays idempotent.
+  // configurePi upgrades managed legacy 65536 context and input: ['text', 'image'] cleanly and stays idempotent.
   const legacy64k = managedPi(19878, 65536);
   legacy64k.models[0]!.maxTokens = 65536;
+  legacy64k.models[0]!.input = ['text', 'image'];
   const f2 = await piFixture(legacy64k);
   expect((await configurePi(19878, { env: f2.env })).changed).toBe(true);
-  expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text', 'image'], contextWindow: 128000 });
+  expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 128000 });
   expect(await configurePi(19878, { env: f2.env })).toEqual({ changed: false });
 
   // User-customized input modalities are preserved untouched.
@@ -126,7 +138,7 @@ it('Pi setup refuses an unrecognized local Grunt model before changing its endpo
 it('Pi migration can explicitly change an authorized owner window while preserving its separate endpoint', async () => {
   const provider = managedPi(8793, 200000);
   provider.models[0]!.maxTokens = 65536;
-  provider.models[0]!.input = ['text', 'image'];
+  provider.models[0]!.input = ['text'];
   (provider.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
   const f = await piFixture(provider);
   await mkdir(join(dir, 'extensions'), { recursive: true, mode: 0o700 });
@@ -638,3 +650,92 @@ it('daemon driver: Squire drives alone when no harness CLI can drive', async () 
   expect(await signupDriver(19878, { routed: false, openCode: false, list })).toBeUndefined();
   expect(list).not.toHaveBeenCalled();
 });
+
+it('Pi reads a PNG using Grunt models.json without sending any image part to Grunt', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-png-read-'));
+  const sessionDir = join(dir, 'sessions');
+  const pngPath = join(dir, 'openra.png');
+  // Minimal valid 1x1 PNG file.
+  await writeFile(pngPath, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64'));
+
+  const seenRequests: ModelRequest[] = [];
+  const rawBodies: Array<{ messages?: Array<{ role?: string; content?: unknown }> }> = [];
+  const textSource: Source = {
+    id: 'zro',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async (req: ModelRequest) => {
+      seenRequests.push(req);
+      if (!req.messages.some(message => message.role === 'tool')) {
+        return { text: '', finishReason: 'tool_calls' as const, calls: [{ id: 'call_read_png', type: 'function' as const, function: { name: 'read', arguments: JSON.stringify({ path: pngPath }) } }] };
+      }
+      return { text: 'png-read-complete' };
+    })
+  };
+  const pool = new Sources([textSource], {
+    registry: () => ({ ...bundledRegistry, adapters: [bundledRegistry.adapters.find(a => a.id === 'zro')!] })
+  });
+  const port = await new Promise<number>((resolve, reject) => {
+    const probe = createServer();
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const chosen = typeof address === 'object' && address ? address.port : 0;
+      probe.close(() => resolve(chosen));
+    });
+    probe.on('error', reject);
+  });
+  const app = createLocalApp(pool, { cwd: dir, port });
+  const wrapped = app.fetch.bind(app);
+  const server = serve({
+    hostname: '127.0.0.1',
+    port,
+    fetch: async (req, env) => {
+      if (new URL(req.url).pathname === '/v1/chat/completions') {
+        const clone = req.clone();
+        rawBodies.push(await clone.json() as { messages?: Array<{ role?: string; content?: unknown }> });
+      }
+      return wrapped(req, env);
+    }
+  });
+  try {
+    await configurePi(port, { env: { PI_CODING_AGENT_DIR: dir } });
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills', '--no-extensions',
+        '--tools', 'read', '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir,
+        '-p', `Read ${pngPath}`
+      ], { cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+      child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+      const timer = setTimeout(() => { child.kill(); reject(new Error(`pi timed out: ${stderr}`)); }, 20_000);
+      child.on('error', error => { clearTimeout(timer); reject(error); });
+      child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain('png-read-complete');
+    expect(rawBodies.length).toBeGreaterThanOrEqual(2);
+    expect(seenRequests.length).toBeGreaterThanOrEqual(2);
+
+    // Every request Grunt received from Pi must have no image part and no imageInput flag.
+    for (const body of rawBodies) {
+      const parts = (body.messages ?? []).flatMap(message => Array.isArray(message.content) ? message.content : []);
+      expect(parts.some(part => {
+        const type = part && typeof part === 'object' ? (part as { type?: unknown }).type : undefined;
+        return type === 'image_url' || type === 'image' || type === 'input_image';
+      })).toBe(false);
+    }
+    for (const req of seenRequests) {
+      expect(req.imageInput).toBeUndefined();
+    }
+    const toolMessage = seenRequests.at(-1)!.messages.find(message => message.role === 'tool');
+    expect(toolMessage).toBeDefined();
+    expect(typeof toolMessage!.content).toBe('string');
+    expect(toolMessage!.content).toContain('Current model does not support images');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 30_000);
