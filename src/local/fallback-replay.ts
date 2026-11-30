@@ -1,6 +1,5 @@
 import { performance } from 'node:perf_hooks';
-import { Sources } from './source.js';
-import { SourceError } from './source-contract.js';
+import { SourceError, Sources } from './source.js';
 import type { Completion, ErrorCode, ModelRequest, Source } from './source-contract.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 

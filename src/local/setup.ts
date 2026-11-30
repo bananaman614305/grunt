@@ -1,6 +1,7 @@
 import { POLLINATIONS_STORE } from './pollinations-setup.js';
 import { BEATAPI_STORE } from './beatapi-setup.js';
 import { IFM_STORE } from './ifm-setup.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { rm } from 'node:fs/promises';
@@ -135,6 +136,7 @@ function setupStopped(message: string, ...values: unknown[]): Error {
 // Connection diagnostics are untrusted child output. Redact before truncating.
 function connectionReason(value: string): string {
   return redactVaultSecrets(value)
+    .replace(/[A-Za-z0-9_+/-]{32,}={0,2}/g, '[redacted]')
     .replace(/\p{Cc}|\p{Cf}/gu, ' ').replace(/\s+/g, ' ').trim();
 }
 export class SetupFailure extends Error {}
@@ -525,6 +527,7 @@ export class BrowserSquire implements SetupSquire {
     goal: string;
     handle: ManagedEmbeddedSignupSession;
   }>();
+  private callContext = new AsyncLocalStorage<{ provider?: string; signal?: AbortSignal; queueSignal?: AbortSignal }>();
   private sessions = new Map<string, string>();
   private services = new Map<string, AbortController>();
   private browserActive = 0;
@@ -769,13 +772,13 @@ export class BrowserSquire implements SetupSquire {
     // Known-session calls can be aborted immediately and cleaned up by ID.
     const initial = name === 'operate_drive' && !args.session_id;
     const serviceSignal = this.serviceSignal(provider);
-    return this.call(name, args, false, {
+    return this.callContext.run({
       provider,
       signal: initial ? this.initialDriveSignal : serviceSignal,
       // Waiting work must remain cancellable even when its eventual first call
       // needs to retain a late response containing the owned browser session ID.
       queueSignal: serviceSignal
-    });
+    }, () => this.call(name, args));
   }
   private async browserSlot(signal: AbortSignal, provider?: string): Promise<() => void> {
     signal.throwIfAborted();
@@ -844,12 +847,8 @@ export class BrowserSquire implements SetupSquire {
       throw new Error((reason ? `${instruction}: ${reason}` : instruction).slice(0, 300));
     }
   }
-  async call(
-    name: string,
-    args: ObjectValue,
-    connectionCheck = false,
-    callContext?: { provider?: string; signal?: AbortSignal; queueSignal?: AbortSignal }
-  ): Promise<ObjectValue> {
+  async call(name: string, args: ObjectValue, connectionCheck = false): Promise<ObjectValue> {
+    const callContext = this.callContext.getStore();
     const provider = callContext?.provider
       ?? (typeof args.service === 'string' ? args.service : [...this.sessions].find(([, id]) => id === args.session_id)?.[0]);
     const queueSignal = callContext?.queueSignal ?? (provider ? this.serviceSignal(provider) : this.signal);
