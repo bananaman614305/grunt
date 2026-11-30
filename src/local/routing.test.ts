@@ -298,30 +298,46 @@ it.each([false, true])('returns HTTP 429 with earliest retry when all candidates
   const response = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request, stream }) });
   expect(response.status).toBe(429); expect(Number(response.headers.get('retry-after'))).toBeGreaterThan(0); expect(Number(response.headers.get('retry-after'))).toBeLessThanOrEqual(30);
 });
-it('routes fresh images only to image-capable adapters', async () => {
+it('substitutes fresh user images on text-only routes while keeping pixels for vision routes and requiring vision for system images', async () => {
   const { a, b, sources } = routed();
   const app = createLocalApp(sources);
   const imagePayload = { ...request, messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }] };
+  const systemImagePayload = { ...request, messages: [{ role: 'system', content: [{ type: 'text', text: 'ref' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }, { role: 'user', content: 'describe' }] };
   // First turn binds the task to text-only opencode (a).
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'opencode done' });
   expect(a.complete).toHaveBeenCalledTimes(1);
-  // Second turn attaches an image: routing skips text-only opencode and sends the structured image only to kilo (b).
-  const vision = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
+  // Second turn attaches a user image: text routing keeps bound opencode (a) with a note.
+  const textFallback = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
+  expect(textFallback.status).toBe(200);
+  expect(a.complete).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(a.complete).mock.calls[1]![0].imageInput).toBeUndefined();
+  expect(vi.mocked(a.complete).mock.calls[1]![0].messages).toEqual([{ role: 'user', content: 'describe\n[image, not viewable by this model]' }]);
+
+  // Selecting an image-capable route (kilo) still delivers the original image pixels.
+  const vision = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...imagePayload, model: 'kilo' }) });
   expect(vision.status).toBe(200);
-  expect(a.complete).toHaveBeenCalledTimes(1);
   expect(b.complete).toHaveBeenCalledTimes(1);
   expect(vi.mocked(b.complete).mock.calls[0]![0]).toMatchObject({
     imageInput: true,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
   });
 
-  // A fresh image without a vision-capable source is a request error.
+  // A system image still requires an image-capable adapter (routed to kilo, or 400 with only text routes).
+  const systemVision = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(systemImagePayload) });
+  expect(systemVision.status).toBe(200);
+  expect(b.complete).toHaveBeenCalledTimes(2);
+
   const textOnly = source('opencode'), textOnly2 = source('goedel');
   const textSources = new Sources([textOnly, textOnly2], { registry: () => bundledRegistry, random: () => 0 });
   try {
-    const blocked = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
+    const userOk = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
+    expect(userOk.status).toBe(200);
+    expect(vi.mocked(textOnly.complete).mock.calls[0]![0].imageInput).toBeUndefined();
+    expect(vi.mocked(textOnly.complete).mock.calls[0]![0].messages).toEqual([{ role: 'user', content: 'describe\n[image, not viewable by this model]' }]);
+
+    const blocked = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(systemImagePayload) });
     expect(blocked.status).toBe(400);
-    expect(textOnly.complete).not.toHaveBeenCalled();
+    expect(textOnly.complete).toHaveBeenCalledTimes(1);
     expect(textOnly2.complete).not.toHaveBeenCalled();
   } finally { await textSources.close(); }
 });
@@ -548,23 +564,35 @@ it.each(['primary', 'backup'])('binds first stream text from the %s and mutes la
   } finally { for (const end of finish.values()) end(); await pool.close(); }
 });
 
-it.each(['quota', 'upstream'] as const)('never forwards an image request to an unregistered legacy fallback when kilo fails (%s)', async code => {
+it.each(['quota', 'upstream'] as const)('never forwards raw image pixels to an unregistered legacy fallback when kilo fails (%s)', async code => {
   const kilo = source('kilo'), legacy = source('legacy');
   vi.mocked(kilo.complete).mockRejectedValue(new SourceError(code, 'kilo retryable failure', code === 'quota' ? 60 : undefined));
   const pool = new Sources([kilo, legacy], { registry: () => bundledRegistry, unrouted: new Set([legacy.id]), random: () => 0 });
-  const imageRequest: ModelRequest = {
+  const systemImageRequest: ModelRequest = {
+    ...request,
+    imageInput: true,
+    messages: [{ role: 'system', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
+  };
+  const userImageRequest: ModelRequest = {
     ...request,
     imageInput: true,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
   };
   try {
-    await expect(pool.complete(imageRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota' });
+    // A system image still requires vision and never falls back to an unregistered legacy route.
+    await expect(pool.complete(systemImageRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota' });
     expect(kilo.complete).toHaveBeenCalledOnce();
     expect(legacy.complete).not.toHaveBeenCalled();
 
-    // Naming the unregistered legacy adapter explicitly on an image request is also blocked.
-    await expect(pool.complete({ ...imageRequest, model: legacy.id }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
+    // Naming the unregistered legacy adapter explicitly on a system image request is also blocked.
+    await expect(pool.complete({ ...systemImageRequest, model: legacy.id }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
     expect(legacy.complete).not.toHaveBeenCalled();
+
+    // A user image falls back to legacy as text only, never forwarding raw image pixels.
+    await expect(pool.complete(userImageRequest, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'legacy done' });
+    expect(legacy.complete).toHaveBeenCalledOnce();
+    expect(vi.mocked(legacy.complete).mock.calls[0]![0].imageInput).toBeUndefined();
+    expect(vi.mocked(legacy.complete).mock.calls[0]![0].messages).toEqual([{ role: 'user', content: 'describe\n[image, not viewable by this model]' }]);
   } finally { await pool.close(); }
 });
 
@@ -588,14 +616,14 @@ it('returns a vision-specific refusal without cooling down Kilo for text request
   const kilo = new Kilo({ directory, fetcher, anonymous: () => true });
   const legacy = source('legacy');
   const pool = new Sources([kilo, legacy], { registry: () => bundledRegistry, unrouted: new Set([legacy.id]), random: () => 0 });
-  const imageRequest: ModelRequest = {
+  const systemImageRequest: ModelRequest = {
     ...request,
     cwd: directory,
     imageInput: true,
-    messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
+    messages: [{ role: 'system', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
   };
   try {
-    const error = await pool.complete(imageRequest, AbortSignal.timeout(2000)).catch(e => e);
+    const error = await pool.complete(systemImageRequest, AbortSignal.timeout(2000)).catch(e => e);
     expect(error).toBeInstanceOf(SourceError);
     expect(error).toMatchObject({ code: 'refused', diagnostics: { failureReason: 'request_body' } });
     expect(error.message).toMatch(/No Kilo :free model currently supports image input/);
