@@ -46,7 +46,7 @@ export const PI_WORKING_CONTEXT_TOKENS = 128000;
 const PI_MIN_WORKING_CONTEXT_TOKENS = 65536;
 // The native output limit of Zro's DeepSeek model. Pi uses 16384 if omitted.
 const PI_MAX_OUTPUT_TOKENS = 65536;
-const PI_MODEL_INPUT = ['text', 'image'] as const;
+const PI_MODEL_INPUT = ['text'] as const;
 export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openrouter' } as const;
 export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
 export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning.
@@ -158,7 +158,7 @@ function managedPiModelInput(input: unknown) {
   );
 }
 function hasCurrentPiModelInput(input: unknown) {
-  return Array.isArray(input) && input.length === 2 && input[0] === 'text' && input[1] === 'image';
+  return Array.isArray(input) && input.length === 1 && input[0] === 'text';
 }
 function hasCurrentPiCompat(compat: unknown) {
   return Boolean(compat && typeof compat === 'object' && !Array.isArray(compat) && 'sendSessionAffinityHeaders' in compat);
