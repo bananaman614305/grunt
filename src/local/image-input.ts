@@ -16,11 +16,13 @@ export function rememberImageLabel(part: ImageContentPart, ...values: unknown[])
 const hasImage = (message: Message): message is Message & { content: ContentPart[] } =>
   Array.isArray(message.content) && message.content.some(part => part.type === 'image_url');
 
-// Undefined means a text-only route cannot serve this request. System and
-// developer images, and imageInput requests without message image parts, still
-// require an image-capable route; user and tool images fall back to a text note
-// on text-only routes while image-capable routes still receive the pixels.
+// Undefined means a text-only route cannot serve this request. Explicit
+// requireImage requests, system and developer images, and imageInput requests
+// without message image parts still require an image-capable route; user and
+// tool images fall back to a text note on text-only routes while image-capable
+// routes still receive the pixels.
 export function textOnlyImageHistory(request: ModelRequest): ModelRequest | undefined {
+  if (request.requireImage) return undefined;
   const { messages } = request;
   if (!messages.some(hasImage)) return request.imageInput ? undefined : request;
   const lastUser = messages.findLastIndex(message => message.role === 'user');

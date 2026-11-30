@@ -497,6 +497,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       catch (e) { return c.json({ ...(api === 'messages' ? { type: 'error' } : {}), error: { type: 'invalid_request_error', message: e instanceof Error ? e.message : 'Invalid request' } }, 400); }
       observeRequestInput(request);
       if (c.req.header('x-grunt-context') === 'public') request.publicContext = true;
+      if (c.req.header('x-grunt-require-image') === '1') request.requireImage = true;
       const fromHeader = headerSessionId(c);
       if (fromHeader) {
         request.sessionId = fromHeader;
@@ -512,7 +513,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           if (request.cwdSource === 'scratch' && linked.scratchCwd) request.cwd = linked.scratchCwd;
         }
       }
-      const local = housekeeping(request);
+      const local = request.requireImage ? undefined : housekeeping(request);
       if (local !== undefined) { const context = currentDiagnosticContext(); if (context) context.local = true; }
       options.log?.(`${request.cwd}; cwd=${request.cwdSource}; classification=${local === undefined ? 'user' : 'housekeeping'}`);
       const complete = (signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> => local === undefined ? sources.complete(request, signal, onStreamText) : Promise.resolve({ text: local });
