@@ -53,7 +53,6 @@ export const HEDGE_AFTER_MS = 20000;
 const fitRank = (fit: Adapter['fit']) => fit === 'great' ? 0 : fit === 'possible' ? 1 : 2;
 const compareRouteQuality = (a: Candidate, b: Candidate) => fitRank(a.adapter.fit) - fitRank(b.adapter.fit) || b.weight - a.weight;
 const backupUnavailable = Symbol('backup eligibility changed');
-export { acceptRoutingCompletion, routingOutputProgress } from './attempt-context.js';
 
 export interface RoutingOptions { hedgeAfterMs?: number; coldProbeBudgetMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {

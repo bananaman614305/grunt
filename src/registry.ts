@@ -361,6 +361,7 @@ export function isSquireEgressEndpoint(url: URL, strictLength = false): boolean 
 }
 
 export function isPublicDnsHostname(hostname: string): boolean {
+  if (typeof hostname !== 'string') return false;
   const host = hostname.toLowerCase();
   if (!host || host.length > 253 || host.endsWith('.') || host.startsWith('[') || host.includes(':')) return false;
   if (ipaddr.isValid(host)) return false;
@@ -626,7 +627,7 @@ function compatibleApiValid(value: unknown): boolean {
     && (config.dailyAllocationError === undefined || boundedInteger(config.dailyAllocationError, 1, Number.MAX_SAFE_INTEGER))
     && (config.setup === undefined || !!setup && Object.keys(setup).every(key => ['label', 'hosts', 'oauth', 'keyName'].includes(key))
       && typeof setup.label === 'string' && VAULT_SERVICE_PATTERN.test(setup.label)
-      && Array.isArray(setup.hosts) && setup.hosts.length > 0 && setup.hosts.length <= 4 && setup.hosts.every(isPublicDnsHostname)
+      && Array.isArray(setup.hosts) && setup.hosts.length > 0 && setup.hosts.length <= 4 && setup.hosts.every(host => typeof host === 'string' && isPublicDnsHostname(host))
       && (setup.oauth === undefined || setup.oauth === 'github' || setup.oauth === 'google')
       && (setup.keyName === undefined || setup.keyName === 'utc-minute'))
     && !(config.receipt && config.accountPath);

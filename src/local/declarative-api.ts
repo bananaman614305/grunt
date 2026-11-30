@@ -491,7 +491,7 @@ export class DeclarativeApi implements Source {
   private cached: { key: string; at: number; access: VerifiedAccess } | undefined;
   private accountAllowance: { key: string; value: AccountAllowance } | undefined;
   private allowanceKey: string | undefined;
-  private compatibleClient?: FreeApi;
+  private compatibleClient: { key: string; client: FreeApi } | undefined;
 
   constructor(readonly id: string, private options: DeclarativeApiOptions = {}) {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !migratedAdapters.has(id) || disabledAdapters.has(id)) {
@@ -647,17 +647,25 @@ export class DeclarativeApi implements Source {
     if (config.allowance && last?.value.exhausted && last.value.window && last.value.window.resetAt > this.now
       && last.key === credentialFingerprint(grant)) throw this.allowanceExhausted(config.allowance, last.value);
     const attested = config.modelAttestation === 'deepseek-v4.1';
-    this.compatibleClient ??= new FreeApi(this.id, {
-      endpoint: { model: adapter.model, path: adapter.declarative.apiPath },
-      allowStream: adapter.declarative.stream === true,
-      preserveFinish: config.preserveFinish === true,
-      ...((this.options.timeout ?? adapter.declarative.timeoutMs) !== undefined ? { timeout: this.options.timeout ?? adapter.declarative.timeoutMs } : {}),
-      ...(config.dailyAllocationError !== undefined ? { dailyAllocationError: config.dailyAllocationError } : {}),
-      ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
-        : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: model => model === adapter.model })
-    });
+    const clientKey = JSON.stringify(declarativeFingerprint(adapter));
+    if (this.compatibleClient && this.compatibleClient.key !== clientKey) {
+      void this.compatibleClient.client.close().catch(() => {});
+      this.compatibleClient = undefined;
+    }
+    this.compatibleClient ??= {
+      key: clientKey,
+      client: new FreeApi(this.id, {
+        endpoint: { model: adapter.model, path: adapter.declarative.apiPath },
+        allowStream: adapter.declarative.stream === true,
+        preserveFinish: config.preserveFinish === true,
+        ...((this.options.timeout ?? adapter.declarative.timeoutMs) !== undefined ? { timeout: this.options.timeout ?? adapter.declarative.timeoutMs } : {}),
+        ...(config.dailyAllocationError !== undefined ? { dailyAllocationError: config.dailyAllocationError } : {}),
+        ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
+          : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: model => model === adapter.model })
+      })
+    };
     try {
-      return await this.compatibleClient.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined);
+      return await this.compatibleClient.client.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined);
     } catch (error) {
       if (!config.allowance || !(error instanceof SourceError) || error.code !== 'quota' || signal.aborted) throw error;
       const allowance = await this.compatibleAllowance(config.allowance, grant, signal).catch(() => undefined);
@@ -1020,7 +1028,7 @@ export class DeclarativeApi implements Source {
   async close(): Promise<void> {
     this.shutdown.abort();
     this.metadata.close();
-    await this.compatibleClient?.close();
+    await this.compatibleClient?.client.close();
   }
 }
 

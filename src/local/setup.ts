@@ -227,8 +227,8 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
             ...(options.stageExport ? { stageExport: true } : {}),
             notify: options.notify
           });
-          // Only a key this call stored in the vault may be removed again on failure.
-          materialized = resolved.storedInVault;
+          // Only a key this call newly exported into the vault may be removed again on failure.
+          materialized = !isLocalVaultReference(credential.reference) && resolved.storedInVault;
           const keyField = apiKeyField(credential, provider);
           const secretPlaceholder = credential.field_names.length > 1 && keyField ? `\${SECRET.${keyField}}` : '${SECRET}';
           const context: GrantContext = { reference: credential.reference, secretPlaceholder };
@@ -241,7 +241,9 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
             : `${provider}: connected through Squire grant`);
           return true;
         } catch (error) {
-          if (materialized && isVaultProvider(provider)) {
+          if (materialized && isVaultProvider(provider)
+            && !(error instanceof SourceError && error.code === 'quota')
+            && !transientFailure(error)) {
             await deleteVaultEntry(provider, options.directory ?? configRoot()).catch(() => {});
           }
           if (error instanceof GrantVerificationError) {

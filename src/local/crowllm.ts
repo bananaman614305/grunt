@@ -4,6 +4,7 @@ import { readDataSharingConsent } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
+import { readBoundedJson } from './http-transport.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter } from './quota-timing.js';
@@ -12,6 +13,11 @@ import type { ModelRequest, Source } from './source-contract.js';
 
 const { model } = FREE_API_PROVIDERS.crowllm;
 const REFUSED = 'CrowLLM could not verify the approved zero-price GLM route';
+function unconfiguredRefusal() {
+  const error = new SourceError('refused', REFUSED);
+  error.failureCause = 'unconfigured';
+  return error;
+}
 interface Offer {
   model_name?: unknown; quota_type?: unknown; model_ratio?: unknown; model_price?: unknown;
   completion_ratio?: unknown; enable_groups?: unknown; supported_endpoint_types?: unknown;
@@ -57,7 +63,7 @@ export class CrowLLM implements Source {
       throw new SourceError('upstream', 'CrowLLM verification endpoint is unavailable', undefined, undefined, { transport: 'http', httpMethod: 'GET', endpointLabel });
     }
     if (!response.ok) { await response.body?.cancel(); throw preflightStatusError(response, endpointLabel); }
-    try { return await response.json() as T; }
+    try { return await readBoundedJson(response, combined, 1024 * 1024) as T; }
     catch {
       signal?.throwIfAborted();
       if (timeout.aborted) throw new SourceError('timeout', 'CrowLLM verification timed out', undefined, undefined, { transport: 'http', httpMethod: 'GET', endpointLabel });
@@ -66,10 +72,13 @@ export class CrowLLM implements Source {
   }
 
   private async verifyFreeGrant(signal?: AbortSignal): Promise<FreeApiGrant> {
-    if (!(await readDataSharingConsent(this.directory, [this.id])).includes(this.id)) throw new SourceError('refused', REFUSED);
+    if (!(await readDataSharingConsent(this.directory, [this.id])).includes(this.id)) throw unconfiguredRefusal();
     let grant: FreeApiGrant;
     try { grant = validateProviderGrant(await (this.options.loadGrant?.() ?? readFreeApiGrant(this.id, this.directory))); }
-    catch { throw new SourceError('refused', REFUSED); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') throw unconfiguredRefusal();
+      throw new SourceError('refused', REFUSED);
+    }
     const origin = new URL(grant.base_url).origin;
     if (grant.base_url !== 'https://crowllm.com' && origin !== SQUIRE_EGRESS_ORIGIN) throw new SourceError('refused', REFUSED);
     const key = await this.fetchPreflightJson<{ code?: unknown; data?: { object?: unknown; expires_at?: unknown } }>(

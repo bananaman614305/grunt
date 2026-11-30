@@ -38,7 +38,7 @@ import {
   withObservedEnding
 } from './source-contract.js';
 import type { Completion, ModelRequest, Source, Tool, ToolCall } from './source-contract.js';
-import { withStreamTextGate, withStreamTextObserver } from './attempt-context.js';
+import { withStreamTextObserver } from './attempt-context.js';
 import type { StreamTextObserver } from './attempt-context.js';
 
 export * from './source-contract.js';
@@ -406,9 +406,6 @@ export class Sources {
   setMaintenanceRecovery(schedule: (id: string, at: number) => void) {
     this.maintenanceRecovery = schedule;
     this.observation.onRestoredBackoff(schedule);
-  }
-  static withStreamTextGate<T>(allow: () => boolean, work: () => T): T {
-    return withStreamTextGate(allow, work);
   }
   async complete(request: ModelRequest, signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> {
     const parent = currentDiagnosticContext();
