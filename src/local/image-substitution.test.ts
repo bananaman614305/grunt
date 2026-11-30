@@ -7,6 +7,8 @@ import type { ImageContentPart, ModelRequest, Source } from './source.js';
 
 const png = 'AAAA'; // three bytes
 const NOTE = '[image omitted (image/png, 3 bytes): no free source on this route accepts images; inspect it with tools instead]';
+const FRESH_NOTE = '[an image was not shown to you. Do not guess its contents; use the look tool if available, or say you cannot see it.]';
+const freshNote = (label: string) => `[image ${label} was not shown to you. Do not guess its contents; use the look tool if available, or say you cannot see it.]`;
 const pools: Sources[] = [];
 afterEach(async () => { await Promise.all(pools.splice(0).map(pool => pool.close())); vi.useRealTimers(); });
 const source = (id: string): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: `${id} done` })) });
@@ -89,7 +91,7 @@ it.each([
   const currentRequest = items.flatMap(seen)[0]!;
   expect(currentRequest.imageInput).toBeUndefined();
   expect(currentRequest.messages).toEqual([
-    { role: 'user', content: 'describe\n[image, not viewable by this model]' }
+    { role: 'user', content: `describe\n${FRESH_NOTE}` }
   ]);
 
   const followUp = { role: 'user', content: 'continue' };
@@ -113,7 +115,7 @@ it('delivers original pixels when an image-capable adapter is selected', async (
   const request = items.flatMap(seen)[0]!;
   expect(request.imageInput).toBe(true);
   expect(request.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: 'describe' }, chatImage] }]);
-  expect(JSON.stringify(request.messages)).not.toContain('not viewable');
+  expect(JSON.stringify(request.messages)).not.toContain('was not shown to you');
   expect(JSON.stringify(request.messages)).not.toContain('image omitted');
   expect(items.find(item => item.id === 'runcrate')!.complete).toHaveBeenCalledOnce();
 });
@@ -126,7 +128,7 @@ it('chooses the answering model by text quality tier even when a weak last-resor
   expect(items.find(item => item.id === 'cloudflare')!.complete).not.toHaveBeenCalled();
   const request = seen(items.find(item => item.id === 'zro')!)[0]!;
   expect(request.imageInput).toBeUndefined();
-  expect(request.messages).toEqual([{ role: 'user', content: 'describe\n[image: screen.png, not viewable by this model]' }]);
+  expect(request.messages).toEqual([{ role: 'user', content: `describe\n${freshNote('screen.png')}` }]);
 });
 
 it('replays the 22:47 fresh tool-result screenshot shape when only text routes are healthy', async () => {
@@ -164,7 +166,7 @@ it('replays the 22:47 fresh tool-result screenshot shape when only text routes a
   expect(sent.messages[2]).toEqual({
     role: 'tool',
     tool_call_id: 'toolu_openra',
-    content: 'Read image file [image/png]\n[image: openra.png, not viewable by this model]'
+    content: `Read image file [image/png]\n${freshNote('openra.png')}`
   });
 });
 
@@ -175,7 +177,7 @@ it('serves a fresh user image with tools on a tool-capable text route while stil
   const app = createLocalApp(sources);
   const userWithTools = await post(app, 'messages', messagesBody([image]));
   expect(userWithTools.status).toBe(200);
-  expect(seen(items[0]!)[0]!.messages[0]!.content).toBe('[image, not viewable by this model]');
+  expect(seen(items[0]!)[0]!.messages[0]!.content).toBe(FRESH_NOTE);
 
   const systemPayload = {
     model: 'grunt',
@@ -213,7 +215,7 @@ it('uses a healthy text route for fresh user images while keeping quota waits fo
   expect(Number(systemWait.headers.get('retry-after'))).toBeLessThanOrEqual(60);
   const userServed = await post(app, 'messages', messagesBody([{ type: 'text', text: 'describe' }, image], { tools: undefined }));
   expect(userServed.status).toBe(200);
-  expect(seen(items[0]!)[0]!.messages[0]!.content).toBe('describe\n[image, not viewable by this model]');
+  expect(seen(items[0]!)[0]!.messages[0]!.content).toBe(`describe\n${FRESH_NOTE}`);
 
   // Long cooldown: system images fail with 402, while user images and old history still answer via the healthy text route.
   now += 200_000;
@@ -223,7 +225,7 @@ it('uses a healthy text route for fresh user images while keeping quota waits fo
   expect(systemExhausted.status).toBe(402);
   const freshUser = await post(app, 'messages', messagesBody([image]));
   expect(freshUser.status).toBe(200);
-  expect(seen(items[0]!).at(-1)!.messages[0]!.content).toBe('[image, not viewable by this model]');
+  expect(seen(items[0]!).at(-1)!.messages[0]!.content).toBe(FRESH_NOTE);
   const history = messagesBody([image]);
   const next = await post(app, 'messages', { ...history, messages: [...history.messages, { role: 'user', content: 'continue' }] });
   expect(next.status).toBe(200);
@@ -264,7 +266,7 @@ it('sends pixels for a fresh tool result to an image route, a not-viewable note 
   const textCurrent = await post(app, 'messages', messagesBody('', { model: 'kilo', messages }));
   expect(textCurrent.status).toBe(200);
   expect(seen(items[0]!)[0]!.imageInput).toBeUndefined();
-  expect(seen(items[0]!)[0]!.messages[2]).toEqual({ role: 'tool', tool_call_id: 'toolu_1', content: 'screenshot\n[image, not viewable by this model]' });
+  expect(seen(items[0]!)[0]!.messages[2]).toEqual({ role: 'tool', tool_call_id: 'toolu_1', content: `screenshot\n${FRESH_NOTE}` });
 
   const next = await post(app, 'messages', messagesBody('', { model: 'kilo', messages: [
     ...messages, { role: 'assistant', content: 'The screenshot shows a chart' }, { role: 'user', content: 'summarize your findings' }
@@ -284,7 +286,7 @@ it('keeps system and developer images (and imageInput without message parts) ret
   const converted = textOnlyImageHistory({ ...base, messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, labeled] }] });
   expect(converted).toEqual({
     model: 'grunt',
-    messages: [{ role: 'user', content: 'look\n[image: shot.png, not viewable by this model]' }],
+    messages: [{ role: 'user', content: `look\n${freshNote('shot.png')}` }],
     tools: [],
     cwd: '/tmp',
     stream: false
