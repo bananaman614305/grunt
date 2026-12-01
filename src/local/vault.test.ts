@@ -493,7 +493,7 @@ it('dispatches BeatAPI directly via local vault without copying raw keys into be
     const events = JSON.stringify((await diagnostics.list({ includeDetails: true })).events);
     expect(events).not.toContain(secret);
     expect(events).not.toContain('trusty-squire-api.fly.dev');
-    expect(server.seen.map(call => call.url)).toEqual(['/v1/usage', '/v1/models', '/v1/usage', '/v1/chat/completions', '/v1/usage']);
+    expect(server.seen.map(call => call.url)).toEqual(['/v1/usage', '/v1/models', '/v1/usage', '/v1/models', '/v1/chat/completions', '/v1/usage']);
 
     // Removing the key from the vault immediately revokes BeatAPI access (no fallback key in receipt).
     await vaultCommand(['remove', 'beatapi'], { directory, env: {}, log: () => {} });
@@ -504,7 +504,7 @@ it('dispatches BeatAPI directly via local vault without copying raw keys into be
     await writeVaultEntry('beatapi', { api_key: 'sk-beatapi-replacement-unverified', source: 'import' }, directory);
     await expect(readBeatAPIGrant(directory, {})).rejects.toMatchObject({ code: 'logged_out' });
     expect(await source.available()).toBe(false);
-    expect(server.seen).toHaveLength(5);
+    expect(server.seen).toHaveLength(6);
   } finally {
     await source.close();
     await diagnostics.close();
@@ -791,6 +791,7 @@ it('verifies Runcrate replacement keys and refreshed Squire egress grants throug
       'GET /api/v1/billing/balance',
       'GET /api/v1/billing/auto-recharge',
       'GET /api/v1/billing/payment-methods',
+      'GET /v1/models',
       'GET /v1/models',
       'POST /v1/chat/completions'
     ]);

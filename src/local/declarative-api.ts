@@ -26,6 +26,7 @@ import type { FreeApiGrant } from './free-api.js';
 import { FreeApi, isDeepSeekV41Model } from './free-api.js';
 import { verifiedDeepSeekFetch } from './deepseek-response.js';
 import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
+import { ModelNotFound, modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { createActivityTimeout, readBoundedJson } from './http-transport.js';
@@ -49,7 +50,7 @@ import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { SourceError, completionEnding, lengthLimited, requestRefusal, truncatedCompletion, withEnding } from './source-contract.js';
-import { emitStreamText } from './attempt-context.js';
+import { emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
 export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
@@ -449,6 +450,7 @@ function dailyAllowance(config: DeclarativeDailyQuota, body: unknown, headers: H
 
 interface VerifiedAccess {
   adapter: DeclarativeAdapter;
+  model: string;
   grant: FreeApiGrant;
   allowance?: DailyAllowance;
   offerDeadline?: number;
@@ -489,6 +491,7 @@ export class DeclarativeApi implements Source {
   private quota?: DailyAllowance;
   private observed?: ObservedQuota;
   private cached: { key: string; at: number; access: VerifiedAccess } | undefined;
+  private catalog: { key: string; until: number; metadata: { body: Record<string, unknown>; headers: Headers } } | undefined;
   private accountAllowance: { key: string; value: AccountAllowance } | undefined;
   private allowanceKey: string | undefined;
   private compatibleClient: { key: string; client: FreeApi; active: number } | undefined;
@@ -613,6 +616,32 @@ export class DeclarativeApi implements Source {
       retry === undefined ? original?.retryAfter : Math.max(retry, original?.retryAfter ?? 0), original?.output, original?.diagnostics);
   }
 
+  private readModelCatalog(adapter: DeclarativeAdapter, grant: FreeApiGrant, read: (signal: AbortSignal) => Promise<{ body: Record<string, unknown>; headers: Headers }>,
+    caller?: AbortSignal, refresh = false) {
+    const key = JSON.stringify([credentialFingerprint(grant), declarativeFingerprint(adapter)]);
+    if (refresh && this.catalog?.key === key) this.catalog = undefined;
+    if (this.catalog?.key === key && this.catalog.until > this.now) return Promise.resolve(this.catalog.metadata);
+    return this.metadata.run(`catalog:${key}`, async signal => {
+      const metadata = await read(signal);
+      if (Array.isArray(metadata.body.data)) this.catalog = { key, until: this.now + 60000, metadata };
+      return metadata;
+    }, caller);
+  }
+
+  private async compatibleModel(adapter: DeclarativeAdapter, grant: FreeApiGrant, signal?: AbortSignal, rejected?: string) {
+    const config = adapter.declarative.compatibleApi!;
+    const path = config.catalogAvailabilityPath;
+    if (!path) return adapter.model;
+    const { body: { data } } = await this.readModelCatalog(adapter, grant, async shared => ({
+      body: await this.readCompatibleMetadata(grant, path, 'models', shared), headers: new Headers()
+    }), signal, rejected !== undefined);
+    if (!Array.isArray(data)) return;
+    const live = data.map(object).filter(row => row.id === adapter.model || (
+      config.modelAttestation === 'deepseek-v4.1' && isDeepSeekV41Model(row.id) && isCatalogOfferZeroPrice(row, undefined, this.now)
+    )).map(row => String(row.id)).filter(model => model !== rejected);
+    return preferredLiveModel(this.id, [adapter.model], live);
+  }
+
   private async compatibleAvailable(adapter: DeclarativeAdapter, signal?: AbortSignal) {
     if (!await this.approved(adapter)) {
       this.allowanceKey = undefined;
@@ -622,17 +651,14 @@ export class DeclarativeApi implements Source {
     const config = adapter.declarative.compatibleApi!;
     const grant = await this.compatibleGrant(adapter);
     signal?.throwIfAborted();
-    if (config.catalogAvailabilityPath) {
-      const { data } = await this.readCompatibleMetadata(grant, config.catalogAvailabilityPath, 'models', signal);
-      return Array.isArray(data) && data.some(row => object(row).id === adapter.model);
-    }
+    if (!await this.compatibleModel(adapter, grant, signal)) return false;
     if (!config.allowance) return true;
     const allowance = await this.compatibleAllowance(config.allowance, grant, signal);
     if (allowance.enabled && allowance.exhausted) throw this.allowanceExhausted(config.allowance, allowance);
     return allowance.enabled;
   }
 
-  private async completeCompatible(adapter: DeclarativeAdapter, request: ModelRequest, signal: AbortSignal, output?: () => void) {
+  private async completeCompatible(adapter: DeclarativeAdapter, request: ModelRequest, signal: AbortSignal, output?: () => void, rejected?: string) {
     const config = adapter.declarative.compatibleApi!;
     if (!await this.approved(adapter)) {
       this.allowanceKey = undefined;
@@ -647,8 +673,11 @@ export class DeclarativeApi implements Source {
     const last = this.accountAllowance;
     if (config.allowance && last?.value.exhausted && last.value.window && last.value.window.resetAt > this.now
       && last.key === credentialFingerprint(grant)) throw this.allowanceExhausted(config.allowance, last.value);
+    const model = await this.compatibleModel(adapter, grant, signal, rejected);
+    if (!model) throw new SourceError('refused', `${this.id} currently offers no verified free model`);
+    this.assertActiveEntry(adapter);
     const attested = config.modelAttestation === 'deepseek-v4.1';
-    const clientKey = JSON.stringify(declarativeFingerprint(adapter));
+    const clientKey = JSON.stringify([declarativeFingerprint(adapter), model]);
     if (this.compatibleClient && this.compatibleClient.key !== clientKey) {
       const previous = this.compatibleClient;
       this.compatibleClient = undefined;
@@ -659,19 +688,20 @@ export class DeclarativeApi implements Source {
       key: clientKey,
       active: 0,
       client: new FreeApi(this.id, {
-        endpoint: { model: adapter.model, path: adapter.declarative.apiPath },
+        endpoint: { model, path: adapter.declarative.apiPath },
         allowStream: adapter.declarative.stream === true,
         preserveFinish: config.preserveFinish === true,
         ...((this.options.timeout ?? adapter.declarative.timeoutMs) !== undefined ? { timeout: this.options.timeout ?? adapter.declarative.timeoutMs } : {}),
         ...(config.dailyAllocationError !== undefined ? { dailyAllocationError: config.dailyAllocationError } : {}),
         ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
-          : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: model => model === adapter.model })
+          : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: value => value === model })
       })
     };
     entry.active += 1;
     try {
       return await entry.client.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined);
     } catch (error) {
+      if (config.catalogAvailabilityPath && modelNotFound(error) && !signal.aborted) throw new ModelNotFound(this.id, model);
       if (!config.allowance || !(error instanceof SourceError) || error.code !== 'quota' || signal.aborted) throw error;
       const allowance = await this.compatibleAllowance(config.allowance, grant, signal).catch(() => undefined);
       signal.throwIfAborted();
@@ -685,8 +715,11 @@ export class DeclarativeApi implements Source {
     }
   }
 
-  private async responseFailure(response: Response, endpoint: 'account' | 'models' | 'chat.completions', adapter: DeclarativeAdapter): Promise<never> {
+  private async responseFailure(response: Response, endpoint: 'account' | 'models' | 'chat.completions', adapter: DeclarativeAdapter, model?: string): Promise<never> {
     const body = await readQuotaError(response);
+    if (model && adapter.declarative.modelsEndpoint && (response.status === 404 || body.code === 'model_not_found' || object(body.error).code === 'model_not_found')) {
+      throw new ModelNotFound(this.id, model);
+    }
     let retry = nousQuotaDelay(response.headers, body, this.now);
     const code = adapter.declarative.dailyQuotaError;
     if (response.status === 429 && code && (body.code === code || object(body.error).code === code)) {
@@ -703,7 +736,7 @@ export class DeclarativeApi implements Source {
     });
   }
 
-  private async verifiedAccess(caller?: AbortSignal, availability = false): Promise<VerifiedAccess | undefined> {
+  private async verifiedAccess(caller?: AbortSignal, availability = false, rejected?: string): Promise<VerifiedAccess | undefined> {
     const adapter = this.entry();
     if (!adapter || declarativeRetired(adapter, this.now)) return undefined;
     const directory = this.options.directory ?? configRoot();
@@ -716,25 +749,26 @@ export class DeclarativeApi implements Source {
     if (config.directKeyPrefix && new URL(grant.base_url).hostname !== SQUIRE_EGRESS_HOST
       && (!grant.token.startsWith(config.directKeyPrefix) || !/^[A-Za-z0-9_-]+$/.test(grant.token.slice(config.directKeyPrefix.length)))) return undefined;
 
-    if (!config.dailyQuota) return this.checkMetadata(adapter, grant, availability, caller);
+    if (!config.dailyQuota) return this.checkMetadata(adapter, grant, availability, caller, rejected);
     const now = this.now;
     const key = JSON.stringify([credentialFingerprint(grant), declarativeFingerprint(adapter)]);
     const cached = this.cached;
-    if (cached?.key === key && config.preflightCacheMs && now >= cached.at && now - cached.at < config.preflightCacheMs
+    if (!rejected && cached?.key === key && config.preflightCacheMs && now >= cached.at && now - cached.at < config.preflightCacheMs
       && now < (cached.access.allowance?.resetAt ?? Infinity)) return cached.access;
-    const access = await this.metadata.run(key, signal => this.checkMetadata(adapter, grant, availability, signal), caller,
+    const access = await this.metadata.run(JSON.stringify([key, rejected]), signal => this.checkMetadata(adapter, grant, availability, signal, rejected), caller,
       config.dailyQuota.from === 'modelsHeaders' ? 10000 : 5000);
     if (access && config.preflightCacheMs) this.cached = { key, at: this.now, access };
     return access;
   }
 
-  private async checkMetadata(adapter: DeclarativeAdapter, grant: FreeApiGrant, availability: boolean, caller?: AbortSignal): Promise<VerifiedAccess | undefined> {
+  private async checkMetadata(adapter: DeclarativeAdapter, grant: FreeApiGrant, availability: boolean, caller?: AbortSignal, rejected?: string): Promise<VerifiedAccess | undefined> {
     const config = adapter.declarative;
     const quota = config.dailyQuota;
     let allowance: DailyAllowance | undefined;
-    const read = async (path: string, endpoint: 'account' | 'models', maxBytes?: number) => {
+    let model = adapter.model;
+    const read = async (path: string, endpoint: 'account' | 'models', maxBytes?: number, requestSignal = caller) => {
       if (!safeApiPath(path)) throw new SourceError('refused', 'Invalid declarative metadata path');
-      const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(caller ? [caller] : [])]);
+      const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(requestSignal ? [requestSignal] : [])]);
       const response = await diagnosticFetch(this.transport(() => this.assertActiveEntry(adapter)), this.id, endpoint)(`${grant.base_url}${path}`, {
         method: 'GET',
         redirect: 'error',
@@ -757,20 +791,32 @@ export class DeclarativeApi implements Source {
     const offerDeadline = config.freeOfferGate ? await this.checkPublicOffer(adapter, caller) : undefined;
     if (config.freeOfferGate && offerDeadline === undefined) return undefined;
     if (quota?.from !== 'account' && !await checkAccount()) return undefined;
-    if (config.zeroPriceCheck === 'models_catalog' && config.modelsEndpoint) {
-      const { body: catalog, headers } = await read(config.modelsEndpoint, 'models', MODELS_MAX_BYTES);
+    const path = config.modelsEndpoint;
+    if (path) {
+      const { body: catalog, headers } = quota || config.catalog?.freshness
+        ? await read(path, 'models', MODELS_MAX_BYTES)
+        : await this.readModelCatalog(adapter, grant, signal => read(path, 'models', MODELS_MAX_BYTES, signal), caller, rejected !== undefined);
       if (!Array.isArray(catalog.data)) return undefined;
-      const offers = catalog.data.map(object).filter(row => row.id === adapter.model);
-      if (offers.length !== 1) return undefined;
-      const offer = offers[0]!;
-      // A quota multiplier measures tokens for an independently protected free
-      // pool. Match the declared catalog value before checking monetary fields.
-      if (config.catalog && !matchesMetadata(config.catalog, offer, headers, this.now)) return undefined;
-      if (quota?.from === 'modelsHeaders') {
-        const { quota_multiplier: _multiplier, ...priceFields } = offer;
-        if (hasNonZeroMonetaryField(priceFields)) return undefined;
-        allowance = this.observeDailyQuota(quota, catalog, headers);
-      } else if (!isCatalogOfferZeroPrice(offer, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true)) return undefined;
+      const rows = catalog.data.map(object);
+      const counts = new Map<unknown, number>();
+      for (const { id } of rows) counts.set(id, (counts.get(id) ?? 0) + 1);
+      const offers = rows.filter(row => {
+        const id = row.id;
+        if (typeof id !== 'string' || !id.trim() || id === rejected || counts.get(id) !== 1) return false;
+        // Provider-specific offer gates and consent can bind a route to an exact alias.
+        if ((config.freeOfferGate || config.catalog || adapter.modalities.includes('image')) && id !== adapter.model) return false;
+        if (config.catalog && !matchesMetadata(config.catalog, row, headers, this.now)) return false;
+        if (quota?.from === 'modelsHeaders') {
+          const { quota_multiplier: _multiplier, ...priceFields } = row;
+          return !hasNonZeroMonetaryField(priceFields);
+        }
+        return (config.zeroPriceCheck === 'none' && id === adapter.model && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row))
+          || isCatalogOfferZeroPrice(row, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true);
+      });
+      const selected = preferredLiveModel(this.id, [adapter.model], offers.map(offer => String(offer.id)));
+      if (!selected) return undefined;
+      model = selected;
+      if (quota?.from === 'modelsHeaders') allowance = this.observeDailyQuota(quota, catalog, headers);
     }
     if (quota?.from === 'account' && !await checkAccount()) return undefined;
 
@@ -780,7 +826,7 @@ export class DeclarativeApi implements Source {
     if (!latest || declarativeRetired(latest, this.now) || this.now >= (offerDeadline ?? Infinity) || !sameDeclarativeEntry(adapter, latest)) return undefined;
     if (quota && !allowance) return undefined;
     if (allowance?.remaining === 0) throw this.exhausted(allowance);
-    return { adapter, grant, ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
+    return { adapter, model, grant, ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
   }
 
   private async checkPublicOffer(adapter: DeclarativeAdapter, caller?: AbortSignal) {
@@ -838,6 +884,16 @@ export class DeclarativeApi implements Source {
   }
 
   async complete(request: ModelRequest, caller: AbortSignal, progress?: () => void): Promise<Completion> {
+    try { return await this.completeOnce(request, caller, progress); }
+    catch (error) {
+      if (!(error instanceof ModelNotFound) || !error.model || caller.aborted) throw error;
+      if (this.cached?.access.model === error.model) this.cached = undefined;
+      resetUncommittedStreamReply();
+      return this.completeOnce(request, caller, progress, error.model);
+    }
+  }
+
+  private async completeOnce(request: ModelRequest, caller: AbortSignal, progress?: () => void, rejected?: string): Promise<Completion> {
     caller.throwIfAborted();
     if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
     if (![this.id, 'grunt'].includes(request.model)) {
@@ -855,7 +911,7 @@ export class DeclarativeApi implements Source {
       if (initial.declarative.freeOfferGate) throw new SourceError('refused', `${this.id} vetted free promotion expired; select another free route`);
       throw new SourceError('refused', `${this.id} declarative free offer expired or retired; select another free route`);
     }
-    if (initial.declarative.compatibleApi) return this.completeCompatible(initial, request, caller, progress);
+    if (initial.declarative.compatibleApi) return this.completeCompatible(initial, request, caller, progress, rejected);
     const directory = this.options.directory ?? configRoot();
     const policy = declarativeDataSharingPolicy(initial);
     const unverified = initial.declarative.directKeyPrefix ? 'logged_out' : 'refused';
@@ -870,7 +926,7 @@ export class DeclarativeApi implements Source {
     }
     let verified: VerifiedAccess | undefined;
     try {
-      verified = await this.verifiedAccess(caller);
+      verified = await this.verifiedAccess(caller, false, rejected);
     } catch (error) {
       caller.throwIfAborted();
       if (error instanceof SourceError) throw error;
@@ -885,9 +941,9 @@ export class DeclarativeApi implements Source {
       throw new SourceError(unverified, `${this.id} declarative free offer could not be verified`);
     }
 
-    const { adapter: current, grant, allowance, offerDeadline } = verified;
+    const { adapter: current, model: selected, grant, allowance, offerDeadline } = verified;
     const config = current.declarative;
-    const model = migratedAdapters.has(this.id) ? undefined : current.model;
+    const model = migratedAdapters.has(this.id) ? undefined : selected;
     const messages = coalesceParallelToolCalls(request.messages);
     const checkedCalls = (calls: ToolCall[]) => {
       if (!validators) return;
@@ -906,7 +962,7 @@ export class DeclarativeApi implements Source {
         || request.maxTokens !== undefined && usage.completion_tokens > request.maxTokens)) throw new Error('Invalid completion usage');
     };
     const payload = JSON.stringify({
-      model: current.model,
+      model: selected,
       messages,
       tools: request.tools.length ? request.tools : undefined,
       stream: Boolean(config.stream),
@@ -923,7 +979,7 @@ export class DeclarativeApi implements Source {
     let completionFailure: FailureReason | undefined;
     let streamingResponse = false;
     try {
-      observeAttemptDispatch({ model: current.model, account: 'vaulted', maxOutputTokens: request.maxTokens });
+      observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: request.maxTokens });
       const beforeConnect = () => {
         this.assertActiveEntry(current);
         if (this.now >= Math.min(allowance?.resetAt ?? Infinity, offerDeadline ?? Infinity)) {
@@ -943,7 +999,7 @@ export class DeclarativeApi implements Source {
         },
         body: payload
       });
-      if (!response.ok) return await this.responseFailure(response, 'chat.completions', current);
+      if (!response.ok) return await this.responseFailure(response, 'chat.completions', current, selected);
       if (config.rejectResponseHeaders?.some(name => response.headers.has(name))) {
         await response.body?.cancel();
         throw new SourceError('refused', `${this.id} reported a model failover`);
@@ -954,11 +1010,11 @@ export class DeclarativeApi implements Source {
       }
 
       const isStream = response.headers.get('content-type')?.includes('text/event-stream');
-      const verifyModel = (value: unknown) => matchesDeclarativeModel(value, current.model, model ? response.headers : undefined);
+      const verifyModel = (value: unknown) => matchesDeclarativeModel(value, selected, model ? response.headers : undefined);
       if (config.streamFallback ? isStream : config.stream) {
         streamingResponse = true;
         deadline.touch();
-        const result = await readPromotionalStream(response, current.model, signal, {
+        const result = await readPromotionalStream(response, selected, signal, {
           progress: () => { deadline.touch(); progress?.(); },
           ...(request.stream && this.reportsOutput ? { text: emitStreamText } : {}),
           ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
@@ -1038,6 +1094,7 @@ export class DeclarativeApi implements Source {
   async close(): Promise<void> {
     this.shutdown.abort();
     this.metadata.close();
+    this.catalog = undefined;
     const clients = [...this.retiringClients, ...(this.compatibleClient ? [this.compatibleClient.client] : [])];
     this.retiringClients.clear();
     this.compatibleClient = undefined;

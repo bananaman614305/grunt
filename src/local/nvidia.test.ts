@@ -30,25 +30,27 @@ it('pins NVIDIA capabilities and configures its dedicated source', async () => {
 });
 
 it.each([undefined, 100000])('sends the exact DeepSeek model directly through the NVIDIA-scoped grant with budget %s', async maxTokens => {
-  const fetcher = vi.fn<typeof fetch>(async () => Response.json({ model: NVIDIA_DEEPSEEK, choices: [{ message: { content: 'Hello from NVIDIA' } }], usage: { prompt_tokens: 4, completion_tokens: 8 } }));
+  const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models') ? Response.json({ data: [{ id: NVIDIA_DEEPSEEK }] }) : Response.json({ model: NVIDIA_DEEPSEEK, choices: [{ message: { content: 'Hello from NVIDIA' } }], usage: { prompt_tokens: 4, completion_tokens: 8 } }));
   const source = new Nvidia({ loadGrant: async () => grant, fetcher });
   const response = await createLocalApp(new Sources([source])).request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request, max_tokens: maxTokens, tools: [{ type: 'function', function: { name: 'read', parameters: {} } }] })
   });
   expect(response.status).toBe(200); expect(response.headers.get('x-grunt-source')).toBe('nvidia');
   expect((await response.json()).choices[0].message.content).toBe('Hello from NVIDIA');
-  expect(fetcher).toHaveBeenCalledOnce();
-  expect(fetcher.mock.calls[0]![0]).toBe('https://grant.test/nvidia/v1/chat/completions');
-  expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body)).max_tokens).toBe(maxTokens);
-  expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body))).toMatchObject({ model: NVIDIA_DEEPSEEK, tools: [{ function: { name: 'read' } }] });
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher.mock.calls[0]![0]).toBe('https://grant.test/nvidia/v1/models');
+  expect(fetcher.mock.calls[1]![0]).toBe('https://grant.test/nvidia/v1/chat/completions');
+  expect(JSON.parse(String(fetcher.mock.calls[1]![1]?.body)).max_tokens).toBe(maxTokens);
+  expect(JSON.parse(String(fetcher.mock.calls[1]![1]?.body))).toMatchObject({ model: NVIDIA_DEEPSEEK, tools: [{ function: { name: 'read' } }] });
 });
 
 it.each([[401, 'logged_out'], [402, 'quota'], [403, 'refused'], [429, 'quota'], [503, 'upstream']] as const)('stops after NVIDIA HTTP %s without contacting another backend', async (status, code) => {
-  const fetcher = vi.fn<typeof fetch>(async () => new Response('secret upstream payload', { status, headers: { 'Retry-After': '27' } }));
+  const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models') ? Response.json({ data: [{ id: NVIDIA_DEEPSEEK }] }) : new Response('secret upstream payload', { status, headers: { 'Retry-After': '27' } }));
   const source = new Nvidia({ loadGrant: async () => grant, fetcher });
   await expect(source.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code, message: `NVIDIA returned HTTP ${status}`, retryAfter: 27 });
-  expect(fetcher).toHaveBeenCalledOnce();
-  expect(fetcher.mock.calls[0]![0]).toBe('https://grant.test/nvidia/v1/chat/completions');
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher.mock.calls[0]![0]).toBe('https://grant.test/nvidia/v1/models');
+  expect(fetcher.mock.calls[1]![0]).toBe('https://grant.test/nvidia/v1/chat/completions');
 });
 
 it('stores only a private grant and rejects an unsafe grant file', async () => {

@@ -376,6 +376,7 @@ it('verifies Runcrate billing invariants on embedded capture and deletes unsafe 
     `${RUNCRATE_BILLING_ORIGIN}/api/v1/billing/auto-recharge`,
     `${RUNCRATE_BILLING_ORIGIN}/api/v1/billing/payment-methods`,
     `${RUNCRATE_ORIGIN}/v1/models`,
+    `${RUNCRATE_ORIGIN}/v1/models`,
     `${RUNCRATE_ORIGIN}/v1/chat/completions`
   ]);
   expect(await new DeclarativeApi('runcrate', { directory }).available()).toBe(true);

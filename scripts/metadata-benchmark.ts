@@ -47,7 +47,7 @@ export async function measureMetadata(runtime: MetadataRuntime, provider: 'beata
       await loadedGate;
       await new Promise<void>(done => setTimeout(done, 3));
       if (path.endsWith('/usage')) return Response.json({ data: { object: 'usage', credit_balance: 2, credits_settled: 0 } });
-      if (path.endsWith('/models')) return Response.json({ data: [{ id: DARUS_MODEL, free: true, owned_by: 'Darus Gateway' }] });
+      if (path.endsWith('/models')) return Response.json({ data: [{ id: provider === 'beatapi' ? BEATAPI_MODEL : DARUS_MODEL, free: true, owned_by: 'Darus Gateway' }] });
       if (path.endsWith('/tpd')) return Response.json({ status: { eligible: true, protectBalance: true, day: new Date().toISOString().slice(0, 10),
         allowance: 10000000, used: 0, remaining: 10000000, balance: 0, multiplier: 1, tier: { key: 'FREE', tpd: 10000000, minBalance: 0 } } });
       if (!path.endsWith('/completions')) throw new Error('Unexpected synthetic endpoint.');

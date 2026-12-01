@@ -498,7 +498,7 @@ it.each([false, true])('clears a recovered upstream cooldown while preserving th
     now = 11000;
     admitted[1]!.reject(new SourceError('upstream', 'Temporary failure', undefined, undefined, { httpStatus: 502 }));
     await turns[1];
-    expect(value.cooldown('runcrate')!.until).toBe(311000);
+    expect(value.cooldown('runcrate')!.until).toBe(71000);
     const sibling = stored ? new SourceStatus(['runcrate'], () => now) : undefined;
     if (sibling) await sibling.setRoutingHistory(await open(path));
     now = 12000;

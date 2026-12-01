@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { configRoot as configDir, gruntEnv } from '../brand.js';
-import { bundledRegistry, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, resolveRegistryMigrations } from '../registry.js';
+import { bundledRegistry, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { Adapter } from '../registry.js';
 import { recommendedAdapters, scoutRetired } from './routing.js';
 import { realpathSync } from 'node:fs';
@@ -115,8 +115,7 @@ export function start(env = process.env) {
       }
       return ids;
     },
-    // Count only open coding-capable routes so non-tool agents (opencode) or
-    // public-only sources (freepi, goedel) do not starve coding slots.
+    // Count routes that support client-owned function calls on ordinary requests.
     open: async () => (await Promise.all(sources.sources.filter(source => codingCapableRoute(source, directory)).map(live))).filter(Boolean).length,
     // Driver candidates follow docs/router.md: a coding harness on model grunt,
     // which the router sends to the best open tool-capable route, then each free
@@ -171,6 +170,14 @@ export function start(env = process.env) {
   let readiness: NonNullable<ObservationRuntime['readiness']> = 'starting';
   void ready.then(() => { readiness = 'ready'; }, () => { readiness = 'failed'; });
   void ready.then(() => sync.start()).catch(() => console.error('Registry sync could not start; using the bundled list'));
+  void ready.then(() => {
+    for (const source of sources.sources) {
+      const adapter = registry.adapters.find(entry => entry.id === source.id);
+      const catalog = ['opencode', 'kilo', 'numes', 'beatapi', 'nvidia', 'ifm', 'antseed-vikey'].includes(source.id)
+        || isDeclarativeAdapter(adapter) && (adapter.declarative.modelsEndpoint || adapter.declarative.compatibleApi?.catalogAvailabilityPath);
+      if (catalog && routable(source.id)) void sources.available(source).catch(() => {});
+    }
+  }).catch(() => {});
   void ready.then(() => maintenance.start()).catch(() => console.error('Daily maintenance could not start; run usegrunt setup to repair local configuration'));
   const redactedSettings = ['OPENCODE_URL', 'CONFIG_DIR']
     .filter(name => gruntEnv(name, env) !== undefined);

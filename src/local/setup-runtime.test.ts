@@ -235,7 +235,7 @@ it('maintains only currently approved curated sources using exact replies and ne
     expect(await daemon.maintenance!.check('perch', new AbortController().signal)).toEqual({ outcome: 'deferred', code: 'consent' });
     expect(await daemon.maintenance!.check('kilo', new AbortController().signal)).toMatchObject({ outcome: 'passed', evidence: 'reply' });
     expect(await daemon.maintenance!.check('kilo', new AbortController().signal)).toMatchObject({ outcome: 'passed', evidence: 'reply' });
-    expect(kiloComplete).toHaveBeenCalledOnce(); expect(kiloAvailable).not.toHaveBeenCalled(); expect(perchComplete).not.toHaveBeenCalled();
+    expect(kiloComplete).toHaveBeenCalledOnce(); expect(kiloAvailable).toHaveBeenCalledOnce(); expect(perchComplete).not.toHaveBeenCalled();
     expect(connect).not.toHaveBeenCalled(); expect(signup).not.toHaveBeenCalled();
   } finally {
     await running.close();

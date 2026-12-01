@@ -126,7 +126,7 @@ export class Numes implements Source {
       && freeOffer(endpoint) && Array.isArray(endpoint.supported_parameters) && endpoint.supported_parameters.includes('max_tokens'));
   }
 
-  private offers(base: string, headers: Headers, caller?: AbortSignal) {
+  private offers(base: string, headers: Headers, caller?: AbortSignal | null) {
     return this.metadata.run(this.metadataKey(base, headers, 'models'), async signal => {
       const response = await diagnosticFetch(this.fetcher, this.id, 'models')(`${base}${prefix}/models`, {
         headers, redirect: 'error', signal
@@ -168,6 +168,10 @@ export class Numes implements Source {
     if (this.options.deepSeekFlash && !deepSeekFlash) return new Response(null, { status: 503 });
     init.signal?.throwIfAborted();
     const body = JSON.parse(init.body) as Record<string, unknown>;
+    if (!deepSeekFlash) {
+      const offered = await this.offers(base, headers, init.signal);
+      if (!offered?.some(entry => entry.id === model && freeOffer(entry))) return new Response(null, { status: 503 });
+    }
     const selectedModel = deepSeekFlash ? NUMES_DEEPSEEK_FLASH_MODEL : model;
     const routing = deepSeekFlash ? { only: [preferredFreeEndpoint], allow_fallbacks: false } : { order: [preferredFreeEndpoint] };
     const response = await this.fetcher(url, {

@@ -1,3 +1,4 @@
+import { createLocalApp } from './api.js';
 import { createServer, request as httpRequest } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
@@ -57,6 +58,11 @@ function promoAdapter(overrides: Partial<DeclarativeAdapter> = {}): DeclarativeA
     },
     ...overrides
   };
+}
+
+function withoutCatalog(overrides: Partial<DeclarativeAdapter['declarative']> = {}) {
+  const { modelsEndpoint: _endpoint, ...config } = promoAdapter().declarative;
+  return { ...config, zeroPriceCheck: 'none' as const, ...overrides };
 }
 
 let directory: string;
@@ -184,7 +190,7 @@ it('serves verified zero-price completions and native function tool calls agains
 
 it('supports SSE streaming transport with tool calls and rejects non-zero cost in streamed usage', async () => {
   const adapter = promoAdapter({
-    declarative: { ...promoAdapter().declarative, zeroPriceCheck: 'none', stream: true }
+    declarative: withoutCatalog({ stream: true })
   });
   await approve(adapter);
   let chargeCost = 0;
@@ -228,7 +234,6 @@ it.each([
   ['is_free false', [{ id: PROMO_MODEL, is_free: false, pricing: { prompt: '0', completion: '0' }, context_length: 131072 }]],
   ['no positive zero-price proof', [{ id: PROMO_MODEL, context_length: 131072 }]],
   ['duplicate model entries', [{ id: PROMO_MODEL, is_free: true, context_length: 131072 }, { id: PROMO_MODEL, is_free: true, context_length: 131072 }]],
-  ['missing pinned model', [{ id: 'other-model', is_free: true, context_length: 131072 }]],
   ['context too small', [{ id: PROMO_MODEL, is_free: true, context_length: 8192 }]],
   ['tools disabled in catalog', [{ id: PROMO_MODEL, is_free: true, context_length: 131072, capabilities: { tool_calling: false } }]]
 ])('rejects catalog zero-price violations before inference: %s', async (_label, data) => {
@@ -249,8 +254,47 @@ it.each([
   await source.close();
 });
 
+it('refreshes a stale OpenAI-compatible model list and selects a verified free replacement', async () => {
+  const adapter = promoAdapter();
+  await approve(adapter);
+  const dispatched: string[] = [];
+  let reads = 0;
+  const { fetcher } = await startSyntheticServer((req, res, body) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/v1/models') {
+      const data = ++reads === 1 ? [{ id: PROMO_MODEL, is_free: true, context_length: 131072 }] : [
+        { id: 'paid', is_free: false, context_length: 131072 },
+        { id: 'replacement:free', is_free: true, context_length: 131072 }
+      ];
+      res.end(JSON.stringify({ data }));
+      return;
+    }
+    const { model } = JSON.parse(body);
+    dispatched.push(model);
+    if (model === PROMO_MODEL) {
+      res.writeHead(404).end(JSON.stringify({ error: { code: 'model_not_found' } }));
+      return;
+    }
+    res.end(JSON.stringify({ model, choices: [{ finish_reason: 'stop', message: { content: 'Replacement answered' } }] }));
+  });
+  const source = new DeclarativeApi(adapter.id, {
+    directory, adapter: () => adapter, fetcher, now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-key' })
+  });
+  try {
+    const app = createLocalApp(new Sources([source]));
+    const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sampleRequest())
+    });
+    expect(response.status).toBe(200);
+    expect((await response.json()).choices[0].message.content).toBe('Replacement answered');
+    expect(dispatched).toEqual([PROMO_MODEL, 'replacement:free']);
+    expect(reads).toBe(2);
+  } finally { await source.close(); }
+});
+
 it('rejects substituted model names and non-zero usage cost fields in JSON completions', async () => {
-  const adapter = promoAdapter({ declarative: { ...promoAdapter().declarative, zeroPriceCheck: 'none' } });
+  const adapter = promoAdapter({ declarative: withoutCatalog() });
   await approve(adapter);
   let payload: Record<string, unknown> = {
     model: 'paid-model-v9',
@@ -342,7 +386,7 @@ it('enforces hard stop at expires cutoff, status retirement, hostile grant hosts
 });
 
 it('hot-adds a declarative adapter into an automatic pool without restart, routes tools, and retires immediately on status/expiry change', async () => {
-  const promo = promoAdapter({ declarative: { ...promoAdapter().declarative, zeroPriceCheck: 'none' } });
+  const promo = promoAdapter({ declarative: withoutCatalog() });
   await approve(promo);
   await writeDeclarativeProviderGrant(promo.id, { base_url: PROMO_ORIGIN, token: 'synthetic-hotadd-key' }, directory);
 
@@ -530,7 +574,7 @@ it.each([
     .rejects.toMatchObject({ code: 'refused', message: expect.stringContaining('not a public IP') });
   expect(request).not.toHaveBeenCalled();
 
-  const completionOnly = promoAdapter({ declarative: { ...promoAdapter().declarative, zeroPriceCheck: 'none' } });
+  const completionOnly = promoAdapter({ declarative: withoutCatalog() });
   const completionSource = new DeclarativeApi(completionOnly.id, {
     directory, adapter: () => completionOnly, lookup, httpsRequest: request, now: () => NOW,
     loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-key' })
@@ -606,7 +650,7 @@ it('rejects nonzero monetary fields in catalog offers even alongside a free flag
 
   // Earlier stream event reports nonzero cost; final stream event overwrites usage with zero cost.
   const streamAdapter = promoAdapter({
-    declarative: { ...promoAdapter().declarative, zeroPriceCheck: 'none', stream: true }
+    declarative: withoutCatalog({ stream: true })
   });
   await approve(streamAdapter);
   const { fetcher } = await startSyntheticServer((_req, res) => {
@@ -651,7 +695,7 @@ it.each(['expires', 'inactive', 'mutated'] as const)('rechecks registry entry an
 
   // 2) Completion (/chat/completions) DNS pending while promo expires, retires, or mutates.
   clock = Date.parse('2026-12-31T23:59:59Z');
-  let completionAdapter = promoAdapter({ expires: '2026-12-31', declarative: { ...promoAdapter().declarative, zeroPriceCheck: 'none' } });
+  let completionAdapter = promoAdapter({ expires: '2026-12-31', declarative: withoutCatalog() });
   let resolveCompletionDns!: (records: { address: string; family: number }[]) => void;
   const completionLookup = vi.fn(() => new Promise<{ address: string; family: number }[]>(resolve => { resolveCompletionDns = resolve; })) as unknown as typeof declarativeTransport.lookup;
   const completionHttps = vi.fn() as unknown as typeof declarativeTransport.request;
@@ -662,7 +706,7 @@ it.each(['expires', 'inactive', 'mutated'] as const)('rechecks registry entry an
   const pendingCompletion = completionSource.complete(sampleRequest(), AbortSignal.timeout(3000));
   await vi.waitFor(() => expect(completionLookup).toHaveBeenCalledOnce());
   if (change === 'expires') clock = Date.parse('2027-01-01T00:00:00Z');
-  if (change === 'inactive') completionAdapter = promoAdapter({ expires: '2026-12-31', status: 'expiring', declarative: { ...promoAdapter().declarative, zeroPriceCheck: 'none' } });
+  if (change === 'inactive') completionAdapter = promoAdapter({ expires: '2026-12-31', status: 'expiring', declarative: withoutCatalog() });
   if (change === 'mutated') completionAdapter = promoAdapter({ expires: '2026-12-31', declarative: { ...promoAdapter().declarative, zeroPriceCheck: 'none', apiPath: '/v2/paid/completions' } });
   resolveCompletionDns([{ address: '93.184.216.34', family: 4 }]);
   await expect(pendingCompletion).rejects.toMatchObject({ code: 'refused', message: expect.stringContaining('expired or changed before connection') });
@@ -716,7 +760,7 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
     id: 'exaone-like',
     model: 'tencent/hy4-preview-free',
     signup: 'https://www.promo.example/register',
-    declarative: { ...promoAdapter().declarative, zeroPriceCheck: 'none', stream: false }
+    declarative: withoutCatalog({ stream: false })
   });
   await approve(exaoneLike);
   const { fetcher } = await startSyntheticServer((_req, res) => {
@@ -744,10 +788,8 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
     model: 'k-exaone_v2.5',
     signup: 'https://id.exaone.ai/signup',
     declarative: {
-      ...promoAdapter().declarative,
-      baseUrl: 'https://api.exaone.ai',
-      zeroPriceCheck: 'none',
-      stream: false
+      ...withoutCatalog({ stream: false }),
+      baseUrl: 'https://api.exaone.ai'
     }
   });
   await approve(exaone);

@@ -54,7 +54,7 @@ export function configure(
     // default while retaining explicit environment and custom-model overrides.
     return adapter?.models ?? (adapter?.model && adapter.model !== 'big-pickle' ? [adapter.model] : DEFAULT_OPENCODE_MODELS);
   };
-  const codexModel = gruntEnv('CODEX_MODEL', env), opencodeURL = gruntEnv('OPENCODE_URL', env);
+  const codexModel = gruntEnv('CODEX_MODEL', env);
   const numesModel = gruntEnv('NUMES_MODEL', env);
   const deepSeekFlash = numesModel === NUMES_DEEPSEEK_FLASH_MODEL;
   const directory = configDir(env);
@@ -73,7 +73,7 @@ export function configure(
     new Ifm({ directory }),
     new GeminiApi(directory),
     new FreePi({ directory }),
-    new OpenCode({ models: opencodeModels, configFile: join(directory, 'opencode-free.json'), ...(opencodeURL ? { url: opencodeURL } : {}) })
+    new OpenCode({ models: opencodeModels, configFile: join(directory, 'opencode-free.json') })
   ];
   const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);
   const managed = gruntEnv('DAEMON', env) === '1';
