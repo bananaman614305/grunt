@@ -145,6 +145,121 @@ export function estimatedMinInputTokens(request: Pick<ModelRequest, 'messages' |
   return tokens;
 }
 
+const ESTIMATED_IMAGE_TOKENS = 1024;
+const ESTIMATED_MESSAGE_OVERHEAD_TOKENS = 4;
+const ESTIMATED_REQUEST_OVERHEAD_TOKENS = 2;
+
+// Realistic-conservative input token estimate used for clamping outgoing max_tokens
+// against a route's known context window. Uses UTF-8 bytes / 3 (safely bounding dense
+// code/JSON at ~3 chars/token and CJK at ~3 bytes/char) plus message framing overhead,
+// charging a fixed estimate per image rather than raw base64 bytes.
+export function estimatedInputTokens(request: Pick<ModelRequest, 'messages' | 'tools'>): number {
+  let bytes = 0;
+  let imageTokens = 0;
+  for (const message of request.messages) {
+    if (typeof message.content === 'string') {
+      bytes += Buffer.byteLength(message.content);
+    } else {
+      for (const part of message.content) {
+        if (part.type === 'text') bytes += Buffer.byteLength(part.text);
+        else if (part.type === 'image_url') imageTokens += ESTIMATED_IMAGE_TOKENS;
+      }
+    }
+    if (message.tool_calls?.length) {
+      for (const call of message.tool_calls) {
+        bytes += Buffer.byteLength(call.function.name) + Buffer.byteLength(call.function.arguments);
+      }
+    }
+  }
+  if (request.tools.length) {
+    bytes += Buffer.byteLength(JSON.stringify(request.tools));
+  }
+  return Math.ceil(bytes / 3) + request.messages.length * ESTIMATED_MESSAGE_OVERHEAD_TOKENS + imageTokens + ESTIMATED_REQUEST_OVERHEAD_TOKENS;
+}
+
+export interface ModelTokenLimits {
+  contextWindow?: number | undefined;
+  maxOutputTokens?: number | undefined;
+}
+
+// Minimum output-token floor when a conservative input estimate meets or exceeds a
+// route's context window so outgoing max_tokens is never <= 0.
+export const MIN_CLAMPED_MAX_TOKENS = 256;
+
+function positiveSafeInt(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 1) return value;
+  if (typeof value === 'string' && /^[1-9]\d*$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+export function extractCatalogTokenLimits(offer: Record<string, unknown> | undefined): ModelTokenLimits | undefined {
+  if (!offer) return undefined;
+  const record = (value: unknown): Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const topProvider = record(offer.top_provider);
+  const limits = record(offer.limits);
+  const limit = record(offer.limit);
+  const first = (...values: unknown[]) => {
+    for (const value of values) {
+      const parsed = positiveSafeInt(value);
+      if (parsed !== undefined) return parsed;
+    }
+    return undefined;
+  };
+  const contextWindow = first(
+    offer.context_length,
+    offer.context_window,
+    offer.max_context_length,
+    offer.max_model_len,
+    topProvider.context_length,
+    limits.context,
+    limit.context
+  );
+  const maxOutputTokens = first(
+    offer.max_output_tokens,
+    offer.max_completion_tokens,
+    offer.max_tokens,
+    topProvider.max_completion_tokens,
+    topProvider.max_output_tokens,
+    limits.output,
+    limit.output
+  );
+  if (contextWindow === undefined && maxOutputTokens === undefined) return undefined;
+  return {
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
+  };
+}
+
+// Clamp outgoing max_tokens to min(request.maxTokens, modelMaxOutput, remainingContextHeadroom)
+// with a safe positive floor, leaving requests with no known limits or smaller budgets untouched.
+export function clampMaxTokens(
+  request: Pick<ModelRequest, 'messages' | 'tools'> & { maxTokens?: number | undefined },
+  limits?: ModelTokenLimits
+): number | undefined {
+  const requested = request.maxTokens;
+  if (requested === undefined || !limits) return requested;
+  if (typeof requested !== 'number' || !Number.isSafeInteger(requested) || requested < 1) return requested;
+
+  const modelMaxOutput = positiveSafeInt(limits.maxOutputTokens);
+  const contextWindow = positiveSafeInt(limits.contextWindow);
+  if (modelMaxOutput === undefined && contextWindow === undefined) return requested;
+
+  let effective = requested;
+  if (modelMaxOutput !== undefined) {
+    effective = Math.min(effective, modelMaxOutput);
+  }
+  if (contextWindow !== undefined) {
+    const remaining = contextWindow - estimatedInputTokens(request);
+    const headroom = remaining > 0 ? remaining : Math.min(effective, contextWindow, MIN_CLAMPED_MAX_TOKENS);
+    effective = Math.min(effective, headroom);
+  }
+  return effective;
+}
+
 export interface Message { role: string; content: MessageContent; tool_call_id?: string; tool_calls?: ToolCall[] }
 export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string } }
 export type Tool = { type: 'function'; function: { name: string; description?: string; parameters: unknown } } | { type: string; [key: string]: unknown };

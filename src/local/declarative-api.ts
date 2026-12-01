@@ -49,9 +49,9 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { SourceError, completionEnding, extractCachedInputTokens, lengthLimited, requestRefusal, truncatedCompletion, withEnding } from './source-contract.js';
+import { SourceError, clampMaxTokens, completionEnding, estimatedMinInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, lengthLimited, requestRefusal, truncatedCompletion, withEnding } from './source-contract.js';
 import { emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
-import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
+import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
 export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
 // Verified free-tier input-token ceilings not published in /v1/models.
@@ -461,6 +461,7 @@ interface VerifiedAccess {
   adapter: DeclarativeAdapter;
   model: string;
   grant: FreeApiGrant;
+  limits?: ModelTokenLimits;
   allowance?: DailyAllowance;
   offerDeadline?: number;
 }
@@ -639,18 +640,21 @@ export class DeclarativeApi implements Source {
     }, caller);
   }
 
-  private async compatibleModel(adapter: DeclarativeAdapter, grant: FreeApiGrant, signal?: AbortSignal, rejected?: string) {
+  private async compatibleModel(adapter: DeclarativeAdapter, grant: FreeApiGrant, signal?: AbortSignal, rejected?: string): Promise<{ model: string; limits?: ModelTokenLimits } | undefined> {
     const config = adapter.declarative.compatibleApi!;
     const path = config.catalogAvailabilityPath;
-    if (!path) return adapter.model;
+    if (!path) return { model: adapter.model };
     const { body: { data } } = await this.readModelCatalog(adapter, grant, async shared => ({
       body: await this.readCompatibleMetadata(grant, path, 'models', shared), headers: new Headers()
     }), signal, rejected !== undefined);
     if (!Array.isArray(data)) return;
-    const live = data.map(object).filter(row => row.id === adapter.model || (
+    const liveRows = data.map(object).filter(row => row.id === adapter.model || (
       config.modelAttestation === 'deepseek-v4.1' && isDeepSeekV41Model(row.id) && isCatalogOfferZeroPrice(row, undefined, this.now)
-    )).map(row => String(row.id)).filter(model => model !== rejected);
-    return preferredLiveModel(this.id, [adapter.model], live);
+    )).filter(row => String(row.id) !== rejected);
+    const selected = preferredLiveModel(this.id, [adapter.model], liveRows.map(row => String(row.id)));
+    if (!selected) return;
+    const limits = extractCatalogTokenLimits(liveRows.find(row => String(row.id) === selected));
+    return { model: selected, ...(limits ? { limits } : {}) };
   }
 
   private async compatibleAvailable(adapter: DeclarativeAdapter, signal?: AbortSignal) {
@@ -684,9 +688,13 @@ export class DeclarativeApi implements Source {
     const last = this.accountAllowance;
     if (config.allowance && last?.value.exhausted && last.value.window && last.value.window.resetAt > this.now
       && last.key === credentialFingerprint(grant)) throw this.allowanceExhausted(config.allowance, last.value);
-    const model = await this.compatibleModel(adapter, grant, signal, rejected);
-    if (!model) throw new SourceError('refused', `${this.id} currently offers no verified free model`);
+    const selected = await this.compatibleModel(adapter, grant, signal, rejected);
+    if (!selected) throw new SourceError('refused', `${this.id} currently offers no verified free model`);
+    const { model, limits } = selected;
     this.assertActiveEntry(adapter);
+    if (request.model === 'grunt' && limits?.contextWindow !== undefined && estimatedMinInputTokens(request) > limits.contextWindow) {
+      throw requestRefusal(`${this.id} request exceeds its model context limit`, 'request_size');
+    }
     const attested = config.modelAttestation === 'deepseek-v4.1';
     const clientKey = JSON.stringify([declarativeFingerprint(adapter), model]);
     if (this.compatibleClient && this.compatibleClient.key !== clientKey) {
@@ -710,7 +718,7 @@ export class DeclarativeApi implements Source {
     };
     entry.active += 1;
     try {
-      return await entry.client.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined);
+      return await entry.client.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined, limits);
     } catch (error) {
       if (config.catalogAvailabilityPath && modelNotFound(error) && !signal.aborted) throw new ModelNotFound(this.id, model);
       if (!config.allowance || !(error instanceof SourceError) || error.code !== 'quota' || signal.aborted) throw error;
@@ -805,6 +813,8 @@ export class DeclarativeApi implements Source {
     const quota = config.dailyQuota;
     let allowance: DailyAllowance | undefined;
     let model = adapter.model;
+    let accountLimits: ModelTokenLimits | undefined;
+    let catalogLimits: ModelTokenLimits | undefined;
     const read = async (path: string, endpoint: 'account' | 'models', maxBytes?: number, requestSignal = caller) => {
       if (!safeApiPath(path)) throw new SourceError('refused', 'Invalid declarative metadata path');
       const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(requestSignal ? [requestSignal] : [])]);
@@ -824,6 +834,7 @@ export class DeclarativeApi implements Source {
       const needsBody = check.equals || check.equalsIfPresent || check.includes || check.includesIfPresent || check.zero || check.minInteger || check.freshness || quota?.from === 'account';
       const account = await read(check.path, 'account', needsBody ? check.maxBytes ?? MODELS_MAX_BYTES : undefined);
       if (!matchesMetadata(check, account.body, account.headers, this.now)) return false;
+      if (needsBody) accountLimits = extractCatalogTokenLimits(object(account.body.model));
       if (quota?.from === 'account') allowance = this.observeDailyQuota(quota, account.body, account.headers);
       return true;
     };
@@ -855,6 +866,7 @@ export class DeclarativeApi implements Source {
       const selected = preferredLiveModel(this.id, [adapter.model], offers.map(offer => String(offer.id)));
       if (!selected) return undefined;
       model = selected;
+      catalogLimits = extractCatalogTokenLimits(offers.find(offer => String(offer.id) === selected));
       if (quota?.from === 'modelsHeaders') allowance = this.observeDailyQuota(quota, catalog, headers);
     }
     if (quota?.from === 'account' && !await checkAccount()) return undefined;
@@ -865,7 +877,15 @@ export class DeclarativeApi implements Source {
     if (!latest || declarativeRetired(latest, this.now) || this.now >= (offerDeadline ?? Infinity) || !sameDeclarativeEntry(adapter, latest)) return undefined;
     if (quota && !allowance) return undefined;
     if (allowance?.remaining === 0) throw this.exhausted(allowance);
-    return { adapter, model, grant, ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
+    const contextWindow = catalogLimits?.contextWindow ?? accountLimits?.contextWindow;
+    const maxOutputTokens = catalogLimits?.maxOutputTokens ?? accountLimits?.maxOutputTokens;
+    const limits: ModelTokenLimits | undefined = contextWindow !== undefined || maxOutputTokens !== undefined
+      ? {
+          ...(contextWindow === undefined ? {} : { contextWindow }),
+          ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
+        }
+      : undefined;
+    return { adapter, model, grant, ...(limits ? { limits } : {}), ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
   }
 
   private async checkPublicOffer(adapter: DeclarativeAdapter, caller?: AbortSignal) {
@@ -980,10 +1000,15 @@ export class DeclarativeApi implements Source {
       throw new SourceError(unverified, `${this.id} declarative free offer could not be verified`);
     }
 
-    const { adapter: current, model: selected, grant, allowance, offerDeadline } = verified;
+    const { adapter: current, model: selected, grant, limits, allowance, offerDeadline } = verified;
     const config = current.declarative;
     const model = migratedAdapters.has(this.id) ? undefined : selected;
     const messages = coalesceParallelToolCalls(request.messages);
+    if (request.model === 'grunt' && limits?.contextWindow !== undefined
+      && estimatedMinInputTokens({ messages, tools: request.tools }) > limits.contextWindow) {
+      throw requestRefusal(`${this.id} request exceeds its model context limit`, 'request_size');
+    }
+    const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, limits);
     const checkedCalls = (calls: ToolCall[]) => {
       if (!validators) return;
       validateReturnedToolCalls(calls, validators, {
@@ -998,7 +1023,7 @@ export class DeclarativeApi implements Source {
     const checkedUsage = (usage: Record<string, unknown>) => {
       assertZero(usage);
       if (config.verifyTokenUsage && (!count(usage.prompt_tokens) || !usage.prompt_tokens || !count(usage.completion_tokens)
-        || request.maxTokens !== undefined && usage.completion_tokens > request.maxTokens)) throw new Error('Invalid completion usage');
+        || maxTokens !== undefined && usage.completion_tokens > maxTokens)) throw new Error('Invalid completion usage');
     };
     const payload = JSON.stringify({
       model: selected,
@@ -1006,11 +1031,11 @@ export class DeclarativeApi implements Source {
       tools: request.tools.length ? request.tools : undefined,
       stream: Boolean(config.stream),
       ...(config.stream ? { stream_options: { include_usage: true } } : {}),
-      max_tokens: request.maxTokens
+      max_tokens: maxTokens
     });
     if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`, 'request_size');
     if (allowance && config.dailyQuota?.boundedRequest) {
-      const bound = Buffer.byteLength(JSON.stringify({ messages, tools: request.tools })) + 4096 + (request.maxTokens ?? 0);
+      const bound = Buffer.byteLength(JSON.stringify({ messages, tools: request.tools })) + 4096 + (maxTokens ?? 0);
       if (allowance.remaining < bound) throw this.exhausted(allowance);
     }
     const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? config.timeoutMs ?? 180000);
@@ -1018,7 +1043,7 @@ export class DeclarativeApi implements Source {
     let completionFailure: FailureReason | undefined;
     let streamingResponse = false;
     try {
-      observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: request.maxTokens });
+      observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: maxTokens });
       const beforeConnect = () => {
         this.assertActiveEntry(current);
         if (this.now >= Math.min(allowance?.resetAt ?? Infinity, offerDeadline ?? Infinity)) {
