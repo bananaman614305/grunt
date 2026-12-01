@@ -432,27 +432,35 @@ export async function collectUiSnapshot(options: {
         agg.unknownReasoning = p.unknownReasoning ?? 0;
       }
     }
-    const hasSummaryCached = summary !== null && (
-      typeof summary.attempts.cachedInputTokens === 'number'
-      || typeof summary.attempts.uncachedInputTokens === 'number'
-      || typeof summary.attempts.unknownCachedInput === 'number'
-    );
-    if (sawAttemptBucket && !hasHourlyCached && hasSummaryCached) {
-      totals.cachedInput = summary.attempts.cachedInputTokens ?? 0;
-      totals.uncachedInput = summary.attempts.uncachedInputTokens ?? 0;
-      totals.unknownCachedInput = summary.attempts.unknownCachedInput ?? totals.attempts;
+    const hasCompleteCached = (entry: { cachedInputTokens?: unknown; uncachedInputTokens?: unknown; unknownCachedInput?: unknown }) =>
+      typeof entry.cachedInputTokens === 'number'
+      && typeof entry.uncachedInputTokens === 'number'
+      && typeof entry.unknownCachedInput === 'number';
+    if (sawAttemptBucket && !hasHourlyCached && summary) {
+      // Only adopt raw summary cache counts when the summary covers the exact same
+      // attempt population as the hourly buckets; otherwise leave coverage unknown.
+      if (hasCompleteCached(summary.attempts)
+        && summary.attempts.total === totals.attempts
+        && summary.attempts.inputTokens === totals.input
+        && summary.attempts.unknownInput === totals.unknownInput) {
+        totals.cachedInput = summary.attempts.cachedInputTokens;
+        totals.uncachedInput = summary.attempts.uncachedInputTokens;
+        totals.unknownCachedInput = summary.attempts.unknownCachedInput;
+      }
       for (const p of summary.providers) {
-        let agg = routeTokens.get(p.source);
-        if (!agg) { agg = emptyTokens(); routeTokens.set(p.source, agg); }
-        agg.cachedInput = p.cachedInputTokens ?? 0;
-        agg.uncachedInput = p.uncachedInputTokens ?? 0;
-        agg.unknownCachedInput = p.unknownCachedInput ?? agg.attempts;
+        const agg = routeTokens.get(p.source);
+        if (!agg || !hasCompleteCached(p)) continue;
+        if (p.total === agg.attempts && p.inputTokens === agg.input && p.unknownInput === agg.unknownInput) {
+          agg.cachedInput = p.cachedInputTokens;
+          agg.uncachedInput = p.uncachedInputTokens;
+          agg.unknownCachedInput = p.unknownCachedInput;
+        }
       }
     }
   } else if (summary) {
     const hasSummaryCached = typeof summary.attempts.cachedInputTokens === 'number'
-      || typeof summary.attempts.uncachedInputTokens === 'number'
-      || typeof summary.attempts.unknownCachedInput === 'number';
+      && typeof summary.attempts.uncachedInputTokens === 'number'
+      && typeof summary.attempts.unknownCachedInput === 'number';
     totals.requests = summary.requests.total;
     totals.requestsPassed = summary.requests.succeeded;
     totals.requestsFailed = summary.requests.failed;
@@ -462,30 +470,30 @@ export async function collectUiSnapshot(options: {
     totals.failed = summary.attempts.failed;
     totals.cancelled = summary.attempts.cancelled;
     totals.input = summary.attempts.inputTokens;
-    totals.cachedInput = summary.attempts.cachedInputTokens ?? 0;
-    totals.uncachedInput = summary.attempts.uncachedInputTokens ?? 0;
+    totals.cachedInput = hasSummaryCached ? summary.attempts.cachedInputTokens : 0;
+    totals.uncachedInput = hasSummaryCached ? summary.attempts.uncachedInputTokens : 0;
     totals.output = summary.attempts.outputTokens;
     totals.reasoning = summary.attempts.reasoningTokens ?? 0;
     totals.unknownInput = summary.attempts.unknownInput;
-    totals.unknownCachedInput = hasSummaryCached ? (summary.attempts.unknownCachedInput ?? 0) : summary.attempts.total;
+    totals.unknownCachedInput = hasSummaryCached ? summary.attempts.unknownCachedInput : summary.attempts.total;
     totals.unknownOutput = summary.attempts.unknownOutput;
     totals.unknownReasoning = summary.attempts.unknownReasoning ?? 0;
     for (const p of summary.providers) {
       const hasProviderCached = typeof p.cachedInputTokens === 'number'
-        || typeof p.uncachedInputTokens === 'number'
-        || typeof p.unknownCachedInput === 'number';
+        && typeof p.uncachedInputTokens === 'number'
+        && typeof p.unknownCachedInput === 'number';
       routeTokens.set(p.source, {
         attempts: p.total,
         succeeded: p.succeeded,
         failed: p.failed,
         cancelled: p.cancelled,
         input: p.inputTokens,
-        cachedInput: p.cachedInputTokens ?? 0,
-        uncachedInput: p.uncachedInputTokens ?? 0,
+        cachedInput: hasProviderCached ? p.cachedInputTokens : 0,
+        uncachedInput: hasProviderCached ? p.uncachedInputTokens : 0,
         output: p.outputTokens,
         reasoning: p.reasoningTokens ?? 0,
         unknownInput: p.unknownInput,
-        unknownCachedInput: hasProviderCached ? (p.unknownCachedInput ?? 0) : p.total,
+        unknownCachedInput: hasProviderCached ? p.unknownCachedInput : p.total,
         unknownOutput: p.unknownOutput,
         unknownReasoning: p.unknownReasoning ?? 0
       });

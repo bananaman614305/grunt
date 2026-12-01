@@ -507,6 +507,62 @@ describe('matched-denominator diagnostics, legacy SQLite rows, and dashboard cov
     });
     expect(legacySnap.totals).toMatchObject({ input: 500_000, cachedInput: 0, uncachedInput: 0, unknownCachedInput: 3, attempts: 3 });
 
+    // Differing populations: hourly buckets span the full aligned hour (3 tokenharbor + 2 runcrate = 5),
+    // while raw summary retains only 1 measured tokenharbor attempt + all 2 runcrate attempts (3 total).
+    // Mismatched populations (tokenharbor and overall) must stay unknown instead of claiming 3/3 or 5/5.
+    const differingSnap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      now: () => now,
+      fetcher: makeFetcher([
+        {
+          hour,
+          dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'tokenharbor' },
+          count: 3, durationCount: 3, durationSumMs: 3000, durationMaxMs: 1000,
+          durationHistogram: Array.from({ length: 18 }, () => 0),
+          inputTokens: 3000, outputTokens: 300, reasoningTokens: 0, unknownInput: 0, unknownOutput: 0, unknownReasoning: 3
+        },
+        {
+          hour,
+          dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'runcrate' },
+          count: 2, durationCount: 2, durationSumMs: 2000, durationMaxMs: 1000,
+          durationHistogram: Array.from({ length: 18 }, () => 0),
+          inputTokens: 2000, outputTokens: 200, reasoningTokens: 0, unknownInput: 0, unknownOutput: 0, unknownReasoning: 2
+        }
+      ], {
+        streamId: null, window: { since: now - 86400000, until: now },
+        requests: { total: 3, succeeded: 3, failed: 0, cancelled: 0 },
+        attempts: {
+          total: 3, succeeded: 3, failed: 0, cancelled: 0,
+          inputTokens: 3000, cachedInputTokens: 2300, uncachedInputTokens: 700,
+          outputTokens: 300, reasoningTokens: 0,
+          unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 3
+        },
+        providers: [
+          {
+            source: 'tokenharbor', total: 1, succeeded: 1, failed: 0, cancelled: 0,
+            inputTokens: 1000, cachedInputTokens: 800, uncachedInputTokens: 200,
+            outputTokens: 100, reasoningTokens: 0,
+            unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 1
+          },
+          {
+            source: 'runcrate', total: 2, succeeded: 2, failed: 0, cancelled: 0,
+            inputTokens: 2000, cachedInputTokens: 1500, uncachedInputTokens: 500,
+            outputTokens: 200, reasoningTokens: 0,
+            unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 2
+          }
+        ],
+        health: { enabled: true, available: true, queued: 0, droppedEvents: 0 }
+      })
+    });
+    expect(differingSnap.totals).toMatchObject({ attempts: 5, input: 5000, cachedInput: 0, uncachedInput: 0, unknownCachedInput: 5 });
+    expect(differingSnap.routes.find(r => r.id === 'tokenharbor')?.tokens).toMatchObject({ attempts: 3, input: 3000, cachedInput: 0, uncachedInput: 0, unknownCachedInput: 3 });
+    expect(differingSnap.routes.find(r => r.id === 'runcrate')?.tokens).toMatchObject({ attempts: 2, input: 2000, cachedInput: 1500, uncachedInput: 500, unknownCachedInput: 0 });
+    const differingHtml = renderStaticSnapshotHtml(differingSnap);
+    expect(differingHtml).toContain('Cache split unreported (0/5 attempts)');
+    expect(differingHtml).toContain('Cache unreported (0/3 att)');
+    expect(differingHtml).toContain('Cache 1.5Kc · 500u (75% · 2/2 att)');
+
     // Verify client dashboard script has valid JavaScript syntax.
     expect(() => new Function(UI_CLIENT_JS)).not.toThrow();
   });

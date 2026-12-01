@@ -138,6 +138,21 @@ function observeRequest(events: DiagnosticEvent[], at: number, live?: { position
     };
   });
   const lastAttempt = attemptList.at(-1);
+  // Identify the unique winning passed attempt rather than borrowing from the
+  // last-started attempt (a later hedge may settle before or after the winner).
+  const passedAttempts = attemptList.filter(attempt => attempt.outcome === 'passed');
+  const matchingWinners = !finish
+    ? passedAttempts
+    : finish.outcome !== 'passed'
+      ? []
+      : passedAttempts.filter(attempt =>
+        (finish.source === undefined || attempt.provider === finish.source)
+        && (finish.model === undefined || attempt.model === finish.model)
+        && (finish.inputTokens === undefined || attempt.tokens.input === finish.inputTokens)
+        && (finish.outputTokens === undefined || attempt.tokens.output === finish.outputTokens)
+        && (finish.responseBytes === undefined || attempt.responseBytes === finish.responseBytes)
+      );
+  const winningAttempt = matchingWinners.length === 1 ? matchingWinners[0] : undefined;
   return {
     id: first.requestId, kind: first.kind, actor: start?.actor ?? first.actor ?? null,
     caller: start?.caller ?? null, endpoint: start?.endpoint ?? null,
@@ -148,14 +163,14 @@ function observeRequest(events: DiagnosticEvent[], at: number, live?: { position
     queuePosition: activeAttemptId ? live?.positions.get(activeAttemptId) ?? null : null,
     outcome: finish?.outcome ?? null, httpStatus: finish?.httpStatus ?? null,
     errorCode: finish?.errorCode ?? null, errorText: finish ? errorText(finish) : null,
-    promptBytes: input?.promptBytes ?? null, responseBytes: finish?.responseBytes ?? lastAttempt?.responseBytes ?? null,
-    maxOutputTokens: input?.maxOutputTokens ?? null, tokens: usage(finish?.inputTokens !== undefined || finish?.outputTokens !== undefined
-      ? {
+    promptBytes: input?.promptBytes ?? null, responseBytes: finish?.responseBytes ?? winningAttempt?.responseBytes ?? lastAttempt?.responseBytes ?? null,
+    maxOutputTokens: input?.maxOutputTokens ?? null, tokens: finish?.inputTokens !== undefined || finish?.outputTokens !== undefined
+      ? usage({
         ...finish,
-        ...(lastAttempt?.tokens.reasoning == null ? {} : { reasoningTokens: lastAttempt.tokens.reasoning }),
-        ...(lastAttempt?.tokens.cachedInput == null ? {} : { cachedInputTokens: lastAttempt.tokens.cachedInput })
-      }
-      : events.findLast(event => event.type === 'attempt.finish' && event.outcome === 'passed')),
+        ...(winningAttempt?.tokens.reasoning == null ? {} : { reasoningTokens: winningAttempt.tokens.reasoning }),
+        ...(winningAttempt?.tokens.cachedInput == null ? {} : { cachedInputTokens: winningAttempt.tokens.cachedInput })
+      })
+      : (winningAttempt?.tokens ?? usage(undefined)),
     attempts: attemptList, routeDecisions: decisions
   };
 }
