@@ -254,8 +254,7 @@ export function clampMaxTokens(
   }
   if (contextWindow !== undefined) {
     const remaining = contextWindow - estimatedInputTokens(request);
-    const floor = Math.min(effective, contextWindow, MIN_CLAMPED_MAX_TOKENS);
-    const headroom = Math.max(floor, remaining);
+    const headroom = remaining > 0 ? remaining : Math.min(effective, contextWindow, MIN_CLAMPED_MAX_TOKENS);
     effective = Math.min(effective, headroom);
   }
   return effective;

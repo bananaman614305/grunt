@@ -308,12 +308,19 @@ it('clamps outgoing max_tokens in FreeApi against known contextWindow and maxOut
     await bounded.complete(largeRequest, AbortSignal.timeout(1000));
     expect(sentMaxTokens.at(-1)).toBe(expectedHeadroom);
 
-    // 5) Over-estimate near the context ceiling clamps to the safe positive floor, never <= 0.
+    // 5) Near-boundary positive headroom (< 256) is preserved verbatim, never overridden up to 256.
+    const nearBoundaryPrompt = 'a'.repeat((128000 - 106) * 3); // estimatedInputTokens = 127900 -> remaining = 100
+    const nearBoundaryRequest = { ...request, messages: [{ role: 'user', content: nearBoundaryPrompt }], maxTokens: 65536 };
+    expect(128000 - estimatedInputTokens(nearBoundaryRequest)).toBe(100);
+    await bounded.complete(nearBoundaryRequest, AbortSignal.timeout(1000));
+    expect(sentMaxTokens.at(-1)).toBe(100);
+
+    // 6) Over-estimate at or past the context ceiling falls back to the safe positive floor, never <= 0.
     const hugePrompt = 'function f() { return 1; }\n'.repeat(16000); // 432,000 bytes -> ~144k estimated tokens > 128k
     await bounded.complete({ ...request, messages: [{ role: 'user', content: hugePrompt }], maxTokens: 65536 }, AbortSignal.timeout(1000));
     expect(sentMaxTokens.at(-1)).toBe(MIN_CLAMPED_MAX_TOKENS);
 
-    // 6) Tiny explicit maxTokens below floor is never raised.
+    // 7) Tiny explicit maxTokens below floor is never raised.
     await bounded.complete({ ...request, messages: [{ role: 'user', content: hugePrompt }], maxTokens: 64 }, AbortSignal.timeout(1000));
     expect(sentMaxTokens.at(-1)).toBe(64);
   } finally {
@@ -346,9 +353,13 @@ it('extracts catalog token limits and clamps maxTokens consistently across edge 
   });
 
   const base = { messages: [{ role: 'user', content: 'x'.repeat(300_000) }], tools: [] };
+  const baseEst = estimatedInputTokens(base);
   expect(clampMaxTokens({ ...base, maxTokens: 65536 }, undefined)).toBe(65536);
   expect(clampMaxTokens({ ...base, maxTokens: undefined }, { contextWindow: 128000, maxOutputTokens: 16384 })).toBeUndefined();
-  expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: 128000, maxOutputTokens: 65536 })).toBe(128000 - estimatedInputTokens(base));
+  expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: 128000, maxOutputTokens: 65536 })).toBe(128000 - baseEst);
   expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: 128000, maxOutputTokens: 16384 })).toBe(16384);
+  expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: baseEst + 100 })).toBe(100);
+  expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: baseEst + 1 })).toBe(1);
+  expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: baseEst })).toBe(MIN_CLAMPED_MAX_TOKENS);
   expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: 64000, maxOutputTokens: 128 })).toBe(128);
 });

@@ -49,7 +49,7 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { SourceError, clampMaxTokens, completionEnding, extractCachedInputTokens, extractCatalogTokenLimits, lengthLimited, requestRefusal, truncatedCompletion, withEnding } from './source-contract.js';
+import { SourceError, clampMaxTokens, completionEnding, estimatedMinInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, lengthLimited, requestRefusal, truncatedCompletion, withEnding } from './source-contract.js';
 import { emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
@@ -504,7 +504,6 @@ export class DeclarativeApi implements Source {
   private catalog: { key: string; until: number; metadata: { body: Record<string, unknown>; headers: Headers } } | undefined;
   private accountAllowance: { key: string; value: AccountAllowance } | undefined;
   private allowanceKey: string | undefined;
-  private observedContextWindow: number | undefined;
   private compatibleClient: { key: string; client: FreeApi; active: number } | undefined;
   private readonly retiringClients = new Set<FreeApi>();
 
@@ -524,12 +523,7 @@ export class DeclarativeApi implements Source {
   get idleMs() { return this.entry()?.declarative.streamTiming?.idleMs; }
   get slowUpstream() { return this.entry()?.declarative.streamTiming?.slowUpstream; }
   get maxRequestBytes() { return this.entry()?.declarative.maxRequestBytes; }
-  get maxInputTokens() {
-    const known = KNOWN_MAX_INPUT_TOKENS[this.id];
-    const catalog = this.observedContextWindow;
-    if (known !== undefined && catalog !== undefined) return Math.min(known, catalog);
-    return known ?? catalog;
-  }
+  get maxInputTokens() { return KNOWN_MAX_INPUT_TOKENS[this.id]; }
 
   quotaWindow(): QuotaWindow | undefined {
     const window = this.accountAllowance?.value.window;
@@ -660,7 +654,6 @@ export class DeclarativeApi implements Source {
     const selected = preferredLiveModel(this.id, [adapter.model], liveRows.map(row => String(row.id)));
     if (!selected) return;
     const limits = extractCatalogTokenLimits(liveRows.find(row => String(row.id) === selected));
-    this.observedContextWindow = limits?.contextWindow;
     return { model: selected, ...(limits ? { limits } : {}) };
   }
 
@@ -699,6 +692,9 @@ export class DeclarativeApi implements Source {
     if (!selected) throw new SourceError('refused', `${this.id} currently offers no verified free model`);
     const { model, limits } = selected;
     this.assertActiveEntry(adapter);
+    if (request.model === 'grunt' && limits?.contextWindow !== undefined && estimatedMinInputTokens(request) > limits.contextWindow) {
+      throw requestRefusal(`${this.id} request exceeds its model context limit`, 'request_size');
+    }
     const attested = config.modelAttestation === 'deepseek-v4.1';
     const clientKey = JSON.stringify([declarativeFingerprint(adapter), model]);
     if (this.compatibleClient && this.compatibleClient.key !== clientKey) {
@@ -889,7 +885,6 @@ export class DeclarativeApi implements Source {
           ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
         }
       : undefined;
-    if (path || config.account) this.observedContextWindow = limits?.contextWindow;
     return { adapter, model, grant, ...(limits ? { limits } : {}), ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
   }
 
@@ -1009,6 +1004,10 @@ export class DeclarativeApi implements Source {
     const config = current.declarative;
     const model = migratedAdapters.has(this.id) ? undefined : selected;
     const messages = coalesceParallelToolCalls(request.messages);
+    if (request.model === 'grunt' && limits?.contextWindow !== undefined
+      && estimatedMinInputTokens({ messages, tools: request.tools }) > limits.contextWindow) {
+      throw requestRefusal(`${this.id} request exceeds its model context limit`, 'request_size');
+    }
     const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, limits);
     const checkedCalls = (calls: ToolCall[]) => {
       if (!validators) return;
@@ -1160,7 +1159,6 @@ export class DeclarativeApi implements Source {
     this.shutdown.abort();
     this.metadata.close();
     this.catalog = undefined;
-    this.observedContextWindow = undefined;
     const clients = [...this.retiringClients, ...(this.compatibleClient ? [this.compatibleClient.client] : [])];
     this.retiringClients.clear();
     this.compatibleClient = undefined;
