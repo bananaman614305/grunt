@@ -49,18 +49,325 @@ const PI_MAX_OUTPUT_TOKENS = 65536;
 const PI_MODEL_INPUT = ['text'] as const;
 export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openrouter' } as const;
 export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
-export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning and registers the Grunt look tool.
+export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning and registers Grunt tools (look, web_search, web_fetch).
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { resolve } from 'node:path';
 
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 const OPEN_READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK || 0);
 const NO_VISION_MESSAGE = 'no vision model available right now';
+const WEB_SEARCH_UNAVAILABLE = 'web search unavailable right now';
+const WEB_FETCH_UNAVAILABLE = 'web fetch unavailable right now';
+const EXA_MCP_URL = 'https://mcp.exa.ai/mcp';
+const FIRECRAWL_MCP_URL = 'https://mcp.firecrawl.dev/v2/mcp';
+const WEB_TIMEOUT_MS = 12000;
+const MAX_MCP_RESPONSE_BYTES = 512 * 1024;
+const MAX_SNIPPET_CHARS = 400;
+const DEFAULT_SEARCH_RESULTS = 5;
+const DEFAULT_FETCH_CHARS = 6000;
+const GRUNT_TOOLS = ['look', 'web_search', 'web_fetch'];
 
 function textResult(text) {
   return { content: [{ type: 'text', text }] };
+}
+
+function clampInt(value, fallback, min, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+
+function normalizeSnippet(text, maxChars = MAX_SNIPPET_CHARS) {
+  if (typeof text !== 'string') return '';
+  const cleaned = text.replace(/\\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxChars) return cleaned;
+  return cleaned.slice(0, maxChars - 3).trimEnd() + '...';
+}
+
+function truncatePageText(text, maxChars) {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const suffix = '\\n...[truncated]';
+  return trimmed.slice(0, Math.max(0, maxChars - suffix.length)).trimEnd() + suffix;
+}
+
+function isPrivateIpv4(a, b, c) {
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  return false;
+}
+
+function expandIpv6(host) {
+  let addr = host.toLowerCase();
+  if (addr.includes('%')) return null;
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const parts = addr.slice(lastColon + 1).split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = ((parts[0] << 8) | parts[1]).toString(16);
+    const lo = ((parts[2] << 8) | parts[3]).toString(16);
+    addr = addr.slice(0, lastColon + 1) + hi + ':' + lo;
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const groups = [...left, ...Array(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const nums = groups.map(g => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : -1));
+  return nums.some(n => n < 0) ? null : nums;
+}
+
+function isPrivateIpv6(host) {
+  const g = expandIpv6(host);
+  if (!g) return true;
+  const allZeroFirst5 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+  const allZeroFirst6 = allZeroFirst5 && g[5] === 0;
+  if (allZeroFirst6 || (allZeroFirst5 && g[5] === 0xffff)) return true;
+  if ((g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[0] === 0x2002) return true;
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+  if ((g[0] & 0xfe00) === 0xfc00) return true;
+  if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
+  if ((g[0] & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function parsePublicHttpUrl(rawUrl) {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.username || url.password) return null;
+  const rawHost = url.hostname.startsWith('[') && url.hostname.endsWith(']')
+    ? url.hostname.slice(1, -1)
+    : url.hostname.replace(/\\.+$/, '');
+  const ipKind = isIP(rawHost);
+  if (ipKind === 4) {
+    const [a, b, c] = rawHost.split('.').map(Number);
+    if (isPrivateIpv4(a, b, c)) return null;
+    return url;
+  }
+  if (ipKind === 6) {
+    if (isPrivateIpv6(rawHost)) return null;
+    return url;
+  }
+  const host = rawHost.toLowerCase();
+  if (!host || !host.includes('.')) return null;
+  if (host === 'localhost' || host.endsWith('.localhost')
+    || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.home.arpa')) {
+    return null;
+  }
+  return url;
+}
+
+async function readBoundedResponseText(response, maxBytes, signal) {
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+      return Buffer.concat(chunks, total).toString('utf8');
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  const text = await response.text();
+  return Buffer.byteLength(text, 'utf8') > maxBytes ? null : text;
+}
+
+function parseMcpPayload(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  const blocks = trimmed.replace(/\\r\\n/g, '\\n').split(/\\n\\n+/);
+  let selected = null;
+  for (const block of blocks) {
+    const dataLines = [];
+    for (const line of block.split('\\n')) {
+      if (line.startsWith('data:')) {
+        dataLines.push(line.startsWith('data: ') ? line.slice(6) : line.slice(5));
+      }
+    }
+    if (!dataLines.length) continue;
+    const joined = dataLines.join('\\n');
+    if (joined.trim() === '[DONE]') continue;
+    try {
+      const parsed = JSON.parse(joined);
+      if (parsed && typeof parsed === 'object' && ('result' in parsed || 'error' in parsed)) {
+        selected = parsed;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return selected;
+}
+
+async function callMcpTool(endpoint, name, args, signal) {
+  if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+  const timeoutSignal = AbortSignal.timeout(WEB_TIMEOUT_MS);
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      redirect: 'error',
+      signal: requestSignal,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args }
+      })
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return null;
+  }
+  if (!response.ok) {
+    await response.body?.cancel?.().catch(() => {});
+    return null;
+  }
+  let raw;
+  try {
+    raw = await readBoundedResponseText(response, MAX_MCP_RESPONSE_BYTES, requestSignal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return null;
+  }
+  if (raw === null) return null;
+  const payload = parseMcpPayload(raw);
+  if (!payload || typeof payload !== 'object' || payload.error) return null;
+  const result = payload.result;
+  if (!result || typeof result !== 'object' || result.isError || !Array.isArray(result.content)) return null;
+  const parts = result.content
+    .filter(part => part && part.type === 'text' && typeof part.text === 'string')
+    .map(part => part.text);
+  if (!parts.length) return null;
+  return { ok: true, text: parts.join('\\n') };
+}
+
+function parseExaSearchResults(text, limit) {
+  const normalized = text.replace(/\\r\\n/g, '\\n');
+  const headerRe = /^Title:[ \\t]*([^\\n]+)\\nURL:[ \\t]*(https?:\\/\\/[^\\s]+)/gm;
+  const matches = [];
+  let match;
+  while ((match = headerRe.exec(normalized)) !== null) {
+    matches.push({ index: match.index, end: match.index + match[0].length, title: match[1].trim(), url: match[2].trim() });
+  }
+  const results = [];
+  for (let i = 0; i < matches.length && results.length < limit; i += 1) {
+    const entry = matches[i];
+    const nextStart = i + 1 < matches.length ? matches[i + 1].index : normalized.length;
+    let body = normalized.slice(entry.end, nextStart).replace(/^\\n+/, '');
+    while (/^(?:Published(?: Date)?|Author|ID|Score):[^\\n]*(?:\\n|$)/i.test(body)) {
+      body = body.replace(/^(?:Published(?: Date)?|Author|ID|Score):[^\\n]*(?:\\n|$)/i, '');
+    }
+    body = body.replace(/^(?:Highlights|Text):[ \\t]*\\n?/i, '');
+    results.push({
+      title: entry.title || entry.url,
+      url: entry.url,
+      snippet: normalizeSnippet(body)
+    });
+  }
+  return results;
+}
+
+function parseFirecrawlSearchResults(text, limit) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || parsed.success === false) return null;
+  const items = Array.isArray(parsed.data?.web)
+    ? parsed.data.web
+    : Array.isArray(parsed.web)
+      ? parsed.web
+      : Array.isArray(parsed.data)
+        ? parsed.data
+        : null;
+  if (!items) return null;
+  const results = [];
+  for (const item of items) {
+    if (results.length >= limit) break;
+    if (!item || typeof item !== 'object') continue;
+    const url = typeof item.url === 'string' ? item.url.trim() : '';
+    if (!/^https?:\\/\\//i.test(url)) continue;
+    const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : url;
+    const rawSnippet = typeof item.description === 'string' && item.description.trim()
+      ? item.description
+      : typeof item.snippet === 'string' && item.snippet.trim()
+        ? item.snippet
+        : typeof item.markdown === 'string'
+          ? item.markdown
+          : '';
+    results.push({ title, url, snippet: normalizeSnippet(rawSnippet) });
+  }
+  return { results, empty: items.length === 0 };
+}
+
+function formatSearchResults(results) {
+  return results.map((item, idx) => {
+    const lines = [(idx + 1) + '. ' + item.title, '   ' + item.url];
+    if (item.snippet) lines.push('   ' + item.snippet);
+    return lines.join('\\n');
+  }).join('\\n\\n');
+}
+
+function extractFirecrawlScrapeText(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('{')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return '';
+    }
+    if (!parsed || typeof parsed !== 'object' || parsed.success === false) return '';
+    const content = parsed.markdown ?? parsed.data?.markdown ?? parsed.content ?? parsed.data?.content ?? '';
+    return typeof content === 'string' ? content.trim() : '';
+  }
+  return trimmed;
 }
 
 async function readBoundedFile(file, maxBytes, signal) {
@@ -128,21 +435,27 @@ export default function gruntSessionExtension(pi) {
 
   if (typeof pi.registerTool !== 'function') return;
 
-  let hiddenLook = false;
-  const syncLookTool = (model) => {
+  const hiddenTools = new Set();
+  const syncGruntTools = (model) => {
     if (typeof pi.getActiveTools !== 'function' || typeof pi.setActiveTools !== 'function') return;
     const active = pi.getActiveTools();
     const isGrunt = model?.provider === 'grunt';
-    if (!isGrunt && active.includes('look')) {
-      hiddenLook = true;
-      pi.setActiveTools(active.filter(name => name !== 'look'));
-    } else if (isGrunt && hiddenLook && !active.includes('look')) {
-      hiddenLook = false;
-      pi.setActiveTools([...active, 'look']);
+    if (!isGrunt) {
+      const toHide = GRUNT_TOOLS.filter(name => active.includes(name));
+      if (toHide.length) {
+        for (const name of toHide) hiddenTools.add(name);
+        pi.setActiveTools(active.filter(name => !GRUNT_TOOLS.includes(name)));
+      }
+    } else if (hiddenTools.size) {
+      const toRestore = GRUNT_TOOLS.filter(name => hiddenTools.has(name) && !active.includes(name));
+      hiddenTools.clear();
+      if (toRestore.length) {
+        pi.setActiveTools([...active, ...toRestore]);
+      }
     }
   };
-  pi.on('session_start', (_event, ctx) => syncLookTool(ctx?.model));
-  pi.on('model_select', (event) => syncLookTool(event?.model));
+  pi.on('session_start', (_event, ctx) => syncGruntTools(ctx?.model));
+  pi.on('model_select', (event) => syncGruntTools(event?.model));
 
   pi.registerTool({
     name: 'look',
@@ -242,6 +555,114 @@ export default function gruntSessionExtension(pi) {
           ? content.filter(part => part && part.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\\n').trim()
           : '';
       return textResult(answer || NO_VISION_MESSAGE);
+    }
+  });
+
+  pi.registerTool({
+    name: 'web_search',
+    label: 'Web Search',
+    description: 'Search the public web and return matching titles, URLs, and snippets. Use this to look up repositories, documentation, errors, or current web pages.',
+    promptSnippet: 'Search the public web for titles, URLs, and snippets',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search query string.'
+        },
+        max_results: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 10,
+          description: 'Maximum number of results to return (1-10, default 5).'
+        }
+      },
+      required: ['query']
+    },
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const query = typeof params?.query === 'string' ? params.query.trim() : '';
+      if (!query) return textResult('Provide a search query.');
+      if (ctx?.model?.provider !== 'grunt') return textResult(WEB_SEARCH_UNAVAILABLE);
+
+      const numResults = clampInt(params?.max_results, DEFAULT_SEARCH_RESULTS, 1, 10);
+      let anyCleanEmpty = false;
+
+      const exa = await callMcpTool(EXA_MCP_URL, 'web_search_exa', {
+        query,
+        objective: 'Find relevant web results for: ' + query,
+        numResults
+      }, signal);
+      if (exa?.ok) {
+        const parsed = parseExaSearchResults(exa.text, numResults);
+        if (parsed.length) return textResult(formatSearchResults(parsed));
+        if (/\\bno\\b[^\\n]*\\bresults?\\b/i.test(exa.text)) anyCleanEmpty = true;
+      }
+
+      const firecrawl = await callMcpTool(FIRECRAWL_MCP_URL, 'firecrawl_search', {
+        query,
+        limit: numResults,
+        objective: 'Find relevant public web pages.'
+      }, signal);
+      if (firecrawl?.ok) {
+        const parsed = parseFirecrawlSearchResults(firecrawl.text, numResults);
+        if (parsed?.results.length) return textResult(formatSearchResults(parsed.results));
+        if (parsed?.empty) anyCleanEmpty = true;
+      }
+
+      return textResult(anyCleanEmpty ? 'No search results found.' : WEB_SEARCH_UNAVAILABLE);
+    }
+  });
+
+  pi.registerTool({
+    name: 'web_fetch',
+    label: 'Web Fetch',
+    description: 'Fetch a public http:// or https:// web page and return readable text or markdown. Use this after web_search when a snippet is not enough or curl returns raw HTML/JS.',
+    promptSnippet: 'Fetch readable text from a public web page URL',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: 'Public http:// or https:// URL to fetch.'
+        },
+        max_chars: {
+          type: 'integer',
+          minimum: 500,
+          maximum: 12000,
+          description: 'Maximum characters to return (500-12000, default 6000).'
+        }
+      },
+      required: ['url']
+    },
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const rawUrl = typeof params?.url === 'string' ? params.url.trim() : '';
+      if (!rawUrl) return textResult('Provide a public http:// or https:// URL to fetch.');
+      const url = parsePublicHttpUrl(rawUrl);
+      if (!url) return textResult('Cannot fetch URL: only public http:// and https:// URLs without credentials are allowed.');
+      if (ctx?.model?.provider !== 'grunt') return textResult(WEB_FETCH_UNAVAILABLE);
+
+      const maxChars = clampInt(params?.max_chars, DEFAULT_FETCH_CHARS, 500, 12000);
+
+      const exa = await callMcpTool(EXA_MCP_URL, 'web_fetch_exa', {
+        urls: [url.href],
+        maxCharacters: maxChars
+      }, signal);
+      if (exa?.ok && exa.text.trim()) {
+        return textResult(truncatePageText(exa.text, maxChars));
+      }
+
+      const firecrawl = await callMcpTool(FIRECRAWL_MCP_URL, 'firecrawl_scrape', {
+        url: url.href,
+        formats: ['markdown'],
+        onlyMainContent: true,
+        objective: 'Read the main text content of the web page.'
+      }, signal);
+      if (firecrawl?.ok) {
+        const pageText = extractFirecrawlScrapeText(firecrawl.text);
+        if (pageText) return textResult(truncatePageText(pageText, maxChars));
+      }
+
+      return textResult(WEB_FETCH_UNAVAILABLE);
     }
   });
 }
