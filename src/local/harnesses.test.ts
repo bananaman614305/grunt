@@ -9,6 +9,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { HARNESSES, PI_MAX_OUTPUT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
+import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 
@@ -35,7 +36,7 @@ it('Pi: uses an efficient working window without changing global compaction sett
   await writeFile(join(dir, 'settings.json'), settings, { mode: 0o600 });
   await configurePi(19878, { env });
   const written = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 128000, maxTokens: 16384, compat: PI_MODEL_COMPAT });
+  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384, compat: PI_MODEL_COMPAT });
   expect(await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
   expect(await readFile(join(dir, 'settings.json'), 'utf8')).toBe(settings);
@@ -63,7 +64,7 @@ it('Pi migration updates the managed legacy working window and output budget and
   expect(first.contextChanged).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result).toEqual({ ...f.saved, providers: { ...f.saved.providers, grunt: { ...f.saved.providers.grunt,
-    models: [{ ...f.saved.providers.grunt.models[0], input: ['text'], contextWindow: 128000, maxTokens: 16384, compat: PI_MODEL_COMPAT }] } } });
+    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384, compat: PI_MODEL_COMPAT }] } } });
   expect(await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect(first.changed && first.backup && JSON.parse(await readFile(first.backup, 'utf8'))).toEqual(f.saved);
   expect(first.changed && first.backup && (await stat(first.backup)).mode & 0o777).toBe(0o600);
@@ -168,6 +169,7 @@ it('Pi setup refuses an unrecognized local Grunt model before changing its endpo
 
 it('Pi migration can explicitly change an authorized owner window while preserving its separate endpoint', async () => {
   const provider = managedPi(8793, 200000);
+  provider.models[0]!.reasoning = true;
   provider.models[0]!.maxTokens = PI_MAX_OUTPUT_TOKENS;
   provider.models[0]!.input = ['text'];
   (provider.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
@@ -1541,6 +1543,100 @@ it('Pi exposes web_search and web_fetch in a fresh PI_CODING_AGENT_DIR, runs sea
   } finally {
     await new Promise<void>(resolve => otherServer.close(() => resolve()));
     await new Promise<void>(resolve => mockMcp.close(() => resolve()));
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 30_000);
+
+it('Pi with reasoning:true preserves streamed reasoning_content across multi-turn tool calls while Grunt strips unsupported params on strict free routes', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-reasoning-e2e-'));
+  const sessionDir = join(dir, 'sessions');
+  const notePath = join(dir, 'hello.txt');
+  await writeFile(notePath, 'secret-token-42\n', { mode: 0o600 });
+
+  const upstreamPayloads: Record<string, unknown>[] = [];
+  const sse = (frames: unknown[]) => new Response(
+    frames.map(f => `data: ${JSON.stringify(f)}\n\n`).join('') + 'data: [DONE]\n\n',
+    { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+  );
+
+  // Strict non-opted-in free provider: returns HTTP 400 if it receives reasoning_effort,
+  // thinking, reasoning, role:"developer", or assistant reasoning_content in history.
+  let turn = 0;
+  const strictFetcher = vi.fn<typeof fetch>(async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    upstreamPayloads.push(body);
+    const messages = Array.isArray(body.messages) ? body.messages as Record<string, unknown>[] : [];
+    const forbiddenField = ['reasoning_effort', 'thinking', 'reasoning'].find(key => key in body);
+    const forbiddenRole = messages.find(m => m.role === 'developer');
+    const forbiddenHistory = messages.find(m => 'reasoning_content' in m || 'reasoning' in m);
+    if (forbiddenField || forbiddenRole || forbiddenHistory) {
+      return Response.json({ error: { message: `Strict provider rejected: ${forbiddenField ?? forbiddenRole?.role ?? 'reasoning_content'}` } }, { status: 400 });
+    }
+    turn += 1;
+    if (turn === 1) {
+      return sse([
+        { model: 'deepseek-v4.1-flash', choices: [{ index: 0, delta: { reasoning_content: 'Plan: read hello.txt first.' }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_read_1', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: notePath }) } }] }, finish_reason: 'tool_calls' }] },
+        { choices: [], usage: { prompt_tokens: 100, completion_tokens: 30, completion_tokens_details: { reasoning_tokens: 18 } } }
+      ]);
+    }
+    return sse([
+      { model: 'deepseek-v4.1-flash', choices: [{ index: 0, delta: { reasoning_content: 'File contains secret-token-42.' }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: 'The file says secret-token-42.' }, finish_reason: 'stop' }] },
+      { choices: [], usage: { prompt_tokens: 150, completion_tokens: 25, completion_tokens_details: { reasoning_tokens: 12 } } }
+    ]);
+  });
+
+  const zro = new FreeApi('zro', {
+    loadGrant: async () => ({ base_url: 'https://strict-free.test', token: 'synthetic-token' }),
+    fetcher: strictFetcher
+  });
+  const pool = new Sources([zro]);
+  const port = await new Promise<number>((resolve, reject) => {
+    const probe = createServer();
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const chosen = typeof address === 'object' && address ? address.port : 0;
+      probe.close(() => resolve(chosen));
+    });
+    probe.on('error', reject);
+  });
+  const app = createLocalApp(pool, { cwd: dir, port });
+  const server = serve({ hostname: '127.0.0.1', port, fetch: app.fetch.bind(app) });
+
+  try {
+    await configurePi(port, { env: { PI_CODING_AGENT_DIR: dir } });
+    const modelsJson = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
+    expect(modelsJson.providers.grunt.models[0]).toMatchObject({ reasoning: true, compat: { supportsDeveloperRole: false } });
+
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--provider', 'grunt', '--model', 'grunt', '--thinking', 'medium', '--session-dir', sessionDir,
+        '-p', `Read ${notePath} and tell me what it says.`
+      ], { cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: dir }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+      child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+      const timer = setTimeout(() => { child.kill(); reject(new Error(`pi timed out: ${stderr}`)); }, 20_000);
+      child.on('error', error => { clearTimeout(timer); reject(error); });
+      child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    });
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain('secret-token-42');
+    expect(upstreamPayloads).toHaveLength(2);
+    // Verify Pi's saved session JSONL actually captured both thinking blocks and reasoning_tokens usage.
+    const sessionFiles = (await readdir(sessionDir)).filter(f => f.endsWith('.jsonl'));
+    expect(sessionFiles.length).toBeGreaterThan(0);
+    const sessionText = await readFile(join(sessionDir, sessionFiles[0]!), 'utf8');
+    expect(sessionText).toContain('Plan: read hello.txt first.');
+    expect(sessionText).toContain('File contains secret-token-42.');
+    expect(sessionText).toContain('"reasoning":18');
+    expect(sessionText).toContain('"reasoning":12');
+  } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.close();
   }

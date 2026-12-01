@@ -124,7 +124,7 @@ it.each([false, true])('reports upstream progress and accepts zero-cost SSE for 
   const adapter = source(fetcher, deepSeekFlash), progress = vi.fn();
   try {
     await expect(adapter.complete(request, AbortSignal.timeout(1000), progress))
-      .resolves.toEqual({ text: 'Hello', inputTokens: 24, outputTokens: 10 });
+      .resolves.toEqual({ text: 'Hello', reasoning: 'thinking', inputTokens: 24, outputTokens: 10 });
     expect(progress).toHaveBeenCalledTimes(2);
     expect(JSON.parse(String(fetcher.mock.calls.at(-1)?.[1]?.body))).toMatchObject({
       model: selected, stream: true, stream_options: { include_usage: true }

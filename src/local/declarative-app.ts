@@ -36,7 +36,7 @@ import { observeAttemptDispatch } from './diagnostic-types.js';
 import { userTurns } from './harness.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, completionEnding, messageText, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
+import { SourceError, completionEnding, messageText, preventReplay, replayTimeout, requestRefusal, stripReasoningHistory, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { compileToolSchemas } from './tool-schema.js';
@@ -285,7 +285,7 @@ export class DeclarativeApp implements Source {
       } else {
         prompt = request.handoffPrompt ?? (request.messages.length === 1 && request.messages[0]?.role === 'user'
           ? messageText(request.messages[0].content)
-          : `Continue this conversation and answer the latest user request:\n${JSON.stringify(request.messages)}`);
+          : `Continue this conversation and answer the latest user request:\n${JSON.stringify(stripReasoningHistory(request.messages))}`);
       }
     } else {
       const turns = userTurns(request);

@@ -7,8 +7,8 @@ import { abortable, createActivityTimeout } from './http-transport.js';
 import { modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { completionEnding, endingOf, extractCachedInputTokens, messageText, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source-contract.js';
-import { emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
+import { completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source-contract.js';
+import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { observeAvailabilityFailure } from './provider-error.js';
 import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -152,7 +152,7 @@ function conversation(request: ModelRequest) {
   }
   let messages: ModelRequest['messages'];
   try {
-    messages = coalesceParallelToolCalls(request.messages).map(message => ({ ...message }));
+    messages = coalesceParallelToolCalls(stripReasoningHistory(request.messages)).map(message => ({ ...message }));
     // Some upstream sources reuse call IDs across completed turns. Preserve each
     // exact pair on this request's native wire without accepting ambiguous IDs.
     const reserved = new Set(messages.flatMap(message => [...(message.tool_calls?.map(call => call.id) ?? []), ...(message.tool_call_id ? [message.tool_call_id] : [])]));
@@ -379,7 +379,7 @@ export class Kilo implements Source {
           allowAnyFinishReason: true,
           chunk: checkBillingContainer,
           ...(output ? { progress: output } : {}),
-          ...(request.stream ? { text: delta => emitStreamText(delta) } : {}),
+          ...(request.stream ? { text: delta => emitStreamText(delta), reasoning: delta => emitStreamReasoning(delta) } : {}),
           result: u => { streamUsage = u; },
           failure: reason => { streamFailure ??= reason; },
           cleanup: () => {}
@@ -399,7 +399,7 @@ export class Kilo implements Source {
       const finish = ended?.providerFinish ?? ended?.finish;
       if (reply.finishReason === 'length') {
         if (request.model !== this.id && !reply.text.trim()) throw unusable('Kilo stopped at the output limit without usable output', 'length');
-        return truncatedCompletion(reply.text, streamUsage, finish ?? 'length', { servedModel: model, free: true });
+        return truncatedCompletion(reply.text, streamUsage, finish ?? 'length', { servedModel: model, free: true, ...(reply.reasoning ? { reasoning: reply.reasoning } : {}) });
       }
       const calls = validateToolCalls(reply.calls);
       if (!calls.length && (finish === 'tool_calls' || finish === 'function_call')) {
@@ -408,7 +408,7 @@ export class Kilo implements Source {
       if (!reply.text.trim() && !calls.length) throw unusable('Kilo returned an empty completion', 'response_empty');
       const inputTokens = streamUsage.prompt_tokens as number, outputTokens = streamUsage.completion_tokens as number;
       const cachedInputTokens = extractCachedInputTokens(streamUsage, inputTokens);
-      return withEnding({ servedModel: model, free: true, text: reply.text, ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
+      return withEnding({ servedModel: model, free: true, text: reply.text, ...(reply.reasoning ? { reasoning: reply.reasoning } : {}), ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
         completionEnding(finish, streamUsage, calls.length > 0));
     }
     const result = await json(response, signal, 2 * 1024 * 1024, 'chat.completions'), usage = object(result.usage);
@@ -419,9 +419,10 @@ export class Kilo implements Source {
     if (message.refusal) throw fail('refused', 'Kilo refused the request', 'refusal');
     if (!(message.content === undefined || message.content === null || typeof message.content === 'string')) throw unusable('Kilo returned invalid completion content', 'response_content');
     const text = typeof message.content === 'string' ? message.content : '';
+    const reasoning = extractReasoningText(message);
     if (lengthLimited(choice.finish_reason)) {
       if (request.model !== this.id && !text.trim()) throw unusable('Kilo stopped at the output limit without usable output', 'length');
-      return truncatedCompletion(text, usage, choice.finish_reason, { servedModel: model, free: true });
+      return truncatedCompletion(text, usage, choice.finish_reason, { servedModel: model, free: true, ...(reasoning ? { reasoning } : {}) });
     }
     const calls = validateToolCalls(message.tool_calls);
     // A reply that ends in a tool call (or carries a legacy function_call) but has no parsed call is an invalid sample,
@@ -432,7 +433,7 @@ export class Kilo implements Source {
     if (!text.trim() && !calls.length) throw unusable('Kilo returned an empty completion', 'response_empty');
     const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
     const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-    return withEnding({ servedModel: model, free: true, text, ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
+    return withEnding({ servedModel: model, free: true, text, ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
       completionEnding(choice.finish_reason, usage, calls.length > 0));
   }
   async close() { this.cachedModels = undefined; this.shutdown.abort(); await Promise.allSettled([...this.pending]); }

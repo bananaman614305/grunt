@@ -5,7 +5,7 @@ import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry } from '../registry.js';
+import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, declarativeErrors } from '../registry.js';
 import type { DeclarativeAdapter, Registry } from '../registry.js';
 import { approveDataSharing, declarativeDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import {
@@ -1007,6 +1007,110 @@ it('exposes maxRequestBytes/maxInputTokens and classifies body caps and upstream
     await source.close();
     await orca.close();
   }
+});
+
+it('preserves buffered and streamed reasoning_content while strictly gating upstream reasoning params and history per adapter', async () => {
+  const seenBodies: Record<string, unknown>[] = [];
+  const multiTurn: ModelRequest = {
+    model: 'promo-free',
+    cwd: directory,
+    tools: [],
+    stream: false,
+    reasoningEffort: 'medium',
+    messages: [
+      { role: 'user', content: 'first' },
+      { role: 'assistant', content: 'first answer', reasoning_content: 'prior private thought' },
+      { role: 'user', content: 'follow up' }
+    ]
+  };
+
+  // 1. Default (non-opted-in) declarative adapter: strips reasoning_effort/thinking/reasoning AND assistant reasoning_content,
+  //    while still preserving reasoning_content returned by upstream (both buffered JSON and streamed SSE).
+  for (const stream of [false, true]) {
+    seenBodies.length = 0;
+    const defaultAdapter = promoAdapter({ declarative: withoutCatalog({ stream }) });
+    await approve(defaultAdapter);
+    const { fetcher } = await startSyntheticServer((_req, res, body) => {
+      seenBodies.push(JSON.parse(body) as Record<string, unknown>);
+      if (stream) {
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.end([
+          `data: ${JSON.stringify({ model: PROMO_MODEL, choices: [{ index: 0, delta: { reasoning_content: 'Streamed thought' }, finish_reason: null }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'Streamed answer' }, finish_reason: 'stop' }] })}\n\n`,
+          `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 15, completion_tokens: 9, completion_tokens_details: { reasoning_tokens: 4 } } })}\n\n`,
+          'data: [DONE]\n\n'
+        ].join(''));
+      } else {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          model: PROMO_MODEL,
+          choices: [{ finish_reason: 'stop', message: { content: 'Buffered answer', reasoning_content: 'Buffered thought' } }],
+          usage: { prompt_tokens: 15, completion_tokens: 9, completion_tokens_details: { reasoning_tokens: 4 } }
+        }));
+      }
+    });
+    const source = new DeclarativeApi(defaultAdapter.id, {
+      directory, adapter: () => defaultAdapter, fetcher, now: () => NOW,
+      loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-token' })
+    });
+    try {
+      const reply = await source.complete(multiTurn, AbortSignal.timeout(3000));
+      expect(reply).toMatchObject({
+        text: stream ? 'Streamed answer' : 'Buffered answer',
+        reasoning: stream ? 'Streamed thought' : 'Buffered thought',
+        inputTokens: 15,
+        outputTokens: 9
+      });
+      const sent = seenBodies[0]!;
+      expect(sent).not.toHaveProperty('reasoning_effort');
+      expect(sent).not.toHaveProperty('thinking');
+      expect(sent).not.toHaveProperty('reasoning');
+      expect((sent.messages as Record<string, unknown>[])[1]).not.toHaveProperty('reasoning_content');
+    } finally {
+      await source.close();
+    }
+  }
+
+  // 2. Opted-in declarative adapter forwards configured reasoning param and assistant reasoning_content history.
+  for (const [param, expectedField, expectedValue] of [
+    ['reasoning_effort', 'reasoning_effort', 'medium'],
+    ['thinking', 'thinking', { type: 'enabled' }],
+    ['reasoning', 'reasoning', { effort: 'medium' }]
+  ] as const) {
+    seenBodies.length = 0;
+    const optedIn = promoAdapter({
+      declarative: withoutCatalog({ stream: false, reasoning: { history: true, param } })
+    });
+    expect(declarativeErrors(optedIn.declarative)).toEqual([]);
+    await approve(optedIn);
+    const { fetcher } = await startSyntheticServer((_req, res, body) => {
+      seenBodies.push(JSON.parse(body) as Record<string, unknown>);
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        model: PROMO_MODEL,
+        choices: [{ finish_reason: 'stop', message: { content: 'Opted-in ok', reasoning: 'Alt thought' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 5 }
+      }));
+    });
+    const source = new DeclarativeApi(optedIn.id, {
+      directory, adapter: () => optedIn, fetcher, now: () => NOW,
+      loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-token' })
+    });
+    try {
+      const reply = await source.complete(multiTurn, AbortSignal.timeout(3000));
+      expect(reply).toMatchObject({ text: 'Opted-in ok', reasoning: 'Alt thought' });
+      const sent = seenBodies[0]!;
+      expect(sent[expectedField]).toEqual(expectedValue);
+      expect((sent.messages as Record<string, unknown>[])[1]!.reasoning_content).toBe('prior private thought');
+    } finally {
+      await source.close();
+    }
+  }
+
+  // 3. Registry validation rejects malformed declarative.reasoning fields.
+  expect(declarativeErrors({ ...withoutCatalog(), reasoning: { param: 'invalid' } as never }).some(e => e.field === 'declarative.reasoning')).toBe(true);
+  expect(declarativeErrors({ ...withoutCatalog(), reasoning: { history: 'yes' } as never }).some(e => e.field === 'declarative.reasoning')).toBe(true);
+  expect(declarativeErrors({ ...withoutCatalog(), reasoning: { unknown: true } as never }).some(e => e.field === 'declarative.reasoning')).toBe(true);
 });
 
 it('clamps outgoing max_tokens against catalog context_length and max_output_tokens while leaving uncapped routes untouched', async () => {

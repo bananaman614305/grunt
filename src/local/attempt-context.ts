@@ -4,7 +4,7 @@ import { SourceError, preventReplay } from './source-contract.js';
 // Per-request and per-attempt incremental text streaming context. Only adapters
 // that have verified the upstream HTTP 200 and model identity call emitStreamText;
 // tool-call arguments stay buffered until guardToolCalls validates them.
-export type StreamTextObserver = (source: string, text: string) => boolean | void;
+export type StreamTextObserver = (source: string, text: string, kind?: 'text' | 'reasoning') => boolean | void;
 
 interface AttemptStreamContext {
   source: string;
@@ -13,6 +13,7 @@ interface AttemptStreamContext {
   emitted: boolean;
   active: boolean;
   leadingWhitespace?: string;
+  reasoning?: string;
 }
 
 const streamObserverStorage = new AsyncLocalStorage<StreamTextObserver>();
@@ -26,7 +27,7 @@ export function withStreamTextObserver<T>(observer: StreamTextObserver, work: ()
 export function withStreamTextGate<T>(allow: () => boolean, work: () => T): T {
   const current = streamObserverStorage.getStore();
   if (!current) return work();
-  return streamObserverStorage.run((id, text) => allow() ? current(id, text) : false, work);
+  return streamObserverStorage.run((id, text, kind) => allow() ? (kind === undefined ? current(id, text) : current(id, text, kind)) : false, work);
 }
 
 export function emitStreamText(text: string): boolean {
@@ -47,6 +48,27 @@ export function emitStreamText(text: string): boolean {
   return true;
 }
 
+// Buffer reasoning deltas before visible text commits the stream so failover on
+// reasoning-only stalls or empty answers stays replay-safe with zero leakage.
+export function emitStreamReasoning(text: string): boolean {
+  if (!text) return false;
+  const attempt = attemptStreamStorage.getStore();
+  if (!attempt?.active) return false;
+  if (!attempt.emitted) {
+    attempt.reasoning = (attempt.reasoning ?? '') + text;
+    return false;
+  }
+  return attempt.observer(attempt.source, text, 'reasoning') !== false;
+}
+
+export function takeBufferedStreamReasoning(): string {
+  const attempt = attemptStreamStorage.getStore();
+  if (!attempt?.reasoning) return '';
+  const buffered = attempt.reasoning;
+  attempt.reasoning = '';
+  return buffered;
+}
+
 export function currentStreamReplyId(): symbol | undefined {
   return attemptStreamStorage.getStore()?.replyId;
 }
@@ -56,6 +78,7 @@ export function resetUncommittedStreamReply(): void {
   if (attempt?.active && !attempt.emitted) {
     attempt.replyId = Symbol(attempt.source);
     attempt.leadingWhitespace = '';
+    attempt.reasoning = '';
   }
 }
 

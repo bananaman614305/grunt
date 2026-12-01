@@ -12,7 +12,7 @@ import { ModelNotFound, preferredLiveModel } from './model-catalog.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import type { OpenCodeCatalog } from './opencode-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { lengthLimited, needsFunctionTools, preventReplay, replayTimeout, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
+import { lengthLimited, needsFunctionTools, preventReplay, replayTimeout, stripReasoningHistory, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
 export const DEFAULT_OPENCODE_MODELS = ['deepseek-v4.1-flash-free', 'big-pickle'] as const;
@@ -67,7 +67,7 @@ function plainPrompt(request: ModelRequest) {
   if (!latest) throw new SourceError('upstream', 'No user text in this request');
   if (request.handoffPrompt || request.messages.length === 1) return latest;
   return 'Continue the conversation below. Preserve the message roles and answer the latest user message.\n' +
-    JSON.stringify(request.messages);
+    JSON.stringify(stripReasoningHistory(request.messages));
 }
 
 export class OpenCode implements Source {

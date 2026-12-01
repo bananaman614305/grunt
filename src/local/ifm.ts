@@ -11,8 +11,8 @@ import type { FreeApiGrant } from './free-api.js';
 import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter, quotaSeconds } from './quota-timing.js';
-import { completionEnding, endingOf, extractCachedInputTokens, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
-import { emitStreamText } from './attempt-context.js';
+import { completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
+import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import type { Completion, Message, ModelRequest, Source, ToolCall } from './source-contract.js';
 
 export const IFM_MODEL = 'IFM/K2-Horizon-375B-A23B';
@@ -208,7 +208,7 @@ export class Ifm implements Source {
     const messages = coalesceParallelToolCalls(request.messages).map(message => {
       const role = message.role === 'developer' ? 'system' : message.role;
       return { role, content: typeof message.content === 'string' ? message.content : '',
-        ...(role === 'assistant' ? { reasoning_content: this.memory.recall(message) ?? '' } : {}),
+        ...(role === 'assistant' ? { reasoning_content: message.reasoning_content ?? this.memory.recall(message) ?? '' } : {}),
         ...(message.tool_calls?.length ? { tool_calls: message.tool_calls } : {}), ...(message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}) };
     });
     // IFM recommends temperature 1.0 and top_p 0.95; reasoning effort "high" is the only level and the default.
@@ -254,7 +254,7 @@ export class Ifm implements Source {
           emitStreamText(text);
         } : undefined;
         reply = await readPromotionalStream(response, IFM_MODEL, signal, { ...(progress ? { progress } : {}), ...(onText ? { text: onText } : {}), failure: reason => { streamFailure ??= reason; }, cleanup: () => {},
-          maxBytes: IFM_STREAM_BYTES, maxReasoningOnlyMs: IFM_FIRST_OUTPUT_MS, reasoning: delta => { if (thinking.length < IFM_REASONING_CHARS) thinking += delta; },
+          maxBytes: IFM_STREAM_BYTES, maxReasoningOnlyMs: IFM_FIRST_OUTPUT_MS, reasoning: delta => { if (thinking.length < IFM_REASONING_CHARS) thinking += delta; if (request.stream) emitStreamReasoning(delta); },
           // A stream without usage is not accepted: the token counts and the zero-charge check need it.
           result: usage => { if (!usable(usage)) throw new Error('Invalid completion'); } });
         reasoning = thinking;
@@ -266,8 +266,8 @@ export class Ifm implements Source {
         const choice = object(body.choices[0]), message = object(choice.message);
         if (message.refusal) throw new SourceError('refused', 'IFM refused the request');
         // IFM's documents call the field reasoning_content; live responses named it reasoning. Keep whichever arrives.
-        reasoning = typeof message.reasoning_content === 'string' ? message.reasoning_content : typeof message.reasoning === 'string' ? message.reasoning : undefined;
-        if (lengthLimited(choice.finish_reason)) reply = truncatedCompletion(message.content, usage, choice.finish_reason);
+        reasoning = extractReasoningText(message);
+        if (lengthLimited(choice.finish_reason)) reply = truncatedCompletion(message.content, usage, choice.finish_reason, reasoning ? { reasoning } : undefined);
         else {
           if (!['stop', 'tool_calls'].includes(String(choice.finish_reason)) || !(message.content === undefined || message.content === null || typeof message.content === 'string')) throw new Error('Invalid completion');
           if (message.tool_calls !== undefined && message.tool_calls !== null && !Array.isArray(message.tool_calls)) throw new Error('Invalid tools');
@@ -279,13 +279,17 @@ export class Ifm implements Source {
           });
           const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
           const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-          reply = withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
+          reply = withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
             completionEnding(choice.finish_reason, usage, calls.length > 0));
         }
       }
       // A reply cut off by its token budget keeps its visible text; an unfinished tool call is dropped. The template's
       // newline before the answer is not part of it.
-      if (reply.finishReason === 'length') return { ...reply, text: reply.text.replace(/^\n+/, '') };
+      if (reply.finishReason === 'length') {
+        const ended = endingOf(reply);
+        const trimmed = { ...reply, text: reply.text.replace(/^\n+/, '') };
+        return ended ? withEnding(trimmed, ended) : trimmed;
+      }
       const calls = validateReturnedToolCalls(reply.calls, validators, {
         historyMessages: [request.messages],
         onInvalidCalls: () => { throw new Error('Invalid tools'); }
@@ -293,7 +297,7 @@ export class Ifm implements Source {
       const text = reply.text.replace(/^\n+/, '');
       // Nothing but reasoning is an empty answer; the router treats it as a bad sample, not a reply.
       if (!text && !calls.length) throw new Error('Empty answer');
-      const answer = { text, ...(calls.length ? { calls } : {}) };
+      const answer = { text, ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}) };
       if (reasoning !== undefined) this.memory.remember(answer, reasoning);
       const ended = endingOf(reply), final = { ...answer, ...(reply.inputTokens === undefined ? {} : { inputTokens: reply.inputTokens }), ...(reply.cachedInputTokens === undefined ? {} : { cachedInputTokens: reply.cachedInputTokens }), ...(reply.outputTokens === undefined ? {} : { outputTokens: reply.outputTokens }) };
       return ended ? withEnding(final, { ...ended, toolCalls: calls.length > 0 }) : final;

@@ -94,8 +94,10 @@ it.each([null, ''])('surfaces Zro reasoning-only truncation to Pi when content i
   const frames = wire.split(/\r?\n/).filter(line => line.startsWith('data: ')).map(line => line.slice(6));
   expect(frames.at(-1)).toBe('[DONE]');
   expect(JSON.parse(frames.at(-3)!)).toMatchObject({ choices: [{ delta: {}, finish_reason: 'length' }] });
-  expect(JSON.parse(frames.at(-2)!)).toMatchObject({ usage: { completion_tokens: 4096 } });
-  expect(wire).not.toContain('Synthetic hidden reasoning');
+  expect(JSON.parse(frames.at(-2)!)).toMatchObject({ usage: { completion_tokens: 4096, completion_tokens_details: { reasoning_tokens: 4096 } } });
+  const parsedFrames = frames.slice(0, -1).map(frame => JSON.parse(frame) as { choices: { delta?: { content?: string; reasoning_content?: string } }[] });
+  expect(parsedFrames.some(frame => frame.choices[0]?.delta?.reasoning_content === 'Synthetic hidden reasoning')).toBe(true);
+  expect(parsedFrames.some(frame => (frame.choices[0]?.delta?.content ?? '').includes('Synthetic hidden reasoning'))).toBe(false);
   expect(fetcher).toHaveBeenCalledOnce();
   expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body)).max_tokens).toBe(65536);
   await source.close();

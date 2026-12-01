@@ -6,10 +6,10 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { housekeeping, taskTurns, userText } from './harness.js';
-import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, extractCachedInputTokens, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens } from './source-contract.js';
-import { currentStreamReplyId } from './attempt-context.js';
+import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, endingOf, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
+import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
 import type { Sources } from './source.js';
-import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, Tool, ToolCall } from './source-contract.js';
+import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, ReasoningEffort, Tool, ToolCall } from './source-contract.js';
 import type { StreamTextObserver } from './attempt-context.js';
 import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext } from './diagnostic-types.js';
@@ -78,6 +78,31 @@ function scratchCwd(seed: string): string {
 // output limit and stored by the client, or an empty or non-object value. The client already ran or
 // rejected that call, so only the unusable arguments are replaced, by "{}"; id, name and result stay.
 // Valid arguments pass through byte for byte, so the same history always yields the same request.
+function parseReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  return (REASONING_EFFORTS as readonly string[]).includes(normalized) ? normalized as ReasoningEffort : undefined;
+}
+function decodeReasoningEffort(body: Obj): ReasoningEffort | undefined {
+  const direct = parseReasoningEffort(body.reasoning_effort);
+  if (direct !== undefined) return direct;
+  const reasoning = object(body.reasoning);
+  const nestedEffort = parseReasoningEffort(reasoning.effort);
+  if (nestedEffort !== undefined) return nestedEffort;
+  if (reasoning.enabled === false) return 'none';
+  if (reasoning.enabled === true) return 'medium';
+  const directThinking = parseReasoningEffort(body.thinking);
+  if (directThinking !== undefined) return directThinking;
+  const thinking = object(body.thinking);
+  if (thinking.type === 'disabled') return 'none';
+  if (thinking.type === 'enabled' || thinking.type === 'adaptive') {
+    return parseReasoningEffort(object(body.output_config).effort) ?? 'medium';
+  }
+  return undefined;
+}
+function assistantReasoning(message: Obj): string | undefined {
+  return String(message.role) === 'assistant' ? extractReasoningText(message) : undefined;
+}
 function historicalArguments(value: unknown): string {
   if (typeof value === 'string') {
     try { const parsed: unknown = JSON.parse(value); if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return value; } catch { /* Replaced below. */ }
@@ -240,12 +265,17 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
   } else {
     messages = array(body.messages).flatMap(v => {
       const m = object(v);
-      if (api !== 'messages' || typeof m.content === 'string') return [{ role: String(m.role), content: decodeContent(m.content), ...(m.tool_calls ? { tool_calls: historicalCalls(m.tool_calls)! } : {}), ...(m.tool_call_id ? { tool_call_id: String(m.tool_call_id) } : {}) }];
+      const reasoning = assistantReasoning(m);
+      if (api !== 'messages' || typeof m.content === 'string') return [{ role: String(m.role), content: decodeContent(m.content), ...(reasoning ? { reasoning_content: reasoning } : {}), ...(m.tool_calls ? { tool_calls: historicalCalls(m.tool_calls)! } : {}), ...(m.tool_call_id ? { tool_call_id: String(m.tool_call_id) } : {}) }];
       const blocks = array(m.content).map(object);
+      const thinking = String(m.role) === 'assistant'
+        ? blocks.filter(b => b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.length > 0).map(b => String(b.thinking)).join('\n') || undefined
+        : undefined;
       const calls: ToolCall[] = blocks.filter(b => b.type === 'tool_use').map(b => ({ id: String(b.id), type: 'function', function: { name: String(b.name), arguments: historicalArguments(b.input) } }));
       const content = decodeContent(blocks.filter(b => b.type !== 'tool_use' && b.type !== 'tool_result'));
       const hasContent = typeof content === 'string' ? content.length > 0 : content.length > 0;
-      const turn: Message[] = hasContent || calls.length ? [{ role: String(m.role), content, ...(calls.length ? { tool_calls: calls } : {}) }] : [];
+      const reasoningContent = reasoning ?? thinking;
+      const turn: Message[] = hasContent || calls.length ? [{ role: String(m.role), content, ...(reasoningContent ? { reasoning_content: reasoningContent } : {}), ...(calls.length ? { tool_calls: calls } : {}) }] : [];
       // Results answer the assistant's tool calls, so they must directly follow them. Claude Code adds
       // reminders and queued commands as text blocks beside the results; that text comes after them.
       return [...blocks.filter(b => b.type === 'tool_result').map(b => ({ role: 'tool', content: decodeContent(b.content), tool_call_id: String(b.tool_use_id) })), ...turn];
@@ -281,6 +311,7 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
   const cwd = namedCwd ?? fallback ?? scratchCwd(sessionId ? `session:${sessionId}` : (userMessages[0] ?? ''));
   if (!isAbsolute(cwd)) throw new Error('Working directory must be an absolute path');
   const tokens = body.max_tokens ?? body.max_output_tokens ?? body.max_completion_tokens;
+  const reasoningEffort = decodeReasoningEffort(original);
   const imageInput = !options.omitImages && messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'));
   const model = String(body.model ?? 'grunt');
   const choice = object(body.tool_choice);
@@ -290,7 +321,7 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
     : api === 'messages' && choice.type === 'tool' ? choice.name : undefined;
   const namedFunction = typeof selectedName === 'string' && tools.some(tool => tool.type === 'function' && object(tool.function).name === selectedName);
   const expectedFunctionCall = namedFunction ? { name: selectedName } : anyFunction ? {} : undefined;
-  return { model, messages, userMessages, tools, cwd, cwdSource, ...(sessionId ? { sessionId } : {}), ...(expectedFunctionCall ? { expectedFunctionCall } : {}), ...(responseNamespaces.size ? { responseNamespaces } : {}), stream: body.stream === true, ...(imageInput ? { imageInput: true } : {}), ...(typeof tokens === 'number' ? { maxTokens: tokens } : {}) };
+  return { model, messages, userMessages, tools, cwd, cwdSource, ...(sessionId ? { sessionId } : {}), ...(expectedFunctionCall ? { expectedFunctionCall } : {}), ...(responseNamespaces.size ? { responseNamespaces } : {}), stream: body.stream === true, ...(imageInput ? { imageInput: true } : {}), ...(typeof tokens === 'number' ? { maxTokens: tokens } : {}), ...(reasoningEffort !== undefined ? { reasoningEffort } : {}) };
 }
 function toolInput(arguments_: string): unknown {
   try { return JSON.parse(arguments_ || '{}'); } catch { return arguments_; }
@@ -300,6 +331,7 @@ interface ChatUsage {
   completion_tokens: number;
   total_tokens: number;
   prompt_tokens_details?: { cached_tokens: number };
+  completion_tokens_details?: { reasoning_tokens: number };
 }
 // Preserve the legacy JSON encoding without presenting its fallback zeros as
 // measured token counts to streaming clients. Entries die with their response.
@@ -309,29 +341,35 @@ function measuredCachedTokens(cached: unknown, input: unknown): number | undefin
   if (validInput === undefined) return undefined;
   return validCachedInputTokens(cached, validInput);
 }
-function measuredChatUsage(input: unknown, output: unknown, cached?: unknown): ChatUsage | null {
+function completionReasoningTokens(result: Completion): number | undefined {
+  return validReasoningTokens(result.reasoningTokens ?? endingOf(result)?.reasoningTokens);
+}
+function measuredChatUsage(input: unknown, output: unknown, cached?: unknown, reasoning?: unknown): ChatUsage | null {
   if (typeof input !== 'number' || !Number.isSafeInteger(input) || input < 0
     || typeof output !== 'number' || !Number.isSafeInteger(output) || output < 0
     || !Number.isSafeInteger(input + output)) return null;
   const cachedTokens = measuredCachedTokens(cached, input);
+  const reasoningTokens = validReasoningTokens(reasoning);
   return {
     prompt_tokens: input,
     completion_tokens: output,
     total_tokens: input + output,
-    ...(cachedTokens === undefined ? {} : { prompt_tokens_details: { cached_tokens: cachedTokens } })
+    ...(cachedTokens === undefined ? {} : { prompt_tokens_details: { cached_tokens: cachedTokens } }),
+    ...(reasoningTokens === undefined ? {} : { completion_tokens_details: { reasoning_tokens: reasoningTokens } })
   };
 }
-function responsesUsage(result: Pick<Completion, 'inputTokens' | 'outputTokens' | 'cachedInputTokens'>) {
+function responsesUsage(result: Completion) {
   const input = result.inputTokens ?? 0, output = result.outputTokens ?? 0;
   // OpenAI Responses clients expect input_tokens_details.cached_tokens to stay present;
   // substitute real measurements whenever available and fall back to 0 when unknown.
   const cached = measuredCachedTokens(result.cachedInputTokens, result.inputTokens) ?? 0;
+  const reasoning = completionReasoningTokens(result) ?? 0;
   return {
     input_tokens: input,
     output_tokens: output,
     total_tokens: input + output,
     input_tokens_details: { cached_tokens: cached },
-    output_tokens_details: { reasoning_tokens: 0 }
+    output_tokens_details: { reasoning_tokens: reasoning }
   };
 }
 export function encode(result: Completion, model: string, api: string, namespaces?: ReadonlyMap<string, { namespace: string; name: string }>) {
@@ -340,8 +378,10 @@ export function encode(result: Completion, model: string, api: string, namespace
   const status = result.finishReason === 'length' ? 'incomplete' : 'completed';
   if (api === 'responses') return { id: `resp_${id}`, object: 'response', created_at: Math.floor(Date.now() / 1000), status, error: null, incomplete_details: status === 'incomplete' ? { reason: 'max_output_tokens' } : null, model, output: [...(result.text ? [{ id: `msg_${id}`, type: 'message', status, role: 'assistant', content: [{ type: 'output_text', text: result.text, annotations: [] }] }] : []), ...(result.calls ?? []).map(c => ({ id: `fc_${c.id}`, type: 'function_call', status, call_id: c.id, ...(namespaces?.get(c.function.name) ?? { name: c.function.name }), arguments: c.function.arguments }))], usage: responsesUsage(result), parallel_tool_calls: true, tools: [], tool_choice: 'auto' };
   const cachedChat = measuredCachedTokens(result.cachedInputTokens, result.inputTokens);
-  const value = { id: `chatcmpl-${id}`, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, message: { role: 'assistant', content: result.text || null, ...(result.calls?.length ? { tool_calls: result.calls } : {}) }, finish_reason: result.finishReason ?? (result.calls?.length ? 'tool_calls' : 'stop') }], usage: { prompt_tokens: input, completion_tokens: output, total_tokens: input + output, ...(cachedChat === undefined ? {} : { prompt_tokens_details: { cached_tokens: cachedChat } }) } };
-  encodedChatUsage.set(value, measuredChatUsage(result.inputTokens, result.outputTokens, result.cachedInputTokens));
+  const reasoningTokens = completionReasoningTokens(result);
+  const reasoningContent = typeof result.reasoning === 'string' && result.reasoning.length > 0 ? result.reasoning : undefined;
+  const value = { id: `chatcmpl-${id}`, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, message: { role: 'assistant', content: result.text || null, ...(reasoningContent !== undefined ? { reasoning_content: reasoningContent } : {}), ...(result.calls?.length ? { tool_calls: result.calls } : {}) }, finish_reason: result.finishReason ?? (result.calls?.length ? 'tool_calls' : 'stop') }], usage: { prompt_tokens: input, completion_tokens: output, total_tokens: input + output, ...(cachedChat === undefined ? {} : { prompt_tokens_details: { cached_tokens: cachedChat } }), ...(reasoningTokens === undefined ? {} : { completion_tokens_details: { reasoning_tokens: reasoningTokens } }) } };
+  encodedChatUsage.set(value, measuredChatUsage(result.inputTokens, result.outputTokens, result.cachedInputTokens, reasoningTokens));
   return value;
 }
 export function events(value: Obj, api: string, options: { includeUsage?: boolean } = {}): { event?: string; data: string }[] {
@@ -353,6 +393,7 @@ export function events(value: Obj, api: string, options: { includeUsage?: boolea
     const base = { id: value.id, object: 'chat.completion.chunk', created: value.created, model: value.model };
     const chunk = (delta: Obj, finish: unknown = null) => push('', { ...base, choices: [{ index: 0, delta, finish_reason: finish }], ...(options.includeUsage ? { usage: null } : {}) });
     chunk({ role: 'assistant', content: '' });
+    if (typeof message.reasoning_content === 'string' && message.reasoning_content.length > 0) chunk({ reasoning_content: message.reasoning_content });
     if (message.content) chunk({ content: message.content });
     array(message.tool_calls).forEach((c, index) => chunk({ tool_calls: [{ ...object(c), index }] }));
     chunk({}, choice.finish_reason);
@@ -360,7 +401,7 @@ export function events(value: Obj, api: string, options: { includeUsage?: boolea
       const raw = object(value.usage);
       const rawInput = typeof raw.prompt_tokens === 'number' ? raw.prompt_tokens : undefined;
       const usage = encodedChatUsage.has(value) ? encodedChatUsage.get(value)!
-        : measuredChatUsage(raw.prompt_tokens, raw.completion_tokens, extractCachedInputTokens(raw, rawInput));
+        : measuredChatUsage(raw.prompt_tokens, raw.completion_tokens, extractCachedInputTokens(raw, rawInput), extractReasoningTokens(raw));
       push('', { ...base, choices: [], usage });
     }
     out.push({ data: '[DONE]' });
@@ -590,7 +631,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         if (request.stream && local === undefined) {
           const bufferPreamble = needsFunctionTools(request);
           let preamble = '', preambleReply: symbol | undefined;
-          const queue: string[] = [];
+          const queue: { kind: 'text' | 'reasoning'; text: string }[] = [];
           let wake: (() => void) | undefined;
           let startedSource: string | undefined;
           let startedModel: string | undefined;
@@ -601,8 +642,14 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           let resolveReady!: () => void;
           const ready = new Promise<void>(resolve => { resolveReady = resolve; });
           const notify = () => { wake?.(); wake = undefined; };
-          const onText: StreamTextObserver = (sourceId, delta) => {
+          const onText: StreamTextObserver = (sourceId, delta, kind = 'text') => {
             if (!delta || signal.aborted) return false;
+            if (kind === 'reasoning') {
+              if (!streamStarted) return false;
+              queue.push({ kind: 'reasoning', text: delta });
+              notify();
+              return true;
+            }
             if (!streamStarted && bufferPreamble) {
               const replyId = currentStreamReplyId();
               preamble = (preambleReply === replyId ? preamble : '') + delta;
@@ -612,7 +659,11 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               delta = preamble;
               preamble = '';
             }
-            queue.push(delta);
+            if (!streamStarted) {
+              const bufferedReasoning = takeBufferedStreamReasoning();
+              if (bufferedReasoning) queue.push({ kind: 'reasoning', text: bufferedReasoning });
+            }
+            queue.push({ kind: 'text', text: delta });
             if (!streamStarted) {
               streamStarted = true;
               startedSource = sourceId;
@@ -642,13 +693,19 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           replyHeaders(startedSource, startedModel);
           return sendStream(async stream => {
             stream.onAbort(notify);
-            const nextDelta = async (): Promise<string | undefined> => {
+            const nextChunk = async (): Promise<{ kind: 'text' | 'reasoning'; text: string } | undefined> => {
               while (!queue.length && !done && !signal.aborted) {
                 await new Promise<void>(resolve => { wake = resolve; });
               }
-              const delta = queue.shift();
-              if (context && delta !== undefined) context.responseBytes = (context.responseBytes ?? 0) + Buffer.byteLength(delta);
-              return delta;
+              const item = queue.shift();
+              if (context && item?.kind === 'text') context.responseBytes = (context.responseBytes ?? 0) + Buffer.byteLength(item.text);
+              return item;
+            };
+            const nextTextDelta = async (): Promise<string | undefined> => {
+              for (let item = await nextChunk(); item !== undefined; item = await nextChunk()) {
+                if (item.kind === 'text') return item.text;
+              }
+              return undefined;
             };
             const id = randomUUID(), created = Math.floor(Date.now() / 1000);
             if (api === 'chat') {
@@ -656,15 +713,24 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               const writeChunk = (delta: Obj, finish: unknown = null) => stream.writeSSE({
                 data: JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: finish }], ...(includeUsage ? { usage: null } : {}) })
               });
+              let emittedReasoning = false;
               await writeChunk({ role: 'assistant', content: '' });
-              for (let delta = await nextDelta(); delta !== undefined; delta = await nextDelta()) {
-                await writeChunk({ content: delta });
+              for (let item = await nextChunk(); item !== undefined; item = await nextChunk()) {
+                if (item.kind === 'reasoning') {
+                  emittedReasoning = true;
+                  await writeChunk({ reasoning_content: item.text });
+                } else {
+                  await writeChunk({ content: item.text });
+                }
               }
               if (signal.aborted) return;
               if (completionError !== undefined || !completionResult) {
                 const { err } = failure(completionError);
                 await stream.writeSSE({ data: JSON.stringify({ error: { type: 'server_error', code: err.code, message: err.message } }) });
                 return;
+              }
+              if (!emittedReasoning && typeof completionResult.reasoning === 'string' && completionResult.reasoning.length > 0) {
+                await writeChunk({ reasoning_content: completionResult.reasoning });
               }
               if (context) context.responseBytes = Buffer.byteLength(completionResult.text);
               for (let index = 0; index < (completionResult.calls?.length ?? 0); index++) {
@@ -673,7 +739,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               const finishReason = completionResult.finishReason ?? (completionResult.calls?.length ? 'tool_calls' : 'stop');
               await writeChunk({}, finishReason);
               if (includeUsage) {
-                const usage = measuredChatUsage(completionResult.inputTokens, completionResult.outputTokens, completionResult.cachedInputTokens);
+                const usage = measuredChatUsage(completionResult.inputTokens, completionResult.outputTokens, completionResult.cachedInputTokens, completionReasoningTokens(completionResult));
                 await stream.writeSSE({ data: JSON.stringify({ ...base, choices: [], usage }) });
               }
               await stream.writeSSE({ data: '[DONE]' });
@@ -681,7 +747,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               const msgId = `msg_${id}`;
               await stream.writeSSE({ event: 'message_start', data: JSON.stringify({ type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: request.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } }) });
               await stream.writeSSE({ event: 'content_block_start', data: JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }) });
-              for (let delta = await nextDelta(); delta !== undefined; delta = await nextDelta()) {
+              for (let delta = await nextTextDelta(); delta !== undefined; delta = await nextTextDelta()) {
                 await stream.writeSSE({ event: 'content_block_delta', data: JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: delta } }) });
               }
               if (signal.aborted) return;
@@ -711,7 +777,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               await push('response.in_progress', { type: 'response.in_progress', response: inProgress });
               await push('response.output_item.added', { type: 'response.output_item.added', output_index: 0, item: { id: msgId, type: 'message', status: 'in_progress', role: 'assistant', content: [] } });
               await push('response.content_part.added', { type: 'response.content_part.added', item_id: msgId, output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
-              for (let delta = await nextDelta(); delta !== undefined; delta = await nextDelta()) {
+              for (let delta = await nextTextDelta(); delta !== undefined; delta = await nextTextDelta()) {
                 await push('response.output_text.delta', { type: 'response.output_text.delta', item_id: msgId, output_index: 0, content_index: 0, delta, logprobs: [] });
               }
               if (signal.aborted) return;
