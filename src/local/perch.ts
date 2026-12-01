@@ -344,7 +344,10 @@ export class Perch implements Source {
         const completion = bridge.parse(text);
         if (!completion.text.trim() && !completion.calls?.length) throw new Error('Empty answer');
         return withEnding({ ...completion, ...usage }, completionEnding(result.stopReason, undefined, !!completion.calls?.length));
-      } catch { throw new SourceError('upstream', 'Perch returned an invalid caller tool envelope'); }
+      } catch (error) {
+        if (error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools') throw error;
+        throw new SourceError('upstream', 'Perch returned an invalid caller tool envelope');
+      }
     } catch (error) {
       if (!caller.aborted && !this.shutdown.signal.aborted && !signal.aborted && error instanceof SourceError && (error.code === 'logged_out' || (inferenceStarted && error.code === 'refused'))) await rm(perchPaths(this.directory).receipt, { force: true }).catch(() => {});
       if (caller.aborted) throw new SourceError('cancelled', 'Perch request cancelled');

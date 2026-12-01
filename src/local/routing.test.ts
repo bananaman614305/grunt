@@ -14,6 +14,7 @@ import { OpenCode } from './opencode.js';
 import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
+import { JsonToolBridge } from './json-tool-bridge.js';
 // Router behavior is tested independently of the changing published pool and weights.
 const launchRegistry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
   ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
@@ -865,5 +866,77 @@ it('prefers fit-great native DeepSeek V4.1 Flash routes over fit-unset peers and
     )).resolves.toEqual({ text: 'livekit done' });
   } finally {
     await router.close();
+  }
+});
+
+it('fails over when a JSON-bridged route emits a tool-forbidding refusal and records only a tool-scoped cooldown', async () => {
+  const now = 1000;
+  const refusalEnvelope = JSON.stringify({
+    version: 1,
+    type: 'final',
+    text: 'Grunt: I can’t implement or verify Milestone 2 because this request forbids tool calls and command execution.'
+  });
+  const callEnvelope = JSON.stringify({
+    version: 1,
+    type: 'calls',
+    thought: 'Read the requested file first.',
+    calls: [{ name: 'read', arguments: { path: 'src/app.ts' } }]
+  });
+  const bridgedRefusing: Source = {
+    id: 'mistral-vibe',
+    supportsFunctionTools: true,
+    jsonToolBridge: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(refusalEnvelope) : { text: 'mistral-vibe text ok' })
+  };
+  const bridgedHealthy: Source = {
+    id: 'perch',
+    supportsFunctionTools: true,
+    jsonToolBridge: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(callEnvelope) : { text: 'perch text ok' })
+  };
+  const bridgedRegistry = {
+    ...bundledRegistry,
+    adapters: ['mistral-vibe', 'perch'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
+  };
+  const sources = new Sources([bridgedRefusing, bridgedHealthy], {
+    registry: () => bridgedRegistry,
+    random: () => 0,
+    now: () => now
+  });
+  const app = createLocalApp(sources);
+  try {
+    const response = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'grunt',
+        stream: false,
+        messages: [{ role: 'user', content: 'Implement and verify Milestone 2' }],
+        tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }]
+      })
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-grunt-source')).toBe('perch');
+    const body = await response.json() as { choices: { message: { content: string | null; tool_calls?: { function: { name: string; arguments: string } }[] } }[] };
+    expect(body.choices[0]?.message.tool_calls).toHaveLength(1);
+    expect(body.choices[0]?.message.tool_calls?.[0]?.function).toEqual({ name: 'read', arguments: '{"path":"src/app.ts"}' });
+    expect(bridgedRefusing.complete).toHaveBeenCalledOnce();
+    expect(bridgedHealthy.complete).toHaveBeenCalledOnce();
+
+    // The refusal recorded a brief tool-scoped cooldown (30s) rather than a general outage:
+    // a subsequent tool request skips mistral-vibe, while a text-only request still draws it.
+    expect(sources.status().sources.find(row => row.id === 'mistral-vibe')).toMatchObject({ state: 'error', retryAt: now + 30 * 1000 });
+    const nextTool = await sources.complete({ ...request, messages: [{ role: 'user', content: 'Another tool task' }], tools: piTools }, AbortSignal.timeout(1000));
+    expect(nextTool.calls?.[0]?.function.name).toBe('read');
+    expect(bridgedRefusing.complete).toHaveBeenCalledOnce();
+    expect(bridgedHealthy.complete).toHaveBeenCalledTimes(2);
+
+    const textTurn = await sources.complete({ ...request, messages: [{ role: 'user', content: 'Plain text question' }], tools: [] }, AbortSignal.timeout(1000));
+    expect(textTurn).toEqual({ text: 'mistral-vibe text ok' });
+    expect(bridgedRefusing.complete).toHaveBeenCalledTimes(2);
+  } finally {
+    await sources.close();
   }
 });
