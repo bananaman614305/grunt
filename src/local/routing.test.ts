@@ -232,8 +232,8 @@ it.each([
   [503, 0, 1],
   [503, 7200, 7200],
   [503, 172800, 86400],
-  [503, Infinity, 300],
-  [503, -1, 300],
+  [503, Infinity, 60],
+  [503, -1, 60],
   [undefined, 4, 900],
   [400, 4, 900],
 ])('uses a bounded upstream retry delay for HTTP %s and hint %s', async (httpStatus, hint, expectedSeconds) => {
