@@ -1,4 +1,5 @@
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -40,7 +41,8 @@ const request: ModelRequest = { model: 'opencode', cwd: '/tmp', messages: [
 const calls = JSON.stringify({ version: 1, type: 'calls', calls: [{ name: 'echo', arguments: { value: 'ping' } }] });
 const final = (text: string) => JSON.stringify({ version: 1, type: 'final', text });
 
-function backend(response: (prompt: string) => Response, configFile?: string) {
+function backend(response: (prompt: string, model: string) => Response | Promise<Response>, configFile?: string,
+  catalogFetcher = async () => opencodeCatalog(['deepseek-v4.1-flash-free'])) {
   const prompts: { cwd: string | null; session: string; text: string }[] = [];
   const sessions: unknown[] = [];
   const fetcher: typeof fetch = async (input, init) => {
@@ -52,12 +54,12 @@ function backend(response: (prompt: string) => Response, configFile?: string) {
       return Response.json({ id: `isolated_${sessions.length}` });
     }
     expect(url.pathname).toBe(`/session/isolated_${sessions.length}/message`);
-    const { parts } = JSON.parse(String(init?.body));
+    const { parts, model } = JSON.parse(String(init?.body));
     const text = parts[0].text;
     prompts.push({ cwd: new Headers(init?.headers).get('x-opencode-directory'), session: url.pathname, text });
-    return response(text);
+    return response(text, model.modelID);
   };
-  return { driver: new OpenCode({ fetcher, catalogFetcher: async () => opencodeCatalog(['deepseek-v4.1-flash-free']), configFile }), prompts, sessions };
+  return { driver: new OpenCode({ fetcher, catalogFetcher, configFile }), prompts, sessions };
 }
 
 function reply(text: string, finish = 'stop') {
@@ -75,6 +77,56 @@ it('surfaces Retry-After on a quota refusal without trying another model', async
   const { driver, prompts } = backend(() => new Response(null, { status: 429, headers: { 'Retry-After': '120' } }));
   await expect(driver.complete(request, AbortSignal.timeout(3000))).rejects.toMatchObject({ code: 'quota', retryAfter: 120 });
   expect(prompts).toHaveLength(1);
+});
+
+it.each([false, true])('dispatches one replacement after model-not-found and skips the rejection on the next request (still listed: %s)', async stillListed => {
+  const preferred = 'deepseek-v4.1-flash-free', replacement = 'big-pickle';
+  const posts: string[] = [];
+  const provider = createServer(async (incoming, outgoing) => {
+    if (incoming.method !== 'POST' || incoming.url !== '/chat/completions') {
+      outgoing.writeHead(400).end();
+      return;
+    }
+    let body = '';
+    for await (const chunk of incoming) body += chunk;
+    const { model } = JSON.parse(body);
+    posts.push(model);
+    outgoing.writeHead(model === preferred ? 404 : 200).end(model);
+  });
+  await new Promise<void>(resolve => provider.listen(0, '127.0.0.1', resolve));
+  const baseURL = `http://127.0.0.1:${(provider.address() as { port: number }).port}`;
+  vi.stubEnv('OPENCODE_CONFIG_CONTENT', JSON.stringify({ provider: { opencode: { options: { baseURL } } } }));
+  const catalogFetcher = vi.fn()
+    .mockImplementationOnce(async () => opencodeCatalog([preferred, replacement]))
+    .mockImplementation(async () => opencodeCatalog(stillListed ? [preferred, replacement] : [replacement]));
+  const { driver } = backend(async (_prompt, model) => {
+    // Simulate the CLI posting through the actual per-worker Grunt relay.
+    const launch = (await readFile(join(directory, 'launches'), 'utf8')).trim().split('\n').at(-1)!;
+    const options = JSON.parse(JSON.parse(launch).OPENCODE_CONFIG_CONTENT).provider.opencode.options;
+    const upstream = await fetch(`${options.baseURL}/chat/completions`, { method: 'POST', body: JSON.stringify({ model }) });
+    const text = await upstream.text();
+    return upstream.ok ? reply(text) : Response.json({ info: { error: { name: 'ProviderModelNotFoundError' } } });
+  }, undefined, catalogFetcher);
+  const pool = new Sources([driver]);
+  const app = createLocalApp(pool);
+  const send = () => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request, tools: [] })
+  });
+  try {
+    const first = await send();
+    expect(first.status).toBe(200);
+    expect((await first.json()).choices[0].message.content).toBe(replacement);
+    expect(posts).toEqual([preferred, replacement]);
+    const second = await send();
+    expect(second.status).toBe(200);
+    expect((await second.json()).choices[0].message.content).toBe(replacement);
+    expect(posts.slice(2)).toEqual([replacement]);
+    expect(catalogFetcher).toHaveBeenCalledTimes(2);
+  } finally {
+    await pool.close();
+    provider.closeAllConnections();
+    await new Promise<void>(resolve => provider.close(() => resolve()));
+  }
 });
 
 it('returns one client call and sends its correlated result in a fresh tools-off session', async () => {

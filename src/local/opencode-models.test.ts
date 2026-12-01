@@ -102,6 +102,32 @@ it.each([
   } finally { await driver.close(); }
 });
 
+it('recovers when a rejected model disappears and is later listed again', async () => {
+  const [preferred, replacement] = DEFAULT_OPENCODE_MODELS;
+  let offered: readonly string[] = [preferred];
+  const rejected = new Set<string>([preferred]);
+  const fake = backend(model => rejected.has(model)
+    ? Response.json({ info: { error: { name: 'ProviderModelNotFoundError' } } })
+    : Response.json({ parts: [{ type: 'text', text: model }] }));
+  const catalogFetcher = vi.fn(async () => opencodeCatalog(offered));
+  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher });
+  try {
+    await expect(driver.complete(request('before replacement'), signal())).rejects.toMatchObject({ code: 'upstream' });
+    expect(await driver.available()).toBe(false);
+    expect(fake.calls.map(call => call.model)).toEqual([preferred]);
+
+    offered = [replacement];
+    expect(await driver.available()).toBe(true);
+    await expect(driver.complete(request('with replacement'), signal())).resolves.toMatchObject({ text: replacement });
+
+    offered = [preferred];
+    rejected.delete(preferred);
+    rejected.add(replacement);
+    await expect(driver.complete(request('after relisting'), signal())).resolves.toMatchObject({ text: preferred });
+    expect(fake.calls.map(call => call.model)).toEqual([preferred, replacement, replacement, preferred]);
+  } finally { await driver.close(); }
+});
+
 it('logs and picks the first live free model when configured preferences are all absent', async () => {
   const fake = backend();
   const log = vi.spyOn(console, 'error').mockImplementation(() => {});

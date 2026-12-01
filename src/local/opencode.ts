@@ -75,6 +75,7 @@ export class OpenCode implements Source {
   readonly jsonToolBridge = true;
   readonly availabilityTimeoutMs = 15000;
   private catalog: OpenCodeCatalog | undefined;
+  private rejectedModels = new Set<string>();
   private catalogReads = new MetadataFlights(15000);
   private quotaUntil = 0;
   private pending = new Set<Promise<unknown>>();
@@ -88,12 +89,20 @@ export class OpenCode implements Source {
     }
   }
   private get fetcher() { return diagnosticFetch(this.options.fetcher ?? fetch, 'opencode', 'local.opencode'); }
+  private eligibleModels(catalog: OpenCodeCatalog) {
+    return Object.keys(catalog.models).filter(model => !this.rejectedModels.has(model));
+  }
   private async liveModels(signal?: AbortSignal, stale?: OpenCodeCatalog) {
     if (stale && this.catalog === stale) this.catalog = undefined;
-    if (this.catalog) return this.catalog;
+    if (this.catalog && this.eligibleModels(this.catalog).length) return this.catalog;
     return this.catalogReads.run('models', async shared => {
       const catalog = await readOpenCodeCatalog(shared, this.options.catalogFetcher);
       shared.throwIfAborted();
+      // A catalog that still lists a rejected model may be stale. Seeing it
+      // disappear lets a later re-listing count as new evidence.
+      for (const model of this.rejectedModels) {
+        if (!Object.hasOwn(catalog.models, model)) this.rejectedModels.delete(model);
+      }
       this.catalog = catalog;
       return catalog;
     }, signal);
@@ -102,7 +111,7 @@ export class OpenCode implements Source {
     if (this.options.url && !this.options.catalogFetcher) return true;
     try {
       if (!this.options.url) await executable('opencode');
-      return Object.keys((await this.liveModels(signal)).models).length > 0;
+      return this.eligibleModels(await this.liveModels(signal)).length > 0;
     } catch { return false; }
   }
   async healthCheck(caller?: AbortSignal) {
@@ -152,17 +161,22 @@ export class OpenCode implements Source {
       return this.completeModel(request, caller, model, signal, bridge);
     }
     const catalog = await this.liveModels(signal);
-    const model = preferredLiveModel(this.id, preferred, Object.keys(catalog.models));
+    const model = preferredLiveModel(this.id, preferred, this.eligibleModels(catalog));
     if (!model) throw new SourceError('upstream', 'OpenCode currently offers no free models');
     try { return await this.completeModel(request, caller, model, signal, bridge, catalog); }
     catch (error) {
-      if (!(error instanceof ModelNotFound) || signal.aborted) throw error;
+      if (!(error instanceof ModelNotFound)) throw error;
+      this.rejectedModels.add(model);
+      if (signal.aborted) throw error;
       const refreshed = await this.liveModels(signal, catalog);
-      const replacement = preferredLiveModel(this.id, preferred, Object.keys(refreshed.models).filter(id => id !== model));
+      const replacement = preferredLiveModel(this.id, preferred, this.eligibleModels(refreshed).filter(id => id !== model));
       if (!replacement) throw error;
       try { return await this.completeModel(request, caller, replacement, signal, bridge, refreshed); }
       catch (retryError) {
-        if (retryError instanceof ModelNotFound && this.catalog === refreshed) this.catalog = undefined;
+        if (retryError instanceof ModelNotFound) {
+          this.rejectedModels.add(replacement);
+          if (this.catalog === refreshed) this.catalog = undefined;
+        }
         throw retryError;
       }
     }
