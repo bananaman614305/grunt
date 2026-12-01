@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { OpenCode } from './opencode.js';
-import { idleEvents } from './fixtures/opencode-events.js';
+import { idleEvents, opencodeCatalog } from './fixtures/opencode-events.js';
 
 let directory: string;
 const sources: OpenCode[] = [];
@@ -37,7 +37,7 @@ const fetcher: typeof fetch = async url => {
   return Response.json({ id: 'persisted_session', parts: [{ type: 'text', text: 'OK' }] });
 };
 function source(options: ConstructorParameters<typeof OpenCode>[0] = {}) {
-  const result = new OpenCode({ fetcher, ...options }); sources.push(result); return result;
+  const result = new OpenCode({ fetcher, catalogFetcher: async () => opencodeCatalog(['deepseek-v4.1-flash-free']), ...options }); sources.push(result); return result;
 }
 function complete(value: OpenCode, signal = AbortSignal.timeout(5000), messages = request.messages) {
   return value.complete({ ...request, messages }, signal);

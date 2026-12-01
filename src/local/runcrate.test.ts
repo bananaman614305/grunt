@@ -23,6 +23,7 @@ async function directory(approved = true) {
   if (approved) await recordDataSharingConsent(path, ['runcrate']);
   return path;
 }
+const catalog = () => Response.json({ data: [{ id: RUNCRATE_DEEPSEEK }] });
 const reply = (model: unknown = RUNCRATE_DEEPSEEK) => Response.json({ model, choices: [{ message: { content: 'Hello from Runcrate' } }], usage: { prompt_tokens: 23, completion_tokens: 5 } });
 afterEach(async () => { vi.restoreAllMocks(); await Promise.all(paths.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 
@@ -39,15 +40,15 @@ it('persists only a private free-account/top-ups-disabled receipt and checks the
 
 it('routes Grunt through only the pinned Runcrate model with the requested output budget', async () => {
   const path = await directory(); await writeRuncrateGrant(grant, path, { verification: verified(grant) });
-  const fetcher = vi.fn<typeof fetch>(async () => reply());
+  const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models') ? catalog() : reply());
   const sources = new Sources([new DeclarativeApi('runcrate', { directory: path, fetcher })]);
   const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request, max_tokens: 90000 })
   });
   expect(response.status).toBe(200); expect(response.headers.get('x-grunt-source')).toBe('runcrate');
-  expect(fetcher).toHaveBeenCalledOnce();
-  expect(fetcher.mock.calls[0]![0]).toBe(`${grant.base_url}/v1/chat/completions`);
-  expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body))).toMatchObject({ model: RUNCRATE_DEEPSEEK, max_tokens: 90000,
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher.mock.calls[1]![0]).toBe(`${grant.base_url}/v1/chat/completions`);
+  expect(JSON.parse(String(fetcher.mock.calls[1]![1]?.body))).toMatchObject({ model: RUNCRATE_DEEPSEEK, max_tokens: 90000,
     stream: true, stream_options: { include_usage: true } });
   await sources.close();
 });
@@ -64,21 +65,21 @@ it('refuses a raw grant until free access and disabled key top-ups were verified
 
 it('gates existing grants and rechecks revoked data-sharing consent on every request', async () => {
   const path = await directory(false); await writeRuncrateGrant(grant, path, { verification: verified(grant) });
-  const fetcher = vi.fn<typeof fetch>(async () => reply()), source = new DeclarativeApi('runcrate', { directory: path, fetcher });
+  const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models') ? catalog() : reply()), source = new DeclarativeApi('runcrate', { directory: path, fetcher });
   expect(await source.available()).toBe(false);
   await expect(source.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
   expect(fetcher).not.toHaveBeenCalled();
   await recordDataSharingConsent(path, ['runcrate']); await source.complete(request, AbortSignal.timeout(1000));
   await rm(join(path, 'data-sharing-consent.json'));
   await expect(source.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).toHaveBeenCalledOnce();
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
 it.each(['deepseek-v4-flash', 'deepseek-v3.2', null])('rejects a different or unidentified returned model: %s', async model => {
   const path = await directory(); await writeRuncrateGrant(grant, path, { verification: verified(grant) });
-  const fetcher = vi.fn<typeof fetch>(async () => reply(model));
+  const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models') ? catalog() : reply(model));
   await expect(new DeclarativeApi('runcrate', { directory: path, fetcher }).complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
-  expect(fetcher).toHaveBeenCalledOnce();
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
 it('rejects unsafe grant files and HTTPS endpoint substitutions', async () => {
@@ -95,9 +96,9 @@ it('rejects unsafe grant files and HTTPS endpoint substitutions', async () => {
 
 it('propagates quota without retry or a paid model fallback', async () => {
   const path = await directory(); await writeRuncrateGrant(grant, path, { verification: verified(grant) });
-  const fetcher = vi.fn<typeof fetch>(async () => new Response('private upstream message', { status: 429, headers: { 'Retry-After': '12' } }));
+  const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models') ? catalog() : new Response('private upstream message', { status: 429, headers: { 'Retry-After': '12' } }));
   await expect(new DeclarativeApi('runcrate', { directory: path, fetcher }).complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 12, message: 'runcrate returned HTTP 429' });
-  expect(fetcher).toHaveBeenCalledOnce();
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
 it('requires exact-credential billing verification for both direct vault keys and refreshed Squire egress grants', async () => {

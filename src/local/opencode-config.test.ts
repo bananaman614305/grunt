@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { OpenCode } from './opencode.js';
-import { idleEvents } from './fixtures/opencode-events.js';
+import { idleEvents, opencodeCatalog } from './fixtures/opencode-events.js';
 
 let directory: string;
 const workers: OpenCode[] = [];
@@ -31,7 +31,7 @@ const fetcher: typeof fetch = async url => {
   return Response.json({ id: 'config_session', parts: [{ type: 'text', text: 'OK' }] });
 };
 function worker(options: ConstructorParameters<typeof OpenCode>[0] = {}) {
-  const source = new OpenCode({ fetcher, ...options }); workers.push(source); return source;
+  const source = new OpenCode({ fetcher, catalogFetcher: async () => opencodeCatalog(['deepseek-v4.1-flash-free']), ...options }); workers.push(source); return source;
 }
 function complete(source: OpenCode, text = 'Reply OK.') {
   return source.complete({ model: 'opencode', cwd: directory, messages: [{ role: 'user', content: text }], tools: [], stream: false }, AbortSignal.timeout(5000));
@@ -57,9 +57,9 @@ it.each([false, true])('isolates anonymous or inherited config when the private 
     vi.stubEnv('OPENCODE_CONFIG', config);
   }
   expect((await complete(worker({ configFile: join(directory, 'absent.json') }))).text).toBe('OK');
-  const [worker] = await captured();
-  expect(worker.configFile).toBeNull();
-  expect(worker.content.provider.opencode.options.apiKey).toBe(inherited ? 'fixture-inherited' : undefined);
+  const [launch] = await captured();
+  expect(launch.configFile).toBeNull();
+  expect(launch.content.provider.opencode.options.apiKey).toBe(inherited ? 'fixture-inherited' : undefined);
 });
 
 it.each(['symlink', 'public', 'directory'] as const)('rejects unsafe private configuration metadata before CLI startup (%s)', async type => {
@@ -72,7 +72,8 @@ it.each(['symlink', 'public', 'directory'] as const)('rejects unsafe private con
 });
 
 it('retries startup after private configuration permissions are repaired', async () => {
-  const configFile = join(directory, 'private.json'); await writeFile(configFile, '{}', { mode: 0o644 });
+  const configFile = join(directory, 'private.json'); await writeFile(configFile, '{}');
+  await chmod(configFile, 0o644);
   const source = worker({ configFile });
   await expect(complete(source)).rejects.toMatchObject({ code: 'logged_out' });
   await chmod(configFile, 0o600);

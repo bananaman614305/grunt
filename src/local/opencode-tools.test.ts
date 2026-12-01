@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { idleEvents } from './fixtures/opencode-events.js';
+import { idleEvents, opencodeCatalog } from './fixtures/opencode-events.js';
 import { OpenCode } from './opencode.js';
 import { Sources, answeredBy, SourceError } from './source.js';
 import type { ModelRequest } from './source.js';
@@ -57,7 +57,7 @@ function backend(response: (prompt: string) => Response, configFile?: string) {
     prompts.push({ cwd: new Headers(init?.headers).get('x-opencode-directory'), session: url.pathname, text });
     return response(text);
   };
-  return { driver: new OpenCode({ fetcher, configFile }), prompts, sessions };
+  return { driver: new OpenCode({ fetcher, catalogFetcher: async () => opencodeCatalog(['deepseek-v4.1-flash-free']), configFile }), prompts, sessions };
 }
 
 function reply(text: string, finish = 'stop') {

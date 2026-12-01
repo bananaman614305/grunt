@@ -4,6 +4,7 @@ import { readDataSharingConsent } from './data-sharing.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
 import { abortable, createActivityTimeout } from './http-transport.js';
+import { modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { completionEnding, endingOf, messageText, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source-contract.js';
@@ -256,7 +257,7 @@ export class Kilo implements Source {
         return { body, constrained: toolChoice !== undefined };
       };
       wire(''); // Refuse an oversized prompt before any network call.
-      const catalog = await this.verify(signal);
+      let catalog = await this.verify(signal);
       signal.throwIfAborted();
       const models = wantsImage ? catalog.imageModels : catalog.models;
       if (wantsImage && !models.length) {
@@ -267,9 +268,15 @@ export class Kilo implements Source {
       if (grant && grant.token === this.rejectedToken) grant = undefined;
       const anonymousEndpoint = pinned ? `${pinned.declarative.baseUrl}${pinned.declarative.apiPath}` : `${KILO_ORIGIN}/chat/completions`;
       let endpoint = grant ? `${grant.base_url}/api/gateway/chat/completions` : anonymousEndpoint;
-      const agentic = needsFunctionTools(request) ? models.filter(id => !KILO_NOT_FOR_TOOL_WORK.has(id)) : models;
-      const rotation = agentic.length ? agentic : models;
-      const order = this.preferred && rotation.includes(this.preferred) ? [this.preferred, ...rotation.filter(id => id !== this.preferred)] : rotation;
+      const ordered = (current: KiloCatalog) => {
+        const live = wantsImage ? current.imageModels : current.models;
+        const agentic = needsFunctionTools(request) ? live.filter(id => !KILO_NOT_FOR_TOOL_WORK.has(id)) : live;
+        const rotation = agentic.length ? agentic : live;
+        const first = preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE], rotation);
+        return first ? [first, ...rotation.filter(id => id !== first)] : rotation;
+      };
+      let order = ordered(catalog);
+      let refreshed = false;
       let quota: SourceError | undefined, last: SourceError | undefined;
       for (let index = 0; index < order.length; index++) {
         const model = order[index]!;
@@ -282,6 +289,17 @@ export class Kilo implements Source {
           if (grant && error instanceof SourceError && error.code === 'logged_out' && error.diagnostics?.httpStatus === 401
             && !signal.aborted && !hasEmittedStreamText()) {
             this.rejectedToken = grant.token; grant = undefined; endpoint = anonymousEndpoint; index--;
+            continue;
+          }
+          if (modelNotFound(error) && !signal.aborted && !hasEmittedStreamText()) {
+            if (this.cachedModels?.catalog === catalog) this.cachedModels = undefined;
+            if (refreshed) throw error;
+            refreshed = true;
+            catalog = await this.verify(signal);
+            const tried = new Set(order.slice(0, index + 1));
+            order = ordered(catalog).filter(id => !tried.has(id));
+            if (!order.length) throw error;
+            index = -1;
             continue;
           }
           if (error instanceof SourceError && (error.diagnostics?.failureReason === 'completion_model' || error.diagnostics?.failureReason === 'completion_billing')) {

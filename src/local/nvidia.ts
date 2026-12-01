@@ -4,7 +4,9 @@ import { diagnosticFetch, observeAttemptDispatch } from './diagnostic-types.js';
 import { constants } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { MetadataFlights } from './metadata-flight.js';
+import { readBoundedJson } from './http-transport.js';
 import { classifyHttpFailure } from './provider-error.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
@@ -44,17 +46,29 @@ export class Nvidia implements Source {
   readonly inferenceOnly = true;
   readonly id = 'nvidia';
   readonly supportsFunctionTools = true;
+  private catalog: { key: string; expires: number; listed: boolean } | undefined;
+  private metadata = new MetadataFlights();
   private shutdown = new AbortController();
   constructor(private options: { directory?: string; fetcher?: typeof fetch; timeout?: number; loadGrant?: () => Promise<NvidiaGrant> } = {}) {}
   private get fetcher() { return this.options.fetcher ?? fetch; }
   private async grant() { return validateGrant(await (this.options.loadGrant?.() ?? readNvidiaGrant(this.options.directory))); }
-  async available() {
-    try {
-      const grant = await this.grant();
-      const response = await this.fetcher(`${grant.base_url}/v1/models`, { headers: { Authorization: `Bearer ${grant.token}` }, redirect: 'error', signal: AbortSignal.timeout(5000) });
-      await response.body?.cancel();
-      return response.ok;
-    } catch { return false; }
+  private hasModel(grant: NvidiaGrant, caller?: AbortSignal) {
+    const key = createHash('sha256').update(JSON.stringify(grant)).digest('hex');
+    if (this.catalog?.key === key && this.catalog.expires > Date.now()) return Promise.resolve(this.catalog.listed);
+    return this.metadata.run(key, async signal => {
+      const response = await diagnosticFetch(this.fetcher, this.id, 'models')(`${grant.base_url}/v1/models`, {
+        headers: { Authorization: `Bearer ${grant.token}` }, redirect: 'error', signal
+      });
+      if (!response.ok) { await response.body?.cancel(); return false; }
+      const { data } = await readBoundedJson(response, signal, 2 * 1024 * 1024);
+      const listed = Array.isArray(data) && data.some(model => model?.id === NVIDIA_DEEPSEEK);
+      this.catalog = { key, expires: Date.now() + 60000, listed };
+      return listed;
+    }, caller);
+  }
+  async available(caller?: AbortSignal) {
+    try { return await this.hasModel(await this.grant(), caller); }
+    catch { return false; }
   }
   async healthCheck() { return this.available(); }
   async complete(request: ModelRequest, caller: AbortSignal) {
@@ -66,6 +80,7 @@ export class Nvidia implements Source {
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? 120000)]);
     let response: Response;
     try {
+      if (!await this.hasModel(grant, signal)) throw new SourceError('refused', 'NVIDIA no longer lists the vetted free model');
       // This grant is bound to integrate.api.nvidia.com. There is no local
       // aggregator or secondary provider that could answer or spend paid quota.
       observeAttemptDispatch({ model: NVIDIA_DEEPSEEK, account: 'vaulted', maxOutputTokens: request.maxTokens });
@@ -75,12 +90,14 @@ export class Nvidia implements Source {
         body: JSON.stringify({ model: NVIDIA_DEEPSEEK, messages: request.messages, tools: request.tools.length ? request.tools : undefined,
           stream: false, max_tokens: request.maxTokens })
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof SourceError && error.code === 'refused') throw error;
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'NVIDIA request cancelled during shutdown');
       throw new SourceError(signal.aborted ? 'timeout' : 'upstream', 'NVIDIA endpoint is unavailable');
     }
     if (!response.ok) {
+      if (response.status === 404) this.catalog = undefined;
       const retry = quotaRetryAfter(response.headers.get('retry-after'));
       await response.body?.cancel();
       throw classifyHttpFailure({
@@ -103,5 +120,5 @@ export class Nvidia implements Source {
       throw new SourceError('upstream', 'NVIDIA returned an invalid completion');
     }
   }
-  async close() { this.shutdown.abort(); }
+  async close() { this.shutdown.abort(); this.metadata.close(); }
 }

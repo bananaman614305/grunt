@@ -20,13 +20,16 @@ const grant = (): Extract<BeatAPIGrant, { version: 1 }> => ({ version: 1, base_u
 const poolGrant = (): Extract<BeatAPIGrant, { version: 2 }> => ({ ...grant(), version: 2, models: BEATAPI_MODELS });
 const request = () => ({ model: 'beatapi', messages: [{ role: 'user', content: 'hello' }], tools: [], cwd: '/tmp', stream: false, maxTokens: 99999 });
 const usage = (balance = 2, settled = 0, extra = {}) => ({ data: { object: 'usage', credit_balance: balance, credits_settled: settled, ...extra } });
+const modelsReply = () => Response.json({ data: BEATAPI_MODELS.map(id => ({ id })) });
+const withModels = (fetcher: typeof fetch): typeof fetch => (url, init) => String(url).endsWith('/models')
+  ? Promise.resolve(modelsReply()) : fetcher(url, init);
 const completion = (extra = {}) => ({ model: BEATAPI_MODEL, choices: [{ message: { content: 'hello' } }], usage: { prompt_tokens: 210081, completion_tokens: 12 }, ...extra });
 
 it('bounds ordinary denied account checks and rediscovers restored access at the next eligible poll', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   const start = Date.now(), restoredAt = start + 10_000;
   const fetcher = vi.fn(async () => Date.now() < restoredAt ? new Response(null, { status: 403 }) : Response.json(usage()));
-  const beat = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher });
+  const beat = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher: withModels(fetcher) });
   const store = await DiagnosticsStore.open({ directory: join(await realpath(directory), 'diagnostics'), runtimeVersion: '0.10.9' });
   const status = new SourceStatus([beat.id]), admission = new SourceAvailability(status);
   try {
@@ -52,7 +55,7 @@ it('bounds ordinary denied account checks and rediscovers restored access at the
 function fixture(answer: unknown = completion(), balances = [usage(), usage()]) {
   const calls: { url: string; init?: RequestInit }[] = [];
   const fetcher = vi.fn(async (url: unknown, init?: RequestInit) => { calls.push({ url: String(url), ...(init ? { init } : {}) }); return new Response(JSON.stringify(String(url).endsWith('/usage') ? balances.shift() ?? usage() : answer), { status: 200 }); }) as unknown as typeof fetch;
-  const source = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher });
+  const source = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher: withModels(fetcher) });
   return { source, fetcher, calls };
 }
 function rotatingFixture(respond: (model: string) => Response | Promise<Response> = model => Response.json(completion({ model })), timeout = 5000) {
@@ -60,6 +63,7 @@ function rotatingFixture(respond: (model: string) => Response | Promise<Response
   const dispatched: string[] = [];
   const fetcher = vi.fn(async (url: unknown, init?: RequestInit) => {
     if (String(url).endsWith('/usage')) return Response.json(usage());
+    if (String(url).endsWith('/models')) return modelsReply();
     const { model } = JSON.parse(String(init?.body));
     dispatched.push(model);
     return respond(model);
@@ -126,7 +130,7 @@ it('respects a shared GLM quota response without retrying or advancing the model
 });
 it.each(
   [404, 410].flatMap(status => BEATAPI_MODELS.map(model => ({ status, model })))
-)('switches on a later request when $model returned HTTP $status', async ({ status, model }) => {
+)('refreshes the catalog and retries when $model returned HTTP $status', async ({ status, model }) => {
   await writeBeatAPIGrant(poolGrant(), directory);
   const f = rotatingFixture(selectedModel => selectedModel === model
     ? new Response(null, { status }) : Response.json(completion({ model: selectedModel })));
@@ -138,11 +142,8 @@ it.each(
     dispatched.push(otherModel);
     f.advance(60_000);
   }
-  await expect(f.source.complete(request(), signal)).rejects.toMatchObject({ code: 'upstream', diagnostics: { httpStatus: status } });
-  dispatched.push(model);
-  expect(f.dispatched).toEqual(dispatched);
-  await f.source.complete(request(), signal);
-  expect(f.dispatched).toEqual([...dispatched, otherModel]);
+  await expect(f.source.complete(request(), signal)).resolves.toMatchObject({ text: 'hello' });
+  expect(f.dispatched).toEqual([...dispatched, model, otherModel]);
 });
 it('does not advance the model when a legacy receipt receives HTTP 404', async () => {
   await writeBeatAPIGrant(grant(), directory);
@@ -179,7 +180,7 @@ it.each([
 });
 it('availability performs nonbillable checks only and zero balance is supported', async () => {
   const fetcher = vi.fn(async () => new Response(JSON.stringify(usage(0))));
-  const source = new BeatAPI({ directory, loadGrant: async () => ({ ...grant(), baseline_balance: 0, credit_provenance: 'zero' }), fetcher });
+  const source = new BeatAPI({ directory, loadGrant: async () => ({ ...grant(), baseline_balance: 0, credit_provenance: 'zero' }), fetcher: withModels(fetcher) });
   expect(await source.available()).toBe(true); expect(fetcher).toHaveBeenCalledTimes(1); expect(String(fetcher.mock.calls[0]?.[0] ?? '')).not.toContain('completions');
 });
 it.each([{ settled: 1 }, { balance: 3 }, { extra: { lifetime_paid: 10 } }, { extra: { payment_method_present: true } }, { extra: { auto_recharge: true } }])('rejects paid or billed account metadata %j before inference', async ({ balance, settled, extra }) => {
@@ -252,6 +253,7 @@ it('accepts direct verified HTTPS origin api.beatapi.io without copying the raw 
     expect(String(url).startsWith(BEATAPI_ORIGIN)).toBe(true);
     expect(String(url)).not.toContain('trusty-squire-api.fly.dev');
     expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer synthetic-direct-beatapi-key');
+    if (String(url).endsWith('/models')) return modelsReply();
     return Response.json(String(url).endsWith('/usage') ? usage() : completion());
   });
   const source = new BeatAPI({ directory, fetcher });
@@ -260,6 +262,7 @@ it('accepts direct verified HTTPS origin api.beatapi.io without copying the raw 
     expect(reply.text).toBe('hello');
     expect(calls).toEqual([
       `${BEATAPI_ORIGIN}/v1/usage`,
+      `${BEATAPI_ORIGIN}/v1/models`,
       `${BEATAPI_ORIGIN}/v1/chat/completions`,
       `${BEATAPI_ORIGIN}/v1/usage`
     ]);
@@ -283,7 +286,7 @@ it('sanitizes cancellation reasons and times out a stalled inference fetch', asy
 });
 it('rejects expired account verification before inference', async () => {
   const fetcher = vi.fn(async () => new Response(JSON.stringify(usage())));
-  const source = new BeatAPI({ directory, fetcher, loadGrant: async () => ({ ...grant(), verified_at: '2020-01-01T00:00:00.000Z' }) });
+  const source = new BeatAPI({ directory, fetcher: withModels(fetcher), loadGrant: async () => ({ ...grant(), verified_at: '2020-01-01T00:00:00.000Z' }) });
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'logged_out' }); expect(fetcher).not.toHaveBeenCalled();
 });
 

@@ -7,6 +7,10 @@ import { executable } from './multiplexer.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { compileToolSchemas } from './tool-schema.js';
 import { denyOpenCodeTools, startOpenCodeInference } from './opencode-inference.js';
+import { MetadataFlights } from './metadata-flight.js';
+import { ModelNotFound, preferredLiveModel } from './model-catalog.js';
+import { readOpenCodeCatalog } from './opencode-catalog.js';
+import type { OpenCodeCatalog } from './opencode-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { lengthLimited, needsFunctionTools, preventReplay, replayTimeout, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
@@ -14,8 +18,9 @@ import type { ModelRequest, Source } from './source-contract.js';
 export const DEFAULT_OPENCODE_MODELS = ['deepseek-v4.1-flash-free', 'big-pickle'] as const;
 const REQUEST_TIMEOUT_MS = 180000;
 const allowedParts = new Set(['text', 'reasoning', 'step-start', 'step-finish']);
-class UnavailableModel extends SourceError {
-  constructor() { super('upstream', 'OpenCode free model is unavailable'); }
+function missingModel(error: { name?: string; data?: { statusCode?: number; code?: string } } | undefined) {
+  return error?.data?.statusCode === 404 || error?.data?.code === 'model_not_found'
+    || error?.name === 'ModelNotFoundError' || error?.name === 'ProviderModelNotFoundError';
 }
 
 interface TokenCounts { total?: number; input?: number; output?: number; reasoning?: number; cache?: { read?: number; write?: number } }
@@ -68,10 +73,13 @@ export class OpenCode implements Source {
   readonly id = 'opencode';
   readonly supportsFunctionTools = true;
   readonly jsonToolBridge = true;
+  readonly availabilityTimeoutMs = 15000;
+  private catalog: OpenCodeCatalog | undefined;
+  private catalogReads = new MetadataFlights(15000);
   private quotaUntil = 0;
   private pending = new Set<Promise<unknown>>();
   private shutdown = new AbortController();
-  constructor(private options: { url?: string; fetcher?: typeof fetch; model?: string | (() => string); models?: readonly string[] | (() => readonly string[]); timeout?: number; configFile?: string } = {}) {
+  constructor(private options: { url?: string; fetcher?: typeof fetch; catalogFetcher?: typeof fetch; model?: string | (() => string); models?: readonly string[] | (() => readonly string[]); timeout?: number; configFile?: string } = {}) {
     if (options.url) {
       const url = new URL(options.url);
       if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname) || url.username || url.password || url.search || url.hash) {
@@ -80,7 +88,23 @@ export class OpenCode implements Source {
     }
   }
   private get fetcher() { return diagnosticFetch(this.options.fetcher ?? fetch, 'opencode', 'local.opencode'); }
-  async available() { if (this.options.url) return true; try { await executable('opencode'); return true; } catch { return false; } }
+  private async liveModels(signal?: AbortSignal, stale?: OpenCodeCatalog) {
+    if (stale && this.catalog === stale) this.catalog = undefined;
+    if (this.catalog) return this.catalog;
+    return this.catalogReads.run('models', async shared => {
+      const catalog = await readOpenCodeCatalog(shared, this.options.catalogFetcher);
+      shared.throwIfAborted();
+      this.catalog = catalog;
+      return catalog;
+    }, signal);
+  }
+  async available(signal?: AbortSignal) {
+    if (this.options.url && !this.options.catalogFetcher) return true;
+    try {
+      if (!this.options.url) await executable('opencode');
+      return Object.keys((await this.liveModels(signal)).models).length > 0;
+    } catch { return false; }
+  }
   async healthCheck(caller?: AbortSignal) {
     try {
       const deadline = AbortSignal.timeout(30000);
@@ -105,12 +129,8 @@ export class OpenCode implements Source {
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? REQUEST_TIMEOUT_MS)]);
     signal.throwIfAborted();
     if (Date.now() < this.quotaUntil) throw new SourceError('quota', 'OpenCode free usage limit reached', Math.ceil((this.quotaUntil - Date.now()) / 1000));
-    const scalar = typeof this.options.model === 'function' ? this.options.model() : this.options.model;
-    const configured = typeof this.options.models === 'function' ? this.options.models() : this.options.models;
-    const model = scalar ?? (configured ?? DEFAULT_OPENCODE_MODELS)[0];
-    if (!model) throw new SourceError('upstream', 'OpenCode model pool is empty or invalid');
     const bridge = callerToolBridge(request);
-    const task = this.completeModel(request, caller, model, signal, bridge);
+    const task = this.completeOnce(request, caller, signal, bridge);
     this.pending.add(task);
     try { return await task; }
     catch (error) {
@@ -121,7 +141,29 @@ export class OpenCode implements Source {
     }
     finally { this.pending.delete(task); }
   }
-  private async completeModel(request: ModelRequest, caller: AbortSignal, modelID: string, signal: AbortSignal, bridge?: JsonToolBridge) {
+  private async completeOnce(request: ModelRequest, caller: AbortSignal, signal: AbortSignal, bridge?: JsonToolBridge) {
+    const scalar = typeof this.options.model === 'function' ? this.options.model() : this.options.model;
+    const configured = typeof this.options.models === 'function' ? this.options.models() : this.options.models;
+    const preferred = scalar === undefined ? configured ?? DEFAULT_OPENCODE_MODELS : [scalar];
+    // Adapter tests can supply a loopback worker without an OpenCode installation.
+    if (this.options.url && !this.options.catalogFetcher) {
+      const model = preferred[0];
+      if (!model) throw new SourceError('upstream', 'OpenCode model pool is empty');
+      return this.completeModel(request, caller, model, signal, bridge);
+    }
+    const catalog = await this.liveModels(signal);
+    const model = preferredLiveModel(this.id, preferred, Object.keys(catalog.models));
+    if (!model) throw new SourceError('upstream', 'OpenCode currently offers no free models');
+    try { return await this.completeModel(request, caller, model, signal, bridge, catalog); }
+    catch (error) {
+      if (!(error instanceof ModelNotFound) || signal.aborted) throw error;
+      const refreshed = await this.liveModels(signal, catalog);
+      const replacement = preferredLiveModel(this.id, preferred, Object.keys(refreshed.models).filter(id => id !== model));
+      if (!replacement) throw error;
+      return this.completeModel(request, caller, replacement, signal, bridge, refreshed);
+    }
+  }
+  private async completeModel(request: ModelRequest, caller: AbortSignal, modelID: string, signal: AbortSignal, bridge?: JsonToolBridge, catalog?: OpenCodeCatalog) {
     const expected = request.expectedFunctionCall;
     const choice = !expected ? '' : expected.name
       ? `Return a calls envelope. Every call must be to ${JSON.stringify(expected.name)}.\n`
@@ -135,9 +177,6 @@ export class OpenCode implements Source {
     let watching: Promise<never> | undefined;
     let dispatched = false;
     const headers = new Headers({ 'Content-Type': 'application/json' });
-    if (process.env.OPENCODE_SERVER_PASSWORD) {
-      headers.set('Authorization', 'Basic ' + Buffer.from(`${process.env.OPENCODE_SERVER_USERNAME ?? 'opencode'}:${process.env.OPENCODE_SERVER_PASSWORD}`).toString('base64'));
-    }
     const check = (res: Response) => {
       if (res.ok) return;
       const retry = quotaRetryAfter(res.headers.get('Retry-After'));
@@ -152,8 +191,12 @@ export class OpenCode implements Source {
     try {
       if (this.options.url) base = this.options.url.replace(/\/$/, '');
       else {
-        worker = await startOpenCodeInference(await this.configFile(), request.maxTokens, signal);
+        worker = await startOpenCodeInference(await this.configFile(), request.maxTokens, signal, modelID, catalog);
         headers.set('x-opencode-directory', worker.cwd);
+        headers.set('Authorization', 'Basic ' + Buffer.from(`opencode:${worker.password}`).toString('base64'));
+        // OpenCode can reuse port 4096 across worker generations. Never pool
+        // sockets that were opened against a different, terminated worker.
+        headers.set('Connection', 'close');
         base = worker.base;
       }
       signal.throwIfAborted();
@@ -178,7 +221,7 @@ export class OpenCode implements Source {
       const text = parts.filter(p => p.type === 'text' && typeof p.text === 'string').map(p => p.text).join('\n');
       const error = reply.info?.error;
       if (error) {
-        if (error.data?.statusCode === 404 || error.data?.code === 'model_not_found' || ['ModelNotFoundError', 'ProviderModelNotFoundError'].includes(error.name)) throw new UnavailableModel();
+        if (missingModel(error)) throw new ModelNotFound('OpenCode');
         const upstream = worker?.failure();
         if (upstream) throw upstream;
         if (error.name === 'ProviderAuthError' || error.data?.statusCode === 401) throw new SourceError('logged_out', 'OpenCode free model requires sign-in');
@@ -211,8 +254,9 @@ export class OpenCode implements Source {
         if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'OpenCode request cancelled during shutdown');
         throw replayTimeout('OpenCode request timed out', !dispatched);
       }
-      if (error instanceof UnavailableModel || error instanceof SourceError && error.replay === 'unsafe') throw error;
+      if (error instanceof ModelNotFound || error instanceof SourceError && error.replay === 'unsafe') throw error;
       const upstream = worker?.failure();
+      if (upstream?.diagnostics?.httpStatus === 404) throw new ModelNotFound('OpenCode');
       if (upstream) throw upstream;
       if (error instanceof SourceError) throw error;
       throw new SourceError('upstream', 'OpenCode inference request failed');
@@ -252,6 +296,9 @@ async function watchEvents(reader: ReadableStreamDefaultReader<Uint8Array>, sess
           throw new SourceError('quota', 'OpenCode free usage limit reached', retry);
         }
         throw new SourceError('upstream', 'OpenCode upstream failed before retry');
+      }
+      if (event.type === 'session.error' && event.properties?.sessionID === session && missingModel(event.properties.error)) {
+        throw new ModelNotFound('OpenCode');
       }
       if (event.type === 'permission.asked' && event.properties?.sessionID === session) throw nativeAction();
     }

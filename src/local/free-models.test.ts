@@ -1,5 +1,5 @@
 import { idleEvents } from './fixtures/opencode-events.js';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -22,14 +22,15 @@ beforeEach(async () => {
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); await rm(stateDir, { recursive: true, force: true }); });
 const request = { model: 'opencode', cwd: '/tmp', stream: false, tools: [], messages: [{ role: 'user', content: 'hello' }] };
 
-it('types the exact latest OpenCode fixture message and reuses the session for follow-ups', async () => {
+it('passes the OpenCode fixture conversation and finish reason through Grunt HTTP', async () => {
   const fixture = JSON.parse(await readFile(new URL('./fixtures/opencode.json', import.meta.url), 'utf8'));
   const calls: { path: string; body: unknown }[] = [];
+  let sessions = 0;
   const fetcher: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname;
     if (path === '/event') return idleEvents();
     calls.push({ path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
-    return Response.json(path === '/session' ? { id: 'session_one' } : { info: { role: 'assistant', finish: 'length' }, parts: [{ type: 'text', text: 'bridge works 42' }] });
+    return Response.json(path === '/session' ? { id: `session_${++sessions}` } : { info: { role: 'assistant', finish: 'length' }, parts: [{ type: 'text', text: 'bridge works 42' }] });
   };
   const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher, model: 'big-pickle' });
   const app = createLocalApp(new Sources([driver]));
@@ -37,13 +38,12 @@ it('types the exact latest OpenCode fixture message and reuses the session for f
   expect((await (await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fixture) })).json()).choices[0]).toMatchObject({ finish_reason: 'length', message: { content: 'bridge works 42' } });
   fixture.messages.push({ role: 'assistant', content: 'bridge works 42' }, { role: 'user', content: '  Repeat it.\n' });
   await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fixture) });
-  expect(calls.filter(c => c.path === '/session')).toHaveLength(1);
+  expect(calls.filter(c => c.path === '/session')).toHaveLength(2);
   const prompts = calls.filter(c => c.path.endsWith('/message'));
-  expect(prompts.map(p => p.path)).toEqual(['/session/session_one/message', '/session/session_one/message']);
-  expect(prompts.map(p => p.body)).toEqual([
-    { model: { providerID: 'opencode', modelID: 'big-pickle' }, parts: [{ type: 'text', text: fixture.messages[1].content }] },
-    { model: { providerID: 'opencode', modelID: 'big-pickle' }, parts: [{ type: 'text', text: '  Repeat it.\n' }] }
-  ]);
+  expect(prompts.map(p => p.path)).toEqual(['/session/session_1/message', '/session/session_2/message']);
+  expect(prompts[0].body).toMatchObject({ agent: 'grunt', model: { providerID: 'opencode', modelID: 'big-pickle' },
+    parts: [{ type: 'text', text: expect.stringContaining(JSON.stringify(fixture.messages[1].content)) }] });
+  expect(prompts[1].body).toMatchObject({ parts: [{ text: expect.stringContaining(JSON.stringify('  Repeat it.\n')) }] });
   await driver.close();
 });
 
@@ -144,27 +144,6 @@ it('preserves refusal details from rejected setup runs', async () => {
   vi.mocked(squire.runs.start).mockResolvedValue({ decision: 'reject', reason: 'Free API access is unavailable in this region.', run: { id: 'groq', state: 'rejected' } });
   await expect(setupProviders(squire, { addGrant: vi.fn() }, { providers: ['groq'], notify: vi.fn() })).rejects.toThrow('Free API access is unavailable in this region.');
 });
-
-it.each(['allow', { edit: 'ask', external_directory: { '*': 'allow' } }])('preserves inline permissions %j while denying outside access and closing the probe', async permission => {
-  const pidFile = join(stateDir, 'probe.pid');
-  const configFile = join(stateDir, 'spawn-config.json');
-  vi.stubEnv('OPENCODE_CONFIG_CONTENT', JSON.stringify({ model: 'synthetic/model', permission }));
-  await writeFile(join(stateDir, 'opencode'), '#!' + process.execPath + '\n' +
-    `require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); require('node:fs').writeFileSync(${JSON.stringify(configFile)}, process.env.OPENCODE_CONFIG_CONTENT); process.on('SIGTERM', () => {}); console.log('http://127.0.0.1:19778'); setInterval(() => {}, 1000);\n`, { mode: 0o700 });
-  vi.stubEnv('PATH', stateDir + ':' + process.env.PATH);
-  const source = new OpenCode({ fetcher: async url => String(url).endsWith('/event') ? idleEvents() : Response.json(String(url).includes('/message') ? { parts: [{ type: 'text', text: 'ready' }] } : { id: 'probe' }) });
-  let pid: number | undefined;
-  try {
-    await source.complete(request, AbortSignal.timeout(5000));
-    pid = Number(await readFile(pidFile, 'utf8'));
-    expect(JSON.parse(await readFile(configFile, 'utf8'))).toEqual({
-      model: 'synthetic/model', permission: { ...(typeof permission === 'string' ? { '*': permission } : { edit: 'ask' }), external_directory: 'deny' }
-    });
-    await source.close();
-    expect(() => process.kill(pid!, 0)).toThrow();
-  } finally { if (pid) { try { process.kill(pid, 'SIGKILL'); } catch { /* Already closed. */ } } }
-});
-
 
 it.each([true, false])('explicit Kilo setup connects once, provisioning only when missing (%s)', async saved => {
   const squire = fakeSquire(), addGrant = vi.fn();

@@ -228,6 +228,7 @@ export class Ifm implements Source {
         headers: { Authorization: `Bearer ${grant.token}`, 'Content-Type': 'application/json' }, body: payload });
       if (!response.ok) {
         await response.body?.cancel();
+        if (response.status === 404) this.verified = undefined;
         // Payment or billing is never acceptable on a free-only route.
         if (response.status === 402) throw new SourceError('refused', 'IFM reported a payment or billing requirement; grunt will not continue', undefined, undefined, { httpStatus: 402, transport: 'http', endpointLabel: 'chat.completions' });
         // A 429 with no usable signal (an unpublished per-second or per-minute guard) is a short local back-off, not

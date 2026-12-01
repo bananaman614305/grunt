@@ -19,6 +19,7 @@ import {
 import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
 import { abortable, readBoundedJson } from './http-transport.js';
 import { quotaRetryAfter } from './quota-timing.js';
+import { preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
@@ -187,8 +188,7 @@ export async function verifyBeatAPIAccess(grant: BeatAPIAccess, options: { fetch
     if (error instanceof SourceError) throw error; throw new SourceError('upstream', 'BeatAPI account check failed');
   }
 }
-// True means both free models are usable. False means only DeepSeek is offered.
-export async function verifyBeatAPIModelAccess(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<boolean> {
+async function readBeatAPIModels(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<string[]> {
   const auth = access(grant), signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(5000)]);
   try {
     signal.throwIfAborted();
@@ -197,18 +197,23 @@ export async function verifyBeatAPIModelAccess(grant: BeatAPIAccess, options: { 
     }), signal);
     await status(response);
     const models = (await json(response, signal, 32768)).data;
-    if (Array.isArray(models) && models.length === 1 && obj(models[0]).id === BEATAPI_MODEL) return false;
-    if (!Array.isArray(models) || models.length !== BEATAPI_MODELS.length
-        || !BEATAPI_MODELS.every(id => models.some(model => obj(model).id === id))) {
-      throw new SourceError('refused', 'BeatAPI key must allow only the vetted free models');
-    }
-    return true;
+    if (!Array.isArray(models)) throw new SourceError('upstream', 'BeatAPI model list is unavailable');
+    return models.map(model => obj(model).id).filter((id): id is string => typeof id === 'string');
   } catch (error) {
     if (options.signal?.aborted) throw new SourceError('cancelled', 'BeatAPI model access check cancelled');
     if (signal.aborted) throw new SourceError('timeout', 'BeatAPI model access check timed out');
     if (error instanceof SourceError) throw error;
     throw new SourceError('upstream', 'BeatAPI model access check failed');
   }
+}
+// True means both vetted models are offered. False means only DeepSeek is offered.
+export async function verifyBeatAPIModelAccess(grant: BeatAPIAccess, options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}): Promise<boolean> {
+  const models = await readBeatAPIModels(grant, options);
+  if (models.length === 1 && models[0] === BEATAPI_MODEL) return false;
+  if (models.length !== BEATAPI_MODELS.length || !BEATAPI_MODELS.every(id => models.includes(id))) {
+    throw new SourceError('refused', 'BeatAPI key must allow only the vetted free models');
+  }
+  return true;
 }
 function tools(request: ModelRequest) {
   try {
@@ -224,6 +229,7 @@ export class BeatAPI implements Source {
   private shutdown = new AbortController(); private pending = new Set<Promise<unknown>>(); private next = 0; private busy = false;
   private metadata = new MetadataFlights();
   private nextModel: 0 | 1 = 0;
+  private catalog: { key: string; at: number; models: string[] } | undefined;
   constructor(private options: { directory?: string; fetcher?: typeof fetch; timeout?: number; loadGrant?: () => Promise<BeatAPIGrant>; now?: () => number } = {}) {}
   private now() { return (this.options.now ?? Date.now)(); }
   private grant() { return (this.options.loadGrant?.() ?? readBeatAPIGrant(this.options.directory)).then(validate); }
@@ -244,6 +250,15 @@ export class BeatAPI implements Source {
       finally { await Promise.allSettled([...pending]); }
     }, signal);
   }
+  private liveModels(grant: BeatAPIGrant, signal: AbortSignal) {
+    const key = credentialFingerprint({ base_url: grant.base_url, token: grant.token });
+    if (this.catalog?.key === key && this.now() - this.catalog.at < 60000) return Promise.resolve(this.catalog.models);
+    return this.metadata.run(`models:${key}`, async shared => {
+      const models = await readBeatAPIModels(grant, { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), signal: shared });
+      this.catalog = { key, at: this.now(), models };
+      return models;
+    }, signal);
+  }
   async available(caller?: AbortSignal) {
     return this.track((async () => { try {
       const signal = caller ? AbortSignal.any([caller, this.shutdown.signal]) : this.shutdown.signal;
@@ -252,6 +267,8 @@ export class BeatAPI implements Source {
       const grant = await this.grant(), usage = await this.preflightUsage(grant, signal);
       signal.throwIfAborted();
       if (usage.credit_balance !== grant.baseline_balance) return false;
+      const vetted: readonly string[] = grant.version === 2 ? grant.models : [BEATAPI_MODEL];
+      if (!(await this.liveModels(grant, signal)).some(model => vetted.includes(model))) return false;
       try { observeAccountAvailable(this.id); } catch { /* Observation cannot change account eligibility. */ }
       return true;
     } catch (error) { observeAvailabilityFailure(error); return false; } })());
@@ -269,17 +286,32 @@ export class BeatAPI implements Source {
       const { validators, messages } = tools(request); if (!await this.approved()) throw new SourceError('refused', 'BeatAPI data sharing is not approved; rerun usegrunt setup');
       const grant = await this.grant(), guards = { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), signal };
       const before = await this.preflightUsage(grant, signal); if (before.credit_balance !== grant.baseline_balance) throw new SourceError('refused', 'BeatAPI account balance changed; rerun usegrunt setup');
-      const model = grant.version === 2 ? grant.models[this.nextModel] : BEATAPI_MODEL;
-      signal.throwIfAborted();
-      awaitingInferenceResponse = true;
-      observeAttemptDispatch({ model: model, account: 'vaulted', maxOutputTokens: request.maxTokens });
-      const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, 'beatapi', 'chat.completions')(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` }, body: JSON.stringify({ model, messages,
-          ...(request.tools.length ? { tools: request.tools } : {}), stream: false, max_tokens: request.maxTokens }) }), signal);
-      awaitingInferenceResponse = false;
-      if (response.ok || response.status >= 500) this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
-      if (grant.version === 2 && (response.status === 404 || response.status === 410)) {
-        this.nextModel = model === BEATAPI_MODEL ? 1 : 0;
+      const candidates: string[] = grant.version === 2 ? [...grant.models] : [BEATAPI_MODEL];
+      if (this.nextModel === 1 && candidates.length === 2) candidates.reverse();
+      const resolveModel = async (rejected?: string) => preferredLiveModel(this.id, candidates,
+        (await this.liveModels(grant, signal)).filter(id => id !== rejected && candidates.includes(id)));
+      let model = await resolveModel();
+      if (!model) throw new SourceError('refused', 'BeatAPI currently offers no vetted free model');
+      const dispatch = async (selected: string) => {
+        signal.throwIfAborted();
+        awaitingInferenceResponse = true;
+        observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: request.maxTokens });
+        const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` }, body: JSON.stringify({ model: selected, messages,
+            ...(request.tools.length ? { tools: request.tools } : {}), stream: false, max_tokens: request.maxTokens }) }), signal);
+        awaitingInferenceResponse = false;
+        if (response.ok || response.status >= 500) this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
+        return response;
+      };
+      let response = await dispatch(model);
+      if (response.status === 404 || response.status === 410) {
+        this.catalog = undefined;
+        const original = await status(response).catch((error: unknown) => error);
+        const replacement = await resolveModel(model);
+        if (!replacement) throw original;
+        model = replacement;
+        response = await dispatch(model);
+        if (response.status === 404 || response.status === 410) this.catalog = undefined;
       }
       await status(response);
       // This read must be fresh and separate from overlapping availability checks:

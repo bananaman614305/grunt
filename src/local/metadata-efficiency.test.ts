@@ -26,7 +26,7 @@ const darusGrant = () => ({ base_url: `https://${DARUS_HOST}`, token: 'synthetic
 const request = (model: string) => ({ model, messages: [{ role: 'user', content: 'Synthetic fixture' }], tools: [], cwd: directory, stream: false });
 function reply(url: string, balance = 2) {
   if (url.endsWith('/usage')) return Response.json({ data: { object: 'usage', credit_balance: balance, credits_settled: 0 } });
-  if (url.endsWith('/models')) return Response.json({ data: [{ id: DARUS_MODEL, free: true, owned_by: 'Darus Gateway' }] });
+  if (url.endsWith('/models')) return Response.json({ data: [{ id: url.includes(DARUS_HOST) ? DARUS_MODEL : BEATAPI_MODEL, free: true, owned_by: 'Darus Gateway' }] });
   if (url.endsWith('/tpd')) return Response.json({ status: { eligible: true, protectBalance: true, day: new Date().toISOString().slice(0, 10),
     allowance: 10000000, used: 0, remaining: 10000000, balance: 0, multiplier: 1, tier: { key: 'FREE', tpd: 10000000, minBalance: 0 } } });
   const model = url.includes(DARUS_HOST) ? DARUS_MODEL : BEATAPI_MODEL;
@@ -49,9 +49,9 @@ it.each(['beatapi', 'darus'] as const)('coalesces only overlapping %s access che
   const work = Array.from({ length: 8 }, () => f.source.available());
   await vi.waitFor(() => expect(f.fetcher).toHaveBeenCalledTimes(1));
   held.release(); expect(await Promise.all(work)).toEqual(Array(8).fill(true));
-  expect(f.fetcher).toHaveBeenCalledTimes(kind === 'beatapi' ? 1 : 2);
+  expect(f.fetcher).toHaveBeenCalledTimes(2);
   expect(await f.source.available()).toBe(true);
-  expect(f.fetcher).toHaveBeenCalledTimes(kind === 'beatapi' ? 2 : 4);
+  expect(f.fetcher).toHaveBeenCalledTimes(kind === 'beatapi' ? 3 : 4);
   await f.source.close();
 });
 
@@ -62,7 +62,7 @@ it.each(['beatapi', 'darus'] as const)('does not let one cancelled %s waiter can
   await vi.waitFor(() => expect(f.fetcher).toHaveBeenCalledTimes(1)); caller.abort();
   expect(await first).toBe(false); expect(underlying?.aborted).toBe(false);
   held.release(); expect(await second).toBe(true);
-  expect(f.fetcher).toHaveBeenCalledTimes(kind === 'beatapi' ? 1 : 2);
+  expect(f.fetcher).toHaveBeenCalledTimes(2);
   await f.source.close();
 });
 
@@ -84,7 +84,7 @@ it.each(['beatapi', 'darus'] as const)('does not cache malformed %s evidence', a
   const f = fixture(kind, async url => malformed ? new Response('invalid-json') : reply(url));
   expect(await f.source.available()).toBe(false); malformed = false;
   expect(await f.source.available()).toBe(true);
-  expect(f.fetcher).toHaveBeenCalledTimes(kind === 'beatapi' ? 2 : 3);
+  expect(f.fetcher).toHaveBeenCalledTimes(3);
   await f.source.close();
 });
 
@@ -96,7 +96,7 @@ it.each(['beatapi', 'darus'] as const)('separates overlapping %s checks after cr
   const first = source.available(); await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1)); token = 'second-key';
   const second = source.available(); await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
   held.release(); expect(await Promise.all([first, second])).toEqual([true, true]);
-  expect(fetcher).toHaveBeenCalledTimes(kind === 'beatapi' ? 2 : 4); await source.close();
+  expect(fetcher).toHaveBeenCalledTimes(4); await source.close();
 });
 
 it('shares BeatAPI availability with dispatch preflight but freshly checks the balance after inference', async () => {
@@ -111,7 +111,7 @@ it('shares BeatAPI availability with dispatch preflight but freshly checks the b
   // Both callers must join before resolving the shared metadata read.
   await new Promise(resolve => setTimeout(resolve, 20)); held.release();
   expect(await available).toBe(true); await rejected;
-  expect(f.fetcher.mock.calls.map(([url]) => String(url).split('/').at(-1))).toEqual(['usage', 'completions', 'usage']);
+  expect(f.fetcher.mock.calls.map(([url]) => String(url).split('/').at(-1))).toEqual(['usage', 'models', 'completions', 'usage']);
   await f.source.close();
 });
 
@@ -143,7 +143,7 @@ it.each(['beatapi', 'darus'] as const)('keeps an aborted uncooperative %s transp
   expect(await f.source.available()).toBe(false); expect(f.fetcher).toHaveBeenCalledTimes(1);
   block = false; held.release(); await new Promise(resolve => setImmediate(resolve));
   expect(await f.source.available()).toBe(true);
-  expect(f.fetcher).toHaveBeenCalledTimes(kind === 'beatapi' ? 2 : 3); await f.source.close();
+  expect(f.fetcher).toHaveBeenCalledTimes(3); await f.source.close();
 });
 
 it.each(['beatapi', 'darus'] as const)('cancels %s shared metadata on shutdown and prevents subsequent reads', async kind => {
@@ -159,8 +159,8 @@ it.each(['beatapi', 'darus'] as const)('cancels %s shared metadata on shutdown a
 
 it.each(['beatapi', 'darus'] as const)('verifies offline %s benchmark outcomes and fresh evidence', async kind => {
   const available = await measureCurrentMetadata( kind, 4);
-  expect(available).toMatchObject({ verifiedResults: 4, metadataRequests: kind === 'beatapi' ? 1 : 2, completionRequests: 0, laterCheckFresh: true });
+  expect(available).toMatchObject({ verifiedResults: 4, metadataRequests: 2, completionRequests: 0, laterCheckFresh: true });
   const dispatch = await measureCurrentMetadata( kind, 4, true);
-  expect(dispatch).toMatchObject({ verifiedResults: 5, metadataRequests: 2, completionRequests: 1 });
+  expect(dispatch).toMatchObject({ verifiedResults: 5, metadataRequests: kind === 'beatapi' ? 3 : 2, completionRequests: 1 });
   expect(dispatch.elapsedMs).toBeGreaterThan(0);
 });

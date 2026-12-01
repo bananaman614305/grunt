@@ -1,11 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'jsonc-parser';
 import { ManagedOpenCodeProcess } from './managed-opencode-process.js';
 import { executable } from './multiplexer.js';
 import { replayTimeout, SourceError } from './source-contract.js';
+import type { OpenCodeCatalog } from './opencode-catalog.js';
 import { oneOpenCodeCall } from './opencode-upstream.js';
 
 export const denyOpenCodeTools = [{ permission: '*', pattern: '*', action: 'deny' }];
@@ -26,7 +28,7 @@ function zenOptions(content: string) {
   };
 }
 
-export async function startOpenCodeInference(configFile: string | undefined, maxTokens: number | undefined, signal: AbortSignal) {
+export async function startOpenCodeInference(configFile: string | undefined, maxTokens: number | undefined, signal: AbortSignal, modelID: string, catalog: OpenCodeCatalog | undefined) {
   const binary = await executable('opencode');
   const cwd = await mkdtemp(join(await realpath(tmpdir()), 'grunt-opencode-inference-'));
   let upstream: Awaited<ReturnType<typeof oneOpenCodeCall>> | undefined;
@@ -47,6 +49,11 @@ export async function startOpenCodeInference(configFile: string | undefined, max
     const options = Object.assign({}, ...configs.map(zenOptions), zenOptions(process.env.OPENCODE_CONFIG_CONTENT || '{}'));
     upstream = await oneOpenCodeCall(options.baseURL ?? 'https://opencode.ai/zen/v1', signal);
     const auth = parse(process.env.OPENCODE_AUTH_CONTENT || await readOptional(join(dataHome, 'opencode', 'auth.json')))?.opencode;
+    const modelsPath = join(cwd, 'models.json');
+    if (catalog) await writeFile(modelsPath, JSON.stringify({
+      opencode: { ...catalog, models: { [modelID]: catalog.models[modelID] } }
+    }), { mode: 0o600 });
+    const password = randomUUID();
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       XDG_CONFIG_HOME: join(cwd, 'config'), XDG_DATA_HOME: join(cwd, 'data'),
@@ -55,6 +62,9 @@ export async function startOpenCodeInference(configFile: string | undefined, max
       OPENCODE_TEST_MANAGED_CONFIG_DIR: join(cwd, 'config', 'managed'),
       OPENCODE_AUTH_CONTENT: JSON.stringify(auth?.type === 'api' ? { opencode: auth } : {}),
       OPENCODE_DB: ':memory:',
+      OPENCODE_SERVER_USERNAME: 'opencode', OPENCODE_SERVER_PASSWORD: password,
+      OPENCODE_DISABLE_MODELS_FETCH: '1',
+      ...(catalog ? { OPENCODE_MODELS_PATH: modelsPath } : {}),
       OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_CLAUDE_CODE: '1',
       OPENCODE_DISABLE_DEFAULT_PLUGINS: '1', OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
       OPENCODE_DISABLE_AUTOCOMPACT: '1',
@@ -89,7 +99,7 @@ export async function startOpenCodeInference(configFile: string | undefined, max
       });
       if (ready.aborted) aborted();
     });
-    return { base, cwd, close, failure: upstream.failure };
+    return { base, cwd, close, password, failure: upstream.failure };
   } catch (error) {
     await close();
     throw error;

@@ -19,8 +19,10 @@ const deepSeekEndpoint = 'amazee-ai-5149fc8341b341f3a6ebe026ae44f7c7/token-facto
 const endpoint = { ...offer, tag: deepSeekEndpoint, billing_currency: 'USD', max_prompt_tokens: 917504, supported_parameters: ['tools', 'max_tokens'] };
 let directory: string;
 
-function source(fetcher: typeof fetch, deepSeekFlash = false) {
-  return new Numes({ directory, fetcher, deepSeekFlash, loadGrant: async () => ({ base_url: 'https://api.numes.ai', token: 'test-token' }) });
+function source(fetcher: typeof fetch, deepSeekFlash = false, useCatalogFixture = true) {
+  const withCatalog: typeof fetch = (url, init) => useCatalogFixture && String(url).endsWith('/models')
+    ? Promise.resolve(Response.json({ data: [offer] })) : fetcher(url, init);
+  return new Numes({ directory, fetcher: withCatalog, deepSeekFlash, loadGrant: async () => ({ base_url: 'https://api.numes.ai', token: 'test-token' }) });
 }
 
 function exactEndpoint(details = endpoint, capturedAt = Date.now(), stale = false) {
@@ -58,7 +60,7 @@ it('checks for the exact free tool-capable offer and a zero spending cap', async
     .mockImplementationOnce(async () => Response.json({ data: [offer] }))
     .mockImplementationOnce(async () => Response.json({ data: zeroCap }))
     .mockImplementationOnce(async () => Response.json({ data: [{ ...offer, pricing: { ...offer.pricing, request: '0.001' } }] }));
-  const numes = source(fetcher);
+  const numes = source(fetcher, false, false);
   await expect(numes.available()).resolves.toBe(true);
   await expect(numes.available()).resolves.toBe(false);
 });
@@ -255,7 +257,7 @@ it('shares overlapping account and catalog reads while preserving independent ad
     if (String(url).endsWith('/key')) { accountSignal = init!.signal!; await gate; return Response.json({ data: zeroCap }); }
     return Response.json({ data: [offer] });
   });
-  const numes = source(fetcher), cancelled = new AbortController();
+  const numes = source(fetcher, false, false), cancelled = new AbortController();
   const first = numes.available(cancelled.signal), second = numes.available();
   try {
     await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
@@ -284,6 +286,6 @@ it('keeps failed main catalog admission closed even when optional Flash consent 
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({ data: zeroCap }))
     .mockResolvedValueOnce(new Response(null, { status: 503 }));
-  const numes = source(fetcher); expect(await numes.available()).toBe(false);
+  const numes = source(fetcher, false, false); expect(await numes.available()).toBe(false);
   expect(fetcher).toHaveBeenCalledTimes(2); await numes.close();
 });
