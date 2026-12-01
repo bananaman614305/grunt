@@ -331,6 +331,7 @@ it('rechecks a recently verified provider at its recovery deadline after the qui
 });
 
 it('probes a failed live route at its deadline and reschedules a failed probe', async () => {
+  const jitter = vi.spyOn(Math, 'random').mockReturnValue(0);
   const complete = vi.fn(async () => ({ text: 'healthy' }));
   const sources = new Sources([{ id: 'livekit', available: async () => true, complete }], { registry: () => bundledRegistry });
   const maintenance = createSourceMaintenance(sources, { directory: await directory(), refreshSession: async () => undefined });
@@ -354,7 +355,7 @@ it('probes a failed live route at its deadline and reschedules a failed probe', 
     await vi.advanceTimersByTimeAsync(second - Date.now());
     await until(() => complete.mock.calls.length === 4 && maintenance.snapshot().livekit?.outcome === 'passed');
     expect(sources.status().sources[0]!.retryAt).toBeUndefined();
-  } finally { await sources.close(); }
+  } finally { jitter.mockRestore(); await sources.close(); }
 });
 
 it('recovers a tool hold only after the provider returns the requested probe call', async () => {
