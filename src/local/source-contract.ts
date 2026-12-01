@@ -174,12 +174,58 @@ export function lengthLimited(reason: unknown) {
   return reason === 'length' || reason === 'max_tokens';
 }
 
+export function validCachedInputTokens(value: unknown, inputTokens?: number): number | undefined {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return undefined;
+  if (inputTokens !== undefined && (typeof inputTokens !== 'number' || !Number.isSafeInteger(inputTokens) || inputTokens < 0 || value > inputTokens)) {
+    return undefined;
+  }
+  return value;
+}
+
+// Read measured cache-read input tokens from provider usage aliases without ever summing them.
+// Contradictory, negative, non-integer, or over-total values are omitted as unknown.
+export function extractCachedInputTokens(usage: unknown, inputTokens?: number): number | undefined {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined;
+  const u = usage as Record<string, unknown>;
+  const record = (value: unknown): Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const candidates = [
+    record(u.prompt_tokens_details).cached_tokens,
+    record(u.input_tokens_details).cached_tokens,
+    u.prompt_cache_hit_tokens
+  ].filter(value => value !== undefined && value !== null);
+  if (!candidates.length) return undefined;
+  let resolved: number | undefined;
+  for (const candidate of candidates) {
+    const valid = validCachedInputTokens(candidate, inputTokens);
+    if (valid === undefined) return undefined;
+    if (resolved !== undefined && resolved !== valid) return undefined;
+    resolved = valid;
+  }
+  return resolved;
+}
+
 // An unfinished tool call cannot be executed. Keep visible text and measured usage.
-export function truncatedCompletion(content: unknown, usage?: { prompt_tokens?: unknown; completion_tokens?: unknown }, finish: unknown = 'length', attestation?: Pick<Completion, 'servedModel' | 'free'>): Completion {
+export function truncatedCompletion(
+  content: unknown,
+  usage?: {
+    prompt_tokens?: unknown;
+    completion_tokens?: unknown;
+    prompt_tokens_details?: unknown;
+    input_tokens_details?: unknown;
+    prompt_cache_hit_tokens?: unknown;
+  },
+  finish: unknown = 'length',
+  attestation?: Pick<Completion, 'servedModel' | 'free'>
+): Completion {
   const input = usage?.prompt_tokens, output = usage?.completion_tokens;
+  const inputTokens = typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 ? input : undefined;
+  const outputTokens = typeof output === 'number' && Number.isSafeInteger(output) && output >= 0 ? output : undefined;
+  const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
   return withEnding({ ...attestation, text: typeof content === 'string' ? content : '', finishReason: 'length',
-    ...(typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 ? { inputTokens: input } : {}),
-    ...(typeof output === 'number' && Number.isSafeInteger(output) && output >= 0 ? { outputTokens: output } : {}) }, completionEnding(finish, usage, false));
+    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }) }, completionEnding(finish, usage, false));
 }
 
 // Arguments of a call the client will execute must be one JSON object. Blank arguments are the
@@ -241,7 +287,7 @@ export function completionEnding(finish: unknown, usage: unknown, toolCalls: boo
     ...(typeof reasoning === 'number' && Number.isSafeInteger(reasoning) && reasoning >= 0 ? { reasoningTokens: reasoning } : {}) };
 }
 
-export interface Completion { servedModel?: string; free?: boolean; text: string; calls?: ToolCall[]; finishReason?: 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'function_call'; inputTokens?: number; outputTokens?: number; diagnostics?: SafeDiagnosticMetadata }
+export interface Completion { servedModel?: string; free?: boolean; text: string; calls?: ToolCall[]; finishReason?: 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'function_call'; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; diagnostics?: SafeDiagnosticMetadata }
 
 export function observeRequestInput(request: ModelRequest) {
   const current = currentDiagnosticContext();

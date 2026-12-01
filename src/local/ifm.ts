@@ -11,7 +11,7 @@ import type { FreeApiGrant } from './free-api.js';
 import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter, quotaSeconds } from './quota-timing.js';
-import { completionEnding, endingOf, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
+import { completionEnding, endingOf, extractCachedInputTokens, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
 import { emitStreamText } from './attempt-context.js';
 import type { Completion, Message, ModelRequest, Source, ToolCall } from './source-contract.js';
 
@@ -277,7 +277,9 @@ export class Ifm implements Source {
             if (typeof call.id !== 'string' || call.type !== 'function' || typeof fn.name !== 'string' || typeof fn.arguments !== 'string') throw new Error('Invalid tools');
             return { id: call.id, type: 'function', function: { name: fn.name, arguments: fn.arguments } };
           });
-          reply = withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(calls.length ? { calls } : {}), inputTokens: usage.prompt_tokens as number, outputTokens: usage.completion_tokens as number },
+          const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
+          const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
+          reply = withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
             completionEnding(choice.finish_reason, usage, calls.length > 0));
         }
       }
@@ -293,7 +295,7 @@ export class Ifm implements Source {
       if (!text && !calls.length) throw new Error('Empty answer');
       const answer = { text, ...(calls.length ? { calls } : {}) };
       if (reasoning !== undefined) this.memory.remember(answer, reasoning);
-      const ended = endingOf(reply), final = { ...answer, ...(reply.inputTokens === undefined ? {} : { inputTokens: reply.inputTokens }), ...(reply.outputTokens === undefined ? {} : { outputTokens: reply.outputTokens }) };
+      const ended = endingOf(reply), final = { ...answer, ...(reply.inputTokens === undefined ? {} : { inputTokens: reply.inputTokens }), ...(reply.cachedInputTokens === undefined ? {} : { cachedInputTokens: reply.cachedInputTokens }), ...(reply.outputTokens === undefined ? {} : { outputTokens: reply.outputTokens }) };
       return ended ? withEnding(final, { ...ended, toolCalls: calls.length > 0 }) : final;
     } catch (e) {
       caller.throwIfAborted();

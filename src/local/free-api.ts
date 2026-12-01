@@ -3,7 +3,7 @@ import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 
 import { join } from 'node:path';
-import { completionEnding, endingOf, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
+import { completionEnding, endingOf, extractCachedInputTokens, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
 import { emitStreamText } from './attempt-context.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
@@ -189,11 +189,12 @@ export class FreeApi implements Source {
             ...(reply.calls?.length ? { calls: reply.calls } : {}),
             ...(finishReason ? { finishReason } : {}),
             ...(reply.inputTokens === undefined ? {} : { inputTokens: reply.inputTokens }),
+            ...(reply.cachedInputTokens === undefined ? {} : { cachedInputTokens: reply.cachedInputTokens }),
             ...(reply.outputTokens === undefined ? {} : { outputTokens: reply.outputTokens })
           };
           return ended ? withEnding(result, ended) : result;
         }
-        const body = await response.json() as { model?: unknown; choices?: { finish_reason?: unknown; message?: { content?: unknown; tool_calls?: unknown; refusal?: unknown } }[]; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } };
+        const body = await response.json() as { model?: unknown; choices?: { finish_reason?: unknown; message?: { content?: unknown; tool_calls?: unknown; refusal?: unknown } }[]; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown } };
         signal.throwIfAborted();
         if (this.options.expectedModel !== undefined && body.model !== this.options.expectedModel) {
           throw new SourceError('upstream', `${this.id} returned a different model`);
@@ -210,9 +211,12 @@ export class FreeApi implements Source {
         const calls = message?.tool_calls;
         if (!message || (typeof message.content !== 'string' && !(validCalls(calls) && calls.length)) || (calls !== undefined && !validCalls(calls))) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
         const inputTokens = tokens(body.usage?.prompt_tokens), outputTokens = tokens(body.usage?.completion_tokens);
+        const cachedInputTokens = extractCachedInputTokens(body.usage, inputTokens);
         return withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(validCalls(calls) && calls.length ? { calls } : {}),
           ...(finishReason ? { finishReason } : {}),
-          ...(inputTokens === undefined ? {} : { inputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) },
+          ...(inputTokens === undefined ? {} : { inputTokens }),
+          ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+          ...(outputTokens === undefined ? {} : { outputTokens }) },
         completionEnding(choice?.finish_reason, body.usage, validCalls(calls) && calls.length > 0));
       } catch (error) {
         caller.throwIfAborted();

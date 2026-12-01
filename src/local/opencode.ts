@@ -12,7 +12,7 @@ import { ModelNotFound, preferredLiveModel } from './model-catalog.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import type { OpenCodeCatalog } from './opencode-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { lengthLimited, needsFunctionTools, preventReplay, replayTimeout, withObservedEnding, SourceError } from './source-contract.js';
+import { lengthLimited, needsFunctionTools, preventReplay, replayTimeout, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
 export const DEFAULT_OPENCODE_MODELS = ['deepseek-v4.1-flash-free', 'big-pickle'] as const;
@@ -56,9 +56,10 @@ function replyUsage(parts: readonly ReplyPart[], messageTokens?: TokenCounts) {
     return tokens;
   });
   const inputTokens = sumTokens(measured.map(tokens => sumTokens([tokens?.input, tokens?.cache?.read ?? 0, tokens?.cache?.write ?? 0])));
+  const cachedInputTokens = validCachedInputTokens(sumTokens(measured.map(tokens => tokens?.cache?.read)), inputTokens);
   const outputTokens = sumTokens(measured.map(tokens => sumTokens([tokens?.output, tokens?.reasoning ?? 0])));
   const reasoningTokens = sumTokens(measured.map(tokens => tokens?.reasoning));
-  return { reasoningTokens, usage: { ...(inputTokens === undefined ? {} : { inputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) } };
+  return { reasoningTokens, usage: { ...(inputTokens === undefined ? {} : { inputTokens }), ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) } };
 }
 
 function plainPrompt(request: ModelRequest) {

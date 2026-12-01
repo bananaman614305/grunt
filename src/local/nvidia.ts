@@ -9,7 +9,7 @@ import { MetadataFlights } from './metadata-flight.js';
 import { readBoundedJson } from './http-transport.js';
 import { classifyHttpFailure } from './provider-error.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
+import { extractCachedInputTokens, lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, Source, ToolCall } from './source-contract.js';
 import { readVaultGrant } from './vault.js';
 
@@ -107,12 +107,14 @@ export class Nvidia implements Source {
       });
     }
     try {
-      const result = await response.json() as { choices?: { finish_reason?: unknown; message?: { content?: string | null; tool_calls?: ToolCall[]; refusal?: string } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number } };
+      const result = await response.json() as { choices?: { finish_reason?: unknown; message?: { content?: string | null; tool_calls?: ToolCall[]; refusal?: string } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown } };
       const message = result.choices?.[0]?.message;
       if (message?.refusal) throw new SourceError('refused', 'NVIDIA refused the request');
       if (lengthLimited(result.choices?.[0]?.finish_reason)) return truncatedCompletion(message?.content, result.usage, result.choices?.[0]?.finish_reason);
       if (!message || (typeof message.content !== 'string' && !message.tool_calls?.length)) throw new SourceError('upstream', 'NVIDIA returned an invalid completion');
-      return withObservedEnding({ text: message.content ?? '', ...(message.tool_calls ? { calls: message.tool_calls } : {}), inputTokens: result.usage?.prompt_tokens ?? 0, outputTokens: result.usage?.completion_tokens ?? 0 },
+      const inputTokens = result.usage?.prompt_tokens ?? 0, outputTokens = result.usage?.completion_tokens ?? 0;
+      const cachedInputTokens = extractCachedInputTokens(result.usage, result.usage?.prompt_tokens);
+      return withObservedEnding({ text: message.content ?? '', ...(message.tool_calls ? { calls: message.tool_calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
         result.choices?.[0]?.finish_reason, result.usage, !!message.tool_calls?.length);
     } catch (error) {
       caller.throwIfAborted();

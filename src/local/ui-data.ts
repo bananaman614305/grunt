@@ -24,9 +24,12 @@ export function parseUiWindow(raw: string | undefined): UiWindow {
 
 export interface UiTokenCounts {
   input: number;
+  cachedInput: number;
+  uncachedInput: number;
   output: number;
   reasoning: number;
   unknownInput: number;
+  unknownCachedInput: number;
   unknownOutput: number;
   unknownReasoning: number;
   attempts: number;
@@ -67,9 +70,12 @@ export interface UiRouteView {
 export interface UiTimeBucket {
   hour: number;
   input: number;
+  cachedInput: number;
+  uncachedInput: number;
   output: number;
   reasoning: number;
   attempts: number;
+  unknownCachedInput: number;
 }
 
 export interface UiRequestAttempt {
@@ -82,7 +88,7 @@ export interface UiRequestAttempt {
   httpStatus: number | null;
   errorCode: string | null;
   errorText: string | null;
-  tokens: { input: number | null; output: number | null; reasoning: number | null };
+  tokens: { input: number | null; cachedInput: number | null; uncachedInput: number | null; output: number | null; reasoning: number | null };
 }
 
 export interface UiRequestView {
@@ -100,7 +106,7 @@ export interface UiRequestView {
   responseBytes: number | null;
   queuePosition: number | null;
   errorText: string | null;
-  tokens: { input: number | null; output: number | null; reasoning: number | null };
+  tokens: { input: number | null; cachedInput: number | null; uncachedInput: number | null; output: number | null; reasoning: number | null };
   attempts: UiRequestAttempt[];
 }
 
@@ -134,8 +140,8 @@ function displayName(id: string): string {
 }
 
 const emptyTokens = (): UiTokenCounts => ({
-  input: 0, output: 0, reasoning: 0,
-  unknownInput: 0, unknownOutput: 0, unknownReasoning: 0,
+  input: 0, cachedInput: 0, uncachedInput: 0, output: 0, reasoning: 0,
+  unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 0,
   attempts: 0, succeeded: 0, failed: 0, cancelled: 0
 });
 
@@ -223,7 +229,13 @@ function mapObservedRequest(req: Observation['inFlight'][number], live: boolean)
     responseBytes: req.responseBytes,
     queuePosition: req.queuePosition,
     errorText: req.errorText,
-    tokens: { input: req.tokens.input, output: req.tokens.output, reasoning: req.tokens.reasoning },
+    tokens: {
+      input: req.tokens.input,
+      cachedInput: req.tokens.cachedInput ?? null,
+      uncachedInput: req.tokens.uncachedInput ?? null,
+      output: req.tokens.output,
+      reasoning: req.tokens.reasoning
+    },
     attempts: req.attempts.map(a => ({
       id: a.id,
       provider: a.provider,
@@ -234,7 +246,13 @@ function mapObservedRequest(req: Observation['inFlight'][number], live: boolean)
       httpStatus: a.httpStatus,
       errorCode: a.errorCode,
       errorText: a.errorText,
-      tokens: { input: a.tokens.input, output: a.tokens.output, reasoning: a.tokens.reasoning }
+      tokens: {
+        input: a.tokens.input,
+        cachedInput: a.tokens.cachedInput ?? null,
+        uncachedInput: a.tokens.uncachedInput ?? null,
+        output: a.tokens.output,
+        reasoning: a.tokens.reasoning
+      }
     }))
   };
 }
@@ -315,11 +333,15 @@ export async function collectUiSnapshot(options: {
   const attemptBuckets = metrics?.coverage.available
     ? metrics.buckets.filter(bucket => bucket?.dimensions?.type === 'attempt.finish')
     : [];
-  const metricsNeedSummary = !metrics?.coverage.available || (
-    attemptBuckets.length > 0 && attemptBuckets.every(
-      bucket => typeof bucket.reasoningTokens !== 'number' && typeof bucket.unknownReasoning !== 'number'
-    )
+  const missingHourlyReasoning = attemptBuckets.length > 0 && attemptBuckets.every(
+    bucket => typeof bucket.reasoningTokens !== 'number' && typeof bucket.unknownReasoning !== 'number'
   );
+  const missingHourlyCached = attemptBuckets.length > 0 && attemptBuckets.every(
+    bucket => typeof bucket.cachedInputTokens !== 'number'
+      && typeof bucket.uncachedInputTokens !== 'number'
+      && typeof bucket.unknownCachedInput !== 'number'
+  );
+  const metricsNeedSummary = !metrics?.coverage.available || missingHourlyReasoning || missingHourlyCached;
   const summary = metricsNeedSummary
     ? await (fetchBoundedJson(`${base}/v1/diagnostics/summary?since=${since}`, fetcher, 2 * 1024 * 1024, options.signal) as Promise<DiagnosticSummary>).catch(() => null)
     : null;
@@ -344,6 +366,7 @@ export async function collectUiSnapshot(options: {
   if (metrics?.coverage.available) {
     let sawAttemptBucket = false;
     let hasHourlyReasoning = false;
+    let hasHourlyCached = false;
     for (const bucket of metrics.buckets) {
       if (bucket.dimensions.type === 'request.finish' && bucket.dimensions.outcome !== 'skipped') {
         totals.requests += bucket.count;
@@ -359,6 +382,13 @@ export async function collectUiSnapshot(options: {
         if (typeof bucket.reasoningTokens === 'number' || typeof bucket.unknownReasoning === 'number') {
           hasHourlyReasoning = true;
         }
+        const hasBucketCached = typeof bucket.cachedInputTokens === 'number'
+          || typeof bucket.uncachedInputTokens === 'number'
+          || typeof bucket.unknownCachedInput === 'number';
+        if (hasBucketCached) hasHourlyCached = true;
+        const cachedIn = typeof bucket.cachedInputTokens === 'number' ? bucket.cachedInputTokens : 0;
+        const uncachedIn = typeof bucket.uncachedInputTokens === 'number' ? bucket.uncachedInputTokens : 0;
+        const unkCached = typeof bucket.unknownCachedInput === 'number' ? bucket.unknownCachedInput : bucket.count;
         const rsn = typeof bucket.reasoningTokens === 'number' ? bucket.reasoningTokens : 0;
         const unkRsn = typeof bucket.unknownReasoning === 'number' ? bucket.unknownReasoning : 0;
         const src = bucket.dimensions.source ?? 'unknown';
@@ -370,22 +400,28 @@ export async function collectUiSnapshot(options: {
           else if (bucket.dimensions.outcome === 'cancelled') target.cancelled += bucket.count;
           else target.failed += bucket.count;
           target.input += bucket.inputTokens;
+          target.cachedInput += cachedIn;
+          target.uncachedInput += uncachedIn;
           target.output += bucket.outputTokens;
           target.reasoning += rsn;
           target.unknownInput += bucket.unknownInput;
+          target.unknownCachedInput += unkCached;
           target.unknownOutput += bucket.unknownOutput;
           target.unknownReasoning += unkRsn;
         }
         let h = hourMap.get(bucket.hour);
-        if (!h) { h = { hour: bucket.hour, input: 0, output: 0, reasoning: 0, attempts: 0 }; hourMap.set(bucket.hour, h); }
+        if (!h) { h = { hour: bucket.hour, input: 0, cachedInput: 0, uncachedInput: 0, output: 0, reasoning: 0, attempts: 0, unknownCachedInput: 0 }; hourMap.set(bucket.hour, h); }
         h.input += bucket.inputTokens;
+        h.cachedInput += cachedIn;
+        h.uncachedInput += uncachedIn;
         h.output += bucket.outputTokens;
         h.reasoning += rsn;
         h.attempts += bucket.count;
+        h.unknownCachedInput += unkCached;
       }
     }
     totals.medianLatencyMs = medianFromHistogram(combinedHistogram);
-    // Fallback for older daemons whose hourly metrics buckets do not yet expose reasoning counters.
+    // Fallback for older daemons whose hourly metrics buckets do not yet expose reasoning/cache counters.
     if (sawAttemptBucket && !hasHourlyReasoning && summary) {
       totals.reasoning = summary.attempts.reasoningTokens ?? 0;
       totals.unknownReasoning = summary.attempts.unknownReasoning ?? 0;
@@ -396,7 +432,27 @@ export async function collectUiSnapshot(options: {
         agg.unknownReasoning = p.unknownReasoning ?? 0;
       }
     }
+    const hasSummaryCached = summary !== null && (
+      typeof summary.attempts.cachedInputTokens === 'number'
+      || typeof summary.attempts.uncachedInputTokens === 'number'
+      || typeof summary.attempts.unknownCachedInput === 'number'
+    );
+    if (sawAttemptBucket && !hasHourlyCached && hasSummaryCached) {
+      totals.cachedInput = summary.attempts.cachedInputTokens ?? 0;
+      totals.uncachedInput = summary.attempts.uncachedInputTokens ?? 0;
+      totals.unknownCachedInput = summary.attempts.unknownCachedInput ?? totals.attempts;
+      for (const p of summary.providers) {
+        let agg = routeTokens.get(p.source);
+        if (!agg) { agg = emptyTokens(); routeTokens.set(p.source, agg); }
+        agg.cachedInput = p.cachedInputTokens ?? 0;
+        agg.uncachedInput = p.uncachedInputTokens ?? 0;
+        agg.unknownCachedInput = p.unknownCachedInput ?? agg.attempts;
+      }
+    }
   } else if (summary) {
+    const hasSummaryCached = typeof summary.attempts.cachedInputTokens === 'number'
+      || typeof summary.attempts.uncachedInputTokens === 'number'
+      || typeof summary.attempts.unknownCachedInput === 'number';
     totals.requests = summary.requests.total;
     totals.requestsPassed = summary.requests.succeeded;
     totals.requestsFailed = summary.requests.failed;
@@ -406,21 +462,30 @@ export async function collectUiSnapshot(options: {
     totals.failed = summary.attempts.failed;
     totals.cancelled = summary.attempts.cancelled;
     totals.input = summary.attempts.inputTokens;
+    totals.cachedInput = summary.attempts.cachedInputTokens ?? 0;
+    totals.uncachedInput = summary.attempts.uncachedInputTokens ?? 0;
     totals.output = summary.attempts.outputTokens;
     totals.reasoning = summary.attempts.reasoningTokens ?? 0;
     totals.unknownInput = summary.attempts.unknownInput;
+    totals.unknownCachedInput = hasSummaryCached ? (summary.attempts.unknownCachedInput ?? 0) : summary.attempts.total;
     totals.unknownOutput = summary.attempts.unknownOutput;
     totals.unknownReasoning = summary.attempts.unknownReasoning ?? 0;
     for (const p of summary.providers) {
+      const hasProviderCached = typeof p.cachedInputTokens === 'number'
+        || typeof p.uncachedInputTokens === 'number'
+        || typeof p.unknownCachedInput === 'number';
       routeTokens.set(p.source, {
         attempts: p.total,
         succeeded: p.succeeded,
         failed: p.failed,
         cancelled: p.cancelled,
         input: p.inputTokens,
+        cachedInput: p.cachedInputTokens ?? 0,
+        uncachedInput: p.uncachedInputTokens ?? 0,
         output: p.outputTokens,
         reasoning: p.reasoningTokens ?? 0,
         unknownInput: p.unknownInput,
+        unknownCachedInput: hasProviderCached ? (p.unknownCachedInput ?? 0) : p.total,
         unknownOutput: p.unknownOutput,
         unknownReasoning: p.unknownReasoning ?? 0
       });

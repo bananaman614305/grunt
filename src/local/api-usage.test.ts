@@ -2,10 +2,10 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { serve } from '@hono/node-server';
 import { tmpdir } from 'node:os';
 import { createLocalApp, encode, events } from './api.js';
-import { Sources } from './source.js';
+import { Sources, emitStreamText } from './source.js';
 import type { Completion } from './source.js';
 
-interface ChatUsage { prompt_tokens: number; completion_tokens: number; total_tokens: number }
+interface ChatUsage { prompt_tokens: number; completion_tokens: number; total_tokens: number; prompt_tokens_details?: { cached_tokens: number } }
 interface ChatFrame {
   id: string;
   object: string;
@@ -124,4 +124,138 @@ it('reports the provider cutoff in Messages and Responses terminal events', asyn
   expect(wire).toContain('event: response.incomplete');
   expect(wire).toContain('"incomplete_details":{"reason":"max_output_tokens"}');
   expect(wire).not.toContain('event: response.completed');
+});
+
+async function liveStreamRequest(completion: Completion, body: Record<string, unknown> = {}, endpoint = 'chat/completions') {
+  const complete = vi.fn(async () => {
+    if (completion.text) emitStreamText(completion.text);
+    return completion;
+  });
+  let port = 0;
+  const sources = new Sources([{ id: 'usage-fixture', supportsFunctionTools: true, available: async () => true, complete }]);
+  const app = createLocalApp(sources, { cwd: tmpdir(), get port() { return port; } });
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: app.fetch });
+  servers.push(server);
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  port = (server.address() as { port: number }).port;
+  const response = await fetch(`http://127.0.0.1:${port}/v1/${endpoint}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'usage-fixture', messages: [{ role: 'user', content: 'synthetic usage diagnostic' }], input: 'synthetic usage diagnostic', stream: true, ...body })
+  });
+  expect(response.status).toBe(200);
+  return { response, complete };
+}
+
+it('emits prompt_tokens_details conditionally across buffered Chat JSON, encode/events, and live SSE', async () => {
+  // Measured cached tokens (including 0) appear on buffered Chat JSON, encode/events, and live SSE.
+  for (const cachedInputTokens of [800, 0]) {
+    const reply: Completion = { text: 'hello', inputTokens: 1000, cachedInputTokens, outputTokens: 50 };
+    const buffered = await localRequest(reply, { stream: false });
+    const json = await buffered.response.json() as { usage: ChatUsage };
+    expect(json.usage).toEqual({
+      prompt_tokens: 1000,
+      completion_tokens: 50,
+      total_tokens: 1050,
+      prompt_tokens_details: { cached_tokens: cachedInputTokens }
+    });
+
+    const encoded = encode(reply, 'usage-fixture', 'chat');
+    const encodedFrames = events(encoded, 'chat', { includeUsage: true }).filter(frame => frame.data !== '[DONE]').map(frame => JSON.parse(frame.data) as ChatFrame);
+    expect(encodedFrames.at(-1)?.usage).toEqual({
+      prompt_tokens: 1000,
+      completion_tokens: 50,
+      total_tokens: 1050,
+      prompt_tokens_details: { cached_tokens: cachedInputTokens }
+    });
+
+    const live = await liveStreamRequest(reply, { stream_options: { include_usage: true } });
+    const liveFrames = await chatFrames(live.response);
+    expect(liveFrames.at(-1)?.usage).toEqual({
+      prompt_tokens: 1000,
+      completion_tokens: 50,
+      total_tokens: 1050,
+      prompt_tokens_details: { cached_tokens: cachedInputTokens }
+    });
+    expect(liveFrames.slice(0, -1).every(frame => frame.usage === null)).toBe(true);
+  }
+
+  // Raw (non-encode) chat payload passed directly to events() also preserves measured details.
+  const rawFrames = events({
+    id: 'chatcmpl-raw',
+    created: 1,
+    model: 'grunt',
+    choices: [{ index: 0, message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, prompt_tokens_details: { cached_tokens: 60 } }
+  }, 'chat', { includeUsage: true }).filter(frame => frame.data !== '[DONE]').map(frame => JSON.parse(frame.data) as ChatFrame);
+  expect(rawFrames.at(-1)?.usage).toEqual({
+    prompt_tokens: 100,
+    completion_tokens: 20,
+    total_tokens: 120,
+    prompt_tokens_details: { cached_tokens: 60 }
+  });
+
+  // Invalid or over-total cachedInputTokens are omitted without altering the legacy Chat shape.
+  for (const invalid of [-1, 1.5, 1001, Number.NaN]) {
+    const reply: Completion = { text: 'hello', inputTokens: 1000, cachedInputTokens: invalid, outputTokens: 50 };
+    const buffered = await localRequest(reply, { stream: false });
+    const json = await buffered.response.json() as { usage: ChatUsage };
+    expect(json.usage).toEqual({ prompt_tokens: 1000, completion_tokens: 50, total_tokens: 1050 });
+    expect(json.usage).not.toHaveProperty('prompt_tokens_details');
+
+    const live = await liveStreamRequest(reply, { stream_options: { include_usage: true } });
+    const liveFrames = await chatFrames(live.response);
+    expect(liveFrames.at(-1)?.usage).toEqual({ prompt_tokens: 1000, completion_tokens: 50, total_tokens: 1050 });
+    expect(liveFrames.at(-1)?.usage).not.toHaveProperty('prompt_tokens_details');
+  }
+
+  // Incomplete totals on live SSE still emit usage: null even if cachedInputTokens was present.
+  const incomplete = await liveStreamRequest({ text: 'hello', inputTokens: 1000, cachedInputTokens: 800 }, { stream_options: { include_usage: true } });
+  const incompleteFrames = await chatFrames(incomplete.response);
+  expect(incompleteFrames.at(-1)).toMatchObject({ choices: [], usage: null });
+});
+
+it('surfaces real cached_tokens on both buffered and live SSE /v1/responses and falls back safely to 0 when unknown or invalid', async () => {
+  const measured: Completion = { text: 'hello', inputTokens: 1000, cachedInputTokens: 750, outputTokens: 40 };
+  const buffered = await localRequest(measured, { stream: false }, 'responses');
+  const bufferedJson = await buffered.response.json() as { usage: Record<string, unknown> };
+  expect(bufferedJson.usage).toEqual({
+    input_tokens: 1000,
+    output_tokens: 40,
+    total_tokens: 1040,
+    input_tokens_details: { cached_tokens: 750 },
+    output_tokens_details: { reasoning_tokens: 0 }
+  });
+
+  const live = await liveStreamRequest(measured, {}, 'responses');
+  const liveWire = await live.response.text();
+  const liveFrames = liveWire.split(/\r?\n\r?\n/).flatMap(frame => frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => JSON.parse(line.slice(5).trim())));
+  expect(liveFrames.at(-1)).toMatchObject({
+    type: 'response.completed',
+    response: {
+      usage: {
+        input_tokens: 1000,
+        output_tokens: 40,
+        total_tokens: 1040,
+        input_tokens_details: { cached_tokens: 750 },
+        output_tokens_details: { reasoning_tokens: 0 }
+      }
+    }
+  });
+
+  // Live SSE incomplete (length-truncated) also uses the shared Responses usage helper.
+  const cut = await liveStreamRequest({ text: 'partial', finishReason: 'length', inputTokens: 500, cachedInputTokens: 400, outputTokens: 20 }, {}, 'responses');
+  const cutWire = await cut.response.text();
+  const cutFrames = cutWire.split(/\r?\n\r?\n/).flatMap(frame => frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => JSON.parse(line.slice(5).trim())));
+  expect(cutFrames.at(-1)).toMatchObject({
+    type: 'response.incomplete',
+    response: { usage: { input_tokens: 500, output_tokens: 20, total_tokens: 520, input_tokens_details: { cached_tokens: 400 } } }
+  });
+
+  // Unknown or over-total cachedInputTokens preserve the Responses wire shape with cached_tokens: 0.
+  for (const invalid of [undefined, -5, 1001]) {
+    const reply: Completion = { text: 'hello', inputTokens: 1000, outputTokens: 40, ...(invalid === undefined ? {} : { cachedInputTokens: invalid }) };
+    const res = await localRequest(reply, { stream: false }, 'responses');
+    const json = await res.response.json() as { usage: { input_tokens_details: { cached_tokens: number } } };
+    expect(json.usage.input_tokens_details).toEqual({ cached_tokens: 0 });
+  }
 });

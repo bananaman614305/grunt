@@ -46,9 +46,11 @@ function errorText(event: DiagnosticEvent, firstTokenAt?: number | null) {
   return detail.length ? `${description} (${detail.join(', ')})` : description;
 }
 
-function usage(event?: Pick<DiagnosticEvent, 'inputTokens' | 'outputTokens' | 'reasoningTokens'>) {
-  const { inputTokens, outputTokens, reasoningTokens } = event ?? {};
-  return { input: inputTokens ?? null, output: outputTokens ?? null, reasoning: reasoningTokens ?? null,
+function usage(event?: Pick<DiagnosticEvent, 'inputTokens' | 'cachedInputTokens' | 'outputTokens' | 'reasoningTokens'>) {
+  const { inputTokens, cachedInputTokens, outputTokens, reasoningTokens } = event ?? {};
+  const cachedInput = inputTokens !== undefined && cachedInputTokens !== undefined && cachedInputTokens <= inputTokens ? cachedInputTokens : null;
+  return { input: inputTokens ?? null, cachedInput, uncachedInput: cachedInput !== null ? inputTokens! - cachedInput : null,
+    output: outputTokens ?? null, reasoning: reasoningTokens ?? null,
     outputExcludingReasoning: outputTokens !== undefined && reasoningTokens !== undefined && outputTokens >= reasoningTokens
       ? outputTokens - reasoningTokens : null };
 }
@@ -148,7 +150,11 @@ function observeRequest(events: DiagnosticEvent[], at: number, live?: { position
     errorCode: finish?.errorCode ?? null, errorText: finish ? errorText(finish) : null,
     promptBytes: input?.promptBytes ?? null, responseBytes: finish?.responseBytes ?? lastAttempt?.responseBytes ?? null,
     maxOutputTokens: input?.maxOutputTokens ?? null, tokens: usage(finish?.inputTokens !== undefined || finish?.outputTokens !== undefined
-      ? { ...finish, ...(lastAttempt?.tokens.reasoning == null ? {} : { reasoningTokens: lastAttempt.tokens.reasoning }) }
+      ? {
+        ...finish,
+        ...(lastAttempt?.tokens.reasoning == null ? {} : { reasoningTokens: lastAttempt.tokens.reasoning }),
+        ...(lastAttempt?.tokens.cachedInput == null ? {} : { cachedInputTokens: lastAttempt.tokens.cachedInput })
+      }
       : events.findLast(event => event.type === 'attempt.finish' && event.outcome === 'passed')),
     attempts: attemptList, routeDecisions: decisions
   };

@@ -6,7 +6,7 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { housekeeping, taskTurns, userText } from './harness.js';
-import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
+import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, extractCachedInputTokens, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens } from './source-contract.js';
 import { currentStreamReplyId } from './attempt-context.js';
 import type { Sources } from './source.js';
 import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, Tool, ToolCall } from './source-contract.js';
@@ -295,23 +295,53 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
 function toolInput(arguments_: string): unknown {
   try { return JSON.parse(arguments_ || '{}'); } catch { return arguments_; }
 }
-interface ChatUsage { prompt_tokens: number; completion_tokens: number; total_tokens: number }
+interface ChatUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  prompt_tokens_details?: { cached_tokens: number };
+}
 // Preserve the legacy JSON encoding without presenting its fallback zeros as
 // measured token counts to streaming clients. Entries die with their response.
 const encodedChatUsage = new WeakMap<Obj, ChatUsage | null>();
-function measuredChatUsage(input: unknown, output: unknown): ChatUsage | null {
+function measuredCachedTokens(cached: unknown, input: unknown): number | undefined {
+  const validInput = typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 ? input : undefined;
+  if (validInput === undefined) return undefined;
+  return validCachedInputTokens(cached, validInput);
+}
+function measuredChatUsage(input: unknown, output: unknown, cached?: unknown): ChatUsage | null {
   if (typeof input !== 'number' || !Number.isSafeInteger(input) || input < 0
     || typeof output !== 'number' || !Number.isSafeInteger(output) || output < 0
     || !Number.isSafeInteger(input + output)) return null;
-  return { prompt_tokens: input, completion_tokens: output, total_tokens: input + output };
+  const cachedTokens = measuredCachedTokens(cached, input);
+  return {
+    prompt_tokens: input,
+    completion_tokens: output,
+    total_tokens: input + output,
+    ...(cachedTokens === undefined ? {} : { prompt_tokens_details: { cached_tokens: cachedTokens } })
+  };
+}
+function responsesUsage(result: Pick<Completion, 'inputTokens' | 'outputTokens' | 'cachedInputTokens'>) {
+  const input = result.inputTokens ?? 0, output = result.outputTokens ?? 0;
+  // OpenAI Responses clients expect input_tokens_details.cached_tokens to stay present;
+  // substitute real measurements whenever available and fall back to 0 when unknown.
+  const cached = measuredCachedTokens(result.cachedInputTokens, result.inputTokens) ?? 0;
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    total_tokens: input + output,
+    input_tokens_details: { cached_tokens: cached },
+    output_tokens_details: { reasoning_tokens: 0 }
+  };
 }
 export function encode(result: Completion, model: string, api: string, namespaces?: ReadonlyMap<string, { namespace: string; name: string }>) {
   const id = randomUUID(), input = result.inputTokens ?? 0, output = result.outputTokens ?? 0;
   if (api === 'messages') return { id: `msg_${id}`, type: 'message', role: 'assistant', model, content: [...(result.text ? [{ type: 'text', text: result.text }] : []), ...(result.calls ?? []).map(c => ({ type: 'tool_use', id: c.id, name: c.function.name, input: toolInput(c.function.arguments) }))], stop_reason: result.finishReason === 'length' ? 'max_tokens' : result.calls?.length ? 'tool_use' : 'end_turn', stop_sequence: null, usage: { input_tokens: input, output_tokens: output } };
   const status = result.finishReason === 'length' ? 'incomplete' : 'completed';
-  if (api === 'responses') return { id: `resp_${id}`, object: 'response', created_at: Math.floor(Date.now() / 1000), status, error: null, incomplete_details: status === 'incomplete' ? { reason: 'max_output_tokens' } : null, model, output: [...(result.text ? [{ id: `msg_${id}`, type: 'message', status, role: 'assistant', content: [{ type: 'output_text', text: result.text, annotations: [] }] }] : []), ...(result.calls ?? []).map(c => ({ id: `fc_${c.id}`, type: 'function_call', status, call_id: c.id, ...(namespaces?.get(c.function.name) ?? { name: c.function.name }), arguments: c.function.arguments }))], usage: { input_tokens: input, output_tokens: output, total_tokens: input + output, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } }, parallel_tool_calls: true, tools: [], tool_choice: 'auto' };
-  const value = { id: `chatcmpl-${id}`, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, message: { role: 'assistant', content: result.text || null, ...(result.calls?.length ? { tool_calls: result.calls } : {}) }, finish_reason: result.finishReason ?? (result.calls?.length ? 'tool_calls' : 'stop') }], usage: { prompt_tokens: input, completion_tokens: output, total_tokens: input + output } };
-  encodedChatUsage.set(value, measuredChatUsage(result.inputTokens, result.outputTokens));
+  if (api === 'responses') return { id: `resp_${id}`, object: 'response', created_at: Math.floor(Date.now() / 1000), status, error: null, incomplete_details: status === 'incomplete' ? { reason: 'max_output_tokens' } : null, model, output: [...(result.text ? [{ id: `msg_${id}`, type: 'message', status, role: 'assistant', content: [{ type: 'output_text', text: result.text, annotations: [] }] }] : []), ...(result.calls ?? []).map(c => ({ id: `fc_${c.id}`, type: 'function_call', status, call_id: c.id, ...(namespaces?.get(c.function.name) ?? { name: c.function.name }), arguments: c.function.arguments }))], usage: responsesUsage(result), parallel_tool_calls: true, tools: [], tool_choice: 'auto' };
+  const cachedChat = measuredCachedTokens(result.cachedInputTokens, result.inputTokens);
+  const value = { id: `chatcmpl-${id}`, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model, choices: [{ index: 0, message: { role: 'assistant', content: result.text || null, ...(result.calls?.length ? { tool_calls: result.calls } : {}) }, finish_reason: result.finishReason ?? (result.calls?.length ? 'tool_calls' : 'stop') }], usage: { prompt_tokens: input, completion_tokens: output, total_tokens: input + output, ...(cachedChat === undefined ? {} : { prompt_tokens_details: { cached_tokens: cachedChat } }) } };
+  encodedChatUsage.set(value, measuredChatUsage(result.inputTokens, result.outputTokens, result.cachedInputTokens));
   return value;
 }
 export function events(value: Obj, api: string, options: { includeUsage?: boolean } = {}): { event?: string; data: string }[] {
@@ -328,8 +358,9 @@ export function events(value: Obj, api: string, options: { includeUsage?: boolea
     chunk({}, choice.finish_reason);
     if (options.includeUsage) {
       const raw = object(value.usage);
+      const rawInput = typeof raw.prompt_tokens === 'number' ? raw.prompt_tokens : undefined;
       const usage = encodedChatUsage.has(value) ? encodedChatUsage.get(value)!
-        : measuredChatUsage(raw.prompt_tokens, raw.completion_tokens);
+        : measuredChatUsage(raw.prompt_tokens, raw.completion_tokens, extractCachedInputTokens(raw, rawInput));
       push('', { ...base, choices: [], usage });
     }
     out.push({ data: '[DONE]' });
@@ -642,7 +673,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               const finishReason = completionResult.finishReason ?? (completionResult.calls?.length ? 'tool_calls' : 'stop');
               await writeChunk({}, finishReason);
               if (includeUsage) {
-                const usage = measuredChatUsage(completionResult.inputTokens, completionResult.outputTokens);
+                const usage = measuredChatUsage(completionResult.inputTokens, completionResult.outputTokens, completionResult.cachedInputTokens);
                 await stream.writeSSE({ data: JSON.stringify({ ...base, choices: [], usage }) });
               }
               await stream.writeSSE({ data: '[DONE]' });
@@ -707,8 +738,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
                 await push('response.function_call_arguments.done', { type: 'response.function_call_arguments.done', ...common, arguments: call.function.arguments });
                 await push('response.output_item.done', { type: 'response.output_item.done', output_index: outputIndex, item: fcItem });
               }
-              const input = completionResult.inputTokens ?? 0, output = completionResult.outputTokens ?? 0;
-              const finalResponse = { ...inProgress, status, incomplete_details: status === 'incomplete' ? { reason: 'max_output_tokens' } : null, output: outputItems, usage: { input_tokens: input, output_tokens: output, total_tokens: input + output, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } };
+              const finalResponse = { ...inProgress, status, incomplete_details: status === 'incomplete' ? { reason: 'max_output_tokens' } : null, output: outputItems, usage: responsesUsage(completionResult) };
               const terminal = status === 'incomplete' ? 'response.incomplete' : 'response.completed';
               await push(terminal, { type: terminal, response: finalResponse });
             }

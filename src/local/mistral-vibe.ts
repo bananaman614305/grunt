@@ -7,7 +7,7 @@ import { constants } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { messageText, replayTimeout, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, messageText, replayTimeout, SourceError, requestRefusal } from './source-contract.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 
@@ -148,7 +148,9 @@ export function parseMistralVibeCompletion(stdout: string, exported: unknown): C
   if (!text.trim() && !truncated) throw invalidCompletion('Mistral Vibe returned no complete answer or valid native usage', 'response_content');
   if (!Number.isSafeInteger(usage.input_tokens) || Number(usage.input_tokens) < 0 || !Number.isSafeInteger(usage.output_tokens) || Number(usage.output_tokens) < 0)
     throw invalidCompletion('Mistral Vibe returned no complete answer or valid native usage', 'completion_usage');
-  return { text, ...(truncated ? { finishReason: 'length' as const } : {}), inputTokens: usage.input_tokens as number, outputTokens: usage.output_tokens as number };
+  const inputTokens = usage.input_tokens as number, outputTokens = usage.output_tokens as number;
+  const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
+  return { text, ...(truncated ? { finishReason: 'length' as const } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens };
 }
 export class MistralVibe implements Source {
   readonly inferenceOnly = true;
@@ -197,8 +199,9 @@ export class MistralVibe implements Source {
     const handoffPrompt = bridge.prompt(false, 'native Mistral Vibe tools');
     const result = await this.completeText({ ...request, handoffPrompt }, caller);
     const inputTokens = result.inputTokens ?? 0, outputTokens = result.outputTokens ?? 0;
-    if (result.finishReason === 'length') return this.rejectEmptyTruncation(request, { text: '', finishReason: 'length', inputTokens, outputTokens });
-    try { return { ...bridge.parse(result.text), inputTokens, outputTokens }; }
+    const cachedField = result.cachedInputTokens === undefined ? {} : { cachedInputTokens: result.cachedInputTokens };
+    if (result.finishReason === 'length') return this.rejectEmptyTruncation(request, { text: '', finishReason: 'length', inputTokens, ...cachedField, outputTokens });
+    try { return { ...bridge.parse(result.text), inputTokens, ...cachedField, outputTokens }; }
     catch { throw invalidCompletion('Mistral Vibe tool response failed validation', 'completion_protocol'); }
   }
   private rejectEmptyTruncation(request: ModelRequest, completion: Completion) {
