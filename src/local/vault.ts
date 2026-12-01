@@ -457,7 +457,8 @@ export function readVaultEnvGrant(
   const rawKey = gruntEnv(`VAULT_${slug}_KEY`, env);
   if (rawKey === undefined || rawKey === '') return undefined;
   const rawOrigin = gruntEnv(`VAULT_${slug}_ORIGIN`, env);
-  if (id === 'darus' && rawOrigin && directHttpsOrigin(rawOrigin) === LEGACY_DARUS_ORIGIN) return undefined;
+  // An unscoped Darus environment key previously defaulted to the former gateway.
+  if (id === 'darus' && (!rawOrigin || directHttpsOrigin(rawOrigin) === LEGACY_DARUS_ORIGIN)) return undefined;
   const token = validateVaultToken(rawKey);
   const base_url = validateDirectOrigin(id, rawOrigin || defaultProviderOrigin(id));
   return { base_url, token, source: 'env' };

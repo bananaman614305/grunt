@@ -426,6 +426,18 @@ it('supports safe env-var overrides with strict origin pinning and precedence ov
   });
 });
 
+it('requires an explicit GatewayAI origin for a Darus environment key', async () => {
+  const keyOnly = { GRUNT_VAULT_DARUS_KEY: 'sk-existing-darus-env' };
+  expect(readVaultEnvGrant('darus', keyOnly)).toBeUndefined();
+  expect(readVaultEnvGrant('darus', { ...keyOnly, GRUNT_VAULT_DARUS_ORIGIN: '' })).toBeUndefined();
+  await expect(readVaultGrant('darus', directory, keyOnly)).resolves.toBeUndefined();
+
+  const gateway = { GRUNT_VAULT_DARUS_KEY: 'sk-gateway-darus-env', GRUNT_VAULT_DARUS_ORIGIN: 'https://gtw.ai.id' };
+  await expect(readVaultGrant('darus', directory, gateway)).resolves.toEqual({
+    base_url: 'https://gtw.ai.id', token: 'sk-gateway-darus-env', source: 'env'
+  });
+});
+
 it('redacts explicit vault secrets and common credential shapes', () => {
   const raw = 'Failed calling https://user:pw@api.beatapi.io with Authorization: Bearer topsecret123 and custom-raw-secret-999 and sk-abc123456789';
   const cleaned = redactVaultSecrets(raw, ['custom-raw-secret-999']);

@@ -713,6 +713,8 @@ as in the provider’s OpenAI SDK quickstart, with native function calls and usa
 
 If Grunt has a key scoped to the former gateway, run `npx usegrunt add darus`
 to verify access on GatewayAI. For a direct local key, use `npx usegrunt vault set darus`.
+To use a GatewayAI key from the environment, set `GRUNT_VAULT_DARUS_KEY` and
+`GRUNT_VAULT_DARUS_ORIGIN=https://gtw.ai.id`.
 
 [GatewayAI API documentation](https://gtw.ai.id/dokumentasi).
 
