@@ -29,9 +29,15 @@ function setup(policy: boolean) {
     benched: async (id: string, failure: SourceError) => { const at = now; await router.recordFailure(id, failure); return ((router.cooldown(id)?.until ?? at) - at) / 1000; } };
 }
 
-it('uses the default five minute base for a slow failure without an override', async () => {
+it('benches default slow failures for one minute, doubles the next, and resets after success', async () => {
   const t = setup(false);
-  expect(await t.benched('millionseek', slow(502))).toBe(5 * 60);
+  expect(await t.benched('millionseek', slow(502))).toBe(60);
+  t.advance(60_001);
+  expect(await t.benched('millionseek', timeout())).toBe(120);
+  t.advance(120_001);
+  await t.status.complete(t.sources[0]!, request, new AbortController().signal);
+  t.advance(1);
+  expect(await t.benched('millionseek', slow(503))).toBe(60);
 });
 it('benches a slow upstream failure for the policy base, doubling per consecutive one up to the cap', async () => {
   const t = setup(true), { baseSeconds, maxSeconds } = MILLIONSEEK_SLOW_UPSTREAM;

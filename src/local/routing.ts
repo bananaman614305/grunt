@@ -20,7 +20,7 @@ import { RETIRE_AFTER_FAILURES, activeRoutingWorkload, toolHold, generalHold, re
 
 const exec = promisify(execFile);
 const DEFAULT_FAILURE_COOLDOWN_SECONDS = 15 * 60;
-const DEFAULT_SLOW_UPSTREAM = { baseSeconds: 300, maxSeconds: 7200 };
+const DEFAULT_SLOW_UPSTREAM = { baseSeconds: 60, maxSeconds: 7200 };
 const BAD_SAMPLE_COOLDOWN_SECONDS = 30;
 const MAX_UPSTREAM_RETRY_SECONDS = 24 * 60 * 60;
 // The 5th consecutive identical failure, each within the routing-history window
