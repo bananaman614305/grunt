@@ -10,7 +10,7 @@ const source = (id: string): Source & { available: ReturnType<typeof vi.fn>; com
   id, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: id }))
 });
 function pool(items: Source[], now?: () => number, draw = () => 0) {
-  const value = new Sources(items, { registry: () => ({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: draw, ...(now ? { now } : {}) });
+  const value = new Sources(items, { registry: () => ({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1, fit: 'possible' as const })) }), random: draw, ...(now ? { now } : {}) });
   sources.push(value);
   return value;
 }

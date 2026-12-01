@@ -23,7 +23,7 @@ function gate() { let open!: () => void; const promise = new Promise<void>(resol
 // Bridged sources come first in the source list, so a fixed draw of 0 would pick one if bridged sources were still drawn.
 function pool(items: Source[], attempt: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>, extra: Partial<ConstructorParameters<typeof StickyRouter>[1]> = {}, weights: Record<string, number> = {}) {
   const router = new StickyRouter(items, {
-    registry: () => ({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: weights[item.id] ?? 1 })) }),
+    registry: () => ({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: weights[item.id] ?? 1, fit: 'possible' as const })) }),
     random: () => 0, attempt, ...extra
   });
   routers.push(router);

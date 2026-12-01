@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-01T15:47:00.003Z",
+  "published": "2026-12-01T18:33:00.003Z",
   "adapters": [
     {
       "id": "opencode",
@@ -38,6 +38,7 @@
       "install": "builtin:zro",
       "signup": "https://zro.moonmath.ai/overview",
       "model": "deepseek-v4.1-flash",
+      "fit": "great",
       "hints": "On /overview press 'API Keys'. On /api-keys press 'Create key', type the supplied key_name in 'Alias', leave 'Spend limit' and 'Expiration date' empty, press 'Create'. The new key is shown once in the dialog; press its 'Copy' button so it is stored, then finish. Never press a 'Revoke' button."
     },
     {
@@ -51,6 +52,7 @@
       "install": "builtin:tokenharbor",
       "signup": "https://tokenharbor.ai/dashboard",
       "model": "deepseek-v4.1-flash:free",
+      "fit": "great",
       "hints": "On /dashboard press 'API keys … Manage keys'. On /dashboard/api-keys press 'Show plaintext key'. In its dialog press 'Send code'. After 'Send code' the code is already on its way: read the inbox now (never wait) for the Token Harbor verification email, type its code in 'Verification code' and press 'Verify'. When the plaintext key is shown, the next action is to press 'Copy plaintext key' (never wait, never finish first); it stores the key. Then finish. Do not press '+ New key', 'Edit', 'Revoke' or 'Hide plaintext key'."
     },
     {
@@ -63,7 +65,8 @@
       ],
       "install": "builtin:runcrate",
       "signup": "https://www.runcrate.ai/inference/free",
-      "model": "deepseek-ai/DeepSeek-V4.1-Flash"
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "fit": "great"
     },
     {
       "id": "mistral-vibe",
@@ -89,6 +92,7 @@
       "install": "builtin:livekit",
       "signup": "https://cloud.livekit.io/",
       "model": "deepseek-ai/deepseek-v4.1-flash",
+      "fit": "great",
       "hints": "Open the grunt project (use 'Switch project' if another project is open), then 'Settings' in the project sidebar, then 'Observability settings' (/settings/observability). There the 'Agent observability' switch must be off: turn it off if it is on. Leave 'PII redaction' and 'Data region' unchanged, then finish. On /cli/confirm-auth ('Link project to LiveKit CLI'): press 'Project', choose grunt, then press 'Allow access'. After 'Allow access' is pressed it stays disabled while the CLI links: choose WAIT until the page shows 'Access granted'; never press it again. Once that page shows 'Access granted', the CLI pairing is complete: choose DONE now."
     },
     {
@@ -115,6 +119,7 @@
       "install": "builtin:beatapi",
       "signup": "https://beatapi.io/",
       "model": "deepseek-v4.1-flash-free",
+      "fit": "great",
       "hints": "On /sign-in press 'Continue with Google' and choose the Squire-connected Google account. Leave 'Username or email' and 'Password' empty; they belong to password login, not to Google sign-in. After Google returns, /oauth/google can show only 'Back to sign in' while it signs in: wait there; do not press 'Back to sign in'. After sign-in open /dashboard/apikeys and create one key named grunt; the shown key is stored automatically."
     },
     {
@@ -167,6 +172,7 @@
       "install": "builtin:openference",
       "signup": "https://openference.com/register",
       "model": "DeepSeek-V4.1-Flash-1017-Free",
+      "fit": "great",
       "expires": "2026-12-31"
     },
     {
@@ -180,6 +186,7 @@
       "install": "builtin:darus",
       "signup": "https://gtw.ai.id/masuk",
       "model": "darus/deepseek-v4.1-flash-1017-FREE",
+      "fit": "great",
       "hints": "Press 'Mulai Gratis' (start free). On /masuk?mode=register type grunt in 'Nama Anda' (name), the Squire email in the email field and press 'Kirim OTP' (send code). After 'Kirim OTP' read the inbox now, never type first: the six-digit Darus OTP is in the email, and reading the inbox fills the code field '______'. Then type grunt in 'username', a new password in 'Min. 12 karakter, kuat', leave the referral field 'Mis. 5UHRWNL8' empty, and press 'Daftar Gratis' (register for free)."
     },
     {
@@ -219,6 +226,7 @@
       "install": "builtin:millionseek",
       "signup": "https://100milionseek.top/signup",
       "model": "deepseek-v4.1-flash-free",
+      "fit": "great",
       "hints": "On /signup, when the page lists neither an Email field nor 'Create my key', the signup form is still loading: choose WAIT (never press 'Get started', 'Sign in' or 'Refresh availability'). Type the supplied email into 'Email'. When the human check has finished and 'Create my key' is enabled, press it. While 'Create my key' is disabled after the press, wait. The new key is shown once with a 'Copy key' button: press 'Copy key' so it is stored, then finish. On /dashboard never press 'Copy' (it copies the invite link, not the key), 'Rotate key' or 'Delete account'."
     },
     {
@@ -232,6 +240,7 @@
       "install": "builtin:freepi",
       "signup": "https://freepi.ai",
       "model": "deepseek-v4.1-flash",
+      "fit": "great",
       "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On /login/device type the device code from this goal into the 'User code' boxes (one character each), press 'Continue', then 'Authorize'."
     },
     {

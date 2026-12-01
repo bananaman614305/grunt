@@ -164,12 +164,12 @@ it('moves a session already pinned to reflection-beam onto a primary route after
   const previousPublished = '2026-11-30T03:25:00.000Z';
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(Date.parse(previousPublished));
 
-  // Start with a 0.10.34-era registry snapshot where reflection-beam has no fit rating (possible).
+  // Start with a 0.10.34-era registry snapshot where reflection-beam and primary routes had no fit rating (possible).
   const preFixRegistry = {
     ...structuredClone(bundledRegistry),
     published: previousPublished,
     adapters: bundledRegistry.adapters.map(adapter => {
-      if (adapter.id !== 'reflection-beam') return adapter;
+      if (!['reflection-beam', 'beatapi', 'tokenharbor'].includes(adapter.id)) return adapter;
       const { fit: _fit, ...withoutFit } = adapter;
       return withoutFit;
     })
@@ -323,7 +323,7 @@ it('does not hedge a healthy already-pinned session continuation onto another pr
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const router = new StickyRouter([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { fit: 'possible', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })] }),
     random: () => 0,
     hedgeAfterMs: 10
   });
@@ -359,7 +359,7 @@ it('pins multi-turn sessions across Claude Code (/v1/messages), Codex (/v1/respo
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { fit: 'possible', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);
@@ -464,7 +464,7 @@ it('preserves scratch cwd and session pin under daemon defaults (no cwd option) 
   const a = makeSource('zro', { complete: async req => { observedCwds.push(req.cwd); return { text: 'zro' }; } });
   const b = makeSource('kilo', { complete: async req => { observedCwds.push(req.cwd); return { text: 'kilo' }; } });
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { fit: 'possible', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);
@@ -543,7 +543,7 @@ it('pins multi-turn HTTP conversations by X-Grunt-Session-Id and native headers,
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { fit: 'possible', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })] }),
     random: () => draw,
     now: () => now
   });
@@ -624,7 +624,7 @@ it('end-to-end with real Pi CLI: pins follow-up turns in the same Pi session and
   const a = makeSource('zro', { complete: async () => ({ text: 'reply-from-zro' }) });
   const b = makeSource('kilo', { complete: async () => ({ text: 'reply-from-kilo' }) });
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { fit: 'possible', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);

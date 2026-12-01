@@ -12,9 +12,10 @@ const freshNote = (label: string) => `[image ${label} was not shown to you. Do n
 const pools: Sources[] = [];
 afterEach(async () => { await Promise.all(pools.splice(0).map(pool => pool.close())); vi.useRealTimers(); });
 const source = (id: string): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: `${id} done` })) });
-function pool(options: { image?: string[]; ids?: string[]; now?: () => number; fixedChain?: boolean; hedgeAfterMs?: number } = {}) {
+function pool(options: { image?: string[]; ids?: string[]; now?: () => number; fixedChain?: boolean; hedgeAfterMs?: number; fit?: 'great' | 'possible' | 'poor' } = {}) {
   const items = (options.ids ?? ['kilo', 'runcrate']).map(source);
   const registry = { ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1,
+    ...(options.fit ? { fit: options.fit } : {}),
     modalities: options.image?.includes(item.id) ? ['text', 'image'] as const : ['text'] as const })) } as typeof bundledRegistry;
   const routing = { registry: () => registry, random: () => 0, ...(options.now ? { now: options.now } : {}),
     ...(options.hedgeAfterMs === undefined ? {} : { hedgeAfterMs: options.hedgeAfterMs }) };
@@ -294,7 +295,7 @@ it('keeps system and developer images (and imageInput without message parts) ret
 });
 
 it('uses the text-only history on same-request failover from a vision source', async () => {
-  const { items, app } = pool({ image: ['kilo'] });
+  const { items, app } = pool({ image: ['kilo'], fit: 'possible' });
   vi.mocked(items[0]!.complete).mockRejectedValue(new SourceError('quota', 'hourly limit', 3600));
   const body = messagesBody([image]);
   body.messages.push({ role: 'user', content: 'continue' });
@@ -306,7 +307,7 @@ it('uses the text-only history on same-request failover from a vision source', a
 
 it.each(['kilo', 'runcrate'])('chooses the history per route when hedging to %s', async backup => {
   const ids = backup === 'kilo' ? ['runcrate', 'kilo'] : ['kilo', 'runcrate'];
-  const { items: [primary, secondary], app } = pool({ ids, image: ['kilo'], hedgeAfterMs: 10 });
+  const { items: [primary, secondary], app } = pool({ ids, image: ['kilo'], hedgeAfterMs: 10, fit: 'possible' });
   vi.mocked(primary!.complete).mockImplementation((_request, signal) => new Promise((_resolve, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });
   }));
