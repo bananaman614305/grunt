@@ -11,8 +11,12 @@ const adapter = migratedAdapter('goedel');
 const fetcher = async () => Response.json({ data: { tier: 'free' } }, { headers: { 'x-data-policy': 'retained' } });
 
 let directory: string;
-beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'goedel-setup-')); await recordDataSharingConsent(directory, ['goedel']); });
-afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
+beforeEach(async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-29T12:00:00Z'));
+  directory = await mkdtemp(join(tmpdir(), 'goedel-setup-'));
+  await recordDataSharingConsent(directory, ['goedel']);
+});
+afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
 
 const key = (allowed_hosts: unknown[]) => ({ service: 'goedel', label: 'Grunt Free', reference: 'vault://goedel-free', field_names: ['value'], allowed_hosts });
 function squire(credential: ReturnType<typeof key>) {

@@ -8,7 +8,6 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -129,7 +128,7 @@ it('stores local vault entries with 0700 dir, 0600 file, atomic writes, and seri
   });
   expect(await readVaultEntry('darus', nested)).toMatchObject({
     api_key: 'sk-darus-synthetic-secret-3',
-    origin: 'https://gateway.darusalfatah.id',
+    origin: 'https://gtw.ai.id',
     source: 'squire'
   });
 
@@ -144,6 +143,26 @@ it('stores local vault entries with 0700 dir, 0600 file, atomic writes, and seri
   expect(await deleteVaultEntry('darus', nested)).toBe(true);
   expect(await deleteVaultEntry('darus', nested)).toBe(false);
   expect(await readVaultEntry('darus', nested)).toBeUndefined();
+});
+
+it('keeps other local keys usable when a saved Darus key is scoped to the former gateway', async () => {
+  const path = vaultPath(directory);
+  await writeVaultEntry('darus', { api_key: 'sk-darus-old-origin' }, directory);
+  await writeVaultEntry('beatapi', { api_key: 'sk-beatapi-local' }, directory);
+  const saved = JSON.parse(await readFile(path, 'utf8'));
+  saved.providers.darus.origin = 'https://gateway.darusalfatah.id';
+  await writeFile(path, JSON.stringify(saved));
+  const oldEnv = { GRUNT_VAULT_DARUS_KEY: 'sk-darus-old-env', GRUNT_VAULT_DARUS_ORIGIN: `${saved.providers.darus.origin}/` };
+
+  await expect(readVaultGrant('beatapi', directory, {})).resolves.toMatchObject({ base_url: BEATAPI_ORIGIN });
+  await expect(readVaultGrant('darus', directory, oldEnv)).resolves.toBeUndefined();
+  await expect(listVaultEntries(directory, oldEnv)).resolves.toContainEqual(expect.objectContaining({
+    provider: 'darus', origin: saved.providers.darus.origin
+  }));
+  await expect(writeVaultEntry('darus', { api_key: 'sk-darus-readded', origin: saved.providers.darus.origin }, directory))
+    .rejects.toThrow('Untrusted direct HTTPS origin');
+  await writeVaultEntry('darus', { api_key: 'sk-darus-readded' }, directory);
+  await expect(readVaultGrant('darus', directory, oldEnv)).resolves.toMatchObject({ base_url: 'https://gtw.ai.id', token: 'sk-darus-readded' });
 });
 
 it('serializes concurrent vault updates across independent OS processes and recovers cleanly after SIGKILL with multiple contenders', async () => {
@@ -172,10 +191,9 @@ it('serializes concurrent vault updates across independent OS processes and reco
   // and once the owner is SIGKILLed all contenders serialize with zero lost updates.
   const recoveryDir = await mkdtemp(join(tmpdir(), 'grunt-vault-sigkill-'));
   const holderScript = `import { withVaultLock } from ${JSON.stringify(vaultModule)};
-    process.stdin.resume();
     await withVaultLock(process.env.VAULT_TEST_DIR, async () => {
       process.stdout.write('locked\\n');
-      await new Promise(() => {});
+      for await (const _chunk of process.stdin) { /* hold the lock while the parent keeps the pipe open */ }
     });`;
 
   try {
@@ -199,11 +217,12 @@ it('serializes concurrent vault updates across independent OS processes and reco
       );
 
       // While holder is alive, contenders must remain blocked without mutating vault.json.
-      await delay(250);
+      await expect(withVaultLock(recoveryDir, async () => 'stolen', { timeoutMs: 250 }))
+        .rejects.toThrow('Timed out waiting for local Grunt vault lock');
       expect((await listVaultEntries(recoveryDir, {})).map(item => item.provider)).toEqual(['kilo']);
 
-      holder.kill('SIGKILL');
-      await holderExited;
+      expect(holder.kill('SIGKILL')).toBe(true);
+      await expect(holderExited).resolves.toEqual([null, 'SIGKILL']);
       await Promise.all(contenders);
     } finally {
       if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
@@ -403,6 +422,18 @@ it('supports safe env-var overrides with strict origin pinning and precedence ov
     base_url: 'https://aperture-ai.run',
     token: 'sk-aperture-key',
     source: 'env'
+  });
+});
+
+it('requires an explicit GatewayAI origin for a Darus environment key', async () => {
+  const keyOnly = { GRUNT_VAULT_DARUS_KEY: 'sk-existing-darus-env' };
+  expect(readVaultEnvGrant('darus', keyOnly)).toBeUndefined();
+  expect(readVaultEnvGrant('darus', { ...keyOnly, GRUNT_VAULT_DARUS_ORIGIN: '' })).toBeUndefined();
+  await expect(readVaultGrant('darus', directory, keyOnly)).resolves.toBeUndefined();
+
+  const gateway = { GRUNT_VAULT_DARUS_KEY: 'sk-gateway-darus-env', GRUNT_VAULT_DARUS_ORIGIN: 'https://gtw.ai.id' };
+  await expect(readVaultGrant('darus', directory, gateway)).resolves.toEqual({
+    base_url: 'https://gtw.ai.id', token: 'sk-gateway-darus-env', source: 'env'
   });
 });
 
@@ -932,7 +963,7 @@ it('keeps backwards compatibility with existing Squire egress grants and rejects
 
   await materializeDirectGrant('darus', { token: 'sk-direct-darus', source: 'local' }, directory);
   expect(await readPrivateProviderGrant('darus', directory, {})).toEqual({
-    base_url: 'https://gateway.darusalfatah.id',
+    base_url: 'https://gtw.ai.id',
     token: 'sk-direct-darus'
   });
 

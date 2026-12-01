@@ -33,7 +33,7 @@ export const PROVIDER_DIRECT_ORIGINS = {
   crowllm: ['https://crowllm.com'],
   fikra: ['https://api.fikraapi.co.ke'],
   openference: ['https://api.openference.com'],
-  darus: ['https://gateway.darusalfatah.id'],
+  darus: ['https://gtw.ai.id'],
   'aperture-ai': ['https://www.aperture-ai.run', 'https://aperture-ai.run'],
   millionseek: ['https://100milionseek.top'],
   ifm: ['https://api.ifm.ai'],
@@ -42,6 +42,8 @@ export const PROVIDER_DIRECT_ORIGINS = {
   groq: ['https://api.groq.com'],
   cerebras: ['https://api.cerebras.ai']
 } as const satisfies Record<string, readonly string[]>;
+
+const LEGACY_DARUS_ORIGIN = 'https://gateway.darusalfatah.id';
 
 /**
  * Exact pinned HTTPS origins a provider's local vault key is allowed to call
@@ -147,23 +149,26 @@ export function validateVaultToken(value: unknown): string {
   return value;
 }
 
+function directHttpsOrigin(baseUrl: string): string | undefined {
+  if (typeof baseUrl !== 'string' || /[?#]/.test(baseUrl)) return undefined;
+  let url: URL;
+  try { url = new URL(baseUrl); } catch { return undefined; }
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash
+    || (url.pathname !== '' && url.pathname !== '/')) return undefined;
+  return url.origin;
+}
+
 /**
  * Validates that a direct base URL is HTTPS, carries no userinfo/query/fragment
  * or injected path, and exactly matches one of the provider's pinned origins.
  */
 export function validateDirectOrigin(provider: VaultProvider, baseUrl: string): string {
   const allowed = providerDirectOrigins(provider);
-  if (typeof baseUrl !== 'string' || /[?#]/.test(baseUrl)) {
+  const origin = directHttpsOrigin(baseUrl);
+  if (!origin || !allowed.includes(origin)) {
     throw new Error(`Untrusted direct HTTPS origin for ${provider}`);
   }
-  let url: URL;
-  try { url = new URL(baseUrl); } catch { throw new Error(`Untrusted direct HTTPS origin for ${provider}`); }
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash
-    || (url.pathname !== '' && url.pathname !== '/')
-    || !allowed.includes(url.origin)) {
-    throw new Error(`Untrusted direct HTTPS origin for ${provider}`);
-  }
-  return url.origin;
+  return origin;
 }
 
 /**
@@ -245,7 +250,10 @@ async function assertPrivateDirectory(directory: string, create = false): Promis
 function parseVaultEntry(provider: VaultProvider, value: unknown): VaultEntry {
   if (!isRecord(value)) throw new Error('Invalid local vault entry');
   const api_key = validateVaultToken(value.api_key);
-  const origin = validateDirectOrigin(provider, typeof value.origin === 'string' ? value.origin : '');
+  const storedOrigin = typeof value.origin === 'string' ? value.origin : '';
+  // Existing Darus entries can be listed or replaced after the gateway move.
+  const origin = provider === 'darus' && storedOrigin === LEGACY_DARUS_ORIGIN
+    ? storedOrigin : validateDirectOrigin(provider, storedOrigin);
   const source = value.source;
   if (source !== 'local' && source !== 'squire' && source !== 'import') {
     throw new Error('Invalid local vault entry');
@@ -448,8 +456,10 @@ export function readVaultEnvGrant(
   const slug = envSlug(id);
   const rawKey = gruntEnv(`VAULT_${slug}_KEY`, env);
   if (rawKey === undefined || rawKey === '') return undefined;
-  const token = validateVaultToken(rawKey);
   const rawOrigin = gruntEnv(`VAULT_${slug}_ORIGIN`, env);
+  // An unscoped Darus environment key previously defaulted to the former gateway.
+  if (id === 'darus' && (!rawOrigin || directHttpsOrigin(rawOrigin) === LEGACY_DARUS_ORIGIN)) return undefined;
+  const token = validateVaultToken(rawKey);
   const base_url = validateDirectOrigin(id, rawOrigin || defaultProviderOrigin(id));
   return { base_url, token, source: 'env' };
 }
@@ -477,7 +487,7 @@ export async function readVaultGrant(
   const fromEnv = readVaultEnvGrant(id, env);
   if (fromEnv) return fromEnv;
   const entry = await readVaultEntry(id, directory);
-  if (!entry) return undefined;
+  if (!entry || (id === 'darus' && entry.origin === LEGACY_DARUS_ORIGIN)) return undefined;
   return { base_url: entry.origin, token: entry.api_key, source: entry.source };
 }
 

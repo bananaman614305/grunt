@@ -6,6 +6,7 @@ import type { Registry } from '../registry.js';
 afterEach(() => { vi.restoreAllMocks(); });
 
 async function driveCalls(provider: string, url: string, options: { facts?: Record<string, string>; registry?: Registry; goal?: string } = {}) {
+  if (provider === 'goedel') vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-29T12:00:00Z'));
   const squire = new BrowserSquire(options.registry ? { registry: () => options.registry! } : {});
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', session_id: `${provider}-session` } : {});
   await squire.signup(provider, url, options.goal ?? 'Sign in and capture one API key.', options.facts);
@@ -150,7 +151,7 @@ it('does not report a signup when cancellation prevents a browser attempt', asyn
   controller.abort();
   const squire = new BrowserSquire({ signedUp, signal: controller.signal });
   const call = vi.spyOn(squire, 'call');
-  await expect(squire.signup('goedel', 'https://inference.goedelmachines.com/keys', 'Sign up.')).rejects.toThrow();
+  await expect(squire.signup('kenari', 'https://kenari.id/login', 'Sign up.')).rejects.toThrow();
   expect(call).not.toHaveBeenCalled();
   expect(signedUp).not.toHaveBeenCalled();
 });
@@ -164,7 +165,7 @@ it.each([
   ['kenari', 'Grunt Free', 'kenari.id'],
   ['goedel', 'Grunt Free', 'api.goedelmachines.com'],
   ['openference', 'Grunt Free', 'api.openference.com'],
-  ['darus', 'Grunt Free', 'gateway.darusalfatah.id'],
+  ['darus', 'Grunt Free', 'gtw.ai.id'],
   ['aperture-ai', 'Grunt Free', 'www.aperture-ai.run'],
   ['100milionseek', 'Grunt Free', '100milionseek.top']
 ])('preserves the existing vault contract for %s', async (service, label, host) => {

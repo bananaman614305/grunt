@@ -1091,10 +1091,19 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
     changed = true;
     // Legacy clients only understand their original migration map. The newer
     // transport and login contracts ship with the executable that implements them.
-    const declarative = migration ?? fallback;
+    let declarative = migration ?? fallback;
+    let model = bundled.model;
+    if (adapter.id === 'darus') {
+      // Older feeds pin the wire alias and may still carry the old gateway.
+      const catalogModel = fallback.catalog?.equals?.id;
+      if (typeof catalogModel === 'string') {
+        model = catalogModel;
+        if (declarative.catalog?.equals?.id !== model) declarative = fallback;
+      }
+    }
     // A legacy feed cannot extend the promotion baked into the client.
     const expires = [adapter.expires, bundled.expires].filter((day): day is string => day !== undefined).sort()[0];
-    return { ...adapter, model: bundled.model, signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
+    return { ...adapter, model, signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
   });
   return changed ? { ...registry, adapters } : registry;
 }

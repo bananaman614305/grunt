@@ -178,7 +178,8 @@ it('runs migrated providers with the same model and tier from canonical and lega
       const descriptor = feed.adapters.find(adapter => adapter.id === id)!;
       expect(descriptor.install).toBe(`builtin:${id}`);
       expect(runtime.adapters.find(adapter => adapter.id === id)).toMatchObject({
-        install: DECLARATIVE_OPENAI_INSTALL, model: descriptor.model, weight: descriptor.weight, tier: descriptor.tier,
+        install: DECLARATIVE_OPENAI_INSTALL, model: id === 'darus' ? 'gtw/deepseek-v4.1-flash-1017-FREE' : descriptor.model,
+        weight: descriptor.weight, tier: descriptor.tier,
         modalities: descriptor.modalities,
         declarative: bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id]
       });
@@ -187,6 +188,33 @@ it('runs migrated providers with the same model and tier from canonical and lega
   const retired = publishedRegistry(bundledRegistry, Date.parse('2027-01-01'));
   expect(retired.retired).toContain('openference');
   expect(resolveRegistryMigrations(retired).adapters.some(adapter => adapter.id === 'openference')).toBe(false);
+});
+
+it('keeps the Darus model alias accepted by released validators while resolving the GatewayAI route', () => {
+  const at = Date.parse('2026-12-01T16:00:00Z');
+  for (const feed of [publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
+    const registry = validateRegistry(feed(bundledRegistry, at));
+    expect(registry.adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
+      install: 'builtin:darus', model: 'darus/deepseek-v4.1-flash-1017-FREE', signup: 'https://gtw.ai.id/masuk'
+    });
+    expect(registry.retired).toContain('goedel');
+    expect(recommendedAdapters(registry, at).map(adapter => adapter.id)).not.toContain('goedel');
+    expect(resolveRegistryMigrations(registry).adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
+      model: 'gtw/deepseek-v4.1-flash-1017-FREE',
+      signup: 'https://gtw.ai.id/masuk',
+      declarative: { baseUrl: 'https://gtw.ai.id', catalog: { equals: {
+        id: 'gtw/deepseek-v4.1-flash-1017-FREE', free: true, owned_by: 'GatewayAI'
+      } } }
+    });
+  }
+
+  const stale = structuredClone(bundledRegistry);
+  const darus = stale.declarativeMigrations!.darus!;
+  darus.baseUrl = 'https://gateway.darusalfatah.id';
+  darus.catalog = { equals: { free: true, owned_by: 'Darus Gateway' } };
+  expect(resolveRegistryMigrations(validateRegistry(stale)).adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
+    model: 'gtw/deepseek-v4.1-flash-1017-FREE', declarative: { baseUrl: 'https://gtw.ai.id' }
+  });
 });
 
 it('incorporates live Fly registry updates and advances published past legacy daemon caches', async () => {

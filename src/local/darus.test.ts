@@ -2,7 +2,6 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { bundledRegistry, validateRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { configure } from './main.js';
@@ -11,13 +10,13 @@ import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
 
 const darusAdapter = migratedAdapter('darus');
-const DARUS_HOST = new URL(darusAdapter.declarative.baseUrl).hostname;
-const DARUS_MODEL = darusAdapter.model;
+const DARUS_HOST = 'gtw.ai.id';
+const DARUS_MODEL = 'gtw/deepseek-v4.1-flash-1017-FREE';
 
 const now = Date.parse('2026-11-20T04:00:00Z');
 let directory: string;
 const grant = { base_url: `https://${DARUS_HOST}`, token: 'synthetic-key' };
-const offer = () => ({ id: DARUS_MODEL, free: true, owned_by: 'Darus Gateway' });
+const offer = () => ({ id: DARUS_MODEL, free: true, owned_by: 'GatewayAI' });
 const status = () => ({ eligible: true, day: '2026-11-20', allowance: 10000000, used: 0, remaining: 10000000, balance: 0,
   protectBalance: true, multiplier: 1, tier: { key: 'FREE', tpd: 10000000, minBalance: 0 } });
 const request = () => ({ model: 'darus', messages: [{ role: 'user', content: 'Synthetic hello' }], tools: [], cwd: directory, stream: false });
@@ -57,18 +56,6 @@ it.each([
   await expect(source(fetcher).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
   expect(fetcher.mock.calls).toHaveLength(2);
 });
-it('checks protectBalance on every dispatch, including after a prior success', async () => {
-  await recordDataSharingConsent(directory, ['darus']);
-  let protectedBalance = true;
-  const normal = transport();
-  const fetcher = vi.fn<typeof fetch>(async (url, init) => String(url).endsWith('/v1/tpd')
-    ? Response.json({ status: { ...status(), protectBalance: protectedBalance } }) : normal(url, init));
-  const adapter = source(fetcher);
-  await adapter.complete(request(), AbortSignal.timeout(2000));
-  protectedBalance = false;
-  await expect(adapter.complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
-  expect(normal.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions'))).toHaveLength(1);
-});
 it('reports known daily exhaustion until the next UTC midnight, preserving window metadata', async () => {
   await recordDataSharingConsent(directory, ['darus']);
   const fetcher = transport({ ...status(), used: 10000000, remaining: 0 }), adapter = source(fetcher);
@@ -100,16 +87,21 @@ it('refuses provider-reported model failover even if the body repeats the reques
     ? Response.json(response(), { headers: { 'X-Darus-Model-Failover': 'another-model' } }) : normal(url, init);
   await expect(source(fetcher).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
 });
-it.each([{ ...offer(), free: false }, { ...offer(), id: DARUS_MODEL.replace('-FREE', '') }])('rejects a changed free model catalog: %j', async model => {
+it.each([
+  { ...offer(), free: false },
+  { ...offer(), id: DARUS_MODEL.replace('-FREE', '') },
+  { ...offer(), id: 'darus/deepseek-v4.1-flash-1017-FREE' },
+  { ...offer(), owned_by: 'Darus Gateway' }
+])('rejects a changed free model catalog: %j', async model => {
   await recordDataSharingConsent(directory, ['darus']);
   const fetcher = transport(status(), model);
   expect(await source(fetcher).available()).toBe(false);
   expect(fetcher).toHaveBeenCalledTimes(1);
 });
-it('rejects hostile grant destinations without sending credentials', async () => {
+it.each(['https://example.test', 'https://gateway.darusalfatah.id'])('refuses the grant origin %s without sending credentials', async base_url => {
   await recordDataSharingConsent(directory, ['darus']);
   const fetcher = transport();
-  expect(await source(fetcher, { ...grant, base_url: 'https://example.test' }).available()).toBe(false);
+  expect(await source(fetcher, { ...grant, base_url }).available()).toBe(false);
   expect(fetcher).not.toHaveBeenCalled();
 });
 it('assembles native SSE function fragments and usage, without executing a tool', async () => {
@@ -157,17 +149,38 @@ it('cancels a pending response body and never returns partial output', async () 
   await expect(work).rejects.toBeDefined();
   expect(cancelled).toBe(true);
 });
-it('routes auto requests through the exact configured native source', async () => {
+it('routes requests through the exact GatewayAI model and rechecks Protect Balance after success', async () => {
   await recordDataSharingConsent(directory, ['darus']);
   await writePrivateProviderGrant('darus', grant, directory);
-  mockDeclarativeFetch(transport());
+  let protectBalance = true;
+  const normal = transport();
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => String(url).endsWith('/v1/tpd')
+    ? Response.json({ status: { ...status(), balance: 9000000, protectBalance } }) : normal(url, init));
+  mockDeclarativeFetch(fetcher);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'darus' });
   const app = createLocalApp(sources, { cwd: directory });
+  const chat = () => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'grunt', messages: request().messages })
+  });
   try {
-    const result = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'grunt', messages: request().messages }) });
+    const result = await chat();
     expect(result.status).toBe(200);
     expect(result.headers.get('x-grunt-source')).toBe('darus');
+    expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual(expect.arrayContaining([
+      'https://gtw.ai.id/v1/models', 'https://gtw.ai.id/v1/tpd'
+    ]));
+    for (const [url, init] of fetcher.mock.calls) {
+      expect(new URL(String(url)).origin).toBe('https://gtw.ai.id');
+      expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer synthetic-key');
+      expect(init?.redirect).toBe('error');
+    }
+    const completion = fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v1/chat/completions'));
+    expect(completion).toHaveLength(1);
+    expect(JSON.parse(String(completion[0]?.[1]?.body))).toMatchObject({ model: DARUS_MODEL });
+    protectBalance = false;
+    const after = fetcher.mock.calls.length;
+    expect((await chat()).status).toBe(402);
+    expect(fetcher.mock.calls.slice(after).map(([url]) => String(url))).toContain('https://gtw.ai.id/v1/tpd');
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v1/chat/completions'))).toHaveLength(1);
   } finally { await sources.close(); }
-  expect(bundledRegistry.adapters.find(row => row.id === 'darus')?.model).toBe(DARUS_MODEL);
-  expect(() => validateRegistry(bundledRegistry)).not.toThrow();
 });

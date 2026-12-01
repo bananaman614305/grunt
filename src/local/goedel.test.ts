@@ -23,10 +23,11 @@ const reply = (responseModel = model) => Response.json({ model: responseModel,
 const request = (): ModelRequest => ({ model: 'grunt', messages: [{ role: 'user', content: 'Synthetic probe.' }], tools: [], cwd: directory, stream: false });
 
 beforeEach(async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-29T12:00:00Z'));
   directory = await mkdtemp(join(tmpdir(), 'grunt-goedel-test-'));
   await recordDataSharingConsent(directory, ['goedel']);
 });
-afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
+afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
 
 it('allows public-context automatic requests and normalizes native tool calls', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => String(url).endsWith('/v1/key') ? key() : reply());

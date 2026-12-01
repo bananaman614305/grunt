@@ -368,7 +368,7 @@ setup pulls the free service list from the grunt registry, falling back to the
 saved or bundled list silently. The bundled
 vetted pool contains OpenCode, Kilo and Zro in the stable tier, plus
 Token Harbor, Runcrate, Mistral Vibe Free, LiveKit, Pollinations, BeatAPI,
-Perch, Nous, Kenari, Numes, Gödel Machines, Darus, Aperture, Fikra,
+Perch, Nous, Kenari, Numes, Darus, Aperture, Fikra,
 Openference, Reflection Beam, 100milionseek and Free-Pi in the
 experimental tier. Fikra and Openference are temporary offers with expiry guards.
 Free-account eligibility still applies. Setup automatically records Free-Pi’s material policy. Free-Pi still requires
@@ -551,7 +551,7 @@ Daily maintenance does not provision accounts; rerun setup to retry a skipped
 source. Provider-specific data policies remain documented below and in
 `src/local/data-sharing.ts`.
 
-For Aperture, CrowLLM, Darus, Gödel, Kenari, 100milionseek, Numes, Fikra and
+For Aperture, CrowLLM, Darus, Kenari, 100milionseek, Numes, Fikra and
 Openference, multiple matching vault entries are tried in order. Setup saves the
 first grant that passes the provider's free-access check; a failed candidate
 does not prevent checking the next, while cancellation stops selection.
@@ -696,8 +696,8 @@ Owner qualification on November 20, 2026 passed an attributed Grunt reply, a nat
 Squire reuses an existing scoped Darus key or signs up one ordinary Free account.
 An existing account whose password is unknown is recovered through Darus's own
 email password reset, never registered again.
-The adapter pins `darus/deepseek-v4.1-flash-1017-FREE` and checks both the live
-free-model catalog and `/v1/tpd` before every dispatch. The Free tier advertises
+The adapter pins `gtw/deepseek-v4.1-flash-1017-FREE` and checks the live free-model
+catalog and `/v1/tpd` on `https://gtw.ai.id` before every dispatch. The Free tier advertises
 10 million provider-metered TPD tokens daily, 25 requests/minute and one
 concurrent request. Its reset is 07:00 WIB, or 00:00 UTC. These are provider
 accounting units, not a promise about physical model tokens or live capacity.
@@ -711,7 +711,12 @@ is rejected. Retention, training and review guarantees remain unknown; see
 `src/local/data-sharing.ts` for the source-specific disclosure. Grunt requests complete JSON responses,
 as in the provider’s OpenAI SDK quickstart, with native function calls and usage.
 
-[Darus API documentation](https://gateway.darusalfatah.id/dokumentasi).
+If Grunt has a key scoped to the former gateway, run `npx usegrunt add darus`
+to verify access on GatewayAI. For a direct local key, use `npx usegrunt vault set darus`.
+To use a GatewayAI key from the environment, set `GRUNT_VAULT_DARUS_KEY` and
+`GRUNT_VAULT_DARUS_ORIGIN=https://gtw.ai.id`.
+
+[GatewayAI API documentation](https://gtw.ai.id/dokumentasi).
 
 ### Aperture daily free source
 
@@ -796,7 +801,6 @@ The additional experimental routes have these requirements:
 | Nous | `qwen/qwen4-max:free` | Nous Portal Free plan and one Hermes device approval. Checks that the Free plan and zero-priced model are still available before sending an inference request. |
 | Kenari | `ernie-5-5-flash-preview:free` | Free Google sign-in through Squire. Kenari lists 50 successful free-model requests per day and five requests per minute for new accounts. Limits are per account and can change. [Kenari free-model limits](https://kenari.id/en/docs/free-models) |
 | Numes | `deepseek/deepseek-v4.1-flash:free`, `z-ai/glm-5.3-flash:free` | Free Google sign-in through Squire and a dedicated inference key with a $0 spending cap. Free capacity can vary, with no guaranteed fixed allowance. [Numes free routes](https://numes.ai/docs/models#free-models) |
-| Gödel Machines | `deepseek/deepseek-v4.1-flash` | Current sharing approval and a dedicated Free Key through Squire. Grunt verifies the key's Free tier before inference. The free allowance is 600,000 uncached input tokens and 150,000 output tokens per day, renewing at midnight UTC. [Gödel free-tier terms](https://inference.goedelmachines.com/legal#free-tier) |
 
 For Nous, setup records its current data policy automatically. Squire handles
 the Hermes device login without displaying its link or code. If it cannot
@@ -1265,7 +1269,7 @@ OpenCode at `0.25263157894736843`, Kilo at `0.3368421052631579`, and Zro at
 `0.21052631578947367`. Stable weights total 0.8. Experimental sources share the
 remaining 0.2 equally. All bundled adapters accept text input.
 Kilo, Zro, Token Harbor, Runcrate, LiveKit, BeatAPI, Nous, Kenari, Numes,
-Gödel Machines, Darus, Aperture, Fikra, Openference, Reflection Beam,
+Darus, Aperture, Fikra, Openference, Reflection Beam,
 100milionseek and Free-Pi forward function tool definitions and return
 tool calls for the harness to execute.
 Mistral Vibe uses a validated

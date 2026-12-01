@@ -379,7 +379,8 @@ it('leaves explicit sources out of default setup and add with the data-sharing o
     expect(add.installService).not.toHaveBeenCalled();
   } finally { delete policy.approval; }
 });
-it('groups Kenari and Gödel consent before automatic setup', async () => {
+it('groups consent for active providers and excludes retired Gödel from setup', async () => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-01T16:00:00Z'));
   const approve = vi.fn(async (options: Parameters<typeof approveDataSharing>[0]) => {
     await recordDataSharingConsent(consentDir, options.providers);
     return approvedBatch(options);
@@ -387,9 +388,13 @@ it('groups Kenari and Gödel consent before automatic setup', async () => {
   const actions = stubActions([], { approveDataSharing: approve });
   await wizard(undefined, actions);
   expect(approve).toHaveBeenCalledTimes(1);
-  expect(approve.mock.calls[0]?.[0].providers).toEqual(expect.arrayContaining(['kenari', 'goedel']));
-  expect(await readDataSharingConsent(consentDir, ['kenari', 'goedel'])).toEqual(expect.arrayContaining(['kenari', 'goedel']));
-  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: expect.arrayContaining(['kenari', 'goedel']) }));
+  expect(approve.mock.calls[0]?.[0].providers).toContain('kenari');
+  expect(await readDataSharingConsent(consentDir, ['kenari', 'goedel'])).toEqual(['kenari']);
+  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: expect.arrayContaining(['kenari']) }));
+  expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).not.toContain('goedel');
+  const add = stubActions([]);
+  await expect(wizard('goedel', add)).rejects.toThrow('goedel: free offer is retired');
+  expect(add.connectSquire).not.toHaveBeenCalled();
 });
 it('connects Kilo and restarts the daemon before reporting success', async () => {
   const order: string[] = [];

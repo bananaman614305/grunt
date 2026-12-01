@@ -452,6 +452,7 @@ it('wires embedded capture into local Grunt vault for BeatAPI, Pollinations, and
     expect(await readPollinationsGrant(directory, {})).toMatchObject({ base_url: POLLINATIONS_ORIGIN, token: keys.pollinations });
 
     // Goedel (stores directly in vault.json and does not leave a legacy goedel.json file)
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-29T12:00:00Z'));
     const fetcher = vi.fn<typeof fetch>(async (url, init) => {
       expect(String(url)).toBe('https://api.goedelmachines.com/v1/key');
       expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${keys.goedel}`);

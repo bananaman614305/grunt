@@ -14,7 +14,7 @@ const DARUS_MODEL = darusAdapter.model;
 let directory: string;
 const notify = vi.fn();
 const credential = () => ({ service: 'darus', label: 'Grunt Free', reference: 'vault://synthetic-darus',
-  allowed_hosts: [DARUS_HOST, '*.darusalfatah.id'], field_names: ['value'] });
+  allowed_hosts: [DARUS_HOST], field_names: ['value'] });
 function browser(rows = [credential()]) {
   return { call: vi.fn(async () => ({ credentials: rows })), signup: vi.fn(async () => {}),
     credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => ({ base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_synthetic', token: 'synthetic-grant' })) } };
@@ -22,7 +22,7 @@ function browser(rows = [credential()]) {
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'darus-setup-')); });
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); });
 const transport = (protectBalance = true) => vi.fn<typeof fetch>(async url => String(url).endsWith('/v1/models')
-  ? Response.json({ data: [{ id: DARUS_MODEL, free: true, owned_by: 'Darus Gateway' }] })
+  ? Response.json({ data: [{ id: DARUS_MODEL, free: true, owned_by: 'GatewayAI' }] })
   : Response.json({ status: { eligible: true, protectBalance, day: new Date().toISOString().slice(0, 10), allowance: 10000000,
     used: 0, remaining: 10000000, balance: 0, multiplier: 1, tier: { key: 'FREE', tpd: 10000000, minBalance: 0 } } }));
 

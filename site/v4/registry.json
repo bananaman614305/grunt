@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-11-30T15:46:00.002Z",
+  "published": "2026-12-01T15:47:00.003Z",
   "adapters": [
     {
       "id": "opencode",
@@ -71,7 +71,7 @@
       "id": "mistral-vibe",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -84,7 +84,7 @@
       "id": "livekit",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -97,7 +97,7 @@
       "id": "pollinations",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -110,7 +110,7 @@
       "id": "beatapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -123,7 +123,7 @@
       "id": "perch",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -136,7 +136,7 @@
       "id": "kenari",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -150,7 +150,7 @@
       "id": "numes",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -159,23 +159,10 @@
       "model": "z-ai/glm-5.3-flash:free"
     },
     {
-      "id": "goedel",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.009523809523809523,
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:goedel",
-      "signup": "https://inference.goedelmachines.com/keys",
-      "model": "deepseek/deepseek-v4.1-flash",
-      "hints": "On /keys type grunt in 'Key name', keep 'Free · prompts kept' selected, check the 'I agree to the Terms' checkbox, press 'Create key'. The new key (prefix sk-gm-free-) is shown with 'Copy key': press 'Copy key' so it is stored, then finish."
-    },
-    {
       "id": "openference",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -188,20 +175,20 @@
       "id": "darus",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
       "install": "builtin:darus",
-      "signup": "https://gateway.darusalfatah.id/masuk",
+      "signup": "https://gtw.ai.id/masuk",
       "model": "darus/deepseek-v4.1-flash-1017-FREE",
-      "hints": "On the home page press 'Mulai Gratis' (start free). On /masuk?mode=register type grunt in 'Nama Anda' (name), the Squire email in the email field and press 'Kirim OTP' (send code). After 'Kirim OTP' read the inbox now, never type first: the six-digit Darus OTP is in the email, and reading the inbox fills the code field '______'. Then type grunt in 'username', a new password in 'Min. 12 karakter, kuat', leave the referral field 'Mis. 5UHRWNL8' empty, and press 'Daftar sekarang' (register)."
+      "hints": "Press 'Mulai Gratis' (start free). On /masuk?mode=register type grunt in 'Nama Anda' (name), the Squire email in the email field and press 'Kirim OTP' (send code). After 'Kirim OTP' read the inbox now, never type first: the six-digit Darus OTP is in the email, and reading the inbox fills the code field '______'. Then type grunt in 'username', a new password in 'Min. 12 karakter, kuat', leave the referral field 'Mis. 5UHRWNL8' empty, and press 'Daftar Gratis' (register for free)."
     },
     {
       "id": "aperture-ai",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -215,7 +202,7 @@
       "id": "reflection-beam",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -227,7 +214,7 @@
       "id": "millionseek",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -240,7 +227,7 @@
       "id": "freepi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -253,7 +240,7 @@
       "id": "omi",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -325,7 +312,7 @@
       "id": "copilot",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -393,7 +380,7 @@
       "id": "exaone",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -419,7 +406,7 @@
       "id": "inferall",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -445,7 +432,7 @@
       "id": "anyapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -471,7 +458,7 @@
       "id": "orcarouter",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -497,7 +484,7 @@
       "id": "cloudflare",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text",
         "image"
@@ -553,6 +540,7 @@
   ],
   "retired": [
     "nous",
+    "goedel",
     "fikra"
   ]
 }
