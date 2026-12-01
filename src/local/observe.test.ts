@@ -209,3 +209,48 @@ it('shows a request completed across separate batches when incidents fill the jo
   expect(await response.json()).toMatchObject({ completed: [{ id: requestId, outcome: 'passed', startedAt, endedAt }] });
   expect((await store.list()).events).toHaveLength(maxEvents);
 });
+
+it('attributes request cachedInputTokens to the winning attempt rather than a later-started hedge, and omits when ambiguous', async () => {
+  const fixture: Source = { id: 'primary', available: async () => true, complete: async () => ({ text: 'ok' }) };
+  const { app, store } = await localApp([fixture]);
+  const baseAt = Date.now() - 500;
+
+  // Case 1: Earlier-started primary wins with cachedInputTokens: 800 while a later-started hedge
+  // finishes earlier with cachedInputTokens: 50. Request tokens must report primary's 800, not hedge's 50.
+  const req1 = randomUUID(), primary1 = randomUUID(), hedge1 = randomUUID();
+  store.record({ version: 1, id: randomUUID(), requestId: req1, type: 'request.start', at: baseAt, kind: 'user', actor: 'client' });
+  store.record({ version: 1, id: randomUUID(), requestId: req1, attemptId: primary1, source: 'primary', type: 'attempt.start', at: baseAt + 1, kind: 'user' });
+  store.record({ version: 1, id: randomUUID(), requestId: req1, attemptId: hedge1, source: 'hedge', type: 'attempt.start', at: baseAt + 5, kind: 'user' });
+  store.record({ version: 1, id: randomUUID(), requestId: req1, attemptId: hedge1, source: 'hedge', type: 'attempt.finish', outcome: 'passed', at: baseAt + 10, kind: 'user', inputTokens: 1000, cachedInputTokens: 50, outputTokens: 20, responseBytes: 40 });
+  store.record({ version: 1, id: randomUUID(), requestId: req1, attemptId: primary1, source: 'primary', type: 'attempt.finish', outcome: 'passed', at: baseAt + 15, kind: 'user', inputTokens: 1000, cachedInputTokens: 800, outputTokens: 20, responseBytes: 40 });
+  store.record({ version: 1, id: randomUUID(), requestId: req1, source: 'primary', type: 'request.finish', outcome: 'passed', at: baseAt + 20, kind: 'user', inputTokens: 1000, outputTokens: 20, responseBytes: 40 });
+
+  // Case 2: Earlier-started primary wins WITHOUT cache measurements while later-started hedge reports cachedInputTokens: 50.
+  // Must NOT attach hedge's 50 against primary's input total.
+  const req2 = randomUUID(), primary2 = randomUUID(), hedge2 = randomUUID();
+  store.record({ version: 1, id: randomUUID(), requestId: req2, type: 'request.start', at: baseAt + 30, kind: 'user', actor: 'client' });
+  store.record({ version: 1, id: randomUUID(), requestId: req2, attemptId: primary2, source: 'primary', type: 'attempt.start', at: baseAt + 31, kind: 'user' });
+  store.record({ version: 1, id: randomUUID(), requestId: req2, attemptId: hedge2, source: 'hedge', type: 'attempt.start', at: baseAt + 35, kind: 'user' });
+  store.record({ version: 1, id: randomUUID(), requestId: req2, attemptId: hedge2, source: 'hedge', type: 'attempt.finish', outcome: 'passed', at: baseAt + 40, kind: 'user', inputTokens: 1000, cachedInputTokens: 50, outputTokens: 20, responseBytes: 40 });
+  store.record({ version: 1, id: randomUUID(), requestId: req2, attemptId: primary2, source: 'primary', type: 'attempt.finish', outcome: 'passed', at: baseAt + 45, kind: 'user', inputTokens: 1000, outputTokens: 20, responseBytes: 40 });
+  store.record({ version: 1, id: randomUUID(), requestId: req2, source: 'primary', type: 'request.finish', outcome: 'passed', at: baseAt + 50, kind: 'user', inputTokens: 1000, outputTokens: 20, responseBytes: 40 });
+
+  // Case 3: Ambiguous winner (two passed attempts on the same source with matching input/output/bytes and differing cache reads).
+  const req3 = randomUUID(), attA = randomUUID(), attB = randomUUID();
+  store.record({ version: 1, id: randomUUID(), requestId: req3, type: 'request.start', at: baseAt + 60, kind: 'user', actor: 'client' });
+  store.record({ version: 1, id: randomUUID(), requestId: req3, attemptId: attA, source: 'primary', type: 'attempt.start', at: baseAt + 61, kind: 'user' });
+  store.record({ version: 1, id: randomUUID(), requestId: req3, attemptId: attB, source: 'primary', type: 'attempt.start', at: baseAt + 62, kind: 'user' });
+  store.record({ version: 1, id: randomUUID(), requestId: req3, attemptId: attA, source: 'primary', type: 'attempt.finish', outcome: 'passed', at: baseAt + 65, kind: 'user', inputTokens: 1000, cachedInputTokens: 700, outputTokens: 20, responseBytes: 40 });
+  store.record({ version: 1, id: randomUUID(), requestId: req3, attemptId: attB, source: 'primary', type: 'attempt.finish', outcome: 'passed', at: baseAt + 68, kind: 'user', inputTokens: 1000, cachedInputTokens: 100, outputTokens: 20, responseBytes: 40 });
+  store.record({ version: 1, id: randomUUID(), requestId: req3, source: 'primary', type: 'request.finish', outcome: 'passed', at: baseAt + 70, kind: 'user', inputTokens: 1000, outputTokens: 20, responseBytes: 40 });
+
+  await store.flush();
+  const response = await app.request(`${host}/v1/observe?limit=5`);
+  expect(response.status).toBe(200);
+  const report = await response.json() as Observation;
+  const byId = new Map(report.completed.map(req => [req.id, req]));
+
+  expect(byId.get(req1)?.tokens).toEqual({ input: 1000, cachedInput: 800, uncachedInput: 200, output: 20, reasoning: null, outputExcludingReasoning: null });
+  expect(byId.get(req2)?.tokens).toEqual({ input: 1000, cachedInput: null, uncachedInput: null, output: 20, reasoning: null, outputExcludingReasoning: null });
+  expect(byId.get(req3)?.tokens).toEqual({ input: 1000, cachedInput: null, uncachedInput: null, output: 20, reasoning: null, outputExcludingReasoning: null });
+});

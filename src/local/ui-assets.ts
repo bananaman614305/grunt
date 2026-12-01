@@ -451,6 +451,7 @@ export function renderUiHtml(options: { daemonPort: number; bindHost: string; ui
               <div class="summary-v mono" id="sumTok"></div>
               <div class="stack-bar" id="sumTokBar"></div>
               <div class="summary-sub mono" id="sumTokSplit"></div>
+              <div class="summary-sub mono" id="sumTokCache"></div>
             </div>
             <div class="summary-cell">
               <div class="summary-k"><span>Earliest comeback</span><span class="mono" id="sumLimited"></span></div>
@@ -956,6 +957,9 @@ export const UI_CLIENT_JS = `(function () {
     document.getElementById('sumTokSplit').textContent = snap.metricsAvailable
       ? 'In ' + fmtNum(t.input) + ' · Out ' + fmtNum(t.output) + (t.reasoning > 0 ? ' (incl. ' + fmtNum(t.reasoning) + ' rsn)' : '')
       : 'Diagnostics metrics unavailable';
+    document.getElementById('sumTokCache').textContent = snap.metricsAvailable
+      ? (fmtCacheSummary(t, false) || 'No attempts in window')
+      : '';
 
     document.getElementById('sumLimited').textContent = snap.limitedCount + ' waiting';
     if (snap.earliestResetAt) {
@@ -976,6 +980,30 @@ export const UI_CLIENT_JS = `(function () {
     document.getElementById('unknownTokNote').textContent = !snap.metricsAvailable
       ? 'Diagnostics history unavailable'
       : unk > 0 ? unk + ' attempts omitted provider token counts (not estimated)' : 'All attempts reported token counts';
+  }
+
+  function fmtCacheSummary(t, compact) {
+    const attempts = t.attempts || 0;
+    if (attempts <= 0) return '';
+    const cached = t.cachedInput || 0;
+    const uncached = t.uncachedInput || 0;
+    const paired = cached + uncached;
+    const unk = typeof t.unknownCachedInput === 'number' ? t.unknownCachedInput : attempts;
+    const measured = Math.max(0, attempts - unk);
+    if (measured <= 0) {
+      return compact
+        ? 'Cache unreported (0/' + attempts + ' att)'
+        : 'Cache split unreported (0/' + fmtNum(attempts) + ' attempts)';
+    }
+    if (paired > 0) {
+      const pct = compact ? Math.round((cached / paired) * 100) + '%' : ((cached / paired) * 100).toFixed(1) + '% hit';
+      return compact
+        ? 'Cache ' + fmtNum(cached) + 'c · ' + fmtNum(uncached) + 'u (' + pct + ' · ' + measured + '/' + attempts + ' att)'
+        : 'Cached ' + fmtNum(cached) + ' · Uncached ' + fmtNum(uncached) + ' (' + pct + ' · ' + fmtNum(measured) + '/' + fmtNum(attempts) + ' attempts)';
+    }
+    return compact
+      ? 'Cache 0c · 0u (' + measured + '/' + attempts + ' att)'
+      : 'Cached 0 · Uncached 0 (' + fmtNum(measured) + '/' + fmtNum(attempts) + ' attempts)';
   }
 
   function renderChart(snap) {
@@ -1012,7 +1040,8 @@ export const UI_CLIENT_JS = `(function () {
     axisHost.appendChild(el('span', null, new Date(snap.history[snap.history.length - 1].hour).toISOString().slice(5, 16) + ' UTC'));
     const cur = snap.history[selIdx];
     const curTot = cur.input + cur.output;
-    readout.textContent = new Date(cur.hour).toISOString().slice(5, 16) + ' UTC · ' + fmtNum(curTot) + ' tok (in ' + fmtNum(cur.input) + ' · out ' + fmtNum(cur.output) + (cur.reasoning > 0 ? ', incl. ' + fmtNum(cur.reasoning) + ' rsn' : '') + ')';
+    const curCache = fmtCacheSummary(cur, true);
+    readout.textContent = new Date(cur.hour).toISOString().slice(5, 16) + ' UTC · ' + fmtNum(curTot) + ' tok (in ' + fmtNum(cur.input) + ' · out ' + fmtNum(cur.output) + (cur.reasoning > 0 ? ', incl. ' + fmtNum(cur.reasoning) + ' rsn' : '') + ')' + (curCache ? ' · ' + curCache : '');
   }
 
   function renderQuotaCell(r, now) {
@@ -1115,6 +1144,8 @@ export const UI_CLIENT_JS = `(function () {
       const tot = r.tokens.input + r.tokens.output;
       td4.appendChild(el('div', null, fmtNum(tot)));
       td4.appendChild(el('div', { class: 'sub-line mono' }, tot > 0 ? fmtNum(r.tokens.input) + 'i · ' + fmtNum(r.tokens.output) + 'o' + (r.tokens.reasoning ? ' (' + fmtNum(r.tokens.reasoning) + 'r)' : '') : 'No spend in window'));
+      const cacheLine = fmtCacheSummary(r.tokens, true);
+      if (cacheLine) td4.appendChild(el('div', { class: 'sub-line mono' }, cacheLine));
       tr.appendChild(td4);
 
       const td5 = el('td');
@@ -1183,8 +1214,11 @@ export const UI_CLIENT_JS = `(function () {
       const td4 = el('td', { class: 'mono' });
       if (req.tokens.input !== null || req.tokens.output !== null) {
         const ti = req.tokens.input || 0, to = req.tokens.output || 0, trsn = req.tokens.reasoning || 0;
+        const cachePart = req.tokens.cachedInput !== null && req.tokens.uncachedInput !== null
+          ? ' · ' + fmtNum(req.tokens.cachedInput) + 'c/' + fmtNum(req.tokens.uncachedInput) + 'u'
+          : '';
         td4.appendChild(el('div', null, fmtNum(ti + to)));
-        td4.appendChild(el('div', { class: 'sub-line mono' }, fmtNum(ti) + 'i · ' + fmtNum(to) + 'o' + (trsn ? ' (' + fmtNum(trsn) + 'r)' : '')));
+        td4.appendChild(el('div', { class: 'sub-line mono' }, fmtNum(ti) + 'i · ' + fmtNum(to) + 'o' + (trsn ? ' (' + fmtNum(trsn) + 'r)' : '') + cachePart));
       } else {
         td4.appendChild(el('div', { class: 'sub-line' }, req.live ? 'In progress' : 'Unreported'));
       }
@@ -1348,7 +1382,16 @@ export const UI_CLIENT_JS = `(function () {
 
     const s3 = el('div', { class: 'detail-sec' });
     s3.appendChild(el('div', { class: 'detail-k' }, 'Measured spend (' + snap.window.toUpperCase() + ')'));
-    s3.appendChild(kvRow('Input tokens', fmtNum(r.tokens.input), true));
+    const rAttempts = r.tokens.attempts || 0;
+    const rUnkCached = typeof r.tokens.unknownCachedInput === 'number' ? r.tokens.unknownCachedInput : rAttempts;
+    const rMeasuredCached = Math.max(0, rAttempts - rUnkCached);
+    const rCached = r.tokens.cachedInput || 0;
+    const rUncached = r.tokens.uncachedInput || 0;
+    const rPaired = rCached + rUncached;
+    s3.appendChild(kvRow('Input tokens (gross)', fmtNum(r.tokens.input), true));
+    s3.appendChild(kvRow('Cached input (measured)', rMeasuredCached > 0 ? fmtNum(rCached) + (rPaired > 0 ? ' (' + ((rCached / rPaired) * 100).toFixed(1) + '%)' : '') : 'Unreported', true));
+    s3.appendChild(kvRow('Uncached input (measured)', rMeasuredCached > 0 ? fmtNum(rUncached) : 'Unreported', true));
+    s3.appendChild(kvRow('Cache reporting coverage', fmtNum(rMeasuredCached) + ' / ' + fmtNum(rAttempts) + ' attempts' + (rUnkCached > 0 ? ' (' + fmtNum(rUnkCached) + ' unknown)' : ''), true));
     s3.appendChild(kvRow('Output tokens', fmtNum(r.tokens.output), true));
     s3.appendChild(kvRow('Reasoning (in output)', fmtNum(r.tokens.reasoning), true));
     s3.appendChild(kvRow('Attempts', fmtNum(r.tokens.attempts) + (r.tokens.unknownInput ? ' (' + r.tokens.unknownInput + ' unmeasured)' : ''), true));
@@ -1457,6 +1500,30 @@ function fmtStaticNum(n: number): string {
   return String(Math.round(n));
 }
 
+function fmtStaticCacheSummary(t: Pick<UiSnapshot['totals'], 'attempts' | 'cachedInput' | 'uncachedInput' | 'unknownCachedInput'>, compact: boolean): string {
+  const attempts = t.attempts || 0;
+  if (attempts <= 0) return '';
+  const cached = t.cachedInput || 0;
+  const uncached = t.uncachedInput || 0;
+  const paired = cached + uncached;
+  const unk = typeof t.unknownCachedInput === 'number' ? t.unknownCachedInput : attempts;
+  const measured = Math.max(0, attempts - unk);
+  if (measured <= 0) {
+    return compact
+      ? `Cache unreported (0/${attempts} att)`
+      : `Cache split unreported (0/${fmtStaticNum(attempts)} attempts)`;
+  }
+  if (paired > 0) {
+    const pct = compact ? `${Math.round((cached / paired) * 100)}%` : `${((cached / paired) * 100).toFixed(1)}% hit`;
+    return compact
+      ? `Cache ${fmtStaticNum(cached)}c · ${fmtStaticNum(uncached)}u (${pct} · ${measured}/${attempts} att)`
+      : `Cached ${fmtStaticNum(cached)} · Uncached ${fmtStaticNum(uncached)} (${pct} · ${fmtStaticNum(measured)}/${fmtStaticNum(attempts)} attempts)`;
+  }
+  return compact
+    ? `Cache 0c · 0u (${measured}/${attempts} att)`
+    : `Cached 0 · Uncached 0 (${fmtStaticNum(measured)}/${fmtStaticNum(attempts)} attempts)`;
+}
+
 /** Render a standalone, script-free offline HTML snapshot for headless export. */
 export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
   const ts = new Date(snapshot.observedAt).toISOString();
@@ -1468,16 +1535,18 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
         ? `~${fmtStaticNum(r.remaining.remaining ?? 0)} / ${fmtStaticNum(r.remaining.limit ?? 0)} ${r.remaining.unit ?? ''} (Estimated)`
         : 'Not reported';
     const reset = r.retryAt ? new Date(r.retryAt).toISOString() : r.actionCommand ?? (r.routable ? 'Ready now' : r.resetCadence);
+    const routeCache = fmtStaticCacheSummary(r.tokens, true);
     return `<tr>
       <td><div class="name-main">${escapeHtml(r.name)}</div><div class="sub-line mono">${escapeHtml(r.model ?? 'Model not observed')}</div></td>
       <td><span class="state-pill neutral">${escapeHtml(r.state)}</span><div class="sub-line">${escapeHtml(r.detail)}</div></td>
       <td class="mono">${escapeHtml(rem)}</td>
-      <td class="mono">${escapeHtml(fmtStaticNum(tot))}<div class="sub-line mono">${escapeHtml(`${fmtStaticNum(r.tokens.input)}i · ${fmtStaticNum(r.tokens.output)}o${r.tokens.reasoning > 0 ? ` (${fmtStaticNum(r.tokens.reasoning)}r)` : ''}`)}</div></td>
+      <td class="mono">${escapeHtml(fmtStaticNum(tot))}<div class="sub-line mono">${escapeHtml(`${fmtStaticNum(r.tokens.input)}i · ${fmtStaticNum(r.tokens.output)}o${r.tokens.reasoning > 0 ? ` (${fmtStaticNum(r.tokens.reasoning)}r)` : ''}`)}</div>${routeCache ? `<div class="sub-line mono">${escapeHtml(routeCache)}</div>` : ''}</td>
       <td class="mono">${escapeHtml(reset)}</td>
     </tr>`;
   }).join('\n');
 
   const totalTok = snapshot.totals.input + snapshot.totals.output;
+  const totalCache = fmtStaticCacheSummary(snapshot.totals, false);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1494,7 +1563,7 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
   </div>
   <section class="summary-strip">
     <div class="summary-cell"><div class="summary-k"><span>Pool state</span></div><div class="summary-v">${escapeHtml(snapshot.daemonReachable ? snapshot.poolState : 'daemon offline')}</div><div class="summary-sub">${escapeHtml(snapshot.poolReason)}</div></div>
-    <div class="summary-cell"><div class="summary-k"><span>Tokens spent</span></div><div class="summary-v mono">${escapeHtml(fmtStaticNum(totalTok))}</div><div class="summary-sub mono">${escapeHtml(`In ${fmtStaticNum(snapshot.totals.input)} · Out ${fmtStaticNum(snapshot.totals.output)}${snapshot.totals.reasoning > 0 ? ` (incl. ${fmtStaticNum(snapshot.totals.reasoning)} rsn)` : ''}`)}</div></div>
+    <div class="summary-cell"><div class="summary-k"><span>Tokens spent</span></div><div class="summary-v mono">${escapeHtml(fmtStaticNum(totalTok))}</div><div class="summary-sub mono">${escapeHtml(`In ${fmtStaticNum(snapshot.totals.input)} · Out ${fmtStaticNum(snapshot.totals.output)}${snapshot.totals.reasoning > 0 ? ` (incl. ${fmtStaticNum(snapshot.totals.reasoning)} rsn)` : ''}`)}</div>${totalCache ? `<div class="sub-line mono">${escapeHtml(totalCache)}</div>` : ''}</div>
     <div class="summary-cell"><div class="summary-k"><span>Routable / Limited</span></div><div class="summary-v mono">${snapshot.routableCount} / ${snapshot.limitedCount}</div><div class="summary-sub">${snapshot.earliestResetAt ? `Earliest comeback: ${escapeHtml(new Date(snapshot.earliestResetAt).toISOString())}` : 'No active quota cooldown'}</div></div>
     <div class="summary-cell"><div class="summary-k"><span>Requests</span></div><div class="summary-v mono">${escapeHtml(fmtStaticNum(snapshot.totals.requests))}</div><div class="summary-sub">${escapeHtml(`${snapshot.totals.requestsPassed} passed · ${snapshot.totals.failovers} failovers`)}</div></div>
   </section>

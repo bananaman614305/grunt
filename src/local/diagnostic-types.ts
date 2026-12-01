@@ -41,7 +41,7 @@ export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   version: 1; id: string; at: number; type: typeof diagnosticTypes[number]; requestId: string;
   kind: typeof diagnosticKinds[number]; seq?: number; attemptId?: string; source?: string; model?: string;
   outcome?: 'passed' | 'failed' | 'cancelled' | 'skipped'; durationMs?: number;
-  errorCode?: typeof diagnosticErrors[number]; retryAfterSeconds?: number; inputTokens?: number; outputTokens?: number; free?: boolean;
+  errorCode?: typeof diagnosticErrors[number]; retryAfterSeconds?: number; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; free?: boolean;
   // Content-free reply ending on a successful attempt.finish: mapped finish_reason, whether the reply held tool calls, reasoning tokens when reported.
   codingToolTurn?: boolean; dispatchedToolCallPassed?: boolean; firstOutputMs?: number;
   finishReason?: typeof diagnosticFinishReasons[number]; hadToolCalls?: boolean; reasoningTokens?: number;
@@ -138,6 +138,9 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
   for (const field of ['promptBytes', 'responseBytes', 'maxOutputTokens'] as const) if (integer(v[field])) result[field] = v[field];
   if (integer(v.lastProgressAt) && v.lastProgressAt <= 8640000000000000) result.lastProgressAt = v.lastProgressAt;
   if (result.type === 'attempt.finish') {
+    if (integer(v.cachedInputTokens) && (result.inputTokens === undefined || v.cachedInputTokens <= result.inputTokens)) {
+      result.cachedInputTokens = v.cachedInputTokens;
+    }
     if (typeof v.dispatchedToolCallPassed === 'boolean') result.dispatchedToolCallPassed = v.dispatchedToolCallPassed;
     if (typeof v.codingToolTurn === 'boolean') result.codingToolTurn = v.codingToolTurn;
     if (finite(v.firstOutputMs)) result.firstOutputMs = v.firstOutputMs;

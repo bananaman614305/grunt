@@ -1,5 +1,5 @@
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
-import { SourceError, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure } from './source-contract.js';
+import { SourceError, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure, validCachedInputTokens } from './source-contract.js';
 import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
@@ -518,6 +518,7 @@ export class SourceStatus {
       try {
         const result = await withAttemptStream(source.id, () => this.observedComplete(source, request, signal, guard, output)), ending = endingOf(result);
         const model = answeredModel.get(result);
+        const cachedInputTokens = validCachedInputTokens(result.cachedInputTokens, result.inputTokens);
         this.diagnostics!.record({ ...sanitizeSafeDiagnosticMetadata(result.diagnostics), ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
           ...(firstProgressAt === undefined ? {} : { firstOutputMs: Math.max(0, firstProgressAt - started) }),
           ...(toolChoiceEvidence.allConstrained && request.expectedFunctionCall ? { dispatchedToolCallPassed: !!result.calls?.some(call =>
@@ -530,6 +531,7 @@ export class SourceStatus {
           ...(typeof result.free === 'boolean' ? { free: result.free } : {}),
           ...(result.finishReason === 'length' ? { failureReason: 'length' } : {}),
           ...(result.inputTokens === undefined ? {} : { inputTokens: result.inputTokens }),
+          ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
           ...(result.outputTokens === undefined ? {} : { outputTokens: result.outputTokens }),
           ...(ending?.finish ? { finishReason: ending.finish } : {}),
           ...(ending?.providerFinish ? { providerFinishReason: ending.providerFinish } : {}),

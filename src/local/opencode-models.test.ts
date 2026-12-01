@@ -53,14 +53,32 @@ it('reports OpenCode step usage once, including cached input and reasoning outpu
   }));
   const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher });
   try {
-    await expect(driver.complete(request('hello'), signal())).resolves.toEqual({ text: 'ok', inputTokens: 143, outputTokens: 22 });
+    await expect(driver.complete(request('hello'), signal())).resolves.toEqual({ text: 'ok', inputTokens: 143, cachedInputTokens: 15, outputTokens: 22 });
+  } finally { await driver.close(); }
+});
+
+it('treats multi-step cachedInputTokens as unknown when any step omits cache.read instead of using the last step', async () => {
+  const final = { input: 20, output: 3, cache: { read: 5, write: 2 }, reasoning: 7 };
+  const fake = backend(() => Response.json({
+    info: { tokens: final },
+    parts: [
+      { type: 'step-finish', tokens: { input: 100, output: 4, cache: { write: 6 }, reasoning: 8 } },
+      { type: 'text', text: 'ok' },
+      { type: 'step-finish', tokens: final }
+    ]
+  }));
+  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher });
+  try {
+    const reply = await driver.complete(request('hello'), signal());
+    expect(reply).toEqual({ text: 'ok', inputTokens: 133, outputTokens: 22 });
+    expect(reply).not.toHaveProperty('cachedInputTokens');
   } finally { await driver.close(); }
 });
 
 it.each([
   [{ input: 0, output: 0 }, { inputTokens: 0, outputTokens: 0 }],
   [{ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, {}],
-  [{ total: 0, input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, { inputTokens: 0, outputTokens: 0 }],
+  [{ total: 0, input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }],
   [{ input: 70, output: -1 }, { inputTokens: 70 }],
   [{ output: 58, reasoning: 17 }, { outputTokens: 75 }],
   [undefined, {}],

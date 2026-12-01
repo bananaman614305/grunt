@@ -22,7 +22,7 @@ import { quotaRetryAfter } from './quota-timing.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
 import { bannedResponse } from './provider-refusal.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 
@@ -333,7 +333,9 @@ export class BeatAPI implements Source {
       this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
       this.nextModel = grant.version === 2 && model === BEATAPI_MODEL ? 1 : 0;
       if (truncated) return truncatedCompletion(message.content, usage, choice.finish_reason);
-      return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(calls.length ? { calls } : {}), inputTokens: usage.prompt_tokens as number, outputTokens: usage.completion_tokens as number },
+      const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
+      const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
+      return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
         choice.finish_reason, usage, calls.length > 0);
     } catch (error) {
       // A transport failure can still leave an inference completing upstream.
