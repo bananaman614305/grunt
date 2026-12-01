@@ -345,7 +345,7 @@ export async function collectUiSnapshot(options: {
     let sawAttemptBucket = false;
     let hasHourlyReasoning = false;
     for (const bucket of metrics.buckets) {
-      if (bucket.dimensions.type === 'request.finish') {
+      if (bucket.dimensions.type === 'request.finish' && bucket.dimensions.outcome !== 'skipped') {
         totals.requests += bucket.count;
         if (bucket.dimensions.outcome === 'passed') totals.requestsPassed += bucket.count;
         else if (bucket.dimensions.outcome === 'cancelled') totals.requestsCancelled += bucket.count;

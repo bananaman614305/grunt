@@ -421,7 +421,7 @@ export class DiagnosticsStore {
     const result: DiagnosticSummary = { streamId: this.streamId, window: { since, until }, requests: { total: 0, succeeded: 0, failed: 0, cancelled: 0 }, attempts: attemptSummary(), providers: [], health: this.health() };
     const providers = new Map<string, DiagnosticAttemptSummary>();
     for (const row of rows) {
-      if (row.type === 'request.finish') { result.requests.total++; if (row.outcome === 'passed') result.requests.succeeded++; else if (row.outcome === 'cancelled') result.requests.cancelled++; else result.requests.failed++; }
+      if (row.type === 'request.finish' && row.outcome !== 'skipped') { result.requests.total++; if (row.outcome === 'passed') result.requests.succeeded++; else if (row.outcome === 'cancelled') result.requests.cancelled++; else result.requests.failed++; }
       if (row.type !== 'attempt.finish') continue;
       const source = row.source ?? 'unknown'; let provider = providers.get(source); if (!provider) { provider = attemptSummary(); providers.set(source, provider); }
       for (const summary of [result.attempts, provider]) {
