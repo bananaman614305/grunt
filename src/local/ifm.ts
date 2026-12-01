@@ -11,7 +11,7 @@ import type { FreeApiGrant } from './free-api.js';
 import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter, quotaSeconds } from './quota-timing.js';
-import { completionEnding, endingOf, extractCachedInputTokens, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
+import { completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import type { Completion, Message, ModelRequest, Source, ToolCall } from './source-contract.js';
 
@@ -266,7 +266,7 @@ export class Ifm implements Source {
         const choice = object(body.choices[0]), message = object(choice.message);
         if (message.refusal) throw new SourceError('refused', 'IFM refused the request');
         // IFM's documents call the field reasoning_content; live responses named it reasoning. Keep whichever arrives.
-        reasoning = typeof message.reasoning_content === 'string' ? message.reasoning_content : typeof message.reasoning === 'string' ? message.reasoning : undefined;
+        reasoning = extractReasoningText(message);
         if (lengthLimited(choice.finish_reason)) reply = truncatedCompletion(message.content, usage, choice.finish_reason, reasoning ? { reasoning } : undefined);
         else {
           if (!['stop', 'tool_calls'].includes(String(choice.finish_reason)) || !(message.content === undefined || message.content === null || typeof message.content === 'string')) throw new Error('Invalid completion');
@@ -285,7 +285,11 @@ export class Ifm implements Source {
       }
       // A reply cut off by its token budget keeps its visible text; an unfinished tool call is dropped. The template's
       // newline before the answer is not part of it.
-      if (reply.finishReason === 'length') return { ...reply, text: reply.text.replace(/^\n+/, '') };
+      if (reply.finishReason === 'length') {
+        const ended = endingOf(reply);
+        const trimmed = { ...reply, text: reply.text.replace(/^\n+/, '') };
+        return ended ? withEnding(trimmed, ended) : trimmed;
+      }
       const calls = validateReturnedToolCalls(reply.calls, validators, {
         historyMessages: [request.messages],
         onInvalidCalls: () => { throw new Error('Invalid tools'); }

@@ -123,14 +123,21 @@ it('accepts the documented reasoning_content field name too', async () => {
   await client.complete(ask(), AbortSignal.timeout(5000));
   await client.complete(ask({ messages: [{ role: 'user', content: 'q' }, { role: 'assistant', content: 'Answer.' }, { role: 'user', content: 'again' }] }), AbortSignal.timeout(5000));
   expect(bodyOf(fetcher, 1).messages[1].reasoning_content).toBe('because');
+  const masked = api(() => Response.json(reply({ content: 'Answer.', reasoning_content: '', reasoning: 'fallback thought' })));
+  await expect(source(masked).complete(ask(), AbortSignal.timeout(5000)))
+    .resolves.toEqual({ text: 'Answer.', reasoning: 'fallback thought', inputTokens: 17, outputTokens: 9 });
 });
 
 it('reports a reply cut off by its budget as length-limited and drops its unfinished tool call', async () => {
   await approved();
   const cut = api(() => Response.json(reply({ content: '\nPartial answer', tool_calls: [{ id: 'c', type: 'function', function: { name: 'scout_probe', arguments: '{"val' } }] },
-    { choices: [{ finish_reason: 'length', message: { role: 'assistant', content: '\nPartial answer', tool_calls: [{ id: 'c', type: 'function', function: { name: 'scout_probe', arguments: '{"val' } }] } }], usage: { prompt_tokens: 20, completion_tokens: 64 } })));
-  await expect(source(cut).complete(ask({ tools: [tool], maxTokens: 64 }), AbortSignal.timeout(5000)))
-    .resolves.toEqual({ text: 'Partial answer', finishReason: 'length', inputTokens: 20, outputTokens: 64 });
+    {
+      choices: [{ finish_reason: 'length', message: { role: 'assistant', content: '\nPartial answer', reasoning_content: '', reasoning: 'truncated thought', tool_calls: [{ id: 'c', type: 'function', function: { name: 'scout_probe', arguments: '{"val' } }] } }],
+      usage: { prompt_tokens: 20, completion_tokens: 64, completion_tokens_details: { reasoning_tokens: 18 } }
+    })));
+  const result = await source(cut).complete(ask({ tools: [tool], maxTokens: 64 }), AbortSignal.timeout(5000));
+  expect(result).toEqual({ text: 'Partial answer', reasoning: 'truncated thought', finishReason: 'length', inputTokens: 20, outputTokens: 64 });
+  expect(endingOf(result)).toEqual({ finish: 'length', providerFinish: 'length', toolCalls: false, reasoningTokens: 18 });
 });
 
 it('stops on HTTP 402 and never treats it as quota', async () => {
@@ -362,9 +369,10 @@ it('assembles parallel tool calls delivered whole or in indexed fragments', asyn
 
 it('reports a stream cut off by the output budget as length-limited, even with only reasoning', async () => {
   await approved();
-  const cut = [chunk({ role: 'assistant' }), chunk({ reasoning: 'thinking without end' }), chunk({}, { usage: { prompt_tokens: 20, completion_tokens: 64 } }, 'length'), '[DONE]'];
-  await expect(source(api(() => sse(cut))).complete(ask({ maxTokens: 64 }), AbortSignal.timeout(5000)))
-    .resolves.toEqual({ text: '', reasoning: 'thinking without end', finishReason: 'length', inputTokens: 20, outputTokens: 64 });
+  const cut = [chunk({ role: 'assistant' }), chunk({ reasoning: 'thinking without end' }), chunk({}, { usage: { prompt_tokens: 20, completion_tokens: 64, completion_tokens_details: { reasoning_tokens: 64 } } }, 'length'), '[DONE]'];
+  const result = await source(api(() => sse(cut))).complete(ask({ maxTokens: 64 }), AbortSignal.timeout(5000));
+  expect(result).toEqual({ text: '', reasoning: 'thinking without end', finishReason: 'length', inputTokens: 20, outputTokens: 64 });
+  expect(endingOf(result)).toEqual({ finish: 'length', providerFinish: 'length', toolCalls: false, reasoningTokens: 64 });
 });
 
 it.each([
