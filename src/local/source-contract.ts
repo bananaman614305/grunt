@@ -97,12 +97,52 @@ export function messageBytes(content: MessageContent): number {
 }
 
 // Conservative serialized payload byte estimate (messages + tool schemas) used for
-// pre-flight context/size guards before selecting a capped route.
+// pre-flight hard body-limit guards before selecting a byte-capped route.
 export function estimatedRequestBytes(request: Pick<ModelRequest, 'messages' | 'tools'>): number {
   return Buffer.byteLength(JSON.stringify({
     messages: request.messages,
     ...(request.tools.length ? { tools: request.tools } : {})
   }));
+}
+
+// Conservative lower-bound token count for text/tool payloads. Collapses long runs
+// of identical characters (which BPE tokenizers compress heavily) and divides by 6
+// effective UTF-16 code units per token so token-efficient prompts that fit a route
+// are never falsely skipped.
+function minTokensForText(text: string): number {
+  let effective = 0;
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    let end = i + 1;
+    while (end < text.length && text.charCodeAt(end) === code) end++;
+    const run = end - i;
+    effective += run >= 16 ? Math.floor(run / 16) : run;
+    i = end;
+  }
+  return Math.floor(effective / 6);
+}
+
+export function estimatedMinInputTokens(request: Pick<ModelRequest, 'messages' | 'tools'>): number {
+  let tokens = 0;
+  for (const message of request.messages) {
+    if (typeof message.content === 'string') {
+      tokens += minTokensForText(message.content);
+    } else {
+      for (const part of message.content) {
+        if (part.type === 'text') tokens += minTokensForText(part.text);
+      }
+    }
+    if (message.tool_calls?.length) {
+      for (const call of message.tool_calls) {
+        tokens += minTokensForText(call.function.name) + minTokensForText(call.function.arguments);
+      }
+    }
+  }
+  if (request.tools.length) {
+    tokens += minTokensForText(JSON.stringify(request.tools));
+  }
+  return tokens;
 }
 
 export interface Message { role: string; content: MessageContent; tool_call_id?: string; tool_calls?: ToolCall[] }
@@ -230,6 +270,8 @@ export interface Source {
   supportsFunctionTools?: boolean | undefined;
   // Optional maximum serialized request payload size in UTF-8 bytes accepted by this route.
   maxRequestBytes?: number | undefined;
+  // Optional verified input-token ceiling used as a conservative automatic-routing guard.
+  maxInputTokens?: number | undefined;
   // Function tools reach the model as a JSON envelope inside a prompt (JsonToolBridge) instead of the provider's own
   // tool-calling interface. Such a model can only be told, not made, to call tools, so routing tries sources with
   // native tool calling first. See docs/router.md.

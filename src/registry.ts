@@ -1038,14 +1038,7 @@ export function publishedV4Registry(registry: Registry, now = Date.now()): Regis
 }
 function legacyFeed(registry: Registry): Registry {
   const { declarativeMigrations: _migrations, openAiMigrations: _openAiMigrations, nativeBrowserAuth: _nativeBrowserAuth, ...legacy } = registry;
-  return {
-    ...legacy,
-    adapters: legacy.adapters.map(adapter => {
-      if (!isDeclarativeAdapter(adapter) || adapter.declarative.maxRequestBytes === undefined) return adapter;
-      const { maxRequestBytes: _maxRequestBytes, ...declarative } = adapter.declarative;
-      return { ...adapter, declarative };
-    })
-  };
+  return legacy;
 }
 const requiresV4DeclarativeApp = (adapter: Adapter) =>
   isDeclarativeAppAdapter(adapter) && adapter.declarativeApp.seedFiles !== undefined;

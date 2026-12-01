@@ -761,45 +761,50 @@ it('treats an elapsed cold-probe budget with pending probes as transient rather 
   }
 });
 
-it('skips routes whose maxRequestBytes cannot fit the prompt pre-flight without cooling them down', async () => {
-  const capped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxRequestBytes: 200 };
+it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt pre-flight while routing large prompts known to fit', async () => {
+  const tokenCapped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxInputTokens: 28000 };
   const full: Source = { ...source('gemini'), supportsFunctionTools: true };
   const skippedEvents: { source: string; reason: string }[] = [];
   const poolRegistry = {
     ...bundledRegistry,
     adapters: ['orcarouter', 'gemini'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
   };
-  const router = new StickyRouter([capped, full], {
+  const router = new StickyRouter([tokenCapped, full], {
     registry: () => poolRegistry,
     random: () => 0,
     observe: (id, reason, skipped) => { if (skipped) skippedEvents.push({ source: id, reason }); }
   });
   try {
-    const large: ModelRequest = { ...request, messages: [{ role: 'user', content: 'a'.repeat(500) }], tools: piTools };
-    await expect(router.complete(large, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'gemini done' });
-    expect(capped.complete).not.toHaveBeenCalled();
+    // 1. Oversized diverse prompt (> 28,000 conservative minimum tokens) is skipped pre-flight on automatic routing with no cooldown.
+    const oversized: ModelRequest = { ...request, messages: [{ role: 'user', content: 'alpha '.repeat(30000) }], tools: piTools };
+    await expect(router.complete(oversized, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'gemini done' });
+    expect(tokenCapped.complete).not.toHaveBeenCalled();
     expect(full.complete).toHaveBeenCalledOnce();
     expect(skippedEvents).toContainEqual({ source: 'orcarouter', reason: 'request_too_large' });
     expect(router.cooldown('orcarouter')).toBeUndefined();
 
-    // Explicit oversized selection fails fast with RequestError (HTTP 400) without cooling down the route.
-    await expect(router.complete({ ...large, model: 'orcarouter' }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
-    expect(capped.complete).not.toHaveBeenCalled();
-    expect(router.cooldown('orcarouter')).toBeUndefined();
-
-    // Subsequent smaller prompt still routes cleanly to the capped source.
-    const small: ModelRequest = { ...request, messages: [{ role: 'user', content: 'hi' }], tools: [] };
-    await expect(router.complete(small, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
-    expect(capped.complete).toHaveBeenCalledOnce();
+    // 2. Boundary regression: a large serialized prompt known to fit (120 KB = 20K words, or 200 KB repeated chars)
+    // still routes cleanly to orcarouter on both automatic and explicit routing.
+    const largeWordsThatFit: ModelRequest = { ...request, messages: [{ role: 'user', content: 'alpha '.repeat(20000) }], tools: piTools };
+    await expect(router.complete(largeWordsThatFit, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
+    const largeTokenEfficient: ModelRequest = { ...request, messages: [{ role: 'user', content: 'a'.repeat(200000) }], tools: piTools };
+    await expect(router.complete(largeTokenEfficient, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
+    // Explicit routing never falsely rejects locally on the heuristic token estimate.
+    await expect(router.complete({ ...oversized, model: 'orcarouter' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
+    expect(tokenCapped.complete).toHaveBeenCalledTimes(3);
   } finally {
     await router.close();
   }
 
-  // When only capped routes exist and all reject by size, fail with RequestError instead of pool exhaustion.
-  const onlyCapped = new StickyRouter([capped], { registry: () => poolRegistry, random: () => 0 });
+  // Hard wire-body byte caps (maxRequestBytes) still reject locally on both automatic and explicit requests.
+  const byteCapped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxRequestBytes: 200 };
+  const onlyByteCapped = new StickyRouter([byteCapped], { registry: () => poolRegistry, random: () => 0 });
   try {
-    await expect(onlyCapped.complete({ ...request, messages: [{ role: 'user', content: 'b'.repeat(500) }] }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
+    const overBytes: ModelRequest = { ...request, messages: [{ role: 'user', content: 'b'.repeat(500) }] };
+    await expect(onlyByteCapped.complete({ ...overBytes, model: 'orcarouter' }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
+    await expect(onlyByteCapped.complete(overBytes, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
+    expect(byteCapped.complete).not.toHaveBeenCalled();
   } finally {
-    await onlyCapped.close();
+    await onlyByteCapped.close();
   }
 });

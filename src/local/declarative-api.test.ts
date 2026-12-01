@@ -950,7 +950,7 @@ it('lets an active compatibleApi stream finish on the old client when a registry
   }
 });
 
-it('exposes maxRequestBytes and classifies local body caps and upstream context-limit 400/413 responses as request_size', async () => {
+it('exposes maxRequestBytes/maxInputTokens and classifies body caps and upstream context-limit 400/413 responses as request_size', async () => {
   const entry = promoAdapter({
     declarative: {
       ...promoAdapter().declarative,
@@ -962,6 +962,7 @@ it('exposes maxRequestBytes and classifies local body caps and upstream context-
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({ data: [{ id: entry.model, context_length: 65536, pricing: { request: '0' } }] }))
     .mockResolvedValueOnce(Response.json({ error: { message: 'This model maximum context length is 28000 tokens, however your messages resulted in 28401 tokens.' } }, { status: 400 }))
+    .mockResolvedValueOnce(Response.json({ error: { code: 'free_rate_limited', type: 'invalid_request_error', message: '提示词超过限制', metadata: { reason: 'err_free_prompt_cap', retryable: false } } }, { status: 400 }))
     .mockResolvedValueOnce(Response.json({ error: { code: 'request_too_large' } }, { status: 413 }));
   const source = new DeclarativeApi(entry.id, {
     directory,
@@ -970,8 +971,11 @@ it('exposes maxRequestBytes and classifies local body caps and upstream context-
     fetcher,
     now: () => NOW
   });
+  const orca = new DeclarativeApi('orcarouter', { directory });
   try {
     expect(source.maxRequestBytes).toBe(2048);
+    expect(orca.maxInputTokens).toBe(28000);
+    expect(orca.maxRequestBytes).toBeUndefined();
     // Exceeding maxRequestBytes fails locally with failureReason 'request_size' before hitting chat.completions.
     await expect(source.complete({
       model: entry.id, cwd: directory, tools: [], stream: false,
@@ -982,8 +986,13 @@ it('exposes maxRequestBytes and classifies local body caps and upstream context-
     });
     expect(fetcher).toHaveBeenCalledTimes(1); // Only /models, never /chat/completions.
 
-    // Upstream HTTP 400 context-length error and HTTP 413 classify as request_size without leaking upstream text.
+    // Upstream HTTP 400 context-length error, OrcaRouter localized err_free_prompt_cap, and HTTP 413 classify as request_size.
     const small: ModelRequest = { model: entry.id, cwd: directory, tools: [], stream: false, messages: [{ role: 'user', content: 'ok' }] };
+    await expect(source.complete(small, AbortSignal.timeout(1000))).rejects.toMatchObject({
+      code: 'refused',
+      message: `${entry.id} rejected prompt exceeding its context limit`,
+      diagnostics: { httpStatus: 400, failureReason: 'request_size' }
+    });
     await expect(source.complete(small, AbortSignal.timeout(1000))).rejects.toMatchObject({
       code: 'refused',
       message: `${entry.id} rejected prompt exceeding its context limit`,
@@ -995,5 +1004,6 @@ it('exposes maxRequestBytes and classifies local body caps and upstream context-
     });
   } finally {
     await source.close();
+    await orca.close();
   }
 });

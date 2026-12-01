@@ -326,23 +326,37 @@ it('rejects exhausted startup read contention without deleting durable observati
   expect((await (await open(path)).snapshot(11000)).performance.find(row => row.profile === 'all')!.value.samples).toBe(1);
 });
 
-it.each([false, true])('honors a short HTTP 529 hint on the first blip, then escalates consecutive 529s to retirement and resets on success (stored=%s)', async stored => {
+it.each([false, true])('keeps concurrent HTTP 529 stragglers in one episode while escalating sequential post-cooldown 529s to retirement (stored=%s)', async stored => {
   let now = 10000;
   const path = await directory();
   const status = new SourceStatus(['runcrate', 'livekit'], () => now);
   if (stored) await status.setRoutingHistory(await open(path));
   const failing = source('runcrate'), fallback = source('livekit');
-  failing.complete.mockRejectedValue(new SourceError('upstream', 'Temporary overload', 11, undefined, { httpStatus: 529 }));
+  const overload = () => new SourceError('upstream', 'Temporary overload', 11, undefined, { httpStatus: 529 });
   const value = router([failing, fallback], status, () => now);
-  const expectedSeconds = [11, 60, 120, 240, RETIRED_REOPEN_MS / 1000];
-  for (const [index, seconds] of expectedSeconds.entries()) {
-    await value.complete({ ...request, userMessages: [`hinted 529 task ${index}`] }, AbortSignal.timeout(1000));
-    expect(value.cooldown('runcrate')!.until - now).toBe(seconds * 1000);
-    expect(status.routingBackoff('runcrate')!.streak).toBe(index + 1);
-    expect(value.retired('runcrate')).toBe(index === RETIRE_AFTER_FAILURES - 1);
-    now += seconds * 1000 + (index === RETIRE_AFTER_FAILURES - 1 ? -1 : 1);
+
+  // Five concurrent in-flight 529s from one short burst must NOT advance the streak or retire the route.
+  const firstStart = now;
+  for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) {
+    await value.recordFailure('runcrate', overload());
+    expect(status.routingBackoff('runcrate')!.streak).toBe(1);
+    expect(value.retired('runcrate')).toBe(false);
+    now += 200;
   }
-  expect(failing.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES);
+  expect(value.cooldown('runcrate')!.until).toBe(firstStart + 4 * 200 + 11000);
+
+  // Sequential post-cooldown 529s advance the streak and escalate cleanly to retirement.
+  now = value.cooldown('runcrate')!.until + 1;
+  failing.complete.mockRejectedValue(overload());
+  const expectedAfterBurst = [60, 120, 240, RETIRED_REOPEN_MS / 1000];
+  for (const [offset, seconds] of expectedAfterBurst.entries()) {
+    await value.complete({ ...request, userMessages: [`hinted 529 task ${offset}`] }, AbortSignal.timeout(1000));
+    expect(value.cooldown('runcrate')!.until - now).toBe(seconds * 1000);
+    expect(status.routingBackoff('runcrate')!.streak).toBe(offset + 2);
+    expect(value.retired('runcrate')).toBe(offset === expectedAfterBurst.length - 1);
+    now += seconds * 1000 + (offset === expectedAfterBurst.length - 1 ? -1 : 1);
+  }
+  expect(failing.complete).toHaveBeenCalledTimes(expectedAfterBurst.length);
   if (stored) {
     const restored = new SourceStatus(['runcrate', 'livekit'], () => now);
     await restored.setRoutingHistory(await open(path));

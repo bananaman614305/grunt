@@ -26,6 +26,7 @@ import {
   SourceError,
   answeredBy,
   canReplay,
+  estimatedMinInputTokens,
   estimatedRequestBytes,
   guardToolCalls,
   lengthLimited,
@@ -197,6 +198,7 @@ export class Sources {
     const source = this.sources.find(source => source.id === id);
     return source !== undefined && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
+      && (!request || request.model === id || source.maxInputTokens === undefined || estimatedMinInputTokens(request) <= source.maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
       && !router.retired(id) && (router.cooldown(id)?.until ?? 0) <= (this.routing?.now ?? Date.now)();
   }
@@ -542,7 +544,8 @@ export class Sources {
         skipped.set(source.id, 'request context needs approval');
         continue;
       }
-      if (source.maxRequestBytes !== undefined && estimatedRequestBytes(payload) > source.maxRequestBytes) {
+      if (source.maxRequestBytes !== undefined && estimatedRequestBytes(payload) > source.maxRequestBytes
+        || automatic && source.maxInputTokens !== undefined && estimatedMinInputTokens(payload) > source.maxInputTokens) {
         this.observeRoute(source.id, 'request_too_large', true);
         if (!automatic) throw new RequestError(`${source.id} request exceeds its context or size limit`);
         skipped.set(source.id, 'prompt exceeds route context or size limit');

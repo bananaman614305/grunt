@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, estimatedRequestBytes, needsFunctionTools, toolCapable, NO_TOOL_SOURCE } from './source-contract.js';
+import { RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, estimatedMinInputTokens, estimatedRequestBytes, needsFunctionTools, toolCapable, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -438,8 +438,21 @@ export class StickyRouter {
       }
       return bytes;
     };
+    const tokenCache = new Map<ModelRequest, number>();
+    const requestMinTokens = (input: ModelRequest) => {
+      let tokens = tokenCache.get(input);
+      if (tokens === undefined) {
+        tokens = estimatedMinInputTokens(input);
+        tokenCache.set(input, tokens);
+      }
+      return tokens;
+    };
+    // Hard wire-body byte limits apply everywhere. Conservative token-window estimates
+    // skip doomed routes during automatic routing only, never blocking an explicit caller
+    // whose token-efficient prompt or higher-tier account may fit upstream.
     const exceedsSizeLimit = (source: Source, input: ModelRequest) =>
-      source.maxRequestBytes !== undefined && requestBytes(input) > source.maxRequestBytes;
+      source.maxRequestBytes !== undefined && requestBytes(input) > source.maxRequestBytes
+      || !explicit && source.maxInputTokens !== undefined && requestMinTokens(input) > source.maxInputTokens;
     const attempted = new Set<string>(), refused = new Set<string>(), sizeRefused = new Set<string>();
     let imageRefusal: SourceError | undefined;
     const observedEligible = new Set<string>();

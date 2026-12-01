@@ -171,13 +171,19 @@ function nextGeneral(previous: RoutingBackoff | undefined, error: SourceError, s
     const until = at + seconds * 1000;
     return previous ? { ...previous, until: Math.max(previous.until, until) } : { code: error.code, signature: 'hint:::', streak: 1, at, until };
   }
+  const isOverload = error.code === 'upstream' && error.diagnostics?.httpStatus === 529;
   const signature = routingFailureSignature(error);
+  // Concurrent HTTP 529 stragglers arriving while an overload cooldown is already active
+  // belong to the same episode: keep the streak unchanged until a post-cooldown attempt fails.
+  if (isOverload && previous?.signature === signature && at < previous.until) {
+    return { ...previous, until: Math.max(previous.until, at + seconds * 1000) };
+  }
   const repeated = error.code !== 'quota' && previous?.signature === signature && at >= previous.at && at - previous.at <= ROUTING_HISTORY_TTL_MS;
   const streak = repeated ? Math.min(RETIRE_AFTER_FAILURES, previous.streak + 1) : 1;
   // Explicit provider/reset hints bypass adaptive multiplication, including zero.
   // Consecutive HTTP 529 overload responses escalate from a floor so short
   // server hints (e.g. 11s) still honor a first blip without thrashing during sustained overload.
-  const overloadFloor = error.code === 'upstream' && error.diagnostics?.httpStatus === 529 && streak > 1
+  const overloadFloor = isOverload && streak > 1
     ? Math.min(MAX_ADAPTIVE_BACKOFF_SECONDS, OVERLOAD_RETRY_BASE_SECONDS * 2 ** (streak - 2))
     : 0;
   const baseDelay = adaptive && !upstreamRetryHint(error) ? Math.min(MAX_ADAPTIVE_BACKOFF_SECONDS, seconds * 2 ** (streak - 1)) : seconds;

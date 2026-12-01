@@ -54,6 +54,13 @@ import { emitStreamText, resetUncommittedStreamReply } from './attempt-context.j
 import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
 export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
+// Verified free-tier input-token ceilings not published in /v1/models.
+// OrcaRouter documents an unpublished free-tier per-request prompt token cap
+// (https://docs.orcarouter.ai/routing/free-models -> HTTP 400 metadata.reason="err_free_prompt_cap");
+// live daemon traces passed up to 28,064 input tokens and failed from 28,401 upward.
+export const KNOWN_MAX_INPUT_TOKENS: Readonly<Record<string, number>> = {
+  orcarouter: 28000
+};
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
 const COMPLETION_MAX_BYTES = 4 * 1024 * 1024;
@@ -513,6 +520,7 @@ export class DeclarativeApi implements Source {
   get idleMs() { return this.entry()?.declarative.streamTiming?.idleMs; }
   get slowUpstream() { return this.entry()?.declarative.streamTiming?.slowUpstream; }
   get maxRequestBytes() { return this.entry()?.declarative.maxRequestBytes; }
+  get maxInputTokens() { return KNOWN_MAX_INPUT_TOKENS[this.id]; }
 
   quotaWindow(): QuotaWindow | undefined {
     const window = this.accountAllowance?.value.window;
@@ -723,6 +731,9 @@ export class DeclarativeApi implements Source {
       const code = typeof scope.code === 'string' ? scope.code : '';
       const type = typeof scope.type === 'string' ? scope.type : '';
       const message = typeof scope.message === 'string' ? scope.message : '';
+      const metadata = object(scope.metadata);
+      const reason = typeof metadata.reason === 'string' ? metadata.reason : '';
+      if (reason === 'err_free_prompt_cap') return true;
       if (/^(?:context_length_exceeded|prompt_too_long|request_too_large|max_tokens_exceeded)$/i.test(code)
         || /^(?:context_length_exceeded|prompt_too_long|request_too_large)$/i.test(type)) return true;
       if (/\b(?:maximum context length|context[_ ]length[_ ]exceeded|context window|prompt is too long|too many (?:input )?tokens|exceeds? (?:the )?(?:max(?:imum)? )?(?:context|input|token|prompt)|input(?: length| tokens)? (?:exceed|too long)|max(?:imum)? (?:input )?tokens? (?:is|of|limit))\b/i.test(message)) {

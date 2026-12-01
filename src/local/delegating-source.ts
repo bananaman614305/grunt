@@ -29,6 +29,7 @@ export class DelegatingSource implements Source {
   get availabilityTimeoutMs() { return this.source.availabilityTimeoutMs; }
   get slowUpstream() { return this.source.slowUpstream; }
   get maxRequestBytes() { return this.source.maxRequestBytes; }
+  get maxInputTokens() { return this.source.maxInputTokens; }
   accountRefused() { return this.source.accountRefused?.() ?? false; }
 
   available(signal?: AbortSignal) {
