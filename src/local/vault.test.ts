@@ -504,7 +504,7 @@ it('dispatches BeatAPI directly via local vault without copying raw keys into be
     await writeVaultEntry('beatapi', { api_key: 'sk-beatapi-replacement-unverified', source: 'import' }, directory);
     await expect(readBeatAPIGrant(directory, {})).rejects.toMatchObject({ code: 'logged_out' });
     expect(await source.available()).toBe(false);
-    expect(server.seen).toHaveLength(5);
+    expect(server.seen).toHaveLength(6);
   } finally {
     await source.close();
     await diagnostics.close();
