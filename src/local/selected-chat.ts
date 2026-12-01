@@ -1,4 +1,4 @@
-import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
+import { extractCachedInputTokens, lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
 import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
 import { classifyHttpFailure } from './provider-error.js';
 import { observeServedModel } from './diagnostic-types.js';
@@ -45,6 +45,7 @@ export function selectedReply(id: string, payload: unknown, request: ModelReques
   const text = typeof message.content === 'string' ? message.content : '';
   if (!text && !calls.length) throw new SourceError('upstream', `${id} returned an empty completion`);
   const inputTokens = tokens(usage.prompt_tokens), outputTokens = tokens(usage.completion_tokens);
-  return withObservedEnding({ text, ...(calls.length ? { calls } : {}), ...(inputTokens === undefined ? {} : { inputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) },
+  const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
+  return withObservedEnding({ text, ...(calls.length ? { calls } : {}), ...(inputTokens === undefined ? {} : { inputTokens }), ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) },
         choice.finish_reason, usage, calls.length > 0);
 }

@@ -7,7 +7,7 @@ import { abortable, createActivityTimeout } from './http-transport.js';
 import { modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { completionEnding, endingOf, messageText, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source-contract.js';
+import { completionEnding, endingOf, extractCachedInputTokens, messageText, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source-contract.js';
 import { emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { observeAvailabilityFailure } from './provider-error.js';
 import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
@@ -406,7 +406,9 @@ export class Kilo implements Source {
         throw fail('upstream', 'Kilo ended in a tool call but returned none', 'response_tools');
       }
       if (!reply.text.trim() && !calls.length) throw unusable('Kilo returned an empty completion', 'response_empty');
-      return withEnding({ servedModel: model, free: true, text: reply.text, ...(calls.length ? { calls } : {}), inputTokens: streamUsage.prompt_tokens as number, outputTokens: streamUsage.completion_tokens as number },
+      const inputTokens = streamUsage.prompt_tokens as number, outputTokens = streamUsage.completion_tokens as number;
+      const cachedInputTokens = extractCachedInputTokens(streamUsage, inputTokens);
+      return withEnding({ servedModel: model, free: true, text: reply.text, ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
         completionEnding(finish, streamUsage, calls.length > 0));
     }
     const result = await json(response, signal, 2 * 1024 * 1024, 'chat.completions'), usage = object(result.usage);
@@ -428,7 +430,9 @@ export class Kilo implements Source {
       throw fail('upstream', 'Kilo ended in a tool call but returned none', 'response_tools');
     }
     if (!text.trim() && !calls.length) throw unusable('Kilo returned an empty completion', 'response_empty');
-    return withEnding({ servedModel: model, free: true, text, ...(calls.length ? { calls } : {}), inputTokens: usage.prompt_tokens as number, outputTokens: usage.completion_tokens as number },
+    const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
+    const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
+    return withEnding({ servedModel: model, free: true, text, ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
       completionEnding(choice.finish_reason, usage, calls.length > 0));
   }
   async close() { this.cachedModels = undefined; this.shutdown.abort(); await Promise.allSettled([...this.pending]); }

@@ -154,11 +154,21 @@ it('refreshes through official ACP before binding CLI status identity, without g
 });
 it('keeps availability metadata-only and validates exact pinned native identity before every inference', async () => {
   const f = fake(), s = source(f.processes); expect(await s.available()).toBe(true); expect(f.acp).not.toHaveBeenCalled(); expect(f.memory).not.toHaveBeenCalled();
-  expect(await s.complete(request(), AbortSignal.timeout(2000))).toEqual({ text: 'Hello.', inputTokens: 300, outputTokens: 10 });
+  expect(await s.complete(request(), AbortSignal.timeout(2000))).toEqual({ text: 'Hello.', inputTokens: 300, cachedInputTokens: 200, outputTokens: 10 });
   expect(f.requests.map(r => r.method)).toEqual(['initialize', 'session/new', 'session/prompt']);
   expect(f.acp.mock.calls[0]![1].cwd).not.toBe(directory); expect(f.acp.mock.calls[0]![1].env.HOME).toBe(process.env.HOME);
   expect(vi.mocked(open).mock.calls.map(c => c[0])).not.toContain(perchPaths(directory).authFile);
   expect(await readdir(perchPaths(directory).work)).toEqual([]);
+});
+it('preserves measured zero cache reads and omits cachedInputTokens when Perch omits cacheReadInputTokens', async () => {
+  const zero = fake({ nativeSnapshot: { turnApiUsage: { inputTokens: 100, outputTokens: 10, cacheReadInputTokens: 0, totalTokens: 110 } } });
+  await expect(source(zero.processes).complete(request(), AbortSignal.timeout(2000))).resolves.toEqual({ text: 'Hello.', inputTokens: 100, cachedInputTokens: 0, outputTokens: 10 });
+  const omitted = fake({ nativeSnapshot: { turnApiUsage: { inputTokens: 100, outputTokens: 10, totalTokens: 110 } } });
+  const omittedReply = await source(omitted.processes).complete(request(), AbortSignal.timeout(2000));
+  expect(omittedReply).toEqual({ text: 'Hello.', inputTokens: 100, outputTokens: 10 });
+  expect(omittedReply).not.toHaveProperty('cachedInputTokens');
+  const cut = fake({ stopReason: 'max_tokens', envelope: '{"type":"calls",' });
+  await expect(source(cut.processes).complete(request({ maxTokens: undefined }), AbortSignal.timeout(2000))).resolves.toEqual({ text: '', finishReason: 'length', inputTokens: 300, cachedInputTokens: 200, outputTokens: 10 });
 });
 it('checks current account memory switches before native inference and never configures them in Source', async () => {
   const f = fake(), s = source(f.processes);

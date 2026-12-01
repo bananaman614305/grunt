@@ -28,6 +28,7 @@ import {
   canReplay,
   estimatedMinInputTokens,
   estimatedRequestBytes,
+  extractCachedInputTokens,
   guardToolCalls,
   lengthLimited,
   markOutputDeadlineFailure,
@@ -643,12 +644,15 @@ export class Gateway implements Source {
       });
     } catch { signal.throwIfAborted(); throw new SourceError('upstream', 'grunt gateway is unavailable'); }
     if (!response.ok) throw new SourceError(response.status === 401 || response.status === 403 ? 'logged_out' : response.status === 429 ? 'quota' : 'upstream', `grunt gateway returned HTTP ${response.status}`);
-    const body = await response.json() as { choices?: { finish_reason?: unknown; message?: { content?: string | null; tool_calls?: ToolCall[] } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number } };
+    const body = await response.json() as { choices?: { finish_reason?: unknown; message?: { content?: string | null; tool_calls?: ToolCall[] } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown } };
     const message = body.choices?.[0]?.message;
     if (lengthLimited(body.choices?.[0]?.finish_reason)) return truncatedCompletion(message?.content, body.usage, body.choices?.[0]?.finish_reason);
     if (!message || (typeof message.content !== 'string' && !message.tool_calls?.length)) throw new SourceError('upstream', 'grunt gateway returned an invalid completion');
+    const cachedInputTokens = extractCachedInputTokens(body.usage, body.usage?.prompt_tokens);
     return withObservedEnding({ text: message.content ?? '', ...(message.tool_calls ? { calls: message.tool_calls } : {}),
-      ...(body.usage?.prompt_tokens === undefined ? {} : { inputTokens: body.usage.prompt_tokens }), ...(body.usage?.completion_tokens === undefined ? {} : { outputTokens: body.usage.completion_tokens }) },
+      ...(body.usage?.prompt_tokens === undefined ? {} : { inputTokens: body.usage.prompt_tokens }),
+      ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+      ...(body.usage?.completion_tokens === undefined ? {} : { outputTokens: body.usage.completion_tokens }) },
     body.choices?.[0]?.finish_reason, body.usage, !!message.tool_calls?.length);
   }
 }

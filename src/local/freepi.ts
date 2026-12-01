@@ -14,7 +14,7 @@ import { acquireFreePiAccountLease } from './freepi-lock.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 
@@ -168,8 +168,13 @@ export class FreePi implements Source {
       const checkedCalls = validatedCalls(calls, prepared.validators, request);
       if (!['stop', 'tool_calls'].includes(String(choice.finish_reason))
         || choice.finish_reason === 'tool_calls' && !checkedCalls.length || typeof message.content !== 'string' && !checkedCalls.length || !message.content && !checkedCalls.length) throw new Error('Invalid Free-Pi completion');
+      const inputTokens = count(usage.prompt_tokens) ? usage.prompt_tokens : undefined;
+      const outputTokens = count(usage.completion_tokens) ? usage.completion_tokens : undefined;
+      const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
       return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(checkedCalls.length ? { calls: checkedCalls } : {}),
-        ...(count(usage.prompt_tokens) ? { inputTokens: usage.prompt_tokens } : {}), ...(count(usage.completion_tokens) ? { outputTokens: usage.completion_tokens } : {}) },
+        ...(inputTokens === undefined ? {} : { inputTokens }),
+        ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+        ...(outputTokens === undefined ? {} : { outputTokens }) },
         choice.finish_reason, usage, checkedCalls.length > 0);
     } catch (error) {
       caller.throwIfAborted();

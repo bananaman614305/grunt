@@ -22,7 +22,7 @@ import {
   writeVaultEntry
 } from './vault.js';
 import { classifyHttpFailure } from './provider-error.js';
-import { lengthLimited, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, lengthLimited, SourceError, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 import { MetadataFlights } from './metadata-flight.js';
@@ -271,6 +271,7 @@ export class Pollinations implements Source {
       const bridge = requestBridge(request);
       if (!await this.approved()) throw new SourceError('refused', 'Pollinations data sharing is not approved; rerun usegrunt setup');
       let inputTokens = 0, outputTokens = 0;
+      let cachedInputTokens: number | undefined = 0;
       for (let attempt = 0; attempt < 2; attempt++) {
         signal.throwIfAborted();
         const grant = await this.grant();
@@ -304,13 +305,17 @@ export class Pollinations implements Source {
           throw invalidCompletion('Pollinations returned an invalid completion or usage', 'completion_usage');
         }
         inputTokens += usage.prompt_tokens as number; outputTokens += usage.completion_tokens as number;
+        const stepCached = extractCachedInputTokens(usage, usage.prompt_tokens as number);
+        cachedInputTokens = cachedInputTokens !== undefined && stepCached !== undefined && Number.isSafeInteger(cachedInputTokens + stepCached)
+          ? cachedInputTokens + stepCached : undefined;
         if (!Number.isSafeInteger(inputTokens) || !Number.isSafeInteger(outputTokens)) throw invalidCompletion('Pollinations returned invalid usage', 'completion_usage');
-        if (lengthLimited(choice.finish_reason)) return { text: '', finishReason: 'length', inputTokens, outputTokens };
+        const cachedField = cachedInputTokens === undefined ? {} : { cachedInputTokens };
+        if (lengthLimited(choice.finish_reason)) return { text: '', finishReason: 'length', inputTokens, ...cachedField, outputTokens };
         if (typeof message.content !== 'string') throw invalidCompletion('Pollinations returned an invalid completion or usage', 'response_content');
         try {
           const result = bridge.parse(stripPollinationsThinking(message.content));
           if (!result.text.trim() && !result.calls?.length) throw new Error('Empty answer');
-          return { ...result, inputTokens, outputTokens };
+          return { ...result, inputTokens, ...cachedField, outputTokens };
         }
         catch (error) {
           if (attempt === 1) {

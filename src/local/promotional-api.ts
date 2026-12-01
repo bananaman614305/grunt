@@ -1,6 +1,6 @@
 import { observeServedModel } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { completionEnding, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
+import { completionEnding, extractCachedInputTokens, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
 import type { Completion, ToolCall } from './source-contract.js';
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -17,7 +17,11 @@ function validArguments(value: string): boolean {
 }
 function completion(text: string, calls: ToolCall[], usage: Record<string, unknown>, finish?: unknown): Completion {
   const inputTokens = count(usage.prompt_tokens), outputTokens = count(usage.completion_tokens);
-  return withEnding({ text, ...(calls.length ? { calls } : {}), ...(inputTokens === undefined ? {} : { inputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) },
+  const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
+  return withEnding({ text, ...(calls.length ? { calls } : {}),
+    ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
+    ...(outputTokens === undefined ? {} : { outputTokens }) },
     completionEnding(finish, usage, calls.length > 0));
 }
 
@@ -125,7 +129,10 @@ export async function readPromotionalStream(response: Response, model: string | 
     // nonzero monetary fields even if a later chunk overwrites usage).
     observe?.event?.(chunk);
     if (seenModel && bufferedText) flushText('');
-    if (chunk.usage) usage = object(chunk.usage);
+    if (chunk.usage) {
+      const chunkUsage = object(chunk.usage);
+      if (Object.keys(chunkUsage).length) usage = chunkUsage;
+    }
     // A usage-only chunk may omit `choices`; any other chunk must carry them.
     if (chunk.choices === undefined && chunk.usage) return;
     if (!Array.isArray(chunk.choices)) throw invalid('response_choices', 'Invalid stream choices');

@@ -49,7 +49,7 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { SourceError, completionEnding, lengthLimited, requestRefusal, truncatedCompletion, withEnding } from './source-contract.js';
+import { SourceError, completionEnding, extractCachedInputTokens, lengthLimited, requestRefusal, truncatedCompletion, withEnding } from './source-contract.js';
 import { emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
@@ -410,11 +410,13 @@ function validCalls(value: unknown): value is ToolCall[] {
 function buildCompletion(text: string, calls: ToolCall[], usage: Record<string, unknown>, model: string | undefined, finish?: unknown): Completion {
   const inputTokens = count(usage.prompt_tokens) ? usage.prompt_tokens : undefined;
   const outputTokens = count(usage.completion_tokens) ? usage.completion_tokens : undefined;
+  const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
   return withEnding({
     ...(model ? { servedModel: model, free: true } : {}),
     text,
     ...(calls.length ? { calls } : {}),
     ...(inputTokens === undefined ? {} : { inputTokens }),
+    ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
     ...(outputTokens === undefined ? {} : { outputTokens })
   }, completionEnding(finish, usage, calls.length > 0));
 }

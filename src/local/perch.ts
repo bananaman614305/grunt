@@ -9,7 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { compileToolSchemas } from './tool-schema.js';
 import { readDataSharingConsent } from './data-sharing.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
-import { completionEnding, preventReplay, replayTimeout, SourceError, requestRefusal, withEnding } from './source-contract.js';
+import { completionEnding, preventReplay, replayTimeout, SourceError, requestRefusal, validCachedInputTokens, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcessOptions, PerchProcesses } from './perch-process.js';
@@ -251,7 +251,8 @@ function snapshotUsage(snapshot: Record<string, unknown>, limit: number | undefi
     || (usage.cacheReadInputTokens !== undefined && (!Number.isSafeInteger(usage.cacheReadInputTokens) || Number(usage.cacheReadInputTokens) < 0))) throw new SourceError('upstream', 'Perch returned invalid native usage');
   const inputTokens = Number(usage.inputTokens) + Number(usage.cacheReadInputTokens ?? 0), outputTokens = Number(usage.outputTokens);
   if (!Number.isSafeInteger(inputTokens) || inputTokens < 1 || outputTokens < 1 || limit !== undefined && outputTokens > limit || usage.totalTokens !== inputTokens + outputTokens) throw new SourceError('upstream', 'Perch returned invalid or over-budget native usage');
-  return { inputTokens, outputTokens };
+  const cachedInputTokens = validCachedInputTokens(usage.cacheReadInputTokens, inputTokens);
+  return { inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens };
 }
 function validatedBridge(request: ModelRequest) {
   try {
