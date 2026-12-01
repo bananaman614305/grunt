@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## 0.10.35 — 2026-11-30
+
+- Add keyless `web_search` and `web_fetch` tools to Grunt's managed Pi extension (`grunt-session.js`) backed by Exa MCP with automatic Firecrawl MCP fallback, restricted to active Grunt sessions (`provider === "grunt"`), rejecting private, local, or credentialed URLs, bounding response sizes and timeouts, and returning clean empty-result or unavailable messages when backends fail (#320, `b17dc84`).
+- Pin `opencode` strictly to `deepseek-v4.1-flash-free` across `registry/adapters.json` and all four published compatibility feeds (`site/registry.json`, `site/v2/registry.json`, `site/v3/registry.json`, and `site/v4/registry.json`), removing `big-pickle` from its live model list (#319, `2ee3398`).
+- Quarantine `reflection-beam` (`reflection/beam-free`) and unmeasured non-DeepSeek routes (`exaone`, `inferall`, `orcarouter`, `omi`, and `copilot`) as last-resort routes (`fit: "poor"`) across `registry/adapters.json` and all four published feeds so they only answer when all primary routes are unavailable (#318, `bd80dbb`).
+- Update the fresh-image substitution placeholder on text-only routes to instruct models not to guess unseen image contents and to use the `look` tool if available or say they cannot see it (#317, `8485ec0`).
+
 ## 0.10.34 — 2026-11-30
 
 - Add the on-demand `look(image_path, question)` tool to Grunt's managed Pi extension for screenshot inspection over image-capable routes only: requests send `X-Grunt-Require-Image: 1` without a session ID so the main coding session stays pinned on its primary route, bypass local housekeeping and text-only image substitution, read local image files with nonblocking bounded chunk reads, and return `"no vision model available right now"` when no image-capable route can serve the request (#315, `1b55397`).
