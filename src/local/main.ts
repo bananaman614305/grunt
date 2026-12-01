@@ -158,9 +158,7 @@ export function start(env = process.env) {
     exchange: () => telemetry.exchange(),
     synced: () => { if (acquireAccounts) recovery.synced(); }, notify: console.error
   });
-  const maintenance = createSourceMaintenance(sources, {
-    directory, registry: () => registry, refreshSession: () => refreshSession(true), notify: console.error
-  });
+  const maintenance = createSourceMaintenance(sources, { directory, registry: () => registry, refreshSession, notify: console.error });
   // Registry downloads and access maintenance are independent. Only the route
   // pass above provisions accounts, in the background, after each registry sync
   // and when no source can answer. It never hands a browser to a person.

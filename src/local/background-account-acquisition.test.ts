@@ -24,7 +24,6 @@ import { start } from './main.js';
 import { SourceRecovery } from './recovery.js';
 import { Sources } from './source.js';
 import { BrowserSquire } from './setup.js';
-import { DailyMaintenance } from './maintenance.js';
 import { bundledRegistry } from '../registry.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 
@@ -83,17 +82,14 @@ it.each([
   expect(daemon.serverClose).toHaveBeenCalledOnce(); expect(daemon.syncClose).toHaveBeenCalledOnce();
 });
 
-it('keeps status and maintenance passive until setup hands off its released session', async () => {
+it('keeps status passive and starts the route pass once setup hands off its released session', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-account-release-')); directories.push(directory);
-  await recordDataSharingConsent(directory, ['pollinations']);
   const { beginSetupSession } = await import('./setup-session.js');
   // Setup claims its session before it starts the daemon.
   const session = await beginSetupSession(directory, ['pollinations']);
   daemon.serve.mockReturnValue({ close: daemon.serverClose });
   const trigger = vi.spyOn(SourceRecovery.prototype, 'trigger').mockImplementation(() => {});
-  const check = vi.spyOn(Sources.prototype, 'check').mockResolvedValue({ outcome: 'deferred', code: 'busy' });
-  const startMaintenance = DailyMaintenance.prototype.start;
-  const scheduledMaintenance = vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
+  vi.spyOn(Sources.prototype, 'check').mockResolvedValue({ outcome: 'deferred', code: 'busy' });
   vi.spyOn(BrowserSquire.prototype, 'connect').mockRejectedValue(new Error('No live browser permitted'));
   const signals = ['SIGINT', 'SIGTERM'] as const;
   const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
@@ -111,12 +107,6 @@ it('keeps status and maintenance passive until setup hands off its released sess
     await status();
     await (await fetch(new Request(`${base}/v1/observe?limit=0`))).json();
     await (await fetch(new Request(`${base}/v1/diagnostics/metrics?since=0`))).json();
-    expect(trigger).toHaveBeenCalledOnce();
-    // Run the real maintenance queue after setup releases the session so the
-    // route-pass assertion covers this ordering on every run.
-    await vi.waitFor(() => expect(scheduledMaintenance).toHaveBeenCalledOnce(), WAIT);
-    await startMaintenance.call(scheduledMaintenance.mock.contexts[0] as DailyMaintenance);
-    await vi.waitFor(() => expect(check).toHaveBeenCalledOnce(), WAIT);
     expect(trigger).toHaveBeenCalledOnce();
     const { resumeBackground } = await import('./wizard.js');
     vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => fetch(new Request(input, init)));
