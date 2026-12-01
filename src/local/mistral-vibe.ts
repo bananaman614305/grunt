@@ -199,7 +199,13 @@ export class MistralVibe implements Source {
     const inputTokens = result.inputTokens ?? 0, outputTokens = result.outputTokens ?? 0;
     if (result.finishReason === 'length') return this.rejectEmptyTruncation(request, { text: '', finishReason: 'length', inputTokens, outputTokens });
     try { return { ...bridge.parse(result.text), inputTokens, outputTokens }; }
-    catch { throw invalidCompletion('Mistral Vibe tool response failed validation', 'completion_protocol'); }
+    catch (error) {
+      if (error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools') {
+        throw new SourceError('upstream', 'Mistral Vibe refused to call available caller tools', undefined, undefined,
+          { transport: 'cli', endpointLabel: 'cli', httpStatus: 200, failureReason: 'response_tools' });
+      }
+      throw invalidCompletion('Mistral Vibe tool response failed validation', 'completion_protocol');
+    }
   }
   private rejectEmptyTruncation(request: ModelRequest, completion: Completion) {
     if (request.model !== this.id && completion.finishReason === 'length' && !completion.text.trim()) {
