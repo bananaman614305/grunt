@@ -11,6 +11,7 @@ import type { ErrorCode, ModelRequest, SourceError } from './source-contract.js'
 export const RETIRE_AFTER_FAILURES = 5;
 export const ROUTING_HISTORY_TTL_MS = 6 * 60 * 60 * 1000;
 export const MAX_ADAPTIVE_BACKOFF_SECONDS = 2 * 60 * 60;
+export const OVERLOAD_RETRY_BASE_SECONDS = 60;
 // A retired route is not dead forever: after a bounded wait it may take ONE real routed request.
 // Success clears the retirement; a failed trial doubles the next wait, up to the cap.
 export const RETIRED_REOPEN_MS = 15 * 60 * 1000;
@@ -68,7 +69,7 @@ export function slowUpstreamFailure(error: SourceError) {
   if (error.code === 'timeout') return true;
   if (error.code !== 'upstream') return false;
   const safe = sanitizeSafeDiagnosticMetadata(error.diagnostics);
-  return [502, 503, 504, 524].includes(safe.httpStatus ?? 0) || safe.networkCode === 'ECONNRESET' || safe.networkCode === 'ETIMEDOUT'
+  return [502, 503, 504, 524, 529].includes(safe.httpStatus ?? 0) || safe.networkCode === 'ECONNRESET' || safe.networkCode === 'ETIMEDOUT'
     || safe.failureReason === 'stream_read' || safe.failureReason === 'stream_incomplete';
 }
 export function routingFailureSignature(error: SourceError) {
@@ -174,7 +175,13 @@ function nextGeneral(previous: RoutingBackoff | undefined, error: SourceError, s
   const repeated = error.code !== 'quota' && previous?.signature === signature && at >= previous.at && at - previous.at <= ROUTING_HISTORY_TTL_MS;
   const streak = repeated ? Math.min(RETIRE_AFTER_FAILURES, previous.streak + 1) : 1;
   // Explicit provider/reset hints bypass adaptive multiplication, including zero.
-  const delay = adaptive && !upstreamRetryHint(error) ? Math.min(MAX_ADAPTIVE_BACKOFF_SECONDS, seconds * 2 ** (streak - 1)) : seconds;
+  // Consecutive HTTP 529 overload responses escalate from a floor so short
+  // server hints (e.g. 11s) still honor a first blip without thrashing during sustained overload.
+  const overloadFloor = error.code === 'upstream' && error.diagnostics?.httpStatus === 529 && streak > 1
+    ? Math.min(MAX_ADAPTIVE_BACKOFF_SECONDS, OVERLOAD_RETRY_BASE_SECONDS * 2 ** (streak - 2))
+    : 0;
+  const baseDelay = adaptive && !upstreamRetryHint(error) ? Math.min(MAX_ADAPTIVE_BACKOFF_SECONDS, seconds * 2 ** (streak - 1)) : seconds;
+  const delay = Math.max(baseDelay, overloadFloor);
   const retiring = error.code !== 'quota' && streak >= RETIRE_AFTER_FAILURES;
   return mergeGeneral(previous, { code: error.code, signature, streak, at, until: at + (retiring ? Math.max(RETIRED_REOPEN_MS, signature === 'outage:::' ? delay * 1000 : 0) : delay * 1000) });
 }

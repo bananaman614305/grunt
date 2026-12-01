@@ -949,3 +949,51 @@ it('lets an active compatibleApi stream finish on the old client when a registry
     await source.close();
   }
 });
+
+it('exposes maxRequestBytes and classifies local body caps and upstream context-limit 400/413 responses as request_size', async () => {
+  const entry = promoAdapter({
+    declarative: {
+      ...promoAdapter().declarative,
+      stream: false,
+      maxRequestBytes: 2048
+    }
+  });
+  await approve(entry);
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ data: [{ id: entry.model, context_length: 65536, pricing: { request: '0' } }] }))
+    .mockResolvedValueOnce(Response.json({ error: { message: 'This model maximum context length is 28000 tokens, however your messages resulted in 28401 tokens.' } }, { status: 400 }))
+    .mockResolvedValueOnce(Response.json({ error: { code: 'request_too_large' } }, { status: 413 }));
+  const source = new DeclarativeApi(entry.id, {
+    directory,
+    adapter: () => entry,
+    loadGrant: async () => ({ base_url: entry.declarative.baseUrl, token: 'synthetic-token' }),
+    fetcher,
+    now: () => NOW
+  });
+  try {
+    expect(source.maxRequestBytes).toBe(2048);
+    // Exceeding maxRequestBytes fails locally with failureReason 'request_size' before hitting chat.completions.
+    await expect(source.complete({
+      model: entry.id, cwd: directory, tools: [], stream: false,
+      messages: [{ role: 'user', content: 'x'.repeat(2500) }]
+    }, AbortSignal.timeout(1000))).rejects.toMatchObject({
+      code: 'refused',
+      diagnostics: { failureReason: 'request_size' }
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1); // Only /models, never /chat/completions.
+
+    // Upstream HTTP 400 context-length error and HTTP 413 classify as request_size without leaking upstream text.
+    const small: ModelRequest = { model: entry.id, cwd: directory, tools: [], stream: false, messages: [{ role: 'user', content: 'ok' }] };
+    await expect(source.complete(small, AbortSignal.timeout(1000))).rejects.toMatchObject({
+      code: 'refused',
+      message: `${entry.id} rejected prompt exceeding its context limit`,
+      diagnostics: { httpStatus: 400, failureReason: 'request_size' }
+    });
+    await expect(source.complete(small, AbortSignal.timeout(1000))).rejects.toMatchObject({
+      code: 'refused',
+      diagnostics: { httpStatus: 413, failureReason: 'request_size' }
+    });
+  } finally {
+    await source.close();
+  }
+});

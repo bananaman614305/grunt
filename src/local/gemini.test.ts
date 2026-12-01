@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { GeminiApi, setupGemini } from './gemini.js';
+import { GEMINI_SKIP_THOUGHT_SIGNATURE, GeminiApi, setupGemini } from './gemini.js';
 import { Sources } from './source.js';
 import { defaultProviderOrigin, writeVaultEntry } from './vault.js';
 
@@ -69,6 +69,65 @@ it('requires a verified free key and routes Gemini image input and function hist
     expect(await sources.sources[0]!.available()).toBe(false);
   } finally {
     await sources.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('attaches the Gemini bypass thought signature to unsigned tool calls from prior providers while keeping cached Gemini signatures', async () => {
+  const id = 'gemini', model = 'gemini-3.5-flash-lite';
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-gemini-failover-'));
+  const origin = defaultProviderOrigin(id);
+  const grant = { base_url: origin, token: 'synthetic-free-key' };
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ model, choices: [{ message: { tool_calls: [{ ...upstreamCall, extra_content: { google } }] }, finish_reason: 'tool_calls' }] }))
+    .mockResolvedValueOnce(Response.json({ model, choices: [{ message: { content: 'continued' }, finish_reason: 'stop' }] }));
+  const source = new GeminiApi(directory, { fetcher, loadGrant: async () => grant });
+  const priorCall1 = { id: 'call_other_1', type: 'function' as const, function: { name: 'record_color', arguments: '{"color":"blue"}' } };
+  const priorCall2 = { id: 'call_other_2', type: 'function' as const, function: { name: 'record_color', arguments: '{"color":"green"}' } };
+  try {
+    const firstTurn = await source.complete({
+      model: id, cwd: directory, tools, stream: false, maxTokens: 256,
+      messages: [
+        { role: 'user', content: 'Inspect and record colors' },
+        { role: 'assistant', content: '', tool_calls: [priorCall1, priorCall2] },
+        { role: 'tool', tool_call_id: priorCall1.id, content: 'ok' },
+        { role: 'tool', tool_call_id: priorCall2.id, content: 'ok' }
+      ]
+    }, AbortSignal.timeout(1000));
+    expect(firstTurn.calls).toHaveLength(1);
+    const geminiCall = firstTurn.calls![0]!;
+
+    const secondTurn = await source.complete({
+      model: id, cwd: directory, tools, stream: false, maxTokens: 256,
+      messages: [
+        { role: 'user', content: 'Inspect and record colors' },
+        { role: 'assistant', content: '', tool_calls: [priorCall1, priorCall2] },
+        { role: 'tool', tool_call_id: priorCall1.id, content: 'ok' },
+        { role: 'tool', tool_call_id: priorCall2.id, content: 'ok' },
+        { role: 'assistant', content: '', tool_calls: [geminiCall] },
+        { role: 'tool', tool_call_id: geminiCall.id, content: 'ok' }
+      ]
+    }, AbortSignal.timeout(1000));
+    expect(secondTurn.text).toBe('continued');
+
+    const sentFirst = JSON.parse(String(fetcher.mock.calls[0]![1]?.body));
+    expect(sentFirst.messages[1].tool_calls).toEqual([
+      { ...priorCall1, extra_content: { google: { thought_signature: GEMINI_SKIP_THOUGHT_SIGNATURE } } },
+      priorCall2
+    ]);
+
+    const sentSecond = JSON.parse(String(fetcher.mock.calls[1]![1]?.body));
+    // Prior non-Gemini turn gets the official bypass sentinel; Gemini's own turn keeps its real cached signature.
+    expect(sentSecond.messages[1].tool_calls).toEqual([
+      { ...priorCall1, extra_content: { google: { thought_signature: GEMINI_SKIP_THOUGHT_SIGNATURE } } },
+      priorCall2
+    ]);
+    expect(sentSecond.messages[4].tool_calls).toEqual([
+      { ...upstreamCall, extra_content: { google } }
+    ]);
+    expect(sentSecond.messages[5]).toMatchObject({ role: 'tool', tool_call_id: upstreamCall.id });
+  } finally {
+    await source.close();
     await rm(directory, { recursive: true, force: true });
   }
 });

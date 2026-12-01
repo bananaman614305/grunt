@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, needsFunctionTools, toolCapable, NO_TOOL_SOURCE } from './source-contract.js';
+import { RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, estimatedRequestBytes, needsFunctionTools, toolCapable, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -258,7 +258,8 @@ export class StickyRouter {
     refused = 0,
     transient = true,
     pendingWait?: number,
-    counts: { limited: number; unconfigured: number; errored: number } = { limited: 0, unconfigured: 0, errored: 0 }
+    counts: { limited: number; unconfigured: number; errored: number } = { limited: 0, unconfigured: 0, errored: 0 },
+    sizeRefused = 0
   ) {
     const now = this.now();
     const next = Math.min(...retryTimes);
@@ -281,6 +282,16 @@ export class StickyRouter {
       return !transient
         ? new RequestError(`${detail}, and no other tool-capable adapter is available; this request cannot be served as sent`)
         : new PoolExhaustedError(`${detail}; the other tool-capable adapters are cooling down or limited; retry after the reset`, {
+          terminal: !shortTransient,
+          ...(retryAfter === undefined ? {} : { retryAfter })
+        });
+    }
+    if (sizeRefused) {
+      const detail = `${sizeRefused} adapter${sizeRefused === 1 ? '' : 's'} skipped or refused this prompt because it exceeds the route context or size limit`;
+      const retryAfter = shortTransient ? transientRetryAfter : seconds;
+      return !transient
+        ? new RequestError(`${detail}, and no other eligible adapter is available; shorten the prompt or continue in a new conversation`)
+        : new PoolExhaustedError(`${detail}; the other eligible adapters are cooling down or limited; retry after the reset`, {
           terminal: !shortTransient,
           ...(retryAfter === undefined ? {} : { retryAfter })
         });
@@ -418,7 +429,18 @@ export class StickyRouter {
     const textRequest = textOnlyImageHistory(request);
     const imageRequired = textRequest === undefined;
     const requestFor = (id: string) => textRequest && textRequest !== request && !this.supportsInput(id, true) ? textRequest : request;
-    const attempted = new Set<string>(), refused = new Set<string>();
+    const sizeCache = new Map<ModelRequest, number>();
+    const requestBytes = (input: ModelRequest) => {
+      let bytes = sizeCache.get(input);
+      if (bytes === undefined) {
+        bytes = estimatedRequestBytes(input);
+        sizeCache.set(input, bytes);
+      }
+      return bytes;
+    };
+    const exceedsSizeLimit = (source: Source, input: ModelRequest) =>
+      source.maxRequestBytes !== undefined && requestBytes(input) > source.maxRequestBytes;
+    const attempted = new Set<string>(), refused = new Set<string>(), sizeRefused = new Set<string>();
     let imageRefusal: SourceError | undefined;
     const observedEligible = new Set<string>();
     const checking = new Map<string, Source>();
@@ -452,7 +474,8 @@ export class StickyRouter {
     const stopObserving = context?.sink && observeEligible ? observation.observePositiveAvailability((id, at) => {
       const source = checking.get(id);
       if (!source || signal.aborted || attempted.has(id) || dispatchBlockReason(id)
-        || (this.cooldown(id)?.until ?? 0) > at || source.acceptsRequest && !source.acceptsRequest(requestFor(id))) return;
+        || (this.cooldown(id)?.until ?? 0) > at || source.acceptsRequest && !source.acceptsRequest(requestFor(id))
+        || exceedsSizeLimit(source, requestFor(id))) return;
       reportEligible(id, at);
     }) : undefined;
     try {
@@ -484,6 +507,12 @@ export class StickyRouter {
           if (source.acceptsRequest && !source.acceptsRequest(requestFor(source.id))) {
             skip(source.id, 'context_not_approved');
             if (source.id === request.model) throw new SourceError('refused', `${source.id} requires approved request context`);
+            continue;
+          }
+          if (exceedsSizeLimit(source, requestFor(source.id))) {
+            sizeRefused.add(source.id);
+            skip(source.id, 'request_too_large');
+            if (source.id === request.model) throw new RequestError(`${source.id} request exceeds its context or size limit`);
             continue;
           }
           if (this.options.pending?.has(source.id)) {
@@ -522,7 +551,7 @@ export class StickyRouter {
           if (attempted.has(source.id)) {
             // This call cannot repeat this source. The next call can try it now, unless it refused the request itself.
             if (!refused.has(source.id)) { retryTimes.push(this.now()); transient = true; }
-            skip(source.id, refused.has(source.id) ? 'request_refused' : 'already_attempted');
+            skip(source.id, refused.has(source.id) ? (sizeRefused.has(source.id) ? 'request_too_large' : 'request_refused') : 'already_attempted');
             continue;
           }
           const available = this.availability.peek(source.id);
@@ -597,9 +626,10 @@ export class StickyRouter {
           }
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
           const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model) && !this.options.unrouted?.has(source.id) && (!toolsRequired || toolCapable(source)) && this.imageListed(source.id));
+          const toolRefusedCount = [...refused].filter(id => !sizeRefused.has(id)).length;
           const failure = imageRefused ? new RequestError('This request needs an image, but no source on this route accepts image input; remove the image or continue in text')
             : imageRefusal && !transient ? new SourceError('refused', imageRefusal.message, undefined, undefined, imageRefusal.diagnostics)
-            : this.exhausted(toolsRequired, retryTimes, refused.size, transient, pendingWait, counts);
+            : this.exhausted(toolsRequired, retryTimes, toolRefusedCount, transient, pendingWait, counts, sizeRefused.size);
           // Keep the task reserved until its fallback has settled.
           if (!explicit && fallback) return await fallback(failure, signal);
           throw failure;
@@ -733,6 +763,7 @@ export class StickyRouter {
           const backupEligible = (source: Source) => safeToRace(source) && !this.options.unrouted?.has(source.id)
             && !dispatchBlockReason(source.id) && !this.awaitingProbe(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
             && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
+            && !exceedsSizeLimit(source, requestFor(source.id))
             && adapters.some(a => a.id === source.id && fitRank(a.fit) <= primaryFitRank)
             && (!toolsRequired || toolCapable(source) && (!NATIVE_TOOL_SOURCES_FIRST || bridgedTools(source) === bridgedTools(primary)));
           const backup = () => {
@@ -759,7 +790,10 @@ export class StickyRouter {
             if (failure.code === 'cancelled') return;
             if (localRequestRefusal(failure)) {
               refused.add(source.id);
-              if (textRequest !== request && failure.diagnostics?.failureReason === 'request_body' && this.supportsInput(source.id, true)) {
+              if (failure.diagnostics?.failureReason === 'request_size') {
+                sizeRefused.add(source.id);
+                skipped.set(source.id, 'prompt exceeds route context or size limit');
+              } else if (textRequest !== request && failure.diagnostics?.failureReason === 'request_body' && this.supportsInput(source.id, true)) {
                 imageRefusal ??= failure;
                 skipped.set(source.id, 'no free vision model is currently available');
               } else {

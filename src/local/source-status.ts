@@ -249,6 +249,7 @@ export class SourceStatus {
       case 'input_unsupported': return 'input type unsupported';
       case 'tools_unsupported': return 'function tools unsupported';
       case 'context_not_approved': return 'request context needs approval';
+      case 'request_too_large': return 'prompt exceeds route context or size limit';
       case 'pending_setup': return 'setup in progress';
       case 'request_refused': return 'rejected the tool definitions or tool history';
       case 'trial_in_progress': return 'routing trial in progress';

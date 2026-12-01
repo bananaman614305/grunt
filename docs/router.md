@@ -230,11 +230,17 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   route for 15 minutes. Each identical repeat within 6 hours doubles that
   delay, up to 2 hours. An invalid function-call response starts at 30 seconds
   instead. Explicit HTTP 5xx retry hints bypass multiplication and are bounded
-  to 1 second–24 hours. Local request-shape refusals (`failureReason`
-  `request_*`: unsupported tools, a tool schema or tool conversation the
-  adapter refused before any provider was reached) set no back-off at all. A source
-  uses a five-minute base for gateway errors (HTTP 502, 503, 504, 524),
-  connection resets/timeouts, cut streams and output deadlines. MillionSeek
+  to 1 second–24 hours, except repeated HTTP 529 overload responses, which honor
+  the provider's hint on the first failure and escalate from a 60-second floor
+  (60s, 120s, 240s, then 15-minute retirement on the 5th) across consecutive
+  overload errors. Local request-shape refusals (`failureReason`
+  `request_*`: unsupported tools, a tool schema, oversized prompts exceeding a
+  route's context or byte limit, or tool conversation the adapter refused before
+  any provider was reached) set no back-off at all. Routes declaring
+  `maxRequestBytes` are also skipped pre-flight when the prompt exceeds their
+  limit. A source uses a one-minute base for gateway/overload errors (HTTP 502,
+  503, 504, 524, 529), connection resets/timeouts, cut streams and output
+  deadlines. MillionSeek
   uses a thirty-minute base. Consecutive outages double that delay up to two
   hours. A parallel failure inside the delay does not extend the slow cooldown.
   Alternating outage symptoms share one retirement streak. Invalid function

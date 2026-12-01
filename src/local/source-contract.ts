@@ -69,9 +69,9 @@ export function preventReplay(error: unknown, message: string): SourceError {
   return failure;
 }
 
-// The request's own shape (tools, schema, tool conversation) was refused before any provider was reached.
+// The request's own shape (tools, schema, tool conversation, or context size) was refused before any provider was reached.
 // failureReason 'request_*' marks it so routing never counts it as provider health.
-export const requestRefusal = (message: string, failureReason: 'request_tools' | 'request_tool_schema' = 'request_tools') =>
+export const requestRefusal = (message: string, failureReason: 'request_tools' | 'request_tool_schema' | 'request_size' = 'request_tools') =>
   new SourceError('refused', message, undefined, undefined, { failureReason });
 
 // The client sent something grunt cannot translate. This is a request problem,
@@ -94,6 +94,15 @@ export function messageText(content: MessageContent): string {
 export function messageBytes(content: MessageContent): number {
   return typeof content === 'string' ? Buffer.byteLength(content)
     : content.reduce((total, part) => total + Buffer.byteLength(part.type === 'text' ? part.text : part.image_url.url), 0);
+}
+
+// Conservative serialized payload byte estimate (messages + tool schemas) used for
+// pre-flight context/size guards before selecting a capped route.
+export function estimatedRequestBytes(request: Pick<ModelRequest, 'messages' | 'tools'>): number {
+  return Buffer.byteLength(JSON.stringify({
+    messages: request.messages,
+    ...(request.tools.length ? { tools: request.tools } : {})
+  }));
 }
 
 export interface Message { role: string; content: MessageContent; tool_call_id?: string; tool_calls?: ToolCall[] }
@@ -207,17 +216,20 @@ export const answeredBy = new WeakMap<Completion, string>();
 export const answeredModel = new WeakMap<Completion, string>();
 
 export interface QuotaWindow { startedAt: number; resetAt: number }
-// A slow upstream failure (HTTP 502/503/504/524, connection reset, stream cut
+// A slow upstream failure (HTTP 502/503/504/524/529, connection reset, stream cut
 // short, or an output deadline) with no Retry-After hint benches the source for
 // baseSeconds, doubling on each consecutive slow failure up to maxSeconds. A
 // success resets the count. Retirement still follows the identical-failure
 // streak rules in docs/router.md; this only lengthens the cooldown, and a
-// provider's own Retry-After always wins.
+// provider's own Retry-After always wins (except consecutive HTTP 529 bursts,
+// which escalate from a floor so short overload hints cannot thrash).
 export interface SlowUpstreamPolicy { baseSeconds: number; maxSeconds: number }
 
 export interface Source {
   id: string;
   supportsFunctionTools?: boolean | undefined;
+  // Optional maximum serialized request payload size in UTF-8 bytes accepted by this route.
+  maxRequestBytes?: number | undefined;
   // Function tools reach the model as a JSON envelope inside a prompt (JsonToolBridge) instead of the provider's own
   // tool-calling interface. Such a model can only be told, not made, to call tools, so routing tries sources with
   // native tool calling first. See docs/router.md.

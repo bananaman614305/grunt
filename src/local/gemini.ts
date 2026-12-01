@@ -30,6 +30,9 @@ async function verifiedGrant(directory: string): Promise<FreeApiGrant> {
 type SignedToolCall = ToolCall & { extra_content?: { google?: { thought_signature?: unknown } } };
 const MAX_SIGNATURES = 256;
 const MAX_SIGNATURE_LENGTH = 64 * 1024;
+// Official Gemini sentinel for replaying tool calls that originated from another
+// provider, predated a restart, or aged out of the in-memory signature cache.
+export const GEMINI_SKIP_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 
 export class GeminiApi extends FreeApi {
   // Grunt's three client APIs all preserve tool IDs. Keep the provider's opaque
@@ -50,6 +53,23 @@ export class GeminiApi extends FreeApi {
     return saved ? { ...call, id: saved.id, extra_content: { google: { thought_signature: saved.signature } } } : call;
   }
 
+  private restoreCalls(calls: ToolCall[]): SignedToolCall[] {
+    const restored = calls.map(call => this.restore(call));
+    if (!restored.length) return restored;
+    const first = restored[0]!;
+    const signature = first.extra_content?.google?.thought_signature;
+    if (typeof signature !== 'string' || !signature.length) {
+      restored[0] = {
+        ...first,
+        extra_content: {
+          ...first.extra_content,
+          google: { ...first.extra_content?.google, thought_signature: GEMINI_SKIP_THOUGHT_SIGNATURE }
+        }
+      };
+    }
+    return restored;
+  }
+
   private remember({ extra_content, ...call }: SignedToolCall): ToolCall {
     const signature = extra_content?.google?.thought_signature;
     if (typeof signature !== 'string' || !signature.length || signature.length > MAX_SIGNATURE_LENGTH) return call;
@@ -63,7 +83,7 @@ export class GeminiApi extends FreeApi {
     const messages = request.messages.map(message => {
       const saved = message.tool_call_id && this.signatures.get(message.tool_call_id);
       if (saved) return { ...message, tool_call_id: saved.id };
-      if (Array.isArray(message.tool_calls)) return { ...message, tool_calls: message.tool_calls.map(call => this.restore(call)) };
+      if (Array.isArray(message.tool_calls)) return { ...message, tool_calls: this.restoreCalls(message.tool_calls) };
       return message;
     });
     const result = await super.complete({ ...request, messages }, caller, output);

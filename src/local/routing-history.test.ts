@@ -326,27 +326,37 @@ it('rejects exhausted startup read contention without deleting durable observati
   expect((await (await open(path)).snapshot(11000)).performance.find(row => row.profile === 'all')!.value.samples).toBe(1);
 });
 
-it.each([false, true])('honors a four-second HTTP 529 retry hint without ever counting toward retirement (stored=%s)', async stored => {
+it.each([false, true])('honors a short HTTP 529 hint on the first blip, then escalates consecutive 529s to retirement and resets on success (stored=%s)', async stored => {
   let now = 10000;
   const path = await directory();
   const status = new SourceStatus(['runcrate', 'livekit'], () => now);
   if (stored) await status.setRoutingHistory(await open(path));
   const failing = source('runcrate'), fallback = source('livekit');
-  failing.complete.mockRejectedValue(new SourceError('upstream', 'Temporary overload', 4, undefined, { httpStatus: 529 }));
+  failing.complete.mockRejectedValue(new SourceError('upstream', 'Temporary overload', 11, undefined, { httpStatus: 529 }));
   const value = router([failing, fallback], status, () => now);
-  for (let i = 0; i < RETIRE_AFTER_FAILURES * 2; i++) {
-    await value.complete({ ...request, userMessages: [`hinted task ${i}`] }, AbortSignal.timeout(1000));
-    expect(value.cooldown('runcrate')!.until - now).toBe(4000);
-    expect(value.retired('runcrate')).toBe(false);
-    now += 4001;
+  const expectedSeconds = [11, 60, 120, 240, RETIRED_REOPEN_MS / 1000];
+  for (const [index, seconds] of expectedSeconds.entries()) {
+    await value.complete({ ...request, userMessages: [`hinted 529 task ${index}`] }, AbortSignal.timeout(1000));
+    expect(value.cooldown('runcrate')!.until - now).toBe(seconds * 1000);
+    expect(status.routingBackoff('runcrate')!.streak).toBe(index + 1);
+    expect(value.retired('runcrate')).toBe(index === RETIRE_AFTER_FAILURES - 1);
+    now += seconds * 1000 + (index === RETIRE_AFTER_FAILURES - 1 ? -1 : 1);
   }
-  expect(failing.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES * 2);
-  expect(status.routingBackoff('runcrate')!.streak).toBe(1);
+  expect(failing.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES);
   if (stored) {
     const restored = new SourceStatus(['runcrate', 'livekit'], () => now);
     await restored.setRoutingHistory(await open(path));
-    expect(router([failing, fallback], restored, () => now).retired('runcrate')).toBe(false);
+    expect(router([failing, fallback], restored, () => now).retired('runcrate')).toBe(true);
   }
+  // Once a half-open trial succeeds after reopen, the streak resets and a fresh 529 honors its short hint again.
+  now += 2;
+  failing.complete.mockResolvedValueOnce({ text: 'runcrate recovered' });
+  await expect(value.complete({ ...request, model: 'runcrate', userMessages: ['trial recovery'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'runcrate recovered' });
+  expect(value.retired('runcrate')).toBe(false);
+  now += 1000;
+  await value.complete({ ...request, userMessages: ['fresh 529 blip'] }, AbortSignal.timeout(1000));
+  expect(value.cooldown('runcrate')!.until - now).toBe(11000);
+  expect(status.routingBackoff('runcrate')!.streak).toBe(1);
 });
 
 it.each([

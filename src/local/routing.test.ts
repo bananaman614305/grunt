@@ -760,3 +760,46 @@ it('treats an elapsed cold-probe budget with pending probes as transient rather 
     await deadRouter.close();
   }
 });
+
+it('skips routes whose maxRequestBytes cannot fit the prompt pre-flight without cooling them down', async () => {
+  const capped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxRequestBytes: 200 };
+  const full: Source = { ...source('gemini'), supportsFunctionTools: true };
+  const skippedEvents: { source: string; reason: string }[] = [];
+  const poolRegistry = {
+    ...bundledRegistry,
+    adapters: ['orcarouter', 'gemini'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
+  };
+  const router = new StickyRouter([capped, full], {
+    registry: () => poolRegistry,
+    random: () => 0,
+    observe: (id, reason, skipped) => { if (skipped) skippedEvents.push({ source: id, reason }); }
+  });
+  try {
+    const large: ModelRequest = { ...request, messages: [{ role: 'user', content: 'a'.repeat(500) }], tools: piTools };
+    await expect(router.complete(large, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'gemini done' });
+    expect(capped.complete).not.toHaveBeenCalled();
+    expect(full.complete).toHaveBeenCalledOnce();
+    expect(skippedEvents).toContainEqual({ source: 'orcarouter', reason: 'request_too_large' });
+    expect(router.cooldown('orcarouter')).toBeUndefined();
+
+    // Explicit oversized selection fails fast with RequestError (HTTP 400) without cooling down the route.
+    await expect(router.complete({ ...large, model: 'orcarouter' }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
+    expect(capped.complete).not.toHaveBeenCalled();
+    expect(router.cooldown('orcarouter')).toBeUndefined();
+
+    // Subsequent smaller prompt still routes cleanly to the capped source.
+    const small: ModelRequest = { ...request, messages: [{ role: 'user', content: 'hi' }], tools: [] };
+    await expect(router.complete(small, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
+    expect(capped.complete).toHaveBeenCalledOnce();
+  } finally {
+    await router.close();
+  }
+
+  // When only capped routes exist and all reject by size, fail with RequestError instead of pool exhaustion.
+  const onlyCapped = new StickyRouter([capped], { registry: () => poolRegistry, random: () => 0 });
+  try {
+    await expect(onlyCapped.complete({ ...request, messages: [{ role: 'user', content: 'b'.repeat(500) }] }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
+  } finally {
+    await onlyCapped.close();
+  }
+});

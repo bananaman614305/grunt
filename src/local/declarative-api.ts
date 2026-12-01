@@ -512,6 +512,7 @@ export class DeclarativeApi implements Source {
   get firstOutputMs() { return this.entry()?.declarative.streamTiming?.firstOutputMs; }
   get idleMs() { return this.entry()?.declarative.streamTiming?.idleMs; }
   get slowUpstream() { return this.entry()?.declarative.streamTiming?.slowUpstream; }
+  get maxRequestBytes() { return this.entry()?.declarative.maxRequestBytes; }
 
   quotaWindow(): QuotaWindow | undefined {
     const window = this.accountAllowance?.value.window;
@@ -715,10 +716,35 @@ export class DeclarativeApi implements Source {
     }
   }
 
+  private isContextLimitError(status: number, body: Record<string, unknown>): boolean {
+    if (status === 413) return true;
+    if (status !== 400) return false;
+    for (const scope of [body, object(body.error)]) {
+      const code = typeof scope.code === 'string' ? scope.code : '';
+      const type = typeof scope.type === 'string' ? scope.type : '';
+      const message = typeof scope.message === 'string' ? scope.message : '';
+      if (/^(?:context_length_exceeded|prompt_too_long|request_too_large|max_tokens_exceeded)$/i.test(code)
+        || /^(?:context_length_exceeded|prompt_too_long|request_too_large)$/i.test(type)) return true;
+      if (/\b(?:maximum context length|context[_ ]length[_ ]exceeded|context window|prompt is too long|too many (?:input )?tokens|exceeds? (?:the )?(?:max(?:imum)? )?(?:context|input|token|prompt)|input(?: length| tokens)? (?:exceed|too long)|max(?:imum)? (?:input )?tokens? (?:is|of|limit))\b/i.test(message)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private async responseFailure(response: Response, endpoint: 'account' | 'models' | 'chat.completions', adapter: DeclarativeAdapter, model?: string): Promise<never> {
     const body = await readQuotaError(response);
     if (model && adapter.declarative.modelsEndpoint && (response.status === 404 || body.code === 'model_not_found' || object(body.error).code === 'model_not_found')) {
       throw new ModelNotFound(this.id, model);
+    }
+    if (endpoint === 'chat.completions' && this.isContextLimitError(response.status, body)) {
+      throw new SourceError('refused', `${this.id} rejected prompt exceeding its context limit`, undefined, undefined, {
+        httpStatus: response.status,
+        transport: 'http',
+        httpMethod: 'POST',
+        endpointLabel: endpoint,
+        failureReason: 'request_size'
+      });
     }
     let retry = nousQuotaDelay(response.headers, body, this.now);
     const code = adapter.declarative.dailyQuotaError;
@@ -969,7 +995,7 @@ export class DeclarativeApi implements Source {
       ...(config.stream ? { stream_options: { include_usage: true } } : {}),
       max_tokens: request.maxTokens
     });
-    if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`);
+    if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`, 'request_size');
     if (allowance && config.dailyQuota?.boundedRequest) {
       const bound = Buffer.byteLength(JSON.stringify({ messages, tools: request.tools })) + 4096 + (request.maxTokens ?? 0);
       if (allowance.remaining < bound) throw this.exhausted(allowance);

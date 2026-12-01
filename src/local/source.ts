@@ -26,6 +26,7 @@ import {
   SourceError,
   answeredBy,
   canReplay,
+  estimatedRequestBytes,
   guardToolCalls,
   lengthLimited,
   markOutputDeadlineFailure,
@@ -195,6 +196,7 @@ export class Sources {
     const router = this.registeredRouter;
     const source = this.sources.find(source => source.id === id);
     return source !== undefined && (!request || !source.acceptsRequest || source.acceptsRequest(request))
+      && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
       && !router.retired(id) && (router.cooldown(id)?.until ?? 0) <= (this.routing?.now ?? Date.now)();
   }
@@ -540,6 +542,12 @@ export class Sources {
         skipped.set(source.id, 'request context needs approval');
         continue;
       }
+      if (source.maxRequestBytes !== undefined && estimatedRequestBytes(payload) > source.maxRequestBytes) {
+        this.observeRoute(source.id, 'request_too_large', true);
+        if (!automatic) throw new RequestError(`${source.id} request exceeds its context or size limit`);
+        skipped.set(source.id, 'prompt exceeds route context or size limit');
+        continue;
+      }
       this.observeRoute(source.id, !automatic ? 'explicit' : attempted || pool !== this.sources ? 'fallback' : undefined);
       attempted = true;
       let completion: Completion;
@@ -552,7 +560,8 @@ export class Sources {
           throw error;
         }
         const failure = error instanceof SourceError ? error : new SourceError('upstream', `Source ${source.id} failed`);
-        skipped.set(source.id, localRequestRefusal(failure) ? 'rejected the tool definitions or tool history'
+        skipped.set(source.id, localRequestRefusal(failure)
+          ? (failure.diagnostics?.failureReason === 'request_size' ? 'prompt exceeds route context or size limit' : 'rejected the tool definitions or tool history')
           : this.observation.routeFailure(source.id, failure.code) ?? 'request failed');
         await this.chainRouter?.recordFailure(source.id, failure);
         signal.throwIfAborted();

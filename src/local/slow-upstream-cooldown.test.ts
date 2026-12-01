@@ -41,8 +41,8 @@ it('benches default slow failures for one minute, doubles the next, and resets a
 });
 it('benches a slow upstream failure for the policy base, doubling per consecutive one up to the cap', async () => {
   const t = setup(true), { baseSeconds, maxSeconds } = MILLIONSEEK_SLOW_UPSTREAM;
-  // Any mix of slow failures escalates together: 502, 524, reset, first-output timeout, 503.
-  const mix = [slow(502), slow(524), reset(), timeout(), slow(503), slow(504)];
+  // Any mix of slow failures escalates together: 502, 524, reset, first-output timeout, 503, 529.
+  const mix = [slow(502), slow(524), reset(), timeout(), slow(503), slow(529)];
   const seen: number[] = [];
   for (const failure of mix) { seen.push(await t.benched('millionseek', failure)); t.advance(maxSeconds * 1000 + 1); }
   expect(seen).toEqual([baseSeconds, baseSeconds * 2, baseSeconds * 4, maxSeconds, maxSeconds, maxSeconds]);
@@ -66,12 +66,17 @@ it('a straggler inside the cooldown is the same episode and does not escalate', 
   t.advance(baseSeconds * 1000);
   expect(await t.benched('millionseek', timeout())).toBe(baseSeconds * 2);
 });
-it('a provider Retry-After wins over the policy', async () => {
+it('a provider Retry-After wins over the policy and over a lower 529 escalation floor', async () => {
   const t = setup(true);
   expect(await t.benched('millionseek', slow(503, { retryAfter: 90 }))).toBe(90);
   t.advance(2 * minute);
   // And it does not count as a slow failure for escalation.
   expect(await t.benched('millionseek', slow(502))).toBe(MILLIONSEEK_SLOW_UPSTREAM.baseSeconds);
+  t.advance(MILLIONSEEK_SLOW_UPSTREAM.baseSeconds * 1000 + 1);
+  // A longer server Retry-After on consecutive HTTP 529 still beats the 60s escalation floor.
+  expect(await t.benched('kilo', slow(529, { retryAfter: 11 }))).toBe(11);
+  t.advance(12_000);
+  expect(await t.benched('kilo', slow(529, { retryAfter: 180 }))).toBe(180);
 });
 it('failures that are not slow keep the default cooldown', async () => {
   const t = setup(true);

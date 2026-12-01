@@ -156,12 +156,15 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
   expect(publishedV2.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV3.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV4.adapters.some(adapter => adapter.id === 'copilot' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
+  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'orcarouter')?.declarative?.maxRequestBytes).toBe(102400);
   for (const feed of [publishedV1, publishedV2, publishedV3, publishedV4]) {
     const beam = feed.adapters.find(adapter => adapter.id === 'reflection-beam');
     expect(beam?.fit).toBe('poor');
     expect(isLastResortAdapter(beam!)).toBe(true);
     const opencode = feed.adapters.find(adapter => adapter.id === 'opencode');
     expect(opencode?.models).toEqual(['deepseek-v4.1-flash-free']);
+    const orcarouter = feed.adapters.find(adapter => adapter.id === 'orcarouter');
+    expect(orcarouter?.declarative?.maxRequestBytes).toBeUndefined();
     expect(Date.parse(feed.published)).toBeGreaterThan(Date.parse('2026-11-30T15:27:00.000Z'));
   }
 });
