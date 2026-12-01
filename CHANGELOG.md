@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## 0.10.36 — 2026-12-01
+
+- Bridge client function tools through OpenCode (`JsonToolBridge`) and enforce a single upstream inference call per request via a local one-shot proxy (`oneOpenCodeCall`), while remembering rejected OpenCode models across requests (#276, `821bf71`).
+- Select free models from live provider catalogs across OpenCode (`models.opencode.ai/api.json`), BeatAPI, `DeclarativeApi`, Kilo, Numes, and Nvidia, refreshing and falling back to available free models when preferred models are unavailable or return HTTP 404 (#276, `821bf71`).
+- Lower the initial slow-upstream provider cooldown from `300s` to `60s` (`DEFAULT_SLOW_UPSTREAM.baseSeconds`) so transiently slow routes recover sooner (#276, `821bf71`).
+
 ## 0.10.35 — 2026-11-30
 
 - Add keyless `web_search` and `web_fetch` tools to Grunt's managed Pi extension (`grunt-session.js`) backed by Exa MCP with automatic Firecrawl MCP fallback, restricted to active Grunt sessions (`provider === "grunt"`), rejecting private, local, or credentialed URLs, bounding response sizes and timeouts, and returning clean empty-result or unavailable messages when backends fail (#320, `b17dc84`).
