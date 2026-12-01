@@ -3,9 +3,9 @@ import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 
 import { join } from 'node:path';
-import { completionEnding, endingOf, extractCachedInputTokens, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
-import { emitStreamText } from './attempt-context.js';
-import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
+import { completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, SourceError } from './source-contract.js';
+import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
+import type { Completion, ModelRequest, Source, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { quotaObject, quotaRetryAfter, readQuotaError } from './quota-timing.js';
@@ -89,6 +89,7 @@ export class FreeApi implements Source {
     verifyModel?: (model: unknown, response: Response) => boolean;
     verifyUsage?: (usage: Record<string, unknown>) => boolean;
     allowStream?: boolean; emitClientStream?: boolean; loadGrant?: () => Promise<FreeApiGrant>;
+    reasoning?: UpstreamReasoningCapabilities;
   } = {}) {
     this.id = options.endpoint ? provider : providerName(provider);
   }
@@ -112,6 +113,7 @@ export class FreeApi implements Source {
     const wantStream = this.options.allowStream !== false;
     const { model, path } = this.options.endpoint ?? { model: this.spec.model, path: `${this.spec.prefix}/chat/completions` };
     let streamingResponse = false;
+    const messages = this.options.reasoning?.history ? request.messages : stripReasoningHistory(request.messages);
     try {
       let response: Response;
       try {
@@ -119,10 +121,11 @@ export class FreeApi implements Source {
         response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}${path}`, {
           method: 'POST', redirect: 'error', signal,
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
-          body: JSON.stringify({ model, messages: request.messages,
+          body: JSON.stringify({ model, messages,
             tools: request.tools.length ? request.tools : undefined, stream: wantStream,
             ...(wantStream ? { stream_options: { include_usage: true } } : {}),
-            max_tokens: request.maxTokens })
+            max_tokens: request.maxTokens,
+            ...upstreamReasoningParams(this.options.reasoning, request.reasoningEffort) })
         });
       } catch (error) {
         caller.throwIfAborted();
@@ -175,7 +178,7 @@ export class FreeApi implements Source {
             strictToolArgs: false,
             allowAnyFinishReason: true,
             progress: () => { deadline.touch(); output?.(); },
-            ...(request.stream && this.options.emitClientStream !== false ? { text: delta => emitStreamText(delta) } : {}),
+            ...(request.stream && this.options.emitClientStream !== false ? { text: delta => emitStreamText(delta), reasoning: delta => emitStreamReasoning(delta) } : {}),
             failure: () => {},
             cleanup: () => {}
           });
@@ -186,6 +189,7 @@ export class FreeApi implements Source {
           const finishReason = preserveFinish ? finishReasons.find(reason => reason === ended?.providerFinish || reason === ended?.finish) : undefined;
           const result: Completion = {
             text: reply.text,
+            ...(reply.reasoning ? { reasoning: reply.reasoning } : {}),
             ...(reply.calls?.length ? { calls: reply.calls } : {}),
             ...(finishReason ? { finishReason } : {}),
             ...(reply.inputTokens === undefined ? {} : { inputTokens: reply.inputTokens }),
@@ -194,7 +198,7 @@ export class FreeApi implements Source {
           };
           return ended ? withEnding(result, ended) : result;
         }
-        const body = await response.json() as { model?: unknown; choices?: { finish_reason?: unknown; message?: { content?: unknown; tool_calls?: unknown; refusal?: unknown } }[]; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown } };
+        const body = await response.json() as { model?: unknown; choices?: { finish_reason?: unknown; message?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown; tool_calls?: unknown; refusal?: unknown } }[]; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown; completion_tokens_details?: unknown; output_tokens_details?: unknown } };
         signal.throwIfAborted();
         if (this.options.expectedModel !== undefined && body.model !== this.options.expectedModel) {
           throw new SourceError('upstream', `${this.id} returned a different model`);
@@ -207,12 +211,13 @@ export class FreeApi implements Source {
         const choice = body.choices?.[0], message = choice?.message;
         const finishReason = preserveFinish ? finishReasons.find(reason => reason === choice?.finish_reason) : undefined;
         if (message?.refusal) throw new SourceError('refused', `${this.id} refused the request`);
-        if (lengthLimited(choice?.finish_reason)) return truncatedCompletion(message?.content, body.usage, choice?.finish_reason);
+        const reasoning = message ? extractReasoningText(message as Record<string, unknown>) : undefined;
+        if (lengthLimited(choice?.finish_reason)) return truncatedCompletion(message?.content, body.usage, choice?.finish_reason, reasoning ? { reasoning } : undefined);
         const calls = message?.tool_calls;
         if (!message || (typeof message.content !== 'string' && !(validCalls(calls) && calls.length)) || (calls !== undefined && !validCalls(calls))) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
         const inputTokens = tokens(body.usage?.prompt_tokens), outputTokens = tokens(body.usage?.completion_tokens);
         const cachedInputTokens = extractCachedInputTokens(body.usage, inputTokens);
-        return withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(validCalls(calls) && calls.length ? { calls } : {}),
+        return withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(reasoning ? { reasoning } : {}), ...(validCalls(calls) && calls.length ? { calls } : {}),
           ...(finishReason ? { finishReason } : {}),
           ...(inputTokens === undefined ? {} : { inputTokens }),
           ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),

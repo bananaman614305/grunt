@@ -100,7 +100,7 @@ export function messageBytes(content: MessageContent): number {
 // pre-flight hard body-limit guards before selecting a byte-capped route.
 export function estimatedRequestBytes(request: Pick<ModelRequest, 'messages' | 'tools'>): number {
   return Buffer.byteLength(JSON.stringify({
-    messages: request.messages,
+    messages: stripReasoningHistory(request.messages),
     ...(request.tools.length ? { tools: request.tools } : {})
   }));
 }
@@ -145,7 +145,15 @@ export function estimatedMinInputTokens(request: Pick<ModelRequest, 'messages' |
   return tokens;
 }
 
-export interface Message { role: string; content: MessageContent; tool_call_id?: string; tool_calls?: ToolCall[] }
+export const REASONING_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type ReasoningEffort = typeof REASONING_EFFORTS[number];
+
+export interface UpstreamReasoningCapabilities {
+  history?: boolean;
+  param?: 'reasoning_effort' | 'thinking' | 'reasoning';
+}
+
+export interface Message { role: string; content: MessageContent; tool_call_id?: string; tool_calls?: ToolCall[]; reasoning_content?: string }
 export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string } }
 export type Tool = { type: 'function'; function: { name: string; description?: string; parameters: unknown } } | { type: string; [key: string]: unknown };
 
@@ -158,6 +166,8 @@ export interface ModelRequest {
   cwd: string;
   stream: boolean;
   maxTokens?: number;
+  // Normalized client reasoning effort request, forwarded only to adapters explicitly opted in.
+  reasoningEffort?: ReasoningEffort;
   imageInput?: boolean;
   // Explicitly requires an image-capable route; never falls back to text-only image substitution.
   requireImage?: boolean;
@@ -168,6 +178,49 @@ export interface ModelRequest {
   conversationAnchor?: string;
   // The local client reviewed the entire request for public-only providers.
   publicContext?: true;
+}
+
+export function extractReasoningText(source: Record<string, unknown>): string | undefined {
+  for (const field of ['reasoning_content', 'reasoning'] as const) {
+    const value = source[field];
+    if (typeof value === 'string' && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+export function stripReasoningHistory(messages: readonly Message[]): Message[] {
+  let changed = false;
+  const out = messages.map(message => {
+    if (!('reasoning_content' in message) || message.reasoning_content === undefined) return message;
+    changed = true;
+    const { reasoning_content: _dropped, ...rest } = message;
+    return rest;
+  });
+  return changed ? out : [...messages];
+}
+
+export function upstreamReasoningParams(
+  capabilities: UpstreamReasoningCapabilities | undefined,
+  effort: ReasoningEffort | undefined
+): Record<string, unknown> {
+  if (!capabilities?.param || effort === undefined) return {};
+  if (capabilities.param === 'reasoning_effort') return { reasoning_effort: effort };
+  if (capabilities.param === 'thinking') return { thinking: { type: effort === 'none' ? 'disabled' : 'enabled' } };
+  if (capabilities.param === 'reasoning') return { reasoning: { effort } };
+  return {};
+}
+
+export function validReasoningTokens(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+export function extractReasoningTokens(usage: unknown): number | undefined {
+  if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return undefined;
+  const u = usage as Record<string, unknown>;
+  const record = (value: unknown): Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const details = record(u.completion_tokens_details ?? u.output_tokens_details);
+  return validReasoningTokens(details.reasoning_tokens);
 }
 
 export function lengthLimited(reason: unknown) {
@@ -214,15 +267,21 @@ export function truncatedCompletion(
     prompt_tokens_details?: unknown;
     input_tokens_details?: unknown;
     prompt_cache_hit_tokens?: unknown;
+    completion_tokens_details?: unknown;
+    output_tokens_details?: unknown;
   },
   finish: unknown = 'length',
-  attestation?: Pick<Completion, 'servedModel' | 'free'>
+  attestation?: Pick<Completion, 'servedModel' | 'free' | 'reasoning'>
 ): Completion {
   const input = usage?.prompt_tokens, output = usage?.completion_tokens;
   const inputTokens = typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 ? input : undefined;
   const outputTokens = typeof output === 'number' && Number.isSafeInteger(output) && output >= 0 ? output : undefined;
   const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-  return withEnding({ ...attestation, text: typeof content === 'string' ? content : '', finishReason: 'length',
+  const { reasoning: rawReasoning, ...restAttestation } = attestation ?? {};
+  const reasoning = typeof rawReasoning === 'string' && rawReasoning.length > 0 ? rawReasoning : undefined;
+  return withEnding({ ...restAttestation, text: typeof content === 'string' ? content : '',
+    ...(reasoning === undefined ? {} : { reasoning }),
+    finishReason: 'length',
     ...(inputTokens === undefined ? {} : { inputTokens }),
     ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
     ...(outputTokens === undefined ? {} : { outputTokens }) }, completionEnding(finish, usage, false));
@@ -280,14 +339,13 @@ export function withObservedEnding<T extends Completion>(reply: T, finish: unkno
 export function completionEnding(finish: unknown, usage: unknown, toolCalls: boolean): CompletionEnding {
   const known = typeof finish === 'string' ? (diagnosticFinishReasons as readonly string[]).includes(finish) ? finish as typeof diagnosticFinishReasons[number]
     : finish === 'max_tokens' ? 'length' : 'other' : finish === undefined || finish === null ? undefined : 'other';
-  const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  const u = record(usage), details = record(u.completion_tokens_details ?? u.output_tokens_details), reasoning = details.reasoning_tokens;
+  const reasoning = extractReasoningTokens(usage);
   const providerFinish = providerFinishReasons.find(reason => reason === finish);
   return { ...(known ? { finish: known } : {}), ...(providerFinish ? { providerFinish } : {}), toolCalls,
-    ...(typeof reasoning === 'number' && Number.isSafeInteger(reasoning) && reasoning >= 0 ? { reasoningTokens: reasoning } : {}) };
+    ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}) };
 }
 
-export interface Completion { servedModel?: string; free?: boolean; text: string; calls?: ToolCall[]; finishReason?: 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'function_call'; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; diagnostics?: SafeDiagnosticMetadata }
+export interface Completion { servedModel?: string; free?: boolean; text: string; reasoning?: string; calls?: ToolCall[]; finishReason?: 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'function_call'; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; reasoningTokens?: number; diagnostics?: SafeDiagnosticMetadata }
 
 export function observeRequestInput(request: ModelRequest) {
   const current = currentDiagnosticContext();

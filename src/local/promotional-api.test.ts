@@ -513,3 +513,36 @@ it('keeps the reasoning-only deadline armed after an index-only or empty tool fr
     expect(cleanup).not.toHaveBeenCalled();
   } finally { clearInterval(tick); }
 });
+
+it('preserves streamed reasoning_content and reasoning on Completion and omits reasoning when absent or empty', async () => {
+  const withReasoningContent = await readPromotionalStream(streamResponse(sse([
+    { model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { reasoning_content: 'First ' }, finish_reason: null }] },
+    { choices: [{ index: 0, delta: { reasoning_content: 'step.' }, finish_reason: null }] },
+    { choices: [{ index: 0, delta: { content: 'Done.' }, finish_reason: 'stop' }] },
+    { choices: [], usage: { prompt_tokens: 10, completion_tokens: 8, completion_tokens_details: { reasoning_tokens: 5 } } }
+  ])), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
+  expect(withReasoningContent).toEqual({ text: 'Done.', reasoning: 'First step.', inputTokens: 10, outputTokens: 8 });
+  expect(endingOf(withReasoningContent)?.reasoningTokens).toBe(5);
+
+  const withAltFieldAndTools = await readPromotionalStream(streamResponse(sse([
+    { model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { reasoning_content: '', reasoning: 'Check file.' }, finish_reason: null }] },
+    { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_r1', type: 'function', function: { name: 'ready', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] }
+  ])), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
+  expect(withAltFieldAndTools).toEqual({
+    text: '',
+    reasoning: 'Check file.',
+    calls: [{ id: 'call_r1', type: 'function', function: { name: 'ready', arguments: '{}' } }]
+  });
+
+  const withoutReasoning = await readPromotionalStream(streamResponse(sse([
+    { model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { reasoning_content: '', content: 'Plain' }, finish_reason: 'stop' }] }
+  ])), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
+  expect(withoutReasoning).toEqual({ text: 'Plain' });
+  expect(withoutReasoning).not.toHaveProperty('reasoning');
+
+  const truncatedWithReasoning = await readPromotionalStream(streamResponse(sse([
+    { model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { reasoning_content: 'Half thought' }, finish_reason: null }] },
+    { choices: [{ index: 0, delta: { content: 'Partial' }, finish_reason: 'length' }] }
+  ])), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000));
+  expect(truncatedWithReasoning).toEqual({ text: 'Partial', reasoning: 'Half thought', finishReason: 'length' });
+});

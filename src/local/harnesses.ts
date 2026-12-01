@@ -47,7 +47,7 @@ const PI_MIN_WORKING_CONTEXT_TOKENS = 65536;
 // The native output limit of Zro's DeepSeek model. Pi uses 16384 if omitted.
 const PI_MAX_OUTPUT_TOKENS = 65536;
 const PI_MODEL_INPUT = ['text'] as const;
-export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openrouter' } as const;
+export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openrouter', supportsDeveloperRole: false } as const;
 export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
 export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning and registers Grunt tools (look, web_search, web_fetch).
 import { constants } from 'node:fs';
@@ -669,7 +669,7 @@ export default function gruntSessionExtension(pi) {
 }
 `;
 const piProvider = (port: number, contextWindow = PI_WORKING_CONTEXT_TOKENS) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
-  models: [{ id: 'grunt', name: 'grunt', reasoning: false, input: [...PI_MODEL_INPUT], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: { ...PI_MODEL_COMPAT } }] });
+  models: [{ id: 'grunt', name: 'grunt', reasoning: true, input: [...PI_MODEL_INPUT], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: { ...PI_MODEL_COMPAT } }] });
 interface PiContextOptions { workingContextTokens?: number; fromContextWindows?: readonly number[] }
 interface PiConfigureOptions extends PiContextOptions { env?: NodeJS.ProcessEnv }
 const piFailure = (reason: string) => new SetupRefusal(reason, `Cannot safely update Pi models config: ${reason}. Repair it before retrying setup`);
@@ -769,7 +769,8 @@ function hasCurrentPiModelInput(input: unknown) {
   return Array.isArray(input) && input.length === 1 && input[0] === 'text';
 }
 function hasCurrentPiCompat(compat: unknown) {
-  return Boolean(compat && typeof compat === 'object' && !Array.isArray(compat) && 'sendSessionAffinityHeaders' in compat);
+  return Boolean(compat && typeof compat === 'object' && !Array.isArray(compat)
+    && 'sendSessionAffinityHeaders' in compat && 'supportsDeveloperRole' in compat);
 }
 function mergeManagedPiCompat(compat: unknown): Record<string, unknown> {
   const existing = compat && typeof compat === 'object' && !Array.isArray(compat) ? compat as Record<string, unknown> : {};
@@ -812,7 +813,7 @@ async function writePiSessionExtension(directory: string): Promise<Change> {
 }
 function managedPiModel(model: Record<string, unknown>) {
   const cost = model.cost && typeof model.cost === 'object' && !Array.isArray(model.cost) ? model.cost as Record<string, unknown> : {};
-  return model.id === 'grunt' && model.name === 'grunt' && model.reasoning === false && (model.maxTokens === 4096 || model.maxTokens === PI_MAX_OUTPUT_TOKENS)
+  return model.id === 'grunt' && model.name === 'grunt' && typeof model.reasoning === 'boolean' && (model.maxTokens === 4096 || model.maxTokens === PI_MAX_OUTPUT_TOKENS)
     && managedPiModelInput(model.input)
     && ['input', 'output', 'cacheRead', 'cacheWrite'].every(key => cost[key] === 0);
 }
@@ -835,7 +836,7 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
   const merged = models.map(model => {
     if (model.id !== 'grunt') return model;
     const managed = managedPiModel(model);
-    return { ...model, ...(managed ? { input: [...PI_MODEL_INPUT], maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(model.compat) } : {}),
+    return { ...model, ...(managed ? { reasoning: true, input: [...PI_MODEL_INPUT], maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(model.compat) } : {}),
       ...(explicit || managed && model.contextWindow === 65536 ? { contextWindow } : {}) };
   });
   if (!primary.length) merged.push(generated.models[0]!);
@@ -843,7 +844,7 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
   const extensionChange = await writePiSessionExtension(current.directory);
   return combine(configChange, extensionChange);
 }
-/** Update the output budget, input modalities, session pinning hooks, and legacy context of an existing managed profile on this daemon's endpoint. */
+/** Update the output budget, input modalities, reasoning capability, session pinning hooks, and legacy context of an existing managed profile on this daemon's endpoint. */
 export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.ProcessEnv = process.env, options: PiContextOptions = {}): Promise<Change & { contextChanged?: boolean }> {
   const target = piContext(env, options.workingContextTokens), current = await readPiConfig(env);
   if (current.text === undefined) return { changed: false };
@@ -854,10 +855,10 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
   const model = primary[0]!, from = options.fromContextWindows ?? [65536];
   if (!managedPiModel(model)) return { changed: false };
   const contextWindow = typeof model.contextWindow === 'number' && from.includes(model.contextWindow) ? target : model.contextWindow;
-  const configNeedsUpdate = model.maxTokens !== PI_MAX_OUTPUT_TOKENS || model.contextWindow !== contextWindow || !hasCurrentPiModelInput(model.input) || !hasCurrentPiCompat(model.compat);
+  const configNeedsUpdate = model.reasoning !== true || model.maxTokens !== PI_MAX_OUTPUT_TOKENS || model.contextWindow !== contextWindow || !hasCurrentPiModelInput(model.input) || !hasCurrentPiCompat(model.compat);
   const configChange: Change = configNeedsUpdate
     ? await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...selected,
-      models: models.map(item => item === model ? { ...item, input: [...PI_MODEL_INPUT], contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(item.compat) } : item) } } })
+      models: models.map(item => item === model ? { ...item, reasoning: true, input: [...PI_MODEL_INPUT], contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(item.compat) } : item) } } })
     : { changed: false };
   const extensionChange = await writePiSessionExtension(current.directory);
   const combined = combine(configChange, extensionChange);

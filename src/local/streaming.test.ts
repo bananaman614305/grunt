@@ -170,9 +170,12 @@ it.each([false, true])('falls back when a provider stops after reasoning and whi
   if (stream) {
     const wire = await response.text();
     expect(wire).toContain('"content":"  Recovered"');
+    expect(wire).not.toContain('Private reasoning');
     expect(wire).toContain('data: [DONE]');
   } else {
-    expect((await response.json()).choices[0].message.content).toBe('  Recovered');
+    const body = await response.json();
+    expect(body.choices[0].message.content).toBe('  Recovered');
+    expect(body.choices[0].message).not.toHaveProperty('reasoning_content');
   }
   expect(pool.status().sources.find(source => source.id === 'zro')?.errorCode).toBe('upstream');
   expect(fetcher).toHaveBeenCalledOnce();

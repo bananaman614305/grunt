@@ -3,7 +3,7 @@ import { isDeepSeekV41Model } from './free-api.js';
 import { sellerQuota } from './quota-policy.js';
 import type { SellerQuota } from './quota-policy.js';
 import { quotaRetryAfter, quotaSeconds, readQuotaError } from './quota-timing.js';
-import { SourceError } from './source-contract.js';
+import { SourceError, stripReasoningHistory } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 import { object as record, selectedReply, selectedStatus } from './selected-chat.js';
 
@@ -46,7 +46,7 @@ export class AntseedVikey implements Source {
       observeAttemptDispatch({ model, account: 'managed', maxOutputTokens: request.maxTokens });
       const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${this.url}/chat/completions`, {
         method: 'POST', signal, redirect: 'error', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: `${seller}@${model}`, messages: request.messages, tools: request.tools.length ? request.tools : undefined,
+        body: JSON.stringify({ model: `${seller}@${model}`, messages: stripReasoningHistory(request.messages), tools: request.tools.length ? request.tools : undefined,
           stream: false, max_tokens: request.maxTokens }),
       });
       if (response.status === 429) {

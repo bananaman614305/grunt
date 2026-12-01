@@ -1,4 +1,4 @@
-import { extractCachedInputTokens, lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
+import { extractCachedInputTokens, extractReasoningText, lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
 import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
 import { classifyHttpFailure } from './provider-error.js';
 import { observeServedModel } from './diagnostic-types.js';
@@ -27,7 +27,8 @@ export function selectedReply(id: string, payload: unknown, request: ModelReques
     throw new SourceError('upstream', `${id} returned an unexpected model or completion`);
   }
   observeServedModel(body.model);
-  if (lengthLimited(choice.finish_reason)) return truncatedCompletion(message?.content, usage, choice.finish_reason);
+  const reasoning = extractReasoningText(message);
+  if (lengthLimited(choice.finish_reason)) return truncatedCompletion(message?.content, usage, choice.finish_reason, reasoning ? { reasoning } : undefined);
   const functions = new Set(request.tools.map(tool => object(tool.function).name));
   const ids = new Set(request.messages.flatMap(message => message.tool_calls?.map(call => call.id) ?? []));
   const calls: ToolCall[] = [];
@@ -46,6 +47,6 @@ export function selectedReply(id: string, payload: unknown, request: ModelReques
   if (!text && !calls.length) throw new SourceError('upstream', `${id} returned an empty completion`);
   const inputTokens = tokens(usage.prompt_tokens), outputTokens = tokens(usage.completion_tokens);
   const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-  return withObservedEnding({ text, ...(calls.length ? { calls } : {}), ...(inputTokens === undefined ? {} : { inputTokens }), ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) },
+  return withObservedEnding({ text, ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}), ...(inputTokens === undefined ? {} : { inputTokens }), ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) },
         choice.finish_reason, usage, calls.length > 0);
 }

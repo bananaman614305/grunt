@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { ToolSchemaCompiler } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
-import { SourceError, requestRefusal } from './source-contract.js';
+import { SourceError, requestRefusal, stripReasoningHistory } from './source-contract.js';
 import type { Completion, Message, ModelRequest, ToolCall } from './source-contract.js';
 
 /**
@@ -14,7 +14,8 @@ export function coalesceParallelToolCalls(messages: readonly Message[]): Message
     const previous = coalesced.at(-1);
     if (message.role === 'assistant' && message.content === '' && Array.isArray(message.tool_calls) && message.tool_calls.length && !message.tool_call_id
       && previous?.role === 'assistant' && previous.content === '' && Array.isArray(previous.tool_calls) && previous.tool_calls.length && !previous.tool_call_id) {
-      coalesced[coalesced.length - 1] = { ...previous, tool_calls: [...previous.tool_calls, ...message.tool_calls] };
+      const reasoning = [previous.reasoning_content, message.reasoning_content].filter((value): value is string => typeof value === 'string' && value.length > 0).join('\n');
+      coalesced[coalesced.length - 1] = { ...previous, ...(reasoning ? { reasoning_content: reasoning } : {}), tool_calls: [...previous.tool_calls, ...message.tool_calls] };
       continue;
     }
     coalesced.push(message);
@@ -37,7 +38,7 @@ export class JsonToolBridge {
   private validators = new Map<string, ValidateFunction>();
   private fingerprint: string;
   constructor(request: ModelRequest) {
-    this.request = { ...request, messages: coalesceParallelToolCalls(request.messages) };
+    this.request = { ...request, messages: coalesceParallelToolCalls(stripReasoningHistory(request.messages)) };
     // Ajv retains schema objects in its cache. Keep that cache request-local.
     // Draft 7 only. No remote refs, coercion, defaults, or removal of extra properties.
     const ajv = new ToolSchemaCompiler();

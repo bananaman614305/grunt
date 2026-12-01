@@ -44,7 +44,7 @@ it('does not inherit another source’s consent', async () => {
 it('answers a hello, strips the template newline, pins the model and passes the documented sampling', async () => {
   await approved();
   const fetcher = api(() => Response.json(reply({ content: '\nHello', reasoning: 'thinking' })));
-  await expect(source(fetcher).complete(ask(), AbortSignal.timeout(5000))).resolves.toEqual({ text: 'Hello', inputTokens: 17, outputTokens: 9 });
+  await expect(source(fetcher).complete(ask(), AbortSignal.timeout(5000))).resolves.toEqual({ text: 'Hello', reasoning: 'thinking', inputTokens: 17, outputTokens: 9 });
   expect(String(posts(fetcher)[0]![0])).toBe('https://api.ifm.ai/v1/chat/completions');
   expect(bodyOf(fetcher)).toMatchObject({ model: IFM_MODEL, temperature: 1, top_p: 0.95 });
   expect(bodyOf(fetcher)).not.toHaveProperty('max_tokens');
@@ -312,7 +312,7 @@ const hello = [chunk({ role: 'assistant', content: '' }), chunk({ reasoning: 'Th
 it('streams for liveness and returns one whole reply with usage, asking for usage in the stream', async () => {
   await approved();
   const fetcher = api(() => sse(hello, { 'ifm-served-model': IFM_MODEL }));
-  await expect(source(fetcher).complete(ask(), AbortSignal.timeout(5000))).resolves.toEqual({ text: 'Hello', inputTokens: 17, outputTokens: 9 });
+  await expect(source(fetcher).complete(ask(), AbortSignal.timeout(5000))).resolves.toEqual({ text: 'Hello', reasoning: 'Think more.', inputTokens: 17, outputTokens: 9 });
   expect(bodyOf(fetcher)).toMatchObject({ stream: true, stream_options: { include_usage: true } });
 });
 
@@ -364,7 +364,7 @@ it('reports a stream cut off by the output budget as length-limited, even with o
   await approved();
   const cut = [chunk({ role: 'assistant' }), chunk({ reasoning: 'thinking without end' }), chunk({}, { usage: { prompt_tokens: 20, completion_tokens: 64 } }, 'length'), '[DONE]'];
   await expect(source(api(() => sse(cut))).complete(ask({ maxTokens: 64 }), AbortSignal.timeout(5000)))
-    .resolves.toEqual({ text: '', finishReason: 'length', inputTokens: 20, outputTokens: 64 });
+    .resolves.toEqual({ text: '', reasoning: 'thinking without end', finishReason: 'length', inputTokens: 20, outputTokens: 64 });
 });
 
 it.each([

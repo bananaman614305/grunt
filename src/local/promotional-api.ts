@@ -15,10 +15,10 @@ function validCalls(value: unknown): value is ToolCall[] {
 function validArguments(value: string): boolean {
   try { const parsed: unknown = JSON.parse(value); return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed); } catch { return false; }
 }
-function completion(text: string, calls: ToolCall[], usage: Record<string, unknown>, finish?: unknown): Completion {
+function completion(text: string, reasoning: string, calls: ToolCall[], usage: Record<string, unknown>, finish?: unknown): Completion {
   const inputTokens = count(usage.prompt_tokens), outputTokens = count(usage.completion_tokens);
   const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-  return withEnding({ text, ...(calls.length ? { calls } : {}),
+  return withEnding({ text, ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}),
     ...(inputTokens === undefined ? {} : { inputTokens }),
     ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
     ...(outputTokens === undefined ? {} : { outputTokens }) },
@@ -50,7 +50,7 @@ export async function readPromotionalStream(response: Response, model: string | 
   const cleanupFailed = () => { try { observe?.cleanup(); } catch { /* Observation cannot change cleanup. */ } };
   let cancelOnce: Promise<void> | undefined;
   const cancelReader = () => (cancelOnce ??= reader.cancel().catch(cleanupFailed));
-  let pending = '', text = '', bufferedText = '', size = 0, finished = false, done = false, seenModel = false;
+  let pending = '', text = '', reasoning = '', bufferedText = '', bufferedReasoning = '', size = 0, finished = false, done = false, seenModel = false;
   let usage: Record<string, unknown> = {};
   let truncated = false, finishReason: unknown;
   const calls = new Map<number, ToolCall>();
@@ -95,6 +95,21 @@ export async function readPromotionalStream(response: Response, model: string | 
       throw reasoningTimedOut;
     }
   };
+  const flushReasoning = (delta: string) => {
+    if (!observe?.reasoning) return;
+    if (!requireModel || seenModel) {
+      if (bufferedReasoning) {
+        const queued = bufferedReasoning;
+        bufferedReasoning = '';
+        try { observe.reasoning(queued); } catch { /* Observation cannot alter stream validation. */ }
+      }
+      if (delta) {
+        try { observe.reasoning(delta); } catch { /* Observation cannot alter stream validation. */ }
+      }
+    } else if (delta) {
+      bufferedReasoning += delta;
+    }
+  };
   const flushText = (delta: string) => {
     if (!observe?.text) return;
     if (!requireModel || seenModel) {
@@ -128,6 +143,7 @@ export async function readPromotionalStream(response: Response, model: string | 
     // Allow callers to inspect every parsed stream event (for example, to reject
     // nonzero monetary fields even if a later chunk overwrites usage).
     observe?.event?.(chunk);
+    if (seenModel && bufferedReasoning) flushReasoning('');
     if (seenModel && bufferedText) flushText('');
     if (chunk.usage) {
       const chunkUsage = object(chunk.usage);
@@ -146,8 +162,11 @@ export async function readPromotionalStream(response: Response, model: string | 
       // healthy thinking without counting comments, role events or whitespace.
       const hasReasoning = !finished && ['reasoning_content', 'reasoning'].some(field => typeof delta[field] === 'string' && delta[field].trim().length > 0);
       if (hasReasoning) progressing = true;
-      const thinking = ['reasoning_content', 'reasoning'].map(field => delta[field]).find((value): value is string => typeof value === 'string');
-      if (thinking !== undefined) { try { observe?.reasoning?.(thinking); } catch { /* Observation cannot alter stream validation. */ } }
+      const thinking = !finished ? ['reasoning_content', 'reasoning'].map(field => delta[field]).find((value): value is string => typeof value === 'string' && value.length > 0) : undefined;
+      if (thinking !== undefined) {
+        reasoning += thinking;
+        flushReasoning(thinking);
+      }
       if (delta.content !== undefined && delta.content !== null) {
         if (typeof delta.content !== 'string' || (finished && delta.content.length > 0)) throw invalid('response_content', 'Invalid stream content');
         if (delta.content.length > 0) {
@@ -213,6 +232,6 @@ export async function readPromotionalStream(response: Response, model: string | 
     signal.throwIfAborted();
     // The observer may reject usage it cannot accept; it never changes the reply.
     observe?.result?.(usage);
-    return truncated ? truncatedCompletion(text, usage, finishReason) : completion(text, result, usage, finishReason);
+    return truncated ? truncatedCompletion(text, usage, finishReason, reasoning ? { reasoning } : undefined) : completion(text, reasoning, result, usage, finishReason);
   } finally { clearReasoningTimer(); signal.removeEventListener('abort', abort); await cancelReader(); observed('stream_cleanup', () => reader.releaseLock()); }
 }

@@ -29,12 +29,14 @@ import {
   estimatedMinInputTokens,
   estimatedRequestBytes,
   extractCachedInputTokens,
+  extractReasoningText,
   guardToolCalls,
   lengthLimited,
   markOutputDeadlineFailure,
   needsFunctionTools,
   observeRequestInput,
   replayTimeout,
+  stripReasoningHistory,
   toolCapable,
   truncatedCompletion,
   unsupportedToolTypes,
@@ -640,16 +642,17 @@ export class Gateway implements Source {
       response = await this.fetcher(this.url, {
         method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.key}` },
-        body: JSON.stringify({ model: 'grunt', messages: request.messages, tools: request.tools.length ? request.tools : undefined, stream: false, max_tokens: request.maxTokens })
+        body: JSON.stringify({ model: 'grunt', messages: stripReasoningHistory(request.messages), tools: request.tools.length ? request.tools : undefined, stream: false, max_tokens: request.maxTokens })
       });
     } catch { signal.throwIfAborted(); throw new SourceError('upstream', 'grunt gateway is unavailable'); }
     if (!response.ok) throw new SourceError(response.status === 401 || response.status === 403 ? 'logged_out' : response.status === 429 ? 'quota' : 'upstream', `grunt gateway returned HTTP ${response.status}`);
-    const body = await response.json() as { choices?: { finish_reason?: unknown; message?: { content?: string | null; tool_calls?: ToolCall[] } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown } };
+    const body = await response.json() as { choices?: { finish_reason?: unknown; message?: { content?: string | null; reasoning_content?: unknown; reasoning?: unknown; tool_calls?: ToolCall[] } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown; completion_tokens_details?: unknown; output_tokens_details?: unknown } };
     const message = body.choices?.[0]?.message;
-    if (lengthLimited(body.choices?.[0]?.finish_reason)) return truncatedCompletion(message?.content, body.usage, body.choices?.[0]?.finish_reason);
+    const reasoning = message ? extractReasoningText(message as Record<string, unknown>) : undefined;
+    if (lengthLimited(body.choices?.[0]?.finish_reason)) return truncatedCompletion(message?.content, body.usage, body.choices?.[0]?.finish_reason, reasoning ? { reasoning } : undefined);
     if (!message || (typeof message.content !== 'string' && !message.tool_calls?.length)) throw new SourceError('upstream', 'grunt gateway returned an invalid completion');
     const cachedInputTokens = extractCachedInputTokens(body.usage, body.usage?.prompt_tokens);
-    return withObservedEnding({ text: message.content ?? '', ...(message.tool_calls ? { calls: message.tool_calls } : {}),
+    return withObservedEnding({ text: message.content ?? '', ...(reasoning ? { reasoning } : {}), ...(message.tool_calls ? { calls: message.tool_calls } : {}),
       ...(body.usage?.prompt_tokens === undefined ? {} : { inputTokens: body.usage.prompt_tokens }),
       ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
       ...(body.usage?.completion_tokens === undefined ? {} : { outputTokens: body.usage.completion_tokens }) },

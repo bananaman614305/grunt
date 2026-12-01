@@ -14,7 +14,7 @@ import { acquireFreePiAccountLease } from './freepi-lock.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { extractCachedInputTokens, lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 
@@ -164,14 +164,15 @@ export class FreePi implements Source {
       const choice = object(body.choices[0]), message = object(choice.message), usage = object(body.usage), calls = message.tool_calls;
       if (message.refusal) throw new SourceError('refused', 'Free-Pi refused this request');
       if (message.content !== undefined && message.content !== null && typeof message.content !== 'string') throw new Error('Invalid Free-Pi content');
-      if (lengthLimited(choice.finish_reason)) return truncatedCompletion(message?.content, usage, choice.finish_reason);
+      const reasoning = extractReasoningText(message);
+      if (lengthLimited(choice.finish_reason)) return truncatedCompletion(message?.content, usage, choice.finish_reason, reasoning ? { reasoning } : undefined);
       const checkedCalls = validatedCalls(calls, prepared.validators, request);
       if (!['stop', 'tool_calls'].includes(String(choice.finish_reason))
         || choice.finish_reason === 'tool_calls' && !checkedCalls.length || typeof message.content !== 'string' && !checkedCalls.length || !message.content && !checkedCalls.length) throw new Error('Invalid Free-Pi completion');
       const inputTokens = count(usage.prompt_tokens) ? usage.prompt_tokens : undefined;
       const outputTokens = count(usage.completion_tokens) ? usage.completion_tokens : undefined;
       const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-      return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(checkedCalls.length ? { calls: checkedCalls } : {}),
+      return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(reasoning ? { reasoning } : {}), ...(checkedCalls.length ? { calls: checkedCalls } : {}),
         ...(inputTokens === undefined ? {} : { inputTokens }),
         ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
         ...(outputTokens === undefined ? {} : { outputTokens }) },
@@ -187,7 +188,7 @@ export class FreePi implements Source {
   async close() { this.shutdown.abort(); }
 }
 function prepareTools(request: ModelRequest) {
-  const messages = coalesceParallelToolCalls(request.messages);
+  const messages = coalesceParallelToolCalls(stripReasoningHistory(request.messages));
   try {
     // Validation only: never render a bridge prompt or execute a tool.
     new JsonToolBridge({ ...request, messages });

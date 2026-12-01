@@ -1,8 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { serve } from '@hono/node-server';
 import { tmpdir } from 'node:os';
-import { createLocalApp, encode, events } from './api.js';
-import { Sources, emitStreamText } from './source.js';
+import { createLocalApp, decode, encode, events } from './api.js';
+import { Sources, emitStreamReasoning, emitStreamText, withEnding } from './source.js';
 import type { Completion } from './source.js';
 
 interface ChatUsage { prompt_tokens: number; completion_tokens: number; total_tokens: number; prompt_tokens_details?: { cached_tokens: number } }
@@ -258,4 +258,104 @@ it('surfaces real cached_tokens on both buffered and live SSE /v1/responses and 
     const json = await res.response.json() as { usage: { input_tokens_details: { cached_tokens: number } } };
     expect(json.usage.input_tokens_details).toEqual({ cached_tokens: 0 });
   }
+});
+
+it('encodes reasoning_content and measured reasoning_tokens across Chat JSON, buffered SSE, live SSE, and Responses, omitting when empty', async () => {
+  const reply = withEnding(
+    { text: 'Answer', reasoning: 'Step 1 -> Step 2', inputTokens: 100, outputTokens: 40 },
+    { finish: 'stop', toolCalls: false, reasoningTokens: 25 }
+  );
+
+  // Non-streaming Chat JSON forwards reasoning_content and completion_tokens_details.reasoning_tokens.
+  const bufferedJson = await localRequest(reply, { stream: false });
+  const jsonBody = await bufferedJson.response.json() as { choices: { message: Record<string, unknown> }[]; usage: Record<string, unknown> };
+  expect(jsonBody.choices[0]!.message).toEqual({ role: 'assistant', content: 'Answer', reasoning_content: 'Step 1 -> Step 2' });
+  expect(jsonBody.usage).toEqual({
+    prompt_tokens: 100,
+    completion_tokens: 40,
+    total_tokens: 140,
+    completion_tokens_details: { reasoning_tokens: 25 }
+  });
+
+  // Buffered SSE (encode/events) emits reasoning_content before content and includes reasoning_tokens in usage.
+  const bufferedSse = await localRequest(reply, { stream: true, stream_options: { include_usage: true } });
+  const bufferedFrames = await chatFrames(bufferedSse.response);
+  const reasoningIdx = bufferedFrames.findIndex(f => f.choices[0]?.delta.reasoning_content === 'Step 1 -> Step 2');
+  const contentIdx = bufferedFrames.findIndex(f => f.choices[0]?.delta.content === 'Answer');
+  expect(reasoningIdx).toBeGreaterThan(0);
+  expect(contentIdx).toBeGreaterThan(reasoningIdx);
+  expect(bufferedFrames.at(-1)?.usage).toEqual({
+    prompt_tokens: 100,
+    completion_tokens: 40,
+    total_tokens: 140,
+    completion_tokens_details: { reasoning_tokens: 25 }
+  });
+
+  // Live incremental SSE flushes buffered reasoning_content ahead of content and reports reasoning_tokens.
+  const liveComplete = vi.fn(async () => {
+    emitStreamReasoning('Step 1 ');
+    emitStreamReasoning('-> Step 2');
+    emitStreamText('Answer');
+    return reply;
+  });
+  let port = 0;
+  const sources = new Sources([{ id: 'usage-fixture', supportsFunctionTools: true, available: async () => true, complete: liveComplete }]);
+  const app = createLocalApp(sources, { cwd: tmpdir(), get port() { return port; } });
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: app.fetch });
+  servers.push(server);
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  port = (server.address() as { port: number }).port;
+  const liveRes = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'usage-fixture', messages: [{ role: 'user', content: 'hi' }], stream: true, stream_options: { include_usage: true } })
+  });
+  const liveFrames = await chatFrames(liveRes);
+  const liveReasonIdx = liveFrames.findIndex(f => f.choices[0]?.delta.reasoning_content === 'Step 1 -> Step 2');
+  const liveContentIdx = liveFrames.findIndex(f => f.choices[0]?.delta.content === 'Answer');
+  expect(liveReasonIdx).toBeGreaterThan(0);
+  expect(liveContentIdx).toBeGreaterThan(liveReasonIdx);
+  expect(liveFrames.at(-1)?.usage).toEqual({
+    prompt_tokens: 100,
+    completion_tokens: 40,
+    total_tokens: 140,
+    completion_tokens_details: { reasoning_tokens: 25 }
+  });
+
+  // /v1/responses preserves upstream reasoning_tokens instead of hardcoding 0.
+  const resp = await localRequest(reply, { stream: false }, 'responses');
+  const respBody = await resp.response.json() as { usage: { output_tokens_details: { reasoning_tokens: number } } };
+  expect(respBody.usage.output_tokens_details).toEqual({ reasoning_tokens: 25 });
+
+  // Empty reasoning string and missing reasoningTokens are omitted cleanly.
+  const emptyReply: Completion = { text: 'Plain', reasoning: '', inputTokens: 10, outputTokens: 5 };
+  const plainJson = encode(emptyReply, 'grunt', 'chat') as { choices: { message: Record<string, unknown> }[]; usage: Record<string, unknown> };
+  expect(plainJson.choices[0]!.message).not.toHaveProperty('reasoning_content');
+  expect(plainJson.usage).not.toHaveProperty('completion_tokens_details');
+  const plainEvents = events(plainJson, 'chat', { includeUsage: true }).filter(f => f.data !== '[DONE]').map(f => JSON.parse(f.data) as ChatFrame);
+  expect(plainEvents.some(f => f.choices[0] && 'reasoning_content' in f.choices[0].delta)).toBe(false);
+  expect(plainEvents.at(-1)?.usage).not.toHaveProperty('completion_tokens_details');
+});
+
+it('decodes historical assistant reasoning_content and normalized reasoning request parameters cleanly', () => {
+  const chat = decode({
+    model: 'grunt',
+    reasoning_effort: 'high',
+    messages: [
+      { role: 'user', content: 'hi', reasoning_content: 'ignored on user' },
+      { role: 'assistant', content: 'first', reasoning_content: 'prior thought' },
+      { role: 'assistant', content: 'second', reasoning: 'alt field thought' },
+      { role: 'assistant', content: 'third', reasoning_content: '' },
+      { role: 'user', content: 'next' }
+    ]
+  }, 'chat', '/tmp');
+  expect(chat.reasoningEffort).toBe('high');
+  expect(chat.messages[0]).not.toHaveProperty('reasoning_content');
+  expect(chat.messages[1]!.reasoning_content).toBe('prior thought');
+  expect(chat.messages[2]!.reasoning_content).toBe('alt field thought');
+  expect(chat.messages[3]).not.toHaveProperty('reasoning_content');
+
+  expect(decode({ model: 'grunt', messages: [{ role: 'user', content: 'a' }], thinking: { type: 'enabled' } }, 'chat', '/tmp').reasoningEffort).toBe('medium');
+  expect(decode({ model: 'grunt', messages: [{ role: 'user', content: 'a' }], thinking: { type: 'disabled' } }, 'chat', '/tmp').reasoningEffort).toBe('none');
+  expect(decode({ model: 'grunt', messages: [{ role: 'user', content: 'a' }], reasoning: { effort: 'low' } }, 'chat', '/tmp').reasoningEffort).toBe('low');
+  expect(decode({ model: 'grunt', messages: [{ role: 'user', content: 'a' }], reasoning_effort: 'invalid-level' }, 'chat', '/tmp').reasoningEffort).toBeUndefined();
 });

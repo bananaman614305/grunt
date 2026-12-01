@@ -49,8 +49,8 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { SourceError, completionEnding, extractCachedInputTokens, lengthLimited, requestRefusal, truncatedCompletion, withEnding } from './source-contract.js';
-import { emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
+import { SourceError, completionEnding, extractCachedInputTokens, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
+import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
 export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
@@ -407,13 +407,14 @@ function validCalls(value: unknown): value is ToolCall[] {
   });
 }
 
-function buildCompletion(text: string, calls: ToolCall[], usage: Record<string, unknown>, model: string | undefined, finish?: unknown): Completion {
+function buildCompletion(text: string, calls: ToolCall[], usage: Record<string, unknown>, model: string | undefined, finish?: unknown, reasoning?: string): Completion {
   const inputTokens = count(usage.prompt_tokens) ? usage.prompt_tokens : undefined;
   const outputTokens = count(usage.completion_tokens) ? usage.completion_tokens : undefined;
   const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
   return withEnding({
     ...(model ? { servedModel: model, free: true } : {}),
     text,
+    ...(reasoning ? { reasoning } : {}),
     ...(calls.length ? { calls } : {}),
     ...(inputTokens === undefined ? {} : { inputTokens }),
     ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
@@ -702,6 +703,7 @@ export class DeclarativeApi implements Source {
         endpoint: { model, path: adapter.declarative.apiPath },
         allowStream: adapter.declarative.stream === true,
         preserveFinish: config.preserveFinish === true,
+        ...(adapter.declarative.reasoning ? { reasoning: adapter.declarative.reasoning } : {}),
         ...((this.options.timeout ?? adapter.declarative.timeoutMs) !== undefined ? { timeout: this.options.timeout ?? adapter.declarative.timeoutMs } : {}),
         ...(config.dailyAllocationError !== undefined ? { dailyAllocationError: config.dailyAllocationError } : {}),
         ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
@@ -983,7 +985,7 @@ export class DeclarativeApi implements Source {
     const { adapter: current, model: selected, grant, allowance, offerDeadline } = verified;
     const config = current.declarative;
     const model = migratedAdapters.has(this.id) ? undefined : selected;
-    const messages = coalesceParallelToolCalls(request.messages);
+    const messages = coalesceParallelToolCalls(config.reasoning?.history ? request.messages : stripReasoningHistory(request.messages));
     const checkedCalls = (calls: ToolCall[]) => {
       if (!validators) return;
       validateReturnedToolCalls(calls, validators, {
@@ -1006,7 +1008,8 @@ export class DeclarativeApi implements Source {
       tools: request.tools.length ? request.tools : undefined,
       stream: Boolean(config.stream),
       ...(config.stream ? { stream_options: { include_usage: true } } : {}),
-      max_tokens: request.maxTokens
+      max_tokens: request.maxTokens,
+      ...upstreamReasoningParams(config.reasoning, request.reasoningEffort)
     });
     if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`, 'request_size');
     if (allowance && config.dailyQuota?.boundedRequest) {
@@ -1055,7 +1058,7 @@ export class DeclarativeApi implements Source {
         deadline.touch();
         const result = await readPromotionalStream(response, selected, signal, {
           progress: () => { deadline.touch(); progress?.(); },
-          ...(request.stream && this.reportsOutput ? { text: emitStreamText } : {}),
+          ...(request.stream && this.reportsOutput ? { text: emitStreamText, reasoning: emitStreamReasoning } : {}),
           ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
           ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
           verifyModel,
@@ -1088,8 +1091,12 @@ export class DeclarativeApi implements Source {
       if (config.strictJsonFinish && body.choices.length !== 1) throw new Error('Unexpected choice count');
       const choice = object(body.choices[0]), message = object(choice.message);
       if (message.refusal) throw new SourceError('refused', `${this.id} refused the request`);
+      const reasoning = extractReasoningText(message);
       if (lengthLimited(choice.finish_reason)) {
-        return truncatedCompletion(message.content, usage, choice.finish_reason, model ? { servedModel: model, free: true } : undefined);
+        return truncatedCompletion(message.content, usage, choice.finish_reason, {
+          ...(model ? { servedModel: model, free: true } : {}),
+          ...(reasoning ? { reasoning } : {})
+        });
       }
       if (config.strictJsonFinish && !['stop', 'tool_calls'].includes(String(choice.finish_reason))) {
         throw new Error('Unexpected completion finish');
@@ -1103,7 +1110,7 @@ export class DeclarativeApi implements Source {
       }
       const valid = validCalls(calls) ? calls : [];
       checkedCalls(valid);
-      return buildCompletion(typeof message.content === 'string' ? message.content : '', valid, usage, model, choice.finish_reason);
+      return buildCompletion(typeof message.content === 'string' ? message.content : '', valid, usage, model, choice.finish_reason, reasoning);
     } catch (error) {
       this.cached = undefined;
       caller.throwIfAborted();

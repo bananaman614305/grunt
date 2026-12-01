@@ -48,10 +48,10 @@ const source = (fetcher: typeof fetch) => new DeclarativeApi('millionseek', { ad
 beforeEach(async () => { clock = now; vi.spyOn(Date, 'now').mockReturnValue(now); directory = await mkdtemp(join(tmpdir(), 'millionseek-stream-')); await recordDataSharingConsent(directory, ['millionseek']); });
 afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
 
-it('assembles content deltas, ignores reasoning text and reports usage, with the same Completion shape as a whole reply', async () => {
+it('assembles content and reasoning deltas and reports usage, with the same Completion shape as a whole reply', async () => {
   const progress = vi.fn();
   const fetcher = transport(() => stream(chunk({ role: 'assistant' }), chunk({ reasoning_content: 'thinking' }), chunk({ content: 'Hel' }), chunk({ content: 'lo' }), chunk({}, 'stop'), { model: MILLIONSEEK_MODEL, choices: [], usage }));
-  await expect(source(fetcher).complete(req(), AbortSignal.timeout(1000), progress)).resolves.toEqual({ text: 'Hello', inputTokens: 20, outputTokens: 3 });
+  await expect(source(fetcher).complete(req(), AbortSignal.timeout(1000), progress)).resolves.toEqual({ text: 'Hello', reasoning: 'thinking', inputTokens: 20, outputTokens: 3 });
   const [, init] = fetcher.mock.calls.at(-1)!;
   expect(JSON.parse(String(init?.body))).toMatchObject({ stream: true, stream_options: { include_usage: true }, max_tokens: 128 });
   // Reasoning and each content delta are progress; the role-only chunk and the finish chunk are not.

@@ -9,7 +9,7 @@ import { MetadataFlights } from './metadata-flight.js';
 import { readBoundedJson } from './http-transport.js';
 import { classifyHttpFailure } from './provider-error.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { extractCachedInputTokens, lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
+import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, Source, ToolCall } from './source-contract.js';
 import { readVaultGrant } from './vault.js';
 
@@ -87,7 +87,7 @@ export class Nvidia implements Source {
       response = await diagnosticFetch(this.fetcher, this.id, 'chat.completions')(`${grant.base_url}/v1/chat/completions`, {
         method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
-        body: JSON.stringify({ model: NVIDIA_DEEPSEEK, messages: request.messages, tools: request.tools.length ? request.tools : undefined,
+        body: JSON.stringify({ model: NVIDIA_DEEPSEEK, messages: stripReasoningHistory(request.messages), tools: request.tools.length ? request.tools : undefined,
           stream: false, max_tokens: request.maxTokens })
       });
     } catch (error) {
@@ -107,14 +107,15 @@ export class Nvidia implements Source {
       });
     }
     try {
-      const result = await response.json() as { choices?: { finish_reason?: unknown; message?: { content?: string | null; tool_calls?: ToolCall[]; refusal?: string } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown } };
+      const result = await response.json() as { choices?: { finish_reason?: unknown; message?: { content?: string | null; reasoning_content?: unknown; reasoning?: unknown; tool_calls?: ToolCall[]; refusal?: string } }[]; usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown; completion_tokens_details?: unknown; output_tokens_details?: unknown } };
       const message = result.choices?.[0]?.message;
       if (message?.refusal) throw new SourceError('refused', 'NVIDIA refused the request');
-      if (lengthLimited(result.choices?.[0]?.finish_reason)) return truncatedCompletion(message?.content, result.usage, result.choices?.[0]?.finish_reason);
+      const reasoning = message ? extractReasoningText(message as Record<string, unknown>) : undefined;
+      if (lengthLimited(result.choices?.[0]?.finish_reason)) return truncatedCompletion(message?.content, result.usage, result.choices?.[0]?.finish_reason, reasoning ? { reasoning } : undefined);
       if (!message || (typeof message.content !== 'string' && !message.tool_calls?.length)) throw new SourceError('upstream', 'NVIDIA returned an invalid completion');
       const inputTokens = result.usage?.prompt_tokens ?? 0, outputTokens = result.usage?.completion_tokens ?? 0;
       const cachedInputTokens = extractCachedInputTokens(result.usage, result.usage?.prompt_tokens);
-      return withObservedEnding({ text: message.content ?? '', ...(message.tool_calls ? { calls: message.tool_calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
+      return withObservedEnding({ text: message.content ?? '', ...(reasoning ? { reasoning } : {}), ...(message.tool_calls ? { calls: message.tool_calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
         result.choices?.[0]?.finish_reason, result.usage, !!message.tool_calls?.length);
     } catch (error) {
       caller.throwIfAborted();

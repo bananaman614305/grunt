@@ -22,7 +22,7 @@ import { quotaRetryAfter } from './quota-timing.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { extractCachedInputTokens, lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
 import { bannedResponse } from './provider-refusal.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 
@@ -217,7 +217,7 @@ export async function verifyBeatAPIModelAccess(grant: BeatAPIAccess, options: { 
 }
 function tools(request: ModelRequest) {
   try {
-    const messages = coalesceParallelToolCalls(request.messages);
+    const messages = coalesceParallelToolCalls(stripReasoningHistory(request.messages));
     // Validation only; this does not prompt a bridge or execute a function.
     new JsonToolBridge({ ...request, messages });
     return { validators: compileToolSchemas(request.tools, 'BeatAPI rejected a function tool schema'), messages };
@@ -332,10 +332,11 @@ export class BeatAPI implements Source {
       if (!truncated && !message.content && !calls.length) throw new SourceError('upstream', 'BeatAPI returned an empty completion');
       this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
       this.nextModel = grant.version === 2 && model === BEATAPI_MODEL ? 1 : 0;
-      if (truncated) return truncatedCompletion(message.content, usage, choice.finish_reason);
+      const reasoning = extractReasoningText(message);
+      if (truncated) return truncatedCompletion(message.content, usage, choice.finish_reason, reasoning ? { reasoning } : undefined);
       const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
       const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-      return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
+      return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
         choice.finish_reason, usage, calls.length > 0);
     } catch (error) {
       // A transport failure can still leave an inference completing upstream.

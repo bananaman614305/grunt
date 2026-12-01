@@ -107,6 +107,13 @@ export interface DeclarativeCompatibleApi {
   noConsent?: boolean;
 }
 
+export const DECLARATIVE_REASONING_PARAMS = ['reasoning_effort', 'thinking', 'reasoning'] as const;
+export type DeclarativeReasoningParam = typeof DECLARATIVE_REASONING_PARAMS[number];
+export interface DeclarativeReasoningConfig {
+  history?: boolean;
+  param?: DeclarativeReasoningParam;
+}
+
 export interface DeclarativeOpenAiConfig {
   baseUrl: string;
   apiPath: string;
@@ -145,6 +152,7 @@ export interface DeclarativeOpenAiConfig {
   compatibleApi?: DeclarativeCompatibleApi;
   freeOfferGate?: DeclarativeFreeOfferGate;
   anonymousGateway?: 'kilo';
+  reasoning?: DeclarativeReasoningConfig;
 }
 
 export type DeclarativeAppInstaller =
@@ -316,7 +324,7 @@ export const DECLARATIVE_FIELDS = [
   'minContextLength', 'account', 'catalog', 'dailyQuotaError', 'publicContextOnly', 'directKeyPrefix',
   'setupInstructions', 'setupKeyName', 'reuseAccountKey', 'requirePrimaryHost', 'vaultHosts', 'legacyCredential', 'vaultService',
   'streamFallback', 'relaxedStreamFinish', 'strictJsonFinish', 'timeoutMs', 'dailyQuota', 'preflightCacheMs', 'streamTiming',
-  'maxRequestBytes', 'verifyToolSchema', 'verifyTokenUsage', 'rejectResponseHeaders', 'implicitConsent', 'compatibleApi', 'freeOfferGate', 'anonymousGateway'
+  'maxRequestBytes', 'verifyToolSchema', 'verifyTokenUsage', 'rejectResponseHeaders', 'implicitConsent', 'compatibleApi', 'freeOfferGate', 'anonymousGateway', 'reasoning'
 ] as const;
 export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes'] as const;
@@ -501,7 +509,8 @@ export const DECLARATIVE_RULES = {
   implicitConsent: 'must be a boolean when provided',
   compatibleApi: 'must describe the verified OpenAI-compatible transport and access settings',
   freeOfferGate: 'must describe a public HTTPS status endpoint and bounded allowance checks',
-  anonymousGateway: 'must name a supported anonymous gateway transport'
+  anonymousGateway: 'must name a supported anonymous gateway transport',
+  reasoning: 'must contain optional boolean history and param in reasoning_effort, thinking, or reasoning'
 } as const satisfies Record<typeof DECLARATIVE_FIELDS[number], string>;
 export const ADAPTER_RULES = {
   id: `must match ${ID_PATTERN}`,
@@ -692,6 +701,11 @@ export function declarativeErrors(value: unknown): RegistryError[] {
   check(record(d.account)?.equalsIfPresent === undefined, 'account');
   check(d.anonymousGateway === undefined || d.anonymousGateway === 'kilo' && d.zeroPriceCheck === 'models_catalog'
     && d.compatibleApi === undefined && d.freeOfferGate === undefined, 'anonymousGateway');
+  const reasoning = record(d.reasoning);
+  check(d.reasoning === undefined || !!reasoning
+    && Object.keys(reasoning).every(key => key === 'history' || key === 'param')
+    && (reasoning.history === undefined || typeof reasoning.history === 'boolean')
+    && (reasoning.param === undefined || DECLARATIVE_REASONING_PARAMS.includes(reasoning.param as never)), 'reasoning');
   return errors;
 }
 export function declarativeAppErrors(value: unknown): RegistryError[] {
