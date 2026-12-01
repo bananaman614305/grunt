@@ -8,6 +8,7 @@ import { createLocalApp } from './api.js';
 import { Sources, endingOf } from './source.js';
 import { FreeApi, FREE_API_PROVIDERS, isDeepSeekV41Model, readFreeApiGrant } from './free-api.js';
 import type { FreeApiProvider } from './free-api.js';
+import { MIN_CLAMPED_MAX_TOKENS, clampMaxTokens, estimatedInputTokens, extractCatalogTokenLimits } from './source-contract.js';
 import { RegistrySource } from './registry-source.js';
 import { bundledRegistry } from '../registry.js';
 
@@ -268,4 +269,86 @@ it('does not advertise streaming progress capabilities when allowStream is false
   const streaming = new FreeApi('cloudflare');
   expect(streaming.reportsOutput).toBe(true);
   expect(streaming.reportsProgress).toBe(true);
+});
+
+it('clamps outgoing max_tokens in FreeApi against known contextWindow and maxOutputTokens with a safe positive floor', async () => {
+  const sentMaxTokens: Array<number | undefined> = [];
+  const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+    const parsed = JSON.parse(String(init?.body)) as { max_tokens?: number };
+    sentMaxTokens.push(parsed.max_tokens);
+    return Response.json({
+      model: FREE_API_PROVIDERS.zro.model,
+      choices: [{ message: { content: 'ok' } }],
+      usage: { prompt_tokens: 100, completion_tokens: 4 }
+    });
+  });
+
+  // Constructor limits: contextWindow 128000, maxOutputTokens 32768.
+  const bounded = new FreeApi('zro', { loadGrant: async () => grant, fetcher, contextWindow: 128000, maxOutputTokens: 32768 });
+  expect(bounded.maxInputTokens).toBe(128000);
+  try {
+    // 1) Small prompt with maxTokens 65536 clamps to modelMaxOutput (32768).
+    await bounded.complete({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000));
+    expect(sentMaxTokens.at(-1)).toBe(32768);
+
+    // 2) Smaller maxTokens (4096) stays untouched.
+    await bounded.complete({ ...request, maxTokens: 4096 }, AbortSignal.timeout(1000));
+    expect(sentMaxTokens.at(-1)).toBe(4096);
+
+    // 3) Omitted maxTokens stays omitted.
+    await bounded.complete({ ...request }, AbortSignal.timeout(1000));
+    expect(sentMaxTokens.at(-1)).toBeUndefined();
+
+    // 4) Large ~105k-token prompt with maxTokens 65536 clamps to remaining context headroom (~23k < 32768).
+    const largePrompt = 'const value = 42;\n'.repeat(17500); // 315,000 bytes -> ~105,006 estimated tokens
+    const largeRequest = { ...request, messages: [{ role: 'user', content: largePrompt }], maxTokens: 65536 };
+    const expectedHeadroom = 128000 - estimatedInputTokens(largeRequest);
+    expect(expectedHeadroom).toBeGreaterThan(10000);
+    expect(expectedHeadroom).toBeLessThan(32768);
+    await bounded.complete(largeRequest, AbortSignal.timeout(1000));
+    expect(sentMaxTokens.at(-1)).toBe(expectedHeadroom);
+
+    // 5) Over-estimate near the context ceiling clamps to the safe positive floor, never <= 0.
+    const hugePrompt = 'function f() { return 1; }\n'.repeat(16000); // 432,000 bytes -> ~144k estimated tokens > 128k
+    await bounded.complete({ ...request, messages: [{ role: 'user', content: hugePrompt }], maxTokens: 65536 }, AbortSignal.timeout(1000));
+    expect(sentMaxTokens.at(-1)).toBe(MIN_CLAMPED_MAX_TOKENS);
+
+    // 6) Tiny explicit maxTokens below floor is never raised.
+    await bounded.complete({ ...request, messages: [{ role: 'user', content: hugePrompt }], maxTokens: 64 }, AbortSignal.timeout(1000));
+    expect(sentMaxTokens.at(-1)).toBe(64);
+  } finally {
+    await bounded.close();
+  }
+
+  // Per-call limits on completeWithGrant clamp even when the FreeApi instance itself has no static limits.
+  const dynamic = new FreeApi('zro', { loadGrant: async () => grant, fetcher });
+  expect(dynamic.maxInputTokens).toBeUndefined();
+  try {
+    await dynamic.completeWithGrant({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000), grant, undefined, { maxOutputTokens: 16384 });
+    expect(sentMaxTokens.at(-1)).toBe(16384);
+    await dynamic.completeWithGrant({ ...request, maxTokens: 65536 }, AbortSignal.timeout(1000), grant);
+    expect(sentMaxTokens.at(-1)).toBe(65536);
+  } finally {
+    await dynamic.close();
+  }
+});
+
+it('extracts catalog token limits and clamps maxTokens consistently across edge cases', () => {
+  expect(extractCatalogTokenLimits(undefined)).toBeUndefined();
+  expect(extractCatalogTokenLimits({ id: 'plain' })).toBeUndefined();
+  expect(extractCatalogTokenLimits({ context_length: '131072', max_output_tokens: 32768 })).toEqual({
+    contextWindow: 131072,
+    maxOutputTokens: 32768
+  });
+  expect(extractCatalogTokenLimits({ context_window: 204096, top_provider: { max_completion_tokens: 16384 } })).toEqual({
+    contextWindow: 204096,
+    maxOutputTokens: 16384
+  });
+
+  const base = { messages: [{ role: 'user', content: 'x'.repeat(300_000) }], tools: [] };
+  expect(clampMaxTokens({ ...base, maxTokens: 65536 }, undefined)).toBe(65536);
+  expect(clampMaxTokens({ ...base, maxTokens: undefined }, { contextWindow: 128000, maxOutputTokens: 16384 })).toBeUndefined();
+  expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: 128000, maxOutputTokens: 65536 })).toBe(128000 - estimatedInputTokens(base));
+  expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: 128000, maxOutputTokens: 16384 })).toBe(16384);
+  expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: 64000, maxOutputTokens: 128 })).toBe(128);
 });

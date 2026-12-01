@@ -27,6 +27,7 @@ import { readDeclarativeProviderGrant, writeDeclarativeProviderGrant } from './p
 import { squireStore } from './setup.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Tool } from './source.js';
+import { MIN_CLAMPED_MAX_TOKENS, estimatedInputTokens } from './source-contract.js';
 
 const NOW = Date.parse('2026-11-25T12:00:00Z');
 const PROMO_HOST = 'api.promo.example';
@@ -1005,5 +1006,171 @@ it('exposes maxRequestBytes/maxInputTokens and classifies body caps and upstream
   } finally {
     await source.close();
     await orca.close();
+  }
+});
+
+it('clamps outgoing max_tokens against catalog context_length and max_output_tokens while leaving uncapped routes untouched', async () => {
+  const capped = promoAdapter({
+    declarative: {
+      ...promoAdapter().declarative,
+      stream: false
+    }
+  });
+  await approve(capped);
+  const sentBodies: Array<{ max_tokens?: number }> = [];
+  const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/v1/models')) {
+      return Response.json({
+        data: [{
+          id: PROMO_MODEL,
+          pricing: { prompt: '0', completion: '0' },
+          context_length: 128000,
+          max_output_tokens: 32768,
+          capabilities: { tool_calling: true }
+        }]
+      });
+    }
+    sentBodies.push(JSON.parse(String(init?.body ?? '{}')) as { max_tokens?: number });
+    return Response.json({
+      model: PROMO_MODEL,
+      choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+      usage: { prompt_tokens: 100, completion_tokens: 8, total_cost: 0 }
+    });
+  });
+
+  const source = new DeclarativeApi(capped.id, {
+    directory,
+    adapter: () => capped,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-promo-token' }),
+    fetcher,
+    now: () => NOW
+  });
+  try {
+    // 1) Small prompt with maxTokens 65536 clamps to catalog max_output_tokens (32768).
+    await source.complete({ ...sampleRequest('grunt'), maxTokens: 65536 }, AbortSignal.timeout(2000));
+    expect(sentBodies.at(-1)?.max_tokens).toBe(32768);
+    expect(source.maxInputTokens).toBe(128000);
+
+    // 2) Large ~105k-token prompt with maxTokens 65536 clamps to remaining context headroom (~23k < 32768).
+    const largePrompt = 'export function step(x: number) { return x + 1; }\n'.repeat(6300); // 315,000 bytes
+    const largeReq: ModelRequest = {
+      ...sampleRequest('grunt'),
+      messages: [{ role: 'user', content: largePrompt }],
+      maxTokens: 65536
+    };
+    const expectedHeadroom = 128000 - estimatedInputTokens(largeReq);
+    expect(expectedHeadroom).toBeGreaterThan(10000);
+    expect(expectedHeadroom).toBeLessThan(32768);
+    await source.complete(largeReq, AbortSignal.timeout(2000));
+    expect(sentBodies.at(-1)?.max_tokens).toBe(expectedHeadroom);
+
+    // 3) Smaller maxTokens (8192) on the same large prompt stays untouched.
+    await source.complete({ ...largeReq, maxTokens: 8192 }, AbortSignal.timeout(2000));
+    expect(sentBodies.at(-1)?.max_tokens).toBe(8192);
+
+    // 4) Prompt whose conservative estimate exceeds context_length clamps to the safe floor, never <= 0.
+    const nearFullPrompt = 'const line = "abcdefghij";\n'.repeat(16000); // 432,000 bytes -> > 128k estimated
+    await source.complete({ ...sampleRequest('grunt'), messages: [{ role: 'user', content: nearFullPrompt }], maxTokens: 65536 }, AbortSignal.timeout(2000));
+    expect(sentBodies.at(-1)?.max_tokens).toBe(MIN_CLAMPED_MAX_TOKENS);
+  } finally {
+    await source.close();
+  }
+
+  // 5) Route with no catalog context/output limits leaves large maxTokens untouched.
+  const uncapped = promoAdapter({
+    id: 'promo-uncapped',
+    declarative: withoutCatalog({ stream: false })
+  });
+  await approve(uncapped);
+  const uncappedBodies: Array<{ max_tokens?: number }> = [];
+  const uncappedSource = new DeclarativeApi(uncapped.id, {
+    directory,
+    adapter: () => uncapped,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-promo-token' }),
+    fetcher: vi.fn<typeof fetch>(async (_input, init) => {
+      uncappedBodies.push(JSON.parse(String(init?.body ?? '{}')) as { max_tokens?: number });
+      return Response.json({
+        model: PROMO_MODEL,
+        choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+        usage: { prompt_tokens: 10, completion_tokens: 4, total_cost: 0 }
+      });
+    }),
+    now: () => NOW
+  });
+  try {
+    await uncappedSource.complete({ ...sampleRequest('grunt'), maxTokens: 65536 }, AbortSignal.timeout(2000));
+    expect(uncappedBodies.at(-1)?.max_tokens).toBe(65536);
+    expect(uncappedSource.maxInputTokens).toBeUndefined();
+  } finally {
+    await uncappedSource.close();
+  }
+});
+
+it('clamps compatibleApi routes using /v1/models headroom and preserves pre-flight skipping when input alone exceeds context', async () => {
+  const entry = promoAdapter({
+    id: 'runcrate',
+    model: 'deepseek-ai/DeepSeek-V4.1-Flash',
+    declarative: {
+      ...promoAdapter().declarative,
+      baseUrl: 'https://api.runcrate.ai',
+      zeroPriceCheck: 'none',
+      stream: false,
+      compatibleApi: {
+        modelAttestation: 'deepseek-v4.1',
+        catalogAvailabilityPath: '/v1/models',
+        noConsent: true
+      }
+    }
+  });
+  const sentMaxTokens: Array<number | undefined> = [];
+  const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/v1/models')) {
+      return Response.json({
+        data: [{ id: entry.model, context_length: 65536, max_output_tokens: 32768 }]
+      });
+    }
+    sentMaxTokens.push((JSON.parse(String(init?.body ?? '{}')) as { max_tokens?: number }).max_tokens);
+    return Response.json({
+      model: entry.model,
+      choices: [{ finish_reason: 'stop', message: { content: 'runcrate ok' } }],
+      usage: { prompt_tokens: 100, completion_tokens: 5 }
+    });
+  });
+
+  const runcrate = new DeclarativeApi('runcrate', {
+    directory,
+    adapter: () => entry,
+    loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' }),
+    fetcher,
+    now: () => NOW
+  });
+  const backupComplete = vi.fn(async () => ({ text: 'backup ok' }));
+  const pool = new Sources([
+    runcrate,
+    { id: 'backup', supportsFunctionTools: true, available: async () => true, complete: backupComplete }
+  ]);
+  try {
+    expect(await runcrate.available()).toBe(true);
+    expect(runcrate.maxInputTokens).toBe(65536);
+
+    // Medium prompt (~40k estimated tokens) fits the 65536 context window and clamps max_tokens: 65536 to ~25.5k.
+    const mediumPrompt = 'const item = "abc123";\n'.repeat(5200); // 119,600 bytes -> ~39,873 estimated tokens
+    const mediumReq: ModelRequest = { ...sampleRequest('grunt'), messages: [{ role: 'user', content: mediumPrompt }], maxTokens: 65536 };
+    const expectedHeadroom = 65536 - estimatedInputTokens(mediumReq);
+    expect(expectedHeadroom).toBeGreaterThan(20000);
+    expect(expectedHeadroom).toBeLessThan(32768);
+    await expect(pool.complete(mediumReq, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'runcrate ok' });
+    expect(sentMaxTokens.at(-1)).toBe(expectedHeadroom);
+
+    // Prompt whose lower-bound token count alone exceeds 65536 skips runcrate pre-flight and uses backup.
+    const oversizedPrompt = Array.from({ length: 45_000 }, (_, i) => `token_${i.toString(36)} `).join(''); // > 400k non-repeating chars -> min tokens > 66k
+    await expect(pool.complete({ ...sampleRequest('grunt'), messages: [{ role: 'user', content: oversizedPrompt }], maxTokens: 16384 }, AbortSignal.timeout(2000)))
+      .resolves.toMatchObject({ text: 'backup ok' });
+    expect(backupComplete).toHaveBeenCalledOnce();
+    expect(sentMaxTokens).toHaveLength(1);
+  } finally {
+    await pool.close();
   }
 });
