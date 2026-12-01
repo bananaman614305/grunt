@@ -58,6 +58,7 @@ it.each([
   "I don't have access to tools or command execution to check the files.",
   'I am not allowed to use tools or run commands in this mode.',
   'I am unable to verify the build because command execution is not permitted.',
+  'I can’t verify the build because the request does not permit me to run shell commands.',
   'No tools are available to me in this request, so I cannot read the file.'
 ])('rejects bridged final tool-forbidding refusal when tools were supplied: %s', refusal => {
   const bridge = new JsonToolBridge(request);
@@ -81,6 +82,20 @@ it.each([
 ])('passes legitimate final answers mentioning tools or permission errors: %s', text => {
   const bridge = new JsonToolBridge(request);
   expect(bridge.parse(JSON.stringify({ version: 1, type: 'final', text }))).toEqual({ text });
+});
+
+it('passes a legitimate final answer explaining a real EACCES error after a correlated shell tool result', () => {
+  const shellRequest: ModelRequest = {
+    ...request,
+    tools: [...request.tools, { type: 'function', function: { name: 'shell', parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'], additionalProperties: false } } }],
+    messages: [
+      ...request.messages,
+      { role: 'assistant', content: '', tool_calls: [{ id: 'call_shell_1', type: 'function', function: { name: 'shell', arguments: '{"command":"deploy-check"}' } }] },
+      { role: 'tool', tool_call_id: 'call_shell_1', content: 'EACCES: permission denied in deployment container' }
+    ]
+  };
+  const text = 'I can’t run commands in the deployment container because the shell tool returned EACCES. I verified the build locally.';
+  expect(new JsonToolBridge(shellRequest).parse(JSON.stringify({ version: 1, type: 'final', text }))).toEqual({ text });
 });
 
 it('does not reject tool-unavailable prose when no tools were supplied in the request', () => {

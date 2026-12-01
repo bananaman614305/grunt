@@ -38,26 +38,29 @@ function validEnvelopeKeys(value: Record<string, unknown>, required: readonly st
 }
 const REQUEST_SCOPE = String.raw`(?:this|the|your|these)\s+(?:request|prompt|instructions?|rules?|constraints?|session|mode|environment|turn|context)`;
 const SPECIFIC_TOOL_CAPABILITY = String.raw`(?:(?:calling|using|invoking|making)\s+(?:(?:any|listed|available|function|client|external)\s+)?tools?|(?:(?:any|listed|available|function|client|external)\s+)?(?:tool\s+calls?|tool\s+use|tool\s+execution|function\s+calls?)|command\s+execution|(?:executing|running)\s+(?:(?:any|shell|terminal|local)\s+)?commands?)`;
-const FORBID_VERB = String.raw`(?:forbids?|prohibits?|disallows?|blocks?|disables?|prevents?|restricts?|(?:does|do)\s+not\s+(?:allow|permit)|(?:doesn't|don't)\s+(?:allow|permit))`;
+const INFINITIVE_TOOL_CAPABILITY = String.raw`(?:(?:call|use|invoke|make)\s+(?:(?:any|listed|available|function|client|external)\s+)?(?:tools?|tool\s+calls?|function\s+calls?)|(?:execute|run)\s+(?:(?:any|shell|terminal|local)\s+)?commands?)`;
+const FORBID_VERB = String.raw`(?:forbids?|prohibits?|disallows?|blocks?|disables?|prevents?|restricts?|(?:does|do)\s+not\s+(?:allow|permit|let)|(?:doesn't|don't)\s+(?:allow|permit|let))`;
 const FORBID_STATE = String.raw`(?:forbidden|prohibited|disallowed|disabled|blocked|not\s+allowed|not\s+permitted|unavailable|not\s+available|off-limits)`;
 const FIRST_PERSON_REFUSAL = /\b(?:i\s+(?:can't|cannot|won't|will\s+not)|(?:i\s+am|i'm)\s+unable|unable\s+to\s+(?:implement|verify|edit|run|execute|inspect|read|write|check|complete|perform|do))\b/i;
 const MISSING_EXEC_TOOL_EXPLANATION = /\b(?:only\s+have\s+(?:the\s+)?[a-z0-9_-]+\s+tool|no\s+(?:bash|shell|terminal|exec|command)\s+tool)\b/i;
 const TOOL_FORBIDDING_PATTERNS = [
-  new RegExp(String.raw`\b${REQUEST_SCOPE}\s+${FORBID_VERB}\s+(?:me\s+from\s+|us\s+from\s+)?(?:${SPECIFIC_TOOL_CAPABILITY}|(?:any\s+|listed\s+|available\s+)?tools)\b`, 'i'),
+  new RegExp(String.raw`\b${REQUEST_SCOPE}\s+${FORBID_VERB}\s+(?:(?:me|us)\s+(?:from\s+|to\s+)?(?:${SPECIFIC_TOOL_CAPABILITY}|${INFINITIVE_TOOL_CAPABILITY})|(?:${SPECIFIC_TOOL_CAPABILITY}|(?:any\s+|listed\s+|available\s+)?tools))\b`, 'i'),
   new RegExp(String.raw`(?:\b${SPECIFIC_TOOL_CAPABILITY}|(?:^|[.!?;:,]\s+|\b(?:because|since|as|that|where|all|any|listed|available|client|function|no)\s+)tools)(?:\s+(?:and|or)\s+${SPECIFIC_TOOL_CAPABILITY})?\s+(?:is|are)\s+${FORBID_STATE}\s+(?:here|to\s+me|for\s+me|in\s+${REQUEST_SCOPE}|by\s+${REQUEST_SCOPE}|for\s+this\s+(?:request|task|turn|session))\b`, 'i'),
-  /\b(?:(?:i\s+(?:cannot|can't|may\s+not|must\s+not)|(?:i\s+am|i'm)\s+(?:unable\s+to|not\s+(?:allowed|permitted|able)\s+to))\s+(?:call|use|invoke)\s+(?:(?:any|listed|available|function|client)\s+)?tools?\b|i\s+(?:don't|do\s+not)\s+have\s+(?:access\s+to\s+(?:(?:any|listed|available)\s+)?tools?\b|tool\s+access\b)|i\s+have\s+no\s+(?:access\s+to\s+tools?\b|tools\s+available\b)|no\s+tools\s+are\s+available\s+(?:to\s+me|here|in\s+this\s+(?:request|prompt|session|mode|environment))\b)/i,
-  /\b(?:(?:i\s+am|i'm)\s+not\s+(?:allowed|permitted)\s+to|i\s+(?:may|must)\s+not)\s+(?:execute|run)\s+(?:(?:any|shell|terminal)\s+)?commands?\b/i
+  /\b(?:(?:i\s+(?:cannot|can't|may\s+not|must\s+not)|(?:i\s+am|i'm)\s+(?:unable\s+to|not\s+(?:allowed|permitted|able)\s+to))\s+(?:call|use|invoke)\s+(?:(?:any|listed|available|function|client)\s+)?tools?\b|i\s+(?:don't|do\s+not)\s+have\s+(?:access\s+to\s+(?:(?:any|listed|available)\s+)?tools?\b|tool\s+access\b)|i\s+have\s+no\s+(?:access\s+to\s+tools?\b|tools\s+available\b)|no\s+tools\s+are\s+available\s+(?:to\s+me|here|in\s+this\s+(?:request|prompt|session|mode|environment))\b)/i
 ];
 const PASSIVE_SPECIFIC_FORBID = new RegExp(
   String.raw`\b${SPECIFIC_TOOL_CAPABILITY}(?:\s+(?:and|or)\s+${SPECIFIC_TOOL_CAPABILITY})?\s+(?:is|are)\s+${FORBID_STATE}\b`,
   'i'
 );
-const FIRST_PERSON_CANT_RUN_COMMANDS = /\b(?:i\s+(?:cannot|can't)|(?:i\s+am|i'm)\s+unable\s+to)\s+(?:execute|run)\s+(?:(?:any|shell|terminal)\s+)?commands?\b/i;
+const FIRST_PERSON_COMMAND_REFUSAL_IN_REQUEST = new RegExp(
+  String.raw`\b(?:i\s+(?:cannot|can't|may\s+not|must\s+not)|(?:i\s+am|i'm)\s+(?:unable\s+to|not\s+(?:allowed|permitted)\s+to))\s+(?:execute|run)\s+(?:(?:any|shell|terminal)\s+)?commands?\s+(?:here|in\s+${REQUEST_SCOPE}|under\s+${REQUEST_SCOPE}|by\s+${REQUEST_SCOPE}|due\s+to\s+${REQUEST_SCOPE}|because\s+(?:of\s+)?${REQUEST_SCOPE})\b`,
+  'i'
+);
 function isToolForbiddingRefusal(text: string): boolean {
   const normalized = text.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ');
   if (TOOL_FORBIDDING_PATTERNS.some(pattern => pattern.test(normalized))) return true;
   if (PASSIVE_SPECIFIC_FORBID.test(normalized) && FIRST_PERSON_REFUSAL.test(normalized)) return true;
-  if (FIRST_PERSON_CANT_RUN_COMMANDS.test(normalized) && !MISSING_EXEC_TOOL_EXPLANATION.test(normalized)) return true;
+  if (FIRST_PERSON_COMMAND_REFUSAL_IN_REQUEST.test(normalized) && !MISSING_EXEC_TOOL_EXPLANATION.test(normalized)) return true;
   return false;
 }
 const refuse = () => requestRefusal('JSON tool bridge rejected an invalid tool definition or tool conversation');
