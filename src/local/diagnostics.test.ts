@@ -313,7 +313,7 @@ it('records known eligibility, replayable failure, backup dispatch and accepted 
     throw new SourceError('upstream', 'PRIVATE', undefined, undefined, metadata);
   });
   const backup = source('livekit');
-  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)) };
+  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) };
   const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0 });
   pool.setDiagnostics(value);
   try {
@@ -363,7 +363,7 @@ it.each([false, true])('timestamps a backup probe during the primary attempt whe
     throw new SourceError('upstream', 'provider rejected the response');
   });
   const backup = { ...source('livekit'), available: vi.fn(() => admitBackup.promise) };
-  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)) };
+  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [primary.id, backup.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) };
   const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0 });
   pool.setDiagnostics(value);
   await pool.available(primary);

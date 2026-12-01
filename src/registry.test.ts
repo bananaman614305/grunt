@@ -35,8 +35,21 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(adapterFit(adapter!), id).toBe('poor');
     expect(isLastResortAdapter(adapter!), id).toBe(true);
   }
-  for (const id of ['opencode', 'kilo', 'zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'perch', 'numes', 'goedel', 'openference', 'darus', 'millionseek', 'freepi', 'mistral-vibe', 'pollinations']) {
+  // Active native-tool DeepSeek V4.1 Flash routes carry `fit: 'great'` so routing prefers them over `possible`/unset peers.
+  const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
+  for (const id of greatIds) {
+    const adapter = bundledRegistry.adapters.find(a => a.id === id);
+    expect(adapter, id).toBeDefined();
+    expect(adapter?.kind, id).toBe('model');
+    expect(adapter?.fit, id).toBe('great');
+    expect(adapterFit(adapter!), id).toBe('great');
+    expect(isLastResortAdapter(adapter!), id).toBe(false);
+    expect(scoutRetired(adapter!, Date.parse('2026-12-01T19:00:00Z')), id).toBe(false);
+  }
+  // Non-DeepSeek, JSON-bridged CLI wrappers, and retired/inactive routes stay `possible` (unset `fit`).
+  for (const id of ['opencode', 'kilo', 'perch', 'numes', 'goedel', 'fikra', 'nous', 'mistral-vibe', 'pollinations']) {
     const adapter = bundledRegistry.adapters.find(a => a.id === id)!;
+    expect(adapter.fit, id).toBeUndefined();
     expect(isLastResortAdapter(adapter), id).toBe(false);
     expect(adapterFit(adapter), id).toBe('possible');
   }
@@ -156,13 +169,20 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
   expect(publishedV2.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV3.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV4.adapters.some(adapter => adapter.id === 'copilot' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
+  const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
   for (const feed of [publishedV1, publishedV2, publishedV3, publishedV4]) {
     const beam = feed.adapters.find(adapter => adapter.id === 'reflection-beam');
     expect(beam?.fit).toBe('poor');
     expect(isLastResortAdapter(beam!)).toBe(true);
+    for (const id of greatIds) {
+      expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBe('great');
+    }
+    for (const id of ['opencode', 'kilo', 'perch', 'numes', 'mistral-vibe', 'pollinations']) {
+      expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBeUndefined();
+    }
     const opencode = feed.adapters.find(adapter => adapter.id === 'opencode');
     expect(opencode?.models).toEqual(['deepseek-v4.1-flash-free']);
-    expect(Date.parse(feed.published)).toBeGreaterThan(Date.parse('2026-11-30T15:27:00.000Z'));
+    expect(Date.parse(feed.published)).toBeGreaterThan(Date.parse('2026-12-01T15:47:00.000Z'));
   }
 });
 
@@ -251,12 +271,17 @@ it('never sends an explicit registry override to another host', async () => {
 
 it('accepts the scout fields and ranks great before possible before weight, never poor or retired', () => {
   const base = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
-  const at = (id: string, extra: Record<string, unknown>) => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, ...extra });
+  const unrated = (adapter: Adapter): Adapter => {
+    if (adapter.fit !== 'great') return adapter;
+    const { fit: _fit, ...rest } = adapter;
+    return rest;
+  };
+  const at = (id: string, extra: Record<string, unknown>) => ({ ...unrated(bundledRegistry.adapters.find(adapter => adapter.id === id)!), ...extra });
   const registry = validateRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(adapter =>
     adapter.id === 'tokenharbor' ? at('tokenharbor', { fit: 'great', status: 'active', expires: '2027-01-31' })
       : adapter.id === 'runcrate' ? at('runcrate', { fit: 'poor' })
         : adapter.id === 'kilo' ? at('kilo', { status: 'expiring' })
-          : adapter.id === 'beatapi' ? at('beatapi', { status: 'inactive' }) : adapter) });
+          : adapter.id === 'beatapi' ? at('beatapi', { status: 'inactive' }) : unrated(adapter)) });
   const ranked = recommendedAdapters(registry, Date.parse('2026-11-20T00:00:00Z')).map(adapter => adapter.id);
   expect(ranked[0]).toBe('tokenharbor');
   // Unrated routes count as possible and follow by weight; Kilo is expiring.
@@ -264,6 +289,11 @@ it('accepts the scout fields and ranks great before possible before weight, neve
   expect(ranked).not.toContain('runcrate');
   expect(ranked).not.toContain('kilo');
   expect(ranked).not.toContain('beatapi');
+  // Bundled registry ranks all nine active native DeepSeek V4.1 Flash (`fit: 'great'`) routes ahead of `possible`/unset peers.
+  const bundledRanked = recommendedAdapters(bundledRegistry, Date.parse('2026-12-01T19:00:00Z')).map(adapter => adapter.id);
+  expect(bundledRanked.slice(0, 3)).toEqual(['tokenharbor', 'runcrate', 'zro']);
+  expect(new Set(bundledRanked.slice(0, 9))).toEqual(new Set(['tokenharbor', 'runcrate', 'zro', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi']));
+  expect(bundledRanked.slice(9, 11)).toEqual(['opencode', 'kilo']);
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-19T23:59:59Z'))).toBe(false);
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-20T00:00:00Z'))).toBe(true);
   for (const bad of [{ fit: 'ok' }, { status: 'soon' }, { expires: '19 Nov' }, { expires: 20261119 }]) {
