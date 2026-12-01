@@ -13,7 +13,7 @@ import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 
 let dir: string;
-afterEach(async () => { vi.unstubAllEnvs(); if (dir) await rm(dir, { recursive: true, force: true }); });
+afterEach(async () => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); if (dir) await rm(dir, { recursive: true, force: true }); });
 const backups = async (directory: string) => (await readdir(directory)).filter(name => name.includes('.grunt-backup-'));
 const managedPi = (port = 19878, contextWindow = 65536) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
   models: [{ id: 'grunt', name: 'grunt', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: 4096 }] });
@@ -771,7 +771,7 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
 
   const handlers = new Map<string, (...args: unknown[]) => unknown>();
   const tools: Array<Record<string, unknown>> = [];
-  let activeTools = ['read', 'bash', 'look'];
+  let activeTools = ['read', 'bash', 'look', 'web_search', 'web_fetch'];
   mod.default({
     on: (event: string, handler: (...args: unknown[]) => unknown) => { handlers.set(event, handler); },
     registerTool: (tool: Record<string, unknown>) => { tools.push(tool); },
@@ -779,8 +779,8 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
     setActiveTools: (next: string[]) => { activeTools = [...next]; }
   });
 
-  expect(tools).toHaveLength(1);
-  const look = tools[0] as {
+  expect(tools.map(tool => tool.name)).toEqual(['look', 'web_search', 'web_fetch']);
+  const look = tools.find(tool => tool.name === 'look') as {
     name: string;
     description: string;
     promptSnippet: string;
@@ -794,11 +794,11 @@ it('Pi managed extension registers look, enforces Grunt-only visibility, validat
   expect(look.parameters.required).toEqual(['image_path', 'question']);
   expect(Object.keys(look.parameters.properties)).toEqual(['image_path', 'question']);
 
-  // Non-Grunt models hide look from active tools and restore it when switching back to Grunt.
+  // Non-Grunt models hide Grunt tools from active tools and restore them when switching back to Grunt.
   handlers.get('session_start')!({}, { model: { provider: 'anthropic' } });
   expect(activeTools).toEqual(['read', 'bash']);
   handlers.get('model_select')!({ model: { provider: 'grunt' } });
-  expect(activeTools).toEqual(['read', 'bash', 'look']);
+  expect(activeTools).toEqual(['read', 'bash', 'look', 'web_search', 'web_fetch']);
 
   // before_provider_headers still attaches X-Grunt-Session-Id for Grunt only.
   const gruntHeaders: Record<string, string> = {};
@@ -1110,6 +1110,407 @@ it('Pi continues cleanly on the primary text route when look has no vision model
     expect(result.stdout).toContain('Fallback result: no vision model available right now');
     expect(turn).toBe(2);
   } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 30_000);
+
+it('Pi managed extension registers keyless web_search and web_fetch with Firecrawl fallback, SSRF guards, and clean degradation', async () => {
+  expect(Buffer.byteLength(PI_SESSION_EXTENSION_SOURCE, 'utf8')).toBeLessThan(32 * 1024);
+  expect(PI_SESSION_EXTENSION_SOURCE).not.toMatch(/Authorization|x-api-key|Bearer/i);
+
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-web-unit-'));
+  const extPath = join(dir, 'grunt-session.mjs');
+  await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(`${pathToFileURL(extPath).href}?t=${Date.now()}`) as { default: (pi: Record<string, unknown>) => void };
+
+  type ToolDef = {
+    name: string;
+    description: string;
+    promptSnippet: string;
+    parameters: { required: string[]; properties: Record<string, unknown> };
+    execute: (id: string, params: Record<string, unknown>, signal: AbortSignal | undefined, onUpdate: unknown, ctx: Record<string, unknown>) => Promise<{ content: Array<{ type: string; text: string }> }>;
+  };
+  const tools = new Map<string, ToolDef>();
+  mod.default({
+    on: () => {},
+    registerTool: (tool: ToolDef) => { tools.set(tool.name, tool); },
+    getActiveTools: () => [],
+    setActiveTools: () => {}
+  });
+
+  const webSearch = tools.get('web_search')!;
+  const webFetch = tools.get('web_fetch')!;
+  expect(webSearch.parameters.required).toEqual(['query']);
+  expect(Object.keys(webSearch.parameters.properties)).toEqual(['query', 'max_results']);
+  expect(webFetch.parameters.required).toEqual(['url']);
+  expect(Object.keys(webFetch.parameters.properties)).toEqual(['url', 'max_chars']);
+
+  const gruntCtx = { cwd: dir, model: { provider: 'grunt' } };
+  const otherCtx = { cwd: dir, model: { provider: 'anthropic' } };
+  const sse = (payload: unknown) => new Response(`event: message\ndata: ${JSON.stringify(payload)}\n\n`, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' }
+  });
+
+  const calls: Array<{ url: string; init: RequestInit | undefined; body: Record<string, unknown> }> = [];
+  let handler: (url: string, body: Record<string, unknown>, init?: RequestInit) => Promise<Response> | Response = () => new Response('', { status: 500 });
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    calls.push({ url, init, body });
+    return handler(url, body, init);
+  }));
+
+  // Empty query and non-Grunt provider never call upstream.
+  expect((await webSearch.execute('c0', { query: '   ' }, undefined, undefined, gruntCtx)).content[0]!.text).toBe('Provide a search query.');
+  expect((await webSearch.execute('c1', { query: 'morluto rea' }, undefined, undefined, otherCtx)).content[0]!.text).toBe('web search unavailable right now');
+  expect((await webFetch.execute('c2', { url: 'https://github.com/morluto/rea' }, undefined, undefined, otherCtx)).content[0]!.text).toBe('web fetch unavailable right now');
+  expect(calls).toHaveLength(0);
+
+  // Exa happy path: handles Title: inside highlight body without splitting and bounds long snippets.
+  const longText = 'Reverse engineer anything with agents. ' + 'word '.repeat(120);
+  handler = (url) => {
+    expect(url).toBe('https://mcp.exa.ai/mcp');
+    return sse({
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        content: [{
+          type: 'text',
+          text: [
+            'Title: morluto/rea',
+            'URL: https://github.com/morluto/rea',
+            'Published: N/A',
+            'Author: N/A',
+            'Highlights:',
+            'Title: nested heading inside highlight',
+            longText,
+            '',
+            'Title: REA Docs',
+            'URL: https://rea.tools/',
+            'Highlights:',
+            'Quick start documentation for REA.'
+          ].join('\n')
+        }]
+      }
+    });
+  };
+  const exaRes = await webSearch.execute('c3', { query: 'morluto rea reverse engineer anything', max_results: 5 }, undefined, undefined, gruntCtx);
+  const exaText = exaRes.content[0]!.text;
+  expect(exaText).toContain('1. morluto/rea\n   https://github.com/morluto/rea\n   Title: nested heading inside highlight');
+  expect(exaText).toContain('2. REA Docs\n   https://rea.tools/\n   Quick start documentation for REA.');
+  expect(exaText).not.toContain('3. ');
+  const firstSnippetLine = exaText.split('\n')[2]!.trim();
+  expect(firstSnippetLine.length).toBeLessThanOrEqual(400);
+  expect(firstSnippetLine.endsWith('...')).toBe(true);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.init?.redirect).toBe('error');
+  expect(Object.keys((calls[0]!.init?.headers ?? {}) as Record<string, string>)).toEqual(['Content-Type', 'Accept']);
+
+  // Exa 429 falls back automatically to Firecrawl keyless MCP.
+  calls.length = 0;
+  handler = (url) => {
+    if (url === 'https://mcp.exa.ai/mcp') return new Response('rate limited', { status: 429 });
+    return sse({
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        content: [{
+          type: 'text',
+          text: JSON.stringify({
+            success: true,
+            data: {
+              web: [
+                { title: 'morluto/rea', url: 'https://github.com/morluto/rea', description: 'Reverse engineer anything with agents.' }
+              ]
+            }
+          })
+        }]
+      }
+    });
+  };
+  const fallbackRes = await webSearch.execute('c4', { query: 'morluto rea' }, undefined, undefined, gruntCtx);
+  expect(calls.map(c => c.url)).toEqual(['https://mcp.exa.ai/mcp', 'https://mcp.firecrawl.dev/v2/mcp']);
+  expect(fallbackRes.content[0]!.text).toBe('1. morluto/rea\n   https://github.com/morluto/rea\n   Reverse engineer anything with agents.');
+
+  // Clean zero results on both backends returns "No search results found."
+  handler = (url) => url === 'https://mcp.exa.ai/mcp'
+    ? sse({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'No results found.' }] } })
+    : sse({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify({ success: true, data: { web: [] } }) }] } });
+  expect((await webSearch.execute('c5', { query: 'nothing-here' }, undefined, undefined, gruntCtx)).content[0]!.text).toBe('No search results found.');
+
+  // Mixed empty + failure in either direction must not mask unavailability.
+  handler = (url) => url === 'https://mcp.exa.ai/mcp'
+    ? sse({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'No results found.' }] } })
+    : new Response('down', { status: 503 });
+  expect((await webSearch.execute('c5_mix_exa_empty', { query: 'mixed-1' }, undefined, undefined, gruntCtx)).content[0]!.text).toBe('web search unavailable right now');
+
+  handler = (url) => url === 'https://mcp.exa.ai/mcp'
+    ? new Response('rate limited', { status: 429 })
+    : sse({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify({ success: true, data: { web: [] } }) }] } });
+  expect((await webSearch.execute('c5_mix_fc_empty', { query: 'mixed-2' }, undefined, undefined, gruntCtx)).content[0]!.text).toBe('web search unavailable right now');
+
+  // Failures across both backends (429/503, network error, malformed SSE, timeout, oversized body) return exact plain message.
+  const failureCases: Array<() => Promise<Response> | Response> = [
+    () => new Response('down', { status: 503 }),
+    () => new Response('event: message\ndata: {broken-json\n\n', { status: 200 }),
+    () => { throw new TypeError('fetch failed'); },
+    () => { throw new DOMException('timed out', 'TimeoutError'); },
+    () => new Response('x'.repeat(520 * 1024), { status: 200 })
+  ];
+  for (const fail of failureCases) {
+    handler = fail;
+    expect((await webSearch.execute('c_fail', { query: 'test' }, undefined, undefined, gruntCtx)).content[0]!.text).toBe('web search unavailable right now');
+  }
+
+  // Caller abort propagates cleanly instead of swallowing cancellation.
+  const aborted = new AbortController();
+  aborted.abort(new Error('caller cancelled'));
+  await expect(webSearch.execute('c_abort', { query: 'test' }, aborted.signal, undefined, gruntCtx)).rejects.toThrow('caller cancelled');
+
+  // web_fetch: Exa happy path with max_chars bound, Firecrawl fallback, total failure, and private-URL rejection.
+  calls.length = 0;
+  handler = () => sse({
+    jsonrpc: '2.0',
+    id: 1,
+    result: { content: [{ type: 'text', text: '# morluto/rea\n\n' + 'A'.repeat(900) }] }
+  });
+  const fetched = (await webFetch.execute('f1', { url: 'https://github.com/morluto/rea', max_chars: 500 }, undefined, undefined, gruntCtx)).content[0]!.text;
+  expect(fetched).toContain('# morluto/rea');
+  expect(fetched.length).toBeLessThanOrEqual(500);
+  expect(fetched.endsWith('...[truncated]')).toBe(true);
+
+  calls.length = 0;
+  handler = (url) => url === 'https://mcp.exa.ai/mcp'
+    ? new Response('err', { status: 500 })
+    : new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify({ markdown: '# REA Fallback\nReadable content.' }) }] } }), { status: 200 });
+  const fcFetched = (await webFetch.execute('f2', { url: 'https://github.com/morluto/rea' }, undefined, undefined, gruntCtx)).content[0]!.text;
+  expect(calls.map(c => c.url)).toEqual(['https://mcp.exa.ai/mcp', 'https://mcp.firecrawl.dev/v2/mcp']);
+  expect(fcFetched).toBe('# REA Fallback\nReadable content.');
+
+  handler = () => new Response('err', { status: 503 });
+  expect((await webFetch.execute('f3', { url: 'https://github.com/morluto/rea' }, undefined, undefined, gruntCtx)).content[0]!.text).toBe('web fetch unavailable right now');
+
+  calls.length = 0;
+  for (const blockedUrl of [
+    'file:///etc/passwd',
+    'ftp://example.com/file',
+    'https://user:pass@example.com/',
+    'http://localhost/secret',
+    'http://localhost./secret',
+    'http://api.localhost/',
+    'http://127.0.0.1:8788/v1',
+    'http://127.0.0.1./',
+    'http://0x7f000001/',
+    'http://10.0.0.1/',
+    'http://172.16.0.5/',
+    'http://192.168.1.1/',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://100.64.0.1/',
+    'http://[::1]/',
+    'http://[fc00::1]/',
+    'http://[fe80::1]/',
+    'http://[::ffff:127.0.0.1]/',
+    'http://printer.local/',
+    'http://metadata.google.internal/',
+    'http://intranet/admin'
+  ]) {
+    const out = (await webFetch.execute('f_block', { url: blockedUrl }, undefined, undefined, gruntCtx)).content[0]!.text;
+    expect(out, blockedUrl).toMatch(/only public http:\/\/ and https:\/\/ URLs/i);
+  }
+  expect(calls).toHaveLength(0);
+});
+
+it('Pi exposes web_search and web_fetch in a fresh PI_CODING_AGENT_DIR, runs search end-to-end, and continues cleanly when unavailable', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-web-e2e-'));
+  const sessionDir = join(dir, 'sessions');
+
+  // Local mock MCP server for deterministic CI coverage without live internet.
+  let failUpstream = false;
+  const upstreamHits: string[] = [];
+  const mockMcp = createServer((req, res) => {
+    let raw = '';
+    req.on('data', chunk => { raw += chunk.toString(); });
+    req.on('end', () => {
+      upstreamHits.push(req.url || '');
+      if (failUpstream) {
+        res.writeHead(503, { 'Content-Type': 'text/plain' });
+        res.end('service unavailable');
+        return;
+      }
+      const rpc = JSON.parse(raw) as { params?: { name?: string } };
+      if (req.url === '/exa' && rpc.params?.name === 'web_search_exa') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end('event: message\ndata: ' + JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            content: [{
+              type: 'text',
+              text: 'Title: morluto/rea\nURL: https://github.com/morluto/rea\nPublished: N/A\nAuthor: N/A\nHighlights:\nReverse engineer anything with agents, from app behavior down to native binaries.'
+            }]
+          }
+        }) + '\n\n');
+        return;
+      }
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('unavailable');
+    });
+  });
+  await new Promise<void>(resolve => mockMcp.listen(0, '127.0.0.1', () => resolve()));
+  const mockAddr = mockMcp.address();
+  const mockPort = typeof mockAddr === 'object' && mockAddr ? mockAddr.port : 0;
+
+  const preloadPath = join(dir, 'mock-mcp-preload.mjs');
+  await writeFile(preloadPath, [
+    'let currentFetch = globalThis.fetch;',
+    'const wrapFetch = (fn) => (input, init) => {',
+    '  const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;',
+    `  if (url === "https://mcp.exa.ai/mcp") return fn("http://127.0.0.1:${mockPort}/exa", init);`,
+    `  if (url === "https://mcp.firecrawl.dev/v2/mcp") return fn("http://127.0.0.1:${mockPort}/firecrawl", init);`,
+    '  return fn(input, init);',
+    '};',
+    'let wrappedFetch = wrapFetch(currentFetch);',
+    'Object.defineProperty(globalThis, "fetch", {',
+    '  configurable: true,',
+    '  get() { return wrappedFetch; },',
+    '  set(fn) { currentFetch = fn; wrappedFetch = wrapFetch(fn); }',
+    '});'
+  ].join('\n'), { mode: 0o600 });
+
+  const zroRequests: ModelRequest[] = [];
+  let turn = 0;
+  const zroSource: Source = {
+    id: 'zro',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async (req: ModelRequest) => {
+      zroRequests.push(req);
+      turn += 1;
+      if (turn === 1) {
+        return {
+          text: '',
+          finishReason: 'tool_calls' as const,
+          calls: [{
+            id: 'call_ws_ok',
+            type: 'function' as const,
+            function: { name: 'web_search', arguments: JSON.stringify({ query: 'morluto rea reverse engineer anything' }) }
+          }]
+        };
+      }
+      if (turn === 2) {
+        failUpstream = true;
+        return {
+          text: '',
+          finishReason: 'tool_calls' as const,
+          calls: [{
+            id: 'call_ws_down',
+            type: 'function' as const,
+            function: { name: 'web_search', arguments: JSON.stringify({ query: 'outage fallback check' }) }
+          }]
+        };
+      }
+      const toolMsgs = req.messages.filter(m => m.role === 'tool').map(m => typeof m.content === 'string' ? m.content : '');
+      return { text: `SEARCH1: ${toolMsgs[0] ?? ''}\nSEARCH2: ${toolMsgs[1] ?? ''}` };
+    })
+  };
+
+  const registry = {
+    ...bundledRegistry,
+    adapters: [{ ...bundledRegistry.adapters.find(a => a.id === 'zro')!, weight: 100, modalities: ['text'] as const }]
+  } as typeof bundledRegistry;
+  const pool = new Sources([zroSource], { registry: () => registry, random: () => 0 });
+  const port = await new Promise<number>((resolve, reject) => {
+    const probe = createServer();
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address();
+      const chosen = typeof address === 'object' && address ? address.port : 0;
+      probe.close(() => resolve(chosen));
+    });
+    probe.on('error', reject);
+  });
+  const app = createLocalApp(pool, { cwd: dir, port });
+  const server = serve({ hostname: '127.0.0.1', port, fetch: app.fetch.bind(app) });
+
+  const otherRequests: Array<{ tools?: Array<{ type?: string; function?: { name?: string } }> }> = [];
+  const otherServer = createServer((req, res) => {
+    let raw = '';
+    req.on('data', chunk => { raw += chunk.toString(); });
+    req.on('end', () => {
+      const body = JSON.parse(raw) as { stream?: boolean; tools?: Array<{ type?: string; function?: { name?: string } }> };
+      otherRequests.push(body);
+      if (body.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end([
+          'data: ' + JSON.stringify({ id: 'chatcmpl-other', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'non-grunt-ok' }, finish_reason: null }] }),
+          'data: ' + JSON.stringify({ id: 'chatcmpl-other', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
+          'data: [DONE]',
+          ''
+        ].join('\n\n'));
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'chatcmpl-other', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'non-grunt-ok' }, finish_reason: 'stop' }] }));
+      }
+    });
+  });
+  await new Promise<void>(resolve => otherServer.listen(0, '127.0.0.1', () => resolve()));
+  const otherAddr = otherServer.address();
+  const otherPort = typeof otherAddr === 'object' && otherAddr ? otherAddr.port : 0;
+
+  try {
+    await configurePi(port, { env: { PI_CODING_AGENT_DIR: dir } });
+    const modelsPath = join(dir, 'models.json');
+    const modelsJson = JSON.parse(await readFile(modelsPath, 'utf8')) as { providers: Record<string, unknown> };
+    modelsJson.providers.other = {
+      baseUrl: `http://127.0.0.1:${otherPort}/v1`,
+      api: 'openai-completions',
+      apiKey: 'local',
+      models: [{ id: 'other', name: 'other', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 }]
+    };
+    await writeFile(modelsPath, JSON.stringify(modelsJson, null, 2) + '\n', { mode: 0o600 });
+
+    const nodeOptions = [process.env.NODE_OPTIONS, `--import ${pathToFileURL(preloadPath).href}`].filter(Boolean).join(' ');
+    const runPi = (provider: string, model: string, prompt: string) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--provider', provider, '--model', model, '--session-dir', sessionDir,
+        '-p', prompt
+      ], { cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: dir, NODE_OPTIONS: nodeOptions }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+      child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+      const timer = setTimeout(() => { child.kill(); reject(new Error(`pi timed out: ${stderr}`)); }, 20_000);
+      child.on('error', error => { clearTimeout(timer); reject(error); });
+      child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    });
+
+    const result = await runPi('grunt', 'grunt', 'Search for morluto rea.');
+    expect(result.code, result.stderr).toBe(0);
+    expect(turn).toBe(3);
+    expect(zroRequests[0]!.tools.some(t => t.type === 'function' && t.function.name === 'web_search')).toBe(true);
+    expect(zroRequests[0]!.tools.some(t => t.type === 'function' && t.function.name === 'web_fetch')).toBe(true);
+    const systemPrompt = zroRequests[0]!.messages.filter(m => m.role === 'system').map(m => typeof m.content === 'string' ? m.content : '').join('\n');
+    expect(systemPrompt).toContain('web_search');
+    expect(result.stdout).toContain('https://github.com/morluto/rea');
+    expect(result.stdout).toContain('SEARCH2: web search unavailable right now');
+    expect(upstreamHits).toEqual(['/exa', '/exa', '/firecrawl']);
+
+    // Non-Grunt provider run with the same managed extension omits web_search, web_fetch, and look.
+    const nonGrunt = await runPi('other', 'other', 'Say hello.');
+    expect(nonGrunt.code, nonGrunt.stderr).toBe(0);
+    expect(nonGrunt.stdout).toContain('non-grunt-ok');
+    expect(otherRequests).toHaveLength(1);
+    const otherToolNames = (otherRequests[0]!.tools ?? []).map(t => t.function?.name).filter(Boolean);
+    expect(otherToolNames).toContain('read');
+    expect(otherToolNames).not.toContain('web_search');
+    expect(otherToolNames).not.toContain('web_fetch');
+    expect(otherToolNames).not.toContain('look');
+  } finally {
+    await new Promise<void>(resolve => otherServer.close(() => resolve()));
+    await new Promise<void>(resolve => mockMcp.close(() => resolve()));
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.close();
   }
