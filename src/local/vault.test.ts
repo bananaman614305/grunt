@@ -8,7 +8,6 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -192,10 +191,9 @@ it('serializes concurrent vault updates across independent OS processes and reco
   // and once the owner is SIGKILLed all contenders serialize with zero lost updates.
   const recoveryDir = await mkdtemp(join(tmpdir(), 'grunt-vault-sigkill-'));
   const holderScript = `import { withVaultLock } from ${JSON.stringify(vaultModule)};
-    process.stdin.resume();
     await withVaultLock(process.env.VAULT_TEST_DIR, async () => {
       process.stdout.write('locked\\n');
-      await new Promise(() => {});
+      for await (const _chunk of process.stdin) { /* hold the lock while the parent keeps the pipe open */ }
     });`;
 
   try {
@@ -219,11 +217,12 @@ it('serializes concurrent vault updates across independent OS processes and reco
       );
 
       // While holder is alive, contenders must remain blocked without mutating vault.json.
-      await delay(250);
+      await expect(withVaultLock(recoveryDir, async () => 'stolen', { timeoutMs: 250 }))
+        .rejects.toThrow('Timed out waiting for local Grunt vault lock');
       expect((await listVaultEntries(recoveryDir, {})).map(item => item.provider)).toEqual(['kilo']);
 
-      holder.kill('SIGKILL');
-      await holderExited;
+      expect(holder.kill('SIGKILL')).toBe(true);
+      await expect(holderExited).resolves.toEqual([null, 'SIGKILL']);
       await Promise.all(contenders);
     } finally {
       if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
