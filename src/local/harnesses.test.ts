@@ -1240,6 +1240,17 @@ it('Pi managed extension registers keyless web_search and web_fetch with Firecra
     : sse({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify({ success: true, data: { web: [] } }) }] } });
   expect((await webSearch.execute('c5', { query: 'nothing-here' }, undefined, undefined, gruntCtx)).content[0]!.text).toBe('No search results found.');
 
+  // Mixed empty + failure in either direction must not mask unavailability.
+  handler = (url) => url === 'https://mcp.exa.ai/mcp'
+    ? sse({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'No results found.' }] } })
+    : new Response('down', { status: 503 });
+  expect((await webSearch.execute('c5_mix_exa_empty', { query: 'mixed-1' }, undefined, undefined, gruntCtx)).content[0]!.text).toBe('web search unavailable right now');
+
+  handler = (url) => url === 'https://mcp.exa.ai/mcp'
+    ? new Response('rate limited', { status: 429 })
+    : sse({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify({ success: true, data: { web: [] } }) }] } });
+  expect((await webSearch.execute('c5_mix_fc_empty', { query: 'mixed-2' }, undefined, undefined, gruntCtx)).content[0]!.text).toBe('web search unavailable right now');
+
   // Failures across both backends (429/503, network error, malformed SSE, timeout, oversized body) return exact plain message.
   const failureCases: Array<() => Promise<Response> | Response> = [
     () => new Response('down', { status: 503 }),
@@ -1424,14 +1435,49 @@ it('Pi exposes web_search and web_fetch in a fresh PI_CODING_AGENT_DIR, runs sea
   const app = createLocalApp(pool, { cwd: dir, port });
   const server = serve({ hostname: '127.0.0.1', port, fetch: app.fetch.bind(app) });
 
+  const otherRequests: Array<{ tools?: Array<{ type?: string; function?: { name?: string } }> }> = [];
+  const otherServer = createServer((req, res) => {
+    let raw = '';
+    req.on('data', chunk => { raw += chunk.toString(); });
+    req.on('end', () => {
+      const body = JSON.parse(raw) as { stream?: boolean; tools?: Array<{ type?: string; function?: { name?: string } }> };
+      otherRequests.push(body);
+      if (body.stream) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end([
+          'data: ' + JSON.stringify({ id: 'chatcmpl-other', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'non-grunt-ok' }, finish_reason: null }] }),
+          'data: ' + JSON.stringify({ id: 'chatcmpl-other', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
+          'data: [DONE]',
+          ''
+        ].join('\n\n'));
+      } else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id: 'chatcmpl-other', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'non-grunt-ok' }, finish_reason: 'stop' }] }));
+      }
+    });
+  });
+  await new Promise<void>(resolve => otherServer.listen(0, '127.0.0.1', () => resolve()));
+  const otherAddr = otherServer.address();
+  const otherPort = typeof otherAddr === 'object' && otherAddr ? otherAddr.port : 0;
+
   try {
     await configurePi(port, { env: { PI_CODING_AGENT_DIR: dir } });
+    const modelsPath = join(dir, 'models.json');
+    const modelsJson = JSON.parse(await readFile(modelsPath, 'utf8')) as { providers: Record<string, unknown> };
+    modelsJson.providers.other = {
+      baseUrl: `http://127.0.0.1:${otherPort}/v1`,
+      api: 'openai-completions',
+      apiKey: 'local',
+      models: [{ id: 'other', name: 'other', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 }]
+    };
+    await writeFile(modelsPath, JSON.stringify(modelsJson, null, 2) + '\n', { mode: 0o600 });
+
     const nodeOptions = [process.env.NODE_OPTIONS, `--import ${pathToFileURL(preloadPath).href}`].filter(Boolean).join(' ');
-    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const runPi = (provider: string, model: string, prompt: string) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn('pi', [
         '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
-        '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir,
-        '-p', 'Search for morluto rea.'
+        '--provider', provider, '--model', model, '--session-dir', sessionDir,
+        '-p', prompt
       ], { cwd: dir, env: { ...process.env, PI_CODING_AGENT_DIR: dir, NODE_OPTIONS: nodeOptions }, stdio: ['ignore', 'pipe', 'pipe'] });
       let stdout = '', stderr = '';
       child.stdout.on('data', chunk => { stdout += chunk.toString(); });
@@ -1441,6 +1487,7 @@ it('Pi exposes web_search and web_fetch in a fresh PI_CODING_AGENT_DIR, runs sea
       child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
     });
 
+    const result = await runPi('grunt', 'grunt', 'Search for morluto rea.');
     expect(result.code, result.stderr).toBe(0);
     expect(turn).toBe(3);
     expect(zroRequests[0]!.tools.some(t => t.type === 'function' && t.function.name === 'web_search')).toBe(true);
@@ -1450,7 +1497,19 @@ it('Pi exposes web_search and web_fetch in a fresh PI_CODING_AGENT_DIR, runs sea
     expect(result.stdout).toContain('https://github.com/morluto/rea');
     expect(result.stdout).toContain('SEARCH2: web search unavailable right now');
     expect(upstreamHits).toEqual(['/exa', '/exa', '/firecrawl']);
+
+    // Non-Grunt provider run with the same managed extension omits web_search, web_fetch, and look.
+    const nonGrunt = await runPi('other', 'other', 'Say hello.');
+    expect(nonGrunt.code, nonGrunt.stderr).toBe(0);
+    expect(nonGrunt.stdout).toContain('non-grunt-ok');
+    expect(otherRequests).toHaveLength(1);
+    const otherToolNames = (otherRequests[0]!.tools ?? []).map(t => t.function?.name).filter(Boolean);
+    expect(otherToolNames).toContain('read');
+    expect(otherToolNames).not.toContain('web_search');
+    expect(otherToolNames).not.toContain('web_fetch');
+    expect(otherToolNames).not.toContain('look');
   } finally {
+    await new Promise<void>(resolve => otherServer.close(() => resolve()));
     await new Promise<void>(resolve => mockMcp.close(() => resolve()));
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.close();

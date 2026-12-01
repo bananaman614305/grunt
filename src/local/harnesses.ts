@@ -585,7 +585,8 @@ export default function gruntSessionExtension(pi) {
       if (ctx?.model?.provider !== 'grunt') return textResult(WEB_SEARCH_UNAVAILABLE);
 
       const numResults = clampInt(params?.max_results, DEFAULT_SEARCH_RESULTS, 1, 10);
-      let anyCleanEmpty = false;
+      let exaCleanEmpty = false;
+      let firecrawlCleanEmpty = false;
 
       const exa = await callMcpTool(EXA_MCP_URL, 'web_search_exa', {
         query,
@@ -595,7 +596,7 @@ export default function gruntSessionExtension(pi) {
       if (exa?.ok) {
         const parsed = parseExaSearchResults(exa.text, numResults);
         if (parsed.length) return textResult(formatSearchResults(parsed));
-        if (/\\bno\\b[^\\n]*\\bresults?\\b/i.test(exa.text)) anyCleanEmpty = true;
+        if (/\\bno\\b[^\\n]*\\bresults?\\b/i.test(exa.text)) exaCleanEmpty = true;
       }
 
       const firecrawl = await callMcpTool(FIRECRAWL_MCP_URL, 'firecrawl_search', {
@@ -606,10 +607,10 @@ export default function gruntSessionExtension(pi) {
       if (firecrawl?.ok) {
         const parsed = parseFirecrawlSearchResults(firecrawl.text, numResults);
         if (parsed?.results.length) return textResult(formatSearchResults(parsed.results));
-        if (parsed?.empty) anyCleanEmpty = true;
+        if (parsed?.empty) firecrawlCleanEmpty = true;
       }
 
-      return textResult(anyCleanEmpty ? 'No search results found.' : WEB_SEARCH_UNAVAILABLE);
+      return textResult(exaCleanEmpty && firecrawlCleanEmpty ? 'No search results found.' : WEB_SEARCH_UNAVAILABLE);
     }
   });
 
