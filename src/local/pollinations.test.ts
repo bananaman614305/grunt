@@ -170,6 +170,19 @@ it.each(['<think>incomplete '+final(), final()+' trailing text', '```json\n'+fin
   expect(posts(fetcher)).toHaveLength(2);
 });
 
+it('repairs a bridged tool-forbidding refusal once and surfaces response_tools if it persists', async () => {
+  const path = await directory();
+  const refusal = final('I cannot implement this because this request forbids tool calls and command execution.');
+  const toolRequest = { ...request, tools: [{ type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
+  const fetcher = mock({ infer: () => completion(refusal) });
+  await expect(source({ directory: path, fetcher }).complete(toolRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'upstream',
+    output: undefined,
+    diagnostics: { transport: 'http', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'response_tools' }
+  });
+  expect(posts(fetcher)).toHaveLength(2);
+});
+
 it.each([
   { valid: false }, { type: 'publishable' }, { pollenBudget: null }, { pollenBudget: 1 }, { pollenBudget: '0' }, { questPollenOnly: false },
   { expiresAt: 'invalid' }, { expiresAt: new Date(Date.now() - 10000).toISOString() },
