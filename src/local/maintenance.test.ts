@@ -345,12 +345,12 @@ it('probes a failed live route at its deadline and reschedules a failed probe', 
     const request = { model: 'livekit', tools: [], messages: [{ role: 'user', content: 'live' }], cwd: tmpdir(), stream: false };
     await expect(sources.complete(request, new AbortController().signal)).rejects.toThrow();
     const first = sources.status().sources[0]!.retryAt!;
-    expect(first).toBe(epoch + 300000);
+    expect(first).toBe(epoch + 60000);
     await vi.advanceTimersByTimeAsync(first - Date.now());
     await until(() => maintenance.snapshot().livekit?.outcome === 'failed' && vi.getTimerCount() === 1);
     expect(complete).toHaveBeenCalledTimes(3);
     const second = sources.status().sources[0]!.retryAt!;
-    expect(second).toBe(first + 600000);
+    expect(second).toBe(first + 120000);
     await vi.advanceTimersByTimeAsync(second - Date.now());
     await until(() => complete.mock.calls.length === 4 && maintenance.snapshot().livekit?.outcome === 'passed');
     expect(sources.status().sources[0]!.retryAt).toBeUndefined();

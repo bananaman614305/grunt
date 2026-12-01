@@ -160,7 +160,11 @@ export class OpenCode implements Source {
       const refreshed = await this.liveModels(signal, catalog);
       const replacement = preferredLiveModel(this.id, preferred, Object.keys(refreshed.models).filter(id => id !== model));
       if (!replacement) throw error;
-      return this.completeModel(request, caller, replacement, signal, bridge, refreshed);
+      try { return await this.completeModel(request, caller, replacement, signal, bridge, refreshed); }
+      catch (retryError) {
+        if (retryError instanceof ModelNotFound && this.catalog === refreshed) this.catalog = undefined;
+        throw retryError;
+      }
     }
   }
   private async completeModel(request: ModelRequest, caller: AbortSignal, modelID: string, signal: AbortSignal, bridge?: JsonToolBridge, catalog?: OpenCodeCatalog) {
