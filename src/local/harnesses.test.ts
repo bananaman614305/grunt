@@ -8,7 +8,7 @@ import { serve } from '@hono/node-server';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { HARNESSES, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
+import { HARNESSES, PI_MAX_OUTPUT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -29,13 +29,14 @@ async function piFixture(provider = managedPi()) {
 
 it('Pi: uses an efficient working window without changing global compaction settings', async () => {
   expect(PI_WORKING_CONTEXT_TOKENS).toBe(128000);
+  expect(PI_MAX_OUTPUT_TOKENS).toBe(16384);
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-default-'));
   vi.stubEnv('PI_CODING_AGENT_DIR', dir);
   const env = { PI_CODING_AGENT_DIR: dir }, settings = '{"defaultProvider":"other","compaction":{"keepRecentTokens":12000}}';
   await writeFile(join(dir, 'settings.json'), settings, { mode: 0o600 });
   await configurePi(19878, { env });
   const written = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 65536, compat: PI_MODEL_COMPAT });
+  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384, compat: PI_MODEL_COMPAT });
   expect(await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
   expect(await readFile(join(dir, 'settings.json'), 'utf8')).toBe(settings);
@@ -63,7 +64,7 @@ it('Pi migration updates the managed legacy working window and output budget and
   expect(first.contextChanged).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result).toEqual({ ...f.saved, providers: { ...f.saved.providers, grunt: { ...f.saved.providers.grunt,
-    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 65536, compat: PI_MODEL_COMPAT }] } } });
+    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384, compat: PI_MODEL_COMPAT }] } } });
   expect(await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect(first.changed && first.backup && JSON.parse(await readFile(first.backup, 'utf8'))).toEqual(f.saved);
   expect(first.changed && first.backup && (await stat(first.backup)).mode & 0o777).toBe(0o600);
@@ -71,12 +72,41 @@ it('Pi migration updates the managed legacy working window and output budget and
   expect(await backups(dir)).toHaveLength(1);
 });
 
-it.each([128000, 200000])('Pi migration replaces the old output budget while keeping the working window (%s)', async contextWindow => {
-  const f = await piFixture(managedPi(19878, contextWindow));
-  expect((await migrateManagedPiWorkingContext(19878, f.env)).changed).toBe(true);
+it.each([
+  [128000, 4096],
+  [200000, 4096],
+  [128000, 65536],
+  [200000, 65536]
+] as const)('Pi migration lowers legacy managed output budget %s to 16384 while keeping working window %s', async (contextWindow, legacyMaxTokens) => {
+  const provider = managedPi(19878, contextWindow);
+  provider.models[0]!.maxTokens = legacyMaxTokens;
+  const f = await piFixture(provider);
+  const migrated = await migrateManagedPiWorkingContext(19878, f.env);
+  expect(migrated).toMatchObject({ changed: true, contextChanged: false });
   const written = JSON.parse(await readFile(f.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow, maxTokens: 65536 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow, maxTokens: 16384 });
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
+});
+
+it('Pi setup migrates managed 65536 maxTokens to 16384 without raising contextWindow or clobbering custom maxTokens', async () => {
+  const legacy65k = managedPi(19878, 128000);
+  legacy65k.models[0]!.maxTokens = 65536;
+  (legacy65k.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
+  const f = await piFixture(legacy65k);
+  expect((await configurePi(19878, { env: f.env })).changed).toBe(true);
+  expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({
+    input: ['text'], contextWindow: 128000, maxTokens: 16384, compat: PI_MODEL_COMPAT
+  });
+  expect(await configurePi(19878, { env: f.env })).toEqual({ changed: false });
+
+  const customBudget = managedPi(19878, 128000);
+  customBudget.models[0]!.maxTokens = 32768;
+  const f2 = await piFixture(customBudget);
+  expect(await migrateManagedPiWorkingContext(19878, f2.env)).toEqual({ changed: false });
+  await configurePi(19878, { env: f2.env });
+  expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({
+    contextWindow: 128000, maxTokens: 32768
+  });
 });
 
 it('Pi setup and migration migrate managed input modalities from text+image to text-only without clobbering customizations', async () => {
@@ -140,7 +170,7 @@ it('Pi setup refuses an unrecognized local Grunt model before changing its endpo
 it('Pi migration can explicitly change an authorized owner window while preserving its separate endpoint', async () => {
   const provider = managedPi(8793, 200000);
   provider.models[0]!.reasoning = true;
-  provider.models[0]!.maxTokens = 65536;
+  provider.models[0]!.maxTokens = PI_MAX_OUTPUT_TOKENS;
   provider.models[0]!.input = ['text'];
   (provider.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
   const f = await piFixture(provider);
@@ -745,7 +775,7 @@ it('Pi reads a PNG using Grunt models.json without sending any image part to Gru
 
 it('Pi setup and migration upgrade older managed grunt-session extensions to the look-enabled version', async () => {
   const existing = managedPi(19878, 128000);
-  existing.models[0]!.maxTokens = 65536;
+  existing.models[0]!.maxTokens = PI_MAX_OUTPUT_TOKENS;
   (existing.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
   const f = await piFixture(existing);
   const extPath = join(dir, 'extensions', PI_SESSION_EXTENSION_FILE);

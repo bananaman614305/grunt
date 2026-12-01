@@ -421,7 +421,8 @@ export class DeclarativeApp implements Source {
           const completion = bridge.parse(rawText);
           if (!completion.text.trim() && !completion.calls?.length) throw new Error('Empty answer');
           return withEnding(completion, completionEnding('stop', undefined, Boolean(completion.calls?.length)));
-        } catch {
+        } catch (error) {
+          if (error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools') throw error;
           throw new SourceError('upstream', `${this.id} returned an invalid caller tool envelope`);
         }
       }

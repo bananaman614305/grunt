@@ -14,6 +14,7 @@ import { OpenCode } from './opencode.js';
 import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
+import { JsonToolBridge } from './json-tool-bridge.js';
 // Router behavior is tested independently of the changing published pool and weights.
 const launchRegistry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
   ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
@@ -216,16 +217,16 @@ it('fails over from a RunCrate 529 and honors its four-second retry hint on late
 });
 it('never returns to a failed source in the same request after its short cooldown expires', async () => {
   let now = 1000;
-  const runcrate = source('runcrate'), kilo = source('kilo'), livekit = source('livekit');
+  const runcrate = source('runcrate'), zro = source('zro'), livekit = source('livekit');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Unavailable', 4, undefined, { httpStatus: 529 }));
-  vi.mocked(kilo.complete).mockImplementationOnce(async () => {
+  vi.mocked(zro.complete).mockImplementationOnce(async () => {
     now += 5000;
     throw new SourceError('upstream', 'Fallback failed');
   });
-  const sources = new Sources([runcrate, kilo, livekit], { registry: () => bundledRegistry, random: () => 0, now: () => now });
+  const sources = new Sources([runcrate, zro, livekit], { registry: () => bundledRegistry, random: () => 0, now: () => now });
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'livekit done' });
   expect(runcrate.complete).toHaveBeenCalledOnce();
-  expect(kilo.complete).toHaveBeenCalledOnce();
+  expect(zro.complete).toHaveBeenCalledOnce();
   expect(await sources.complete({ ...request, userMessages: ['new task'] }, AbortSignal.timeout(1000))).toEqual({ text: 'runcrate done' });
 });
 it.each([
@@ -489,7 +490,7 @@ it.each([false, true])('rejects an unsupported tool type with 400 and records no
 });
 
 it.each(['backup wins', 'primary fails', 'primary wins', 'backup fails'] as const)('settles one pre-output hedge when %s', async ending => {
-  const primary = source('runcrate'), backup = source('kilo');
+  const primary = source('runcrate'), backup = source('zro');
   let failPrimary!: (error: SourceError) => void, finishPrimary!: () => void, finishBackup!: () => void;
   let primarySignal!: AbortSignal, backupSignal!: AbortSignal, failBackup!: (error: SourceError) => void;
   vi.mocked(primary.complete).mockImplementationOnce((_request, signal) => {
@@ -532,7 +533,7 @@ it.each(['backup wins', 'primary fails', 'primary wins', 'backup fails'] as cons
 });
 
 it.each(['primary', 'backup'])('binds first stream text from the %s and mutes late loser chunks', async winner => {
-  const a = source('runcrate'), b = source('kilo');
+  const a = source('runcrate'), b = source('zro');
   const emitters = new Map<string, (text: string) => void>();
   const finish = new Map<string, () => void>();
   const signals = new Map<string, AbortSignal>();
@@ -806,5 +807,136 @@ it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt p
     expect(byteCapped.complete).not.toHaveBeenCalled();
   } finally {
     await onlyByteCapped.close();
+  }
+});
+
+it('prefers fit-great native DeepSeek V4.1 Flash routes over fit-unset peers and falls back when great routes are unavailable', async () => {
+  let now = 10_000;
+  let draw = 0;
+  const toolSource = (id: string): Source => ({ ...source(id), supportsFunctionTools: true });
+  const kilo = toolSource('kilo');
+  const numes = toolSource('numes');
+  const zro = toolSource('zro');
+  const livekit = toolSource('livekit');
+  const skipped: Array<{ source: string; reason: string }> = [];
+  const router = new StickyRouter([kilo, numes, zro, livekit], {
+    registry: () => bundledRegistry,
+    random: () => draw,
+    now: () => now,
+    observe: (id, reason, isSkipped) => { if (isSkipped) skipped.push({ source: id, reason }); }
+  });
+  try {
+    // Even with kilo and numes listed first and draw at 0 or 0.99, great routes win and unset peers are skipped with quality_tier_preferred.
+    for (const value of [0, 0.99]) {
+      draw = value;
+      const result = await router.complete(
+        { ...request, messages: [{ role: 'user', content: `coding task ${value}` }], tools: piTools },
+        AbortSignal.timeout(1000)
+      );
+      expect(['zro done', 'livekit done']).toContain(result.text);
+    }
+    expect(kilo.complete).not.toHaveBeenCalled();
+    expect(numes.complete).not.toHaveBeenCalled();
+    expect(skipped).toContainEqual({ source: 'kilo', reason: 'quality_tier_preferred' });
+    expect(skipped).toContainEqual({ source: 'numes', reason: 'quality_tier_preferred' });
+
+    // Quota exhaustion on zro fails over to the remaining fit:great route (livekit) before touching possible/unset peers.
+    draw = 0;
+    vi.mocked(zro.complete).mockRejectedValueOnce(new SourceError('quota', 'zro daily limit', 3600));
+    await expect(router.complete(
+      { ...request, messages: [{ role: 'user', content: 'zro exhausted' }], tools: piTools },
+      AbortSignal.timeout(1000)
+    )).resolves.toEqual({ text: 'livekit done' });
+    expect(kilo.complete).not.toHaveBeenCalled();
+    expect(numes.complete).not.toHaveBeenCalled();
+
+    // Once all fit:great routes are unavailable/in cooldown, routing falls back cleanly to possible/unset peers.
+    vi.mocked(livekit.complete).mockRejectedValueOnce(new SourceError('upstream', 'livekit down'));
+    await expect(router.complete(
+      { ...request, messages: [{ role: 'user', content: 'all great down' }], tools: piTools },
+      AbortSignal.timeout(1000)
+    )).resolves.toEqual({ text: 'kilo done' });
+    expect(kilo.complete).toHaveBeenCalledOnce();
+
+    // When a fit:great route's cooldown expires, a fresh conversation returns to the great tier.
+    now += 15 * 60 * 1000 + 1;
+    await expect(router.complete(
+      { ...request, messages: [{ role: 'user', content: 'great recovered' }], tools: piTools },
+      AbortSignal.timeout(1000)
+    )).resolves.toEqual({ text: 'livekit done' });
+  } finally {
+    await router.close();
+  }
+});
+
+it('fails over when a JSON-bridged route emits a tool-forbidding refusal and records only a tool-scoped cooldown', async () => {
+  const now = 1000;
+  const refusalEnvelope = JSON.stringify({
+    version: 1,
+    type: 'final',
+    text: 'Grunt: I can’t implement or verify Milestone 2 because this request forbids tool calls and command execution.'
+  });
+  const callEnvelope = JSON.stringify({
+    version: 1,
+    type: 'calls',
+    thought: 'Read the requested file first.',
+    calls: [{ name: 'read', arguments: { path: 'src/app.ts' } }]
+  });
+  const bridgedRefusing: Source = {
+    id: 'mistral-vibe',
+    supportsFunctionTools: true,
+    jsonToolBridge: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(refusalEnvelope) : { text: 'mistral-vibe text ok' })
+  };
+  const bridgedHealthy: Source = {
+    id: 'perch',
+    supportsFunctionTools: true,
+    jsonToolBridge: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(callEnvelope) : { text: 'perch text ok' })
+  };
+  const bridgedRegistry = {
+    ...bundledRegistry,
+    adapters: ['mistral-vibe', 'perch'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
+  };
+  const sources = new Sources([bridgedRefusing, bridgedHealthy], {
+    registry: () => bridgedRegistry,
+    random: () => 0,
+    now: () => now
+  });
+  const app = createLocalApp(sources);
+  try {
+    const response = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'grunt',
+        stream: false,
+        messages: [{ role: 'user', content: 'Implement and verify Milestone 2' }],
+        tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }]
+      })
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-grunt-source')).toBe('perch');
+    const body = await response.json() as { choices: { message: { content: string | null; tool_calls?: { function: { name: string; arguments: string } }[] } }[] };
+    expect(body.choices[0]?.message.tool_calls).toHaveLength(1);
+    expect(body.choices[0]?.message.tool_calls?.[0]?.function).toEqual({ name: 'read', arguments: '{"path":"src/app.ts"}' });
+    expect(bridgedRefusing.complete).toHaveBeenCalledOnce();
+    expect(bridgedHealthy.complete).toHaveBeenCalledOnce();
+
+    // The refusal recorded a brief tool-scoped cooldown (30s) rather than a general outage:
+    // a subsequent tool request skips mistral-vibe, while a text-only request still draws it.
+    expect(sources.status().sources.find(row => row.id === 'mistral-vibe')).toMatchObject({ state: 'error', retryAt: now + 30 * 1000 });
+    const nextTool = await sources.complete({ ...request, messages: [{ role: 'user', content: 'Another tool task' }], tools: piTools }, AbortSignal.timeout(1000));
+    expect(nextTool.calls?.[0]?.function.name).toBe('read');
+    expect(bridgedRefusing.complete).toHaveBeenCalledOnce();
+    expect(bridgedHealthy.complete).toHaveBeenCalledTimes(2);
+
+    const textTurn = await sources.complete({ ...request, messages: [{ role: 'user', content: 'Plain text question' }], tools: [] }, AbortSignal.timeout(1000));
+    expect(textTurn).toEqual({ text: 'mistral-vibe text ok' });
+    expect(bridgedRefusing.complete).toHaveBeenCalledTimes(2);
+  } finally {
+    await sources.close();
   }
 });

@@ -24,7 +24,7 @@ function make(id: string, available: Source['available'] | undefined = undefined
 function gate() { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; }
 function pool(items: Source[], attempt: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>) {
   const router = new StickyRouter(items, {
-    registry: () => ({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }),
+    registry: () => ({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1, fit: 'possible' as const })) }),
     random: () => 0, attempt
   });
   routers.push(router);

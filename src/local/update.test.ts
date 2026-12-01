@@ -182,7 +182,7 @@ it.each([true, false])('migrates the matching managed Pi window only after a suc
   const result = await updateRuntime({ ...f.options, notify: line => lines.push(line) });
   expect(result.active).toBe(active);
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 128000, maxTokens: 65536 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 128000, maxTokens: 16384 });
   expect(written.providers.grunt.baseUrl).toBe('http://127.0.0.1:18792/v1');
   expect(written.providers.grunt.models[1]).toEqual(pi.saved.providers.grunt.models[1]);
   expect(written.providers.other).toEqual(pi.saved.providers.other);
@@ -212,7 +212,7 @@ it('updates the managed Pi output budget without changing a custom working conte
   const f = await fixture(), pi = await legacyPi(f.piDirectory, 18792, 200000), lines: string[] = [];
   await updateRuntime({ ...f.options, notify: line => lines.push(line) });
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 200000, maxTokens: 65536 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 200000, maxTokens: 16384 });
   expect(lines).not.toContain('Updated the managed Pi working context');
   await f.preserved();
 });
@@ -225,7 +225,7 @@ it('migrates a managed Pi profile with legacy text+image input to text-only on u
   await writeFile(pi.path, JSON.stringify(current), { mode: 0o600 });
   await updateRuntime(f.options);
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 128000, maxTokens: 65536 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 128000, maxTokens: 16384 });
   await f.preserved();
 });
 

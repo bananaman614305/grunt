@@ -317,7 +317,15 @@ export class Pollinations implements Source {
           if (!result.text.trim() && !result.calls?.length) throw new Error('Empty answer');
           return { ...result, inputTokens, ...cachedField, outputTokens };
         }
-        catch { if (attempt === 1) throw invalidCompletion('Pollinations tool response failed validation after one repair attempt', 'completion_protocol'); }
+        catch (error) {
+          if (attempt === 1) {
+            if (error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools') {
+              throw new SourceError('upstream', 'Pollinations refused to call available caller tools after one repair attempt', undefined, undefined,
+                { transport: 'http', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'response_tools' });
+            }
+            throw invalidCompletion('Pollinations tool response failed validation after one repair attempt', 'completion_protocol');
+          }
+        }
       }
       throw new SourceError('upstream', 'Pollinations tool protocol failed');
     } catch (error) {

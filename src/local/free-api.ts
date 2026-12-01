@@ -3,9 +3,9 @@ import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 
 import { join } from 'node:path';
-import { completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, SourceError } from './source-contract.js';
+import { clampMaxTokens, completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, SourceError } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
-import type { Completion, ModelRequest, Source, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
+import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { quotaObject, quotaRetryAfter, readQuotaError } from './quota-timing.js';
@@ -77,12 +77,15 @@ export class FreeApi implements Source {
   readonly inferenceOnly = true;
   get reportsOutput() { return this.options.allowStream !== false; }
   get reportsProgress() { return this.options.allowStream !== false; }
+  get maxInputTokens() { return this.options.contextWindow; }
   readonly id: string;
   readonly supportsFunctionTools = true;
   private shutdown = new AbortController();
   constructor(provider: string, private options: {
     directory?: string; fetcher?: typeof fetch; timeout?: number; expectedModel?: string;
     endpoint?: { model: string; path: string };
+    contextWindow?: number;
+    maxOutputTokens?: number;
     preserveFinish?: boolean;
     dailyAllocationError?: number;
     parseQuotaDelay?: (response: Response, headerRetry: number | undefined) => Promise<number | undefined>;
@@ -101,7 +104,7 @@ export class FreeApi implements Source {
   complete(request: ModelRequest, caller: AbortSignal, output?: () => void) {
     return this.completeWithGrant(request, caller, undefined, output);
   }
-  async completeWithGrant(request: ModelRequest, caller: AbortSignal, verifiedGrant?: FreeApiGrant, output?: () => void) {
+  async completeWithGrant(request: ModelRequest, caller: AbortSignal, verifiedGrant?: FreeApiGrant, output?: () => void, limits?: ModelTokenLimits) {
     caller.throwIfAborted();
     if (![this.id, 'grunt'].includes(request.model)) throw new SourceError('upstream', 'Free API probe requires an explicit provider');
     if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'Free API probe requires function tools');
@@ -112,19 +115,28 @@ export class FreeApi implements Source {
     const signal = deadline.signal;
     const wantStream = this.options.allowStream !== false;
     const { model, path } = this.options.endpoint ?? { model: this.spec.model, path: `${this.spec.prefix}/chat/completions` };
-    let streamingResponse = false;
+    const effectiveLimits: ModelTokenLimits | undefined =
+      limits || this.options.contextWindow !== undefined || this.options.maxOutputTokens !== undefined
+        ? {
+            ...(this.options.contextWindow !== undefined ? { contextWindow: this.options.contextWindow } : {}),
+            ...(this.options.maxOutputTokens !== undefined ? { maxOutputTokens: this.options.maxOutputTokens } : {}),
+            ...limits
+          }
+        : undefined;
     const messages = this.options.reasoning?.history ? request.messages : stripReasoningHistory(request.messages);
+    const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, effectiveLimits);
+    let streamingResponse = false;
     try {
       let response: Response;
       try {
-        observeAttemptDispatch({ model, account: 'configured', maxOutputTokens: request.maxTokens });
+        observeAttemptDispatch({ model, account: 'configured', maxOutputTokens: maxTokens });
         response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}${path}`, {
           method: 'POST', redirect: 'error', signal,
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
           body: JSON.stringify({ model, messages,
             tools: request.tools.length ? request.tools : undefined, stream: wantStream,
             ...(wantStream ? { stream_options: { include_usage: true } } : {}),
-            max_tokens: request.maxTokens,
+            max_tokens: maxTokens,
             ...upstreamReasoningParams(this.options.reasoning, request.reasoningEffort) })
         });
       } catch (error) {

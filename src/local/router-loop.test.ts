@@ -441,7 +441,7 @@ it.each(['boot', 'hot-add', 'explicit', 'receipt'] as const)('distinguishes %s e
 it('preserves the stable share for tool requests when a stable text route is unavailable to them', async () => {
   const adapters = [['opencode', 0.6], ['kilo', 0.2], ['livekit', 0.2]] as const;
   const registry = { ...bundledRegistry, adapters: adapters.map(([id, weight]) => ({
-    ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight
+    ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight, fit: 'possible' as const
   })) };
   const pool = adapters.map(([id]) => ({ ...source(id), supportsFunctionTools: id !== 'opencode' }));
   let draw = 0.79;

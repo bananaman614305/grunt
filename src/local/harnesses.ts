@@ -44,8 +44,10 @@ async function readJson(path: string, what: string) {
 
 export const PI_WORKING_CONTEXT_TOKENS = 128000;
 const PI_MIN_WORKING_CONTEXT_TOKENS = 65536;
-// The native output limit of Zro's DeepSeek model. Pi uses 16384 if omitted.
-const PI_MAX_OUTPUT_TOKENS = 65536;
+// Coding-sized output budget so multi-turn Pi sessions keep headroom on 128k routes
+// instead of hitting context_length_exceeded from reserving 65536 output tokens.
+export const PI_MAX_OUTPUT_TOKENS = 16384;
+const LEGACY_PI_MAX_OUTPUT_TOKENS = [4096, 65536] as const;
 const PI_MODEL_INPUT = ['text'] as const;
 export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openrouter', supportsDeveloperRole: false } as const;
 export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
@@ -813,7 +815,8 @@ async function writePiSessionExtension(directory: string): Promise<Change> {
 }
 function managedPiModel(model: Record<string, unknown>) {
   const cost = model.cost && typeof model.cost === 'object' && !Array.isArray(model.cost) ? model.cost as Record<string, unknown> : {};
-  return model.id === 'grunt' && model.name === 'grunt' && typeof model.reasoning === 'boolean' && (model.maxTokens === 4096 || model.maxTokens === PI_MAX_OUTPUT_TOKENS)
+  return model.id === 'grunt' && model.name === 'grunt' && typeof model.reasoning === 'boolean'
+    && (model.maxTokens === PI_MAX_OUTPUT_TOKENS || (LEGACY_PI_MAX_OUTPUT_TOKENS as readonly unknown[]).includes(model.maxTokens))
     && managedPiModelInput(model.input)
     && ['input', 'output', 'cacheRead', 'cacheWrite'].every(key => cost[key] === 0);
 }
