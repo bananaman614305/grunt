@@ -298,6 +298,7 @@ it.each(['earlier signup', 'driver discovery', 'expiry'] as const)('rechecks rec
 });
 
 it.each(['freepi', 'goedel'] as const)('excludes %s from private signup traffic while allowing reviewed public requests', async id => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-29T12:00:00Z'));
   const { FreePi } = await import('./freepi.js');
   const { DeclarativeApi } = await import('./declarative-api.js');
   const { migratedAdapter } = await import('./fixtures/declarative-transport.js');

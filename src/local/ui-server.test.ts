@@ -233,10 +233,10 @@ describe('daemon reasoningTokens and quotaObserved additions', () => {
     const darus = new DeclarativeApi('darus', { adapter: () => darusAdapter,
       directory: dir,
       now: () => now,
-      loadGrant: async () => ({ base_url: 'https://gateway.darusalfatah.id', token: 'darus-test-token' }),
+      loadGrant: async () => ({ base_url: 'https://gtw.ai.id', token: 'darus-test-token' }),
       fetcher: async (input) => {
         const u = String(input);
-        if (u.endsWith('/v1/models')) return Response.json({ data: [{ id: DARUS_MODEL, free: true, owned_by: 'Darus Gateway' }] });
+        if (u.endsWith('/v1/models')) return Response.json({ data: [{ id: DARUS_MODEL, free: true, owned_by: 'GatewayAI' }] });
         if (u.endsWith('/v1/tpd')) return Response.json({ status: { eligible: true, protectBalance: true, day, tier: { key: 'FREE', tpd: 10000000, minBalance: 0 }, allowance: 10000000, multiplier: 1, balance: 0, used: 2500000, remaining: 7500000 } });
         return new Response('nope', { status: 404 });
       }

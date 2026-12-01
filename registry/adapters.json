@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-11-30T15:46:00.000Z",
+  "published": "2026-12-01T15:47:00.000Z",
   "adapters": [
     {
       "id": "opencode",
@@ -183,6 +183,7 @@
       "install": "builtin:goedel",
       "signup": "https://inference.goedelmachines.com/keys",
       "model": "deepseek/deepseek-v4.1-flash",
+      "expires": "2026-11-30",
       "hints": "On /keys type grunt in 'Key name', keep 'Free · prompts kept' selected, check the 'I agree to the Terms' checkbox, press 'Create key'. The new key (prefix sk-gm-free-) is shown with 'Copy key': press 'Copy key' so it is stored, then finish."
     },
     {
@@ -222,9 +223,9 @@
         "text"
       ],
       "install": "builtin:darus",
-      "signup": "https://gateway.darusalfatah.id/masuk",
+      "signup": "https://gtw.ai.id/masuk",
       "model": "darus/deepseek-v4.1-flash-1017-FREE",
-      "hints": "On the home page press 'Mulai Gratis' (start free). On /masuk?mode=register type grunt in 'Nama Anda' (name), the Squire email in the email field and press 'Kirim OTP' (send code). After 'Kirim OTP' read the inbox now, never type first: the six-digit Darus OTP is in the email, and reading the inbox fills the code field '______'. Then type grunt in 'username', a new password in 'Min. 12 karakter, kuat', leave the referral field 'Mis. 5UHRWNL8' empty, and press 'Daftar sekarang' (register)."
+      "hints": "Press 'Mulai Gratis' (start free). On /masuk?mode=register type grunt in 'Nama Anda' (name), the Squire email in the email field and press 'Kirim OTP' (send code). After 'Kirim OTP' read the inbox now, never type first: the six-digit Darus OTP is in the email, and reading the inbox fills the code field '______'. Then type grunt in 'username', a new password in 'Min. 12 karakter, kuat', leave the referral field 'Mis. 5UHRWNL8' empty, and press 'Daftar Gratis' (register for free)."
     },
     {
       "id": "aperture-ai",
@@ -733,7 +734,7 @@
       "name": "Openference temporary free DeepSeek V4.1 Flash"
     },
     "darus": {
-      "baseUrl": "https://gateway.darusalfatah.id",
+      "baseUrl": "https://gtw.ai.id",
       "apiPath": "/v1/chat/completions",
       "modelsEndpoint": "/v1/models",
       "zeroPriceCheck": "models_catalog",
@@ -756,8 +757,9 @@
       },
       "catalog": {
         "equals": {
+          "id": "gtw/deepseek-v4.1-flash-1017-FREE",
           "free": true,
-          "owned_by": "Darus Gateway"
+          "owned_by": "GatewayAI"
         }
       },
       "dailyQuota": {
@@ -772,19 +774,15 @@
       "rejectResponseHeaders": [
         "x-darus-model-failover"
       ],
-      "vaultHosts": [
-        "darusalfatah.id",
-        "*.darusalfatah.id"
-      ],
       "legacyCredential": {
         "service": "darus",
         "label": "personal-free"
       },
       "setupInstructions": "If the connected email already has an account but its password is unknown, use the site's own email reset ('Lupa password?' on /masuk) instead of registering again. Create an account only if the reset finds none. In dashboard AI turn Simpan Saldo / Protect Balance ON and keep it on. Reuse the existing API key when available. Stop if access needs payment, SMS, Discord or Telegram. Do not perform check-in, referral or wallet reward actions.",
-      "disclosure": "Prompts, code, tool definitions and tool results pass through Darus Gateway and its inference providers. Retention, staff review, training and deletion guarantees have not been established. Grunt uses only the exact -FREE route with Protect Balance enabled and stops when daily free tokens run out.",
+      "disclosure": "Prompts, code, tool definitions and tool results pass through GatewayAI (Darus) and its inference providers. Retention, staff review, training and deletion guarantees have not been established. Grunt uses only the exact -FREE route with Protect Balance enabled and stops when daily free tokens run out.",
       "policyVersion": "2026-11-20",
-      "policyUrl": "https://gateway.darusalfatah.id/dokumentasi",
-      "name": "Darus Gateway daily free DeepSeek V4.1 Flash",
+      "policyUrl": "https://gtw.ai.id/dokumentasi",
+      "name": "GatewayAI (Darus) daily free DeepSeek V4.1 Flash",
       "reuseAccountKey": true
     },
     "millionseek": {

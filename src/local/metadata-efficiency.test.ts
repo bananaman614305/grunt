@@ -26,7 +26,7 @@ const darusGrant = () => ({ base_url: `https://${DARUS_HOST}`, token: 'synthetic
 const request = (model: string) => ({ model, messages: [{ role: 'user', content: 'Synthetic fixture' }], tools: [], cwd: directory, stream: false });
 function reply(url: string, balance = 2) {
   if (url.endsWith('/usage')) return Response.json({ data: { object: 'usage', credit_balance: balance, credits_settled: 0 } });
-  if (url.endsWith('/models')) return Response.json({ data: [{ id: url.includes(DARUS_HOST) ? DARUS_MODEL : BEATAPI_MODEL, free: true, owned_by: 'Darus Gateway' }] });
+  if (url.endsWith('/models')) return Response.json({ data: [{ id: url.includes(DARUS_HOST) ? DARUS_MODEL : BEATAPI_MODEL, free: true, owned_by: 'GatewayAI' }] });
   if (url.endsWith('/tpd')) return Response.json({ status: { eligible: true, protectBalance: true, day: new Date().toISOString().slice(0, 10),
     allowance: 10000000, used: 0, remaining: 10000000, balance: 0, multiplier: 1, tier: { key: 'FREE', tpd: 10000000, minBalance: 0 } } });
   const model = url.includes(DARUS_HOST) ? DARUS_MODEL : BEATAPI_MODEL;
