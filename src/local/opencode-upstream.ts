@@ -1,0 +1,71 @@
+import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
+import { quotaRetryAfter } from './quota-timing.js';
+import { SourceError } from './source-contract.js';
+
+const hopHeaders = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate',
+  'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'content-length', 'content-encoding']);
+
+export async function oneOpenCodeCall(baseURL: string, signal: AbortSignal) {
+  const upstream = new URL(baseURL);
+  const prefix = '/' + randomUUID();
+  let called = false;
+  let failure: SourceError | undefined;
+  const controller = new AbortController();
+  const callSignal = AbortSignal.any([signal, controller.signal]);
+  const listener = createServer(async (request, response) => {
+    const path = request.url;
+    if (request.method !== 'POST' || !path?.startsWith(prefix + '/')) {
+      response.writeHead(404).end();
+      return;
+    }
+    // The CLI can retry and can loop on an unrecognized finish reason.
+    // Hold the upstream budget even if the CLI attempts a second dispatch.
+    if (called) {
+      response.writeHead(400).end();
+      return;
+    }
+    called = true;
+    try {
+      const target = new URL(upstream);
+      const suffix = new URL(path, 'http://127.0.0.1');
+      target.pathname = upstream.pathname.replace(/\/$/, '') + suffix.pathname.slice(prefix.length);
+      target.search = suffix.search;
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(request.headers)) {
+        if (value && !hopHeaders.has(name)) headers.set(name, typeof value === 'string' ? value : value.join(', '));
+      }
+      const init = { method: 'POST', headers, body: Readable.toWeb(request) as unknown as ReadableStream, duplex: 'half', redirect: 'error', signal: callSignal } as const;
+      const result = await fetch(target, init);
+      if (!result.ok) {
+        const retryAfter = quotaRetryAfter(result.headers.get('Retry-After'));
+        const code = result.status === 429 ? 'quota' : result.status === 401 ? 'logged_out' : result.status === 403 ? 'refused' : 'upstream';
+        failure = new SourceError(code, `OpenCode upstream returned HTTP ${result.status}`, retryAfter, undefined,
+          { httpStatus: result.status, transport: 'http', endpointLabel: 'local.opencode' });
+      }
+      result.headers.forEach((value, name) => { if (!hopHeaders.has(name)) response.setHeader(name, value); });
+      response.writeHead(result.status);
+      if (result.body) await pipeline(Readable.fromWeb(result.body as NodeReadableStream<Uint8Array>), response, { signal: callSignal });
+      else response.end();
+    } catch {
+      if (!response.headersSent) response.writeHead(502).end();
+      else response.destroy();
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    listener.once('error', reject);
+    listener.listen(0, '127.0.0.1', resolve);
+  });
+  return {
+    url: `http://127.0.0.1:${(listener.address() as { port: number }).port}${prefix}`,
+    failure: () => failure,
+    close: () => {
+      controller.abort();
+      listener.close();
+      listener.closeAllConnections();
+    }
+  };
+}

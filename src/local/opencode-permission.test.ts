@@ -4,10 +4,10 @@ const { OpenCode } = await import(process.env.GRUNT_BUILT_PROOF ? '../../dist/lo
 const { createLocalApp } = await import(process.env.GRUNT_BUILT_PROOF ? '../../dist/local/api.js' : './api.js');
 const { Sources } = await import(process.env.GRUNT_BUILT_PROOF ? '../../dist/local/source.js' : './source.js');
 
-it.each(['complete', 'caller', 'shutdown', 'stream-loss', 'invalid-question', 'reply-error'] as const)('R1 rejects permission questions through grunt HTTP and cleans up on %s', async mode => {
+it.each(['native-question', 'stream-loss'] as const)('stops tools-disabled inference through Grunt HTTP on %s', async mode => {
   let events: ServerResponse | undefined, pending: ServerResponse | undefined;
   let aborted = false;
-  let rejected = false, disconnected!: () => void, asked!: () => void;
+  let permissionReplied = false, disconnected!: () => void, asked!: () => void;
   const closed = new Promise<void>(resolve => { disconnected = resolve; });
   const question = new Promise<void>(resolve => { asked = resolve; });
   const server = createServer(async (req, res) => {
@@ -22,21 +22,13 @@ it.each(['complete', 'caller', 'shutdown', 'stream-loss', 'invalid-question', 'r
       pending = res;
       events?.write('data: {"type":"permission.asked","properties":{"id":"per_other","sessionID":"ses_other"}}\n\n');
       if (mode === 'stream-loss') { events?.end(); asked(); return; }
-      if (mode === 'invalid-question') {
-        events?.write('data: {"type":"permission.asked","properties":{"sessionID":"ses_test","id":"../invalid"}}\n\n');
-        asked(); return;
-      }
       // Split an SSE frame across writes to exercise incremental decoding.
       events?.write('data: {"type":"permission.asked","properties":');
       events?.write('{"id":"per_test","sessionID":"ses_test","permission":"external_directory"}}\r\n\r\n');
       asked();
     } else if (req.url === '/permission/per_test/reply') {
-      let body = '';
-      for await (const chunk of req) body += chunk;
-      rejected = JSON.parse(body).reply === 'reject';
-      if (mode === 'reply-error') { res.writeHead(500); res.end(); return; }
+      permissionReplied = true;
       res.end('true');
-      if (mode === 'complete') pending!.end(JSON.stringify({ parts: [{ type: 'text', text: 'Outside access denied; continuing the turn.' }] }));
     } else if (req.url === '/session/ses_test/abort') {
       aborted = true; pending?.end('{}'); res.end('true');
     } else { res.writeHead(400); res.end(); }
@@ -55,17 +47,10 @@ it.each(['complete', 'caller', 'shutdown', 'stream-loss', 'invalid-question', 'r
     }));
     const outcome = result.catch(error => error);
     await question;
-    if (mode === 'caller') controller.abort();
-    if (mode === 'shutdown') await driver.close();
     const response = await outcome;
-    if (mode === 'complete') {
-      expect(response.status).toBe(200);
-      expect((await response.json()).choices[0].message.content).toBe('Outside access denied; continuing the turn.');
-      expect(rejected).toBe(true);
-    } else {
-      expect(aborted).toBe(true);
-      if (['stream-loss', 'invalid-question', 'reply-error'].includes(mode)) expect(response.status).toBe(503);
-    }
+    expect(response.status).toBe(503);
+    expect(aborted).toBe(true);
+    expect(permissionReplied).toBe(false);
     await Promise.race([closed, new Promise((_, reject) => setTimeout(() => reject(new Error('event listener leaked')), 1000))]);
     expect(Date.now() - started).toBeLessThan(3000);
   } finally {

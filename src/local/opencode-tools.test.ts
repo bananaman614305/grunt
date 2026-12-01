@@ -57,13 +57,25 @@ function backend(response: (prompt: string) => Response, configFile?: string) {
     prompts.push({ cwd: new Headers(init?.headers).get('x-opencode-directory'), session: url.pathname, text });
     return response(text);
   };
-  // Bridge requests own their worker even with an external coding server set.
-  return { driver: new OpenCode({ fetcher, url: 'http://127.0.0.1:19781', configFile }), prompts, sessions };
+  return { driver: new OpenCode({ fetcher, configFile }), prompts, sessions };
 }
 
 function reply(text: string, finish = 'stop') {
   return Response.json({ info: { role: 'assistant', finish }, parts: [{ type: 'text', text }] });
 }
+
+it('sends one isolated inference request for a plain completion', async () => {
+  const { driver, prompts, sessions } = backend(() => reply('Plain answer.'));
+  await expect(driver.complete({ ...request, tools: [] }, AbortSignal.timeout(3000))).resolves.toEqual({ text: 'Plain answer.' });
+  expect(prompts).toHaveLength(1);
+  expect(sessions).toEqual([{ title: 'grunt', permission: [{ permission: '*', pattern: '*', action: 'deny' }] }]);
+});
+
+it('surfaces Retry-After on a quota refusal without trying another model', async () => {
+  const { driver, prompts } = backend(() => new Response(null, { status: 429, headers: { 'Retry-After': '120' } }));
+  await expect(driver.complete(request, AbortSignal.timeout(3000))).rejects.toMatchObject({ code: 'quota', retryAfter: 120 });
+  expect(prompts).toHaveLength(1);
+});
 
 it('returns one client call and sends its correlated result in a fresh tools-off session', async () => {
   const configFile = join(directory, 'opencode-free.json');
@@ -82,6 +94,7 @@ it('returns one client call and sends its correlated result in a fresh tools-off
     expect(callChoice).toMatchObject({ finish_reason: 'tool_calls', message: { content: null, tool_calls: [{
       id: expect.any(String), type: 'function', function: { name: 'echo', arguments: '{"value":"ping"}' }
     }] } });
+    expect(prompts).toHaveLength(1);
     const [call] = callChoice.message.tool_calls;
     const followUp = [...request.messages, { role: 'assistant', content: '', tool_calls: [call] },
       { role: 'tool', tool_call_id: call.id, content: 'client result' }];
@@ -100,7 +113,7 @@ it('returns one client call and sends its correlated result in a fresh tools-off
         XDG_CONFIG_HOME: join(prompts[i].cwd!, 'config'), OPENCODE_DB: ':memory:', OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_DEFAULT_PLUGINS: '1' });
       expect(worker.OPENCODE_CONFIG).toBeUndefined();
       expect(JSON.parse(worker.OPENCODE_AUTH_CONTENT)).toEqual({ opencode: { type: 'api', key: 'fixture-login' } });
-      expect(JSON.parse(worker.OPENCODE_CONFIG_CONTENT)).toEqual({ provider: { opencode: { options: { apiKey: 'fixture-zen-key' } } },
+      expect(JSON.parse(worker.OPENCODE_CONFIG_CONTENT)).toMatchObject({ provider: { opencode: { options: { apiKey: 'fixture-zen-key', baseURL: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/) } } },
         permission: { '*': 'deny' }, mcp: {}, instructions: [], snapshot: false, share: 'disabled', agent: { title: { disable: true } } });
       await expect(access(worker.cwd)).rejects.toMatchObject({ code: 'ENOENT' });
     }

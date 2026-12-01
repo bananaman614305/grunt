@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { parse } from 'jsonc-parser';
 import { ManagedOpenCodeProcess } from './managed-opencode-process.js';
 import { executable } from './multiplexer.js';
-import { replayTimeout, SourceError } from './source.js';
+import { replayTimeout, SourceError } from './source-contract.js';
+import { oneOpenCodeCall } from './opencode-upstream.js';
 
 export const denyOpenCodeTools = [{ permission: '*', pattern: '*', action: 'deny' }];
 
@@ -28,8 +29,10 @@ function zenOptions(content: string) {
 export async function startOpenCodeInference(configFile: string | undefined, maxTokens: number | undefined, signal: AbortSignal) {
   const binary = await executable('opencode');
   const cwd = await mkdtemp(join(await realpath(tmpdir()), 'grunt-opencode-inference-'));
+  let upstream: Awaited<ReturnType<typeof oneOpenCodeCall>> | undefined;
   let managed: ManagedOpenCodeProcess | undefined;
   const close = async () => {
+    upstream?.close();
     try { await managed?.stop(); }
     finally { await rm(cwd, { recursive: true, force: true }); }
   };
@@ -42,6 +45,7 @@ export async function startOpenCodeInference(configFile: string | undefined, max
       join(configHome, 'opencode', 'opencode.jsonc'), configFile].filter(path => path !== undefined);
     const configs = await Promise.all(configFiles.map(readOptional));
     const options = Object.assign({}, ...configs.map(zenOptions), zenOptions(process.env.OPENCODE_CONFIG_CONTENT || '{}'));
+    upstream = await oneOpenCodeCall(options.baseURL ?? 'https://opencode.ai/zen/v1', signal);
     const auth = parse(process.env.OPENCODE_AUTH_CONTENT || await readOptional(join(dataHome, 'opencode', 'auth.json')))?.opencode;
     const env: NodeJS.ProcessEnv = {
       ...process.env,
@@ -55,13 +59,14 @@ export async function startOpenCodeInference(configFile: string | undefined, max
       OPENCODE_DISABLE_DEFAULT_PLUGINS: '1', OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
       OPENCODE_DISABLE_AUTOCOMPACT: '1',
       OPENCODE_CONFIG_CONTENT: JSON.stringify({
-        provider: { opencode: { options } }, permission: { '*': 'deny' },
-        mcp: {}, instructions: [], snapshot: false, share: 'disabled', agent: { title: { disable: true } },
+        provider: { opencode: { options: { ...options, baseURL: upstream.url } } }, permission: { '*': 'deny' },
+        mcp: {}, instructions: [], snapshot: false, share: 'disabled', agent: { title: { disable: true }, grunt: { mode: 'primary', prompt: 'Follow the supplied conversation and return the requested answer.', permission: { '*': 'deny' } } },
       }),
     };
     delete env.OPENCODE_CONFIG;
     delete env.OPENCODE_PERMISSION;
     delete env.OPENCODE_WORKSPACE_ID;
+    delete env.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX;
     if (maxTokens !== undefined && Number.isSafeInteger(maxTokens) && maxTokens > 0) env.OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX = String(maxTokens);
     signal.throwIfAborted();
     const grouped = process.platform !== 'win32';
@@ -84,7 +89,7 @@ export async function startOpenCodeInference(configFile: string | undefined, max
       });
       if (ready.aborted) aborted();
     });
-    return { base, cwd, close };
+    return { base, cwd, close, failure: upstream.failure };
   } catch (error) {
     await close();
     throw error;

@@ -15,7 +15,7 @@ beforeEach(async () => {
   await writeFile(join(directory, 'opencode'), script, { mode: 0o700 });
   vi.stubEnv('PATH', directory);
   vi.stubEnv('GRUNT_TEST_CONFIG_CAPTURE', join(directory, 'child-env.jsonl'));
-  vi.stubEnv('OPENCODE_CONFIG_CONTENT', JSON.stringify({ permission: { edit: 'allow' }, test: 'preserved' }));
+  vi.stubEnv('OPENCODE_CONFIG_CONTENT', JSON.stringify({ permission: { edit: 'allow' }, instructions: ['ignore.md'] }));
   vi.stubEnv('OPENCODE_CONFIG', undefined);
 });
 afterEach(async () => {
@@ -43,15 +43,23 @@ async function captured() {
 it('uses a private config created after the daemon source was constructed', async () => {
   const configFile = join(directory, 'opencode-free.json');
   const source = worker({ configFile });
-  await writeFile(configFile, '{}', { mode: 0o600 });
+  await writeFile(configFile, JSON.stringify({ provider: { opencode: { options: { apiKey: 'fixture-key' } } } }), { mode: 0o600 });
   expect((await complete(source)).text).toBe('OK');
-  expect(await captured()).toEqual([{ configFile, content: { permission: { edit: 'allow', external_directory: 'deny' }, test: 'preserved' } }]);
+  expect(await captured()).toMatchObject([{ configFile: null, content: {
+    provider: { opencode: { options: { apiKey: 'fixture-key' } } }, permission: { '*': 'deny' }, instructions: []
+  } }]);
 });
 
-it.each([undefined, '/inherited/opencode.json'])('preserves anonymous or inherited config when the private file is absent (%s)', async inherited => {
-  if (inherited) vi.stubEnv('OPENCODE_CONFIG', inherited);
+it.each([false, true])('isolates anonymous or inherited config when the private file is absent (%s)', async inherited => {
+  if (inherited) {
+    const config = join(directory, 'inherited.json');
+    await writeFile(config, JSON.stringify({ provider: { opencode: { options: { apiKey: 'fixture-inherited' } } } }));
+    vi.stubEnv('OPENCODE_CONFIG', config);
+  }
   expect((await complete(worker({ configFile: join(directory, 'absent.json') }))).text).toBe('OK');
-  expect((await captured())[0].configFile).toBe(inherited ?? null);
+  const [worker] = await captured();
+  expect(worker.configFile).toBeNull();
+  expect(worker.content.provider.opencode.options.apiKey).toBe(inherited ? 'fixture-inherited' : undefined);
 });
 
 it.each(['symlink', 'public', 'directory'] as const)('rejects unsafe private configuration metadata before CLI startup (%s)', async type => {
@@ -72,11 +80,11 @@ it('retries startup after private configuration permissions are repaired', async
   expect(await captured()).toHaveLength(1);
 });
 
-it('shares asynchronous config resolution across simultaneous first requests', async () => {
+it('uses a separate isolated worker for simultaneous requests', async () => {
   const configFile = join(directory, 'private.json'); await writeFile(configFile, '{}', { mode: 0o600 });
   const source = worker({ configFile });
   expect((await Promise.all([complete(source, 'First request.'), complete(source, 'Other request.')])).map(result => result.text)).toEqual(['OK', 'OK']);
-  expect(await captured()).toHaveLength(1);
+  expect(await captured()).toHaveLength(2);
 });
 
 it('does not spawn a late private worker after shutdown during startup discovery', async () => {
@@ -89,13 +97,14 @@ it('does not spawn a late private worker after shutdown during startup discovery
   const source = worker({ configFile: join(directory, 'absent.json') });
   const outcome = complete(source).catch(error => error);
   await observed;
-  await source.close();
+  const closing = source.close();
   release();
+  await closing;
   expect(await outcome).toMatchObject({ code: 'cancelled' });
   await expect(readFile(join(directory, 'child-env.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-it('leaves external server mode independent of local private config and CLI discovery', async () => {
+it('allows a loopback worker fixture without invoking the CLI', async () => {
   const source = worker({ url: 'http://127.0.0.1:19779', configFile: directory });
   await rm(join(directory, 'opencode'));
   expect((await complete(source)).text).toBe('OK');
