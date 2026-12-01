@@ -37,10 +37,33 @@ it('Pi: uses an efficient working window without changing global compaction sett
   await configurePi(19878, { env });
   const written = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
   expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384, compat: PI_MODEL_COMPAT });
-  expect(await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
+  const extension = await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8');
+  expect(extension).toBe(PI_SESSION_EXTENSION_SOURCE);
+  expect(extension).toContain("pi.on('tool_call'");
   expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
   expect(await readFile(join(dir, 'settings.json'), 'utf8')).toBe(settings);
   expect((await stat(join(dir, 'models.json'))).mode & 0o777).toBe(0o600);
+});
+
+it('Pi managed extension defaults only bash calls without an explicit timeout', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-timeout-test-'));
+  const extPath = join(dir, 'grunt-session.mjs');
+  await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(pathToFileURL(extPath).href) as { default: (pi: Record<string, unknown>) => void };
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  mod.default({ on: (event: string, handler: (...args: unknown[]) => unknown) => { handlers.set(event, handler); } });
+
+  const handleToolCall = handlers.get('tool_call')!;
+  const bash = { command: 'sleep 300' };
+  const explicit = { command: 'sleep 300', timeout: 600 };
+  const read = { path: 'notes.txt' };
+  handleToolCall({ toolName: 'bash', input: bash });
+  handleToolCall({ toolName: 'bash', input: explicit });
+  handleToolCall({ toolName: 'read', input: read });
+
+  expect(bash).toEqual({ command: 'sleep 300', timeout: 120 });
+  expect(explicit).toEqual({ command: 'sleep 300', timeout: 600 });
+  expect(read).toEqual({ path: 'notes.txt' });
 });
 
 it('Pi setup merges managed fields while keeping extra models, provider fields and custom model settings', async () => {

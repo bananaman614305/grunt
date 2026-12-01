@@ -427,6 +427,12 @@ function resolveGruntBaseUrl(ctx) {
 }
 
 export default function gruntSessionExtension(pi) {
+  pi.on('tool_call', (event) => {
+    if (event.toolName === 'bash' && event.input.timeout === undefined) {
+      event.input.timeout = 120;
+    }
+  });
+
   pi.on('before_provider_headers', (event, ctx) => {
     if (ctx.model?.provider !== 'grunt') return;
     const sessionId = ctx.sessionManager?.getSessionId?.();
