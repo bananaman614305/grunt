@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## 0.10.37 — 2026-12-01
+
+- Preserve upstream `reasoning_content` across streaming and buffered adapters, `/v1/chat/completions`, and `/v1/responses` usage (`reasoning_tokens`), keeping reasoning deltas uncommitted before answer text/tool calls so failed or hedged attempts never leak into fallback replies, and gate outgoing reasoning request parameters and historical `reasoning_content` strictly behind explicit per-adapter opt-in (`declarative.reasoning`) (#331, `823968e`).
+- Lower managed Pi's default `maxTokens` from `65536` to `16384` (migrating legacy managed `65536`/`4096` profiles while keeping `contextWindow` at `128000` and leaving user-customized values untouched) and clamp outgoing `max_tokens` per route in `DeclarativeApi` and `FreeApi` against each model's output limit and remaining context headroom to prevent `context_length_exceeded` HTTP 400 errors (#330, `8a1d8fd`).
+- Tag the nine active native function-tool DeepSeek V4.1 Flash adapters (`zro`, `tokenharbor`, `runcrate`, `livekit`, `beatapi`, `openference`, `darus`, `millionseek`, `freepi`) as `fit: "great"` across `registry/adapters.json` and all four published compatibility feeds so `StickyRouter` prefers them before falling back to unset or JSON-bridged routes (#329, `c2b55fa`).
+- Reject bogus tool-forbidding `type: "final"` refusals in `JsonToolBridge` as tool-scoped failures (`response_tools`) so `StickyRouter` fails over instead of ending coding turns prematurely, clarify the bridge prompt so client tool calls are explicitly expected, and allow an optional brief `"thought"` or `"plan"` field on bridged envelopes (#328, `e7126bb`).
+- Track measured cached input tokens (`cachedInputTokens`) across adapters, local `/v1/responses` and `/v1/chat/completions` usage encoders, `attempt.finish` diagnostics, SQLite hourly metrics, `/v1/observe`, and the local dashboard (#327, `d3d1bf9`).
+- Prevent tail-route failover thrashing: skip small-context routes (`orcarouter`) automatically when prompts exceed their conservative token cap and treat `err_free_prompt_cap` / context-length overflows as non-cooldown `request_size` failovers; attach Gemini's `skip_thought_signature_validator` sentinel to unsigned cross-provider tool history so sticky follow-up turns do not HTTP 400; and escalate backoff across sequential HTTP 529 bursts while ignoring late concurrent stragglers (#325, `fcb103e`).
+- Keep daily maintenance health checks from consuming the setup wizard's background account-acquisition handoff when maintenance reads a released setup session first (#326, `1fd9ac2`).
+- Retire Goedel from setup, routing, and published registry feeds now that its free API has ended, move Darus setup, catalog, account checks, and inference to GatewayAI (keeping the Darus descriptor alias, skipping legacy-origin keys, and requiring an explicit GatewayAI origin for Darus environment keys), and update the landing page provider count (#324, `f7fd2ab`).
+- Exclude skipped deferred maintenance checks (`outcome: "skipped"`) from dashboard request totals, pass/fail rates, latency histograms, failover counts, and `/v1/diagnostics/summary` (#323, `19b3789`).
+
 ## 0.10.36 — 2026-12-01
 
 - Bridge client function tools through OpenCode (`JsonToolBridge`) and enforce a single upstream inference call per request via a local one-shot proxy (`oneOpenCodeCall`), while remembering rejected OpenCode models across requests (#276, `821bf71`).
