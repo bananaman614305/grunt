@@ -373,6 +373,54 @@ it.each([false, true])('keeps concurrent HTTP 529 stragglers in one episode whil
   expect(status.routingBackoff('runcrate')!.streak).toBe(1);
 });
 
+it.each([false, true])('does not advance the HTTP 529 streak when a pre-cooldown in-flight response arrives after the cooldown expires (stored=%s)', async stored => {
+  let now = 10000;
+  const path = await directory();
+  const status = new SourceStatus(['runcrate', 'livekit'], () => now);
+  if (stored) await status.setRoutingHistory(await open(path));
+  const failing = source('runcrate'), fallback = source('livekit');
+  const rejects: ((reason: SourceError) => void)[] = [];
+  failing.complete.mockImplementation(() => new Promise((_resolve, reject) => { rejects.push(reject); }));
+  const value = router([failing, fallback], status, () => now);
+  const overload = () => new SourceError('upstream', 'Temporary overload', 4, undefined, { httpStatus: 529 });
+
+  // Both requests are admitted to runcrate before any cooldown exists.
+  const first = value.complete({ ...request, model: 'runcrate', userMessages: ['in-flight 1'] }, AbortSignal.timeout(5000))
+    .then(() => undefined, error => error);
+  await vi.waitFor(() => expect(rejects).toHaveLength(1));
+  now = 10100;
+  const second = value.complete({ ...request, model: 'runcrate', userMessages: ['in-flight 2'] }, AbortSignal.timeout(5000))
+    .then(() => undefined, error => error);
+  await vi.waitFor(() => expect(rejects).toHaveLength(2));
+
+  // First response starts the 4-second cooldown at t=10500 (until t=14500).
+  now = 10500;
+  rejects[0]!(overload());
+  await first;
+  expect(status.routingBackoff('runcrate')).toMatchObject({ streak: 1, until: 14500 });
+  expect(value.retired('runcrate')).toBe(false);
+
+  // Second response (admitted at t=10100) arrives just after the cooldown expires at t=14600:
+  // it must NOT advance the streak or escalate to 60s before a fresh post-cooldown retry runs.
+  now = 14600;
+  rejects[1]!(overload());
+  await second;
+  expect(status.routingBackoff('runcrate')).toMatchObject({ streak: 1, until: 14500 });
+  expect(value.retired('runcrate')).toBe(false);
+  if (stored) {
+    const restored = new SourceStatus(['runcrate', 'livekit'], () => now);
+    await restored.setRoutingHistory(await open(path));
+    expect(restored.routingBackoff('runcrate')).toMatchObject({ streak: 1, until: 14500 });
+  }
+
+  // A fresh request admitted after the cooldown (t=14601) failing with 529 now advances the streak and escalates to 60s.
+  now = 14601;
+  failing.complete.mockRejectedValueOnce(overload());
+  await value.complete({ ...request, userMessages: ['post-cooldown retry'] }, AbortSignal.timeout(1000));
+  expect(status.routingBackoff('runcrate')).toMatchObject({ streak: 2, until: 14601 + 60000 });
+  expect(value.retired('runcrate')).toBe(false);
+});
+
 it.each([
   [false, 'quota'], [false, 'different'], [true, 'quota'], [true, 'different']
 ] as const)('keeps retirement with stored=%s after a sixth admitted %s failure', async (stored, later) => {

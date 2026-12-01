@@ -168,16 +168,16 @@ export class StickyRouter {
   // Consecutive slow upstream failures per source (SlowUpstreamPolicy). A success since the last one resets the
   // count; a failure inside the cooldown it earned (a parallel straggler) is the same episode and does not escalate.
   private slow = new Map<string, { count: number; at: number; until: number }>();
-  private slowUpstreamSeconds(id: string, policy: SlowUpstreamPolicy) {
+  private slowUpstreamSeconds(id: string, policy: SlowUpstreamPolicy, admittedAt = this.now()) {
     const at = this.now(), previous = this.slow.get(id);
     const fresh = !previous || (this.observation.routingRecoveryAt(id) ?? 0) > previous.at;
-    if (previous && !fresh && at < previous.until) return Math.max(1, Math.ceil((previous.until - at) / 1000));
+    if (previous && !fresh && Math.min(at, admittedAt) < previous.until) return Math.max(1, Math.ceil((previous.until - at) / 1000));
     const count = fresh ? 1 : previous.count + 1;
     const seconds = Math.min(policy.maxSeconds, policy.baseSeconds * 2 ** Math.min(count - 1, 20));
     this.slow.set(id, { count, at, until: at + seconds * 1000 });
     return seconds;
   }
-  async recordFailure(id: string, failure: SourceError, toolProbe = false) {
+  async recordFailure(id: string, failure: SourceError, toolProbe = false, admittedAt = this.now()) {
     if (!this.registered(id) || failure.code === 'cancelled') return;
     if (this.sources.find(source => source.id === id)?.accountRefused?.()) return;
     // Our own bug or the request's shape, never provider health: no retirement count, no cooldown.
@@ -185,13 +185,13 @@ export class StickyRouter {
     const wasBenched = this.benched(id);
     if (failure.code === 'quota') {
       const seconds = failure.retryAfter ?? 3600;
-      await this.observation.failureBackoff(id, failure, seconds, false, toolProbe);
+      await this.observation.failureBackoff(id, failure, seconds, false, toolProbe, admittedAt);
     }
     else if (failure.code === 'logged_out' || failure.code === 'not_installed') {
       this.barFailures.set(id, failure.code);
       const tool = toolHold(this.observation.routingBackoff(id));
       if (toolProbe && tool && tool.streak >= RETIRE_AFTER_FAILURES && tool.until <= this.now()) {
-        await this.observation.failureBackoff(id, failure, 0, false, true);
+        await this.observation.failureBackoff(id, failure, 0, false, true, admittedAt);
       }
     }
     else {
@@ -202,9 +202,9 @@ export class StickyRouter {
       const badSample = failure.code === 'upstream' && status === 200 && failure.diagnostics?.failureReason === 'response_tools';
       const policy = hasUpstreamHint || badSample || !slowUpstreamFailure(failure) ? undefined : this.sources.find(source => source.id === id)?.slowUpstream ?? DEFAULT_SLOW_UPSTREAM;
       const seconds = hasUpstreamHint ? Math.min(MAX_UPSTREAM_RETRY_SECONDS, Math.max(1, retry ?? 1))
-        : badSample ? BAD_SAMPLE_COOLDOWN_SECONDS : policy ? this.slowUpstreamSeconds(id, policy) : DEFAULT_FAILURE_COOLDOWN_SECONDS;
+        : badSample ? BAD_SAMPLE_COOLDOWN_SECONDS : policy ? this.slowUpstreamSeconds(id, policy, admittedAt) : DEFAULT_FAILURE_COOLDOWN_SECONDS;
       // The policy already scales its own delay across consecutive slow failures of any kind.
-      await this.observation.failureBackoff(id, failure, seconds, !hasUpstreamHint && !policy, toolProbe);
+      await this.observation.failureBackoff(id, failure, seconds, !hasUpstreamHint && !policy, toolProbe, admittedAt);
     }
     this.scheduleRecovery(id);
     if (!wasBenched && this.benched(id)) try { this.options.dropped?.(id); } catch { /* Signup triggers cannot change routing. */ }
@@ -319,14 +319,17 @@ export class StickyRouter {
     );
   }
   private raceAttempts(primary: Source, signal: AbortSignal, backup: () => Source | undefined,
-    run: (source: Source, signal: AbortSignal) => Promise<Completion>, bind: (source: Source) => void,
-    releasePrimary: () => void, fail: (source: Source, failure: SourceError) => Promise<void>, hedge: boolean) {
-    if (!hedge) return run(primary, signal).catch(async error => {
-      signal.throwIfAborted();
-      const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
-      await fail(primary, failure);
-      throw failure;
-    });
+    run: (source: Source, signal: AbortSignal, markAdmitted: () => void) => Promise<Completion>, bind: (source: Source) => void,
+    releasePrimary: () => void, fail: (source: Source, failure: SourceError, admittedAt: number) => Promise<void>, hedge: boolean) {
+    if (!hedge) {
+      let admittedAt = this.now();
+      return run(primary, signal, () => { admittedAt = this.now(); }).catch(async error => {
+        signal.throwIfAborted();
+        const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
+        await fail(primary, failure, admittedAt);
+        throw failure;
+      });
+    }
     return new Promise<Completion>((resolve, reject) => {
       const active = new Map<Source, { controller: AbortController; release: () => void }>();
       let winner: Source | undefined;
@@ -347,6 +350,7 @@ export class StickyRouter {
       const abort = () => { finish(); reject(signal.reason); };
       const launch = async (source: Source, release: () => void) => {
         const controller = new AbortController();
+        let admittedAt = this.now();
         active.set(source, { controller, release });
         const commit = () => {
           if (done || controller.signal.aborted || !active.has(source)) return false;
@@ -359,7 +363,7 @@ export class StickyRouter {
           return winner === source;
         };
         try {
-          const result = await withRoutingAttemptProgress({ commit, progress: () => clearTimeout(timer) }, () => withStreamTextGate(commit, () => run(source, controller.signal)));
+          const result = await withRoutingAttemptProgress({ commit, progress: () => clearTimeout(timer) }, () => withStreamTextGate(commit, () => run(source, controller.signal, () => { admittedAt = this.now(); })));
           if (commit()) { active.delete(source); resolve(result); finish(); }
         } catch (error) {
           if (done || controller.signal.aborted) return;
@@ -372,7 +376,7 @@ export class StickyRouter {
           if (error !== backupUnavailable && !canReplay(failure)) replayBarrier ??= failure;
           const terminal = !!winner || !active.size;
           if (terminal) finish();
-          try { await fail(source, failure); }
+          try { await fail(source, failure, admittedAt); }
           catch (storageError) { finish(); reject(storageError); return; }
           if (terminal) reject(replayBarrier ?? failure);
         } finally { release(); }
@@ -784,7 +788,7 @@ export class StickyRouter {
             if (source) { attempted.add(source.id); hedged = true; }
             return source;
           };
-          const run = async (source: Source, child: AbortSignal) => {
+          const run = async (source: Source, child: AbortSignal, markAdmitted: () => void) => {
             let continuation = handoffPrompt;
             if (source !== primary) {
               if (source.acceptsRequest) continuation = undefined;
@@ -793,13 +797,14 @@ export class StickyRouter {
               if (!backupEligible(source) || this.busy(source.id, 1)) throw backupUnavailable;
               this.options.observe?.(source.id, 'fallback');
             }
+            markAdmitted();
             const input = requestFor(source.id);
             const payload: ModelRequest = continuation === undefined ? { ...input, cwd }
               : { ...input, cwd, messages: [...input.messages, { role: 'user', content: continuation }], handoffPrompt: continuation };
             return this.options.attempt ? this.options.attempt(source, payload, child)
               : observation.complete(source, payload, child);
           };
-          const fail = async (source: Source, failure: SourceError) => {
+          const fail = async (source: Source, failure: SourceError, admittedAt: number) => {
             if (failure.code === 'cancelled') return;
             if (localRequestRefusal(failure)) {
               refused.add(source.id);
@@ -813,7 +818,7 @@ export class StickyRouter {
                 skipped.set(source.id, 'rejected the tool definitions or tool history');
               }
             } else skipped.set(source.id, observation.routeFailure(source.id, failure.code) ?? 'request failed');
-            await this.recordFailure(source.id, failure);
+            await this.recordFailure(source.id, failure, false, admittedAt);
           };
           const result = await this.raceAttempts(primary, signal, backup, run, source => { task.source = source.id; },
             unreserve, fail, !explicit && !bound && !hedged && safeToRace(primary));

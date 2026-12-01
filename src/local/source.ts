@@ -312,6 +312,7 @@ export class Sources {
     let cwd: string | undefined;
     let guard: ObservationGuard | undefined;
     let probeTools = false;
+    let probeAdmittedAt = now();
     const newerEvidence = (): MaintenanceResult | undefined => {
       if (!guard || !this.observation.changed(id, guard)) return;
       const state = this.status().sources.find(source => source.id === id)!;
@@ -358,6 +359,7 @@ export class Sources {
         return reply;
       } };
       guard = this.observation.guard(id);
+      probeAdmittedAt = now();
       // This fixed synthetic probe never contains caller or repository data.
       await this.observation.complete(guarded, { model: id, cwd, messages: [{ role: 'user', content: prompt }], tools, stream: false, maxTokens: 1024, publicContext: true }, signal, guard);
       signal.throwIfAborted();
@@ -376,7 +378,7 @@ export class Sources {
       this.observation.failed(id, failure.code, retryAfter);
       // A failed recovery trial extends its existing hold. Routine access
       // checks keep their observation and can recover on fresh availability.
-      if (this.observation.routingBackoff(id)) await this.registeredRouter?.recordFailure(id, failure, probeTools);
+      if (this.observation.routingBackoff(id)) await this.registeredRouter?.recordFailure(id, failure, probeTools, probeAdmittedAt);
       const retryAt = retryAfter === undefined ? undefined : now() + retryAfter * 1000;
       return { outcome: 'failed', code: failure.code, ...(retryAt !== undefined && Number.isFinite(retryAt) ? { retryAt } : {}) };
     } finally {
@@ -555,6 +557,7 @@ export class Sources {
       attempted = true;
       let completion: Completion;
       const release = this.registeredRouter?.claimTrial(source.id) ?? (() => {});
+      const admittedAt = (this.routing?.now ?? Date.now)();
       try { completion = await this.attempt(source, payload, signal); }
       catch (error) {
         if (signal.aborted || (error instanceof SourceError && error.code === 'cancelled')) {
@@ -566,7 +569,7 @@ export class Sources {
         skipped.set(source.id, localRequestRefusal(failure)
           ? (failure.diagnostics?.failureReason === 'request_size' ? 'prompt exceeds route context or size limit' : 'rejected the tool definitions or tool history')
           : this.observation.routeFailure(source.id, failure.code) ?? 'request failed');
-        await this.chainRouter?.recordFailure(source.id, failure);
+        await this.chainRouter?.recordFailure(source.id, failure, false, admittedAt);
         signal.throwIfAborted();
         console.error(`grunt source: ${source.id} failed (${failure.code}) for model ${this.safeModel(request.model)}`);
         if (!canReplay(failure)) throw failure;

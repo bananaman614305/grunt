@@ -356,15 +356,15 @@ export class SourceStatus {
     if (value) this.setBackoff(id, afterRoutingSuccess(value, at, tools ? at : -1, true));
     void this.history?.clear(id, at, tools).catch(() => {});
   }
-  async failureBackoff(id: string, error: SourceError, seconds: number, adaptive: boolean, toolProbe = false) {
+  async failureBackoff(id: string, error: SourceError, seconds: number, adaptive: boolean, toolProbe = false, admittedAt = this.now()) {
     const at = this.now();
     const recovered = error.code !== 'quota' && (this.routingRecoveryAt(id, routingFailureSignature(error)) ?? 0) > at;
     const candidate = recovered
       ? { code: error.code, signature: '', streak: 1, at, until: at }
-      : nextRoutingBackoff(this.backoffs.get(id), error, seconds, adaptive, at, toolProbe);
+      : nextRoutingBackoff(this.backoffs.get(id), error, seconds, adaptive, at, toolProbe, admittedAt);
     if (!recovered) this.backoffs.set(id, candidate);
     let value = candidate;
-    try { if (this.history) value = await this.history.failure(id, error, seconds, adaptive, at, toolProbe); }
+    try { if (this.history) value = await this.history.failure(id, error, seconds, adaptive, at, toolProbe, admittedAt); }
     catch { /* Keep the bounded in-memory backoff when private storage is unavailable. */ }
     const current = this.backoffs.get(id);
     const remaining = this.unrecovered(id, value);
