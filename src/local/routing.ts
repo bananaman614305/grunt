@@ -4,7 +4,7 @@ import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, needsFunctionTools, toolCapable, NO_TOOL_SOURCE } from './source-contract.js';
+import { RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, estimatedMinInputTokens, estimatedRequestBytes, needsFunctionTools, toolCapable, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -168,16 +168,16 @@ export class StickyRouter {
   // Consecutive slow upstream failures per source (SlowUpstreamPolicy). A success since the last one resets the
   // count; a failure inside the cooldown it earned (a parallel straggler) is the same episode and does not escalate.
   private slow = new Map<string, { count: number; at: number; until: number }>();
-  private slowUpstreamSeconds(id: string, policy: SlowUpstreamPolicy) {
+  private slowUpstreamSeconds(id: string, policy: SlowUpstreamPolicy, admittedAt = this.now()) {
     const at = this.now(), previous = this.slow.get(id);
     const fresh = !previous || (this.observation.routingRecoveryAt(id) ?? 0) > previous.at;
-    if (previous && !fresh && at < previous.until) return Math.max(1, Math.ceil((previous.until - at) / 1000));
+    if (previous && !fresh && Math.min(at, admittedAt) < previous.until) return Math.max(1, Math.ceil((previous.until - at) / 1000));
     const count = fresh ? 1 : previous.count + 1;
     const seconds = Math.min(policy.maxSeconds, policy.baseSeconds * 2 ** Math.min(count - 1, 20));
     this.slow.set(id, { count, at, until: at + seconds * 1000 });
     return seconds;
   }
-  async recordFailure(id: string, failure: SourceError, toolProbe = false) {
+  async recordFailure(id: string, failure: SourceError, toolProbe = false, admittedAt = this.now()) {
     if (!this.registered(id) || failure.code === 'cancelled') return;
     if (this.sources.find(source => source.id === id)?.accountRefused?.()) return;
     // Our own bug or the request's shape, never provider health: no retirement count, no cooldown.
@@ -185,13 +185,13 @@ export class StickyRouter {
     const wasBenched = this.benched(id);
     if (failure.code === 'quota') {
       const seconds = failure.retryAfter ?? 3600;
-      await this.observation.failureBackoff(id, failure, seconds, false, toolProbe);
+      await this.observation.failureBackoff(id, failure, seconds, false, toolProbe, admittedAt);
     }
     else if (failure.code === 'logged_out' || failure.code === 'not_installed') {
       this.barFailures.set(id, failure.code);
       const tool = toolHold(this.observation.routingBackoff(id));
       if (toolProbe && tool && tool.streak >= RETIRE_AFTER_FAILURES && tool.until <= this.now()) {
-        await this.observation.failureBackoff(id, failure, 0, false, true);
+        await this.observation.failureBackoff(id, failure, 0, false, true, admittedAt);
       }
     }
     else {
@@ -202,9 +202,9 @@ export class StickyRouter {
       const badSample = failure.code === 'upstream' && status === 200 && failure.diagnostics?.failureReason === 'response_tools';
       const policy = hasUpstreamHint || badSample || !slowUpstreamFailure(failure) ? undefined : this.sources.find(source => source.id === id)?.slowUpstream ?? DEFAULT_SLOW_UPSTREAM;
       const seconds = hasUpstreamHint ? Math.min(MAX_UPSTREAM_RETRY_SECONDS, Math.max(1, retry ?? 1))
-        : badSample ? BAD_SAMPLE_COOLDOWN_SECONDS : policy ? this.slowUpstreamSeconds(id, policy) : DEFAULT_FAILURE_COOLDOWN_SECONDS;
+        : badSample ? BAD_SAMPLE_COOLDOWN_SECONDS : policy ? this.slowUpstreamSeconds(id, policy, admittedAt) : DEFAULT_FAILURE_COOLDOWN_SECONDS;
       // The policy already scales its own delay across consecutive slow failures of any kind.
-      await this.observation.failureBackoff(id, failure, seconds, !hasUpstreamHint && !policy, toolProbe);
+      await this.observation.failureBackoff(id, failure, seconds, !hasUpstreamHint && !policy, toolProbe, admittedAt);
     }
     this.scheduleRecovery(id);
     if (!wasBenched && this.benched(id)) try { this.options.dropped?.(id); } catch { /* Signup triggers cannot change routing. */ }
@@ -258,7 +258,8 @@ export class StickyRouter {
     refused = 0,
     transient = true,
     pendingWait?: number,
-    counts: { limited: number; unconfigured: number; errored: number } = { limited: 0, unconfigured: 0, errored: 0 }
+    counts: { limited: number; unconfigured: number; errored: number } = { limited: 0, unconfigured: 0, errored: 0 },
+    sizeRefused = 0
   ) {
     const now = this.now();
     const next = Math.min(...retryTimes);
@@ -281,6 +282,16 @@ export class StickyRouter {
       return !transient
         ? new RequestError(`${detail}, and no other tool-capable adapter is available; this request cannot be served as sent`)
         : new PoolExhaustedError(`${detail}; the other tool-capable adapters are cooling down or limited; retry after the reset`, {
+          terminal: !shortTransient,
+          ...(retryAfter === undefined ? {} : { retryAfter })
+        });
+    }
+    if (sizeRefused) {
+      const detail = `${sizeRefused} adapter${sizeRefused === 1 ? '' : 's'} skipped or refused this prompt because it exceeds the route context or size limit`;
+      const retryAfter = shortTransient ? transientRetryAfter : seconds;
+      return !transient
+        ? new RequestError(`${detail}, and no other eligible adapter is available; shorten the prompt or continue in a new conversation`)
+        : new PoolExhaustedError(`${detail}; the other eligible adapters are cooling down or limited; retry after the reset`, {
           terminal: !shortTransient,
           ...(retryAfter === undefined ? {} : { retryAfter })
         });
@@ -308,14 +319,17 @@ export class StickyRouter {
     );
   }
   private raceAttempts(primary: Source, signal: AbortSignal, backup: () => Source | undefined,
-    run: (source: Source, signal: AbortSignal) => Promise<Completion>, bind: (source: Source) => void,
-    releasePrimary: () => void, fail: (source: Source, failure: SourceError) => Promise<void>, hedge: boolean) {
-    if (!hedge) return run(primary, signal).catch(async error => {
-      signal.throwIfAborted();
-      const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
-      await fail(primary, failure);
-      throw failure;
-    });
+    run: (source: Source, signal: AbortSignal, markAdmitted: () => void) => Promise<Completion>, bind: (source: Source) => void,
+    releasePrimary: () => void, fail: (source: Source, failure: SourceError, admittedAt: number) => Promise<void>, hedge: boolean) {
+    if (!hedge) {
+      let admittedAt = this.now();
+      return run(primary, signal, () => { admittedAt = this.now(); }).catch(async error => {
+        signal.throwIfAborted();
+        const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
+        await fail(primary, failure, admittedAt);
+        throw failure;
+      });
+    }
     return new Promise<Completion>((resolve, reject) => {
       const active = new Map<Source, { controller: AbortController; release: () => void }>();
       let winner: Source | undefined;
@@ -336,6 +350,7 @@ export class StickyRouter {
       const abort = () => { finish(); reject(signal.reason); };
       const launch = async (source: Source, release: () => void) => {
         const controller = new AbortController();
+        let admittedAt = this.now();
         active.set(source, { controller, release });
         const commit = () => {
           if (done || controller.signal.aborted || !active.has(source)) return false;
@@ -348,7 +363,7 @@ export class StickyRouter {
           return winner === source;
         };
         try {
-          const result = await withRoutingAttemptProgress({ commit, progress: () => clearTimeout(timer) }, () => withStreamTextGate(commit, () => run(source, controller.signal)));
+          const result = await withRoutingAttemptProgress({ commit, progress: () => clearTimeout(timer) }, () => withStreamTextGate(commit, () => run(source, controller.signal, () => { admittedAt = this.now(); })));
           if (commit()) { active.delete(source); resolve(result); finish(); }
         } catch (error) {
           if (done || controller.signal.aborted) return;
@@ -361,7 +376,7 @@ export class StickyRouter {
           if (error !== backupUnavailable && !canReplay(failure)) replayBarrier ??= failure;
           const terminal = !!winner || !active.size;
           if (terminal) finish();
-          try { await fail(source, failure); }
+          try { await fail(source, failure, admittedAt); }
           catch (storageError) { finish(); reject(storageError); return; }
           if (terminal) reject(replayBarrier ?? failure);
         } finally { release(); }
@@ -418,7 +433,31 @@ export class StickyRouter {
     const textRequest = textOnlyImageHistory(request);
     const imageRequired = textRequest === undefined;
     const requestFor = (id: string) => textRequest && textRequest !== request && !this.supportsInput(id, true) ? textRequest : request;
-    const attempted = new Set<string>(), refused = new Set<string>();
+    const sizeCache = new Map<ModelRequest, number>();
+    const requestBytes = (input: ModelRequest) => {
+      let bytes = sizeCache.get(input);
+      if (bytes === undefined) {
+        bytes = estimatedRequestBytes(input);
+        sizeCache.set(input, bytes);
+      }
+      return bytes;
+    };
+    const tokenCache = new Map<ModelRequest, number>();
+    const requestMinTokens = (input: ModelRequest) => {
+      let tokens = tokenCache.get(input);
+      if (tokens === undefined) {
+        tokens = estimatedMinInputTokens(input);
+        tokenCache.set(input, tokens);
+      }
+      return tokens;
+    };
+    // Hard wire-body byte limits apply everywhere. Conservative token-window estimates
+    // skip doomed routes during automatic routing only, never blocking an explicit caller
+    // whose token-efficient prompt or higher-tier account may fit upstream.
+    const exceedsSizeLimit = (source: Source, input: ModelRequest) =>
+      source.maxRequestBytes !== undefined && requestBytes(input) > source.maxRequestBytes
+      || !explicit && source.maxInputTokens !== undefined && requestMinTokens(input) > source.maxInputTokens;
+    const attempted = new Set<string>(), refused = new Set<string>(), sizeRefused = new Set<string>();
     let imageRefusal: SourceError | undefined;
     const observedEligible = new Set<string>();
     const checking = new Map<string, Source>();
@@ -452,7 +491,8 @@ export class StickyRouter {
     const stopObserving = context?.sink && observeEligible ? observation.observePositiveAvailability((id, at) => {
       const source = checking.get(id);
       if (!source || signal.aborted || attempted.has(id) || dispatchBlockReason(id)
-        || (this.cooldown(id)?.until ?? 0) > at || source.acceptsRequest && !source.acceptsRequest(requestFor(id))) return;
+        || (this.cooldown(id)?.until ?? 0) > at || source.acceptsRequest && !source.acceptsRequest(requestFor(id))
+        || exceedsSizeLimit(source, requestFor(id))) return;
       reportEligible(id, at);
     }) : undefined;
     try {
@@ -484,6 +524,12 @@ export class StickyRouter {
           if (source.acceptsRequest && !source.acceptsRequest(requestFor(source.id))) {
             skip(source.id, 'context_not_approved');
             if (source.id === request.model) throw new SourceError('refused', `${source.id} requires approved request context`);
+            continue;
+          }
+          if (exceedsSizeLimit(source, requestFor(source.id))) {
+            sizeRefused.add(source.id);
+            skip(source.id, 'request_too_large');
+            if (source.id === request.model) throw new RequestError(`${source.id} request exceeds its context or size limit`);
             continue;
           }
           if (this.options.pending?.has(source.id)) {
@@ -522,7 +568,7 @@ export class StickyRouter {
           if (attempted.has(source.id)) {
             // This call cannot repeat this source. The next call can try it now, unless it refused the request itself.
             if (!refused.has(source.id)) { retryTimes.push(this.now()); transient = true; }
-            skip(source.id, refused.has(source.id) ? 'request_refused' : 'already_attempted');
+            skip(source.id, refused.has(source.id) ? (sizeRefused.has(source.id) ? 'request_too_large' : 'request_refused') : 'already_attempted');
             continue;
           }
           const available = this.availability.peek(source.id);
@@ -597,9 +643,10 @@ export class StickyRouter {
           }
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
           const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model) && !this.options.unrouted?.has(source.id) && (!toolsRequired || toolCapable(source)) && this.imageListed(source.id));
+          const toolRefusedCount = [...refused].filter(id => !sizeRefused.has(id)).length;
           const failure = imageRefused ? new RequestError('This request needs an image, but no source on this route accepts image input; remove the image or continue in text')
             : imageRefusal && !transient ? new SourceError('refused', imageRefusal.message, undefined, undefined, imageRefusal.diagnostics)
-            : this.exhausted(toolsRequired, retryTimes, refused.size, transient, pendingWait, counts);
+            : this.exhausted(toolsRequired, retryTimes, toolRefusedCount, transient, pendingWait, counts, sizeRefused.size);
           // Keep the task reserved until its fallback has settled.
           if (!explicit && fallback) return await fallback(failure, signal);
           throw failure;
@@ -733,6 +780,7 @@ export class StickyRouter {
           const backupEligible = (source: Source) => safeToRace(source) && !this.options.unrouted?.has(source.id)
             && !dispatchBlockReason(source.id) && !this.awaitingProbe(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
             && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
+            && !exceedsSizeLimit(source, requestFor(source.id))
             && adapters.some(a => a.id === source.id && fitRank(a.fit) <= primaryFitRank)
             && (!toolsRequired || toolCapable(source) && (!NATIVE_TOOL_SOURCES_FIRST || bridgedTools(source) === bridgedTools(primary)));
           const backup = () => {
@@ -740,7 +788,7 @@ export class StickyRouter {
             if (source) { attempted.add(source.id); hedged = true; }
             return source;
           };
-          const run = async (source: Source, child: AbortSignal) => {
+          const run = async (source: Source, child: AbortSignal, markAdmitted: () => void) => {
             let continuation = handoffPrompt;
             if (source !== primary) {
               if (source.acceptsRequest) continuation = undefined;
@@ -749,24 +797,28 @@ export class StickyRouter {
               if (!backupEligible(source) || this.busy(source.id, 1)) throw backupUnavailable;
               this.options.observe?.(source.id, 'fallback');
             }
+            markAdmitted();
             const input = requestFor(source.id);
             const payload: ModelRequest = continuation === undefined ? { ...input, cwd }
               : { ...input, cwd, messages: [...input.messages, { role: 'user', content: continuation }], handoffPrompt: continuation };
             return this.options.attempt ? this.options.attempt(source, payload, child)
               : observation.complete(source, payload, child);
           };
-          const fail = async (source: Source, failure: SourceError) => {
+          const fail = async (source: Source, failure: SourceError, admittedAt: number) => {
             if (failure.code === 'cancelled') return;
             if (localRequestRefusal(failure)) {
               refused.add(source.id);
-              if (textRequest !== request && failure.diagnostics?.failureReason === 'request_body' && this.supportsInput(source.id, true)) {
+              if (failure.diagnostics?.failureReason === 'request_size') {
+                sizeRefused.add(source.id);
+                skipped.set(source.id, 'prompt exceeds route context or size limit');
+              } else if (textRequest !== request && failure.diagnostics?.failureReason === 'request_body' && this.supportsInput(source.id, true)) {
                 imageRefusal ??= failure;
                 skipped.set(source.id, 'no free vision model is currently available');
               } else {
                 skipped.set(source.id, 'rejected the tool definitions or tool history');
               }
             } else skipped.set(source.id, observation.routeFailure(source.id, failure.code) ?? 'request failed');
-            await this.recordFailure(source.id, failure);
+            await this.recordFailure(source.id, failure, false, admittedAt);
           };
           const result = await this.raceAttempts(primary, signal, backup, run, source => { task.source = source.id; },
             unreserve, fail, !explicit && !bound && !hedged && safeToRace(primary));

@@ -69,9 +69,9 @@ export function preventReplay(error: unknown, message: string): SourceError {
   return failure;
 }
 
-// The request's own shape (tools, schema, tool conversation) was refused before any provider was reached.
+// The request's own shape (tools, schema, tool conversation, or context size) was refused before any provider was reached.
 // failureReason 'request_*' marks it so routing never counts it as provider health.
-export const requestRefusal = (message: string, failureReason: 'request_tools' | 'request_tool_schema' = 'request_tools') =>
+export const requestRefusal = (message: string, failureReason: 'request_tools' | 'request_tool_schema' | 'request_size' = 'request_tools') =>
   new SourceError('refused', message, undefined, undefined, { failureReason });
 
 // The client sent something grunt cannot translate. This is a request problem,
@@ -94,6 +94,55 @@ export function messageText(content: MessageContent): string {
 export function messageBytes(content: MessageContent): number {
   return typeof content === 'string' ? Buffer.byteLength(content)
     : content.reduce((total, part) => total + Buffer.byteLength(part.type === 'text' ? part.text : part.image_url.url), 0);
+}
+
+// Conservative serialized payload byte estimate (messages + tool schemas) used for
+// pre-flight hard body-limit guards before selecting a byte-capped route.
+export function estimatedRequestBytes(request: Pick<ModelRequest, 'messages' | 'tools'>): number {
+  return Buffer.byteLength(JSON.stringify({
+    messages: request.messages,
+    ...(request.tools.length ? { tools: request.tools } : {})
+  }));
+}
+
+// Conservative lower-bound token count for text/tool payloads. Collapses long runs
+// of identical characters (which BPE tokenizers compress heavily) and divides by 6
+// effective UTF-16 code units per token so token-efficient prompts that fit a route
+// are never falsely skipped.
+function minTokensForText(text: string): number {
+  let effective = 0;
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    let end = i + 1;
+    while (end < text.length && text.charCodeAt(end) === code) end++;
+    const run = end - i;
+    effective += run >= 16 ? Math.floor(run / 16) : run;
+    i = end;
+  }
+  return Math.floor(effective / 6);
+}
+
+export function estimatedMinInputTokens(request: Pick<ModelRequest, 'messages' | 'tools'>): number {
+  let tokens = 0;
+  for (const message of request.messages) {
+    if (typeof message.content === 'string') {
+      tokens += minTokensForText(message.content);
+    } else {
+      for (const part of message.content) {
+        if (part.type === 'text') tokens += minTokensForText(part.text);
+      }
+    }
+    if (message.tool_calls?.length) {
+      for (const call of message.tool_calls) {
+        tokens += minTokensForText(call.function.name) + minTokensForText(call.function.arguments);
+      }
+    }
+  }
+  if (request.tools.length) {
+    tokens += minTokensForText(JSON.stringify(request.tools));
+  }
+  return tokens;
 }
 
 export interface Message { role: string; content: MessageContent; tool_call_id?: string; tool_calls?: ToolCall[] }
@@ -207,17 +256,22 @@ export const answeredBy = new WeakMap<Completion, string>();
 export const answeredModel = new WeakMap<Completion, string>();
 
 export interface QuotaWindow { startedAt: number; resetAt: number }
-// A slow upstream failure (HTTP 502/503/504/524, connection reset, stream cut
+// A slow upstream failure (HTTP 502/503/504/524/529, connection reset, stream cut
 // short, or an output deadline) with no Retry-After hint benches the source for
 // baseSeconds, doubling on each consecutive slow failure up to maxSeconds. A
 // success resets the count. Retirement still follows the identical-failure
 // streak rules in docs/router.md; this only lengthens the cooldown, and a
-// provider's own Retry-After always wins.
+// provider's own Retry-After always wins (except consecutive HTTP 529 bursts,
+// which escalate from a floor so short overload hints cannot thrash).
 export interface SlowUpstreamPolicy { baseSeconds: number; maxSeconds: number }
 
 export interface Source {
   id: string;
   supportsFunctionTools?: boolean | undefined;
+  // Optional maximum serialized request payload size in UTF-8 bytes accepted by this route.
+  maxRequestBytes?: number | undefined;
+  // Optional verified input-token ceiling used as a conservative automatic-routing guard.
+  maxInputTokens?: number | undefined;
   // Function tools reach the model as a JSON envelope inside a prompt (JsonToolBridge) instead of the provider's own
   // tool-calling interface. Such a model can only be told, not made, to call tools, so routing tries sources with
   // native tool calling first. See docs/router.md.

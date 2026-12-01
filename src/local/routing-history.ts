@@ -11,6 +11,7 @@ import type { ErrorCode, ModelRequest, SourceError } from './source-contract.js'
 export const RETIRE_AFTER_FAILURES = 5;
 export const ROUTING_HISTORY_TTL_MS = 6 * 60 * 60 * 1000;
 export const MAX_ADAPTIVE_BACKOFF_SECONDS = 2 * 60 * 60;
+export const OVERLOAD_RETRY_BASE_SECONDS = 60;
 // A retired route is not dead forever: after a bounded wait it may take ONE real routed request.
 // Success clears the retirement; a failed trial doubles the next wait, up to the cap.
 export const RETIRED_REOPEN_MS = 15 * 60 * 1000;
@@ -68,7 +69,7 @@ export function slowUpstreamFailure(error: SourceError) {
   if (error.code === 'timeout') return true;
   if (error.code !== 'upstream') return false;
   const safe = sanitizeSafeDiagnosticMetadata(error.diagnostics);
-  return [502, 503, 504, 524].includes(safe.httpStatus ?? 0) || safe.networkCode === 'ECONNRESET' || safe.networkCode === 'ETIMEDOUT'
+  return [502, 503, 504, 524, 529].includes(safe.httpStatus ?? 0) || safe.networkCode === 'ECONNRESET' || safe.networkCode === 'ETIMEDOUT'
     || safe.failureReason === 'stream_read' || safe.failureReason === 'stream_incomplete';
 }
 export function routingFailureSignature(error: SourceError) {
@@ -143,25 +144,26 @@ export function afterRoutingSuccess(value: RoutingBackoff, generalAt: number, to
   }
   return combineHolds(general, tool && (verified ? toolsAt < tool.at : toolsAt <= tool.at) ? tool : undefined);
 }
-export function nextRoutingBackoff(previous: RoutingBackoff | undefined, error: SourceError, seconds: number, adaptive: boolean, at: number, toolProbe = false): RoutingBackoff {
+export function nextRoutingBackoff(previous: RoutingBackoff | undefined, error: SourceError, seconds: number, adaptive: boolean, at: number, toolProbe = false, admittedAt = at): RoutingBackoff {
   const general = generalHold(previous);
   let tool = toolHold(previous);
   if (toolFailureSignature(routingFailureSignature(error))) {
     const old = tool && { ...tool, code: 'upstream' as const, signature: TOOL_SIGNATURE };
-    return combineHolds(general, holdFields(nextGeneral(old, error, seconds, adaptive, at)));
+    return combineHolds(general, holdFields(nextGeneral(old, error, seconds, adaptive, at, admittedAt)));
   }
   if (toolProbe && tool && tool.streak >= RETIRE_AFTER_FAILURES && at >= tool.until) {
     const trials = (tool.trials ?? 0) + 1;
     tool = { ...tool, at, trials, until: at + retiredReopenDelay(trials) };
     if (error.code === 'not_installed' || error.code === 'logged_out') return combineHolds(general, tool);
   }
-  return combineHolds(nextGeneral(general, error, seconds, adaptive, at), tool);
+  return combineHolds(nextGeneral(general, error, seconds, adaptive, at, admittedAt), tool);
 }
-function nextGeneral(previous: RoutingBackoff | undefined, error: SourceError, seconds: number, adaptive: boolean, at: number): RoutingBackoff {
+function nextGeneral(previous: RoutingBackoff | undefined, error: SourceError, seconds: number, adaptive: boolean, at: number, admittedAt = at): RoutingBackoff {
   const hintOnly = upstreamRetryHint(error) && !slowUpstreamFailure(error);
+  const effectiveAdmittedAt = Math.min(at, admittedAt);
   if (previous && previous.streak >= RETIRE_AFTER_FAILURES && error.code !== 'quota') {
-    // Half-open: only a failure at or after the reopen time is a failed trial. Earlier stragglers change nothing.
-    if (at < previous.until) return previous;
+    // Half-open: only a failure from a trial admitted at or after the reopen time is a failed trial. Earlier stragglers change nothing.
+    if (effectiveAdmittedAt < previous.until) return previous;
     if (hintOnly) return { ...previous, until: Math.max(previous.until, at + seconds * 1000) };
     const trials = (previous.trials ?? 0) + 1;
     return { ...previous, at: Math.max(previous.at, at), until: at + Math.max(retiredReopenDelay(trials), slowUpstreamFailure(error) ? seconds * 1000 : 0), trials };
@@ -170,11 +172,24 @@ function nextGeneral(previous: RoutingBackoff | undefined, error: SourceError, s
     const until = at + seconds * 1000;
     return previous ? { ...previous, until: Math.max(previous.until, until) } : { code: error.code, signature: 'hint:::', streak: 1, at, until };
   }
+  const isOverload = error.code === 'upstream' && error.diagnostics?.httpStatus === 529;
   const signature = routingFailureSignature(error);
+  // In-flight HTTP 529 responses admitted before the active overload cooldown expired
+  // belong to the same episode: keep the streak unchanged until a post-cooldown request
+  // actually tests recovery, even if the late response arrives after previous.until.
+  if (isOverload && previous?.signature === signature && effectiveAdmittedAt < previous.until) {
+    return at < previous.until ? { ...previous, until: Math.max(previous.until, at + seconds * 1000) } : previous;
+  }
   const repeated = error.code !== 'quota' && previous?.signature === signature && at >= previous.at && at - previous.at <= ROUTING_HISTORY_TTL_MS;
   const streak = repeated ? Math.min(RETIRE_AFTER_FAILURES, previous.streak + 1) : 1;
   // Explicit provider/reset hints bypass adaptive multiplication, including zero.
-  const delay = adaptive && !upstreamRetryHint(error) ? Math.min(MAX_ADAPTIVE_BACKOFF_SECONDS, seconds * 2 ** (streak - 1)) : seconds;
+  // Consecutive HTTP 529 overload responses escalate from a floor so short
+  // server hints (e.g. 11s) still honor a first blip without thrashing during sustained overload.
+  const overloadFloor = isOverload && streak > 1
+    ? Math.min(MAX_ADAPTIVE_BACKOFF_SECONDS, OVERLOAD_RETRY_BASE_SECONDS * 2 ** (streak - 2))
+    : 0;
+  const baseDelay = adaptive && !upstreamRetryHint(error) ? Math.min(MAX_ADAPTIVE_BACKOFF_SECONDS, seconds * 2 ** (streak - 1)) : seconds;
+  const delay = Math.max(baseDelay, overloadFloor);
   const retiring = error.code !== 'quota' && streak >= RETIRE_AFTER_FAILURES;
   return mergeGeneral(previous, { code: error.code, signature, streak, at, until: at + (retiring ? Math.max(RETIRED_REOPEN_MS, signature === 'outage:::' ? delay * 1000 : 0) : delay * 1000) });
 }
@@ -338,9 +353,9 @@ export class RoutingHistory {
       return result;
     }));
   }
-  failure(source: string, error: SourceError, seconds: number, adaptive: boolean, now: number, toolProbe = false): Promise<RoutingBackoff> {
+  failure(source: string, error: SourceError, seconds: number, adaptive: boolean, now: number, toolProbe = false, admittedAt = now): Promise<RoutingBackoff> {
     const authProbe = toolProbe && (error.code === 'logged_out' || error.code === 'not_installed');
-    if (!identifier.test(source) || !backoffCodes.has(error.code) && !authProbe || !validTime(now) || !Number.isFinite(seconds) || seconds < 0 || seconds > 32 * 86400) return Promise.reject(unsafe());
+    if (!identifier.test(source) || !backoffCodes.has(error.code) && !authProbe || !validTime(now) || !validTime(admittedAt) || !Number.isFinite(seconds) || seconds < 0 || seconds > 32 * 86400) return Promise.reject(unsafe());
     return this.run(() => this.transaction(async tx => {
       const row = (await tx.execute({ sql: 'SELECT value FROM routing_backoff WHERE source=?', args: [source] })).rows[0];
       let old; try { old = backoffValue(JSON.parse(String(row?.value))); } catch { /* Discard corrupt advisory state. */ }
@@ -366,7 +381,7 @@ export class RoutingHistory {
           return { code: error.code, signature: routingFailureSignature(error), streak: 1, at: now, until: now };
         }
       }
-      const value = nextRoutingBackoff(old, error, seconds, adaptive, now, toolProbe);
+      const value = nextRoutingBackoff(old, error, seconds, adaptive, now, toolProbe, admittedAt);
       await tx.execute({ sql: 'INSERT INTO routing_backoff(source,value,at) VALUES (?,?,?) ON CONFLICT(source) DO UPDATE SET value=excluded.value,at=excluded.at', args: [source, JSON.stringify(value), Math.max(value.at, value.tool?.at ?? 0)] });
       await tx.execute('DELETE FROM routing_backoff WHERE rowid NOT IN (SELECT rowid FROM routing_backoff ORDER BY at DESC LIMIT 100)');
       return value;
