@@ -536,6 +536,17 @@ it('returns the currently configured routing tiers to the audit after a registry
   } finally { await pool.close(); }
 });
 
+it('excludes skipped request.finish events from summary request totals', async () => {
+  const value = await store(), sources = new Sources([source('good')]);
+  sources.setDiagnostics(value);
+  expect((await sources.check('missing', new AbortController().signal)).outcome).toBe('deferred');
+  value.record(event({ type: 'request.finish', kind: 'user', outcome: 'passed' }));
+  value.record(event({ type: 'request.finish', kind: 'user', outcome: 'failed' }));
+  value.record(event({ type: 'request.finish', kind: 'user', outcome: 'cancelled' }));
+  value.record(event({ type: 'request.finish', kind: 'maintenance', outcome: 'skipped' }));
+  expect((await value.summary()).requests).toEqual({ total: 3, succeeded: 1, failed: 1, cancelled: 1 });
+});
+
 it('excludes an adapter that receives a required choice but does not convey it', async () => {
   const value = await store(), provider = source('kilo');
   provider.supportsFunctionTools = true;

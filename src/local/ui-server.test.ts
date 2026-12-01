@@ -513,6 +513,80 @@ describe('UI snapshot aggregation and 3-tier remaining usage', () => {
     expect(snapDropped.routes[0]?.remaining.tier).toBe('unknown');
   });
 
+  it('excludes skipped request.finish buckets from request totals, pass rate, median latency, and failovers', async () => {
+    const now = 1795830000000;
+    const hour = Math.floor(now / 3600000) * 3600000;
+    const hist = (index: number, count: number) => Array.from({ length: 18 }, (_, i) => (i === index ? count : 0));
+    const snap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      fetcher: mockDaemonFetcher(now, {
+        metrics: {
+          version: 1,
+          streamId: '00000000-0000-4000-8000-000000000003',
+          window: { since: now - 86400000, until: now, alignedSince: hour - 86400000, alignedUntil: hour + 3600000 },
+          coverage: { startedAt: hour - 86400000, retainedFrom: hour - 86400000, deduplicationFloor: 0, droppedLateEvents: 0, overflowEvents: 0, available: true, droppedEvents: 0, persistentDroppedEvents: 0 },
+          ingestionHealth: { enabled: true, available: true, queued: 0, droppedEvents: 0 },
+          histogram: { upperBoundsMs: [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 180000, 600000, 3600000], overflowBucket: true, cumulative: false },
+          buckets: [
+            {
+              hour,
+              dimensions: { type: 'request.finish', kind: 'user', outcome: 'passed', source: 'darus' },
+              count: 10, durationCount: 10, durationSumMs: 42000, durationMaxMs: 5000,
+              durationHistogram: hist(10, 10), // <= 5000ms
+              inputTokens: 0, outputTokens: 0, reasoningTokens: 0, unknownInput: 0, unknownOutput: 0, unknownReasoning: 0
+            },
+            {
+              hour,
+              dimensions: { type: 'request.finish', kind: 'user', outcome: 'failed', source: 'darus' },
+              count: 1, durationCount: 1, durationSumMs: 9000, durationMaxMs: 9000,
+              durationHistogram: hist(11, 1), // <= 10000ms
+              inputTokens: 0, outputTokens: 0, reasoningTokens: 0, unknownInput: 0, unknownOutput: 0, unknownReasoning: 0
+            },
+            {
+              hour,
+              dimensions: { type: 'request.finish', kind: 'user', outcome: 'cancelled', source: 'darus' },
+              count: 1, durationCount: 1, durationSumMs: 2000, durationMaxMs: 2000,
+              durationHistogram: hist(9, 1), // <= 2500ms
+              inputTokens: 0, outputTokens: 0, reasoningTokens: 0, unknownInput: 0, unknownOutput: 0, unknownReasoning: 0
+            },
+            {
+              hour,
+              dimensions: { type: 'request.finish', kind: 'maintenance', outcome: 'skipped', source: 'darus' },
+              count: 20, durationCount: 20, durationSumMs: 20, durationMaxMs: 1,
+              durationHistogram: hist(0, 20), // <= 1ms; must not skew p50 latency
+              inputTokens: 0, outputTokens: 0, reasoningTokens: 0, unknownInput: 0, unknownOutput: 0, unknownReasoning: 0
+            },
+            {
+              hour,
+              dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'darus' },
+              count: 10, durationCount: 10, durationSumMs: 40000, durationMaxMs: 5000,
+              durationHistogram: hist(10, 10),
+              inputTokens: 1000, outputTokens: 200, reasoningTokens: 0, unknownInput: 0, unknownOutput: 0, unknownReasoning: 0
+            },
+            {
+              hour,
+              dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'failed', source: 'goedel' },
+              count: 5, durationCount: 5, durationSumMs: 5000, durationMaxMs: 1000,
+              durationHistogram: hist(8, 5),
+              inputTokens: 0, outputTokens: 0, reasoningTokens: 0, unknownInput: 5, unknownOutput: 5, unknownReasoning: 5
+            }
+          ],
+          limits: { retentionDays: 30, maxRows: 50000, maxSeriesPerHour: 256, maxSeenEventIds: 200000 }
+        }
+      }),
+      now: () => now
+    });
+
+    expect(snap.totals.requests).toBe(12);
+    expect(snap.totals.requestsPassed).toBe(10);
+    expect(snap.totals.requestsFailed).toBe(1);
+    expect(snap.totals.requestsCancelled).toBe(1);
+    expect(snap.totals.attempts).toBe(15);
+    expect(snap.totals.failovers).toBe(3);
+    expect(snap.totals.medianLatencyMs).toBe(5000);
+  });
+
   it('reports daemonReachable false without throwing when daemon is offline', async () => {
     const snap = await collectUiSnapshot({
       daemonPort: 8788,
