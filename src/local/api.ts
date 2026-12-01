@@ -5,16 +5,75 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { housekeeping, userText } from './harness.js';
-import { PoolExhaustedError, RequestError, SourceError, answeredBy, currentStreamReplyId, messageText, needsFunctionTools, observeRequestInput } from './source.js';
-import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, Tool, ToolCall, Sources, StreamTextObserver } from './source.js';
-import { currentDiagnosticContext, withDiagnosticContext } from './diagnostics.js';
-import type { DiagnosticContext } from './diagnostics.js';
+import { housekeeping, taskTurns, userText } from './harness.js';
+import { PoolExhaustedError, RequestError, SourceError, answeredBy, answeredModel, messageText, needsFunctionTools, observeRequestInput } from './source-contract.js';
+import { currentStreamReplyId } from './attempt-context.js';
+import type { Sources } from './source.js';
+import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, Tool, ToolCall } from './source-contract.js';
+import type { StreamTextObserver } from './attempt-context.js';
+import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticContext } from './diagnostic-types.js';
 import { OBSERVATION_PATH, observationLimit, observeDaemon } from './observe.js';
 import type { ObservationRuntime } from './observe.js';
+import { rememberImageLabel } from './image-input.js';
 type Obj = Record<string, unknown>;
 const object = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
 const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
+const SESSION_ID_MAX = 256;
+const SESSION_ID_CONTROL = /[\u0000-\u001f\u007f]/;
+const SESSION_HEADERS = [
+  'x-grunt-session-id',
+  'x-claude-code-session-id',
+  'x-opencode-session-id',
+  'x-opencode-session',
+  'x-session-id',
+  'session-id',
+  'session_id',
+  'x-session-affinity',
+  'thread-id'
+] as const;
+function cleanSessionId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > SESSION_ID_MAX || SESSION_ID_CONTROL.test(trimmed)) return undefined;
+  return trimmed;
+}
+function claudeMetadataSessionId(userId: unknown): string | undefined {
+  if (typeof userId !== 'string') return undefined;
+  const trimmed = userId.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('{')) {
+    try { return cleanSessionId(object(JSON.parse(trimmed)).session_id); }
+    catch { return undefined; }
+  }
+  const match = /_session_([^\s]+)$/.exec(trimmed);
+  return match ? cleanSessionId(match[1]) : undefined;
+}
+function conversationSessionId(value: unknown): string | undefined {
+  if (typeof value === 'string') return cleanSessionId(value);
+  return cleanSessionId(object(value).id);
+}
+function bodySessionId(body: Obj): string | undefined {
+  const metadata = object(body.metadata);
+  const clientMetadata = object(body.client_metadata);
+  return cleanSessionId(body.session_id)
+    ?? cleanSessionId(body.prompt_cache_key)
+    ?? conversationSessionId(body.conversation)
+    ?? cleanSessionId(metadata.session_id)
+    ?? claudeMetadataSessionId(metadata.user_id)
+    ?? cleanSessionId(clientMetadata.session_id)
+    ?? cleanSessionId(body.previous_response_id);
+}
+function headerSessionId(c: Context): string | undefined {
+  for (const name of SESSION_HEADERS) {
+    const value = cleanSessionId(c.req.header(name));
+    if (value) return value;
+  }
+  return undefined;
+}
+function scratchCwd(seed: string): string {
+  return join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'grunt/scratch', createHash('sha256').update(seed).digest('hex').slice(0, 24));
+}
 // A saved conversation can hold a call whose arguments were never a JSON object: a reply cut off by its
 // output limit and stored by the client, or an empty or non-object value. The client already ran or
 // rejected that call, so only the unusable arguments are replaced, by "{}"; id, name and result stay.
@@ -32,10 +91,7 @@ function historicalCalls(calls: unknown): ToolCall[] | undefined {
     return fn && typeof fn === 'object' && !Array.isArray(fn) ? { ...call, function: { ...fn, arguments: historicalArguments((fn as Obj).arguments) } } : call;
   });
 }
-// Image blocks of the three wire formats. A conversation that holds an image is preserved as structured
-// OpenAI-style content parts when an image-capable route can serve it. When no source on the route accepts
-// images, each image block is replaced by a short, deterministic note instead of failing the conversation:
-// the same bytes always give the same note, and the note never carries data, a URL or a path.
+// Normalize images from all three wire formats into OpenAI-style content parts.
 const IMAGE_BLOCKS = new Set(['image', 'input_image', 'image_url']);
 const IMAGE_DATA_URL = /^data:image\/[a-z0-9.+-]{1,40}(?:;[^,;]*)*;base64,[A-Za-z0-9+/=\s]+$/i;
 const IMAGE_MEDIA_TYPE = /^image\/[a-z0-9.+-]{1,40}$/i;
@@ -128,7 +184,12 @@ function decodeContent(v: unknown): MessageContent {
       if (value) parts.push({ type: 'text', text: value });
     } else if (isImage(p)) {
       const part = imagePart(p);
-      if (part) { parts.push(part); hasValidImage = true; }
+      if (part) {
+        const ref = object(p.image_url), source = object(p.source);
+        rememberImageLabel(part, p.alt, p.filename, ref.alt, ref.filename, source.alt, source.filename);
+        parts.push(part);
+        hasValidImage = true;
+      }
     } else if (p.type === 'tool_result') {
       const nested = decodeContent(p.content);
       if (typeof nested === 'string') { if (nested) parts.push({ type: 'text', text: nested }); }
@@ -215,8 +276,9 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
   const namedCwd = typeof body.cwd === 'string' ? body.cwd : (inferred?.[1] ?? inferred?.[2])?.trim();
   const rawTurns = api === 'responses' ? (typeof original.input === 'string' ? [{ role: 'user', content: original.input }] : array(original.input)) : array(original.messages);
   const userMessages = rawTurns.map(object).filter(m => (m.role === 'user' || (api === 'responses' && !m.role && !m.type))).map(m => typeof m.content === 'string' ? userText(m.content) : array(m.content).map(object).filter(b => b.type === 'text' || b.type === 'input_text').map(b => userText(String(b.text ?? ''))).filter(t => t.length > 0).join('\n')).filter(t => t.length > 0);
+  const sessionId = bodySessionId(original);
   const cwdSource = namedCwd !== undefined ? 'request' : fallback !== undefined ? 'fallback' : 'scratch';
-  const cwd = namedCwd ?? fallback ?? join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'grunt/scratch', createHash('sha256').update(userMessages[0] ?? '').digest('hex').slice(0, 24));
+  const cwd = namedCwd ?? fallback ?? scratchCwd(sessionId ? `session:${sessionId}` : (userMessages[0] ?? ''));
   if (!isAbsolute(cwd)) throw new Error('Working directory must be an absolute path');
   const tokens = body.max_tokens ?? body.max_output_tokens ?? body.max_completion_tokens;
   const imageInput = !options.omitImages && messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'));
@@ -228,7 +290,7 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
     : api === 'messages' && choice.type === 'tool' ? choice.name : undefined;
   const namedFunction = typeof selectedName === 'string' && tools.some(tool => tool.type === 'function' && object(tool.function).name === selectedName);
   const expectedFunctionCall = namedFunction ? { name: selectedName } : anyFunction ? {} : undefined;
-  return { model, messages, userMessages, tools, cwd, cwdSource, ...(expectedFunctionCall ? { expectedFunctionCall } : {}), ...(responseNamespaces.size ? { responseNamespaces } : {}), stream: body.stream === true, ...(imageInput ? { imageInput: true } : {}), ...(typeof tokens === 'number' ? { maxTokens: tokens } : {}) };
+  return { model, messages, userMessages, tools, cwd, cwdSource, ...(sessionId ? { sessionId } : {}), ...(expectedFunctionCall ? { expectedFunctionCall } : {}), ...(responseNamespaces.size ? { responseNamespaces } : {}), stream: body.stream === true, ...(imageInput ? { imageInput: true } : {}), ...(typeof tokens === 'number' ? { maxTokens: tokens } : {}) };
 }
 function toolInput(arguments_: string): unknown {
   try { return JSON.parse(arguments_ || '{}'); } catch { return arguments_; }
@@ -317,6 +379,21 @@ const callerAgents = [['claude-code', /\bclaude-cli\b|\bclaude-code\b/i], ['code
 export function createLocalApp(sources: Sources, options: { cwd?: string; port?: number; log?: (cwd: string) => void; observation?: () => ObservationRuntime } = {}) {
   const app = new Hono<{ Variables: { streamFinished?: Promise<boolean> } }>();
   const startedAt = Date.now();
+  // Maps Responses API response IDs (resp_...) back to their root session, conversation anchor,
+  // and scratch directory so multi-turn previous_response_id chains stay pinned under daemon defaults.
+  const responseSessions = new Map<string, { sessionId?: string; conversationAnchor?: string; scratchCwd?: string }>();
+  const rememberResponseSession = (respId: string, request: ModelRequest & { cwdSource?: 'request' | 'fallback' | 'scratch' }) => {
+    const anchor = request.conversationAnchor ?? taskTurns(request)[0];
+    responseSessions.set(respId, {
+      ...(request.sessionId ? { sessionId: request.sessionId } : {}),
+      ...(anchor !== undefined ? { conversationAnchor: anchor } : {}),
+      ...(request.cwdSource === 'scratch' ? { scratchCwd: request.cwd } : {})
+    });
+    if (responseSessions.size > 1024) {
+      const oldest = responseSessions.keys().next().value;
+      if (oldest !== undefined) responseSessions.delete(oldest);
+    }
+  };
   app.use('*', async (c, next) => {
     const port = options.port ?? 8788;
     const host = c.req.header('host') ?? new URL(c.req.url).host;
@@ -340,10 +417,10 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       } catch (error) { status = 500; throw error; }
       finally {
         const finish = (cancelled: boolean) => {
-          const httpStatus = status ?? c.res.status, source = c.res.headers.get('X-Grunt-Source');
+          const httpStatus = status ?? c.res.status, source = c.res.headers.get('X-Grunt-Source'), model = c.res.headers.get('X-Grunt-Model');
           store?.record({ version: 1, id: randomUUID(), at: Date.now(), requestId, kind: context.kind, type: 'request.finish', httpStatus,
             durationMs: Math.max(0, performance.now() - startedMono), outcome: (cancelled || c.req.raw.signal.aborted) ? 'cancelled' : httpStatus >= 400 || context.errorCode ? 'failed' : 'passed',
-            ...(source ? { source } : {}), ...(context.local ? { reason: 'local' } : {}), ...(context.errorCode ? { errorCode: context.errorCode } : {}),
+            ...(source ? { source } : {}), ...(model ? { model } : {}), ...(context.local ? { reason: 'local' } : {}), ...(context.errorCode ? { errorCode: context.errorCode } : {}),
             ...(context.responseBytes === undefined ? {} : { responseBytes: context.responseBytes }),
             ...(context.incomplete ? { failureReason: 'length' } : {}) });
         };
@@ -406,11 +483,13 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
     app.post(`/v1/${path}`, async c => {
       let request: ReturnType<typeof decode>;
       let includeUsage = false;
+      let previousResponseId: string | undefined;
       try {
         const body = object(await c.req.json());
+        previousResponseId = api === 'responses' ? cleanSessionId(body.previous_response_id) : undefined;
         request = decode(body, api, options.cwd);
-        // Same conversation as text when no source could take the image, or when an image block carried no forwardable data/URL.
-        if (request.imageInput && !sources.acceptsImages(request) || !request.imageInput && bodyHasImage(body, api)) {
+        // Keep the text note for image references that carry no forwardable data or URL.
+        if (!request.imageInput && bodyHasImage(body, api)) {
           request = decode(body, api, options.cwd, { omitImages: true });
         }
         includeUsage = api === 'chat' && object(body.stream_options).include_usage === true;
@@ -418,13 +497,35 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       catch (e) { return c.json({ ...(api === 'messages' ? { type: 'error' } : {}), error: { type: 'invalid_request_error', message: e instanceof Error ? e.message : 'Invalid request' } }, 400); }
       observeRequestInput(request);
       if (c.req.header('x-grunt-context') === 'public') request.publicContext = true;
-      const local = housekeeping(request);
+      if (c.req.header('x-grunt-require-image') === '1') request.requireImage = true;
+      const fromHeader = headerSessionId(c);
+      if (fromHeader) {
+        request.sessionId = fromHeader;
+        if (request.cwdSource === 'scratch') request.cwd = scratchCwd(`session:${fromHeader}`);
+      } else if (previousResponseId && request.sessionId === previousResponseId) {
+        const linked = responseSessions.get(previousResponseId);
+        if (linked) {
+          if (linked.sessionId) request.sessionId = linked.sessionId;
+          else {
+            delete request.sessionId;
+            request.conversationAnchor = linked.conversationAnchor ?? '';
+          }
+          if (request.cwdSource === 'scratch' && linked.scratchCwd) request.cwd = linked.scratchCwd;
+        }
+      }
+      const local = request.requireImage ? undefined : housekeeping(request);
       if (local !== undefined) { const context = currentDiagnosticContext(); if (context) context.local = true; }
       options.log?.(`${request.cwd}; cwd=${request.cwdSource}; classification=${local === undefined ? 'user' : 'housekeeping'}`);
       const complete = (signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> => local === undefined ? sources.complete(request, signal, onStreamText) : Promise.resolve({ text: local });
       const controller = new AbortController();
       const signal = AbortSignal.any([c.req.raw.signal, controller.signal]);
       const context = currentDiagnosticContext();
+      const replyHeaders = (source?: string, model?: string) => {
+        if (source) c.header('X-Grunt-Source', source);
+        if (model) c.header('X-Grunt-Model', model);
+        c.header('X-Grunt-Pool-State', sources.poolState());
+        if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
+      };
       const sendStream = (write: Parameters<typeof streamSSE>[1]) => {
         let finish!: (cancelled: boolean) => void;
         c.set('streamFinished', new Promise<boolean>(resolve => { finish = resolve; }));
@@ -461,6 +562,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           const queue: string[] = [];
           let wake: (() => void) | undefined;
           let startedSource: string | undefined;
+          let startedModel: string | undefined;
           let streamStarted = false;
           let done = false;
           let completionResult: Completion | undefined;
@@ -483,6 +585,8 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             if (!streamStarted) {
               streamStarted = true;
               startedSource = sourceId;
+              const attemptModel = currentDiagnosticContext()?.attemptModel;
+              startedModel = attemptModel?.served ?? attemptModel?.dispatched;
               resolveReady();
             } else notify();
             return true;
@@ -497,18 +601,14 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             signal.throwIfAborted();
             const completion = completionResult!;
             if (context) context.responseBytes = Buffer.byteLength(completion.text);
-            const source = answeredBy.get(completion);
-            if (source) c.header('X-Grunt-Source', source);
-            c.header('X-Grunt-Pool-State', sources.poolState());
-            if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
+            replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
             const result = encode(completion, request.model, api, request.responseNamespaces);
+            if (api === 'responses' && typeof result.id === 'string') rememberResponseSession(result.id, request);
             return sendStream(async stream => {
               for (const event of events(result, api, { includeUsage })) await stream.writeSSE(event);
             });
           }
-          if (startedSource) c.header('X-Grunt-Source', startedSource);
-          c.header('X-Grunt-Pool-State', sources.poolState());
-          if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
+          replyHeaders(startedSource, startedModel);
           return sendStream(async stream => {
             stream.onAbort(notify);
             const nextDelta = async (): Promise<string | undefined> => {
@@ -573,6 +673,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             } else {
               let seq = 0;
               const respId = `resp_${id}`, msgId = `msg_${id}`;
+              rememberResponseSession(respId, request);
               const push = (event: string, data: Obj) => stream.writeSSE({ event, data: JSON.stringify({ ...data, sequence_number: seq++ }) });
               const inProgress = { id: respId, object: 'response', created_at: created, status: 'in_progress', error: null, incomplete_details: null, model: request.model, output: [], usage: null, parallel_tool_calls: true, tools: [], tool_choice: 'auto' };
               await push('response.created', { type: 'response.created', response: inProgress });
@@ -616,11 +717,9 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         const completion = await complete(signal);
         signal.throwIfAborted();
         if (context) context.responseBytes = Buffer.byteLength(completion.text);
-        const source = answeredBy.get(completion);
-        if (source) c.header('X-Grunt-Source', source);
-        c.header('X-Grunt-Pool-State', sources.poolState());
-        if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
+        replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
         const result = encode(completion, request.model, api, request.responseNamespaces);
+        if (api === 'responses' && typeof result.id === 'string') rememberResponseSession(result.id, request);
         if (request.stream) return sendStream(async stream => {
           for (const event of events(result, api, { includeUsage })) await stream.writeSSE(event);
         });

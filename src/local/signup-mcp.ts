@@ -21,7 +21,6 @@ import type {
   SignupSession,
   createSignupSession as createSignupSessionFn,
   ensureSignupSession as ensureSignupSessionFn,
-  readSignupSession as readSignupSessionFn,
   runSignup as runSignupFn
 } from '@trusty-squire/mcp/signup';
 import { configRoot } from '../brand.js';
@@ -53,11 +52,18 @@ export type {
   SignupSession
 };
 
-export const GRUNT_BROWSER_PROFILE_DIR = 'browser-profile';
 export const GRUNT_SIGNUP_SESSION_FILE = 'signup-session.json';
-export const EMBEDDED_DRIVE_GOAL_LIMIT = 4000;
 
 type SignupSdk = typeof SignupSdkModule;
+
+export const SQUIRE_KIT_TOO_OLD = 'This Trusty Squire release runs signups in a separate browser profile; update Trusty Squire, then rerun usegrunt setup';
+
+// Grunt owns no browser profile. A kit that still exports its profile-isolation
+// check launches Chrome on an app-owned profile instead of the machine's broker.
+function brokerKit(sdk: SignupSdk): SignupSdk {
+  if ('assertIsolatedProfileDir' in sdk) throw new Error(SQUIRE_KIT_TOO_OLD);
+  return sdk;
+}
 
 const cachedSignupSdks = new Map<string, Promise<SignupSdk>>();
 
@@ -94,7 +100,7 @@ export async function loadEmbeddedSignupSdk(
     : pathToFileURL(resolved.signupEntry).href;
 
   try {
-    return await importSignupModule(specifier);
+    return brokerKit(await importSignupModule(specifier));
   } catch (error) {
     if (resolved.source === 'managed') {
       const fallback = await resolveFallbackSquirePackage(directory, options);
@@ -103,28 +109,21 @@ export async function loadEmbeddedSignupSdk(
           fallback.source === 'packaged' && !bundled && options?.packagedDir === undefined
             ? '@trusty-squire/mcp/signup'
             : pathToFileURL(fallback.signupEntry).href;
-        return await importSignupModule(fallbackSpecifier);
+        return brokerKit(await importSignupModule(fallbackSpecifier));
       }
     }
     throw error;
   }
 }
 
-const SIGNUP_CONFIG_ERROR_NAMES = new Set([
-  'SignupConfigError',
-  'SignupProfileIsolationError',
-  'SignupSessionIsolationError'
-]);
-
 export function isSignupConfigError(error: unknown): boolean {
-  return error instanceof Error && SIGNUP_CONFIG_ERROR_NAMES.has(error.name);
+  return error instanceof Error && error.name === 'SignupConfigError';
 }
 
 export interface EmbeddedSignupRuntime {
   ensureSession?: typeof ensureSignupSessionFn;
   createSignupSession?: typeof createSignupSessionFn;
   runSignup?: typeof runSignupFn;
-  readSession?: typeof readSignupSessionFn;
   connectRuntime?: SignupConnectRuntime;
   signupRuntime?: SignupRunRuntime;
 }
@@ -150,7 +149,6 @@ export interface EmbeddedDriveOutcome {
 
 export interface ManagedEmbeddedSignupSession {
   readonly provider: string;
-  readonly profileDir: string;
   readonly sessionId: string | null;
   readonly currentUrl: string | null;
   readonly closed: boolean;
@@ -187,22 +185,10 @@ export function vaultProviderForService(service: string): VaultProvider | undefi
 }
 
 /**
- * Resolves Grunt-owned isolated paths under `configDir()` for the Chrome
- * profile and embedded signup session file. Refuses any path that aliases
- * Trusty Squire's personal profile or personal session store.
- */
-export async function gruntSignupPaths(directory = configRoot()): Promise<{ profileDir: string; sessionPath: string }> {
-  const sdk = await loadEmbeddedSignupSdk(directory, { autoUpdate: false });
-  return {
-    profileDir: sdk.assertIsolatedProfileDir(join(directory, GRUNT_BROWSER_PROFILE_DIR)),
-    sessionPath: sdk.assertIsolatedSessionPath(join(directory, GRUNT_SIGNUP_SESSION_FILE))
-  };
-}
-
-/**
- * Ensures Grunt's isolated embedded signup session and Google profile exist
- * directly in-process via `@trusty-squire/mcp/signup`, never starting or
- * touching Trusty Squire's personal Chrome profile, session store, or broker.
+ * Ensures a Squire account session for signups through
+ * `@trusty-squire/mcp/signup`. The kit reuses Grunt's saved session or the
+ * account the machine's broker profile serves, and starts the broker's Google
+ * sign-in only when neither is live. Grunt owns no browser profile.
  */
 export async function ensureEmbeddedSignupSession(
   options: {
@@ -213,23 +199,17 @@ export async function ensureEmbeddedSignupSession(
     onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
   } = {},
   runtime: EmbeddedSignupRuntime = {}
-): Promise<{ state: 'existing' | 'installed'; session: SignupSession; profileDir: string; sessionPath: string }> {
+): Promise<{ state: 'existing' | 'installed'; session: SignupSession; sessionPath: string }> {
   options.signal?.throwIfAborted();
   const directory = options.directory ?? configRoot();
   const sdk = await loadEmbeddedSignupSdk(directory, options.signal ? { signal: options.signal } : undefined);
-  const profileDir = sdk.assertIsolatedProfileDir(join(directory, GRUNT_BROWSER_PROFILE_DIR));
-  const sessionPath = sdk.assertIsolatedSessionPath(join(directory, GRUNT_SIGNUP_SESSION_FILE));
+  const sessionPath = join(directory, GRUNT_SIGNUP_SESSION_FILE);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   options.signal?.throwIfAborted();
 
+  // Without a person, an existing session (Grunt's or the profile's account)
+  // is reused and a new sign-in stops before it starts.
   const nonInteractive = options.noHuman === true || options.background === true;
-  if (nonInteractive) {
-    const existing = await (runtime.readSession ?? sdk.readSignupSession)(sessionPath);
-    if (!sdk.isCompleteSignupSession(existing)) {
-      throw new Error('Squire login needs human verification; stopped before onboarding');
-    }
-  }
-
   const blockInteractiveLogin = async (): Promise<never> => {
     throw new Error('Squire login needs human verification; stopped before onboarding');
   };
@@ -245,9 +225,12 @@ export async function ensureEmbeddedSignupSession(
   const ensure = runtime.ensureSession ?? sdk.ensureSignupSession;
   const result = await ensure(
     {
-      profileDir,
       sessionPath,
       agentIdentity: 'grunt',
+      // Inbox OTP reading is on by default for every new Grunt sign-in. Without
+      // this the SDK takes Squire's confirm-page preference, which posts an
+      // explicit false unless the user opens its advanced settings and ticks it.
+      consentOperatorInboxOtp: true,
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.onSignInOpen ? { onSignInOpen: options.onSignInOpen } : {})
     },
@@ -259,7 +242,6 @@ export async function ensureEmbeddedSignupSession(
     return {
       state: result.status === 'already_connected' ? 'existing' : 'installed',
       session: result.session,
-      profileDir,
       sessionPath
     };
   }
@@ -279,6 +261,7 @@ export async function persistCapturedCredential(input: {
   directory?: string;
   registry?: Registry;
   fallbackUrl?: string;
+  stageInMemory?: boolean;
   storeInMemory?: (grant: InMemoryCapturedGrant) => void;
 }): Promise<PersistedCaptureSummary | undefined> {
   if (input.credential.kind !== 'api_key') return undefined;
@@ -293,6 +276,11 @@ export async function persistCapturedCredential(input: {
 
   if (vaultProvider) {
     const origin = validateDirectOrigin(vaultProvider, defaultProviderOrigin(vaultProvider));
+    if (input.stageInMemory) {
+      if (!input.storeInMemory) throw new Error('Free account key capture requires an in-process signup');
+      input.storeInMemory({ provider: vaultProvider, base_url: origin, token: secret, label: 'grunt', allowed_hosts: [new URL(origin).hostname] });
+      return { provider: vaultProvider, origin, storedInVault: false };
+    }
     await writeVaultEntry(vaultProvider, { api_key: secret, origin, source: 'squire' }, directory);
     return { provider: vaultProvider, origin, storedInVault: true };
   }
@@ -344,26 +332,26 @@ export async function persistCapturedCredential(input: {
   return { provider: input.provider, origin: parsed.origin, storedInVault: false };
 }
 
-// Chrome enforces exclusive custody per user-data-dir. Hold an exclusive lease
-// per Grunt profile directory for the full lifetime of each live embedded
-// signup session so concurrent provider setups never collide on ProfileBusyError
-// while multi-turn resumes keep the same browser tab and open dialog alive.
-interface ProfileLeaseState {
+// Every signup drives in the machine's one Squire broker. Grunt runs one live
+// signup session at a time in this process, held for the session's lifetime so
+// multi-turn resumes keep their tab while the next signup waits.
+const SIGNUP_TURN = 'broker';
+interface SignupTurnState {
   held: boolean;
   waiters: { grant(): void }[];
 }
 
-const profileLeases = new Map<string, ProfileLeaseState>();
+const signupTurns = new Map<string, SignupTurnState>();
 
-function acquireProfileLease(profileDir: string, signal?: AbortSignal): Promise<() => void> {
+function acquireSignupTurn(key: string, signal?: AbortSignal): Promise<() => void> {
   signal?.throwIfAborted();
-  let state = profileLeases.get(profileDir);
+  let state = signupTurns.get(key);
   if (!state) {
     state = { held: false, waiters: [] };
-    profileLeases.set(profileDir, state);
+    signupTurns.set(key, state);
   }
 
-  const createRelease = (leaseState: ProfileLeaseState) => {
+  const createRelease = (leaseState: SignupTurnState) => {
     let released = false;
     return () => {
       if (released) return;
@@ -373,8 +361,8 @@ function acquireProfileLease(profileDir: string, signal?: AbortSignal): Promise<
         next.grant();
       } else {
         leaseState.held = false;
-        if (profileLeases.get(profileDir) === leaseState) {
-          profileLeases.delete(profileDir);
+        if (signupTurns.get(key) === leaseState) {
+          signupTurns.delete(key);
         }
       }
     };
@@ -396,8 +384,8 @@ function acquireProfileLease(profileDir: string, signal?: AbortSignal): Promise<
     const onAbort = () => {
       const index = leaseState.waiters.indexOf(waiter);
       if (index !== -1) leaseState.waiters.splice(index, 1);
-      if (!leaseState.held && leaseState.waiters.length === 0 && profileLeases.get(profileDir) === leaseState) {
-        profileLeases.delete(profileDir);
+      if (!leaseState.held && leaseState.waiters.length === 0 && signupTurns.get(key) === leaseState) {
+        signupTurns.delete(key);
       }
       reject(signal?.reason ?? new Error('Provider signup cancelled'));
     };
@@ -463,6 +451,7 @@ export async function openEmbeddedSignupSession(
     session?: SignupSession;
     registry?: Registry;
     signal?: AbortSignal;
+    stageInMemory?: boolean;
     storeInMemory?: (grant: InMemoryCapturedGrant) => void;
     onCaptured?: (summary: PersistedCaptureSummary) => void;
     onProgress?: (message: string, data?: Record<string, unknown>) => Promise<void> | void;
@@ -473,9 +462,8 @@ export async function openEmbeddedSignupSession(
   options.signal?.throwIfAborted();
   const directory = options.directory ?? configRoot();
   const sdk = await loadEmbeddedSignupSdk(directory, options.signal ? { signal: options.signal } : undefined);
-  const profileDir = sdk.assertIsolatedProfileDir(join(directory, GRUNT_BROWSER_PROFILE_DIR));
-  const sessionPath = sdk.assertIsolatedSessionPath(join(directory, GRUNT_SIGNUP_SESSION_FILE));
-  const releaseLease = await acquireProfileLease(profileDir, options.signal);
+  const sessionPath = join(directory, GRUNT_SIGNUP_SESSION_FILE);
+  const releaseLease = await acquireSignupTurn(SIGNUP_TURN, options.signal);
   const capturedSecrets = new Set<string>();
 
   let signupSession: EmbeddedSignupSession;
@@ -487,9 +475,7 @@ export async function openEmbeddedSignupSession(
         ...(options.url ? { url: options.url } : {}),
         service: options.provider,
         ...(options.facts && Object.keys(options.facts).length ? { facts: options.facts } : {}),
-        profileDir,
         ...(options.session ? { session: options.session } : { sessionPath }),
-        agentIdentity: 'grunt',
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.onProgress ? { onProgress: options.onProgress } : {}),
         onCredentialCaptured: async credential => {
@@ -504,6 +490,7 @@ export async function openEmbeddedSignupSession(
             directory,
             ...(options.registry ? { registry: options.registry } : {}),
             ...(options.url ? { fallbackUrl: options.url } : {}),
+            ...(options.stageInMemory ? { stageInMemory: true } : {}),
             ...(options.storeInMemory ? { storeInMemory: options.storeInMemory } : {})
           });
           if (summary) options.onCaptured?.(summary);
@@ -557,7 +544,6 @@ export async function openEmbeddedSignupSession(
 
   return {
     provider: options.provider,
-    profileDir,
     get sessionId() { return signupSession.sessionId; },
     get currentUrl() { return signupSession.currentUrl; },
     get closed() { return closed || signupSession.closed; },
@@ -616,9 +602,8 @@ export async function runEmbeddedSignup(
     options.signal?.throwIfAborted();
     const directory = options.directory ?? configRoot();
     const sdk = await loadEmbeddedSignupSdk(directory, options.signal ? { signal: options.signal } : undefined);
-    const profileDir = sdk.assertIsolatedProfileDir(join(directory, GRUNT_BROWSER_PROFILE_DIR));
-    const sessionPath = sdk.assertIsolatedSessionPath(join(directory, GRUNT_SIGNUP_SESSION_FILE));
-    const releaseLease = await acquireProfileLease(profileDir, options.signal);
+    const sessionPath = join(directory, GRUNT_SIGNUP_SESSION_FILE);
+    const releaseLease = await acquireSignupTurn(SIGNUP_TURN, options.signal);
     const capturedSecrets = new Set<string>();
     try {
       options.signal?.throwIfAborted();
@@ -628,9 +613,7 @@ export async function runEmbeddedSignup(
           goal: options.goal,
           service: options.provider,
           ...(options.facts && Object.keys(options.facts).length ? { facts: options.facts } : {}),
-          profileDir,
           ...(options.session ? { session: options.session } : { sessionPath }),
-          agentIdentity: 'grunt',
           ...(options.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {}),
           ...(options.maxSeconds !== undefined ? { maxSeconds: options.maxSeconds } : {}),
           ...(options.signal ? { signal: options.signal } : {}),

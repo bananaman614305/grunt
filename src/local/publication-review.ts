@@ -1,4 +1,21 @@
-import type { PublicationRecord, PublicationReview } from './publication.js';
+/** Review evidence recorded by the builder over the channel (the host runs no reviewer). Records written before that
+ * carry extra reviewer fields; only `verdict` is read from them. */
+export interface PublicationReview {
+  source: 'builder';
+  verdict: 'approve' | 'changes_requested';
+  head: string;
+  gitTree: string;
+  treeDigest: string;
+  artifactDigest: string;
+  summary: string;
+  recordedAt: number;
+}
+export interface ReviewCandidateSnapshot {
+  head: string;
+  gitTree: string;
+  treeDigest: string;
+  artifactDigest: string;
+}
 
 const sha = /^[a-f0-9]{40}$/;
 /** Largest summary the host retains. The builder chooses its text; the host keeps nothing else from the review. */
@@ -19,7 +36,7 @@ export function parseReviewRecord(value: unknown): ReviewRecordInput {
 }
 
 /** Binds a recorded verdict to the release candidate; throws unless it names the exact verified commit and tree. */
-export function bindReview(release: PublicationRecord, input: ReviewRecordInput, recordedAt: number): PublicationReview {
+export function bindReview(release: { snapshot: ReviewCandidateSnapshot }, input: ReviewRecordInput, recordedAt: number): PublicationReview {
   const snapshot = release.snapshot;
   if (input.head !== snapshot.head || input.gitTree !== snapshot.gitTree) throw new Error('Review does not name the exact release candidate commit and tree.');
   return { source: 'builder', verdict: input.verdict, head: snapshot.head, gitTree: snapshot.gitTree, treeDigest: snapshot.treeDigest,

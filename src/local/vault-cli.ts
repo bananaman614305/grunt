@@ -5,6 +5,7 @@ import {
   PROVIDER_DIRECT_ORIGINS,
   defaultProviderOrigin,
   deleteVaultEntry,
+  isApiKeyFieldName,
   isVaultProvider,
   listVaultEntries,
   validateDirectOrigin,
@@ -138,13 +139,7 @@ export async function vaultCommand(args: string[], io: VaultCommandIO = {}): Pro
       const match = credentials.find(item =>
         item.service?.trim().toLowerCase() === provider.toLowerCase()
         && item.auth_strategy !== 'username_password'
-        && item.field_names.some(field => {
-          const normalized = field.toLowerCase().replace(/[^a-z0-9]/g, '');
-          const stripped = normalized.startsWith(provider.replace(/[^a-z0-9]/g, ''))
-            ? normalized.slice(provider.replace(/[^a-z0-9]/g, '').length)
-            : normalized;
-          return ['apikey', 'key', 'token', 'value', 'secret', 'apitoken', 'accesstoken'].includes(stripped);
-        })
+        && item.field_names.some(field => isApiKeyFieldName(field, provider))
       );
       if (!match) throw new Error(`No saved Trusty Squire API key credential found for ${provider}`);
       const exported = await squire.materializeDirectVaultGrant(provider, match.reference, {

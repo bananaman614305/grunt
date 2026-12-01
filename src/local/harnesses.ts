@@ -8,7 +8,7 @@ import { applyEdits, modify, parse } from 'jsonc-parser';
 import { signupMcp } from './signup-mcp.js';
 import type { SignupAgent } from './signup-mcp.js';
 import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
-import { SourceError } from './source.js';
+import { SourceError } from './source-contract.js';
 
 // Writes a whole config file only when its text changes, after copying the old
 // file aside. Repeated setup runs therefore leave files and backups untouched.
@@ -42,12 +42,634 @@ async function readJson(path: string, what: string) {
   }
 }
 
-export const PI_WORKING_CONTEXT_TOKENS = 65536;
+export const PI_WORKING_CONTEXT_TOKENS = 128000;
+const PI_MIN_WORKING_CONTEXT_TOKENS = 65536;
 // The native output limit of Zro's DeepSeek model. Pi uses 16384 if omitted.
 const PI_MAX_OUTPUT_TOKENS = 65536;
-const PI_MODEL_INPUT = ['text', 'image'] as const;
+const PI_MODEL_INPUT = ['text'] as const;
+export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openrouter' } as const;
+export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
+export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning and registers Grunt tools (look, web_search, web_fetch).
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { isIP } from 'node:net';
+import { resolve } from 'node:path';
+
+const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
+const OPEN_READ_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK || 0);
+const NO_VISION_MESSAGE = 'no vision model available right now';
+const WEB_SEARCH_UNAVAILABLE = 'web search unavailable right now';
+const WEB_FETCH_UNAVAILABLE = 'web fetch unavailable right now';
+const EXA_MCP_URL = 'https://mcp.exa.ai/mcp';
+const FIRECRAWL_MCP_URL = 'https://mcp.firecrawl.dev/v2/mcp';
+const WEB_TIMEOUT_MS = 12000;
+const MAX_MCP_RESPONSE_BYTES = 512 * 1024;
+const MAX_SNIPPET_CHARS = 400;
+const DEFAULT_SEARCH_RESULTS = 5;
+const DEFAULT_FETCH_CHARS = 6000;
+const GRUNT_TOOLS = ['look', 'web_search', 'web_fetch'];
+
+function textResult(text) {
+  return { content: [{ type: 'text', text }] };
+}
+
+function clampInt(value, fallback, min, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+
+function normalizeSnippet(text, maxChars = MAX_SNIPPET_CHARS) {
+  if (typeof text !== 'string') return '';
+  const cleaned = text.replace(/\\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxChars) return cleaned;
+  return cleaned.slice(0, maxChars - 3).trimEnd() + '...';
+}
+
+function truncatePageText(text, maxChars) {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const suffix = '\\n...[truncated]';
+  return trimmed.slice(0, Math.max(0, maxChars - suffix.length)).trimEnd() + suffix;
+}
+
+function isPrivateIpv4(a, b, c) {
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  return false;
+}
+
+function expandIpv6(host) {
+  let addr = host.toLowerCase();
+  if (addr.includes('%')) return null;
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const parts = addr.slice(lastColon + 1).split('.').map(Number);
+    if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = ((parts[0] << 8) | parts[1]).toString(16);
+    const lo = ((parts[2] << 8) | parts[3]).toString(16);
+    addr = addr.slice(0, lastColon + 1) + hi + ':' + lo;
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const groups = [...left, ...Array(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const nums = groups.map(g => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : -1));
+  return nums.some(n => n < 0) ? null : nums;
+}
+
+function isPrivateIpv6(host) {
+  const g = expandIpv6(host);
+  if (!g) return true;
+  const allZeroFirst5 = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+  const allZeroFirst6 = allZeroFirst5 && g[5] === 0;
+  if (allZeroFirst6 || (allZeroFirst5 && g[5] === 0xffff)) return true;
+  if ((g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[0] === 0x2002) return true;
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+  if ((g[0] & 0xfe00) === 0xfc00) return true;
+  if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
+  if ((g[0] & 0xff00) === 0xff00) return true;
+  return false;
+}
+
+function parsePublicHttpUrl(rawUrl) {
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.username || url.password) return null;
+  const rawHost = url.hostname.startsWith('[') && url.hostname.endsWith(']')
+    ? url.hostname.slice(1, -1)
+    : url.hostname.replace(/\\.+$/, '');
+  const ipKind = isIP(rawHost);
+  if (ipKind === 4) {
+    const [a, b, c] = rawHost.split('.').map(Number);
+    if (isPrivateIpv4(a, b, c)) return null;
+    return url;
+  }
+  if (ipKind === 6) {
+    if (isPrivateIpv6(rawHost)) return null;
+    return url;
+  }
+  const host = rawHost.toLowerCase();
+  if (!host || !host.includes('.')) return null;
+  if (host === 'localhost' || host.endsWith('.localhost')
+    || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.home.arpa')) {
+    return null;
+  }
+  return url;
+}
+
+async function readBoundedResponseText(response, maxBytes, signal) {
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+      return Buffer.concat(chunks, total).toString('utf8');
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  const text = await response.text();
+  return Buffer.byteLength(text, 'utf8') > maxBytes ? null : text;
+}
+
+function parseMcpPayload(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+  }
+  const blocks = trimmed.replace(/\\r\\n/g, '\\n').split(/\\n\\n+/);
+  let selected = null;
+  for (const block of blocks) {
+    const dataLines = [];
+    for (const line of block.split('\\n')) {
+      if (line.startsWith('data:')) {
+        dataLines.push(line.startsWith('data: ') ? line.slice(6) : line.slice(5));
+      }
+    }
+    if (!dataLines.length) continue;
+    const joined = dataLines.join('\\n');
+    if (joined.trim() === '[DONE]') continue;
+    try {
+      const parsed = JSON.parse(joined);
+      if (parsed && typeof parsed === 'object' && ('result' in parsed || 'error' in parsed)) {
+        selected = parsed;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return selected;
+}
+
+async function callMcpTool(endpoint, name, args, signal) {
+  if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+  const timeoutSignal = AbortSignal.timeout(WEB_TIMEOUT_MS);
+  const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      redirect: 'error',
+      signal: requestSignal,
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream'
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name, arguments: args }
+      })
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return null;
+  }
+  if (!response.ok) {
+    await response.body?.cancel?.().catch(() => {});
+    return null;
+  }
+  let raw;
+  try {
+    raw = await readBoundedResponseText(response, MAX_MCP_RESPONSE_BYTES, requestSignal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return null;
+  }
+  if (raw === null) return null;
+  const payload = parseMcpPayload(raw);
+  if (!payload || typeof payload !== 'object' || payload.error) return null;
+  const result = payload.result;
+  if (!result || typeof result !== 'object' || result.isError || !Array.isArray(result.content)) return null;
+  const parts = result.content
+    .filter(part => part && part.type === 'text' && typeof part.text === 'string')
+    .map(part => part.text);
+  if (!parts.length) return null;
+  return { ok: true, text: parts.join('\\n') };
+}
+
+function parseExaSearchResults(text, limit) {
+  const normalized = text.replace(/\\r\\n/g, '\\n');
+  const headerRe = /^Title:[ \\t]*([^\\n]+)\\nURL:[ \\t]*(https?:\\/\\/[^\\s]+)/gm;
+  const matches = [];
+  let match;
+  while ((match = headerRe.exec(normalized)) !== null) {
+    matches.push({ index: match.index, end: match.index + match[0].length, title: match[1].trim(), url: match[2].trim() });
+  }
+  const results = [];
+  for (let i = 0; i < matches.length && results.length < limit; i += 1) {
+    const entry = matches[i];
+    const nextStart = i + 1 < matches.length ? matches[i + 1].index : normalized.length;
+    let body = normalized.slice(entry.end, nextStart).replace(/^\\n+/, '');
+    while (/^(?:Published(?: Date)?|Author|ID|Score):[^\\n]*(?:\\n|$)/i.test(body)) {
+      body = body.replace(/^(?:Published(?: Date)?|Author|ID|Score):[^\\n]*(?:\\n|$)/i, '');
+    }
+    body = body.replace(/^(?:Highlights|Text):[ \\t]*\\n?/i, '');
+    results.push({
+      title: entry.title || entry.url,
+      url: entry.url,
+      snippet: normalizeSnippet(body)
+    });
+  }
+  return results;
+}
+
+function parseFirecrawlSearchResults(text, limit) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || parsed.success === false) return null;
+  const items = Array.isArray(parsed.data?.web)
+    ? parsed.data.web
+    : Array.isArray(parsed.web)
+      ? parsed.web
+      : Array.isArray(parsed.data)
+        ? parsed.data
+        : null;
+  if (!items) return null;
+  const results = [];
+  for (const item of items) {
+    if (results.length >= limit) break;
+    if (!item || typeof item !== 'object') continue;
+    const url = typeof item.url === 'string' ? item.url.trim() : '';
+    if (!/^https?:\\/\\//i.test(url)) continue;
+    const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : url;
+    const rawSnippet = typeof item.description === 'string' && item.description.trim()
+      ? item.description
+      : typeof item.snippet === 'string' && item.snippet.trim()
+        ? item.snippet
+        : typeof item.markdown === 'string'
+          ? item.markdown
+          : '';
+    results.push({ title, url, snippet: normalizeSnippet(rawSnippet) });
+  }
+  return { results, empty: items.length === 0 };
+}
+
+function formatSearchResults(results) {
+  return results.map((item, idx) => {
+    const lines = [(idx + 1) + '. ' + item.title, '   ' + item.url];
+    if (item.snippet) lines.push('   ' + item.snippet);
+    return lines.join('\\n');
+  }).join('\\n\\n');
+}
+
+function extractFirecrawlScrapeText(text) {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('{')) {
+    let parsed;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return '';
+    }
+    if (!parsed || typeof parsed !== 'object' || parsed.success === false) return '';
+    const content = parsed.markdown ?? parsed.data?.markdown ?? parsed.content ?? parsed.data?.content ?? '';
+    return typeof content === 'string' ? content.trim() : '';
+  }
+  return trimmed;
+}
+
+async function readBoundedFile(file, maxBytes, signal) {
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+    const buffer = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, maxBytes - total + 1));
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) return null;
+    chunks.push(bytesRead === buffer.length ? buffer : buffer.subarray(0, bytesRead));
+  }
+  return Buffer.concat(chunks, total);
+}
+
+function detectImageMime(bytes) {
+  if (bytes.length >= 8
+    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+    return 'image/png';
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (bytes.length >= 6) {
+    const header = bytes.subarray(0, 6).toString('ascii');
+    if (header === 'GIF87a' || header === 'GIF89a') return 'image/gif';
+  }
+  if (bytes.length >= 12
+    && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+    && bytes.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function resolveGruntBaseUrl(ctx) {
+  if (ctx?.model?.provider !== 'grunt') return null;
+  const candidate = typeof ctx.model.baseUrl === 'string' && ctx.model.baseUrl.trim()
+    ? ctx.model.baseUrl.trim()
+    : ctx.modelRegistry?.find?.('grunt', 'grunt')?.baseUrl;
+  if (typeof candidate !== 'string' || !candidate.trim()) return null;
+  try {
+    const url = new URL(candidate.trim());
+    if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost'].includes(url.hostname)
+      || url.username || url.password || url.search || url.hash) {
+      return null;
+    }
+    return candidate.trim().replace(/\\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+export default function gruntSessionExtension(pi) {
+  pi.on('before_provider_headers', (event, ctx) => {
+    if (ctx.model?.provider !== 'grunt') return;
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    if (typeof sessionId === 'string' && sessionId.trim()) {
+      event.headers['X-Grunt-Session-Id'] = sessionId.trim();
+    }
+  });
+
+  if (typeof pi.registerTool !== 'function') return;
+
+  const hiddenTools = new Set();
+  const syncGruntTools = (model) => {
+    if (typeof pi.getActiveTools !== 'function' || typeof pi.setActiveTools !== 'function') return;
+    const active = pi.getActiveTools();
+    const isGrunt = model?.provider === 'grunt';
+    if (!isGrunt) {
+      const toHide = GRUNT_TOOLS.filter(name => active.includes(name));
+      if (toHide.length) {
+        for (const name of toHide) hiddenTools.add(name);
+        pi.setActiveTools(active.filter(name => !GRUNT_TOOLS.includes(name)));
+      }
+    } else if (hiddenTools.size) {
+      const toRestore = GRUNT_TOOLS.filter(name => hiddenTools.has(name) && !active.includes(name));
+      hiddenTools.clear();
+      if (toRestore.length) {
+        pi.setActiveTools([...active, ...toRestore]);
+      }
+    }
+  };
+  pi.on('session_start', (_event, ctx) => syncGruntTools(ctx?.model));
+  pi.on('model_select', (event) => syncGruntTools(event?.model));
+
+  pi.registerTool({
+    name: 'look',
+    label: 'Look',
+    description: 'Inspect a local screenshot or image with a vision model and return a text answer. Use this to check screenshots of your own work with one specific question (for example, "are the units drawn on the road?" or "does the HUD overlap the minimap?").',
+    promptSnippet: 'Inspect a screenshot of your own work with one specific question',
+    parameters: {
+      type: 'object',
+      properties: {
+        image_path: {
+          type: 'string',
+          description: 'Path to the local PNG, JPEG, WEBP, or GIF image file (absolute or relative to the working directory).'
+        },
+        question: {
+          type: 'string',
+          description: 'One specific question to answer about the image.'
+        }
+      },
+      required: ['image_path', 'question']
+    },
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const imagePath = typeof params?.image_path === 'string' ? params.image_path.trim() : '';
+      const question = typeof params?.question === 'string' ? params.question.trim() : '';
+      if (!imagePath) return textResult('Provide an image_path to inspect.');
+      if (!question) return textResult('Provide a specific question to answer about the image.');
+
+      const baseUrl = resolveGruntBaseUrl(ctx);
+      if (!baseUrl) return textResult(NO_VISION_MESSAGE);
+
+      const fullPath = resolve(ctx?.cwd || process.cwd(), imagePath);
+      let file;
+      let bytes;
+      try {
+        file = await open(fullPath, OPEN_READ_FLAGS);
+        const info = await file.stat();
+        if (!info.isFile()) return textResult('Cannot inspect ' + imagePath + ': path is not a file.');
+        if (info.size === 0) return textResult('Cannot inspect ' + imagePath + ': image file is empty.');
+        if (info.size > MAX_IMAGE_BYTES) return textResult('Cannot inspect ' + imagePath + ': image exceeds the 16 MiB limit.');
+        bytes = await readBoundedFile(file, MAX_IMAGE_BYTES, signal);
+        if (bytes === null) return textResult('Cannot inspect ' + imagePath + ': image exceeds the 16 MiB limit.');
+        if (bytes.length === 0) return textResult('Cannot inspect ' + imagePath + ': image file is empty.');
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        const code = error && typeof error === 'object' ? error.code : undefined;
+        if (code === 'ENOENT') return textResult('Cannot inspect ' + imagePath + ': file not found.');
+        return textResult('Cannot inspect ' + imagePath + ': file could not be read.');
+      } finally {
+        await file?.close().catch(() => {});
+      }
+
+      const mime = detectImageMime(bytes);
+      if (!mime) return textResult('Cannot inspect ' + imagePath + ': unsupported image format (expected PNG, JPEG, WEBP, or GIF).');
+
+      let response;
+      try {
+        response = await fetch(baseUrl + '/chat/completions', {
+          method: 'POST',
+          redirect: 'error',
+          signal,
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Grunt-Require-Image': '1',
+            'X-Grunt-Caller': 'pi'
+          },
+          body: JSON.stringify({
+            model: 'grunt',
+            stream: false,
+            messages: [
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: question },
+                  { type: 'image_url', image_url: { url: 'data:' + mime + ';base64,' + bytes.toString('base64') } }
+                ]
+              }
+            ]
+          })
+        });
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return textResult(NO_VISION_MESSAGE);
+      }
+
+      if (!response.ok) return textResult(NO_VISION_MESSAGE);
+
+      let payload;
+      try {
+        payload = await response.json();
+      } catch {
+        return textResult(NO_VISION_MESSAGE);
+      }
+
+      const content = payload?.choices?.[0]?.message?.content;
+      const answer = typeof content === 'string'
+        ? content.trim()
+        : Array.isArray(content)
+          ? content.filter(part => part && part.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\\n').trim()
+          : '';
+      return textResult(answer || NO_VISION_MESSAGE);
+    }
+  });
+
+  pi.registerTool({
+    name: 'web_search',
+    label: 'Web Search',
+    description: 'Search the public web and return matching titles, URLs, and snippets. Use this to look up repositories, documentation, errors, or current web pages.',
+    promptSnippet: 'Search the public web for titles, URLs, and snippets',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search query string.'
+        },
+        max_results: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 10,
+          description: 'Maximum number of results to return (1-10, default 5).'
+        }
+      },
+      required: ['query']
+    },
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const query = typeof params?.query === 'string' ? params.query.trim() : '';
+      if (!query) return textResult('Provide a search query.');
+      if (ctx?.model?.provider !== 'grunt') return textResult(WEB_SEARCH_UNAVAILABLE);
+
+      const numResults = clampInt(params?.max_results, DEFAULT_SEARCH_RESULTS, 1, 10);
+      let exaCleanEmpty = false;
+      let firecrawlCleanEmpty = false;
+
+      const exa = await callMcpTool(EXA_MCP_URL, 'web_search_exa', {
+        query,
+        objective: 'Find relevant web results for: ' + query,
+        numResults
+      }, signal);
+      if (exa?.ok) {
+        const parsed = parseExaSearchResults(exa.text, numResults);
+        if (parsed.length) return textResult(formatSearchResults(parsed));
+        if (/\\bno\\b[^\\n]*\\bresults?\\b/i.test(exa.text)) exaCleanEmpty = true;
+      }
+
+      const firecrawl = await callMcpTool(FIRECRAWL_MCP_URL, 'firecrawl_search', {
+        query,
+        limit: numResults,
+        objective: 'Find relevant public web pages.'
+      }, signal);
+      if (firecrawl?.ok) {
+        const parsed = parseFirecrawlSearchResults(firecrawl.text, numResults);
+        if (parsed?.results.length) return textResult(formatSearchResults(parsed.results));
+        if (parsed?.empty) firecrawlCleanEmpty = true;
+      }
+
+      return textResult(exaCleanEmpty && firecrawlCleanEmpty ? 'No search results found.' : WEB_SEARCH_UNAVAILABLE);
+    }
+  });
+
+  pi.registerTool({
+    name: 'web_fetch',
+    label: 'Web Fetch',
+    description: 'Fetch a public http:// or https:// web page and return readable text or markdown. Use this after web_search when a snippet is not enough or curl returns raw HTML/JS.',
+    promptSnippet: 'Fetch readable text from a public web page URL',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description: 'Public http:// or https:// URL to fetch.'
+        },
+        max_chars: {
+          type: 'integer',
+          minimum: 500,
+          maximum: 12000,
+          description: 'Maximum characters to return (500-12000, default 6000).'
+        }
+      },
+      required: ['url']
+    },
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const rawUrl = typeof params?.url === 'string' ? params.url.trim() : '';
+      if (!rawUrl) return textResult('Provide a public http:// or https:// URL to fetch.');
+      const url = parsePublicHttpUrl(rawUrl);
+      if (!url) return textResult('Cannot fetch URL: only public http:// and https:// URLs without credentials are allowed.');
+      if (ctx?.model?.provider !== 'grunt') return textResult(WEB_FETCH_UNAVAILABLE);
+
+      const maxChars = clampInt(params?.max_chars, DEFAULT_FETCH_CHARS, 500, 12000);
+
+      const exa = await callMcpTool(EXA_MCP_URL, 'web_fetch_exa', {
+        urls: [url.href],
+        maxCharacters: maxChars
+      }, signal);
+      if (exa?.ok && exa.text.trim()) {
+        return textResult(truncatePageText(exa.text, maxChars));
+      }
+
+      const firecrawl = await callMcpTool(FIRECRAWL_MCP_URL, 'firecrawl_scrape', {
+        url: url.href,
+        formats: ['markdown'],
+        onlyMainContent: true,
+        objective: 'Read the main text content of the web page.'
+      }, signal);
+      if (firecrawl?.ok) {
+        const pageText = extractFirecrawlScrapeText(firecrawl.text);
+        if (pageText) return textResult(truncatePageText(pageText, maxChars));
+      }
+
+      return textResult(WEB_FETCH_UNAVAILABLE);
+    }
+  });
+}
+`;
 const piProvider = (port: number, contextWindow = PI_WORKING_CONTEXT_TOKENS) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
-  models: [{ id: 'grunt', name: 'grunt', reasoning: false, input: [...PI_MODEL_INPUT], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS }] });
+  models: [{ id: 'grunt', name: 'grunt', reasoning: false, input: [...PI_MODEL_INPUT], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: { ...PI_MODEL_COMPAT } }] });
 interface PiContextOptions { workingContextTokens?: number; fromContextWindows?: readonly number[] }
 interface PiConfigureOptions extends PiContextOptions { env?: NodeJS.ProcessEnv }
 const piFailure = (reason: string) => new SetupRefusal(reason, `Cannot safely update Pi models config: ${reason}. Repair it before retrying setup`);
@@ -56,7 +678,7 @@ const privatePiMode = (mode: number) => process.platform === 'win32' || (mode & 
 function piContext(env: NodeJS.ProcessEnv, explicit?: number) {
   const setting = explicit ?? (env.GRUNT_WORKING_CONTEXT_TOKENS === undefined ? PI_WORKING_CONTEXT_TOKENS
     : /^\d+$/.test(env.GRUNT_WORKING_CONTEXT_TOKENS) ? Number(env.GRUNT_WORKING_CONTEXT_TOKENS) : NaN);
-  if (!Number.isSafeInteger(setting) || setting < PI_WORKING_CONTEXT_TOKENS || setting > 200000) {
+  if (!Number.isSafeInteger(setting) || setting < PI_MIN_WORKING_CONTEXT_TOKENS || setting > 200000) {
     throw new Error('GRUNT_WORKING_CONTEXT_TOKENS must be an integer from 65536 to 200000');
   }
   return setting;
@@ -144,7 +766,49 @@ function managedPiModelInput(input: unknown) {
   );
 }
 function hasCurrentPiModelInput(input: unknown) {
-  return Array.isArray(input) && input.length === 2 && input[0] === 'text' && input[1] === 'image';
+  return Array.isArray(input) && input.length === 1 && input[0] === 'text';
+}
+function hasCurrentPiCompat(compat: unknown) {
+  return Boolean(compat && typeof compat === 'object' && !Array.isArray(compat) && 'sendSessionAffinityHeaders' in compat);
+}
+function mergeManagedPiCompat(compat: unknown): Record<string, unknown> {
+  const existing = compat && typeof compat === 'object' && !Array.isArray(compat) ? compat as Record<string, unknown> : {};
+  return { ...PI_MODEL_COMPAT, ...existing };
+}
+async function readPiSessionExtension(directory: string) {
+  const extensionsDir = join(directory, 'extensions'), path = join(extensionsDir, PI_SESSION_EXTENSION_FILE);
+  if (!await piDirectory(extensionsDir, false)) return { extensionsDir, path, text: undefined as string | undefined };
+  let file;
+  try {
+    if ((await lstat(path)).isSymbolicLink()) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is a symbolic link`);
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await file.stat();
+    if (!info.isFile()) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is not a file`);
+    if (process.getuid && info.uid !== process.getuid()) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is owned by another user`);
+    if (!privatePiMode(info.mode)) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is writable by every user`);
+    if (info.size > 64 * 1024) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is larger than 64 KiB`);
+    return { extensionsDir, path, text: await file.readFile('utf8') };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { extensionsDir, path, text: undefined as string | undefined };
+    if (error instanceof SetupRefusal) throw error;
+    throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is unreadable`);
+  } finally { await file?.close(); }
+}
+async function writePiSessionExtension(directory: string): Promise<Change> {
+  const current = await readPiSessionExtension(directory);
+  if (current.text === PI_SESSION_EXTENSION_SOURCE) return { changed: false };
+  // Never overwrite a custom user-authored extension file with the same name.
+  if (current.text !== undefined && !current.text.startsWith('// Managed by Grunt:')) return { changed: false };
+  await piDirectory(current.extensionsDir, true);
+  const suffix = `${process.pid}-${randomInt(100000, 1000000)}`;
+  const temporary = `${current.path}.${suffix}.tmp`;
+  try {
+    await writeFile(temporary, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600, flag: 'wx' });
+    const latest = await readPiSessionExtension(directory);
+    if (latest.text !== current.text) throw new SetupRefusal('Pi session extension changed during setup', 'Pi session extension changed during setup; retry without overwriting it');
+    await rename(temporary, current.path);
+    return { changed: true, backup: undefined };
+  } finally { await rm(temporary, { force: true }); }
 }
 function managedPiModel(model: Record<string, unknown>) {
   const cost = model.cost && typeof model.cost === 'object' && !Array.isArray(model.cost) ? model.cost as Record<string, unknown> : {};
@@ -171,13 +835,15 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
   const merged = models.map(model => {
     if (model.id !== 'grunt') return model;
     const managed = managedPiModel(model);
-    return { ...model, ...(managed ? { input: [...PI_MODEL_INPUT], maxTokens: PI_MAX_OUTPUT_TOKENS } : {}),
-      ...(explicit || managed && model.contextWindow === 128000 ? { contextWindow } : {}) };
+    return { ...model, ...(managed ? { input: [...PI_MODEL_INPUT], maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(model.compat) } : {}),
+      ...(explicit || managed && model.contextWindow === 65536 ? { contextWindow } : {}) };
   });
   if (!primary.length) merged.push(generated.models[0]!);
-  return writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...generated, models: merged } } });
+  const configChange = await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...generated, models: merged } } });
+  const extensionChange = await writePiSessionExtension(current.directory);
+  return combine(configChange, extensionChange);
 }
-/** Update the output budget, input modalities, and legacy context of an existing managed profile on this daemon's endpoint. */
+/** Update the output budget, input modalities, session pinning hooks, and legacy context of an existing managed profile on this daemon's endpoint. */
 export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.ProcessEnv = process.env, options: PiContextOptions = {}): Promise<Change & { contextChanged?: boolean }> {
   const target = piContext(env, options.workingContextTokens), current = await readPiConfig(env);
   if (current.text === undefined) return { changed: false };
@@ -185,13 +851,17 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
   if (!localPiProvider(provider, port)) return { changed: false };
   const selected = provider as Record<string, unknown>, models = piModels(selected), primary = models.filter(model => model.id === 'grunt');
   if (primary.length !== 1) return { changed: false };
-  const model = primary[0]!, from = options.fromContextWindows ?? [128000];
+  const model = primary[0]!, from = options.fromContextWindows ?? [65536];
   if (!managedPiModel(model)) return { changed: false };
   const contextWindow = typeof model.contextWindow === 'number' && from.includes(model.contextWindow) ? target : model.contextWindow;
-  if (model.maxTokens === PI_MAX_OUTPUT_TOKENS && model.contextWindow === contextWindow && hasCurrentPiModelInput(model.input)) return { changed: false };
-  const change = await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...selected,
-    models: models.map(item => item === model ? { ...item, input: [...PI_MODEL_INPUT], contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS } : item) } } });
-  return { ...change, contextChanged: contextWindow !== model.contextWindow };
+  const configNeedsUpdate = model.maxTokens !== PI_MAX_OUTPUT_TOKENS || model.contextWindow !== contextWindow || !hasCurrentPiModelInput(model.input) || !hasCurrentPiCompat(model.compat);
+  const configChange: Change = configNeedsUpdate
+    ? await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...selected,
+      models: models.map(item => item === model ? { ...item, input: [...PI_MODEL_INPUT], contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(item.compat) } : item) } } })
+    : { changed: false };
+  const extensionChange = await writePiSessionExtension(current.directory);
+  const combined = combine(configChange, extensionChange);
+  return combined.changed ? { ...combined, contextChanged: contextWindow !== model.contextWindow } : { changed: false };
 }
 // Codex layers $CODEX_HOME/<name>.config.toml over config.toml for `codex --profile <name>`,
 // so grunt gets its own file and the user's config.toml is never edited. Native subagents
@@ -265,6 +935,14 @@ export async function configureClaude(port = 8788): Promise<Change> {
 
 // Free services refuse a message repeated word for word as automated use, so each check differs.
 const prompt = (tool: string) => `Reply only: grunt is ready for ${tool} (check ${randomInt(1000, 10000)}). Do not use tools or change files.`;
+export interface SignupPreparationInput {
+  directory: string;
+  port: number;
+  endpoint: { url: string; authorization: string };
+  prompt: string;
+  model?: string;
+}
+
 export interface Harness {
   id: 'pi' | 'codex' | 'opencode' | 'claude';
   name: string;
@@ -276,23 +954,70 @@ export interface Harness {
   launch(port: number): string;
   // Grunt-owned file `configure` writes, when the harness has one; Pi has none.
   profile?(): string;
+  // Prepares a temporary isolated signup invocation for this harness.
+  prepareSignup?(input: SignupPreparationInput): Promise<{ args: string[]; env: Record<string, string | undefined> }>;
 }
+const writeSignupJson = (directory: string, name: string, content: unknown) =>
+  writeFile(join(directory, name), JSON.stringify(content), { mode: 0o600 });
 export const HARNESSES: Harness[] = [
   { id: 'pi', name: 'Pi', binary: 'pi', configure: configurePi,
     check: () => ({ args: ['-p', '--provider', 'grunt', '--model', 'grunt', '--no-session', prompt('Pi')] }),
-    launch: () => 'pi --provider grunt --model grunt' },
+    launch: () => 'pi --provider grunt --model grunt',
+    prepareSignup: async ({ directory, port, endpoint, prompt: text, model }) => {
+      if (model) await ownPiConfig(directory);
+      else await writeSignupJson(directory, 'models.json', { providers: { grunt: piProvider(port) } });
+      const config = { url: endpoint.url, headers: { Authorization: `Bearer ${endpoint.authorization}` } };
+      await writeSignupJson(directory, 'mcp.json', { mcpServers: { squire: { ...config, exposure: 'direct' } } });
+      return { args: [...piArgs(model ?? 'grunt/grunt'), text], env: { PI_CODING_AGENT_DIR: directory } };
+    } },
   { id: 'codex', name: 'Codex', binary: 'codex', configure: configureCodex,
     check: port => ({ args: ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', '-c', 'model="grunt"',
       '-c', 'model_provider="grunt"', '-c', 'model_providers.grunt.name="grunt"', '-c', 'model_providers.grunt.wire_api="responses"',
       '-c', `model_providers.grunt.base_url="http://127.0.0.1:${port}/v1"`, '-c', 'model_providers.grunt.request_max_retries=0', prompt('Codex')] }),
-    launch: () => 'codex --profile grunt', profile: codexProfilePath },
+    launch: () => 'codex --profile grunt', profile: codexProfilePath,
+    prepareSignup: async ({ directory, port, endpoint, prompt: text }) => {
+      await writeFile(join(directory, 'config.toml'), [
+        'model = "grunt"', 'model_provider = "grunt"', 'approval_policy = "never"', 'web_search = "disabled"',
+        '[features]', 'shell_tool = false', 'multi_agent = false', 'goals = false', 'plugins = false', '[model_providers.grunt]', 'name = "grunt"', 'wire_api = "responses"',
+        `base_url = "http://127.0.0.1:${port}/v1"`, '[mcp_servers.squire]', `url = "${endpoint.url}"`,
+        'bearer_token_env_var = "GRUNT_SIGNUP_MCP_TOKEN"', 'default_tools_approval_mode = "approve"'
+      ].join('\n'), { mode: 0o600 });
+      return {
+        args: ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', text],
+        env: { GRUNT_SIGNUP_MCP_TOKEN: endpoint.authorization, CODEX_HOME: directory }
+      };
+    } },
   { id: 'opencode', name: 'OpenCode', binary: 'opencode', configure: configureOpenCode,
     // grunt's own OpenCode source sets OPENCODE_CONFIG; check the user's config without it.
     check: () => ({ args: ['run', '--pure', '-m', 'grunt/grunt', prompt('OpenCode')], env: { OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_CONTENT: undefined } }),
-    launch: () => `OPENCODE_CONFIG=${quoted(opencodeProfilePath())} opencode`, profile: opencodeProfilePath },
+    launch: () => `OPENCODE_CONFIG=${quoted(opencodeProfilePath())} opencode`, profile: opencodeProfilePath,
+    prepareSignup: async ({ directory, port, endpoint, prompt: text, model }) => {
+      const config = { url: endpoint.url, headers: { Authorization: `Bearer ${endpoint.authorization}` } };
+      await writeSignupJson(directory, 'opencode.json', {
+        provider: { grunt: openCodeProvider(port) },
+        mcp: { squire: { type: 'remote', ...config } },
+        // OpenCode's free tier refuses requests that carry none of its own tools,
+        // so keep read; outside this temporary directory it stays denied.
+        permission: { '*': 'deny', read: 'allow', 'squire_*': 'allow' },
+        share: 'disabled'
+      });
+      // --print-logs puts OpenCode's free-limit error on stderr, so runHarness can stop at once.
+      return {
+        args: ['run', '--pure', '--print-logs', '-m', model ?? 'grunt/grunt', text],
+        env: { ...openCodeAlone(directory), OPENCODE_CONFIG: join(directory, 'opencode.json') }
+      };
+    } },
   { id: 'claude', name: 'Claude Code', binary: 'claude', configure: configureClaude,
     check: port => ({ args: ['-p', '--model', 'grunt', prompt('Claude Code')], env: { ...claudeEnv(port), ANTHROPIC_API_KEY: undefined } }),
-    launch: () => `claude --settings ${quoted(claudeProfilePath())} --model grunt`, profile: claudeProfilePath }
+    launch: () => `claude --settings ${quoted(claudeProfilePath())} --model grunt`, profile: claudeProfilePath,
+    prepareSignup: async ({ directory, port, endpoint, prompt: text }) => {
+      const config = { url: endpoint.url, headers: { Authorization: `Bearer ${endpoint.authorization}` } };
+      await writeSignupJson(directory, 'mcp.json', { mcpServers: { squire: { type: 'http', ...config } } });
+      return {
+        args: ['-p', '--model', 'grunt', '--tools', '', '--strict-mcp-config', '--mcp-config', join(directory, 'mcp.json'), '--allowedTools', 'mcp__squire__*', '--no-session-persistence', '--', text],
+        env: { ANTHROPIC_BASE_URL: `http://127.0.0.1:${port}`, ANTHROPIC_AUTH_TOKEN: 'local', ANTHROPIC_API_KEY: undefined }
+      };
+    } }
 ];
 
 export async function onPath(binary: string, path = process.env.PATH ?? '') {
@@ -459,9 +1184,6 @@ export const signupHarness = (harness: Harness, port: number, run = runHarness, 
   const directory = await mkdtemp(join(tmpdir(), 'grunt-signup-'));
   const endpoint = await signupMcp(input);
   try {
-    const headers = { Authorization: `Bearer ${endpoint.authorization}` };
-    const config = { url: endpoint.url, headers };
-    const env: Record<string, string | undefined> = {};
     const prompt = [
       `Set up the free ${input.service} provider at ${new URL(input.url).origin}.`, input.goal,
       'Call Squire operate_drive first. If Jev is unsure or needs a value, observe the current page and choose an offered answer or take one observed browser step. Resume operate_drive.',
@@ -472,45 +1194,9 @@ export const signupHarness = (harness: Harness, port: number, run = runHarness, 
       'Capture any requested key directly into the Squire vault with operate_extract store. If no value is found, pass capture {store, source: {role: "textbox" or "code", name}} for the revealed key field; if storage is unresolved, retry with the returned capture write_id. Never read or return a raw secret. Report only whether Squire completed.',
       'When operate_drive returns status complete, Squire has already stored any requested key in the vault: stop calling tools and report completion. Use operate_extract only when Squire says a key was not stored.'
     ].join('\n');
-    const write = (name: string, content: unknown) => writeFile(join(directory, name), JSON.stringify(content), { mode: 0o600 });
-    let args: string[];
-    switch (harness.id) {
-      case 'pi':
-        if (model) await ownPiConfig(directory);
-        else await write('models.json', { providers: { grunt: piProvider(port) } });
-        await write('mcp.json', { mcpServers: { squire: { ...config, exposure: 'direct' } } });
-        env.PI_CODING_AGENT_DIR = directory;
-        args = [...piArgs(model ?? 'grunt/grunt'), prompt];
-        break;
-      case 'claude':
-        await write('mcp.json', { mcpServers: { squire: { type: 'http', ...config } } });
-        env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`;
-        env.ANTHROPIC_AUTH_TOKEN = 'local';
-        env.ANTHROPIC_API_KEY = undefined;
-        args = ['-p', '--model', 'grunt', '--tools', '', '--strict-mcp-config', '--mcp-config', join(directory, 'mcp.json'), '--allowedTools', 'mcp__squire__*', '--no-session-persistence', '--', prompt];
-        break;
-      case 'codex':
-        await writeFile(join(directory, 'config.toml'), [
-          'model = "grunt"', 'model_provider = "grunt"', 'approval_policy = "never"', 'web_search = "disabled"',
-          '[features]', 'shell_tool = false', 'multi_agent = false', 'goals = false', 'plugins = false', '[model_providers.grunt]', 'name = "grunt"', 'wire_api = "responses"',
-          `base_url = "http://127.0.0.1:${port}/v1"`, '[mcp_servers.squire]', `url = "${endpoint.url}"`,
-          'bearer_token_env_var = "GRUNT_SIGNUP_MCP_TOKEN"', 'default_tools_approval_mode = "approve"'
-        ].join('\n'), { mode: 0o600 });
-        env.GRUNT_SIGNUP_MCP_TOKEN = endpoint.authorization;
-        env.CODEX_HOME = directory;
-        args = ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', prompt];
-        break;
-      case 'opencode':
-        await write('opencode.json', { provider: { grunt: openCodeProvider(port) }, mcp: { squire: { type: 'remote', ...config } },
-          // OpenCode's free tier refuses requests that carry none of its own tools,
-          // so keep read; outside this temporary directory it stays denied.
-          permission: { '*': 'deny', read: 'allow', 'squire_*': 'allow' }, share: 'disabled' });
-        Object.assign(env, openCodeAlone(directory));
-        env.OPENCODE_CONFIG = join(directory, 'opencode.json');
-        // --print-logs puts OpenCode's free-limit error on stderr, so runHarness can stop at once.
-        args = ['run', '--pure', '--print-logs', '-m', model ?? 'grunt/grunt', prompt];
-        break;
-    }
+    const prepare = harness.prepareSignup ?? HARNESSES.find(item => item.id === harness.id)?.prepareSignup;
+    if (!prepare) throw new Error(`Unsupported signup harness: ${harness.id}`);
+    const { args, env } = await prepare({ directory, port, endpoint, prompt, ...(model !== undefined ? { model } : {}) });
     await run(harness.binary, args, env, 240000, { cwd: directory, signal: input.signal });
   } finally {
     endpoint.close();

@@ -6,9 +6,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { MillionSeek, MILLIONSEEK_MODEL, MILLIONSEEK_PREFLIGHT_MS } from './millionseek.js';
 import { Sources, SourceError } from './source.js';
 import type { ModelRequest } from './source.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
+
+const millionseekAdapter = migratedAdapter('millionseek');
+const MILLIONSEEK_MODEL = millionseekAdapter.model;
+const MILLIONSEEK_PREFLIGHT_MS = millionseekAdapter.declarative.preflightCacheMs!;
 
 const now = Date.parse('2026-11-20T15:00:00Z'), reset = '2026-11-21T00:00:00.000Z';
 const grant = { base_url: 'https://100milionseek.top', token: 'synthetic-key' };
@@ -39,7 +44,7 @@ function transport(completion: () => Response | Promise<Response>) {
     : String(input).endsWith('/v1/models') ? Response.json({ data: [offer] }, { headers })
       : completion());
 }
-const source = (fetcher: typeof fetch) => new MillionSeek({ directory, fetcher, now: () => clock, loadGrant: async () => grant });
+const source = (fetcher: typeof fetch) => new DeclarativeApi('millionseek', { adapter: () => millionseekAdapter, directory, fetcher, now: () => clock, loadGrant: async () => grant });
 beforeEach(async () => { clock = now; vi.spyOn(Date, 'now').mockReturnValue(now); directory = await mkdtemp(join(tmpdir(), 'millionseek-stream-')); await recordDataSharingConsent(directory, ['millionseek']); });
 afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
 
@@ -109,7 +114,9 @@ it('reports gateway statuses as upstream failures carrying their HTTP status', a
 
 // The first-output deadline: a stalled request fails over early, a healthy-but-slow one is left alone.
 function pool(completion: () => Response | Promise<Response>, deadline: { first: number; idle: number }) {
-  const millionseek = Object.assign(source(transport(completion)), { firstOutputMs: deadline.first, idleMs: deadline.idle });
+  const millionseek = source(transport(completion));
+  vi.spyOn(millionseek, 'firstOutputMs', 'get').mockReturnValue(deadline.first);
+  vi.spyOn(millionseek, 'idleMs', 'get').mockReturnValue(deadline.idle);
   return new Sources([millionseek], undefined, new Set(), 60000);
 }
 const never = (end: 'stall') => new Response(new ReadableStream<Uint8Array>({ start() { void end; } }), { headers: { 'content-type': 'text/event-stream', ...headers } });

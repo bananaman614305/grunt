@@ -1,3 +1,5 @@
+import { DeclarativeApi } from './declarative-api.js';
+import { RUNCRATE_BILLING_ORIGIN, RUNCRATE_DEEPSEEK, RUNCRATE_ORIGIN, RuncrateVerificationError, readRuncrateGrant, writeRuncrateGrant, readZroGrant, writeZroGrant } from './fixtures/compatible-api.js';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -28,7 +30,6 @@ import {
 import type { PollinationsGrant } from './pollinations.js';
 import { setupPollinations } from './pollinations-setup.js';
 import { materializeDirectGrant, readPrivateProviderGrant, validatePinnedProviderGrant, writePrivateProviderGrant } from './provider-grant.js';
-import { Runcrate, RUNCRATE_BILLING_ORIGIN, RUNCRATE_DEEPSEEK, RUNCRATE_ORIGIN, RuncrateVerificationError, readRuncrateGrant, writeRuncrateGrant } from './runcrate.js';
 import { BrowserSquire, setup, setupProviders } from './setup.js';
 import { wizard } from './wizard.js';
 import {
@@ -52,7 +53,6 @@ import {
   writeVaultEntry
 } from './vault.js';
 import { vaultCommand } from './vault-cli.js';
-import { readZroGrant, writeZroGrant } from './zro.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -619,7 +619,7 @@ it('binds Runcrate key_topups_disabled and Zro receipts to the verified credenti
   });
 
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({ data: [{ id: RUNCRATE_DEEPSEEK }] }));
-  const source = new Runcrate({ directory, fetcher });
+  const source = new DeclarativeApi('runcrate', { directory, fetcher });
   expect(await source.available()).toBe(true);
   expect(fetcher).toHaveBeenCalledOnce();
   fetcher.mockClear();
@@ -819,7 +819,7 @@ it('verifies Runcrate replacement keys and refreshed Squire egress grants throug
       credential_sha256: credentialFingerprint({ base_url: newEgressUrl, token: newEgressToken }),
       key_topups_disabled: true
     });
-    expect(await new Runcrate({ directory }).available()).toBe(true);
+    expect(await new DeclarativeApi('runcrate', { directory }).available()).toBe(true);
 
     // 3. Refreshed Squire egress grant is REJECTED before writing runcrate.json or probing inference when billing verification fails.
     await deleteVaultEntry('runcrate', directory);
@@ -873,7 +873,7 @@ it('verifies Runcrate replacement keys and refreshed Squire egress grants throug
       token: newEgressToken,
       credential_sha256: credentialFingerprint({ base_url: newEgressUrl, token: newEgressToken })
     });
-    expect(await new Runcrate({ directory }).available()).toBe(true);
+    expect(await new DeclarativeApi('runcrate', { directory }).available()).toBe(true);
 
     // 6. Safe env-var replacement key also verifies end-to-end through normal CLI setup.
     vi.stubEnv(vaultEnvKeyName('runcrate'), envReplacementKey);

@@ -1,11 +1,12 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { BrowserSquire, PROVIDERS } from './setup.js';
-import { bundledRegistry } from '../registry.js';
+import { BrowserSquire, PROVIDER_HINTS, PROVIDERS } from './setup.js';
+import { bundledRegistry, isRegistryRetired } from '../registry.js';
 import { planSteps } from './fixtures/key-only-goal.js';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
-const providers = [...new Set([...Object.keys(PROVIDERS), ...bundledRegistry.adapters.map(a => a.id)])];
+const providers = [...new Set([...Object.keys(PROVIDERS), ...bundledRegistry.adapters.map(a => a.id)])]
+  .filter(id => !isRegistryRetired(bundledRegistry, id));
 
 async function goals(provider: string, dataSharingApproved?: string[]) {
   const squire = new BrowserSquire(dataSharingApproved ? { dataSharingApproved } : {});
@@ -17,7 +18,7 @@ async function goals(provider: string, dataSharingApproved?: string[]) {
 
 const stripRegistryHints = (provider: string, goal: string) => {
   const hints = bundledRegistry.adapters.find(a => a.id === provider)?.hints;
-  return hints ? goal.replace(` Provider hints (page, control, value, in order): ${hints}`, '') : goal;
+  return hints ? goal.replace(`${PROVIDER_HINTS}${hints}`, '') : goal;
 };
 
 it.each(providers)('asks Squire only for the %s API key, with no plan, tier or model-enable step', async provider => {

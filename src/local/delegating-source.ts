@@ -1,20 +1,26 @@
-import type { ModelRequest, Source, SourceError } from './source.js';
+import type { ModelRequest, Source, SourceError } from './source-contract.js';
 
 /** Preserve adapter capabilities when adding a guard around dispatch. */
 export class DelegatingSource implements Source {
   readonly acceptsRequest?: NonNullable<Source['acceptsRequest']>;
-  readonly supportsFunctionTools?: boolean;
-  readonly jsonToolBridge?: boolean;
-  readonly metadataOnlyMaintenance?: boolean;
+  private supportsFunctionToolsOverride?: boolean | undefined;
+  private hasSupportsFunctionToolsOverride = false;
+  private jsonToolBridgeOverride?: boolean | undefined;
+  private hasJsonToolBridgeOverride = false;
+  private metadataOnlyMaintenanceOverride?: boolean | undefined;
+  private hasMetadataOnlyMaintenanceOverride = false;
 
   constructor(readonly source: Source) {
     if (source.acceptsRequest) this.acceptsRequest = source.acceptsRequest.bind(source);
-    if (source.supportsFunctionTools !== undefined) this.supportsFunctionTools = source.supportsFunctionTools;
-    if (source.jsonToolBridge !== undefined) this.jsonToolBridge = source.jsonToolBridge;
-    if (source.metadataOnlyMaintenance !== undefined) this.metadataOnlyMaintenance = source.metadataOnlyMaintenance;
   }
 
   get id() { return this.source.id; }
+  get supportsFunctionTools() { return this.hasSupportsFunctionToolsOverride ? this.supportsFunctionToolsOverride : this.source.supportsFunctionTools; }
+  set supportsFunctionTools(value: boolean | undefined) { this.supportsFunctionToolsOverride = value; this.hasSupportsFunctionToolsOverride = true; }
+  get jsonToolBridge() { return this.hasJsonToolBridgeOverride ? this.jsonToolBridgeOverride : this.source.jsonToolBridge; }
+  set jsonToolBridge(value: boolean | undefined) { this.jsonToolBridgeOverride = value; this.hasJsonToolBridgeOverride = true; }
+  get metadataOnlyMaintenance() { return this.hasMetadataOnlyMaintenanceOverride ? this.metadataOnlyMaintenanceOverride : this.source.metadataOnlyMaintenance; }
+  set metadataOnlyMaintenance(value: boolean | undefined) { this.metadataOnlyMaintenanceOverride = value; this.hasMetadataOnlyMaintenanceOverride = true; }
   get inferenceOnly() { return this.source.inferenceOnly ?? false; }
   get reportsOutput() { return this.source.reportsOutput ?? false; }
   get reportsProgress() { return this.source.reportsProgress ?? false; }
@@ -22,6 +28,7 @@ export class DelegatingSource implements Source {
   get idleMs() { return this.source.idleMs; }
   get availabilityTimeoutMs() { return this.source.availabilityTimeoutMs; }
   get slowUpstream() { return this.source.slowUpstream; }
+  accountRefused() { return this.source.accountRefused?.() ?? false; }
 
   available(signal?: AbortSignal) {
     signal?.throwIfAborted();

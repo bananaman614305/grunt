@@ -5,8 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, 
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { removeGroupWrite } from './private-tree.js';
+import { hasOwnerMode, openPrivateFile, removeGroupWrite } from './private-file.js';
 
 const execute = promisify(execFile);
 

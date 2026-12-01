@@ -5,8 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { MillionSeek, MILLIONSEEK_MODEL } from './millionseek.js';
 import { claudeCodeRequest } from './fixtures/claude-code-tools.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
+
+const millionseekAdapter = migratedAdapter('millionseek');
+const MILLIONSEEK_MODEL = millionseekAdapter.model;
 
 const now = Date.parse('2026-11-20T15:00:00Z'), reset = '2026-11-21T00:00:00.000Z';
 const grant = { base_url: 'https://100milionseek.top', token: 'synthetic-key' };
@@ -21,7 +25,7 @@ function transport(options: { state?: unknown; model?: unknown; completion?: unk
     : String(input).endsWith('/v1/models') ? Response.json({ data: [options.model ?? offer()] }, { headers: headers(options.quota) })
       : options.response?.() ?? Response.json(options.completion ?? answer(), { headers: headers() }));
 }
-const source = (fetcher: typeof fetch, access = grant) => new MillionSeek({ directory, fetcher, now: () => now, loadGrant: async () => access });
+const source = (fetcher: typeof fetch, access = grant) => new DeclarativeApi('millionseek', { adapter: () => millionseekAdapter, directory, fetcher, now: () => now, loadGrant: async () => access });
 beforeEach(async () => { vi.spyOn(Date, 'now').mockReturnValue(now); directory = await mkdtemp(join(tmpdir(), 'millionseek-')); });
 afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
 

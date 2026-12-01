@@ -1,3 +1,5 @@
+import { DeclarativeApi } from './declarative-api.js';
+import { ZRO_DEEPSEEK } from './fixtures/compatible-api.js';
 import { chmod, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +8,6 @@ import { createLocalApp } from './api.js';
 import { Sources, endingOf } from './source.js';
 import { FreeApi, FREE_API_PROVIDERS, isDeepSeekV41Model, readFreeApiGrant } from './free-api.js';
 import type { FreeApiProvider } from './free-api.js';
-import { Zro, ZRO_DEEPSEEK } from './zro.js';
 import { RegistrySource } from './registry-source.js';
 import { bundledRegistry } from '../registry.js';
 
@@ -80,7 +81,7 @@ it.each([null, ''])('surfaces Zro reasoning-only truncation to Pi when content i
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({ model: ZRO_DEEPSEEK,
     choices: [{ finish_reason: 'length', message: { content, reasoning_content: 'Synthetic hidden reasoning' } }],
     usage: { prompt_tokens: 20, completion_tokens: 4096, completion_tokens_details: { reasoning_tokens: 4096 } } }));
-  const source = new Zro({ loadGrant: async () => ({ ...grant, free_account_verified: true, verified_at: '2026-11-24T00:00:00Z' }), fetcher });
+  const source = new DeclarativeApi('zro', { loadGrant: async () => ({ ...grant, free_account_verified: true, verified_at: '2026-11-24T00:00:00Z' }), fetcher });
   const app = createLocalApp(new Sources([source]));
   const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -223,4 +224,48 @@ it('records a content-free ending on a free-API reply', async () => {
   const result = await source.complete(request, AbortSignal.timeout(1000));
   expect(result).toEqual({ text: 'hi', inputTokens: 3, outputTokens: 2 });
   expect(endingOf(result)).toEqual({ finish: 'other', toolCalls: false, reasoningTokens: 1 });
+});
+
+it('keeps an actively progressing SSE stream alive past the initial connect timeout and reports stream timeout accurately on stall', async () => {
+  const encoder = new TextEncoder();
+  const active = new FreeApi('cloudflare', {
+    loadGrant: async () => grant,
+    timeout: 60,
+    fetcher: async () => new Response(new ReadableStream<Uint8Array>({
+      async start(controller) {
+        for (const chunk of ['part-1 ', 'part-2 ', 'part-3 ', 'part-4']) {
+          await new Promise(resolve => setTimeout(resolve, 35));
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: '@cf/google/gemma-4-26b-a4b-it', choices: [{ index: 0, delta: { content: chunk }, finish_reason: null }] })}\n\n`));
+        }
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: '@cf/google/gemma-4-26b-a4b-it', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`));
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      }
+    }), { headers: { 'content-type': 'text/event-stream' } })
+  });
+  await expect(active.complete({ ...request, model: 'cloudflare', stream: true }, AbortSignal.timeout(2000)))
+    .resolves.toMatchObject({ text: 'part-1 part-2 part-3 part-4' });
+  await active.close();
+
+  const stalled = new FreeApi('cloudflare', {
+    loadGrant: async () => grant,
+    timeout: 45,
+    fetcher: async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: '@cf/google/gemma-4-26b-a4b-it', choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] })}\n\n`));
+      }
+    }), { headers: { 'content-type': 'text/event-stream' } })
+  });
+  await expect(stalled.complete({ ...request, model: 'cloudflare', stream: true }, AbortSignal.timeout(2000)))
+    .rejects.toMatchObject({ code: 'timeout', message: 'cloudflare stream timed out', diagnostics: { httpStatus: 200, failureReason: 'deadline' } });
+  await stalled.close();
+});
+
+it('does not advertise streaming progress capabilities when allowStream is false', () => {
+  const nonStreaming = new FreeApi('gemini', { allowStream: false });
+  expect(nonStreaming.reportsOutput).toBe(false);
+  expect(nonStreaming.reportsProgress).toBe(false);
+  const streaming = new FreeApi('cloudflare');
+  expect(streaming.reportsOutput).toBe(true);
+  expect(streaming.reportsProgress).toBe(true);
 });

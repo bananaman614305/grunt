@@ -1,7 +1,7 @@
 import { performance } from 'node:perf_hooks';
 import { SourceError, Sources } from './source.js';
-import type { Completion, ErrorCode, ModelRequest, Source } from './source.js';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
+import type { Completion, ErrorCode, ModelRequest, Source } from './source-contract.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 
 /** Timing/category fixtures only. These never load credentials, accounts or provider transports. */
 export interface ReplayAttempt {

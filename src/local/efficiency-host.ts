@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { privateProjectPath } from './project-paths.js';
 import { VerificationBroker } from './verification-broker.js';
@@ -14,6 +14,8 @@ import type { PublicationPolicy, PublicationRecord, PublicationRequest } from '.
 import { GithubPublicationTransport, readPublicationArtifacts } from './publication-github.js';
 import type { PublicationGithubExec } from './publication-github.js';
 import { parseReviewRecord } from './publication-review.js';
+import { isProcessLeaseAlive, linkExclusiveJson, parseProcessLease, readProcessStartTicks, recoverProcessLease } from './lease-lock.js';
+import type { ProcessLease } from './lease-lock.js';
 import { runtimeWorkTiming } from './work-timing-store.js';
 import type { WorkTimingObserver } from './work-timing.js';
 
@@ -400,49 +402,32 @@ export async function openExecutionHost(input: ExecutionHostPolicy, dependencies
   };
 }
 
-interface HostLease { ownerPid: number; token: string; startTicks?: string }
-function parseLease(value: unknown): HostLease {
-  const v = object(value);
-  if (!Number.isSafeInteger(v.ownerPid) || Number(v.ownerPid) <= 0 || typeof v.token !== 'string' || !uuid.test(v.token)
-    || v.startTicks !== undefined && (typeof v.startTicks !== 'string' || !/^\d+$/.test(v.startTicks))) throw failure();
-  return v as unknown as HostLease;
-}
-async function processTicks(pid: number) { try { return (await readFile(`/proc/${pid}/stat`, 'utf8')).split(') ').at(-1)?.split(' ')[19]; } catch { return undefined; } }
-async function leaseAlive(owner: HostLease) {
-  try { process.kill(owner.ownerPid, 0); } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
-  const ticks = owner.startTicks ? await processTicks(owner.ownerPid) : undefined;
-  return !owner.startTicks || ticks === undefined || ticks === owner.startTicks;
-}
-async function exclusive(path: string, value: unknown) {
-  const staged = join(dirname(path), '.lease-' + randomUUID());
-  try { await writeFile(staged, JSON.stringify(value), { mode: 0o600, flag: 'wx' }); await link(staged, path); }
-  finally { await rm(staged, { force: true }); }
-}
+const parseLease = (value: unknown): ProcessLease => parseProcessLease(value, failure);
+const leaseAlive = isProcessLeaseAlive;
 /** A stale process lease is recoverable; interrupted request/evidence records are never rerun or discarded. */
 export async function acquireExecutionHostLease(stateDirectory: string) {
   await directory(stateDirectory);
-  const path = join(stateDirectory, 'host.lock'), ticks = await processTicks(process.pid);
-  const next: HostLease = { ownerPid: process.pid, token: randomUUID(), ...(ticks ? { startTicks: ticks } : {}) };
-  try { await exclusive(path, next); }
+  const path = join(stateDirectory, 'host.lock'), ticks = await readProcessStartTicks(process.pid);
+  const next: ProcessLease = { ownerPid: process.pid, token: randomUUID(), ...(ticks ? { startTicks: ticks } : {}) };
+  try { await linkExclusiveJson(path, next, '.lease-'); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    const previous = parseLease(await read(path));
-    if (await leaseAlive(previous)) throw new Error('Execution host already has a live owner.');
-    const claims = join(stateDirectory, 'host-lock-claims'); await directory(claims);
-    let observed = previous;
-    for (let depth = 0; depth < 128; depth++) {
-      const claim = join(claims, digest(observed) + '.json');
-      try { await exclusive(claim, next); break; }
-      catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
-        observed = parseLease(await read(claim));
-        if (await leaseAlive(observed)) throw new Error('Another execution host is recovering the process lease.');
-        if (depth === 127) throw new Error('Execution host owner recovery limit exceeded.');
+    await recoverProcessLease({
+      claimsDirectory: join(stateDirectory, 'host-lock-claims'),
+      lockPath: path,
+      previous: parseLease(await read(path)),
+      next,
+      ensureClaimsDir: directory,
+      readJson: read,
+      invalidLease: failure,
+      stagedPrefix: '.lease-',
+      messages: {
+        liveOwner: 'Execution host already has a live owner.',
+        liveRecovery: 'Another execution host is recovering the process lease.',
+        recoveryLimit: 'Execution host owner recovery limit exceeded.',
+        ownerChanged: 'Execution host owner changed during recovery.'
       }
-    }
-    const current = parseLease(await read(path));
-    if (current.token !== previous.token || await leaseAlive(current)) throw new Error('Execution host owner changed during recovery.');
-    await rm(path); await exclusive(path, next);
+    });
   }
   return async () => { const current = parseLease(await read(path)); if (current.token !== next.token) throw new Error('Execution host lease ownership changed.'); await rm(path); };
 }

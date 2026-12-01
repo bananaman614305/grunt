@@ -1,3 +1,4 @@
+import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +10,8 @@ vi.mock('./beatapi-setup.js', () => ({ setupBeatAPI: helpers.beatapi }));
 vi.mock('./perch-setup.js', () => ({ setupPerch: helpers.perch }));
 vi.mock('./kilo.js', () => ({ verifyKiloAccess: helpers.kilo, KILO_PARTICLE: 'particle-ai/particle-1:free' }));
 vi.mock('./antseed-vikey-setup.js', () => ({ setupAntseedVikey: helpers.antseed }));
-vi.mock('./millionseek-setup.js', () => ({ setupMillionSeek: helpers.millionseek }));
+vi.mock('./declarative-api.js', async importOriginal => ({ ...await importOriginal<object>(),
+  setupDeclarativeApi: (_adapter: unknown, options: unknown) => helpers.millionseek(options) }));
 vi.mock('./freepi-setup.js', () => ({ setupFreePi: helpers.freepi }));
 import { BrowserSquire, setup } from './setup.js';
 import { setupFallbacks } from './fallback-setup.js';
@@ -66,7 +68,7 @@ it('sets up the curated Reflection route without an account, key, or legacy rout
   await recordDataSharingConsent(location, ['reflection-beam']);
   const signal = new AbortController().signal, notify = vi.fn();
   await expect(setup(notify, ['reflection-beam'], { directory: location, squire, signal })).resolves.toEqual({});
-  expect(helpers.kilo).toHaveBeenCalledExactlyOnceWith({ reflectionBeam: true, signal });
+  expect(helpers.kilo).toHaveBeenCalledExactlyOnceWith({ pinned: migratedAdapter('reflection-beam'), signal });
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.call).not.toHaveBeenCalled();
   expect(squire.runs.start).not.toHaveBeenCalled();

@@ -1,5 +1,5 @@
-import { messageText } from './source.js';
-import type { ModelRequest } from './source.js';
+import { messageText } from './source-contract.js';
+import type { ModelRequest } from './source-contract.js';
 
 // Remove known harness context envelopes only; never rewrite the person's text.
 export function userText(value: string): string {

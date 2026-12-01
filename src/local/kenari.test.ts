@@ -5,15 +5,19 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
 import { bundledRegistry } from '../registry.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { Kenari, KENARI_FREE_MODEL } from './kenari.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { Sources } from './source.js';
 
+const adapter = migratedAdapter('kenari');
+const KENARI_FREE_MODEL = adapter.model;
+
 let directory: string;
-const grant = { base_url: 'https://example.invalid/egress', token: 'synthetic' };
+const grant = { base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_test-kenari', token: 'synthetic' };
 const request = { model: 'kenari', messages: [{ role: 'user', content: 'Hello' }], tools: [], cwd: '/', stream: false };
 const offer = { id: KENARI_FREE_MODEL, context_length: 1_024_000, pricing: { free: true }, tool_call: true };
 const catalog = () => Response.json({ data: [offer] });
-const source = (fetcher: typeof fetch) => new Kenari({ directory, fetcher, loadGrant: async () => grant });
+const source = (fetcher: typeof fetch) => new DeclarativeApi('kenari', { adapter: () => adapter, directory, fetcher, loadGrant: async () => grant });
 
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'kenari-test-')); });
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
@@ -68,7 +72,7 @@ it.each([KENARI_FREE_MODEL, KENARI_FREE_MODEL.slice(0, -5)])('verifies the exact
   try {
     const pending = pool.complete({ ...request, stream: true }, AbortSignal.timeout(1000), onText);
     if (model === KENARI_FREE_MODEL) {
-      await expect(pending).resolves.toEqual({ text: 'Hello', outputTokens: 1 });
+      await expect(pending).resolves.toMatchObject({ text: 'Hello', outputTokens: 1 });
       expect(onText).toHaveBeenCalledExactlyOnceWith('kenari', 'Hello');
     } else {
       await expect(pending).rejects.toMatchObject({ code: 'upstream' });
@@ -112,7 +116,7 @@ it('falls through from a registered Kenari quota error to another free source', 
   const fallback = { id: 'kilo', supportsFunctionTools: true,
     available: async () => true, complete: vi.fn(async () => ({ text: 'fallback reply' })) };
   const registry = { ...bundledRegistry, adapters: ['kenari', 'kilo'].map(id => ({
-    ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, tier: 'stable' as const, weight: 0.5
+    ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, tier: 'stable' as const, fit: 'possible' as const, weight: 0.5
   })) };
   const sources = new Sources([source(fetcher), fallback], { registry: () => registry, random: () => 0 });
   try {
@@ -129,5 +133,5 @@ it('rejects replies that report the paid model ID', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementationOnce(async () => catalog())
     .mockImplementationOnce(async () => Response.json({ model: KENARI_FREE_MODEL.slice(0, -5),
       choices: [{ message: { content: 'unexpected model' } }] }));
-  await expect(source(fetcher).complete(request, new AbortController().signal)).rejects.toThrow('HTTP 502');
+  await expect(source(fetcher).complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'upstream' });
 });

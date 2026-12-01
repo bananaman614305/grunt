@@ -56,11 +56,9 @@ Set it only when the full text and tool
 payload can be retained, reviewed by staff and used for training, and contains
 no secrets, confidential business information or other people’s personal data.
 
-An image in a conversation (a user turn, a tool result such as a Read of a PNG, or
-older history) no longer ends the conversation: no free source takes images, so the
-local API replaces each image with a short text note and routes the request as text,
-unless an eligible adapter lists image input
-([details](router.md#2-score-back-off-retirement)).
+An image in the newest user message or a tool result the assistant still needs
+to act on requires an image-capable adapter. Text-only adapters get short
+placeholders for earlier images. See the [routing details](router.md#2-score-back-off-retirement).
 
 Automatic selection (`grunt`) sends requests containing function tools
 only to sources that return tool calls to the caller's harness. Native API
@@ -217,7 +215,9 @@ completion pauses unfinished signups; verified daemon routes remain usable.
 `/v1/status` uses the same loopback Host/Origin restrictions as inference and
 `Cache-Control: no-store`. Its version-1 JSON contains the snapshot timestamp,
 top-level `poolState` (`idle`, `working`, `switching`, `transient_error`,
-`provider_exhausted`, `globally_exhausted`) and `pool` summary, active call
+`globally_exhausted`; `provider_exhausted` remains accepted for compatibility
+with older daemons, while current daemons report `idle` or `working` whenever
+at least one route can still serve requests) and `pool` summary, active call
 count, and per-source observations including safe failure codes, `failureCause`,
 HTTP status, last success/timing, and finite retry timestamps when known.
 `checkedAgoSeconds` is the age of the last admission or reply evidence;
@@ -421,6 +421,19 @@ is live it reads keys in raw mode and ignores them (arrow keys no longer print
 Squire has no batch-grant API. Shared credentials do not create shared provider
 accounts or bypass a provider's verification. Reusing one Google or GitHub
 identity does not remove each provider's own sign-in and security requirements.
+A new Grunt sign-in to Squire turns on Squire's inbox OTP reading, so signups
+that email a verification code or link can finish unattended.
+Every signup and account-check goal Grunt sends Squire ends by saying that only
+the free plan is wanted and that the drive must never start a purchase, upgrade
+or paid trial; Squire's model decides each step from that.
+Grunt owns no browser profile. Its signups drive in the machine's one Trusty
+Squire broker and that broker's profile (`TRUSTY_SQUIRE_PROFILE_DIR`, by default
+`~/.trusty-squire/chrome-profile`): a running broker is reused, otherwise Squire
+starts one by its own launch rules. Each Grunt process runs one signup at a time there. A key
+the drive captures comes back to Grunt's local vault, never Squire's hosted
+vault. Grunt keeps only its Squire account session, in `signup-session.json`;
+a `browser-profile` directory left in Grunt's configuration by an earlier
+release is no longer used and is not deleted.
 
 #### Local Grunt vault and direct HTTPS
 
@@ -645,11 +658,44 @@ provider health: no cooldown or retirement, and the task moves to another source
 the host's template cannot find in `properties` (for example when `allOf` supplies them) are sent without those names;
 the model's calls are still checked against the original schema.
 
+### Cloudflare Workers AI Gemma 4 source
+
+The `cloudflare` adapter pins `@cf/google/gemma-4-26b-a4b-it` on the user's own
+Cloudflare account. The model takes images and native function tools and lists a
+256,000-token context. A live check on November 29, 2026 sent an image plus a client function tool
+through Grunt's router and got the matching tool call back, streamed and
+unstreamed. A second turn with the tool result and the image still in history
+was answered correctly.
+
+Setup takes no browser step. Save a Cloudflare API token with Workers AI access
+in the local Grunt vault with `usegrunt vault set cloudflare` (or set
+`GRUNT_VAULT_CLOUDFLARE_KEY`). Setup uses the account IDs that token lists. A token
+scoped only to Workers AI lists none, so name the account with
+`GRUNT_CLOUDFLARE_ACCOUNT_ID`. Setup then checks that the pinned model is in that
+account's Workers AI catalog, a metadata read that spends no Neurons. The private
+`cloudflare.json` receipt keeps only the account ID; the token stays in the vault.
+Requests go to `/client/v4/accounts/<account>/ai/v1/chat/completions`. A reply that
+names another model is rejected.
+
+Workers Free includes 10,000 Neurons a day per account, reset at 00:00 UTC.
+After it is used, Workers AI answers HTTP 429 code 3036, and Grunt rests the route
+until the reset. A short image-and-tool call used about 7 Neurons. **Known limit:**
+Grunt does not check the account plan. The available tokens cannot read
+subscriptions. On Workers Free the allocation is a hard stop. On Workers Paid,
+usage past it is billed to the account. Cloudflare says it does not train on
+Workers AI content and keeps it only as long as needed to answer. The owner's
+Cloudflare Qwen exclusion still applies; this route is Gemma only.
+
+[Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/),
+[data usage](https://developers.cloudflare.com/workers-ai/platform/data-usage/).
+
 ### Darus daily free source
 
 Owner qualification on November 20, 2026 passed an attributed Grunt reply, a native function call and a cold request with 201,095 input tokens. This measures usable input on the tested route; its maximum context is not published.
 
 Squire reuses an existing scoped Darus key or signs up one ordinary Free account.
+An existing account whose password is unknown is recovered through Darus's own
+email password reset, never registered again.
 The adapter pins `darus/deepseek-v4.1-flash-1017-FREE` and checks both the live
 free-model catalog and `/v1/tpd` before every dispatch. The Free tier advertises
 10 million provider-metered TPD tokens daily, 25 requests/minute and one
@@ -900,7 +946,7 @@ processes task and tool context for service delivery, security, debugging and
 metering even with the optional Data Program off. Retention, review limits and
 zero-retention coverage have not been independently verified. Setup enables both by default and records their current policies.
 
-NVIDIA remains an optional integration and is not in the bundled default pool while account verification is unvetted. Cloudflare Qwen is excluded from the pool by the owner's choice.
+NVIDIA remains an optional integration and is not in the bundled default pool while account verification is unvetted. Cloudflare Qwen is excluded from the pool by the owner's choice; the Cloudflare route serves Gemma 4 only.
 
 Before making changes, setup checks Node and the user service manager.
 A missing prerequisite prints its install or repair step and stops.
@@ -926,11 +972,13 @@ Use `usegrunt add <provider>` to set up a supported provider. For example,
 `usegrunt add kilo` checks the [anonymous Kilo free-model catalog](#kilo-free-models)
 after current approval without creating an account or capturing a provider key.
 
-If a provider answers a saved key with HTTP 403, or says the account is banned,
-setup stops for that provider instead of signing up again. It records the refusal
-in `refused-providers/<provider>.json` in Grunt's configuration directory, and the daemon
-stops routing to that source. Setup starts no new signup for it until you run
-`usegrunt add <provider> --force`, which clears the refusal and retries.
+If verification, routing or a signup drive detects a provider account ban,
+Grunt records it in `refused-providers/<provider>.json` in its configuration
+directory. A signup drive also reads a ban from a page error code (for example
+`/login?error=account_suspended`), including on pages the fallback operator
+observes, and ends the drive there. Setup and
+routing skip that account across restarts. Run `usegrunt add <provider> --force`
+after the provider restores access to clear the refusal and retry.
 
 When the first account-dependent job needs Squire and no session exists, setup
 runs Squire's own connect installer with the OpenCode target. Parallel jobs share
@@ -1025,15 +1073,17 @@ your configuration files and saved login are preserved. Trusty Squire still
 handles provider signup separately during setup. A server supplied through
 `GRUNT_OPENCODE_URL` keeps its own MCP connections.
 
-New conversations rotate across `deepseek-v4.1-flash-free`,
-`glm-5.3-flash-free` and `big-pickle`. Follow-ups stay with their successful
-model and session. A model that returns a quota error cools down while another
-pool member is tried; the other Grunt sources remain available when the pool
-is exhausted. OpenCode's shared per-IP free-limit signal stops the request
-immediately and cools down every model in the pool until its reported reset
-(or one minute when no reset is reported). The pool does not provide independent
-credit balances. CLI signup driver selection and failure handling follow the
-[router rules](router.md#1-greedy-first-pass-driver-cap).
+The live registry pins the primary-tier `opencode` route to
+`deepseek-v4.1-flash-free` rather than rotating `big-pickle`. Follow-ups stay
+with their session and active pool model; when the live registry narrows the
+pool, sessions move onto the remaining configured model on their next turn. When
+a multi-model pool is configured, a model that returns a quota error cools down
+while another pool member is tried; the other Grunt sources remain available
+when the pool is exhausted. OpenCode's shared per-IP free-limit signal stops the
+request immediately and cools down every model in the pool until its reported
+reset (or one minute when no reset is reported). The pool does not provide
+independent credit balances. CLI signup driver selection and failure handling
+follow the [router rules](router.md#1-greedy-first-pass-driver-cap).
 
 `GRUNT_OPENCODE_MODEL` overrides the pool with one explicit model.
 Use a currently free model from your OpenCode catalog; grunt does not buy credits
@@ -1262,8 +1312,7 @@ In registry routing, other upstream failures, timeouts and provider refusals
 switch immediately under the [router back-off and retirement policy](router.md#2-score-back-off-retirement).
 Caller cancellation stops the chain.
 When no eligible adapter remains, the API distinguishes short transient waits
-from hard global exhaustion: if a route will recover within 60 seconds (or
-`IMAGE_WAIT_SECONDS` for an image request), the API returns HTTP 429 with
+from hard global exhaustion: if a route will recover within 60 seconds, the API returns HTTP 429 with
 `Retry-After` and `X-Grunt-Pool-State: transient_error`; otherwise it fails
 fast with HTTP 402, `x-should-retry: false`, no `Retry-After`,
 `X-Grunt-Pool-State: globally_exhausted`, and `error.code: "globally_exhausted"`
@@ -1279,16 +1328,37 @@ git repository, only task text and output are sent. If the next adapter is
 Gödel Machines, it receives the approved request payload without generated
 handoff context.
 
-The static registry is maintained in `registry/adapters.json`. Its published
-form goes to `site/registry.json` (and the npm package's `dist/registry/adapters.json`):
-an adapter whose `expires` day has passed is left out, and the rest of its tier is
-scaled to keep the tier weight. `tsx src/registry.ts registry/adapters.json --publish site/registry.json`
-writes it. GitHub Pages serves it directly at
-`https://grunt.run/registry.json` (with an identical static copy at
-`/v1/registry` for older daemons). A shipped adapter id, an entry whose `install`
-is `declarative:openai` (with a strictly validated `declarative`
-OpenAI-compatible config), or an entry whose `install` is `npm:<package>`, goes
-in `adapters`; any other id goes in a top-level `candidates` list of providers
+The canonical registry is maintained in `registry/adapters.json`. The npm
+package bundles it at `dist/registry/adapters.json` after removing ended offers
+and rescaling the rest of their tier. The registry declares the input modalities
+of shipped adapters. Release `0.10.28` syncs the v4 compatibility projection
+from GitHub Pages, which omits the Gemini built-in. Write this projection with
+`tsx src/registry.ts registry/adapters.json --publish site/v4/registry.json`.
+Releases `0.10.26` and `0.10.27` sync `https://grunt.run/v3/registry.json` (`--publish-v3`),
+which omits `declarative:app` entries requiring `seedFiles` (such as `copilot`)
+and strips `auth.logoutArgs` and `auth.codeQueryParam` so `0.10.26` and `0.10.27` validate cleanly.
+Releases up to `0.10.25` reject the whole registry when a shipped adapter other
+than Kilo lists image input, when it lists a `builtin:` adapter they do not
+know, or when a `declarative:app` entry includes `seedFiles`, `auth.logoutArgs`, or `auth.codeQueryParam`.
+The older feeds therefore list every other adapter as text only and leave
+out adapters added later, such as `cloudflare` and `copilot`. The v2 projection (`tsx src/registry.ts registry/adapters.json --publish-v2 site/v2/registry.json`)
+is served at `https://grunt.run/v2/registry.json` for `0.10.24` and `0.10.25`.
+A v1-compatible projection (`tsx src/registry.ts registry/adapters.json --publish-v1 site/registry.json`)
+also omits `declarative:app` entries and rescales the remaining tier weights,
+published at `https://grunt.run/registry.json` (with an identical static copy
+at `/v1/registry`) so older daemons (`<= 0.10.21`) continue syncing updates
+cleanly. Clients on `0.10.22` and `0.10.23` also query `/registry.json` and
+accept that v1-compatible feed without falling back to raw GitHub, so
+discovering and adding `declarative:app` entries such as `omi` requires
+updating to `usegrunt >= 0.10.24` (which switched primary sync to
+`https://grunt.run/v2/registry.json`, upgrades pre-v2 caches, and uses the
+effective synced registry during `usegrunt add`). Image routes beyond Kilo
+need `>= 0.10.26` (v3 feed), and `declarative:app` entries using `seedFiles`,
+`auth.logoutArgs`, or `auth.codeQueryParam` (such as `copilot` and enhanced `omi`) need `>= 0.10.28` (v4 feed). A shipped adapter id, an entry whose `install` is `declarative:openai`
+(with a strictly validated `declarative` OpenAI-compatible config), an entry
+whose `install` is `declarative:app` (with a strictly validated `declarativeApp`
+sandboxed CLI config), or an entry whose `install` is `npm:<package>`, goes in
+`adapters`; any other id goes in a top-level `candidates` list of providers
 awaiting an adapter, which every client ignores. Declarative entries carry
 public HTTPS origins only (never IP literals, loopback, link-local, or private
 hosts, with public resolved IP enforcement at connection time), pinned free
@@ -1304,10 +1374,9 @@ identifiers are ignored locally and cannot install new code.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
-If-None-Match. It tries `https://grunt.run/registry.json` first and falls back
-to `https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json`
-if that default endpoint is unreachable, invalid or older than the retained
-registry. An explicit `GRUNT_REGISTRY_URL` is used on its own. It writes the
+If-None-Match. It reads the canonical registry from
+`https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json`.
+An explicit `GRUNT_REGISTRY_URL` overrides this URL. It writes the
 valid registry and ETag atomically in a private `registry.json` in its existing
 config directory. A fetch or cache failure keeps the last good list, falling back
 to the packaged list on a fresh install.
@@ -1389,8 +1458,9 @@ a provider Retry-After wins. Retirement is unchanged.
 Use `npx usegrunt add freepi` for its GitHub device signup; setup automatically
 records the current material trace-sale policy. Every inference additionally requires
 `X-Grunt-Context: public`; handoff and image requests are excluded.
-Ordinary Pi sessions do not add that header. All spendable wallets must be zero
-before and after inference, and the exact current free offer must remain valid.
+Ordinary Pi sessions do not add that header. All purchased, premium and USD wallets
+must be zero before and after inference (Free-Pi's own granted bonus balances
+may remain), and the exact current free offer must remain valid.
 Synthetic qualification passed tools, 201,074 input tokens and actual Grunt
 attribution; it did not authorize submitting game or private-project content.
 See the [Free-Pi guide](providers/freepi.md) for account-dependent allowances,

@@ -14,8 +14,10 @@ import {
   declarativeSquireStore,
   declarativeTransport,
   isCatalogOfferZeroPrice,
+  isDeclarativeAllowedHost,
   isPublicResolvedAddress,
   isUsageZeroCost,
+  matchesDeclarativeModel,
   setupDeclarativeApi
 } from './declarative-api.js';
 import { setupFallbacks } from './fallback-setup.js';
@@ -666,4 +668,242 @@ it.each(['expires', 'inactive', 'mutated'] as const)('rechecks registry entry an
   await expect(pendingCompletion).rejects.toMatchObject({ code: 'refused', message: expect.stringContaining('expired or changed before connection') });
   expect(completionHttps).not.toHaveBeenCalled();
   await completionSource.close();
+});
+
+it('handles null tool_calls, header-attested bare upstream model IDs, and strictly scoped Squire allowed_hosts', async () => {
+  // 1) Exact-host preservation + verified per-provider extra vault hosts only.
+  for (const host of ['api.inferall.ai', 'inferall.ai', '*.inferall.ai']) {
+    expect(isDeclarativeAllowedHost('inferall', host, 'api.inferall.ai', 'inferall.ai')).toBe(true);
+  }
+  for (const host of ['api.exaone.ai', 'id.exaone.ai', 'docs.exaone.ai', '*.exaone.ai']) {
+    expect(isDeclarativeAllowedHost('exaone', host, 'api.exaone.ai', 'id.exaone.ai')).toBe(true);
+  }
+  for (const host of ['api.anyapi.ai', 'dash.anyapi.ai', '*.anyapi.ai']) {
+    expect(isDeclarativeAllowedHost('anyapi', host, 'api.anyapi.ai', 'dash.anyapi.ai')).toBe(true);
+  }
+  for (const host of ['api.orcarouter.ai', 'www.orcarouter.ai', '*.orcarouter.ai']) {
+    expect(isDeclarativeAllowedHost('orcarouter', host, 'api.orcarouter.ai', 'www.orcarouter.ai')).toBe(true);
+  }
+  // Unverified sibling hosts, foreign hosts, and mismatched provider hosts are rejected.
+  expect(isDeclarativeAllowedHost('exaone', 'other.exaone.ai', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
+  expect(isDeclarativeAllowedHost('exaone', 'evil.example', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
+  expect(isDeclarativeAllowedHost('exaone', '*.ai', 'api.exaone.ai', 'id.exaone.ai')).toBe(false);
+  expect(isDeclarativeAllowedHost('exaone', '*.exaone.ai', 'api.github.io', 'id.github.io')).toBe(false);
+  expect(isDeclarativeAllowedHost('anyapi', 'other.anyapi.ai', 'api.anyapi.ai', 'dash.anyapi.ai')).toBe(false);
+  expect(isDeclarativeAllowedHost('orcarouter', 'other.orcarouter.ai', 'api.orcarouter.ai', 'www.orcarouter.ai')).toBe(false);
+  // Shared-parent hosting suffixes and cross-tenant hosts/wildcards are always rejected.
+  for (const host of ['other-tenant.github.io', '*.github.io', 'github.io']) {
+    expect(isDeclarativeAllowedHost('tenant-api', host, 'api-tenant.github.io', 'auth-tenant.github.io')).toBe(false);
+  }
+  for (const host of ['other-tenant.vercel.app', '*.vercel.app']) {
+    expect(isDeclarativeAllowedHost('tenant-api', host, 'api-tenant.vercel.app', 'auth-tenant.vercel.app')).toBe(false);
+  }
+  for (const host of ['other.promo.example', '*.promo.example', 'promo.example']) {
+    expect(isDeclarativeAllowedHost('promo', host, 'api.promo.example', 'www.promo.example')).toBe(false);
+  }
+  expect(isDeclarativeAllowedHost('promo', '*.co.uk', 'api.co.uk', 'www.co.uk')).toBe(false);
+  expect(isDeclarativeAllowedHost('promo', 'evil.example', 'api.promo.example', 'promo.example')).toBe(false);
+
+  // 2) Model matching accepts bare upstream ID only with exact zero-fallback x-orca-route attestation.
+  expect(matchesDeclarativeModel('hy4-preview', 'tencent/hy4-preview-free', new Headers({ 'x-orca-route': 'model=tencent/hy4-preview-free; fallback=0' }))).toBe(true);
+  expect(matchesDeclarativeModel('hy4-preview', 'tencent/hy4-preview-free')).toBe(false);
+  expect(matchesDeclarativeModel('hy4-preview', 'tencent/hy4-preview-free', new Headers({ 'x-orca-route': 'model=tencent/hy4-preview-free; fallback=1' }))).toBe(false);
+  expect(matchesDeclarativeModel('paid-model', 'tencent/hy4-preview-free', new Headers({ 'x-orca-route': 'model=tencent/hy4-preview-free; fallback=0' }))).toBe(false);
+  expect(matchesDeclarativeModel('tencent/hy4-preview', 'tencent/hy4-preview-free', new Headers({ 'x-orca-route': 'model=tencent/hy4-preview; fallback=0' }))).toBe(false);
+
+  // 3) Non-streaming completion with `tool_calls: null` (EXAONE wire format) + attested bare model ID.
+  const exaoneLike = promoAdapter({
+    id: 'exaone-like',
+    model: 'tencent/hy4-preview-free',
+    signup: 'https://www.promo.example/register',
+    declarative: { ...promoAdapter().declarative, zeroPriceCheck: 'none', stream: false }
+  });
+  await approve(exaoneLike);
+  const { fetcher } = await startSyntheticServer((_req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('x-orca-route', 'model=tencent/hy4-preview-free; fallback=0');
+    res.end(JSON.stringify({
+      model: 'hy4-preview',
+      choices: [{ finish_reason: 'stop', message: { content: 'OK', tool_calls: null, refusal: null } }],
+      usage: { prompt_tokens: 10, completion_tokens: 2 }
+    }));
+  });
+  const source = new DeclarativeApi(exaoneLike.id, {
+    directory,
+    adapter: () => exaoneLike,
+    fetcher,
+    now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-key' })
+  });
+  const reply = await source.complete(sampleRequest(exaoneLike.id), AbortSignal.timeout(3000));
+  expect(reply).toMatchObject({ text: 'OK', servedModel: 'tencent/hy4-preview-free', free: true });
+
+  // 4) setupDeclarativeApi accepts verified extra vault hosts and auth_strategy: null for promoted providers.
+  const exaone = promoAdapter({
+    id: 'exaone',
+    model: 'k-exaone_v2.5',
+    signup: 'https://id.exaone.ai/signup',
+    declarative: {
+      ...promoAdapter().declarative,
+      baseUrl: 'https://api.exaone.ai',
+      zeroPriceCheck: 'none',
+      stream: false
+    }
+  });
+  await approve(exaone);
+  const squire = {
+    call: vi.fn(async () => ({
+      credentials: [{
+        service: 'exaone',
+        label: DECLARATIVE_STORE_LABEL,
+        reference: 'vault://exaone-1',
+        allowed_hosts: ['api.exaone.ai', 'id.exaone.ai', 'docs.exaone.ai', '*.exaone.ai'],
+        field_names: ['value'],
+        auth_strategy: null
+      }]
+    })),
+    credentials: {
+      list: vi.fn(async () => []),
+      grant: vi.fn(async () => ({ base_url: 'https://api.exaone.ai', token: 'synthetic-exaone-token' }))
+    },
+    runs: { start: vi.fn(), get: vi.fn() }
+  };
+  const notifications: string[] = [];
+  await setupDeclarativeApi(exaone, {
+    directory,
+    squire: squire as never,
+    notify: line => notifications.push(line),
+    background: false,
+    fetcher,
+    now: () => NOW
+  });
+  expect(notifications).toContain('exaone: declarative free route connected');
+
+  // 5) setupDeclarativeApi rejects credentials scoped to cross-tenant hosts or shared-parent wildcards.
+  const hostedTenant = promoAdapter({
+    id: 'hosted-tenant',
+    signup: 'https://auth-tenant.github.io/signup',
+    declarative: {
+      ...promoAdapter().declarative,
+      baseUrl: 'https://api-tenant.github.io',
+      zeroPriceCheck: 'none',
+      stream: false
+    }
+  });
+  await approve(hostedTenant);
+  for (const badHosts of [
+    ['api-tenant.github.io', 'other-tenant.github.io'],
+    ['api-tenant.github.io', '*.github.io']
+  ]) {
+    const grant = vi.fn();
+    await expect(setupDeclarativeApi(hostedTenant, {
+      directory,
+      squire: {
+        call: vi.fn(async () => ({
+          credentials: [{
+            service: hostedTenant.id,
+            label: DECLARATIVE_STORE_LABEL,
+            reference: 'vault://tenant-1',
+            allowed_hosts: badHosts,
+            field_names: ['value'],
+            auth_strategy: null
+          }]
+        })),
+        credentials: { list: vi.fn(async () => []), grant },
+        runs: { start: vi.fn(), get: vi.fn() }
+      } as never,
+      notify: () => {},
+      background: true,
+      fetcher,
+      now: () => NOW
+    })).rejects.toThrow(/has no saved free API key/);
+    expect(grant).not.toHaveBeenCalled();
+  }
+  await source.close();
+});
+
+it('lets an active compatibleApi stream finish on the old client when a registry refresh replaces it for new requests', async () => {
+  let currentModel = 'deepseek-v4.1-v1';
+  const makeEntry = (): DeclarativeAdapter => promoAdapter({
+    id: 'runcrate',
+    model: currentModel,
+    declarative: {
+      ...promoAdapter().declarative,
+      baseUrl: 'https://api.runcrate.ai',
+      zeroPriceCheck: 'none',
+      stream: true,
+      compatibleApi: {
+        reportStream: true,
+        noConsent: true
+      }
+    }
+  });
+  const encoder = new TextEncoder();
+  let releaseFirstStream!: () => void;
+  const firstStreamRelease = new Promise<void>(resolve => { releaseFirstStream = resolve; });
+  let firstChunkSent!: () => void;
+  const firstChunkReady = new Promise<void>(resolve => { firstChunkSent = resolve; });
+  const seenModels: string[] = [];
+
+  const fetcher: typeof fetch = vi.fn(async (_input, init) => {
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+    const model = parsed.model ?? '';
+    seenModels.push(model);
+    if (model === 'deepseek-v4.1-v1') {
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: 'part1-' }, finish_reason: null }] })}\n\n`));
+          firstChunkSent();
+          await firstStreamRelease;
+          if (init?.signal?.aborted) {
+            controller.error(init.signal.reason ?? new Error('aborted'));
+            return;
+          }
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: 'part2' }, finish_reason: 'stop' }] })}\n\n`));
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        }
+      });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: `from-${model}` }, finish_reason: 'stop' }] })}\n\n`));
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      }
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  });
+
+  const source = new DeclarativeApi('runcrate', {
+    directory,
+    adapter: () => makeEntry(),
+    loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' }),
+    fetcher,
+    now: () => NOW
+  });
+  try {
+    const request: ModelRequest = {
+      model: 'runcrate',
+      messages: [{ role: 'user', content: 'hello' }],
+      cwd: directory,
+      tools: [],
+      stream: true
+    };
+    const first = source.complete(request, AbortSignal.timeout(5000));
+    await firstChunkReady;
+
+    // Refresh the registry model while the first stream is still active.
+    currentModel = 'deepseek-v4.1-v2';
+    const second = await source.complete(request, AbortSignal.timeout(5000));
+    expect(second.text).toBe('from-deepseek-v4.1-v2');
+
+    // The in-flight stream must complete uninterrupted on the old client.
+    releaseFirstStream();
+    await expect(first).resolves.toMatchObject({ text: 'part1-part2' });
+    expect(seenModels).toEqual(['deepseek-v4.1-v1', 'deepseek-v4.1-v2']);
+  } finally {
+    await source.close();
+  }
 });

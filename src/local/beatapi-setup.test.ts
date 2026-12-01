@@ -6,6 +6,8 @@ import { setupBeatAPI } from './beatapi-setup.js';
 import { BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant, writeBeatAPIGrant } from './beatapi.js';
 import { BeatAPI } from './beatapi.js';
 import { RefusalSource, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
+import { Sources } from './source.js';
+import { bundledRegistry } from '../registry.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { planSteps } from './fixtures/key-only-goal.js';
 let directory: string;
@@ -174,6 +176,34 @@ it.each([
   await rm(beatapiGrantPath(directory));
   await setupBeatAPI({ directory, ...f });
   expect(f.squire.signup).toHaveBeenCalledOnce();
+});
+
+it.each(['availability', 'inference'] as const)('persists a BeatAPI ban discovered during %s', async operation => {
+  await savedReceipt();
+  const f = fixture(), signal = AbortSignal.timeout(5000);
+  const request = { model: 'beatapi', cwd: directory, messages: [], tools: [], stream: false };
+  const ban = Response.json({ error: { message: 'Free credit abuse across multiple accounts' } }, { status: 401 });
+  if (operation === 'inference') f.fetcher.mockResolvedValueOnce(freeUsage());
+  f.fetcher.mockResolvedValueOnce(ban);
+  const route = () => new RefusalSource(new BeatAPI({ directory, fetcher: f.fetcher }), directory);
+  const running = route();
+  try {
+    if (operation === 'availability') await expect(running.available(signal)).resolves.toBe(false);
+    else await expect(running.complete(request, signal)).rejects.toMatchObject({ code: 'refused' });
+  } finally { await running.close(); }
+  await expect(readProviderRefusal(directory, 'beatapi')).resolves.toBeDefined();
+  await expect(setupBeatAPI({ directory, ...f })).rejects.toThrow('usegrunt add beatapi --force');
+  noProvisioning(f);
+  f.fetcher.mockClear();
+
+  const restarted = new Sources([route()], { registry: () => bundledRegistry });
+  try {
+    expect(restarted.retired('beatapi')).toBe(true);
+    expect(restarted.needsSignup('beatapi')).toBe(false);
+    await expect(restarted.check('beatapi', signal)).resolves.toMatchObject({ outcome: 'deferred', code: 'refused' });
+    await expect(restarted.complete(request, signal)).rejects.toThrow();
+    expect(f.fetcher).not.toHaveBeenCalled();
+  } finally { await restarted.close(); }
 });
 
 it("reuses a saved Grunt-owned BeatAPI key in Squire's real summary shape when it passes the free checks, without a signup", async () => {

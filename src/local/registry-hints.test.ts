@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { BrowserSquire, setupProviders, squireStore } from './setup.js';
-import { bundledRegistry, validateRegistry } from '../registry.js';
+import { BrowserSquire, PROVIDER_HINTS, setupProviders, squireStore } from './setup.js';
+import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 
 afterEach(() => { vi.restoreAllMocks(); });
@@ -20,7 +20,9 @@ const synced = (id: string, fields: Record<string, unknown>): Registry => {
 it('appends registry hints to the drive goal and derives the Squire store from the vault service', async () => {
   const entry = bundledRegistry.adapters.find(a => a.id === 'aperture-ai')!;
   const [first] = await driveCalls('aperture-ai', 'https://www.aperture-ai.run/login.html');
-  expect(String(first!.goal)).toContain(`Provider hints (page, control, value, in order): ${entry.hints}`);
+  expect(String(first!.goal)).toContain(`${PROVIDER_HINTS}${entry.hints}`);
+  // Hints script a new signup; an existing account skips the steps it has done.
+  expect(PROVIDER_HINTS).toContain('for an existing account, skip the steps already done');
   expect(first!.store).toEqual({ service: 'aperture-ai', label: 'Grunt Free', api_hosts: ['www.aperture-ai.run'], auth_shape: 'bearer' });
 });
 
@@ -29,7 +31,7 @@ it('puts hints before the shared safety rules, which stay last', async () => {
   const goal = String(custom!.goal);
   expect(goal.indexOf('Provider hints')).toBeLessThan(goal.indexOf('Accept required provider Terms of Service'));
   expect(goal.indexOf('Provider hints')).toBeLessThan(goal.search(/Grunt setup enables this free source|Do not opt in to optional/));
-  expect(goal.endsWith('Leave optional consent unchecked.')).toBe(true);
+  expect(goal.endsWith('Leave optional consent unchecked. Never start a purchase, upgrade or paid trial: only the free plan is wanted.')).toBe(true);
 });
 
 it('uses hints from the synced registry, as for provider routes', async () => {
@@ -79,7 +81,7 @@ it('drops the hints at runtime rather than exceed the 4000-character drive goal'
 });
 
 it('keeps every shipped hinted drive goal within the limit', async () => {
-  for (const entry of bundledRegistry.adapters.filter(a => a.hints)) {
+  for (const entry of publishedRegistry(bundledRegistry).adapters.filter(a => a.hints)) {
     const [first] = await driveCalls(entry.id, entry.signup ?? `https://${entry.id}.test/`);
     expect(String(first!.goal).length).toBeLessThanOrEqual(4000);
     expect(String(first!.goal)).toContain('Provider hints');
@@ -161,7 +163,6 @@ it.each([
   ['beatapi', 'grunt', 'api.beatapi.io'],
   ['kenari', 'Grunt Free', 'kenari.id'],
   ['goedel', 'Grunt Free', 'api.goedelmachines.com'],
-  ['fikra', 'Grunt Free', 'api.fikraapi.co.ke'],
   ['openference', 'Grunt Free', 'api.openference.com'],
   ['darus', 'Grunt Free', 'gateway.darusalfatah.id'],
   ['aperture-ai', 'Grunt Free', 'www.aperture-ai.run'],
@@ -195,5 +196,14 @@ it.each([
   ['kenari', "On /overview open 'API Keys' (/keys). Press 'Buat API Key', type the supplied key_name in 'Label (opsional)', then open 'Pengaturan lanjutan', choose 'Model tertentu' and tick the checkbox 'ernie-5-5-flash-preview:free' (scroll to it; do not type into 'Cari model...'). Press 'Buat Key'. The new key is shown once: press its copy button so it is stored, then finish. Never press 'Ganti key' (rotate) or 'Cabut key' (revoke)."]
 ])('delivers the owner-specified signup hint to Squire for %s', async (provider, hint) => {
   const [drive] = await driveCalls(provider, `https://${provider}.test/overview`);
-  expect(String(drive!.goal)).toContain(`Provider hints (page, control, value, in order): ${hint}`);
+  expect(String(drive!.goal)).toContain(`${PROVIDER_HINTS}${hint}`);
+});
+
+it('does not duplicate registry hints when the custom goal already embeds them', async () => {
+  const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi')!;
+  const customGoal = `Complete Omi CLI sign-in. ${omi.hints} Finish.`;
+  const [drive] = await driveCalls('omi', omi.signup!, { goal: customGoal });
+  const goal = String(drive!.goal);
+  expect(goal).not.toContain(PROVIDER_HINTS.trim());
+  expect(goal.split(omi.hints!).length - 1).toBe(1);
 });

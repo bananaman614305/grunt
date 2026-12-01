@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { configRoot } from '../brand.js';
@@ -23,20 +22,23 @@ import {
   prepareAppDirectories,
   readAppState,
   requireSandboxBackend,
+  resolveInstalledBinary,
   runSandboxedCommand,
   sandboxPathsFor,
+  seedAppHomeFiles,
   spawnSandboxed,
   withAppLock,
   writeAppState
 } from './app-sandbox.js';
 import type { DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
-import { observeAttemptDispatch } from './diagnostics.js';
+import { observeAttemptDispatch } from './diagnostic-types.js';
 import { userTurns } from './harness.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, completionEnding, messageText, preventReplay, replayTimeout, requestRefusal, withEnding } from './source.js';
-import type { Completion, ModelRequest, Source } from './source.js';
+import { SourceError, completionEnding, messageText, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
+import type { Completion, ModelRequest, Source } from './source-contract.js';
+import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { compileToolSchemas } from './tool-schema.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -44,7 +46,7 @@ const SIGNUP_BACKOFF_MS = 12 * 60 * 60 * 1000;
 const SAFE_SESSION_ID = /^[A-Za-z0-9._:][A-Za-z0-9._:-]{0,127}$/;
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-const stripAnsi = (value: string) => value.replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '').replaceAll('\r', '');
+const stripAnsi = (value: string) => stripAnsiCodes(value).replaceAll('\r', '');
 
 export function declarativeAppRetired(adapter: Pick<Adapter, 'status' | 'expires'>, now = Date.now()): boolean {
   if (adapter.status === 'inactive' || adapter.status === 'expiring') return true;
@@ -224,7 +226,7 @@ export class DeclarativeApp implements Source {
     const state = await readAppState(this.id, this.directory);
     const paths = appSandboxPaths(this.id, this.directory);
     if (!state || state.installerFingerprint !== installerFingerprint(adapter.declarativeApp.installer)
-      || !existsSync(join(paths.pkg, state.binaryRelPath))) {
+      || !(await resolveInstalledBinary(paths.pkg, state.binaryRelPath))) {
       throw new SourceError('not_installed', `${this.id} sandboxed app is not installed; run usegrunt add ${this.id}`);
     }
     const authed = await checkAppAuth(adapter, this.directory, state.binaryRelPath, signal, this.options.backend);
@@ -301,6 +303,7 @@ export class DeclarativeApp implements Source {
     if (!prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);
 
     const paths = await prepareAppDirectories(this.id, this.directory);
+    await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
     const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
     let dispatched = false;
     try {
@@ -444,6 +447,7 @@ export class DeclarativeApp implements Source {
 
 export interface DeclarativeAppSignupSquire {
   signup?(service: string, url: string, goal: string, facts?: Record<string, string>): Promise<void>;
+  cancelSignup?(service: string): Promise<void>;
 }
 
 function validateAuthUrl(raw: string, auth: Extract<DeclarativeAppAuth, { type: 'browser-url' | 'device-code' }>): URL | undefined {
@@ -466,6 +470,7 @@ export async function setupDeclarativeApp(
     connect?: () => Promise<void>;
     signal?: AbortSignal;
     background: boolean;
+    force?: boolean;
     fetcher?: typeof fetch;
     now?: () => number;
     backend?: SandboxBackend;
@@ -494,6 +499,7 @@ export async function setupDeclarativeApp(
   // Hold the per-app lock across auth recheck, backoff check, pre-login attempt
   // persistence, browser login, post-login verification, and final state update.
   await withAppLock(`${resolve(directory)}:${adapter.id}`, async () => {
+    await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
     const state = (await readAppState(adapter.id, directory)) ?? installedState;
 
     // Strict single-login reuse: recheck under the lock so concurrent setup calls
@@ -508,7 +514,7 @@ export async function setupDeclarativeApp(
       notify(`${adapter.id}: sandboxed app ready (no login required)`);
       return;
     }
-    if (state.signupBackoffUntil !== undefined && state.signupBackoffUntil > currentNow()) {
+    if (!options.force && state.signupBackoffUntil !== undefined && state.signupBackoffUntil > currentNow()) {
       throw new Error(`${adapter.id} sign-in is backed off until ${new Date(state.signupBackoffUntil).toISOString()}`);
     }
     if (options.background) {
@@ -541,6 +547,8 @@ export async function setupDeclarativeApp(
     const { mounts } = await collectHostRuntimeMounts({ needsUv: adapter.declarativeApp.installer.type === 'uv' });
 
     let pairing: Promise<void> | undefined;
+    let pairingSettled = false;
+    let cancelBrowserAfterLogin = false;
     let capturedUrl: string | undefined;
     let capturedCode: string | undefined;
     let failure: Error | undefined;
@@ -548,19 +556,37 @@ export async function setupDeclarativeApp(
     const maybeStartBrowser = () => {
       if (pairing || !capturedUrl) return;
       if (auth.type === 'device-code' && !capturedCode) return;
-      const url = capturedUrl;
+      let url = capturedUrl;
       const code = capturedCode;
+      if (auth.type === 'device-code' && auth.codeQueryParam && code) {
+        const parsed = new URL(url);
+        if (!parsed.searchParams.has(auth.codeQueryParam)) {
+          parsed.searchParams.set(auth.codeQueryParam, code);
+          url = parsed.href;
+        }
+      }
+      const label = adapter.declarativeApp.name ?? adapter.id;
       const goal = [
-        `Complete the ${adapter.declarativeApp.name ?? adapter.id} CLI sign-in started by Grunt using this user's existing account or a free account.`,
+        `Complete the ${/\bcli\b/i.test(label) ? label : `${label} CLI`} sign-in started by Grunt using this user's existing account or a free account.`,
         ...(code ? [`Enter the verification code ${code}.`] : []),
         ...(adapter.hints ? [adapter.hints] : []),
         'Do not add a payment method, pay, top up, or switch to a paid plan. Authorize only this CLI sign-in and finish.'
       ].join(' ');
-      pairing = squire.signup!(adapter.id, url, goal, code ? { user_code: code } : undefined);
-      void pairing.catch(err => {
-        failure = err instanceof Error ? err : new Error(`${adapter.id} browser sign-in failed`);
-        lifetime.abort();
-      });
+      pairing = squire.signup!(
+        adapter.id,
+        url,
+        goal,
+        code ? { user_code: code, code, verification_code: code } : undefined
+      );
+      void pairing.then(
+        () => { pairingSettled = true; },
+        err => {
+          pairingSettled = true;
+          if (cancelBrowserAfterLogin) return;
+          failure = err instanceof Error ? err : new Error(`${adapter.id} browser sign-in failed`);
+          lifetime.abort(failure);
+        }
+      );
     };
 
     const handleCandidateUrl = (raw: string) => {
@@ -605,9 +631,22 @@ export async function setupDeclarativeApp(
       });
       if (failure) throw failure;
       if (result.code !== 0 || !pairing) throw new Error(`${adapter.id} CLI login did not complete`);
-      await pairing;
-
-      if (!(await checkAppAuth(adapter, directory, state.binaryRelPath, signal, backend))) {
+      let authed = false;
+      if (!pairingSettled && squire.cancelSignup) {
+        authed = await checkAppAuth(adapter, directory, state.binaryRelPath, signal, backend);
+        if (authed) {
+          // The CLI already saved its credentials and exited cleanly while the browser
+          // driver is still observing the post-approval confirmation page.
+          cancelBrowserAfterLogin = true;
+          await squire.cancelSignup(adapter.id).catch(() => {});
+          await pairing.catch(() => {});
+        }
+      }
+      if (!authed) {
+        await pairing;
+        authed = await checkAppAuth(adapter, directory, state.binaryRelPath, signal, backend);
+      }
+      if (!authed) {
         throw new Error(`${adapter.id} login completed but status check still reports signed out`);
       }
       await writeAppState(adapter.id, {
@@ -625,9 +664,14 @@ export async function setupDeclarativeApp(
         signupBackoffUntil: Math.max(attemptState.signupBackoffUntil ?? 0, failedAt + SIGNUP_BACKOFF_MS),
         lastSignupFailure: 'signup_failed'
       }, directory).catch(() => {});
-      throw err;
+      throw failure ?? err;
     } finally {
       lifetime.abort();
+      if (pairing && !pairingSettled && squire.cancelSignup) {
+        cancelBrowserAfterLogin = true;
+        await squire.cancelSignup(adapter.id).catch(() => {});
+        await pairing.catch(() => {});
+      }
       await opener.close();
       await rm(loginWork, { recursive: true, force: true }).catch(() => {});
     }

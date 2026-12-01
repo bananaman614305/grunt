@@ -1,0 +1,276 @@
+import { randomUUID } from 'node:crypto';
+import type { ObservedQuota, SellerQuota } from './quota-policy.js';
+import { currentDiagnosticContext, diagnosticFinishReasons, providerFinishReasons } from './diagnostic-types.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
+
+export type ErrorCode = 'not_installed' | 'logged_out' | 'quota' | 'timeout' | 'upstream' | 'refused' | 'cancelled';
+
+export type ProviderFailureCause =
+  | 'transient'
+  | 'exhausted'
+  | 'auth_invalid'
+  | 'banned'
+  | 'offer_ended'
+  | 'unconfigured';
+
+export const providerFailureCauses = new Set<ProviderFailureCause>([
+  'transient',
+  'exhausted',
+  'auth_invalid',
+  'banned',
+  'offer_ended',
+  'unconfigured'
+]);
+
+export class SourceError extends Error {
+  replay?: 'safe' | 'unsafe';
+  failureCause?: ProviderFailureCause;
+  constructor(public code: ErrorCode, message: string, public retryAfter?: number, public output?: string, public diagnostics?: SafeDiagnosticMetadata) { super(message); }
+}
+
+// Returned when every candidate route failed or is unavailable. `terminal` distinguishes
+// hard global exhaustion (HTTP 402, stop retrying) from a short transient wait (HTTP 429).
+export class PoolExhaustedError extends SourceError {
+  readonly terminal: boolean;
+  readonly poolState: 'transient_error' | 'globally_exhausted';
+  constructor(message: string, options: {
+    terminal: boolean;
+    retryAfter?: number;
+    code?: ErrorCode;
+    diagnostics?: SafeDiagnosticMetadata;
+    output?: string;
+  }) {
+    super(options.code ?? 'quota', message, options.retryAfter, options.output, options.diagnostics);
+    this.terminal = options.terminal;
+    this.poolState = options.terminal ? 'globally_exhausted' : 'transient_error';
+    this.failureCause = options.terminal ? 'exhausted' : 'transient';
+  }
+}
+
+export function canReplay(error: SourceError) {
+  return error.code !== 'cancelled' && !(error instanceof RequestError)
+    && (error.replay === 'safe' || error.replay === undefined && error.code !== 'timeout');
+}
+
+export function replayTimeout(message: string, safe: boolean) {
+  const error = new SourceError('timeout', message);
+  error.replay = safe ? 'safe' : 'unsafe';
+  return error;
+}
+
+// Keep observation-only timeouts separate from failure signatures used by routing.
+const outputDeadlineFailures = new WeakSet<SourceError>();
+export const markOutputDeadlineFailure = (error: SourceError) => { outputDeadlineFailures.add(error); };
+export const isOutputDeadlineFailure = (error: unknown) => error instanceof SourceError && outputDeadlineFailures.has(error);
+
+export function preventReplay(error: unknown, message: string): SourceError {
+  const failure = error instanceof SourceError ? error : new SourceError('upstream', message);
+  failure.replay = 'unsafe';
+  return failure;
+}
+
+// The request's own shape (tools, schema, tool conversation) was refused before any provider was reached.
+// failureReason 'request_*' marks it so routing never counts it as provider health.
+export const requestRefusal = (message: string, failureReason: 'request_tools' | 'request_tool_schema' = 'request_tools') =>
+  new SourceError('refused', message, undefined, undefined, { failureReason });
+
+// The client sent something grunt cannot translate. This is a request problem,
+// not a source failure: it is raised before routing, so no source is tried and
+// none gets a cooldown. The API answers it with HTTP 400.
+export class RequestError extends SourceError {
+  constructor(message: string) { super('refused', message); }
+}
+
+export interface TextContentPart { type: 'text'; text: string }
+export interface ImageContentPart { type: 'image_url'; image_url: { url: string; detail?: 'auto' | 'low' | 'high' } }
+export type ContentPart = TextContentPart | ImageContentPart;
+export type MessageContent = string | ContentPart[];
+
+export function messageText(content: MessageContent): string {
+  return typeof content === 'string' ? content
+    : content.filter((part): part is TextContentPart => part.type === 'text').map(part => part.text).join('\n');
+}
+
+export function messageBytes(content: MessageContent): number {
+  return typeof content === 'string' ? Buffer.byteLength(content)
+    : content.reduce((total, part) => total + Buffer.byteLength(part.type === 'text' ? part.text : part.image_url.url), 0);
+}
+
+export interface Message { role: string; content: MessageContent; tool_call_id?: string; tool_calls?: ToolCall[] }
+export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string } }
+export type Tool = { type: 'function'; function: { name: string; description?: string; parameters: unknown } } | { type: string; [key: string]: unknown };
+
+export interface ModelRequest {
+  model: string;
+  messages: Message[];
+  userMessages?: string[];
+  tools: Tool[];
+  expectedFunctionCall?: { name?: string };
+  cwd: string;
+  stream: boolean;
+  maxTokens?: number;
+  imageInput?: boolean;
+  // Explicitly requires an image-capable route; never falls back to text-only image substitution.
+  requireImage?: boolean;
+  handoffPrompt?: string;
+  // Optional caller/harness session identifier for cross-turn route pinning.
+  sessionId?: string;
+  // Optional fallback anchor (first user turn from an earlier Responses API turn via previous_response_id).
+  conversationAnchor?: string;
+  // The local client reviewed the entire request for public-only providers.
+  publicContext?: true;
+}
+
+export function lengthLimited(reason: unknown) {
+  return reason === 'length' || reason === 'max_tokens';
+}
+
+// An unfinished tool call cannot be executed. Keep visible text and measured usage.
+export function truncatedCompletion(content: unknown, usage?: { prompt_tokens?: unknown; completion_tokens?: unknown }, finish: unknown = 'length', attestation?: Pick<Completion, 'servedModel' | 'free'>): Completion {
+  const input = usage?.prompt_tokens, output = usage?.completion_tokens;
+  return withEnding({ ...attestation, text: typeof content === 'string' ? content : '', finishReason: 'length',
+    ...(typeof input === 'number' && Number.isSafeInteger(input) && input >= 0 ? { inputTokens: input } : {}),
+    ...(typeof output === 'number' && Number.isSafeInteger(output) && output >= 0 ? { outputTokens: output } : {}) }, completionEnding(finish, usage, false));
+}
+
+// Arguments of a call the client will execute must be one JSON object. Blank arguments are the
+// conventional empty call and become "{}", as the Messages encoding has always done.
+function usableArguments(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim() === '' ? '{}' : value;
+  try { const parsed: unknown = JSON.parse(text); return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? text : undefined; }
+  catch { return undefined; }
+}
+
+// The one gate every source reply passes before routing or a client sees it. An unparseable call is
+// never returned as complete: the client would store it, and the unusable arguments then make every
+// later request of that conversation fail validation. A reply that hit its output budget keeps its
+// text as a length-limited completion, whatever finish_reason the provider claimed. Anything else is
+// an invalid sample, so routing records a short bench and the task continues on another source.
+export function guardToolCalls(result: Completion, request: Pick<ModelRequest, 'maxTokens'>): Completion {
+  if (!result.calls?.length) {
+    // A reply that says it ended in a tool call but carries none cannot be executed, and the client would treat the
+    // text as a finished answer. Only the provider's own finish_reason decides; text is never inspected or changed.
+    const finish = endingOf(result)?.finish, claimed = finish === 'tool_calls' || finish === 'function_call';
+    if (!claimed || result.finishReason === 'length') return result;
+    const budget = request.maxTokens;
+    if (budget !== undefined && result.outputTokens !== undefined && result.outputTokens >= budget) return withEnding({ ...result, finishReason: 'length' }, { ...endingOf(result), finish: 'length' });
+    throw new SourceError('upstream', 'Source ended in a tool call but returned none', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+  }
+  const fixed = result.calls.map(call => usableArguments(call?.function?.arguments));
+  if (fixed.every(text => text !== undefined)) {
+    result.calls.forEach((call, index) => { call.function.arguments = fixed[index]!; });
+    return result;
+  }
+  const budget = request.maxTokens;
+  if (result.finishReason === 'length' || budget !== undefined && result.outputTokens !== undefined && result.outputTokens >= budget) {
+    const { calls: _dropped, ...kept } = result;
+    return withEnding({ ...kept, finishReason: 'length' }, { ...endingOf(result), finish: 'length', toolCalls: false });
+  }
+  throw new SourceError('upstream', 'Source returned a tool call with unparseable arguments', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+}
+
+// Content-free reply metadata. The guard uses normalized `finish` when the
+// adapter exposes client-owned tool calls through it. Diagnostics also retain
+// the exact allowlisted provider value, including protocol-specific reasons.
+export interface CompletionEnding { finish?: typeof diagnosticFinishReasons[number]; providerFinish?: typeof providerFinishReasons[number]; toolCalls?: boolean; reasoningTokens?: number }
+// Kept beside the reply, not on it, so the Completion shape every client and test sees is unchanged.
+const endings = new WeakMap<Completion, CompletionEnding>();
+export function withEnding<T extends Completion>(reply: T, ending: CompletionEnding): T { endings.set(reply, ending); return reply; }
+export const endingOf = (reply: Completion): CompletionEnding | undefined => endings.get(reply);
+export function withObservedEnding<T extends Completion>(reply: T, finish: unknown, usage: unknown, toolCalls: boolean) {
+  const { finish: _normalized, ...observed } = completionEnding(finish, usage, toolCalls);
+  return withEnding(reply, observed);
+}
+export function completionEnding(finish: unknown, usage: unknown, toolCalls: boolean): CompletionEnding {
+  const known = typeof finish === 'string' ? (diagnosticFinishReasons as readonly string[]).includes(finish) ? finish as typeof diagnosticFinishReasons[number]
+    : finish === 'max_tokens' ? 'length' : 'other' : finish === undefined || finish === null ? undefined : 'other';
+  const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const u = record(usage), details = record(u.completion_tokens_details ?? u.output_tokens_details), reasoning = details.reasoning_tokens;
+  const providerFinish = providerFinishReasons.find(reason => reason === finish);
+  return { ...(known ? { finish: known } : {}), ...(providerFinish ? { providerFinish } : {}), toolCalls,
+    ...(typeof reasoning === 'number' && Number.isSafeInteger(reasoning) && reasoning >= 0 ? { reasoningTokens: reasoning } : {}) };
+}
+
+export interface Completion { servedModel?: string; free?: boolean; text: string; calls?: ToolCall[]; finishReason?: 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'function_call'; inputTokens?: number; outputTokens?: number; diagnostics?: SafeDiagnosticMetadata }
+
+export function observeRequestInput(request: ModelRequest) {
+  const current = currentDiagnosticContext();
+  current?.sink?.record({ version: 1, id: randomUUID(), at: Date.now(), type: 'request.input',
+    requestId: current.requestId, kind: current.kind, model: request.model,
+    promptBytes: request.messages.reduce((total, message) => total + messageBytes(message.content), 0),
+    ...(request.maxTokens === undefined ? {} : { maxOutputTokens: request.maxTokens }) });
+}
+
+// Names the adapter that produced each completion; setup checks it against the requested adapter.
+export const answeredBy = new WeakMap<Completion, string>();
+export const answeredModel = new WeakMap<Completion, string>();
+
+export interface QuotaWindow { startedAt: number; resetAt: number }
+// A slow upstream failure (HTTP 502/503/504/524, connection reset, stream cut
+// short, or an output deadline) with no Retry-After hint benches the source for
+// baseSeconds, doubling on each consecutive slow failure up to maxSeconds. A
+// success resets the count. Retirement still follows the identical-failure
+// streak rules in docs/router.md; this only lengthens the cooldown, and a
+// provider's own Retry-After always wins.
+export interface SlowUpstreamPolicy { baseSeconds: number; maxSeconds: number }
+
+export interface Source {
+  id: string;
+  supportsFunctionTools?: boolean | undefined;
+  // Function tools reach the model as a JSON envelope inside a prompt (JsonToolBridge) instead of the provider's own
+  // tool-calling interface. Such a model can only be told, not made, to call tools, so routing tries sources with
+  // native tool calling first. See docs/router.md.
+  jsonToolBridge?: boolean | undefined;
+  // Receives inference and returns buffered text or caller-owned tool calls.
+  // Aborting may consume quota but cannot execute the caller's tools.
+  inferenceOnly?: boolean;
+  // Daily maintenance checks use read-only metadata/healthCheck instead of sending synthetic inference prompts.
+  metadataOnlyMaintenance?: boolean | undefined;
+  // A source that calls output() when it first produces output gets the
+  // first-output deadline. An inference-only adapter can also be bounded
+  // while its entire response is buffered.
+  reportsOutput?: boolean;
+  // Streaming adapters may report every meaningful content, reasoning or tool
+  // delta. They also receive an idle deadline after output has started.
+  // Headers, role-only events and transport keepalives are not progress.
+  // This inference-stream capability opts into prompt cancellation settlement;
+  // its reader cleanup must remain abort-safe after the caller has returned.
+  reportsProgress?: boolean;
+  // Per-source deadlines, replacing the pool default: how long the source may
+  // take to produce its first output, and (for reportsProgress sources) how long
+  // it may stay silent once output has started. Use for providers whose healthy
+  // time to first token is long.
+  firstOutputMs?: number | undefined;
+  idleMs?: number | undefined;
+  // Opt-in cooldown policy for a congested provider whose failures are slow
+  // (5xx gateway errors, resets, first-output timeouts). See SlowUpstreamPolicy.
+  slowUpstream?: SlowUpstreamPolicy | undefined;
+  availabilityTimeoutMs?: number | undefined;
+  available(signal?: AbortSignal): Promise<boolean>;
+  accountRefused?(): boolean;
+  acceptsRequest?(request: ModelRequest): boolean;
+  quotaWindow?(): QuotaWindow | undefined;
+  quotaObserved?(): ObservedQuota | undefined;
+  sellerQuota?(): SellerQuota | undefined;
+  healthCheck?(signal?: AbortSignal): Promise<boolean>;
+  complete(request: ModelRequest, signal: AbortSignal, output?: () => void, beforeNativeWork?: () => void): Promise<Completion>;
+  // Called after a failed request (not a cancellation). Must not block.
+  failed?(error: SourceError): void;
+  close?(): Promise<void>;
+}
+
+// A request that carries the client's function tools expects tool calls back, so the client
+// keeps the agent loop. Automatic selection skips sources that run their own
+// tools instead (OpenCode). A source the caller names explicitly stays eligible.
+export const needsFunctionTools = (request: ModelRequest) => request.tools.some(tool => tool.type === 'function');
+// Hosted or native tool types (web_search, custom, ...) that no source can run.
+// Only the type name reaches the message, and only if it looks like a plain identifier.
+export const unsupportedToolTypes = (request: ModelRequest) =>
+  [...new Set(request.tools.filter(tool => tool.type !== 'function').map(tool => /^[\w.-]{1,64}$/.test(String(tool.type)) ? String(tool.type) : 'unknown'))].slice(0, 5);
+export const toolCapable = (source: Source) => source.supportsFunctionTools === true;
+export const bridgedTools = (source: Source) => source.jsonToolBridge === true;
+export const NO_TOOL_SOURCE = 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets';
+// A source that has not produced first output by this time counts as failed.
+export const FIRST_OUTPUT_MS = 45000;
+export const DEFAULT_IDLE_MS = 25000;

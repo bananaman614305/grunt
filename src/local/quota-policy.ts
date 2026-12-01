@@ -8,6 +8,7 @@ type QuotaLimit = {
   unit: 'requests' | 'tokens' | 'credits' | 'PT';
   period: 'minute' | 'hour' | 'day' | 'month';
   scope: 'account' | 'workspace' | 'ip' | 'free projects';
+  tokenScope?: 'input' | 'combined';
 };
 interface QuotaPolicy {
   refill: Refill;
@@ -36,6 +37,10 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
     documentation: 'https://www.runcrate.ai/inference/free' },
   'mistral-vibe': { refill: 'unpublished', detail: 'Vibe CLI limits depend on the account plan. The provider does not publish a fixed free CLI quota or reset for this route.',
     documentation: 'https://docs.mistral.ai/vibe/code/cli/install-setup' },
+  omi: { refill: 'rolling', detail: 'Omi CLI Free ($0/mo) enforces rolling 5-hour and weekly usage windows with no fixed published token or request cap. The CLI reports remaining usage and reset timing when a window is exhausted.',
+    documentation: 'https://cli.builditomi.com/' },
+  copilot: { refill: 'utc-monthly', detail: 'GitHub Copilot Free ($0/mo, no credit card) includes a monthly allowance for Copilot chat and CLI requests, resetting monthly. Exact CLI request caps depend on the model multiplier.',
+    documentation: 'https://docs.github.com/en/copilot/get-started/plans#github-copilot-free' },
   livekit: { refill: 'monthly', limits: [{ amount: 100, unit: 'requests', period: 'minute', scope: 'free projects' },
     { amount: 600000, unit: 'tokens', period: 'minute', scope: 'free projects' }], detail: 'Build allowances reset on the first day of the month. Inference rate limits use sliding 60-second windows shared across the account’s free projects.',
     documentation: 'https://docs.livekit.io/deploy/admin/quotas-and-limits/' },
@@ -62,7 +67,7 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
   openference: { refill: 'provider-reported', detail: 'Temporary DeepSeek free alias through December 31, 2026 UTC. Numeric daily and concurrency allowances are unpublished. Daily exhaustion reports resets_at; concurrent-request limits clear when a request finishes. No paid fallback.', documentation: 'https://openference.com/free-ai-api' },
   crowllm: { refill: 'provider-reported', detail: 'The pinned GLM free route has zero model pricing in the live catalog. Request caps and reset schedules are unpublished. Welcome account credit is separate and is not used by this route.',
     documentation: 'https://crowllm.com/models/glm-5.3-flash:free' },
-  goedel: { refill: 'utc-daily', limits: [{ amount: 600000, unit: 'tokens', period: 'day', scope: 'account' },
+  goedel: { refill: 'utc-daily', limits: [{ amount: 600000, unit: 'tokens', period: 'day', scope: 'account', tokenScope: 'input' },
     { amount: 150000, unit: 'tokens', period: 'day', scope: 'account' }],
     detail: 'Separate daily allowances are 600,000 uncached input tokens and 150,000 output tokens. They reset at 00:00 UTC. The free key also has a 100,000 uncached input token per minute refill rate and two concurrent requests.',
     documentation: 'https://inference.goedelmachines.com/docs' },
@@ -72,6 +77,12 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
   ifm: { refill: 'utc-daily', limits: [{ amount: 10000000, unit: 'tokens', period: 'day', scope: 'account' }],
     detail: 'IFM documents 10M combined prompt and completion tokens per API key per day, renewing at 00:00 UTC; the cap alone does not prove the route is free. Past it IFM returns 429 with Retry-After. Unpublished per-minute guards also exist, and live responses carried larger and differently named daily counters than the documentation, a mismatch Grunt has not reconciled. Grunt treats HTTP 402 as a stop, never as a quota.',
     documentation: 'https://docs.ifm.ai/docs/limits.md' },
+  cloudflare: { refill: 'utc-daily', limits: [{ amount: 300, unit: 'requests', period: 'minute', scope: 'account' }],
+    detail: 'Workers Free includes 10,000 Neurons a day for the account, reset at 00:00 UTC; Workers AI then answers HTTP 429 code 3036 until the reset. One call of about 400 input and 120 output tokens with a small image used about 7 Neurons. Grunt does not check the account plan, and Workers Paid bills usage past the allocation.',
+    documentation: 'https://developers.cloudflare.com/workers-ai/platform/pricing/' },
+  gemini: { refill: 'daily',
+    detail: 'Free Tier limits are per project and model. The daily request quota renews at midnight Pacific time. AI Studio shows the active project limits.',
+    documentation: 'https://aistudio.google.com/docs/rate-limits' },
   numes: { refill: 'provider-reported', detail: 'Free routes have separate limits. A Numes traffic cap includes Retry-After. An upstream 429 without it signals congestion without a published reset.',
     documentation: 'https://numes.ai/docs/routing/fallbacks' },
   'antseed-vikey': { refill: 'provider-reported', detail: 'The pinned seller controls the sliding free window and its buyer/IP limits. The Antseed buyer can return the remaining wait when a window is exhausted.',
@@ -83,6 +94,18 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
     documentation: 'https://build.nvidia.com/deepseek-ai/deepseek-v4.1-flash/build' },
   freebuff: { refill: 'disabled', detail: 'Routing is disabled.', documentation: 'https://www.freebuff.com/' },
   apinex: { refill: 'disabled', detail: 'The recurring free offer was retired from Grunt routing.', documentation: 'https://apinex.ai/' },
+  exaone: { refill: 'provider-reported',
+    detail: 'EXAONE enforces per-second, per-minute, and per-day request limits reported via x-{window}-rate-limit and x-{window}-rate-limit-remaining headers, with optional retry-after headers on HTTP 429. Opting into training-data analysis raises the daily allowance but is not required.',
+    documentation: 'https://docs.exaone.ai/en/docs/rate-limits' },
+  inferall: { refill: 'daily', limits: [{ amount: 25, unit: 'requests', period: 'day', scope: 'account' }],
+    detail: 'Free accounts receive 25 daily free trial calls across zero-priced open models with no card required, reported via x-inferall-trial-status and x-inferall-trial-usage headers. Exact reset time is unpublished.',
+    documentation: 'https://inferall.ai/docs' },
+  anyapi: { refill: 'daily', limits: [{ amount: 100000, unit: 'tokens', period: 'day', scope: 'account' }],
+    detail: 'The Free plan ($0/mo, no card required) includes 100K ANY Tokens per day across :free models with limited API calls. Exact reset time and per-minute caps are unpublished.',
+    documentation: 'https://anyapi.ai/pricing' },
+  orcarouter: { refill: 'provider-reported',
+    detail: 'Models ending in -free are priced at $0 in /v1/models and never bill a wallet, subject to free-tier rate limits and GitHub-verified account access. Per-model free capacity limits return HTTP 429 with Retry-After.',
+    documentation: 'https://docs.orcarouter.ai/routing/free-models' },
 };
 
 export function providerQuotaPolicy(id: string): QuotaPolicy | undefined {

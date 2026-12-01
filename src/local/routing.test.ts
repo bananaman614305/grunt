@@ -4,8 +4,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { emitStreamText, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
-import { StickyRouter } from './routing.js';
+import { emitStreamText, NO_TOOL_SOURCE, PoolExhaustedError, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
+import { COLD_POOL_PROBE_BUDGET_MS, StickyRouter } from './routing.js';
+import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
+import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import type { ModelRequest, Source } from './source.js';
 import { bundledRegistry } from '../registry.js';
 import { OpenCode } from './opencode.js';
@@ -113,7 +115,9 @@ it.each([false, true])('reports a clear error when no tool-capable source exists
   const nativeAgent = { ...source('opencode'), supportsFunctionTools: false };
   const unmarked = source('kilo');
   const sources = new Sources([nativeAgent, unmarked], sticky ? { registry: () => launchRegistry, random: () => 0 } : undefined);
-  await expect(sources.complete({ ...request, tools: piTools }, AbortSignal.timeout(1000))).rejects.toThrow(/tool-capable/);
+  await expect(sources.complete({ ...request, tools: piTools }, AbortSignal.timeout(1000))).rejects.toMatchObject({
+    message: sticky ? `Grunt pool globally exhausted: ${NO_TOOL_SOURCE}.` : `Grunt pool globally exhausted: ${NO_TOOL_SOURCE} (unconfigured).`
+  });
   expect(nativeAgent.complete).not.toHaveBeenCalled();
   expect(unmarked.complete).not.toHaveBeenCalled();
 });
@@ -127,13 +131,14 @@ it('moves a task bound to a native-tool agent once Pi attaches tools', async () 
   expect(vi.mocked(fallback.complete).mock.calls[0][0].handoffPrompt).toContain('Finish the task');
 });
 afterEach(() => vi.restoreAllMocks());
-it('sticky within task, tool results and retries; draws again for the next user turn', async () => {
+it('sticky across tool results, retries and follow-up turns in the same conversation; draws again for a new conversation', async () => {
   const random = vi.fn().mockReturnValueOnce(0).mockReturnValue(0.99);
   const { a, b, sources } = routed(random);
   await sources.complete(request, AbortSignal.timeout(1000));
   await sources.complete({ ...request, messages: [...request.messages, { role: 'tool', content: 'result' }] }, AbortSignal.timeout(1000));
-  expect(a.complete).toHaveBeenCalledTimes(2); expect(b.complete).not.toHaveBeenCalled(); expect(random).toHaveBeenCalledOnce();
-  await sources.complete({ ...request, messages: [...request.messages, { role: 'user', content: 'Next task' }] }, AbortSignal.timeout(1000));
+  await sources.complete({ ...request, messages: [...request.messages, { role: 'user', content: 'Follow up in same conversation' }] }, AbortSignal.timeout(1000));
+  expect(a.complete).toHaveBeenCalledTimes(3); expect(b.complete).not.toHaveBeenCalled(); expect(random).toHaveBeenCalledOnce();
+  await sources.complete({ ...request, messages: [{ role: 'user', content: 'Brand new conversation' }] }, AbortSignal.timeout(1000));
   expect(b.complete).toHaveBeenCalledOnce();
 });
 it.each([[0.49, 'opencode'], [0.5, 'kilo']] as const)('renormalizes equal launch weights at draw %s', async (draw, id) => {
@@ -293,31 +298,47 @@ it.each([false, true])('returns HTTP 429 with earliest retry when all candidates
   const response = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request, stream }) });
   expect(response.status).toBe(429); expect(Number(response.headers.get('retry-after'))).toBeGreaterThan(0); expect(Number(response.headers.get('retry-after'))).toBeLessThanOrEqual(30);
 });
-it('routes image requests only to image-capable adapters and substitutes when only text-only adapters exist', async () => {
+it('substitutes fresh user images on text-only routes while keeping pixels for vision routes and requiring vision for system images', async () => {
   const { a, b, sources } = routed();
   const app = createLocalApp(sources);
   const imagePayload = { ...request, messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }] };
+  const systemImagePayload = { ...request, messages: [{ role: 'system', content: [{ type: 'text', text: 'ref' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }, { role: 'user', content: 'describe' }] };
   // First turn binds the task to text-only opencode (a).
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'opencode done' });
   expect(a.complete).toHaveBeenCalledTimes(1);
-  // Second turn attaches an image: routing skips text-only opencode and sends the structured image only to kilo (b).
-  const vision = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
+  // Second turn attaches a user image: text routing keeps bound opencode (a) with a note.
+  const textFallback = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
+  expect(textFallback.status).toBe(200);
+  expect(a.complete).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(a.complete).mock.calls[1]![0].imageInput).toBeUndefined();
+  expect(vi.mocked(a.complete).mock.calls[1]![0].messages).toEqual([{ role: 'user', content: 'describe\n[an image was not shown to you. Do not guess its contents; use the look tool if available, or say you cannot see it.]' }]);
+
+  // Selecting an image-capable route (kilo) still delivers the original image pixels.
+  const vision = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...imagePayload, model: 'kilo' }) });
   expect(vision.status).toBe(200);
-  expect(a.complete).toHaveBeenCalledTimes(1);
   expect(b.complete).toHaveBeenCalledTimes(1);
   expect(vi.mocked(b.complete).mock.calls[0]![0]).toMatchObject({
     imageInput: true,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
   });
 
-  // When only text-only adapters exist in the pool, the image becomes a deterministic text note and never leaks image parts.
-  const textOnly = source('opencode'), textOnly2 = source('runcrate');
+  // A system image still requires an image-capable adapter (routed to kilo, or 400 with only text routes).
+  const systemVision = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(systemImagePayload) });
+  expect(systemVision.status).toBe(200);
+  expect(b.complete).toHaveBeenCalledTimes(2);
+
+  const textOnly = source('opencode'), textOnly2 = source('goedel');
   const textSources = new Sources([textOnly, textOnly2], { registry: () => bundledRegistry, random: () => 0 });
   try {
-    const fallback = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
-    expect(fallback.status).toBe(200);
-    expect(vi.mocked(textOnly.complete).mock.calls[0]![0]).toMatchObject({ messages: [{ content: expect.stringContaining('[image omitted (image/png, 1 bytes)') }] });
+    const userOk = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imagePayload) });
+    expect(userOk.status).toBe(200);
     expect(vi.mocked(textOnly.complete).mock.calls[0]![0].imageInput).toBeUndefined();
+    expect(vi.mocked(textOnly.complete).mock.calls[0]![0].messages).toEqual([{ role: 'user', content: 'describe\n[an image was not shown to you. Do not guess its contents; use the look tool if available, or say you cannot see it.]' }]);
+
+    const blocked = await createLocalApp(textSources).request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(systemImagePayload) });
+    expect(blocked.status).toBe(400);
+    expect(textOnly.complete).toHaveBeenCalledTimes(1);
+    expect(textOnly2.complete).not.toHaveBeenCalled();
   } finally { await textSources.close(); }
 });
 it('hands off the live working tree against a dirty task-start checkpoint', async () => {
@@ -421,11 +442,13 @@ it.each([['codex', codexNote], ['claude', claudeNote]])('keeps the task and sour
   expect(a.complete).toHaveBeenCalledTimes(3); expect(b.complete).not.toHaveBeenCalled(); expect(random).toHaveBeenCalledOnce();
   // The model still sees the notification.
   expect(vi.mocked(a.complete).mock.calls[1][0].messages.at(-1)!.content).toBe(note);
-  // A real new user turn still starts a new task and draws again.
-  await sources.complete({ ...withNote, messages: [...withNote.messages, { role: 'user', content: 'Next task' }] }, AbortSignal.timeout(1000));
+  // A follow-up user turn in the same conversation stays pinned; a brand-new conversation draws again.
+  await sources.complete({ ...withNote, messages: [...withNote.messages, { role: 'user', content: 'Follow up' }] }, AbortSignal.timeout(1000));
+  expect(a.complete).toHaveBeenCalledTimes(4); expect(b.complete).not.toHaveBeenCalled();
+  await sources.complete({ ...request, messages: [{ role: 'user', content: 'Next task' }] }, AbortSignal.timeout(1000));
   expect(b.complete).toHaveBeenCalledOnce();
 });
-it('keeps real user text mixed with a notification as a new turn', async () => {
+it('keeps real user text mixed with a notification as a separate taskTurn while anchoring the conversation to its first turn', async () => {
   const { taskTurns } = await import('./harness.js');
   const base = { ...request, messages: [] as ModelRequest['messages'] };
   expect(taskTurns({ ...base, userMessages: ['Orchestrate', `${codexNote}\n`, `${claudeNote}\nNow also fix the tests`, `<system-reminder>x</system-reminder>\n${codexNote}`] }))
@@ -434,7 +457,9 @@ it('keeps real user text mixed with a notification as a new turn', async () => {
   const { a, b, sources } = routed(vi.fn().mockReturnValueOnce(0).mockReturnValue(0.99));
   await sources.complete({ ...request, userMessages: ['Orchestrate'] }, AbortSignal.timeout(1000));
   await sources.complete({ ...request, userMessages: ['Orchestrate', `${claudeNote}\nNow also fix the tests`] }, AbortSignal.timeout(1000));
-  expect(a.complete).toHaveBeenCalledOnce(); expect(b.complete).toHaveBeenCalledOnce();
+  expect(a.complete).toHaveBeenCalledTimes(2); expect(b.complete).not.toHaveBeenCalled();
+  await sources.complete({ ...request, userMessages: [`${claudeNote}\nNew independent conversation`] }, AbortSignal.timeout(1000));
+  expect(b.complete).toHaveBeenCalledOnce();
 });
 // A client's unsupported tool type is a request problem, never source quota.
 it.each([false, true])('rejects an unsupported tool type with 400 and records no source failure (sticky=%s)', async sticky => {
@@ -539,23 +564,35 @@ it.each(['primary', 'backup'])('binds first stream text from the %s and mutes la
   } finally { for (const end of finish.values()) end(); await pool.close(); }
 });
 
-it.each(['quota', 'upstream'] as const)('never forwards an image request to an unregistered legacy fallback when kilo fails (%s)', async code => {
+it.each(['quota', 'upstream'] as const)('never forwards raw image pixels to an unregistered legacy fallback when kilo fails (%s)', async code => {
   const kilo = source('kilo'), legacy = source('legacy');
   vi.mocked(kilo.complete).mockRejectedValue(new SourceError(code, 'kilo retryable failure', code === 'quota' ? 60 : undefined));
   const pool = new Sources([kilo, legacy], { registry: () => bundledRegistry, unrouted: new Set([legacy.id]), random: () => 0 });
-  const imageRequest: ModelRequest = {
+  const systemImageRequest: ModelRequest = {
+    ...request,
+    imageInput: true,
+    messages: [{ role: 'system', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
+  };
+  const userImageRequest: ModelRequest = {
     ...request,
     imageInput: true,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
   };
   try {
-    await expect(pool.complete(imageRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota' });
+    // A system image still requires vision and never falls back to an unregistered legacy route.
+    await expect(pool.complete(systemImageRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota' });
     expect(kilo.complete).toHaveBeenCalledOnce();
     expect(legacy.complete).not.toHaveBeenCalled();
 
-    // Naming the unregistered legacy adapter explicitly on an image request is also blocked.
-    await expect(pool.complete({ ...imageRequest, model: legacy.id }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
+    // Naming the unregistered legacy adapter explicitly on a system image request is also blocked.
+    await expect(pool.complete({ ...systemImageRequest, model: legacy.id }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
     expect(legacy.complete).not.toHaveBeenCalled();
+
+    // A user image falls back to legacy as text only, never forwarding raw image pixels.
+    await expect(pool.complete(userImageRequest, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'legacy done' });
+    expect(legacy.complete).toHaveBeenCalledOnce();
+    expect(vi.mocked(legacy.complete).mock.calls[0]![0].imageInput).toBeUndefined();
+    expect(vi.mocked(legacy.complete).mock.calls[0]![0].messages).toEqual([{ role: 'user', content: 'describe\n[an image was not shown to you. Do not guess its contents; use the look tool if available, or say you cannot see it.]' }]);
   } finally { await pool.close(); }
 });
 
@@ -579,14 +616,14 @@ it('returns a vision-specific refusal without cooling down Kilo for text request
   const kilo = new Kilo({ directory, fetcher, anonymous: () => true });
   const legacy = source('legacy');
   const pool = new Sources([kilo, legacy], { registry: () => bundledRegistry, unrouted: new Set([legacy.id]), random: () => 0 });
-  const imageRequest: ModelRequest = {
+  const systemImageRequest: ModelRequest = {
     ...request,
     cwd: directory,
     imageInput: true,
-    messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
+    messages: [{ role: 'system', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
   };
   try {
-    const error = await pool.complete(imageRequest, AbortSignal.timeout(2000)).catch(e => e);
+    const error = await pool.complete(systemImageRequest, AbortSignal.timeout(2000)).catch(e => e);
     expect(error).toBeInstanceOf(SourceError);
     expect(error).toMatchObject({ code: 'refused', diagnostics: { failureReason: 'request_body' } });
     expect(error.message).toMatch(/No Kilo :free model currently supports image input/);
@@ -603,4 +640,123 @@ it('returns a vision-specific refusal without cooling down Kilo for text request
     await expect(pool.complete({ ...request, cwd: directory }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'text still works', servedModel: KILO_PARTICLE });
     expect(legacy.complete).not.toHaveBeenCalled();
   } finally { await pool.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+it('recognizes bundled declarative:app adapters as registered and listed routes', () => {
+  const router = new StickyRouter([source('omi')], { registry: () => bundledRegistry });
+  expect(router.registered('omi')).toBe(true);
+  expect(router.listed('omi')).toBe(true);
+  expect(router.supportsInput('omi', false)).toBe(true);
+  expect(router.supportsInput('omi', true)).toBe(false);
+});
+
+it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAILOVER-402)', async () => {
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const asyncToolSource = (id: string): Source => ({
+    id,
+    supportsFunctionTools: true,
+    available: vi.fn(() => new Promise<boolean>(resolve => setTimeout(() => resolve(true), 10))),
+    complete: vi.fn(async () => ({ text: `${id} done` }))
+  });
+  const first = asyncToolSource('tokenharbor');
+  const second = asyncToolSource('runcrate');
+  const third = asyncToolSource('kilo');
+  const threeRouteRegistry = {
+    ...bundledRegistry,
+    adapters: ['tokenharbor', 'runcrate', 'kilo'].map((id, index) => ({
+      ...bundledRegistry.adapters.find(adapter => adapter.id === id)!,
+      weight: 3 - index
+    }))
+  };
+  const router = new StickyRouter([first, second, third], {
+    registry: () => threeRouteRegistry,
+    random: () => 0
+  });
+  try {
+    // Warm up the first route so Attempt 1 starts with cached availability.
+    await expect(router.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'tokenharbor done' });
+
+    // Attempt 1 times out past AVAILABILITY_POSITIVE_MS; Failover 1 initializes coldProbeEnds and picks runcrate.
+    vi.mocked(first.complete).mockImplementationOnce(async () => {
+      now += AVAILABILITY_POSITIVE_MS + COLD_POOL_PROBE_BUDGET_MS + 10_000;
+      throw replayTimeout('First-output deadline elapsed', true);
+    });
+    // Attempt 2 also times out past AVAILABILITY_POSITIVE_MS and well past Failover 1's coldProbeEnds.
+    vi.mocked(second.complete).mockImplementationOnce(async () => {
+      now += AVAILABILITY_POSITIVE_MS + COLD_POOL_PROBE_BUDGET_MS + 26_000;
+      throw replayTimeout('Reasoning-only deadline elapsed', true);
+    });
+
+    now += 1000;
+    const result = await router.complete(
+      { ...request, messages: [...request.messages, { role: 'assistant', content: 'step 1' }, { role: 'user', content: 'step 2' }], tools: piTools },
+      AbortSignal.timeout(2000)
+    );
+    expect(result).toEqual({ text: 'kilo done' });
+    expect(first.complete).toHaveBeenCalledTimes(2);
+    expect(second.complete).toHaveBeenCalledOnce();
+    expect(third.complete).toHaveBeenCalledOnce();
+    // Third route had to be freshly probed on Failover 2 after its cache expired during Attempt 2.
+    expect(vi.mocked(third.available).mock.calls.length).toBeGreaterThanOrEqual(2);
+  } finally {
+    await router.close();
+  }
+});
+
+it('treats an elapsed cold-probe budget with pending probes as transient rather than globally exhausted', async () => {
+  const denied: Source = {
+    id: 'opencode',
+    supportsFunctionTools: true,
+    available: vi.fn(() => new Promise<boolean>(resolve => setTimeout(() => resolve(false), 10))),
+    complete: vi.fn(async () => ({ text: 'opencode done' }))
+  };
+  const hanging: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    available: vi.fn((signal?: AbortSignal) => new Promise<boolean>((_resolve, reject) => {
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+    })),
+    complete: vi.fn(async () => ({ text: 'kilo done' }))
+  };
+  const router = new StickyRouter([denied, hanging], {
+    registry: () => launchRegistry,
+    coldProbeBudgetMs: 40
+  });
+  try {
+    const started = Date.now();
+    const error = await router.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000)).catch(e => e);
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(error).toBeInstanceOf(PoolExhaustedError);
+    expect(error).toMatchObject({
+      code: 'quota',
+      terminal: false,
+      poolState: 'transient_error',
+      failureCause: 'transient'
+    });
+    expect(error.retryAfter).toBeGreaterThan(0);
+    expect(error.retryAfter).toBeLessThanOrEqual(TRANSIENT_RETRY_WINDOW_SECONDS);
+  } finally {
+    await router.close();
+  }
+
+  // Once all probes actually settle negatively with none pending, the failure remains terminal.
+  const allDenied = [
+    { ...source('opencode'), supportsFunctionTools: true, available: vi.fn(async () => false) },
+    { ...source('kilo'), supportsFunctionTools: true, available: vi.fn(async () => false) }
+  ];
+  const deadRouter = new StickyRouter(allDenied, {
+    registry: () => launchRegistry,
+    coldProbeBudgetMs: 40
+  });
+  try {
+    const error = await deadRouter.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000)).catch(e => e);
+    expect(error).toBeInstanceOf(PoolExhaustedError);
+    expect(error).toMatchObject({
+      terminal: true,
+      poolState: 'globally_exhausted'
+    });
+  } finally {
+    await deadRouter.close();
+  }
 });

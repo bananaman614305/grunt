@@ -12,6 +12,101 @@ export type DeclarativeAppExecution = typeof DECLARATIVE_APP_EXECUTIONS[number];
 export const DECLARATIVE_APP_PLATFORMS = ['linux-x64', 'linux-arm64', 'darwin-x64', 'darwin-arm64'] as const;
 export type DeclarativeAppPlatform = typeof DECLARATIVE_APP_PLATFORMS[number];
 
+type MetadataScalar = string | number | boolean | null;
+export interface DeclarativeMetadataCheck {
+  equals?: Record<string, MetadataScalar>;
+  equalsIfPresent?: Record<string, MetadataScalar>;
+  includes?: Record<string, string>;
+  includesIfPresent?: Record<string, string>;
+  zero?: string[];
+  headers?: Record<string, string | null>;
+  minInteger?: Record<string, number>;
+  freshness?: { path: string; maxAgeMs: number };
+}
+export interface DeclarativeAccountCheck extends DeclarativeMetadataCheck {
+  path: string;
+  availabilityOnly?: boolean;
+  maxBytes?: number;
+}
+export interface DeclarativeDailyQuota {
+  from: 'account' | 'modelsHeaders';
+  limit: string;
+  used: string;
+  remaining: string;
+  reset: string;
+  tokens: number;
+  boundedRequest?: boolean;
+}
+export interface DeclarativeStreamTiming {
+  firstOutputMs: number;
+  idleMs: number;
+  slowUpstream: { baseSeconds: number; maxSeconds: number };
+}
+
+export interface DeclarativeFreeOfferGate {
+  url: string;
+  active: string;
+  model: string;
+  checkedAt: string;
+  expiresAt: string;
+  maxAgeMs: number;
+  budgets: { used: string; cap: string; integer?: boolean }[];
+}
+
+export interface DeclarativeGrantReceipt {
+  requiredTrue: string[];
+  allowPreviousCredential?: boolean;
+}
+
+export interface DeclarativeAllowanceWindow {
+  path: string;
+  enabled: string;
+  exhausted: string;
+  start: string;
+  reset: string[];
+  staleSeconds: number;
+}
+
+export interface DeclarativeAccountPath {
+  prefix: string;
+  suffix: string;
+  field: string;
+  discoveryPath: string;
+  catalogPath: string;
+  catalogQuery: string;
+  catalogSearch: string;
+}
+
+export interface DeclarativeBillingCheck {
+  path: string;
+  unwrapData?: boolean;
+  equals?: Record<string, MetadataScalar>;
+  zeroIfPresent?: string[];
+  requireOne?: string[];
+  emptyArrayAt?: string[];
+}
+
+// Existing OpenAI-compatible routes retain their wire and completion contracts.
+export interface DeclarativeCompatibleApi {
+  modelAttestation?: 'deepseek-v4.1';
+  preserveFinish?: boolean;
+  reportStream?: boolean;
+  liveHealthProbe?: boolean;
+  catalogAvailabilityPath?: string;
+  receipt?: DeclarativeGrantReceipt;
+  billingChecks?: DeclarativeBillingCheck[];
+  allowance?: DeclarativeAllowanceWindow;
+  accountPath?: DeclarativeAccountPath;
+  dailyAllocationError?: number;
+  setup?: {
+    label: string;
+    hosts: string[];
+    oauth?: 'github' | 'google';
+    keyName?: 'utc-minute';
+  };
+  noConsent?: boolean;
+}
+
 export interface DeclarativeOpenAiConfig {
   baseUrl: string;
   apiPath: string;
@@ -23,6 +118,33 @@ export interface DeclarativeOpenAiConfig {
   policyUrl: string;
   name?: string;
   minContextLength?: number;
+  account?: DeclarativeAccountCheck;
+  catalog?: DeclarativeMetadataCheck;
+  dailyQuotaError?: string;
+  publicContextOnly?: boolean;
+  directKeyPrefix?: string;
+  setupInstructions?: string;
+  setupKeyName?: string;
+  reuseAccountKey?: boolean;
+  requirePrimaryHost?: boolean;
+  vaultHosts?: string[];
+  legacyCredential?: { service: string; label: string };
+  streamFallback?: boolean;
+  relaxedStreamFinish?: boolean;
+  strictJsonFinish?: boolean;
+  timeoutMs?: number;
+  dailyQuota?: DeclarativeDailyQuota;
+  preflightCacheMs?: number;
+  streamTiming?: DeclarativeStreamTiming;
+  maxRequestBytes?: number;
+  verifyToolSchema?: boolean;
+  verifyTokenUsage?: boolean;
+  rejectResponseHeaders?: string[];
+  vaultService?: string;
+  implicitConsent?: boolean;
+  compatibleApi?: DeclarativeCompatibleApi;
+  freeOfferGate?: DeclarativeFreeOfferGate;
+  anonymousGateway?: 'kilo';
 }
 
 export type DeclarativeAppInstaller =
@@ -44,6 +166,7 @@ export type DeclarativeAppAuth =
       urlPattern?: string;
       pty?: boolean;
       expect?: DeclarativeAppExpectStep[];
+      logoutArgs?: string[];
       statusArgs?: string[];
       statusMatch?: string;
       authFile?: string;
@@ -54,7 +177,9 @@ export type DeclarativeAppAuth =
       allowedOrigins: string[];
       urlPattern?: string;
       codePattern: string;
+      codeQueryParam?: string;
       pty?: boolean;
+      logoutArgs?: string[];
       statusArgs?: string[];
       statusMatch?: string;
       authFile?: string;
@@ -95,6 +220,7 @@ export interface DeclarativeAppConfig {
   installer: DeclarativeAppInstaller;
   auth: DeclarativeAppAuth;
   transport: DeclarativeAppTransport;
+  seedFiles?: Record<string, string>;
   env?: Record<string, string>;
   disclosure: string;
   policyVersion: string;
@@ -113,7 +239,7 @@ export interface Adapter {
   signup?: string;
   model?: string;
   models?: string[];
-  // Set by the daily provider scout (docs/router.md). Missing means possible/active.
+  // Registry-level capability/quality tier (docs/router.md): 'great' > 'possible' (default) > 'poor' (last-resort).
   fit?: 'great' | 'possible' | 'poor';
   status?: 'active' | 'expiring' | 'inactive';
   expires?: string;
@@ -130,8 +256,6 @@ export type DeclarativeAdapter = Adapter & {
   install: typeof DECLARATIVE_OPENAI_INSTALL;
   model: string;
   signup: string;
-  hints: string;
-  expires: string;
   declarative: DeclarativeOpenAiConfig;
 };
 export type DeclarativeAppAdapter = Adapter & {
@@ -141,7 +265,22 @@ export type DeclarativeAppAdapter = Adapter & {
 // A provider listed in the registry before Grunt ships an adapter for it. Every
 // client ignores this list; the provider scout ships adapters from it.
 export interface Candidate { id: string; signup: string; hints: string; name?: string; models?: string[]; docs?: string; notes?: string }
-export interface Registry { version: 1; published: string; adapters: Adapter[]; candidates?: Candidate[] }
+export interface NativeBrowserAuth {
+  url: string;
+  query?: { field: string; pattern?: string; only?: boolean };
+  goal: string;
+}
+
+export interface Registry {
+  version: 1;
+  published: string;
+  adapters: Adapter[];
+  candidates?: Candidate[];
+  retired?: string[];
+  declarativeMigrations?: Record<string, DeclarativeOpenAiConfig>;
+  openAiMigrations?: Record<string, DeclarativeOpenAiConfig>;
+  nativeBrowserAuth?: Record<string, NativeBrowserAuth>;
+}
 export interface RegistryError { field: string; rule: string }
 // The schema constants below are shared by the validator and the published agent instructions.
 export const ID_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
@@ -163,26 +302,47 @@ export const KINDS = ['agent', 'model'] as const;
 export const TIERS = ['stable', 'experimental'] as const;
 export const MODALITIES = ['text', 'image'] as const;
 export const FITS = ['great', 'possible', 'poor'] as const;
+export type AdapterFit = typeof FITS[number];
+export function adapterFit(adapter: Pick<Adapter, 'fit'>): AdapterFit {
+  return adapter.fit ?? 'possible';
+}
+export function isLastResortAdapter(adapter: Pick<Adapter, 'fit'>): boolean {
+  return adapter.fit === 'poor';
+}
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
 export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'fit', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
-export const DECLARATIVE_FIELDS = ['baseUrl', 'apiPath', 'modelsEndpoint', 'zeroPriceCheck', 'stream', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'minContextLength'] as const;
-export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
+export const DECLARATIVE_FIELDS = [
+  'baseUrl', 'apiPath', 'modelsEndpoint', 'zeroPriceCheck', 'stream', 'disclosure', 'policyVersion', 'policyUrl', 'name',
+  'minContextLength', 'account', 'catalog', 'dailyQuotaError', 'publicContextOnly', 'directKeyPrefix',
+  'setupInstructions', 'setupKeyName', 'reuseAccountKey', 'requirePrimaryHost', 'vaultHosts', 'legacyCredential', 'vaultService',
+  'streamFallback', 'relaxedStreamFinish', 'strictJsonFinish', 'timeoutMs', 'dailyQuota', 'preflightCacheMs', 'streamTiming',
+  'maxRequestBytes', 'verifyToolSchema', 'verifyTokenUsage', 'rejectResponseHeaders', 'implicitConsent', 'compatibleApi', 'freeOfferGate', 'anonymousGateway'
+] as const;
+export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes'] as const;
 export const TIER_TOTALS = { stable: 0.8, experimental: 0.2 } as const;
-export const installers: Readonly<Record<string, string>> = { freebuff: 'npm:freebuff', opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm' };
+export const installers: Readonly<Record<string, string>> = { freebuff: 'npm:freebuff', opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm', cloudflare: 'builtin:cloudflare', gemini: 'builtin:gemini' };
 export const knownAdapters = new Set(Object.keys(installers));
+// The v1 wire format keeps these descriptors for installed clients. Current
+// clients resolve them using the validated declarativeMigrations map.
+const originalMigrations = new Set(['kenari', 'goedel', 'aperture-ai', 'openference', 'darus', 'millionseek']);
+const currentMigrations = new Set(['zro', 'tokenharbor', 'runcrate', 'cloudflare', 'fikra', 'reflection-beam']);
+export const migratedAdapters = new Set([...originalMigrations, ...currentMigrations]);
 // Shipped adapters with kind "model"; the other shipped adapters are agents.
-export const modelAdapters = new Set(['kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate', 'apinex', 'livekit', 'pollinations', 'beatapi', 'nous', 'kenari', 'numes', 'goedel', 'crowllm', 'fikra', 'openference', 'darus', 'aperture-ai', 'reflection-beam', 'antseed-vikey', 'millionseek', 'freepi', 'ifm']);
-// Shipped adapters whose code explicitly supports image input in addition to text.
-export const imageAdapters = new Set<string>(['kilo']);
+export const modelAdapters = new Set(['kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate', 'apinex', 'livekit', 'pollinations', 'beatapi', 'nous', 'kenari', 'numes', 'goedel', 'crowllm', 'fikra', 'openference', 'darus', 'aperture-ai', 'reflection-beam', 'antseed-vikey', 'millionseek', 'freepi', 'ifm', 'cloudflare', 'gemini']);
+// Only the compatibility publishers use the capabilities of released validators.
+const legacyImageAdapters = new Set<string>(['kilo']);
+const v4ImageAdapters = new Set<string>(['kilo', 'tokenharbor', 'runcrate', 'cloudflare']);
+const postV4Adapters = new Set<string>(['gemini']);
+const postLegacyAdapters = new Set<string>(['cloudflare', ...postV4Adapters]);
 // Shipped adapters whose code serves exactly one model.
-export const pinnedModels: Readonly<Record<string, string>> = { 'aperture-ai': 'baidu/ernie-5.5-flash-preview:free', darus: 'darus/deepseek-v4.1-flash-1017-FREE', fikra: 'deepseek-v4-1-flash-economy-free', openference: 'DeepSeek-V4.1-Flash-1017-Free', crowllm: 'glm-5.3-flash:free', 'reflection-beam': 'reflection/beam-free', millionseek: 'deepseek-v4.1-flash-free', freepi: 'deepseek-v4.1-flash', ifm: 'IFM/K2-Horizon-375B-A23B', 'antseed-vikey': 'deepseek/deepseek-v4.1-flash-free', goedel: 'deepseek/deepseek-v4.1-flash', nous: 'qwen/qwen4-max:free' };
+export const pinnedModels: Readonly<Record<string, string>> = { 'aperture-ai': 'baidu/ernie-5.5-flash-preview:free', darus: 'darus/deepseek-v4.1-flash-1017-FREE', fikra: 'deepseek-v4-1-flash-economy-free', openference: 'DeepSeek-V4.1-Flash-1017-Free', crowllm: 'glm-5.3-flash:free', 'reflection-beam': 'reflection/beam-free', millionseek: 'deepseek-v4.1-flash-free', freepi: 'deepseek-v4.1-flash', ifm: 'IFM/K2-Horizon-375B-A23B', cloudflare: '@cf/google/gemma-4-26b-a4b-it', gemini: 'gemini-3.5-flash-lite', 'antseed-vikey': 'deepseek/deepseek-v4.1-flash-free', goedel: 'deepseek/deepseek-v4.1-flash', nous: 'qwen/qwen4-max:free' };
 // Explicit fallback descriptors do not enroll sources in the bundled registry.
 export const localOptInAdapters: readonly Adapter[] = [
-  { id: 'crowllm', kind: 'model', tier: 'experimental', weight: 0.01, modalities: ['text'], install: 'builtin:crowllm', model: 'glm-5.3-flash:free' },
-  { id: 'antseed-vikey', kind: 'model', tier: 'experimental', weight: 0.01, modalities: ['text'], install: 'builtin:antseed-vikey' },
+  { id: 'crowllm', kind: 'model', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'builtin:crowllm', model: 'glm-5.3-flash:free' },
+  { id: 'antseed-vikey', kind: 'model', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'builtin:antseed-vikey' },
   // Unverified price, terms and quality: the same low weight as the other opt-ins, and only by explicit selection.
-  { id: 'ifm', kind: 'model', tier: 'experimental', weight: 0.01, modalities: ['text'], install: 'builtin:ifm', model: 'IFM/K2-Horizon-375B-A23B' },
+  { id: 'ifm', kind: 'model', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'builtin:ifm', model: 'IFM/K2-Horizon-375B-A23B' },
 ];
 export const localOptInAdapterIds = new Set(localOptInAdapters.map(adapter => adapter.id));
 // Keep retired IDs as tombstones for saved selections and explicit requests.
@@ -196,9 +356,19 @@ const TEXT_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
 const RESERVED_HOST_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa', '.localdomain', '.lan', '.arpa'];
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const PUBLIC_TLD = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/;
-const DISALLOWED_API_HOSTS = new Set(['localhost', 'trusty-squire-api.fly.dev']);
+export const SQUIRE_EGRESS_HOST = 'trusty-squire-api.fly.dev';
+export const SQUIRE_EGRESS_ORIGIN = `https://${SQUIRE_EGRESS_HOST}`;
+const STRICT_SQUIRE_EGRESS_PATH = /^\/v1\/egress\/g_[A-Za-z0-9_-]{16,64}\/?$/;
+const COMPAT_SQUIRE_EGRESS_PATH = /^\/v1\/egress\/g_[A-Za-z0-9_-]+\/?$/;
+const DISALLOWED_API_HOSTS = new Set(['localhost', SQUIRE_EGRESS_HOST]);
+
+export function isSquireEgressEndpoint(url: URL, strictLength = false): boolean {
+  if (url.origin !== SQUIRE_EGRESS_ORIGIN || url.username || url.password || url.search || url.hash) return false;
+  return (strictLength ? STRICT_SQUIRE_EGRESS_PATH : COMPAT_SQUIRE_EGRESS_PATH).test(url.pathname);
+}
 
 export function isPublicDnsHostname(hostname: string): boolean {
+  if (typeof hostname !== 'string') return false;
   const host = hostname.toLowerCase();
   if (!host || host.length > 253 || host.endsWith('.') || host.startsWith('[') || host.includes(':')) return false;
   if (ipaddr.isValid(host)) return false;
@@ -246,6 +416,11 @@ export function isSupportedAdapter(adapter: Adapter): boolean {
   return !disabledAdapters.has(adapter.id) && (knownAdapters.has(adapter.id) || isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter));
 }
 
+export function isSupportedRuntimeAdapter(id: string, registry: Registry = bundledRegistry): boolean {
+  return !disabledAdapters.has(id)
+    && (knownAdapters.has(id) || localOptInAdapterIds.has(id) || registry.adapters.some(adapter => adapter.id === id && isSupportedAdapter(adapter)));
+}
+
 const REGEX_MAX = 256;
 const SAFE_BIN_PATTERN = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+){0,4}$/;
 const SAFE_PACKAGE_PATTERN = /^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]{0,127}$/i;
@@ -277,6 +452,11 @@ function safeBinPath(value: unknown): value is string {
   return typeof value === 'string' && SAFE_BIN_PATTERN.test(value) && !value.split('/').some(segment => segment === '.' || segment === '..');
 }
 
+export function safeRelFilePath(value: unknown): value is string {
+  if (typeof value !== 'string' || !SAFE_REL_FILE_PATTERN.test(value) || value.endsWith('/') || value.includes('//')) return false;
+  return !value.split('/').some(segment => segment === '' || segment === '.' || segment === '..');
+}
+
 const httpsUrl = (value: unknown) => {
   if (typeof value !== 'string') return false;
   try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password; } catch { return false; }
@@ -294,14 +474,41 @@ export const DECLARATIVE_RULES = {
   policyVersion: `must match ${POLICY_VERSION_PATTERN}`,
   policyUrl: 'must be a public https URL without credentials, IP literal, or private/local host',
   name: `must be non-blank text of at most ${NAME_MAX} characters without control characters`,
-  minContextLength: `must be a safe integer from 1 to ${MIN_CONTEXT_LENGTH_MAX}`
+  minContextLength: `must be a safe integer from 1 to ${MIN_CONTEXT_LENGTH_MAX}`,
+  account: 'must be a safe GET endpoint with optional metadata checks',
+  catalog: 'must contain bounded metadata checks when checking models_catalog',
+  dailyQuotaError: 'must be a safe provider error code',
+  publicContextOnly: 'must be a boolean when provided',
+  directKeyPrefix: 'must be a safe, nonempty API key prefix',
+  setupInstructions: 'must be bounded signup instructions',
+  setupKeyName: 'must be a bounded key name',
+  reuseAccountKey: 'must be a boolean when provided',
+  requirePrimaryHost: 'must be a boolean when provided',
+  vaultHosts: 'must list exact public DNS hosts or public-domain wildcard entries',
+  legacyCredential: 'must contain a safe service and label',
+  streamFallback: 'must be a boolean when provided',
+  relaxedStreamFinish: 'must be a boolean when provided',
+  strictJsonFinish: 'must be a boolean when provided',
+  timeoutMs: 'must be a safe integer from 1000 to 300000',
+  dailyQuota: 'must use bounded paths for the daily token allowance and reset',
+  preflightCacheMs: 'must be a safe integer from 1 to 60000',
+  streamTiming: 'must contain bounded first-output, idle, and slow upstream delays',
+  maxRequestBytes: 'must be a safe integer from 1024 to 4194304',
+  verifyToolSchema: 'must be a boolean when provided',
+  verifyTokenUsage: 'must be a boolean when provided',
+  rejectResponseHeaders: 'must list lowercase HTTP response headers',
+  vaultService: 'must contain a safe vault service name',
+  implicitConsent: 'must be a boolean when provided',
+  compatibleApi: 'must describe the verified OpenAI-compatible transport and access settings',
+  freeOfferGate: 'must describe a public HTTPS status endpoint and bounded allowance checks',
+  anonymousGateway: 'must name a supported anonymous gateway transport'
 } as const satisfies Record<typeof DECLARATIVE_FIELDS[number], string>;
 export const ADAPTER_RULES = {
   id: `must match ${ID_PATTERN}`,
   kind: `must be one of ${KINDS.join(', ')}; a shipped adapter keeps its shipped kind and a declarative adapter must be model`,
   tier: `must be one of ${TIERS.join(', ')}`,
   weight: 'must be a number greater than 0 and at most 1',
-  modalities: `must be a non-empty list of distinct values from ${MODALITIES.join(', ')}; a shipped adapter may include image only when it supports image input, and a declarative adapter must be text only`,
+  modalities: `must be a non-empty list of distinct values from ${MODALITIES.join(', ')}; a shipped adapter must include text, and a declarative adapter must be text only`,
   install: `must be the shipped installer for a shipped adapter id, ${DECLARATIVE_OPENAI_INSTALL}, ${DECLARATIVE_APP_INSTALL}, another declarative:<type>, or npm:<package>`,
   signup: 'must be an https URL without credentials; required and public DNS only for a declarative adapter',
   model: `must be a non-blank string; required (at most ${MODEL_MAX} characters) for a declarative adapter; a single-model shipped adapter keeps its shipped model`,
@@ -322,6 +529,117 @@ export const CANDIDATE_RULES = {
   docs: 'must be an https URL without credentials',
   notes: `must be text of at most ${NOTES_MAX} characters`
 } as const satisfies Record<typeof CANDIDATE_FIELDS[number], string>;
+const HEADER_PATTERN = /^[a-z0-9-]{1,80}$/;
+const VAULT_SERVICE_PATTERN = /^[a-z0-9][a-z0-9 -]{0,63}$/;
+const boundedInteger = (value: unknown, min: number, max: number) =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
+
+function metadataCheckValid(value: unknown, account = false): boolean {
+  const check = record(value);
+  if (!check) return false;
+  const map = (input: unknown, key: RegExp, valueValid: (value: unknown) => boolean) => {
+    const entries = record(input);
+    return !!entries && Object.keys(entries).length <= 16
+      && Object.entries(entries).every(([field, fieldValue]) => key.test(field) && valueValid(fieldValue));
+  };
+  const scalar = (input: unknown) => input === null || typeof input === 'boolean'
+    || typeof input === 'number' && Number.isFinite(input)
+    || typeof input === 'string' && input.length <= 256 && !CONTROL_CHARS.test(input);
+  const paths = (input: unknown) => Array.isArray(input) && input.length <= 16
+    && input.every(path => typeof path === 'string' && SAFE_DOT_PATH_PATTERN.test(path));
+  const text = (value: unknown) => typeof value === 'string' && scalar(value);
+  const freshness = record(check.freshness);
+  return Object.keys(check).every(key => ['equals', 'equalsIfPresent', 'includes', 'includesIfPresent', 'zero', 'headers', 'minInteger', 'freshness'].includes(key)
+    || account && ['path', 'availabilityOnly', 'maxBytes'].includes(key))
+    && (!account || safeApiPath(check.path) && (check.availabilityOnly === undefined || typeof check.availabilityOnly === 'boolean')
+      && (check.maxBytes === undefined || typeof check.maxBytes === 'number' && Number.isSafeInteger(check.maxBytes) && check.maxBytes >= 1024 && check.maxBytes <= 2 * 1024 * 1024))
+    && (check.equals === undefined || map(check.equals, SAFE_DOT_PATH_PATTERN, scalar))
+    && (check.equalsIfPresent === undefined || map(check.equalsIfPresent, SAFE_DOT_PATH_PATTERN, scalar))
+    && (check.includes === undefined || map(check.includes, SAFE_DOT_PATH_PATTERN, text))
+    && (check.includesIfPresent === undefined || map(check.includesIfPresent, SAFE_DOT_PATH_PATTERN, text))
+    && (check.zero === undefined || paths(check.zero))
+    && (check.headers === undefined || map(check.headers, HEADER_PATTERN, value => value === null || typeof value === 'string' && scalar(value)))
+    && (check.minInteger === undefined || map(check.minInteger, SAFE_DOT_PATH_PATTERN, value => boundedInteger(value, 0, Number.MAX_SAFE_INTEGER)))
+    && (check.freshness === undefined || !!freshness && Object.keys(freshness).length === 2
+      && typeof freshness.path === 'string' && SAFE_DOT_PATH_PATTERN.test(freshness.path) && boundedInteger(freshness.maxAgeMs, 1, 60000));
+}
+
+function dailyQuotaValid(value: unknown): boolean {
+  const quota = record(value);
+  if (!quota || !['account', 'modelsHeaders'].includes(String(quota.from))) return false;
+  const fields = ['limit', 'used', 'remaining', 'reset'];
+  const pattern = quota.from === 'account' ? SAFE_DOT_PATH_PATTERN : HEADER_PATTERN;
+  return Object.keys(quota).every(key => [...fields, 'tokens', 'from', 'boundedRequest'].includes(key))
+    && fields.every(key => typeof quota[key] === 'string' && pattern.test(quota[key]))
+    && boundedInteger(quota.tokens, 1, Number.MAX_SAFE_INTEGER)
+    && (quota.boundedRequest === undefined || quota.from === 'account' && typeof quota.boundedRequest === 'boolean');
+}
+
+function streamTimingValid(value: unknown): boolean {
+  const timing = record(value), slow = record(timing?.slowUpstream);
+  return !!timing && !!slow && Object.keys(timing).length === 3 && Object.keys(slow).length === 2
+    && boundedInteger(timing.firstOutputMs, 1000, 180000) && boundedInteger(timing.idleMs, 1000, 180000)
+    && boundedInteger(slow.baseSeconds, 1, 7200) && boundedInteger(slow.maxSeconds, Number(slow.baseSeconds), 86400);
+}
+
+function freeOfferGateValid(value: unknown): boolean {
+  const gate = record(value);
+  const path = (value: unknown) => typeof value === 'string' && SAFE_DOT_PATH_PATTERN.test(value);
+  return !!gate && Object.keys(gate).length === 7 && safePublicHttpsUrl(gate.url)
+    && [gate.active, gate.model, gate.checkedAt, gate.expiresAt].every(path) && boundedInteger(gate.maxAgeMs, 1, 60000)
+    && Array.isArray(gate.budgets) && gate.budgets.length > 0 && gate.budgets.length <= 4 && gate.budgets.every(value => {
+      const budget = record(value);
+      return !!budget && Object.keys(budget).every(key => ['used', 'cap', 'integer'].includes(key))
+        && path(budget.used) && path(budget.cap) && (budget.integer === undefined || typeof budget.integer === 'boolean');
+    });
+}
+
+function compatibleApiValid(value: unknown): boolean {
+  const config = record(value);
+  if (!config) return false;
+  const fields = ['preserveFinish', 'reportStream', 'liveHealthProbe', 'noConsent'];
+  const keys = [...fields, 'modelAttestation', 'catalogAvailabilityPath', 'receipt', 'billingChecks', 'allowance', 'accountPath', 'dailyAllocationError', 'setup'];
+  const name = (value: unknown) => typeof value === 'string' && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(value);
+  const names = (value: unknown, max: number) => Array.isArray(value) && value.length > 0
+    && value.length <= max && value.every(name) && new Set(value).size === value.length;
+  const receipt = record(config.receipt);
+  const allowance = record(config.allowance);
+  const account = record(config.accountPath);
+  const setup = record(config.setup);
+  return Object.keys(config).every(key => keys.includes(key))
+    && fields.every(key => config[key] === undefined || typeof config[key] === 'boolean')
+    && (config.modelAttestation === undefined || config.modelAttestation === 'deepseek-v4.1')
+    && (config.catalogAvailabilityPath === undefined || safeApiPath(config.catalogAvailabilityPath))
+    && (config.receipt === undefined || !!receipt && Object.keys(receipt).every(key => ['requiredTrue', 'allowPreviousCredential'].includes(key))
+      && names(receipt.requiredTrue, 8) && (receipt.allowPreviousCredential === undefined || typeof receipt.allowPreviousCredential === 'boolean'))
+    && (config.billingChecks === undefined || !!receipt && safeApiPath(config.catalogAvailabilityPath)
+      && Array.isArray(config.billingChecks) && config.billingChecks.length > 0 && config.billingChecks.length <= 8
+      && config.billingChecks.every(value => {
+        const check = record(value);
+        return check && Object.keys(check).every(key => ['path', 'unwrapData', 'equals', 'zeroIfPresent', 'requireOne', 'emptyArrayAt'].includes(key))
+          && safeApiPath(check.path) && (check.unwrapData === undefined || typeof check.unwrapData === 'boolean')
+          && (check.equals === undefined || metadataCheckValid({ equals: check.equals }))
+          && (check.zeroIfPresent === undefined || names(check.zeroIfPresent, 12))
+          && (check.requireOne === undefined || names(check.requireOne, 12))
+          && (check.emptyArrayAt === undefined || Array.isArray(check.emptyArrayAt) && check.emptyArrayAt.length > 0
+            && check.emptyArrayAt.length <= 8 && check.emptyArrayAt.every(key => key === '' || name(key)))
+          && Boolean(check.equals || check.zeroIfPresent || check.emptyArrayAt);
+      }))
+    && (config.allowance === undefined || !!allowance && Object.keys(allowance).length === 6 && safeApiPath(allowance.path)
+      && [allowance.enabled, allowance.exhausted, allowance.start].every(name) && names(allowance.reset, 4)
+      && boundedInteger(allowance.staleSeconds, 1, 60))
+    && (config.accountPath === undefined || !!account && Object.keys(account).length === 7 && name(account.field)
+      && [account.prefix, account.suffix, account.discoveryPath, account.catalogPath].every(safeApiPath)
+      && name(account.catalogQuery) && typeof account.catalogSearch === 'string' && /^[a-z0-9-]{1,100}$/.test(account.catalogSearch))
+    && (config.dailyAllocationError === undefined || boundedInteger(config.dailyAllocationError, 1, Number.MAX_SAFE_INTEGER))
+    && (config.setup === undefined || !!setup && Object.keys(setup).every(key => ['label', 'hosts', 'oauth', 'keyName'].includes(key))
+      && typeof setup.label === 'string' && VAULT_SERVICE_PATTERN.test(setup.label)
+      && Array.isArray(setup.hosts) && setup.hosts.length > 0 && setup.hosts.length <= 4 && setup.hosts.every(host => typeof host === 'string' && isPublicDnsHostname(host))
+      && (setup.oauth === undefined || setup.oauth === 'github' || setup.oauth === 'google')
+      && (setup.keyName === undefined || setup.keyName === 'utc-minute'))
+    && !(config.receipt && config.accountPath);
+}
+
 export function declarativeErrors(value: unknown): RegistryError[] {
   const d = record(value);
   if (!d) return [{ field: 'declarative', rule: ADAPTER_RULES.declarative }];
@@ -343,6 +661,37 @@ export function declarativeErrors(value: unknown): RegistryError[] {
   check(safePublicHttpsUrl(d.policyUrl), 'policyUrl');
   check(d.name === undefined || nonBlank(d.name) && d.name.length <= NAME_MAX && !CONTROL_CHARS.test(d.name), 'name');
   check(d.minContextLength === undefined || typeof d.minContextLength === 'number' && Number.isSafeInteger(d.minContextLength) && d.minContextLength >= 1 && d.minContextLength <= MIN_CONTEXT_LENGTH_MAX, 'minContextLength');
+  check(d.account === undefined || metadataCheckValid(d.account, true), 'account');
+  check(d.catalog === undefined || d.zeroPriceCheck === 'models_catalog' && metadataCheckValid(d.catalog), 'catalog');
+  for (const field of ['publicContextOnly', 'requirePrimaryHost', 'reuseAccountKey', 'streamFallback', 'relaxedStreamFinish', 'strictJsonFinish', 'verifyToolSchema', 'verifyTokenUsage', 'implicitConsent'] as const) {
+    check(d[field] === undefined || typeof d[field] === 'boolean', field);
+  }
+  for (const field of ['dailyQuotaError', 'directKeyPrefix'] as const) {
+    check(d[field] === undefined || typeof d[field] === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(d[field]), field);
+  }
+  check(d.setupInstructions === undefined || hintsValid(d.setupInstructions), 'setupInstructions');
+  check(d.setupKeyName === undefined || nonBlank(d.setupKeyName) && d.setupKeyName.length <= NAME_MAX && !CONTROL_CHARS.test(d.setupKeyName), 'setupKeyName');
+  check(d.vaultHosts === undefined || Array.isArray(d.vaultHosts) && d.vaultHosts.length <= 16
+    && d.vaultHosts.every(host => typeof host === 'string' && isPublicDnsHostname(host.replace(/^\*\./, ''))), 'vaultHosts');
+  const legacy = record(d.legacyCredential);
+  check(d.legacyCredential === undefined || legacy && Object.keys(legacy).length === 2
+    && typeof legacy.service === 'string' && VAULT_SERVICE_PATTERN.test(legacy.service)
+    && nonBlank(legacy.label) && legacy.label.length <= NAME_MAX && !CONTROL_CHARS.test(legacy.label), 'legacyCredential');
+  check(d.timeoutMs === undefined || boundedInteger(d.timeoutMs, 1000, 300000), 'timeoutMs');
+  check(d.dailyQuota === undefined || d.account !== undefined && record(d.account)?.availabilityOnly !== true
+    && d.catalog !== undefined && dailyQuotaValid(d.dailyQuota), 'dailyQuota');
+  check(d.preflightCacheMs === undefined || d.dailyQuota !== undefined && boundedInteger(d.preflightCacheMs, 1, 60000), 'preflightCacheMs');
+  check(d.streamTiming === undefined || d.stream === true && streamTimingValid(d.streamTiming), 'streamTiming');
+  check(d.maxRequestBytes === undefined || boundedInteger(d.maxRequestBytes, 1024, 4 * 1024 * 1024), 'maxRequestBytes');
+  check(d.rejectResponseHeaders === undefined || Array.isArray(d.rejectResponseHeaders) && d.rejectResponseHeaders.length <= 16
+    && d.rejectResponseHeaders.every(header => typeof header === 'string' && HEADER_PATTERN.test(header)), 'rejectResponseHeaders');
+  check(d.vaultService === undefined || typeof d.vaultService === 'string' && VAULT_SERVICE_PATTERN.test(d.vaultService), 'vaultService');
+  check(d.compatibleApi === undefined || d.zeroPriceCheck === 'none' && compatibleApiValid(d.compatibleApi), 'compatibleApi');
+  check(d.freeOfferGate === undefined || d.zeroPriceCheck === 'models_catalog' && freeOfferGateValid(d.freeOfferGate), 'freeOfferGate');
+  check(d.freeOfferGate !== undefined || record(d.catalog)?.equalsIfPresent === undefined, 'catalog');
+  check(record(d.account)?.equalsIfPresent === undefined, 'account');
+  check(d.anonymousGateway === undefined || d.anonymousGateway === 'kilo' && d.zeroPriceCheck === 'models_catalog'
+    && d.compatibleApi === undefined && d.freeOfferGate === undefined, 'anonymousGateway');
   return errors;
 }
 export function declarativeAppErrors(value: unknown): RegistryError[] {
@@ -395,15 +744,18 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
     const commonAuth = ['type', 'statusArgs', 'statusMatch', 'authFile'];
     if (auth.statusArgs !== undefined && !safeArgList(auth.statusArgs, 16)) push('auth.statusArgs', 'must be a list of safe CLI arguments');
     if (auth.statusMatch !== undefined && !safeRegexPattern(auth.statusMatch)) push('auth.statusMatch', 'must be a safe regular expression');
-    if (auth.authFile !== undefined && (typeof auth.authFile !== 'string' || !SAFE_REL_FILE_PATTERN.test(auth.authFile))) push('auth.authFile', 'must be a safe relative path inside app home');
+    if (auth.authFile !== undefined && !safeRelFilePath(auth.authFile)) push('auth.authFile', 'must be a safe relative path inside app home');
     if (auth.type === 'none') {
       for (const key of Object.keys(auth)) if (!commonAuth.includes(key)) push(`auth.${key}`, 'unknown auth field');
     } else if (auth.type === 'browser-url' || auth.type === 'device-code') {
       const allowed = auth.type === 'browser-url'
-        ? [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'pty', 'expect']
-        : [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'codePattern', 'pty'];
+        ? [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'pty', 'expect', 'logoutArgs']
+        : [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'codePattern', 'codeQueryParam', 'pty', 'logoutArgs'];
       for (const key of Object.keys(auth)) if (!allowed.includes(key)) push(`auth.${key}`, 'unknown auth field');
       if (!safeArgList(auth.command, 16) || !auth.command.length) push('auth.command', 'must be a non-empty list of safe CLI arguments');
+      if (auth.logoutArgs !== undefined && (!safeArgList(auth.logoutArgs, 16) || !auth.logoutArgs.length)) {
+        push('auth.logoutArgs', 'must be a non-empty list of safe CLI arguments');
+      }
       if (!Array.isArray(auth.allowedOrigins) || !auth.allowedOrigins.length || auth.allowedOrigins.length > 8
         || !auth.allowedOrigins.every(origin => safePublicHttpsOrigin(origin) !== undefined)) {
         push('auth.allowedOrigins', 'must list 1 to 8 public https origins');
@@ -411,6 +763,10 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
       if (auth.urlPattern !== undefined && !safeRegexPattern(auth.urlPattern)) push('auth.urlPattern', 'must be a safe regular expression');
       if (auth.pty !== undefined && typeof auth.pty !== 'boolean') push('auth.pty', 'must be a boolean');
       if (auth.type === 'device-code' && !safeRegexPattern(auth.codePattern)) push('auth.codePattern', 'must be a safe regular expression');
+      if (auth.type === 'device-code' && auth.codeQueryParam !== undefined
+        && (typeof auth.codeQueryParam !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/.test(auth.codeQueryParam))) {
+        push('auth.codeQueryParam', 'must be a simple query parameter name');
+      }
       if (auth.type === 'browser-url' && auth.expect !== undefined) {
         if (!Array.isArray(auth.expect) || auth.expect.length > 8) {
           push('auth.expect', 'must be at most 8 expect steps');
@@ -464,6 +820,21 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
   } else {
     push('transport.type', 'must be oneshot-exec or acp');
   }
+  // Validate seedFiles (non-secret initial config files written into sandbox home if absent)
+  if (d.seedFiles !== undefined) {
+    const seedFiles = record(d.seedFiles);
+    if (!seedFiles || Object.keys(seedFiles).length > 16) {
+      push('seedFiles', 'must be a JSON object with at most 16 entries');
+    } else {
+      for (const [relPath, content] of Object.entries(seedFiles)) {
+        if (!safeRelFilePath(relPath)) {
+          push(`seedFiles.${relPath}`, 'must be a safe relative file path inside app home');
+        } else if (typeof content !== 'string' || Buffer.byteLength(content, 'utf8') > 4096 || TEXT_CONTROL_CHARS.test(content)) {
+          push(`seedFiles.${relPath}`, 'must be plain text of at most 4096 bytes without control characters');
+        }
+      }
+    }
+  }
   // Validate env
   if (d.env !== undefined) {
     const env = record(d.env);
@@ -512,11 +883,11 @@ export function adapterErrors(value: unknown): RegistryError[] {
   check(a.hints === undefined || hintsValid(a.hints), 'hints');
   check(a.expires === undefined || dayValid(a.expires), 'expires');
   check(a.signup === undefined || httpsUrl(a.signup), 'signup');
-  // Known adapters have fixed installers and capabilities; registry data never supplies code.
+  // Known adapters keep their shipped kind and installer. The registry declares input modalities.
   if (known) {
     check(a.kind === (modelAdapters.has(id as string) ? 'model' : 'agent'), 'kind');
     check(a.install === installers[id as string], 'install');
-    check(!modalities || modalities.includes('text') && modalities.every(m => m === 'text' || m === 'image' && imageAdapters.has(id as string)), 'modalities');
+    check(modalities?.includes('text'), 'modalities');
     check(pinnedModels[id as string] === undefined || a.model === pinnedModels[id as string], 'model');
     check(a.declarative === undefined, 'declarative');
     check(a.declarativeApp === undefined, 'declarativeApp');
@@ -530,6 +901,10 @@ export function adapterErrors(value: unknown): RegistryError[] {
     check(dayValid(a.expires), 'expires');
     check(a.declarativeApp === undefined, 'declarativeApp');
     errors.push(...declarativeErrors(a.declarative));
+    const api = record(a.declarative);
+    for (const field of ['implicitConsent', 'vaultService', 'legacyCredential', 'compatibleApi', 'freeOfferGate', 'anonymousGateway']) {
+      if (api?.[field] !== undefined) errors.push({ field: `declarative.${field}`, rule: 'reserved for migrated receipts' });
+    }
   } else if (declarativeAppInstall && !disabled) {
     const appCfg = record(a.declarativeApp);
     const expectedKind = appCfg?.execution === 'delegated' ? 'agent' : 'model';
@@ -566,7 +941,8 @@ export function validateRegistry(value: unknown): Registry {
   const fail = () => { throw new Error('Invalid adapter registry'); };
   const registry = record(value);
   if (!registry || registry.version !== 1 || typeof registry.published !== 'string' || !PUBLISHED_PATTERN.test(registry.published) || !Number.isFinite(Date.parse(registry.published))
-    || !Array.isArray(registry.adapters) || !registry.adapters.length || registry.adapters.length > ADAPTERS_MAX) return fail();
+    || !Array.isArray(registry.adapters) || registry.adapters.length > ADAPTERS_MAX
+    || (!registry.adapters.length && !Array.isArray(registry.retired))) return fail();
   const ids = new Set<string>();
   const weights = { stable: 0, experimental: 0 };
   for (const item of registry.adapters as unknown[]) {
@@ -575,6 +951,38 @@ export function validateRegistry(value: unknown): Registry {
     if (ids.has(a.id)) return fail();
     ids.add(a.id);
     weights[a.tier] += a.weight;
+  }
+  for (const [field, allowed] of [['declarativeMigrations', originalMigrations], ['openAiMigrations', currentMigrations]] as const) {
+    if (!(field in registry)) continue;
+    const migrations = record(registry[field]);
+    if (!migrations) return fail();
+    for (const [id, config] of Object.entries(migrations)) {
+      const adapter = (registry.adapters as Adapter[]).find(entry => entry.id === id);
+      if (!allowed.has(id) || declarativeErrors(config).length
+        || (field === 'openAiMigrations') !== Boolean(record(config)?.compatibleApi || record(config)?.freeOfferGate || record(config)?.anonymousGateway)
+        || adapter && (adapter.kind !== 'model' || !safePublicHttpsUrl(adapter.signup ?? (record(config)?.anonymousGateway ? record(config)?.policyUrl : undefined))
+          || !nonBlank(adapter.model) || adapter.model.length > MODEL_MAX || CONTROL_CHARS.test(adapter.model))) return fail();
+    }
+  }
+  if ('nativeBrowserAuth' in registry) {
+    const entries = record(registry.nativeBrowserAuth);
+    if (!entries || Object.keys(entries).length > ADAPTERS_MAX) return fail();
+    for (const [id, value] of Object.entries(entries)) {
+      const auth = record(value), query = record(auth?.query);
+      if (!knownAdapters.has(id) || !auth || Object.keys(auth).some(key => !['url', 'query', 'goal'].includes(key))
+        || !safePublicHttpsUrl(auth.url) || new URL(auth.url as string).search || new URL(auth.url as string).hash
+        || !hintsValid(auth.goal) || auth.query !== undefined && (!query || Object.keys(query).some(key => !['field', 'pattern', 'only'].includes(key))
+          || typeof query.field !== 'string' || !/^[a-z_]{1,32}$/.test(query.field)
+          || query.pattern !== undefined && !safeRegexPattern(query.pattern)
+          || query.only !== undefined && typeof query.only !== 'boolean')) return fail();
+    }
+  }
+  if ('retired' in registry) {
+    if (!Array.isArray(registry.retired) || !registry.retired.length || registry.retired.length > ADAPTERS_MAX) return fail();
+    for (const id of registry.retired) {
+      if (typeof id !== 'string' || !ID_PATTERN.test(id) || ids.has(id)) return fail();
+      ids.add(id);
+    }
   }
   if (weights.stable && weights.experimental && (Math.abs(weights.stable - TIER_TOTALS.stable) > 1e-9 || Math.abs(weights.experimental - TIER_TOTALS.experimental) > 1e-9)) return fail();
   if ('candidates' in registry) {
@@ -591,9 +999,8 @@ export function validateRegistry(value: unknown): Registry {
 // An adapter whose offer has ended (its `expires` day is over, UTC) is left out
 // of the published registry and the packaged copy, so clients never see it.
 // The rest of its tier is scaled up so the tier keeps its total weight.
-export function publishedRegistry(registry: Registry, now = Date.now()): Registry {
-  const ended = (adapter: Adapter) => adapter.expires !== undefined && now >= Date.parse(adapter.expires) + 24 * 60 * 60 * 1000;
-  const kept = registry.adapters.filter(adapter => !ended(adapter)).map(adapter => structuredClone(adapter));
+function projectPublishedRegistry(registry: Registry, keep: (adapter: Adapter) => boolean): Registry {
+  const kept = registry.adapters.filter(keep).map(adapter => structuredClone(adapter));
   for (const tier of ['stable', 'experimental'] as const) {
     const before = registry.adapters.filter(adapter => adapter.tier === tier).reduce((sum, adapter) => sum + adapter.weight, 0);
     const remaining = kept.filter(adapter => adapter.tier === tier);
@@ -602,17 +1009,125 @@ export function publishedRegistry(registry: Registry, now = Date.now()): Registr
   }
   return { ...structuredClone(registry), adapters: kept };
 }
+const expiry = ({ expires }: Pick<Adapter, 'expires'>) => expires === undefined ? Infinity : Date.parse(expires) + 24 * 60 * 60 * 1000;
+const ended = (adapter: Pick<Adapter, 'status' | 'expires'>, now: number) => adapter.status === 'inactive' || now >= expiry(adapter);
+export function scoutRetired(adapter: Pick<Adapter, 'status' | 'expires'>, now = Date.now()): boolean {
+  return adapter.status === 'expiring' || ended(adapter, now);
+}
+export function isRegistryRetired(registry: Registry, id: string, now = Date.now()): boolean {
+  const adapter = registry.adapters.find(entry => entry.id === id);
+  return adapter ? scoutRetired(adapter, now) : registry.retired?.includes(id) ?? false;
+}
+export function publishedRegistry(registry: Registry, now = Date.now()): Registry {
+  const removed = registry.adapters.filter(adapter => ended(adapter, now));
+  const published = projectPublishedRegistry(registry, adapter => !ended(adapter, now));
+  if (!removed.length) return published;
+  // Daemons reject differing content at the same publication timestamp.
+  // Advance deterministically whenever another offer ends.
+  const deadline = Math.max(Date.parse(registry.published),
+    ...removed.filter(adapter => adapter.status !== 'inactive').map(expiry));
+  return { ...published, published: new Date(deadline + removed.length).toISOString(), retired: [...(registry.retired ?? []), ...removed.map(adapter => adapter.id)] };
+}
+function legacyModalities(registry: Registry, supportedImages = legacyImageAdapters): Registry {
+  return { ...registry, adapters: registry.adapters.map(adapter => supportedImages.has(adapter.id) || !adapter.modalities.includes('image')
+    ? adapter : { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') }) };
+}
+// v4 clients require their original installer and modality declarations.
+export function publishedV4Registry(registry: Registry, now = Date.now()): Registry {
+  return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now), adapter => !postV4Adapters.has(adapter.id)), v4ImageAdapters));
+}
+function legacyFeed(registry: Registry): Registry {
+  const { declarativeMigrations: _migrations, openAiMigrations: _openAiMigrations, nativeBrowserAuth: _nativeBrowserAuth, ...legacy } = registry;
+  return legacy;
+}
+const requiresV4DeclarativeApp = (adapter: Adapter) =>
+  isDeclarativeAppAdapter(adapter) && adapter.declarativeApp.seedFiles !== undefined;
+function stripV4DeclarativeAppFields(registry: Registry): Registry {
+  return {
+    ...registry,
+    adapters: registry.adapters.map(adapter => {
+      if (!isDeclarativeAppAdapter(adapter)) return adapter;
+      const auth = adapter.declarativeApp.auth;
+      const hasLogoutArgs = auth.type !== 'none' && auth.logoutArgs !== undefined;
+      const hasCodeQueryParam = auth.type === 'device-code' && auth.codeQueryParam !== undefined;
+      if (!hasLogoutArgs && !hasCodeQueryParam) return adapter;
+      const legacyAuth = { ...auth };
+      delete legacyAuth.logoutArgs;
+      if (legacyAuth.type === 'device-code') delete legacyAuth.codeQueryParam;
+      return {
+        ...adapter,
+        declarativeApp: { ...adapter.declarativeApp, auth: legacyAuth }
+      };
+    })
+  };
+}
+// Legacy v3 projection for daemons 0.10.26 to 0.10.27 (rejects declarativeApp.seedFiles, auth.logoutArgs, and auth.codeQueryParam).
+export function publishedV3Registry(registry: Registry, now = Date.now()): Registry {
+  return legacyFeed(stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
+    adapter => !postV4Adapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter)), v4ImageAdapters)));
+}
+// Legacy v2 projection for daemons 0.10.22 to 0.10.25.
+export function publishedV2Registry(registry: Registry, now = Date.now()): Registry {
+  return legacyFeed(stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
+    adapter => !postLegacyAdapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter)))));
+}
+// Legacy v1 projection for daemons <= 0.10.21 that also reject `declarative:app`.
+export function publishedV1Registry(registry: Registry, now = Date.now()): Registry {
+  return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
+    adapter => !postLegacyAdapters.has(adapter.id) && adapter.install !== DECLARATIVE_APP_INSTALL)));
+}
 const packaged = new URL('./registry/adapters.json', import.meta.url);
 export const bundledRegistry = validateRegistry(JSON.parse(readFileSync(existsSync(packaged) ? packaged : new URL('../registry/adapters.json', import.meta.url), 'utf8')));
 
+export function resolveRegistryMigrations(registry: Registry): Registry {
+  let changed = false;
+  const adapters = registry.adapters.map(adapter => {
+    if (!migratedAdapters.has(adapter.id) || adapter.install !== installers[adapter.id]) return adapter;
+    const migration = registry.declarativeMigrations?.[adapter.id];
+    const bundled = bundledRegistry.adapters.find(entry => entry.id === adapter.id);
+    const fallback = bundledRegistry.declarativeMigrations?.[adapter.id] ?? bundledRegistry.openAiMigrations?.[adapter.id];
+    const signup = bundled?.signup ?? (fallback?.anonymousGateway ? fallback.policyUrl : undefined);
+    if (!fallback || !bundled?.model || !signup) return adapter;
+    changed = true;
+    // Legacy clients only understand their original migration map. The newer
+    // transport and login contracts ship with the executable that implements them.
+    const declarative = migration ?? fallback;
+    // A legacy feed cannot extend the promotion baked into the client.
+    const expires = [adapter.expires, bundled.expires].filter((day): day is string => day !== undefined).sort()[0];
+    return { ...adapter, model: bundled.model, signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
+  });
+  return changed ? { ...registry, adapters } : registry;
+}
+
 if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const registry = validateRegistry(JSON.parse(readFileSync(process.argv[2] ?? 'registry/adapters.json', 'utf8')));
-  // `tsx src/registry.ts <input> --publish <output>` writes the registry without ended offers.
+  // `tsx src/registry.ts <input> --publish <output>` writes the v4 compatibility feed.
+  // `tsx src/registry.ts <input> --publish-v3 <output>` omits v4 declarativeApp fields (seedFiles, logoutArgs) for 0.10.26.
+  // `tsx src/registry.ts <input> --publish-v2 <output>` also restricts image/cloudflare to what 0.10.22 to 0.10.25 accept.
+  // `tsx src/registry.ts <input> --publish-v1 <output>` also omits `declarative:app` entries for <= 0.10.21 daemons.
   const publish = process.argv.indexOf('--publish');
   if (publish > 0) {
     const output = process.argv[publish + 1];
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish <output>');
-    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedRegistry(registry)), null, 2)}\n`);
+    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedV4Registry(registry)), null, 2)}\n`);
+  }
+  const publishV3 = process.argv.indexOf('--publish-v3');
+  if (publishV3 > 0) {
+    const output = process.argv[publishV3 + 1];
+    if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v3 <output>');
+    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedV3Registry(registry)), null, 2)}\n`);
+  }
+  const publishV2 = process.argv.indexOf('--publish-v2');
+  if (publishV2 > 0) {
+    const output = process.argv[publishV2 + 1];
+    if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v2 <output>');
+    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedV2Registry(registry)), null, 2)}\n`);
+  }
+  const publishV1 = process.argv.indexOf('--publish-v1');
+  if (publishV1 > 0) {
+    const output = process.argv[publishV1 + 1];
+    if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v1 <output>');
+    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedV1Registry(registry)), null, 2)}\n`);
   }
   console.log('Adapter registry is valid');
 }

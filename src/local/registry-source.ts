@@ -1,7 +1,7 @@
 import { DelegatingSource } from './delegating-source.js';
-import { scoutRetired } from './routing.js';
-import { SourceError } from './source.js';
-import type { ModelRequest, Source } from './source.js';
+import { scoutRetired } from '../registry.js';
+import { SourceError } from './source-contract.js';
+import type { ModelRequest, Source } from './source-contract.js';
 import type { Registry } from '../registry.js';
 
 // Mixed legacy/custom source lists do not use StickyRouter. Keep the current

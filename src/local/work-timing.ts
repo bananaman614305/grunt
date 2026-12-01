@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
-import type { DiagnosticEvent } from './diagnostics.js';
+import type { DiagnosticEvent } from './diagnostic-types.js';
 
 export const workStages = ['task', 'queue', 'setup', 'tool', 'verification', 'collection', 'capture'] as const;
 export type WorkStage = typeof workStages[number];

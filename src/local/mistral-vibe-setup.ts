@@ -1,8 +1,10 @@
+import { nativeBrowserAuth, nativeBrowserUrl } from './native-browser-auth.js';
 import { spawn } from 'node:child_process';
 import { access, chmod, lstat, mkdir, rm, symlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { executable } from './multiplexer.js';
+import { killProcessGroup } from './process-utils.js';
 import {
   MISTRAL_VIBE_VERSION, mistralVibeEnvironment, mistralVibePaths,
   readMistralVibeFreePlanReceipt, writeMistralVibeFreePlanReceipt
@@ -106,11 +108,9 @@ const nativeSteps = new Set(['start', 'read_saved_key', 'start_pairing', 'comple
 
 /** Kill only a subprocess group created by this module, including its children. */
 function stop(child: ReturnType<typeof spawn>, force = false) {
-  if (!child.pid) return;
-  try {
-    if (process.platform === 'win32') child.kill(force ? 'SIGKILL' : 'SIGTERM');
-    else process.kill(-child.pid, force ? 'SIGKILL' : 'SIGTERM');
-  } catch { /* The owned process group has already exited. */ }
+  const signal = force ? 'SIGKILL' : 'SIGTERM';
+  if (process.platform === 'win32') { try { child.kill(signal); } catch { /* Already exited. */ } }
+  else killProcessGroup(child.pid, signal);
 }
 async function command(binary: string, args: string[], env: NodeJS.ProcessEnv, signal?: AbortSignal, cwd?: string) {
   signal?.throwIfAborted();
@@ -210,12 +210,10 @@ async function nativeLogin(options: MistralVibeSetupOptions, mode: 'check' | 'lo
       let event: Record<string, unknown>;
       try { event = JSON.parse(line); } catch { protocolFailure(); return; }
       if (event.event === 'authorize' && mode === 'login' && !paired) {
-        let url: URL;
-        try { url = new URL(String(event.url)); } catch { protocolFailure(); return; }
-        if (url.origin !== 'https://console.mistral.ai' || url.pathname !== '/codestral/cli/authenticate' || url.username || url.password || url.hash) { protocolFailure(); return; }
+        const url = nativeBrowserUrl('mistral-vibe', String(event.url));
+        if (!url) { protocolFailure(); return; }
         paired = true;
-        pairing = options.squire.signup('mistral-vibe', url.href,
-          'Finish the Mistral Vibe CLI browser pairing started by this setup process, using the same Free account. Authorize only this pairing. Do not create a general API key or enable API or Vibe Code pay-as-you-go. No paid plan, card, credits, account switching or extra account. Stop if the account is paid or signup is refused. Report human verification for browser handoff; do not bypass it. Never reveal, copy or store the native CLI key: the CLI owns its credential exchange.');
+        pairing = options.squire.signup('mistral-vibe', url.href, nativeBrowserAuth('mistral-vibe').goal);
         void pairing.catch(() => { failure = new Error('Mistral Vibe browser pairing did not complete; rerun usegrunt setup to resume'); abort(); });
       } else if (event.event === 'ready' && event.plan === 'Free' && event.hasPaidVibeEntitlement === false) ready = true;
       else if (event.event === 'failed' && typeof event.step === 'string' && nativeSteps.has(event.step)) {

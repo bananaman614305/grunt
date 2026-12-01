@@ -13,7 +13,7 @@ reviewed-public-context attestation. Worker/handoff and image requests are
 excluded. The integration preserves sponsored response text.
 
 Foreground setup uses the official GitHub device flow reflected in
-`free-pi-cli@0.6.25`, consent contract `4`. Trusty Squire handles the GitHub
+`free-pi-cli@0.6.28`, consent contract `4`. Trusty Squire handles the GitHub
 confirmation with the user's identity. It does not add cards, buy credits,
 collect referral rewards, enable plans or create duplicate accounts. Credentials
 stay in a mode-0600 per-user file under Grunt's private configuration.
@@ -29,9 +29,11 @@ quota. The qualified account reported 15,000 credits / $1.125 daily, resetting a
 DeepSeek probes did not consume this allowance.
 
 Every request checks `/me/stats` immediately before inference: all seven
-mandatory spendable wallet fields and any of the two recognized optional
-wallets must equal zero. Missing mandatory fields, nonzero paid/earned/gifted
-balances, unknown spending controls, guest accounts, exhausted allowance or an
+mandatory wallet fields must be present, and every purchased, premium, USD or
+other recognized wallet must equal zero. Free-Pi's own granted bonus balances
+(`bonus_credits`, `bonus_wallet_credits`, such as a return bonus) may be
+nonzero because nothing was bought. Missing mandatory fields, nonzero paid or
+premium balances, unknown spending controls, guest accounts, exhausted allowance or an
 unverifiable reset stop the route. The same checks run after inference. A
 successful request that consumes the final free allowance may return its result;
 the next preflight stops at the reported reset. Generic 429s retain provider
@@ -67,4 +69,4 @@ Sources: [models and limits](https://freepi.ai/docs/models-and-limits),
 [model](https://freepi.ai/models/deepseek-v4.1-flash),
 [terms](https://freepi.ai/terms), [privacy](https://freepi.ai/privacy),
 [credits](https://freepi.ai/credits), and the official npm package
-`free-pi-cli@0.6.25` (git head `5a0f628ba3b023d981a4969fd2ef2510f9e3905b`).
+`free-pi-cli@0.6.28` (reviewed against 0.6.25: same device, consent, token and `/me/stats` endpoints and wallet fields; 0.6.28 adds only an optional `/me/signup-src` survey call, which Grunt does not send).

@@ -3,12 +3,14 @@ import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 
 import { join } from 'node:path';
-import { completionEnding, emitStreamText, endingOf, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source.js';
-import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
+import { completionEnding, endingOf, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
+import { emitStreamText } from './attempt-context.js';
+import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { nousQuotaDelay, quotaObject, quotaRetryAfter, readQuotaError } from './quota-timing.js';
-import { observeAttemptDispatch, diagnosticFetch } from './diagnostics.js';
+import { quotaObject, quotaRetryAfter, readQuotaError } from './quota-timing.js';
+import { observeAttemptDispatch, observeServedModel, diagnosticFetch, extractNetworkCode } from './diagnostic-types.js';
+import { createActivityTimeout } from './http-transport.js';
 import { isVaultProvider, readVaultGrant } from './vault.js';
 
 // Low-level pinned clients. Production wrappers add provider-specific access
@@ -21,8 +23,10 @@ export const FREE_API_PROVIDERS = {
   livekit: { model: 'deepseek-ai/deepseek-v4.1-flash', prefix: '/v1' },
   nous: { model: 'qwen/qwen4-max:free', prefix: '/v1' },
   crowllm: { model: 'glm-5.3-flash:free', prefix: '/v1' },
-  goedel: { model: 'deepseek/deepseek-v4.1-flash', prefix: '/v1' },
-  numes: { model: 'z-ai/glm-5.3-flash:free', prefix: '/api/v1' }
+  numes: { model: 'z-ai/glm-5.3-flash:free', prefix: '/api/v1' },
+  // The Cloudflare source supplies a base that already names the account.
+  cloudflare: { model: '@cf/google/gemma-4-26b-a4b-it', prefix: '/v1' },
+  gemini: { model: 'gemini-3.5-flash-lite', prefix: '/v1beta/openai' }
 } as const;
 export type FreeApiProvider = keyof typeof FREE_API_PROVIDERS;
 export interface FreeApiGrant { base_url: string; token: string }
@@ -71,21 +75,25 @@ const validCalls = (value: unknown): value is ToolCall[] => Array.isArray(value)
 
 export class FreeApi implements Source {
   readonly inferenceOnly = true;
-  readonly reportsOutput = true;
-  readonly reportsProgress = true;
-  readonly id: FreeApiProvider;
+  get reportsOutput() { return this.options.allowStream !== false; }
+  get reportsProgress() { return this.options.allowStream !== false; }
+  readonly id: string;
   readonly supportsFunctionTools = true;
   private shutdown = new AbortController();
-  constructor(provider: FreeApiProvider, private options: {
+  constructor(provider: string, private options: {
     directory?: string; fetcher?: typeof fetch; timeout?: number; expectedModel?: string;
+    endpoint?: { model: string; path: string };
+    preserveFinish?: boolean;
+    dailyAllocationError?: number;
+    parseQuotaDelay?: (response: Response, headerRetry: number | undefined) => Promise<number | undefined>;
     verifyModel?: (model: unknown, response: Response) => boolean;
     verifyUsage?: (usage: Record<string, unknown>) => boolean;
     allowStream?: boolean; emitClientStream?: boolean; loadGrant?: () => Promise<FreeApiGrant>;
   } = {}) {
-    this.id = providerName(provider);
+    this.id = options.endpoint ? provider : providerName(provider);
   }
-  private get spec() { return FREE_API_PROVIDERS[this.id]; }
-  private grant() { return (this.options.loadGrant?.() ?? readFreeApiGrant(this.id, this.options.directory)).then(validateGrant); }
+  private get spec() { return FREE_API_PROVIDERS[providerName(this.id)]; }
+  private grant() { return (this.options.loadGrant?.() ?? readFreeApiGrant(providerName(this.id), this.options.directory)).then(validateGrant); }
   // Availability here means private access is configured. Only the live probe
   // establishes whether the provider will serve the requested free model.
   async available() { try { await this.grant(); return true; } catch { observeAvailabilityFailure(new SourceError('not_installed', `${this.id} access is not configured`)); return false; } }
@@ -99,108 +107,129 @@ export class FreeApi implements Source {
     let grant: FreeApiGrant;
     try { grant = verifiedGrant ?? await this.grant(); }
     catch { throw new SourceError('logged_out', `${this.id} access is not configured`); }
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? 180000)]);
+    const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? 180000);
+    const signal = deadline.signal;
     const wantStream = this.options.allowStream !== false;
-    let response: Response;
+    const { model, path } = this.options.endpoint ?? { model: this.spec.model, path: `${this.spec.prefix}/chat/completions` };
+    let streamingResponse = false;
     try {
-      observeAttemptDispatch({ model: this.spec.model, account: 'configured', maxOutputTokens: request.maxTokens });
-      response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}${this.spec.prefix}/chat/completions`, {
-        method: 'POST', redirect: 'error', signal,
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
-        body: JSON.stringify({ model: this.spec.model, messages: request.messages,
-          tools: request.tools.length ? request.tools : undefined, stream: wantStream,
-          ...(wantStream ? { stream_options: { include_usage: true } } : {}),
-          max_tokens: request.maxTokens })
-      });
-    } catch {
-      caller.throwIfAborted();
-      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Free API probe closed');
-      throw new SourceError(signal.aborted ? 'timeout' : 'upstream', `${this.id} endpoint is unavailable`);
-    }
-    if (!response.ok) {
-      let retry = quotaRetryAfter(response.headers.get('Retry-After'));
-      if (response.status === 429 && (this.id === 'nous' || this.id === 'numes' && retry === undefined)) {
-        const body = await readQuotaError(response);
-        if (this.id === 'nous') retry = nousQuotaDelay(response.headers, body);
-        // Numes documents a provider-side rate limit without Retry-After.
-        // Use a brief local backoff and keep trying other free routes.
-        else {
-          const code = quotaObject(quotaObject(body.error).metadata).error_type;
-          if (code === 'rate_limited' || code === 'provider_overloaded') retry = 60;
+      let response: Response;
+      try {
+        observeAttemptDispatch({ model, account: 'configured', maxOutputTokens: request.maxTokens });
+        response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}${path}`, {
+          method: 'POST', redirect: 'error', signal,
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
+          body: JSON.stringify({ model, messages: request.messages,
+            tools: request.tools.length ? request.tools : undefined, stream: wantStream,
+            ...(wantStream ? { stream_options: { include_usage: true } } : {}),
+            max_tokens: request.maxTokens })
+        });
+      } catch (error) {
+        caller.throwIfAborted();
+        if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Free API probe closed');
+        const networkCode = extractNetworkCode(error);
+        throw new SourceError(signal.aborted ? 'timeout' : 'upstream', `${this.id} endpoint is unavailable`, undefined, undefined, {
+          transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions',
+          ...(networkCode ? { networkCode } : {})
+        });
+      }
+      if (!response.ok) {
+        let retry = quotaRetryAfter(response.headers.get('Retry-After'));
+        if (response.status === 429 && this.options.parseQuotaDelay) {
+          retry = await this.options.parseQuotaDelay(response, retry);
+        } else if (response.status === 429 && !response.headers.has('Retry-After') && this.options.dailyAllocationError !== undefined) {
+          const { errors } = await readQuotaError(response);
+          if (Array.isArray(errors) && errors.some(error => quotaObject(error).code === this.options.dailyAllocationError)) {
+            const now = Date.now();
+            retry = Math.ceil((new Date(now).setUTCHours(24, 0, 0, 0) - now) / 1000);
+          }
+        } else await response.body?.cancel();
+        throw classifyHttpFailure({
+          source: this.id,
+          status: response.status,
+          ...(retry === undefined ? {} : { retryAfter: retry }),
+          httpMethod: 'POST',
+          endpointLabel: 'chat.completions'
+        });
+      }
+      const verifyModel = this.options.verifyModel;
+      const verifyUsage = this.options.verifyUsage;
+      const preserveFinish = this.options.preserveFinish ?? false;
+      const checkUsage = (usage: unknown) => {
+        if (verifyUsage && !verifyUsage(quotaObject(usage))) {
+          throw new SourceError('upstream', `${this.id} returned unverified usage`, undefined, undefined, {
+            failureReason: 'completion_billing', transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions'
+          });
         }
-      } else await response.body?.cancel();
-      throw classifyHttpFailure({
-        source: this.id,
-        status: response.status,
-        ...(retry === undefined ? {} : { retryAfter: retry }),
-        httpMethod: 'POST',
-        endpointLabel: 'chat.completions'
-      });
-    }
-    const verifyModel = this.options.verifyModel;
-    const verifyUsage = this.options.verifyUsage;
-    const checkUsage = (usage: unknown) => {
-      if (verifyUsage && !verifyUsage(quotaObject(usage))) {
-        throw new SourceError('upstream', `${this.id} returned unverified usage`, undefined, undefined, {
-          failureReason: 'completion_billing', transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions'
-        });
-      }
-    };
-    try {
-      if (response.headers.get('content-type')?.includes('text/event-stream')) {
-        const reply = await readPromotionalStream(response, this.options.expectedModel, signal, {
-          ...(verifyModel ? { verifyModel: model => verifyModel(model, response) } : {}),
-          ...(verifyUsage ? {
-            event: chunk => { if (chunk.usage != null) checkUsage(chunk.usage); },
-            result: checkUsage
-          } : {}),
-          strictToolArgs: false,
-          allowAnyFinishReason: true,
-          ...(output ? { progress: output } : {}),
-          ...(request.stream && this.options.emitClientStream !== false ? { text: delta => emitStreamText(delta) } : {}),
-          failure: () => {},
-          cleanup: () => {}
-        });
+      };
+      try {
+        if (response.headers.get('content-type')?.includes('text/event-stream')) {
+          streamingResponse = true;
+          deadline.touch();
+          const reply = await readPromotionalStream(response, this.options.expectedModel, signal, {
+            ...(verifyModel ? { verifyModel: model => verifyModel(model, response) } : {}),
+            ...(verifyUsage ? {
+              event: chunk => { if (chunk.usage != null) checkUsage(chunk.usage); },
+              result: checkUsage
+            } : {}),
+            strictToolArgs: false,
+            allowAnyFinishReason: true,
+            progress: () => { deadline.touch(); output?.(); },
+            ...(request.stream && this.options.emitClientStream !== false ? { text: delta => emitStreamText(delta) } : {}),
+            failure: () => {},
+            cleanup: () => {}
+          });
+          signal.throwIfAborted();
+          if (reply.finishReason === 'length') return reply;
+          if (reply.calls !== undefined && !validCalls(reply.calls)) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
+          const ended = endingOf(reply);
+          const finishReason = preserveFinish ? finishReasons.find(reason => reason === ended?.providerFinish || reason === ended?.finish) : undefined;
+          const result: Completion = {
+            text: reply.text,
+            ...(reply.calls?.length ? { calls: reply.calls } : {}),
+            ...(finishReason ? { finishReason } : {}),
+            ...(reply.inputTokens === undefined ? {} : { inputTokens: reply.inputTokens }),
+            ...(reply.outputTokens === undefined ? {} : { outputTokens: reply.outputTokens })
+          };
+          return ended ? withEnding(result, ended) : result;
+        }
+        const body = await response.json() as { model?: unknown; choices?: { finish_reason?: unknown; message?: { content?: unknown; tool_calls?: unknown; refusal?: unknown } }[]; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } };
         signal.throwIfAborted();
-        if (reply.finishReason === 'length') return reply;
-        if (reply.calls !== undefined && !validCalls(reply.calls)) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
-        const ended = endingOf(reply);
-        const finishReason = this.id === 'zro' ? finishReasons.find(reason => reason === ended?.providerFinish || reason === ended?.finish) : undefined;
-        const result: Completion = {
-          text: reply.text,
-          ...(reply.calls?.length ? { calls: reply.calls } : {}),
+        if (this.options.expectedModel !== undefined && body.model !== this.options.expectedModel) {
+          throw new SourceError('upstream', `${this.id} returned a different model`);
+        }
+        if (verifyModel && !verifyModel(body.model, response)) {
+          throw new SourceError('upstream', `${this.id} returned a different model`);
+        }
+        observeServedModel(body.model);
+        checkUsage(body.usage);
+        const choice = body.choices?.[0], message = choice?.message;
+        const finishReason = preserveFinish ? finishReasons.find(reason => reason === choice?.finish_reason) : undefined;
+        if (message?.refusal) throw new SourceError('refused', `${this.id} refused the request`);
+        if (lengthLimited(choice?.finish_reason)) return truncatedCompletion(message?.content, body.usage, choice?.finish_reason);
+        const calls = message?.tool_calls;
+        if (!message || (typeof message.content !== 'string' && !(validCalls(calls) && calls.length)) || (calls !== undefined && !validCalls(calls))) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
+        const inputTokens = tokens(body.usage?.prompt_tokens), outputTokens = tokens(body.usage?.completion_tokens);
+        return withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(validCalls(calls) && calls.length ? { calls } : {}),
           ...(finishReason ? { finishReason } : {}),
-          ...(reply.inputTokens === undefined ? {} : { inputTokens: reply.inputTokens }),
-          ...(reply.outputTokens === undefined ? {} : { outputTokens: reply.outputTokens })
-        };
-        return ended ? withEnding(result, ended) : result;
+          ...(inputTokens === undefined ? {} : { inputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) },
+        completionEnding(choice?.finish_reason, body.usage, validCalls(calls) && calls.length > 0));
+      } catch (error) {
+        caller.throwIfAborted();
+        if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Free API probe closed');
+        if (signal.aborted) {
+          if (streamingResponse) {
+            throw new SourceError('timeout', `${this.id} stream timed out`, undefined, undefined, {
+              transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'deadline'
+            });
+          }
+          throw new SourceError('timeout', `${this.id} endpoint is unavailable`);
+        }
+        if (error instanceof SourceError) throw error;
+        throw new SourceError('upstream', `${this.id} returned an invalid completion`);
       }
-      const body = await response.json() as { model?: unknown; choices?: { finish_reason?: unknown; message?: { content?: unknown; tool_calls?: unknown; refusal?: unknown } }[]; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown } };
-      signal.throwIfAborted();
-      if (this.options.expectedModel !== undefined && body.model !== this.options.expectedModel) {
-        throw new SourceError('upstream', `${this.id} returned a different model`);
-      }
-      if (verifyModel && !verifyModel(body.model, response)) {
-        throw new SourceError('upstream', `${this.id} returned a different model`);
-      }
-      checkUsage(body.usage);
-      const choice = body.choices?.[0], message = choice?.message;
-      const finishReason = this.id === 'zro' ? finishReasons.find(reason => reason === choice?.finish_reason) : undefined;
-      if (message?.refusal) throw new SourceError('refused', `${this.id} refused the request`);
-      if (lengthLimited(choice?.finish_reason)) return truncatedCompletion(message?.content, body.usage, choice?.finish_reason);
-      const calls = message?.tool_calls;
-      if (!message || (typeof message.content !== 'string' && !(validCalls(calls) && calls.length)) || (calls !== undefined && !validCalls(calls))) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
-      const inputTokens = tokens(body.usage?.prompt_tokens), outputTokens = tokens(body.usage?.completion_tokens);
-      return withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(validCalls(calls) && calls.length ? { calls } : {}),
-        ...(finishReason ? { finishReason } : {}),
-        ...(inputTokens === undefined ? {} : { inputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) },
-      completionEnding(choice?.finish_reason, body.usage, validCalls(calls) && calls.length > 0));
-    } catch (error) {
-      caller.throwIfAborted();
-      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Free API probe closed');
-      if (signal.aborted) throw new SourceError('timeout', `${this.id} endpoint is unavailable`);
-      if (error instanceof SourceError) throw error;
-      throw new SourceError('upstream', `${this.id} returned an invalid completion`);
+    } finally {
+      deadline.clear();
     }
   }
   async close() { this.shutdown.abort(); }

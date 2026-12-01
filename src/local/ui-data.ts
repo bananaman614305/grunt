@@ -1,16 +1,14 @@
 import type { DiagnosticMetrics, DiagnosticSummary } from './diagnostics.js';
 import type { Observation } from './observe.js';
-import { OBSERVATION_PATH } from './observe.js';
 import { DIAGNOSTIC_LATENCY_BOUNDS_MS } from './diagnostic-metrics.js';
-import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill } from './quota-policy.js';
+import { providerQuotaPolicy, scheduledQuotaRefill } from './quota-policy.js';
 import { buildRemainingUsage, requiredPolicyWindowStart } from './quota-usage.js';
 import type { RemainingUsage } from './quota-usage.js';
-import { fetchBoundedJson } from './daemon-json.js';
-import type { PoolSnapshot, SourceSnapshot, SourceState } from './source-status.js';
-import { parseStatus } from './dashboard.js';
+import { fetchBoundedJson, OBSERVATION_PATH, parseStatus, PROVIDER_DISPLAY_NAMES } from './daemon-client.js';
+import type { PoolSnapshot, PoolState, SourceSnapshot, SourceState } from './source-status.js';
 
 export type UiWindow = '1h' | '24h' | '7d' | '30d';
-export type UiPoolState = 'idle' | 'working' | 'switching' | 'transient_error' | 'provider_exhausted' | 'globally_exhausted';
+export type UiPoolState = PoolState;
 
 export const UI_WINDOWS: Record<UiWindow, number> = {
   '1h': 3600000,
@@ -131,39 +129,8 @@ export interface UiSnapshot {
   completed: UiRequestView[];
 }
 
-const ROUTE_NAMES: Readonly<Record<string, string>> = {
-  opencode: 'OpenCode',
-  kilo: 'Kilo',
-  zro: 'Zro',
-  tokenharbor: 'TokenHarbor',
-  runcrate: 'Runcrate',
-  'mistral-vibe': 'Mistral Vibe',
-  livekit: 'LiveKit',
-  pollinations: 'Pollinations',
-  beatapi: 'BeatAPI',
-  perch: 'Perch',
-  nous: 'Nous',
-  kenari: 'Kenari',
-  'aperture-ai': 'Aperture AI',
-  darus: 'Darus',
-  fikra: 'Fikra',
-  openference: 'Openference',
-  crowllm: 'CrowLLM',
-  goedel: 'Goedel',
-  millionseek: 'MillionSeek',
-  ifm: 'IFM',
-  numes: 'Numes',
-  freepi: 'Free-Pi',
-  'antseed-vikey': 'Antseed Vikey',
-  'reflection-beam': 'Reflection Beam',
-  nvidia: 'NVIDIA',
-  freebuff: 'Freebuff',
-  apinex: 'APInex',
-  codex: 'Codex'
-};
-
 function displayName(id: string): string {
-  return ROUTE_NAMES[id] ?? id.replace(/(^|-)([a-z])/g, (_, sep: string, ch: string) => `${sep ? ' ' : ''}${ch.toUpperCase()}`);
+  return PROVIDER_DISPLAY_NAMES[id] ?? id.replace(/(^|-)([a-z])/g, (_, sep: string, ch: string) => `${sep ? ' ' : ''}${ch.toUpperCase()}`);
 }
 
 const emptyTokens = (): UiTokenCounts => ({
@@ -208,20 +175,15 @@ function actionCommandFor(source: SourceSnapshot): string | null {
 }
 
 function derivePoolState(
-  rawStatus: Record<string, unknown>,
+  parsedStatus: PoolSnapshot,
   routes: readonly UiRouteView[],
   inFlight: readonly UiRequestView[],
   activeRequests: number
 ): { poolState: UiPoolState; reason: string } {
-  const validStates = new Set<UiPoolState>(['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted']);
-  if (typeof rawStatus.poolState === 'string' && validStates.has(rawStatus.poolState as UiPoolState)) {
-    const rawPool = rawStatus.pool && typeof rawStatus.pool === 'object' ? rawStatus.pool as Record<string, unknown> : null;
-    const reason = typeof rawPool?.detail === 'string' && rawPool.detail.trim()
-      ? rawPool.detail.trim()
-      : typeof rawStatus.poolReason === 'string' && rawStatus.poolReason.trim()
-        ? rawStatus.poolReason.trim()
-        : `${rawStatus.poolState.replace(/_/g, ' ')}`;
-    return { poolState: rawStatus.poolState as UiPoolState, reason };
+  if (parsedStatus.poolState) {
+    const detail = parsedStatus.pool?.detail?.trim();
+    const reason = detail || `${parsedStatus.poolState.replace(/_/g, ' ')}`;
+    return { poolState: parsedStatus.poolState, reason };
   }
 
   const enabled = routes.filter(r => r.state !== 'disabled');
@@ -238,13 +200,11 @@ function derivePoolState(
   if (errored.length > 0 && activeRequests > 0) {
     return { poolState: 'transient_error', reason: `${errored.length} route${errored.length === 1 ? '' : 's'} cooling down from transient errors; ${routable.length} still routable` };
   }
-  if (limited.length > 0) {
-    return { poolState: 'provider_exhausted', reason: `${limited.length} route${limited.length === 1 ? '' : 's'} hit quota limits; ${routable.length} still routable` };
-  }
+  const limitedNote = limited.length > 0 ? `; ${limited.length} route${limited.length === 1 ? '' : 's'} hit quota limits` : '';
   if (activeRequests > 0) {
-    return { poolState: 'working', reason: `${activeRequests} active request${activeRequests === 1 ? '' : 's'} across ${routable.length} routable provider${routable.length === 1 ? '' : 's'}` };
+    return { poolState: 'working', reason: `${activeRequests} active request${activeRequests === 1 ? '' : 's'} across ${routable.length} routable provider${routable.length === 1 ? '' : 's'}${limitedNote}` };
   }
-  return { poolState: 'idle', reason: routable.length ? `${routable.length} routable provider${routable.length === 1 ? '' : 's'} ready` : 'No routes configured yet' };
+  return { poolState: 'idle', reason: routable.length ? `${routable.length} routable provider${routable.length === 1 ? '' : 's'} ready${limitedNote}` : 'No routes configured yet' };
 }
 
 function mapObservedRequest(req: Observation['inFlight'][number], live: boolean): UiRequestView {
@@ -292,12 +252,9 @@ export async function collectUiSnapshot(options: {
   const spanMs = UI_WINDOWS[options.window];
   const since = Math.max(0, now - spanMs);
 
-  let rawStatusObj: Record<string, unknown>;
   let parsedStatus: PoolSnapshot;
   try {
     const raw = await fetchBoundedJson(`${base}/v1/status`, fetcher, 512 * 1024, options.signal);
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid status payload');
-    rawStatusObj = raw as Record<string, unknown>;
     parsedStatus = parseStatus(raw);
   } catch (error) {
     return {
@@ -326,43 +283,46 @@ export async function collectUiSnapshot(options: {
     };
   }
 
-  const rawSourceMap = new Map<string, Record<string, unknown>>();
-  if (Array.isArray(rawStatusObj.sources)) {
-    for (const s of rawStatusObj.sources) {
-      if (s && typeof s === 'object' && typeof (s as Record<string, unknown>).id === 'string') {
-        rawSourceMap.set(String((s as Record<string, unknown>).id), s as Record<string, unknown>);
-      }
-    }
-  }
-
   // Determine whether any route needs a wider metrics window than the selected display window
   // so quota policy estimates never depend on the chosen chart/summary display span.
   let earliestPolicySince: number | null = null;
   for (const source of parsedStatus.sources) {
-    const rawObs = observedQuota(rawSourceMap.get(source.id)?.quotaObserved);
-    const reqStart = requiredPolicyWindowStart(source, rawObs, now);
+    const reqStart = requiredPolicyWindowStart(source, source.quotaObserved, now);
     if (reqStart !== null && (earliestPolicySince === null || reqStart < earliestPolicySince)) {
       earliestPolicySince = reqStart;
     }
   }
   const needSeparateQuotaMetrics = earliestPolicySince !== null && earliestPolicySince < since;
 
-  // Fetch observe + display metrics + summary (and independent policy-window metrics when wider) in parallel.
-  const [observeRes, metricsRes, summaryRes, quotaMetricsRes] = await Promise.allSettled([
+  // Fetch observe + display metrics (and independent policy-window metrics when wider) in parallel.
+  // Only fall back to /v1/diagnostics/summary when metrics are unavailable or lack hourly reasoning fields.
+  const [observeRes, metricsRes, quotaMetricsRes] = await Promise.allSettled([
     fetchBoundedJson(`${base}${OBSERVATION_PATH}?limit=25`, fetcher, 2 * 1024 * 1024, options.signal) as Promise<Observation>,
     fetchBoundedJson(`${base}/v1/diagnostics/metrics?since=${since}&until=${now}`, fetcher, 8 * 1024 * 1024, options.signal) as Promise<DiagnosticMetrics>,
-    fetchBoundedJson(`${base}/v1/diagnostics/summary?since=${since}`, fetcher, 2 * 1024 * 1024, options.signal) as Promise<DiagnosticSummary>,
     needSeparateQuotaMetrics
       ? fetchBoundedJson(`${base}/v1/diagnostics/metrics?since=${earliestPolicySince}&until=${now}`, fetcher, 8 * 1024 * 1024, options.signal) as Promise<DiagnosticMetrics>
       : Promise.resolve(null)
   ]);
 
+  const validMetrics = (value: DiagnosticMetrics | null | undefined): DiagnosticMetrics | null =>
+    value?.version === 1 && typeof value.coverage === 'object' && value.coverage !== null && Array.isArray(value.buckets)
+      ? value : null;
   const observation = observeRes.status === 'fulfilled' ? observeRes.value : null;
-  const metrics = metricsRes.status === 'fulfilled' && metricsRes.value?.version === 1 ? metricsRes.value : null;
-  const summary = summaryRes.status === 'fulfilled' ? summaryRes.value : null;
+  const metrics = metricsRes.status === 'fulfilled' ? validMetrics(metricsRes.value) : null;
   const quotaMetrics = needSeparateQuotaMetrics
-    ? (quotaMetricsRes.status === 'fulfilled' && quotaMetricsRes.value?.version === 1 ? quotaMetricsRes.value : null)
+    ? (quotaMetricsRes.status === 'fulfilled' ? validMetrics(quotaMetricsRes.value) : null)
     : metrics;
+  const attemptBuckets = metrics?.coverage.available
+    ? metrics.buckets.filter(bucket => bucket?.dimensions?.type === 'attempt.finish')
+    : [];
+  const metricsNeedSummary = !metrics?.coverage.available || (
+    attemptBuckets.length > 0 && attemptBuckets.every(
+      bucket => typeof bucket.reasoningTokens !== 'number' && typeof bucket.unknownReasoning !== 'number'
+    )
+  );
+  const summary = metricsNeedSummary
+    ? await (fetchBoundedJson(`${base}/v1/diagnostics/summary?since=${since}`, fetcher, 2 * 1024 * 1024, options.signal) as Promise<DiagnosticSummary>).catch(() => null)
+    : null;
 
   const obsRouteMap = new Map<string, Observation['routes'][number]>();
   for (const r of observation?.routes ?? []) obsRouteMap.set(r.id, r);
@@ -471,9 +431,7 @@ export async function collectUiSnapshot(options: {
 
   const routes: UiRouteView[] = parsedStatus.sources.map(source => {
     const obs = obsRouteMap.get(source.id);
-    const raw = rawSourceMap.get(source.id);
     const policy = source.quotaPolicy ?? providerQuotaPolicy(source.id);
-    const rawObs = observedQuota(raw?.quotaObserved);
     const cooldownUntil = obs?.cooldown?.until ?? null;
     const retryAt = source.retryAt ?? (cooldownUntil && cooldownUntil > now ? cooldownUntil : null);
     const quotaResetAt = source.quotaWindow?.resetAt ?? source.scheduledQuotaRefillAt ?? scheduledQuotaRefill(source.id, now) ?? null;
@@ -482,12 +440,12 @@ export async function collectUiSnapshot(options: {
     // Derive routable faithfully whether running on new or older daemon snapshots.
     const retired = obs?.retired ?? false;
     const stateAllowsRoute = source.state === 'ready' || source.state === 'available' || source.state === 'answering';
-    const routable = typeof raw?.routable === 'boolean' && stateAllowsRoute
-      ? (raw.routable || (raw.probeFresh === undefined && !retired))
+    const routable = source.routable !== undefined && stateAllowsRoute
+      ? (source.routable || (source.probeFresh === undefined && !retired))
       : stateAllowsRoute && !retired && (retryAt === null || retryAt <= now);
-    const checkedAgo = typeof raw?.checkedAgoSeconds === 'number' ? raw.checkedAgoSeconds : null;
-    const probeFresh = typeof raw?.probeFresh === 'boolean'
-      ? raw.probeFresh
+    const checkedAgo = source.checkedAgoSeconds ?? null;
+    const probeFresh = source.probeFresh !== undefined
+      ? source.probeFresh
       : (checkedAgo !== null && checkedAgo <= 30);
 
     let comesBackAt: number | null = null;
@@ -519,7 +477,7 @@ export async function collectUiSnapshot(options: {
       routable,
       probeFresh,
       checkedAgoSeconds: checkedAgo,
-      supportsFunctionTools: Boolean(raw?.supportsFunctionTools ?? obs?.supportsFunctionTools),
+      supportsFunctionTools: Boolean(source.supportsFunctionTools ?? obs?.supportsFunctionTools),
       lastReplyMs: source.lastReplyMs ?? null,
       lastSuccessAt: source.lastSuccessAt ?? null,
       errorCode: source.errorCode ?? null,
@@ -531,7 +489,7 @@ export async function collectUiSnapshot(options: {
       comesBackKind,
       resetCadence: policy ? (REFILL_LABELS[policy.refill] ?? policy.refill) : 'Unpublished',
       actionCommand: actionCmd,
-      remaining: buildRemainingUsage(source, rawObs, quotaMetrics, now),
+      remaining: buildRemainingUsage(source, source.quotaObserved, quotaMetrics, now),
       tokens: routeTokens.get(source.id) ?? emptyTokens(),
       maintenance: source.maintenance ?? null,
       policyDetail: policy?.detail ?? null
@@ -540,7 +498,7 @@ export async function collectUiSnapshot(options: {
 
   const inFlight = (observation?.inFlight ?? []).map(req => mapObservedRequest(req, true));
   const completed = (observation?.completed ?? []).map(req => mapObservedRequest(req, false));
-  const { poolState, reason } = derivePoolState(rawStatusObj, routes, inFlight, parsedStatus.activeRequests);
+  const { poolState, reason } = derivePoolState(parsedStatus, routes, inFlight, parsedStatus.activeRequests);
 
   const waiting = routes
     .filter(r => r.retryAt !== null && r.retryAt > now)

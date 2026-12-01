@@ -1,8 +1,11 @@
+import { DeclarativeApi } from './declarative-api.js';
+import { ZRO_DEEPSEEK } from './fixtures/compatible-api.js';
 import { serve } from '@hono/node-server';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
+import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { DiagnosticsStore } from './diagnostics.js';
@@ -10,7 +13,6 @@ import { FreeApi } from './free-api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { Sources, SourceError, emitStreamText } from './source.js';
 import type { Completion, Source } from './source.js';
-import { Zro, ZRO_DEEPSEEK } from './zro.js';
 
 const servers: ReturnType<typeof serve>[] = [];
 const dirs: string[] = [];
@@ -64,7 +66,7 @@ it.each([
     }
   }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } }));
 
-  const zro = new Zro({ loadGrant: async () => grant, fetcher });
+  const zro = new DeclarativeApi('zro', { loadGrant: async () => grant, fetcher });
   const local = await startLocal(new Sources([zro]));
   const body = api === 'responses'
     ? { model: 'grunt', input: 'Say hello', stream: true }
@@ -137,6 +139,44 @@ it('fails over cleanly on pre-first-delta 429 before committing SSE headers', as
   expect(wire).toContain('Recovered ');
   expect(wire).toContain('stream');
   expect(wire).toContain('data: [DONE]');
+});
+
+it.each([false, true])('falls back when a provider stops after reasoning and whitespace (stream=%s)', async stream => {
+  const grant = { base_url: 'https://grant.test/zro', token: 'synthetic-grant', free_account_verified: true as const, verified_at: '2026-11-24T00:00:00Z' };
+  const fetcher = vi.fn<typeof fetch>(async () => sse([
+    JSON.stringify({ model: ZRO_DEEPSEEK, choices: [{ index: 0, delta: { reasoning_content: 'Private reasoning' }, finish_reason: null }] }),
+    JSON.stringify({ model: ZRO_DEEPSEEK, choices: [{ index: 0, delta: { content: '\n\n' }, finish_reason: 'stop' }] }),
+    '[DONE]'
+  ]));
+  const primary = new DeclarativeApi('zro', { loadGrant: async () => grant, fetcher });
+  vi.spyOn(primary, 'available').mockResolvedValue(true);
+  const complete = vi.fn(async () => {
+    if (stream) {
+      emitStreamText('  ');
+      emitStreamText('Recovered');
+    }
+    return { text: '  Recovered' };
+  });
+  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['zro', 'runcrate'].includes(adapter.id)) };
+  const pool = new Sources([primary, { id: 'runcrate', available: async () => true, complete }],
+    stream ? { registry: () => registry, random: () => 0 } : undefined);
+  const local = await startLocal(pool);
+  const response = await fetch(local.url('chat/completions'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }], stream })
+  });
+  expect(response.status).toBe(200);
+  expect(response.headers.get('x-grunt-source')).toBe('runcrate');
+  if (stream) {
+    const wire = await response.text();
+    expect(wire).toContain('"content":"  Recovered"');
+    expect(wire).toContain('data: [DONE]');
+  } else {
+    expect((await response.json()).choices[0].message.content).toBe('  Recovered');
+  }
+  expect(pool.status().sources.find(source => source.id === 'zro')?.errorCode).toBe('upstream');
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(complete).toHaveBeenCalledOnce();
 });
 
 it('buffers streamed tool-call arguments until validated by guardToolCalls, and rejects malformed tool calls before committing headers', async () => {
@@ -372,4 +412,39 @@ it.each([
   await expect(kilo.complete({ model: 'kilo', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: dir, stream: true }, AbortSignal.timeout(5000)))
     .rejects.toMatchObject({ code: 'refused', diagnostics: { failureReason: 'completion_billing' } });
   await kilo.close();
+});
+
+it('records replaySafe: false in attempt.failure diagnostics when a committed SSE stream times out', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'grunt-stream-replay-diag-'));
+  dirs.push(dir);
+  const store = await DiagnosticsStore.open({ directory: dir });
+  onTestFinished(() => store.close());
+  const encoder = new TextEncoder();
+  const stalling = new FreeApi('cloudflare', {
+    loadGrant: async () => ({ base_url: 'https://grant.test/cf', token: 'synthetic' }),
+    fetcher: async () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        // Emit >256 bytes so the HTTP 200 SSE stream commits before stalling.
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: '@cf/google/gemma-4-26b-a4b-it', choices: [{ index: 0, delta: { content: 'x'.repeat(300) }, finish_reason: null }] })}\n\n`));
+      }
+    }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+  });
+  const backup = vi.fn(async () => ({ text: 'backup' }));
+  const pool = new Sources([stalling, { id: 'backup', supportsFunctionTools: true, available: async () => true, complete: backup }], undefined, new Set(), 80);
+  pool.setDiagnostics(store);
+  const local = await startLocal(pool);
+  const response = await fetch(local.url('chat/completions'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(2000),
+    body: JSON.stringify({ model: 'grunt', stream: true, messages: [{ role: 'user', content: 'hi' }],
+      tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }] })
+  });
+  const wire = await response.text();
+  expect(wire).toContain('x'.repeat(300));
+  expect(wire).toContain('"code":"timeout"');
+  expect(backup).not.toHaveBeenCalled();
+  await store.flush();
+  const { events } = await store.list({ includeDetails: true });
+  const failure = events.find(event => event.type === 'attempt.failure' && event.source === 'cloudflare');
+  expect(failure).toBeDefined();
+  expect(failure?.replaySafe).toBe(false);
 });

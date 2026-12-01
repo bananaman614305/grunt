@@ -1,13 +1,16 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observeAttemptDispatch, diagnosticFetch } from './diagnostics.js';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
+import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
+import { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 import { constants } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { compileToolSchemas } from './tool-schema.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
+import { readBoundedJson } from './http-transport.js';
+import { quotaRetryAfter } from './quota-timing.js';
 import { readDataSharingConsent } from './data-sharing.js';
 import {
   credentialFingerprint,
@@ -19,8 +22,8 @@ import {
   writeVaultEntry
 } from './vault.js';
 import { classifyHttpFailure } from './provider-error.js';
-import { lengthLimited, SourceError, requestRefusal } from './source.js';
-import type { Completion, ModelRequest, Source } from './source.js';
+import { lengthLimited, SourceError, requestRefusal } from './source-contract.js';
+import type { Completion, ModelRequest, Source } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 import { MetadataFlights } from './metadata-flight.js';
 
@@ -30,7 +33,7 @@ export const POLLINATIONS_MODEL = 'community/morriszdweck/glm-5.3-flash-free';
 export const POLLINATIONS_WIRE_MODEL = `${POLLINATIONS_MODEL},`;
 export const POLLINATIONS_RETURNED_MODEL = 'poe/GLM-5.3-Flash-T';
 export const POLLINATIONS_ORIGIN = 'https://gen.pollinations.ai';
-export const POLLINATIONS_GRANT_ORIGIN = 'https://trusty-squire-api.fly.dev';
+export const POLLINATIONS_GRANT_ORIGIN = SQUIRE_EGRESS_ORIGIN;
 export const POLLINATIONS_RECEIPT_MAX_AGE_MS = 30 * 86400000;
 const directory = () => configRoot();
 export const pollinationsGrantPath = (location = directory()) => join(location, 'pollinations.json');
@@ -140,41 +143,22 @@ async function readJSON(response: Response, signal: AbortSignal, limit: number):
     void response.body?.cancel().catch(() => {});
     throw new SourceError('upstream', 'Pollinations returned an unsupported response');
   }
-  const reader = response.body.getReader(), chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      let abort: (() => void) | undefined;
-      const cancellation = new Promise<never>((_resolve, reject) => {
-        abort = () => { void reader.cancel().catch(() => {}); reject(signal.reason); };
-        signal.addEventListener('abort', abort, { once: true });
-        if (signal.aborted) abort();
-      });
-      let part: ReadableStreamReadResult<Uint8Array>;
-      try { part = await Promise.race([reader.read(), cancellation]); }
-      finally { if (abort) signal.removeEventListener('abort', abort); }
-      if (part.done) break;
-      size += part.value.byteLength;
-      if (size > limit) throw new SourceError('upstream', 'Pollinations response exceeded the supported size');
-      chunks.push(part.value);
+  try { return await readBoundedJson(response, signal, limit); }
+  catch (error) {
+    if (error instanceof Error && error.message === 'Response body too large') {
+      throw new SourceError('upstream', 'Pollinations response exceeded the supported size');
     }
-    signal.throwIfAborted();
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
-  } finally {
-    void reader.cancel().catch(() => {});
-    try { reader.releaseLock(); } catch { /* An aborted reader may still be closing. */ }
+    throw error;
   }
 }
 function status(response: Response) {
   if (response.ok) return;
-  const raw = response.headers.get('retry-after');
-  const seconds = raw === null ? NaN : /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : (Date.parse(raw) - Date.now()) / 1000;
+  const retry = quotaRetryAfter(response.headers.get('retry-after'));
   void response.body?.cancel().catch(() => {});
   throw classifyHttpFailure({
     source: 'Pollinations',
     status: response.status,
-    ...(Number.isFinite(seconds) ? { retryAfter: Math.max(1, seconds) } : {})
+    ...(retry !== undefined ? { retryAfter: retry } : {})
   });
 }
 // Nonbillable metadata only. The authoritative server's zero-budget rule
@@ -234,17 +218,7 @@ function requestBridge(request: ModelRequest): JsonToolBridge {
   if (request.tools.some(tool => tool.type !== 'function' || !object(tool.function).parameters)) throw requestRefusal('Pollinations rejected unsupported tool definitions or an invalid tool conversation');
   compileToolSchemas(request.tools, 'Pollinations rejected a function tool schema');
   try {
-    // Responses represents simultaneous calls as adjacent assistant items.
-    // Group those call-only items before enforcing complete result correlation.
-    const messages: ModelRequest['messages'] = [];
-    for (const message of request.messages) {
-      const previous = messages.at(-1);
-      if (message.role === 'assistant' && message.content === '' && message.tool_calls?.length
-        && previous?.role === 'assistant' && previous.content === '' && previous.tool_calls?.length) {
-        previous.tool_calls = [...previous.tool_calls, ...message.tool_calls];
-      } else messages.push({ ...message });
-    }
-    return new JsonToolBridge({ ...request, messages });
+    return new JsonToolBridge(request);
   } catch { throw requestRefusal('Pollinations rejected unsupported tool definitions or an invalid tool conversation'); }
 }
 export function stripPollinationsThinking(text: string): string {
@@ -316,6 +290,7 @@ export class Pollinations implements Source {
         const body = object(await readJSON(response, signal, 2 * 1024 * 1024));
         signal.throwIfAborted();
         if (body.model !== POLLINATIONS_RETURNED_MODEL) throw invalidCompletion('Pollinations returned an unverified model identity', 'completion_model');
+        observeServedModel(body.model);
         const choices = body.choices, choice = object(Array.isArray(choices) && choices.length === 1 ? choices[0] : undefined), message = object(choice.message);
         if (message.refusal) throw new SourceError('refused', 'Pollinations refused the request');
         if (message.function_call !== undefined || (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) {

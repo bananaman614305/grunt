@@ -31,6 +31,7 @@ interface EstimablePolicyLimit {
   unit: 'tokens' | 'requests';
   period: 'hour' | 'day' | 'month';
   scope: 'account' | 'workspace' | 'ip' | 'free projects';
+  tokenScope?: 'input' | 'combined';
 }
 
 function selectEstimablePolicyLimit(source: SourceSnapshot): EstimablePolicyLimit | undefined {
@@ -38,7 +39,7 @@ function selectEstimablePolicyLimit(source: SourceSnapshot): EstimablePolicyLimi
   const estimable: EstimablePolicyLimit[] = [];
   for (const l of policy?.limits ?? []) {
     if ((l.unit === 'tokens' || l.unit === 'requests') && l.period !== 'minute') {
-      estimable.push({ amount: l.amount, unit: l.unit, period: l.period, scope: l.scope });
+      estimable.push({ amount: l.amount, unit: l.unit, period: l.period, scope: l.scope, ...(l.tokenScope ? { tokenScope: l.tokenScope } : {}) });
     }
   }
   return estimable.find(l => l.period === 'day' && l.unit === 'tokens')
@@ -111,7 +112,7 @@ export function buildRemainingUsage(
       if (bucket.dimensions.type !== 'attempt.finish' || bucket.dimensions.source !== source.id) continue;
       if (bucket.hour < alignedStart) continue;
       if (preferredLimit.unit === 'tokens') {
-        if (source.id === 'goedel') {
+        if (preferredLimit.tokenScope === 'input') {
           spent += bucket.inputTokens;
           unknownTokenCount += bucket.unknownInput;
         } else {

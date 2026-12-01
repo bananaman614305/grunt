@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { recordTransport } from './diagnostics.js';
-import { SourceError } from './source.js';
+import { recordTransport } from './diagnostic-types.js';
+import { killProcessGroup } from './process-utils.js';
+import { SourceError } from './source-contract.js';
 
 export type AcpJson = Record<string, unknown>;
 
@@ -26,11 +27,8 @@ export interface AcpClientOptions {
 }
 
 function killGroup(child: ChildProcess) {
-  if (!child.pid) return;
-  try {
-    if (process.platform === 'win32') child.kill('SIGKILL');
-    else process.kill(-child.pid, 'SIGKILL');
-  } catch { /* Only our owned process group. */ }
+  if (process.platform === 'win32') { try { child.kill('SIGKILL'); } catch { /* Already exited. */ } }
+  else killProcessGroup(child.pid, 'SIGKILL');
 }
 
 /** Shared newline-delimited JSON-RPC 2.0 ACP client over stdio. Never exposes stderr or raw protocol text. */
@@ -99,7 +97,7 @@ export async function openAcpClient(program: string, args: string[], options: Ac
       const text = typeof error.message === 'string' ? error.message : '';
       const code = /quota|usage.?limit|rate.?limit|allowance/i.test(text) ? 'quota'
         : error.code === -32000 || /auth|sign.?in|logged.?out/i.test(text) ? 'logged_out'
-          : /plan|required.*(?:starter|pro)|forbidden|refus|denied/i.test(text) ? 'refused' : 'upstream';
+          : /plan|required.*(?:starter|pro)|pricing|forbidden|refus|denied|\b403\b/i.test(text) ? 'refused' : 'upstream';
       operation.reject(new SourceError(code, `${label} ACP did not complete the request`));
       return;
     }

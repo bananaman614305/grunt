@@ -2,6 +2,77 @@
 
 ## [Unreleased]
 
+## 0.10.35 — 2026-11-30
+
+- Add keyless `web_search` and `web_fetch` tools to Grunt's managed Pi extension (`grunt-session.js`) backed by Exa MCP with automatic Firecrawl MCP fallback, restricted to active Grunt sessions (`provider === "grunt"`), rejecting private, local, or credentialed URLs, bounding response sizes and timeouts, and returning clean empty-result or unavailable messages when backends fail (#320, `b17dc84`).
+- Pin `opencode` strictly to `deepseek-v4.1-flash-free` across `registry/adapters.json` and all four published compatibility feeds (`site/registry.json`, `site/v2/registry.json`, `site/v3/registry.json`, and `site/v4/registry.json`), removing `big-pickle` from its live model list (#319, `2ee3398`).
+- Quarantine `reflection-beam` (`reflection/beam-free`) and unmeasured non-DeepSeek routes (`exaone`, `inferall`, `orcarouter`, `omi`, and `copilot`) as last-resort routes (`fit: "poor"`) across `registry/adapters.json` and all four published feeds so they only answer when all primary routes are unavailable (#318, `bd80dbb`).
+- Update the fresh-image substitution placeholder on text-only routes to instruct models not to guess unseen image contents and to use the `look` tool if available or say they cannot see it (#317, `8485ec0`).
+
+## 0.10.34 — 2026-11-30
+
+- Add the on-demand `look(image_path, question)` tool to Grunt's managed Pi extension for screenshot inspection over image-capable routes only: requests send `X-Grunt-Require-Image: 1` without a session ID so the main coding session stays pinned on its primary route, bypass local housekeeping and text-only image substitution, read local image files with nonblocking bounded chunk reads, and return `"no vision model available right now"` when no image-capable route can serve the request (#315, `1b55397`).
+- Configure Pi's managed `grunt` model with `input: ["text"]` (migrating existing managed `["text", "image"]` entries in `models.json` on setup and update) so Pi's `read` tool stops attaching raw pixels to text-only sessions, and substitute fresh user and tool-result images with plain-words notes (`[image, not viewable by this model]`) on text-only routes while still sending original pixels to image-capable routes (#314, `25b5a8e`).
+- Quarantine weak models (`gemini`, `cloudflare`, `kenari`, `aperture-ai`, `anyapi`) as last-resort routes (`fit: "poor"`), add cross-harness session pinning across Pi (via the managed `X-Grunt-Session-Id` extension), Claude Code, Codex, OpenCode, and a generic conversation-anchor fallback, and simplify route switching to failure-only while yielding last-resort pins when primary routes recover (#313, `5e0133c`).
+
+## 0.10.33 — 2026-11-29
+
+- Untangle the Grunt codebase and harden streaming, failover, and routing: refresh activity-aware deadlines (`createActivityTimeout`) while SSE streams make progress and report post-headers stream timeouts as `<provider> stream timed out` instead of `endpoint is unavailable`; add a short (`350ms`) peer-settlement window to cold and fallback availability probes so fast lower-ranked routes do not preempt healthier peers after cache expiry; unify stream-commit replay safety in `attempt-context.ts`, let active `DeclarativeApi` streams drain cleanly on their original client across registry refreshes, and eliminate all production circular imports via extracted leaf contracts, unified HTTP transport, daemon client, lease locks, and descriptor-driven setup/source factories (#311, `58a35ea`).
+
+## 0.10.32 — 2026-11-29
+
+- Reset per-draw probe and wait budgets (`coldProbeEnds`, `idleWaitEnds`, and `yieldedMetadata`) across `StickyRouter` failovers, and report a short transient wait (HTTP `429` with `Retry-After`) instead of terminal `402 globally_exhausted` when pending cold availability probes exceed a draw's probe budget (#309, `a285a20e`).
+
+## 0.10.31 — 2026-11-29
+
+- Improve coding reliability across deadlines, Pi context, and routing: raise the first-output, idle, and backup-hedge deadlines (`45s`, `25s`, and `20s`), fail over after `60s` of reasoning-only streaming without visible text or tool calls, raise Pi's default working context window to `128,000` tokens (migrating existing managed `65,536`-token configs), promote Token Harbor and Runcrate (`DeepSeek V4.1 Flash`) to `stable` tier weights, and exclude Kilo's `reflection/beam-free` from tool-calling rotations (#307).
+- Fail over on empty final completions (`response_empty`) when a source finishes with no tool calls and only empty or whitespace text (unless truncated by `length`), and hold leading whitespace until non-whitespace text arrives before committing streamed output (#306).
+
+## 0.10.30 — 2026-11-29
+
+- Migrate the remaining compatible providers (`zro`, `tokenharbor`, `runcrate`, `cloudflare`, `fikra`, `reflection-beam`) onto registry-driven generalized adapters, and drive native browser auth for `mistral-vibe`, `livekit`, `perch`, `nous`, and `freepi` from the bundled registry (#304).
+- Shorten the error shown when no route can serve a function-tools request to its first sentence (#303).
+- Migrate six vetted providers (`kenari`, `goedel`, `aperture-ai`, `openference`, `darus`, `millionseek`) onto declarative adapters (#302).
+- Record the upstream model (`X-Grunt-Model` header, `model` on `request.finish` diagnostics events, and `upstreamModel` in `/v1/observe`) alongside the provider (`X-Grunt-Source`) on Grunt inference responses (#301).
+
+## 0.10.29 — 2026-11-29
+
+- Bump `@trusty-squire/mcp` to `^1.2.5`.
+- Add image and function-tool routing for Gemini 3.5 Flash-Lite through Free accounts connected by Trusty Squire. Read shipped adapters' input modalities from the canonical registry and keep the Pages feeds compatible with 0.10.28 and earlier (#299).
+- Record a provider account suspension that a signup returns as a page error code (Openference: `/login?error=account_suspended`), and check every page the fallback operator observes, not only its last drive result: the drive ends at the refusal and `refused-providers/<provider>.json` stops later signups until `usegrunt add <provider> --force` (#298).
+
+## 0.10.28 — 2026-11-29
+
+- Drive every browser signup through the machine's one Trusty Squire broker (requiring `@trusty-squire/mcp` `^1.2.2`) and remove Grunt's own browser profile (`GRUNT_BROWSER_PROFILE_DIR`, isolated profile/session path checks, profile-email lookup, `captureSource`, `SIGNUP_CAPTURE_SOURCES`, and `UNSURE_DRIVE_CONTROLS`): Grunt now reuses or starts the machine's Squire broker profile (`TRUSTY_SQUIRE_PROFILE_DIR`, default `~/.trusty-squire/chrome-profile`), serializes one signup turn per process, refuses older kits that launch their own profile, and still returns captured keys to Grunt's local vault. Registry hints are now framed as new-signup steps that existing accounts skip; Darus setup starts at `/masuk`, recovers existing accounts via email password reset (`Lupa password?`) before registering, reuses or creates one key without the conflicting key-naming hint across published registry feeds; 100milionseek recovers an existing account's key by email before stopping on paused sign-ups; and Free-Pi accepts an issued device-auth token even when the browser drive ends unsure (#291).
+- Preserve the running Grunt background service during provider setup and no-op updates: adding or configuring a provider now leaves an active daemon running unless its reported version from `/v1/observe` differs from the installed package (only replacing the runtime and restarting on a verified version change or when starting a stopped or legacy service, with rollback on failure), while the running daemon reloads the registry on `X-Grunt-Setup-Complete: 1` and refreshes its managed pool to enroll newly added providers and opt-in sources live. `usegrunt update` likewise leaves an active daemon untouched when it is already running the latest npm release (#296).
+- Fix Omi CLI setup snags and publish GitHub Copilot CLI (`copilot`, `@github/copilot`, GitHub Copilot Free) as a sandboxed `declarative:app` adapter with `utc-monthly` quota policy and sandbox `seedFiles` support (`.copilot/settings.json`). `declarative:app` setup now appends `auth.codeQueryParam` (such as Omi's `code`) to device-code URLs and forwards `user_code`, `code`, and `verification_code` facts to Trusty Squire, sets `BROWSER` to the sandbox opener, avoids duplicating inline provider hints, cancels the browser drive once the CLI finishes authenticating, honors `--force` to bypass signup backoff, and runs `auth.logoutArgs` (`omi logout`) during `usegrunt apps clean`; Omi's hints also handle cookie banners, `DONE` completion, and 2-device limit recovery via `cli.builditomi.com/account`. Publish the full registry at `https://grunt.run/v4/registry.json` and sync it first (with one-time migration from v1–v3 caches) while keeping `/v3/registry.json` (for `0.10.26`–`0.10.27`), `/v2/registry.json`, and `/registry.json` (`/v1/registry`) compatible with older daemons (#290).
+
+## 0.10.27 — 2026-11-28
+
+- Fix Cloudflare Workers AI setup, which could never finish: Grunt's Squire client sees only the local Grunt vault, so setup now reads the Cloudflare API token from there (`usegrunt vault set cloudflare` or `GRUNT_VAULT_CLOUDFLARE_KEY`), calls Cloudflare directly to find the account and the Gemma 4 model, and keeps only the account ID in `cloudflare.json`. `GRUNT_CLOUDFLARE_ACCOUNT_ID` names the account for a Workers AI token that lists none (#294).
+- Retire ended offers from routing and setup and persist provider account bans: published registry feeds now omit inactive and expired adapters in a validated `retired` list (advancing `published` deterministically when offers end), and the router, setup flows, wizard, and signup driver skip retired offers. Account-ban detection now also recognizes free-credit abuse and suspended, revoked, deactivated, or disabled accounts during availability checks, runtime routing, BeatAPI verification, and Squire browser signups, recording `refused-providers/<provider>.json` so banned providers stop routing and retrying signups across restarts until cleared with `usegrunt add <provider> --force` (with `usegrunt add opencode` now also supported) (#293).
+
+## 0.10.26 — 2026-11-28
+
+- Add Cloudflare Workers AI Gemma 4 26B A4B (`cloudflare`, `@cf/google/gemma-4-26b-a4b-it`) as an image and function-tool route on the user's own Cloudflare account. Setup uses a Cloudflare token already saved in Trusty Squire, with no browser step. A used daily Neuron allocation (HTTP 429 code 3036) rests the route until 00:00 UTC. Grunt does not check the account plan; on Workers Paid, usage past the free allocation is billed. Accept `null` for unchanged tool-call fields in streamed replies. The v1 and v2 registry feeds leave Cloudflare out, and local opt-in sources drop to weight 0.005 so they stay below every registry adapter (#288).
+- Accept image input on Token Harbor (`deepseek-v4.1-flash:free`) and Runcrate (`deepseek-ai/DeepSeek-V4.1-Flash`), after live image-plus-function-tool checks on both free routes, so image requests with client tools no longer depend on Kilo alone. Publish the full registry at `https://grunt.run/v3/registry.json` and sync it first; `/v2/registry.json` and `/registry.json` keep image input only on Kilo so `usegrunt <= 0.10.25` still accepts them (#288).
+- Promote four verified free OpenAI-compatible API providers (`exaone` / `k-exaone_v2.5`, `inferall` / `nvidia/nemotron-3-ultra-550b-a55b`, `anyapi` / `nvidia/nemotron-3.5-lightning:free`, and `orcarouter` / `tencent/hy4-preview-free`) into `declarative:openai` registry entries with first-party quota policies, and fix `declarative:openai` handling for `tool_calls: null` in responses and stream deltas, exact verified multi-subdomain Squire vault `allowed_hosts` (rejecting shared-parent wildcards and foreign domains), and OrcaRouter bare upstream model names attested by `x-orca-route` with `fallback=0` (#289).
+- Keep historical images from blocking text-only routes: only an image in the newest user message or an unhandled tool result requires an image-capable adapter (returning HTTP 400 when none can handle the request's tools and modality), while older images pass to text-only adapters as `[image omitted]` placeholders (with filename or alt text when supplied) and image-capable adapters still receive original earlier images (#287).
+- Keep top-level `/v1/status` and UI `poolState` non-exhausted (`idle` or `working`, with ready/exhausted route counts in detail) whenever at least one route can still serve requests, while preserving `provider_exhausted` compatibility for older daemons (#286).
+- Append a free-plan-only rule to every Trusty Squire signup and account-check goal so automated drives never start a purchase, upgrade, or paid trial (#285).
+- Pass `consentOperatorInboxOtp: true` when creating new Grunt embedded Trusty Squire signup sessions so email-verified signups can read inbox OTP codes by default (#284).
+
+## 0.10.25 — 2026-11-28
+
+- Allow Free-Pi's provider-granted bonus balances (`bonus_credits` and `bonus_wallet_credits`, such as return bonuses) while still requiring non-negative bonus counts, keeping purchased, premium, USD, and every other recognized wallet strictly at zero before and after inference, and failing closed on unknown spending controls (#282).
+- Update Free-Pi's pinned client contract to `0.6.28` so routes stay active after Free-Pi raised its published latest and minimum client version (#281).
+- Fix unattended device-code signups and post-signup availability probes: offer a supplied device code under the page's own code field label when an unattended drive is unsure (unblocking Omi CLI device sign-in), forward Free-Pi's device code facts (including `device_code`) through `setup()` into Trusty Squire's browser signup, and discard stale negative availability probes once a background signup succeeds so newly opened routes are probed immediately (#280).
+
+## 0.10.24 — 2026-11-28
+
+- Fix unattended registry signups: pass Grunt's isolated profile email to signup drives (including 100milionseek and Darus), run CAPTCHA auto-solve observations after unfinished turns, capture API keys shown in `<pre>` blocks or copy buttons via Squire `captureSource`, create dated Pollinations keys with budget filled, stop immediately when verification mail requires missing inbox consent, and log a durable one-line outcome for each background provider opening (#278).
+- Harden the sandboxed `declarative:app` adapter from live corpus trials and add the Omi CLI (`omi`) adapter and quota policy, wire `usegrunt add` and the automatic pool to the effective synced registry, switch default registry sync to `https://grunt.run/v2/registry.json` with one-time pre-v2 cache migration, and keep `https://grunt.run/registry.json` (and `/v1/registry`) as a v1-compatible projection for older daemons (#277).
+
 ## 0.10.23 — 2026-11-28
 
 - Move the packaged `grunt-status` Agent Skill into `dist/skills/grunt-status/SKILL.md` (declared in `package.json`'s `pi.skills` manifest) so `usegrunt update` on existing installations accepts the release archive without `vetArchive` rejecting top-level `package/skills/` paths, and add a packaging test that validates real `npm pack` output with `vetArchive`.

@@ -1,30 +1,19 @@
-import { realpathSync } from 'node:fs';
-import { mkdtemp, readFile, rm, stat, symlink } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { ZRO_DEEPSEEK, readZroGrant, RUNCRATE_BILLING_ORIGIN, RUNCRATE_DEEPSEEK, RUNCRATE_ORIGIN, RuncrateVerificationError, readRuncrateGrant } from './fixtures/compatible-api.js';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import {
-  SignupProfileIsolationError,
-  SignupSessionIsolationError
-} from '@trusty-squire/mcp/signup';
-import type { SignupRunRuntime, SignupSession } from '@trusty-squire/mcp/signup';
+import type { SignupOperator, SignupRunRuntime, SignupSession } from '@trusty-squire/mcp/signup';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { BrowserSquire, setup } from './setup.js';
-import {
-  GRUNT_BROWSER_PROFILE_DIR,
-  GRUNT_SIGNUP_SESSION_FILE,
-  gruntSignupPaths,
-  runEmbeddedSignup
-} from './signup-mcp.js';
+import { GRUNT_SIGNUP_SESSION_FILE, runEmbeddedSignup } from './signup-mcp.js';
 import { SQUIRE_EGRESS_ORIGIN, credentialFingerprint, readVaultEntry, vaultPath } from './vault.js';
-import { ZRO_DEEPSEEK, Zro, readZroGrant } from './zro.js';
-import { RUNCRATE_BILLING_ORIGIN, RUNCRATE_DEEPSEEK, RUNCRATE_ORIGIN, Runcrate, RuncrateVerificationError, readRuncrateGrant } from './runcrate.js';
 import { BEATAPI_MODELS, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant } from './beatapi.js';
 import { setupBeatAPI } from './beatapi-setup.js';
 import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, pollinationsGrantPath, readPollinationsGrant } from './pollinations.js';
 import { setupPollinations } from './pollinations-setup.js';
-import { setupGoedel } from './goedel-setup.js';
-import { Goedel } from './goedel.js';
+import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
 
 let directory: string;
 
@@ -37,106 +26,92 @@ const embeddedSession: SignupSession = {
   consentOperatorInboxOtp: true
 };
 
-type RuntimeDriveFn = NonNullable<SignupRunRuntime['runDrive']>;
-type RuntimeCreateBrowserFn = NonNullable<SignupRunRuntime['createBrowser']>;
-type RuntimeCreateApiClientFn = NonNullable<SignupRunRuntime['createApiClient']>;
-type RuntimeStartHarnessFn = NonNullable<SignupRunRuntime['startHarnessSession']>;
-type RuntimeFinishSessionFn = NonNullable<SignupRunRuntime['finishSession']>;
-type RuntimeForceFinishSessionFn = NonNullable<SignupRunRuntime['forceFinishSession']>;
-type RuntimeActFn = NonNullable<SignupRunRuntime['act']>;
-type RuntimeObserveFn = NonNullable<SignupRunRuntime['observe']>;
+// What Grunt's kit sends to the machine's broker for one operate_drive.
+interface DriveArgs {
+  url?: string;
+  session_id?: string;
+  goal: string;
+  facts?: Record<string, string>;
+  answer?: string;
+  max_steps?: number;
+  max_seconds?: number;
+}
+interface DriveContext {
+  signal?: AbortSignal;
+  // The broker hands a captured key back to the kit (delivered_credentials).
+  persistCredentials: (extracted: { url: string; credentials: Record<string, string>; sources?: unknown[] }) => Promise<void>;
+}
+interface DriveDeps {
+  startSession(opts: { serviceUrl: string }): Promise<{ session_id: string }>;
+}
+interface BrokerState {
+  // Broker connections the kit opened and closed (one per signup session).
+  browserStarts: number;
+  browserCloses: number;
+  // Broker tabs a drive opened, and operate_finish calls.
+  harnessStarts: number;
+  finishCalls: number;
+  forceFinishCalls: number;
+  activeSessionId?: string;
+  sessions: SignupSession[];
+}
+type ActFn = (sessionId: string, action: { kind: 'click'; target: string }) => Promise<Record<string, unknown>>;
 
+/**
+ * A stand-in for the machine's one Squire broker: the kit's `createOperator`
+ * returns a connection whose commands reach these handlers, so no test ever
+ * reaches the real broker or a browser.
+ */
 function createRealSessionRuntime(input: {
-  onDrive: (
-    args: Parameters<RuntimeDriveFn>[0],
-    context: NonNullable<Parameters<RuntimeDriveFn>[2]>,
-    deps: NonNullable<Parameters<RuntimeDriveFn>[3]>,
-    state: {
-      browserStarts: number;
-      browserCloses: number;
-      harnessStarts: number;
-      finishCalls: number;
-      forceFinishCalls: number;
-      activeSessionId?: string;
-      profileDirs: string[];
-    }
-  ) => ReturnType<RuntimeDriveFn>;
-  onAct?: RuntimeActFn;
-  onObserve?: RuntimeObserveFn;
-  onStartHarness?: (opts: Parameters<RuntimeStartHarnessFn>[0], sessionId: string) => void;
+  onDrive: (args: DriveArgs, context: DriveContext, deps: DriveDeps, state: BrokerState) => Promise<Record<string, unknown>>;
+  onAct?: ActFn;
+  onObserve?: (sessionId: string) => Promise<Record<string, unknown>>;
+  onStartHarness?: (opts: { serviceUrl: string }, sessionId: string) => void;
   onBrowserClose?: () => void;
   onFinish?: (sessionId: string) => void;
 }) {
   let seq = 0;
-  const state: {
-    browserStarts: number;
-    browserCloses: number;
-    harnessStarts: number;
-    finishCalls: number;
-    forceFinishCalls: number;
-    activeSessionId?: string;
-    profileDirs: string[];
-    currentUrls: Map<string, string>;
-  } = {
-    browserStarts: 0,
-    browserCloses: 0,
-    harnessStarts: 0,
-    finishCalls: 0,
-    forceFinishCalls: 0,
-    profileDirs: [],
-    currentUrls: new Map()
+  const state: BrokerState = { browserStarts: 0, browserCloses: 0, harnessStarts: 0, finishCalls: 0, forceFinishCalls: 0, sessions: [] };
+  const createOperator = (session: SignupSession): SignupOperator => {
+    state.browserStarts += 1;
+    state.sessions.push(session);
+    return {
+      invoke: async (name, args, _requestId, signal) => {
+        if (name === 'operate_drive') {
+          const delivered: { kind: 'api_key'; url: string; fields: Record<string, string> }[] = [];
+          const result = await input.onDrive(args as unknown as DriveArgs, {
+            ...(signal ? { signal } : {}),
+            persistCredentials: async extracted => { delivered.push({ kind: 'api_key', url: extracted.url, fields: { ...extracted.credentials } }); }
+          }, {
+            startSession: async opts => {
+              state.harnessStarts += 1;
+              const sessionId = `prov-session-${++seq}`;
+              state.activeSessionId = sessionId;
+              input.onStartHarness?.(opts, sessionId);
+              return { session_id: sessionId };
+            }
+          }, state);
+          return { ...result, delivered_credentials: delivered };
+        }
+        if (name === 'operate_finish') {
+          const sessionId = String(args.session_id);
+          state.finishCalls += 1;
+          if (state.activeSessionId === sessionId) delete state.activeSessionId;
+          input.onFinish?.(sessionId);
+          return { closed: true, session_id: sessionId };
+        }
+        if (name === 'operate_click' && input.onAct) return { observation: await input.onAct(String(args.session_id), { kind: 'click', target: String(args.ref) }) };
+        if (name === 'operate_observe' && input.onObserve) return await input.onObserve(String(args.session_id));
+        if (name === 'operate_extract') return { credentials: {} };
+        throw new Error(`unexpected broker command ${name}`);
+      },
+      close: async () => {
+        state.browserCloses += 1;
+        input.onBrowserClose?.();
+      }
+    };
   };
-
-  const signupRuntime: SignupRunRuntime = {
-    createBrowser: ((opts => {
-      if (opts.profileDir) state.profileDirs.push(opts.profileDir);
-      return {
-        start: vi.fn(async () => { state.browserStarts += 1; }),
-        goto: vi.fn(async () => {}),
-        close: vi.fn(async () => {
-          state.browserCloses += 1;
-          input.onBrowserClose?.();
-        })
-      };
-    }) as unknown) as RuntimeCreateBrowserFn,
-    createApiClient: (() => ({
-      setRequestingAgent: vi.fn()
-    })) as unknown as RuntimeCreateApiClientFn,
-    startHarnessSession: (async opts => {
-      state.harnessStarts += 1;
-      const sessionId = `prov-session-${++seq}`;
-      state.activeSessionId = sessionId;
-      state.currentUrls.set(sessionId, opts.serviceUrl);
-      input.onStartHarness?.(opts, sessionId);
-      return {
-        session_id: sessionId,
-        url: opts.serviceUrl,
-        safe_table: []
-      };
-    }) as RuntimeStartHarnessFn,
-    finishSession: (async sessionId => {
-      state.finishCalls += 1;
-      if (state.activeSessionId === sessionId) delete state.activeSessionId;
-      input.onFinish?.(sessionId);
-      return { closed: true, session_id: sessionId };
-    }) as unknown as RuntimeFinishSessionFn,
-    forceFinishSession: (async sessionId => {
-      state.forceFinishCalls += 1;
-      if (state.activeSessionId === sessionId) delete state.activeSessionId;
-      return { closed: true, session_id: sessionId };
-    }) as unknown as RuntimeForceFinishSessionFn,
-    observedHostsForSession: sessionId => {
-      const href = state.currentUrls.get(sessionId);
-      return href ? [new URL(href).hostname] : [];
-    },
-    currentProvisionUrl: sessionId => state.currentUrls.get(sessionId) ?? 'https://example.invalid',
-    ...(input.onAct ? { act: input.onAct } : {}),
-    ...(input.onObserve ? { observe: input.onObserve } : {}),
-    runDrive: (async (args, _api, context, deps) => {
-      return await input.onDrive(args, context!, deps!, state);
-    }) as RuntimeDriveFn
-  };
-
+  const signupRuntime: SignupRunRuntime = { createOperator };
   return { signupRuntime, state };
 }
 
@@ -153,26 +128,35 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-it('uses Grunt-owned isolated browser-profile and signup-session.json paths and blocks Squire personal paths', async () => {
-  const canonicalDir = realpathSync(directory);
-  const paths = await gruntSignupPaths(directory);
-  expect(paths.profileDir).toBe(join(canonicalDir, GRUNT_BROWSER_PROFILE_DIR));
-  expect(paths.sessionPath).toBe(join(canonicalDir, GRUNT_SIGNUP_SESSION_FILE));
-  expect(paths.profileDir).not.toContain('.trusty-squire');
-  expect(paths.sessionPath).not.toContain('trusty-squire');
-
-  // Personal Trusty Squire session store directory is rejected.
-  const squireConfig = join(homedir(), '.config', 'trusty-squire');
-  await expect(gruntSignupPaths(squireConfig)).rejects.toThrow(SignupSessionIsolationError);
-
-  // Symlink aliasing Trusty Squire's personal Chrome profile is rejected.
-  const aliasDir = await mkdtemp(join(tmpdir(), 'grunt-alias-profile-'));
+it('signs in and drives through the machine broker without a Grunt browser profile', async () => {
+  const ensureSession = vi.fn(async (options: Record<string, unknown>) => {
+    expect(options).not.toHaveProperty('profileDir');
+    expect(options).not.toHaveProperty('cdpEndpoint');
+    expect(options.sessionPath).toBe(join(directory, GRUNT_SIGNUP_SESSION_FILE));
+    return { status: 'already_connected' as const, session: embeddedSession, providers: ['google' as const], browserLocation: { kind: 'none' as const } };
+  });
+  const { signupRuntime, state } = createRealSessionRuntime({
+    onDrive: async (args, context, deps) => {
+      expect(args).not.toHaveProperty('store');
+      expect(args).not.toHaveProperty('capture');
+      const obs = await deps.startSession({ serviceUrl: args.url! });
+      await context.persistCredentials({ url: 'https://opencode.ai/auth', credentials: { api_key: 'sk-opencode-broker-key-123456' } });
+      return { status: 'complete', session_id: obs.session_id, steps: 1, seconds: 1, jev_calls: 1, trajectory: [] };
+    }
+  });
+  const squire = new BrowserSquire({ directory, embeddedRuntime: { ensureSession, signupRuntime } });
   try {
-    await symlink(join(homedir(), '.trusty-squire', 'chrome-profile'), join(aliasDir, GRUNT_BROWSER_PROFILE_DIR));
-    await expect(gruntSignupPaths(aliasDir)).rejects.toThrow(SignupProfileIsolationError);
+    await squire.connect();
+    await squire.signup('opencode', 'https://opencode.ai/auth', 'Capture OpenCode Zen API key');
   } finally {
-    await rm(aliasDir, { recursive: true, force: true });
+    await squire.close();
   }
+  expect(ensureSession).toHaveBeenCalledOnce();
+  // The drive used the connected account's session on the broker connection.
+  expect(state.sessions).toEqual([embeddedSession]);
+  expect(state.finishCalls).toBe(1);
+  expect(state.browserCloses).toBe(1);
+  await expect(stat(join(directory, 'browser-profile'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 it('captures a Zro API key via onCredentialCaptured into vault.json and dispatches directly over HTTPS without leaking secrets', async () => {
@@ -184,10 +168,8 @@ it('captures a Zro API key via onCredentialCaptured into vault.json and dispatch
   const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
   const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-  const canonicalDir = realpathSync(directory);
-  const ensureSession = vi.fn(async options => {
-    expect(options.profileDir).toBe(join(canonicalDir, 'browser-profile'));
-    expect(options.sessionPath).toBe(join(canonicalDir, 'signup-session.json'));
+  const ensureSession = vi.fn(async (options: Record<string, unknown>) => {
+    expect(options.sessionPath).toBe(join(directory, GRUNT_SIGNUP_SESSION_FILE));
     expect(options.agentIdentity).toBe('grunt');
     return {
       status: 'connected' as const,
@@ -242,7 +224,6 @@ it('captures a Zro API key via onCredentialCaptured into vault.json and dispatch
   }
 
   expect(ensureSession).toHaveBeenCalledOnce();
-  expect(state.profileDirs).toEqual([join(canonicalDir, 'browser-profile')]);
   expect(state.browserStarts).toBe(1);
   expect(state.browserCloses).toBe(1);
   expect(state.finishCalls).toBe(1);
@@ -266,7 +247,7 @@ it('captures a Zro API key via onCredentialCaptured into vault.json and dispatch
   expect(await readZroGrant(directory, {})).toMatchObject({ base_url: 'https://zro.moonmath.ai', token: secret });
 
   // Direct HTTPS dispatch to pinned Zro origin (never Squire egress proxy).
-  const zro = new Zro({ directory });
+  const zro = new DeclarativeApi('zro', { directory });
   try {
     const completion = await zro.complete({
       model: 'zro', cwd: directory, messages: [{ role: 'user', content: 'hello' }], tools: [], stream: false
@@ -397,7 +378,7 @@ it('verifies Runcrate billing invariants on embedded capture and deletes unsafe 
     `${RUNCRATE_ORIGIN}/v1/models`,
     `${RUNCRATE_ORIGIN}/v1/chat/completions`
   ]);
-  expect(await new Runcrate({ directory }).available()).toBe(true);
+  expect(await new DeclarativeApi('runcrate', { directory }).available()).toBe(true);
 });
 
 it('wires embedded capture into local Grunt vault for BeatAPI, Pollinations, and Goedel without Squire egress', async () => {
@@ -470,18 +451,18 @@ it('wires embedded capture into local Grunt vault for BeatAPI, Pollinations, and
     expect(await readPollinationsGrant(directory, {})).toMatchObject({ base_url: POLLINATIONS_ORIGIN, token: keys.pollinations });
 
     // Goedel (stores directly in vault.json and does not leave a legacy goedel.json file)
-    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url, init) => {
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
       expect(String(url)).toBe('https://api.goedelmachines.com/v1/key');
       expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${keys.goedel}`);
       return Response.json({ data: { tier: 'free' } }, { headers: { 'X-Data-Policy': 'retained' } });
-    }));
-    const goedelNotes: string[] = [];
-    await setupGoedel({ directory, squire, notify: line => goedelNotes.push(line), background: false });
+    });
+    const adapter = migratedAdapter('goedel'), goedelNotes: string[] = [];
+    await setupDeclarativeApi(adapter, { directory, squire, fetcher, notify: line => goedelNotes.push(line), background: false });
     expect(await readVaultEntry('goedel', directory)).toMatchObject({ api_key: keys.goedel, origin: 'https://api.goedelmachines.com' });
     await expect(readFile(join(directory, 'goedel.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     expect(goedelNotes.join('\n')).toContain('local Grunt vault');
     expect(goedelNotes.join('\n')).not.toContain(keys.goedel);
-    expect(await new Goedel({ directory }).available()).toBe(true);
+    expect(await new DeclarativeApi('goedel', { directory, fetcher, adapter: () => adapter }).available()).toBe(true);
   } finally {
     await squire.close();
   }
@@ -540,6 +521,39 @@ it('redacts captured secrets from embedded signup transcripts and failure reason
   });
 });
 
+it('returns a staged free-account key from the broker without writing it to the vault', async () => {
+  const apiKey = 'synthetic-free-account-key';
+  const url = 'https://aistudio.google.com/apikey';
+  const { signupRuntime } = createRealSessionRuntime({
+    onDrive: async (args, context, deps) => {
+      const obs = await deps.startSession({ serviceUrl: args.url! });
+      await context.persistCredentials!({
+        url, credentials: { api_key: apiKey }, sources: []
+      } as Parameters<NonNullable<typeof context.persistCredentials>>[0]);
+      return {
+        status: 'complete', session_id: obs.session_id, done: 'captured', remaining: '',
+        steps: 2, seconds: 1, jev_calls: 1, trajectory: [],
+        observation: { session_id: obs.session_id, url, safe_table: [] }
+      };
+    }
+  });
+  const ensureSession = vi.fn(async () => ({
+    status: 'already_connected' as const,
+    session: embeddedSession,
+    providers: ['google' as const],
+    browserLocation: { kind: 'none' as const }
+  }));
+  const squire = new BrowserSquire({ directory, embeddedRuntime: { ensureSession, signupRuntime } });
+  try {
+    await squire.connect();
+    await expect(squire.captureGeminiKey(url, 'Verify Free and capture the key')).resolves.toMatchObject({
+      base_url: 'https://generativelanguage.googleapis.com', token: apiKey
+    });
+    expect(await readVaultEntry('gemini', directory)).toBeUndefined();
+    expect((await squire.credentials.list()).some(entry => entry.service === 'gemini')).toBe(false);
+  } finally { await squire.close(); }
+});
+
 it('captures OpenCode API keys in-process without Squire cloud vault and clears in-memory secrets on close', async () => {
   const opencodeSecret = 'sk-opencode-embedded-secret-445566';
   const { signupRuntime } = createRealSessionRuntime({
@@ -589,7 +603,7 @@ it('answers a key-name needs_value prompt inside the same open dialog and live b
   let dialogSeq = 0;
   let openDialog: { id: string; sessionId: string; submittedKeyName?: string } | undefined;
   let turnCount = 0;
-  const seenDriveArgs: Parameters<RuntimeDriveFn>[0][] = [];
+  const seenDriveArgs: DriveArgs[] = [];
 
   const ensureSession = vi.fn(async () => ({
     status: 'already_connected' as const,
@@ -745,7 +759,7 @@ it('keeps the same live browser session across OAuth choice, operate_click terms
         url: 'https://zro.moonmath.ai/api-keys',
         safe_table: [['k1', 't', 'Alias']]
       };
-    }) as RuntimeActFn,
+    }) as ActFn,
     onDrive: async (args, context, deps, runtimeState) => {
       turn += 1;
       driveAnswers.push(args.answer);
@@ -857,7 +871,7 @@ it('keeps the same live browser session across OAuth choice, operate_click terms
   });
 });
 
-it('tears down an open embedded session and releases the profile lease on cancel so a subsequent signup succeeds', async () => {
+it('tears down an open embedded session and releases the signup turn on cancel so a subsequent signup succeeds', async () => {
   const secret = 'sk-zro-after-cancel-recovery-332211';
   let firstStarted!: () => void;
   const firstInFlight = new Promise<void>(resolve => { firstStarted = resolve; });
@@ -926,12 +940,12 @@ it('tears down an open embedded session and releases the profile lease on cancel
     await squire.cancelSignup('groq');
     await expect(cancelledSignup).rejects.toThrow(/cancelled/i);
 
-    // First browser and provision session tore down cleanly and released the profile lease.
+    // The first broker session tore down cleanly and released the signup turn.
     expect(state.browserStarts).toBe(1);
     expect(state.finishCalls).toBe(1);
     expect(state.browserCloses).toBe(1);
 
-    // Subsequent signup on the same profile directory acquires the lease cleanly and succeeds.
+    // The next signup takes the turn cleanly and succeeds.
     await setup(() => {}, ['zro'], { squire, directory });
     expect(state.browserStarts).toBe(2);
     expect(state.finishCalls).toBe(2);
@@ -946,7 +960,7 @@ it('tears down an open embedded session and releases the profile lease on cancel
   }
 });
 
-it('lets a paused profile-lease holder resume its open dialog when queued signups fill all browser slots', async () => {
+it('lets a paused signup-turn holder resume its open dialog when queued signups fill all browser slots', async () => {
   const secrets = {
     zro: 'sk-zro-parallel-resume-secret-111111',
     groq: 'gsk_parallel_queued_secret_222222',
@@ -1115,7 +1129,7 @@ it('lets a paused profile-lease holder resume its open dialog when queued signup
     await zroPaused;
 
     // Launch 3 additional concurrent signups so all BROWSER_CONCURRENCY (3) slots
-    // are occupied and the queue has waiting work while Zro holds the profile lease.
+    // are occupied and the queue has waiting work while Zro holds the signup turn.
     const queuedRuns = [
       squire.signup('groq', urls.groq, 'Capture Groq API key'),
       squire.signup('cerebras', urls.cerebras, 'Capture Cerebras API key'),
@@ -1137,7 +1151,7 @@ it('lets a paused profile-lease holder resume its open dialog when queued signup
 
   expect(zroTurns).toBe(2);
   expect(peakConcurrentBrowsers).toBe(1);
-  // Zro holds the profile lease first; the three queued signups launch concurrently, so their start order varies.
+  // Zro holds the signup turn first; the three queued signups launch concurrently, so their start order varies.
   expect(startedProviders[0]).toBe('zro');
   expect([...startedProviders.slice(1)].sort()).toEqual(['cerebras', 'groq', 'nvidia']);
   expect(queueEvents).toContainEqual({ provider: 'nvidia', state: 'waiting' });

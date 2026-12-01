@@ -1,11 +1,11 @@
-import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source.js';
-import { SourceError, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure } from './source.js';
+import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
+import { SourceError, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure } from './source-contract.js';
+import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
-import { routingOutputProgress, acceptRoutingCompletion } from './routing.js';
 import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
-import { currentDiagnosticContext, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostics.js';
-import type { DiagnosticEvent, DiagnosticsStore } from './diagnostics.js';
+import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
 import { routingFailureSignature, toolFailureSignature, currentRoutingWorkload, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
 import type { RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
@@ -93,7 +93,7 @@ const detail: Record<SourceState, string> = {
 // snapshot never calls a provider, reads credentials, or stores request content.
 export class SourceStatus {
   private observations = new Map<string, Observation>();
-  private diagnostics: DiagnosticsStore | undefined;
+  private diagnostics: DiagnosticSink | undefined;
   private history: RoutingHistory | undefined;
   private notifyRestoredHold?: (id: string, at: number) => void;
   get schedulesRecovery() { return this.notifyRestoredHold !== undefined; }
@@ -130,7 +130,7 @@ export class SourceStatus {
     if (backoff && backoff.until > this.now()) return false;
     return true;
   }
-  setDiagnostics(store: DiagnosticsStore) { this.diagnostics = store; }
+  setDiagnostics(store: DiagnosticSink) { this.diagnostics = store; }
   observePositiveAvailability(observer: (id: string, at: number) => void) {
     this.availabilityObservers.add(observer);
     return () => this.availabilityObservers.delete(observer);
@@ -173,6 +173,9 @@ export class SourceStatus {
   setSetupFailure(id: string, reason: string | undefined) {
     const entry = this.entry(id);
     delete entry.needsHumanVerification;
+    // A route just opened: the 'unavailable' probe taken before its signup is
+    // stale, so the next request probes again instead of reusing it.
+    if (reason === undefined && entry.available === false) delete entry.availabilityCheckedAt;
     // Browser diagnostics can append page text. Only use fixed local classifications.
     switch (reason?.split(';', 1)[0]) {
       case undefined: case 'cancelled': case 'quota exhausted': delete entry.setupFailure; break;
@@ -386,15 +389,6 @@ export class SourceStatus {
     const speed = background ? sample.latencyMs / 10000 : 10000 / sample.latencyMs;
     return Math.max(.05, sample.reliability * Math.max(.25, Math.min(background ? 2 : 4, speed)) / penalty);
   }
-  // Switching an established task needs stronger evidence than a new-task draw.
-  // Use only the matching workload, never a sparse or stale aggregate profile.
-  routingContinuationEstimate(id: string, workload: RoutingWorkload) {
-    const sample = this.entry(id).profiles?.[workload], now = this.now();
-    if (!sample || sample.samples < 5 || sample.reliability <= 0 || now < sample.at || now - sample.at > 10 * 60 * 1000
-      || sample.lastSuccessAt === undefined || now < sample.lastSuccessAt || now - sample.lastSuccessAt > 10 * 60 * 1000) return;
-    return { samples: sample.samples, at: sample.at, reliability: sample.reliability,
-      expectedMs: (sample.latencyMs + sample.failureCostMs) / sample.reliability };
-  }
   private async performance(id: string, success: boolean, latencyMs: number, request: ModelRequest) {
     const entry = this.entry(id), profile = currentRoutingWorkload(request), at = this.now(), revision = entry.revision;
     entry.performance = nextRoutingPerformance(entry.performance, success, latencyMs, at);
@@ -500,14 +494,15 @@ export class SourceStatus {
     }
   }
   async complete(source: Source, request: ModelRequest, signal: AbortSignal, guard?: ObservationGuard): Promise<Completion> {
-    if (!this.diagnostics) return this.observedComplete(source, request, signal, guard);
     const parent = currentDiagnosticContext() ?? { requestId: randomUUID(), kind: 'diagnostic' as const };
+    const attemptModel: NonNullable<DiagnosticContext['attemptModel']> = {};
+    if (!this.diagnostics) return withDiagnosticContext({ ...parent, attemptModel }, () => withAttemptStream(source.id, () => this.observedComplete(source, request, signal, guard)));
     const attemptId = randomUUID(), started = this.now(), startedMono = performance.now();
     const base = { version: 1 as const, requestId: parent.requestId, kind: parent.kind, attemptId, source: source.id };
     this.diagnostics.record({ ...base, id: randomUUID(), at: started, type: 'attempt.start',
       ...(request.maxTokens === undefined ? {} : { maxOutputTokens: request.maxTokens }) });
     const toolChoiceEvidence: { allConstrained?: boolean } = {};
-    return withDiagnosticContext({ ...parent, attemptId, toolChoiceEvidence, sink: this.diagnostics! }, async () => {
+    return withDiagnosticContext({ ...parent, attemptId, attemptModel, toolChoiceEvidence, sink: this.diagnostics! }, async () => {
       const codingToolTurn = needsFunctionTools(request) && toolCapable(source) && !request.publicContext;
       let firstProgressAt: number | undefined;
       let lastProgressAt: number | undefined, settled = false;
@@ -520,7 +515,8 @@ export class SourceStatus {
         this.diagnostics!.setAttemptProgress(base.requestId, attemptId, at);
       };
       try {
-        const result = await this.observedComplete(source, request, signal, guard, output), ending = endingOf(result);
+        const result = await withAttemptStream(source.id, () => this.observedComplete(source, request, signal, guard, output)), ending = endingOf(result);
+        const model = answeredModel.get(result);
         this.diagnostics!.record({ ...sanitizeSafeDiagnosticMetadata(result.diagnostics), ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
           ...(firstProgressAt === undefined ? {} : { firstOutputMs: Math.max(0, firstProgressAt - started) }),
           ...(toolChoiceEvidence.allConstrained && request.expectedFunctionCall ? { dispatchedToolCallPassed: !!result.calls?.some(call =>
@@ -529,7 +525,7 @@ export class SourceStatus {
           outcome: signal.aborted ? 'cancelled' : 'passed', durationMs: Math.max(0, performance.now() - startedMono),
           responseBytes: Buffer.byteLength(result.text),
           ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
-          ...(result.servedModel ? { model: result.servedModel } : {}),
+          ...(model ? { model } : {}),
           ...(typeof result.free === 'boolean' ? { free: result.free } : {}),
           ...(result.finishReason === 'length' ? { failureReason: 'length' } : {}),
           ...(result.inputTokens === undefined ? {} : { inputTokens: result.inputTokens }),
@@ -563,7 +559,14 @@ export class SourceStatus {
       const progress = routingProgress ? () => { routingProgress(); output?.(); } : output;
       const reply = progress ? await source.complete(request, signal, progress) : await source.complete(request, signal);
       const result = guardToolCalls(reply, request);
+      if (result.finishReason !== 'length' && !result.calls?.length && !result.text.trim()) {
+        throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, { failureReason: 'response_empty', httpStatus: 200 });
+      }
       if (!acceptRoutingCompletion()) signal.throwIfAborted();
+      const attemptModel = currentDiagnosticContext()?.attemptModel;
+      const model = attemptModel?.served ?? (isDiagnosticModel(result.servedModel) ? result.servedModel : attemptModel?.dispatched);
+      if (model) answeredModel.set(result, model);
+      else answeredModel.delete(result);
       // A provider may finish after the caller cancelled. That is not evidence
       // of an admitted successful response, and must not resurrect readiness.
       if (!signal.aborted && (!guard || entry.revision === guard.revision)) {
@@ -695,12 +698,22 @@ export class SourceStatus {
     if (activeRequests > 0 && this.lastTransientAt > 0 && now - this.lastTransientAt <= 30000 && errorCount > 0) {
       return { state: 'transient_error', detail: 'Recovering from a temporary provider error.', ...base };
     }
+    const mixedSummary = exhaustedCount > 0
+      ? (() => {
+        const reset = earliestResetAt ? `; earliest reset in ${formatResetCountdown((earliestResetAt - now) / 1000)}` : '';
+        const availableCount = unknownCount + connectingCount;
+        const available = readyCount
+          ? `${readyCount} route${readyCount === 1 ? '' : 's'} ready`
+          : `${availableCount} route${availableCount === 1 ? '' : 's'} available`;
+        return `${available}; ${exhaustedCount} route${exhaustedCount === 1 ? '' : 's'} exhausted${reset}`;
+      })()
+      : undefined;
     if (activeRequests > 0) {
-      return { state: 'working', detail: `Routing ${activeRequests} active request${activeRequests === 1 ? '' : 's'}.`, ...base };
+      const detail = `Routing ${activeRequests} active request${activeRequests === 1 ? '' : 's'}${mixedSummary ? `; ${mixedSummary}` : ''}.`;
+      return { state: 'working', detail, ...base };
     }
-    if (exhaustedCount > 0) {
-      const reset = earliestResetAt ? `; earliest reset in ${formatResetCountdown((earliestResetAt - now) / 1000)}` : '';
-      return { state: 'provider_exhausted', detail: `${exhaustedCount} route${exhaustedCount === 1 ? '' : 's'} exhausted${reset}; ${readyCount || unknownCount} other route${(readyCount || unknownCount) === 1 ? '' : 's'} available.`, ...base };
+    if (mixedSummary) {
+      return { state: 'idle', detail: `${mixedSummary}.`, ...base };
     }
     return { state: 'idle', detail: readyCount ? `${readyCount} route${readyCount === 1 ? '' : 's'} ready.` : 'Idle; routes ready for requests.', ...base };
   }

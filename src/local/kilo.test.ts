@@ -1,3 +1,4 @@
+import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { claudeCodeRequest } from './fixtures/claude-code-tools.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -28,7 +29,7 @@ function fixture(options: { catalog?: unknown; catalogRows?: unknown[]; reflecti
     if (String(url) === `${KILO_ORIGIN}/chat/completions`) return options.infer?.(init) ?? Response.json(result());
     throw new Error('Unexpected endpoint');
   });
-  const source = new Kilo({ directory, fetcher, ...(options.reflectionBeam ? { reflectionBeam: true } : {}), ...(options.timeout ? { timeout: options.timeout } : {}), ...(options.anonymous ? { anonymous: options.anonymous } : {}) }); sources.push(source);
+  const source = new Kilo({ directory, fetcher, ...(options.reflectionBeam ? { pinned: migratedAdapter('reflection-beam') } : {}), ...(options.timeout ? { timeout: options.timeout } : {}), ...(options.anonymous ? { anonymous: options.anonymous } : {}) }); sources.push(source);
   return { source, fetcher, posts: () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST') };
 }
 it.each([true, false])('scores only choices conveyed in the Kilo POST (model supports tool choice: %s)', async supported => {
@@ -383,34 +384,34 @@ it('lists exact free models with Particle, then Reflection Beam, then catalog or
   const sized = ['liquid/lfm-3-1.7b:free', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', 'vendor/tiny-8b:free', 'nvidia/nemotron-3-ultra-550b-a55b:free', KILO_BEAM, KILO_PARTICLE];
   expect(await verifyKiloAccess({ fetcher: async () => Response.json({ data: sized.map(id => model(id)) }) })).toEqual([KILO_PARTICLE, KILO_BEAM,
     'liquid/lfm-3-1.7b:free', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', 'vendor/tiny-8b:free', 'nvidia/nemotron-3-ultra-550b-a55b:free']);
-  expect(await verifyKiloAccess({ fetcher, reflectionBeam: true })).toEqual([KILO_BEAM]);
+  expect(await verifyKiloAccess({ fetcher, pinned: migratedAdapter('reflection-beam') })).toEqual([KILO_BEAM]);
   expect(await verifyKiloAccess({ fetcher: async () => Response.json({ data: [model('nvidia/nemotron-3.5-lightning:free')] }) })).toEqual(['nvidia/nemotron-3.5-lightning:free']);
 });
 const LFM = 'liquid/lfm-3-1.7b:free';
 const toolRotation = () => [model(LFM), model('nvidia/nemotron-3.5-lightning:free'), model(KILO_BEAM), model()];
-it('keeps the 1.7B liquid model out of the rotation for tool requests only, with evidence recorded', async () => {
-  expect([...KILO_NOT_FOR_TOOL_WORK]).toEqual([LFM]);
+it('keeps excluded models out of the rotation for tool requests only, with evidence recorded', async () => {
+  expect([...KILO_NOT_FOR_TOOL_WORK]).toEqual([LFM, KILO_BEAM]);
   const sent = async (tools: unknown[]) => {
     const f = fixture({ catalogRows: toolRotation(), infer: () => new Response('limited', { status: 429, headers: { 'retry-after': '60' } }) });
     await expect(f.source.complete({ ...request(), tools: tools as ModelRequest['tools'] }, new AbortController().signal)).rejects.toMatchObject({ code: 'quota' });
     return f.posts().map(([, init]) => sentModel(init));
   };
-  // Every model limited: a tool request never reaches the small model, a text request still does (the old rotation).
-  expect(await sent([tool])).toEqual([KILO_PARTICLE, KILO_BEAM, 'nvidia/nemotron-3.5-lightning:free']);
+  // Every model limited: a tool request skips both excluded models, while a text request keeps the full rotation.
+  expect(await sent([tool])).toEqual([KILO_PARTICLE, 'nvidia/nemotron-3.5-lightning:free']);
   expect(await sent([])).toEqual([KILO_PARTICLE, KILO_BEAM, LFM, 'nvidia/nemotron-3.5-lightning:free']);
 });
-it('falls back to the whole rotation for a tool request when only excluded models remain', async () => {
-  const f = fixture({ catalogRows: [model(LFM)], infer: init => Response.json(result({ model: sentModel(init) })) });
-  await expect(f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).resolves.toMatchObject({ servedModel: LFM });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([LFM]);
+it.each([LFM, KILO_BEAM])('falls back to the whole rotation for a tool request when only excluded model %s remains', async excluded => {
+  const f = fixture({ catalogRows: [model(excluded)], infer: init => Response.json(result({ model: sentModel(init) })) });
+  await expect(f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).resolves.toMatchObject({ servedModel: excluded });
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([excluded]);
 });
-it('does not change the listed free models or availability, and never selects the small model as the remembered first choice for tools', async () => {
+it.each([LFM, KILO_BEAM])('does not change listed free models or availability, and never selects %s as the remembered first choice for tools', async excluded => {
   const rows = toolRotation(), fetcher = async () => Response.json({ data: rows });
-  expect(await verifyKiloAccess({ fetcher })).toContain(LFM);
-  // A text request answered by the small model makes it the remembered first choice; a later tool request skips it.
-  const f = fixture({ catalogRows: [model(LFM), model(KILO_PARTICLE)], infer: init => sentModel(init) === KILO_PARTICLE ? new Response('limited', { status: 429, headers: { 'retry-after': '60' } }) : Response.json(result({ model: sentModel(init) })) });
+  expect(await verifyKiloAccess({ fetcher })).toContain(excluded);
+  // A text request answered by an excluded model makes it the remembered first choice; a later tool request skips it.
+  const f = fixture({ catalogRows: [model(excluded), model(KILO_PARTICLE)], infer: init => sentModel(init) === KILO_PARTICLE ? new Response('limited', { status: 429, headers: { 'retry-after': '60' } }) : Response.json(result({ model: sentModel(init) })) });
   await f.source.complete(request(), new AbortController().signal);
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, LFM]);
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, excluded]);
   await expect(f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).rejects.toMatchObject({ code: 'quota' });
   expect(f.posts().slice(2).map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE]);
 });
@@ -556,7 +557,7 @@ it('discovers only verified $0 :free vision models from architecture.input_modal
   expect(catalog.models).toEqual([KILO_PARTICLE, KILO_BEAM, ling, 'nvidia/nemotron-3.5-lightning:free', nemotronVl]);
   expect(catalog.imageModels).toEqual([KILO_PARTICLE, ling, nemotronVl]);
   expect(await verifyKiloAccess({ fetcher, imageInput: true })).toEqual([KILO_PARTICLE, ling, nemotronVl]);
-  expect((await verifyKiloCatalog({ fetcher, reflectionBeam: true })).imageModels).toEqual([]);
+  expect((await verifyKiloCatalog({ fetcher, pinned: migratedAdapter('reflection-beam') })).imageModels).toEqual([]);
   await expect(verifyKiloAccess({ fetcher: async () => Response.json({ data: [model(KILO_PARTICLE), visionModel('vendor/paid:free', { isFree: false })] }), imageInput: true }))
     .rejects.toMatchObject({ code: 'refused' });
 });

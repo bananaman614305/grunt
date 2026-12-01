@@ -1,7 +1,8 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { compileToolSchemas } from './tool-schema.js';
+import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
+import { readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 
@@ -11,27 +12,32 @@ import { join } from 'node:path';
 import { readDataSharingConsent } from './data-sharing.js';
 import { acquireFreePiAccountLease } from './freepi-lock.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { observeAttemptDispatch, diagnosticFetch } from './diagnostics.js';
+import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source.js';
-import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source.js';
+import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
+import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 
 export const FREEPI_ID = 'freepi';
 export const FREEPI_BASE = 'https://api.freepi.ai';
 export const FREEPI_MODEL = 'deepseek-v4.1-flash';
-export const FREEPI_CLIENT_VERSION = '0.6.25';
+export const FREEPI_CLIENT_VERSION = '0.6.28';
+export const FREEPI_CLIENT_MIN = '0.6.28';
 export const FREEPI_CONSENT_VERSION = '4';
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 const requiredWallets = ['credit_usd', 'credit_credits', 'bonus_credits', 'bonus_wallet_credits', 'premium_credits', 'premium_bought_credits', 'premium_gifted_credits'];
 const wallets = [...requiredWallets, 'premium_expiring_credits', 'regular_wallet_credits'];
+// Free-Pi grants these itself (e.g. a return bonus); nothing was bought, so a
+// balance may remain. Purchased, premium and USD balances must still be zero.
+const grantedWallets = ['bonus_credits', 'bonus_wallet_credits'];
 const metadata = ['credit_tiers', 'premium_get_line', 'premium_expires_at', 'use_bonus', 'allowance_credits', 'remaining_credits_today'];
 
-// Match the authenticated 0.6.25 contract, including earned/gifted wallets.
+// Match the authenticated 0.6.28 contract, including earned/gifted wallets.
 // New spending controls fail closed until reviewed; optional is not assumed zero.
 export function assertFreePiAccount(account: Record<string, unknown>, now = Date.now(), allowExhausted = false) {
-  if (requiredWallets.some(key => !Object.hasOwn(account, key)) || wallets.some(key => Object.hasOwn(account, key) && account[key] !== 0)
+  if (requiredWallets.some(key => !Object.hasOwn(account, key))
+    || wallets.some(key => Object.hasOwn(account, key) && (grantedWallets.includes(key) ? !count(account[key]) : account[key] !== 0))
     || Object.keys(account).some(key => /wallet|credit|payment|billing|charge|subscription|postpaid/i.test(key) && !wallets.includes(key) && !metadata.includes(key))) {
     throw new SourceError('refused', 'Free-Pi requires verified zero balances for every spendable wallet');
   }
@@ -55,21 +61,8 @@ export async function readFreePiToken(directory: string): Promise<string> {
 }
 
 export async function readFreePiJson(response: Response, signal: AbortSignal, limit = 4 * 1024 * 1024) {
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error('Missing Free-Pi response');
-  const chunks: Uint8Array[] = []; let size = 0;
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      const chunk = await reader.read(); if (chunk.done) break;
-      size += chunk.value.length; if (size > limit) throw new Error('Oversized Free-Pi response');
-      chunks.push(chunk.value);
-    }
-    signal.throwIfAborted();
-    return object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-  } finally { signal.removeEventListener('abort', abort); await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  if (!response.body) throw new Error('Missing Free-Pi response');
+  return readBoundedJson(response, signal, limit);
 }
 
 export class FreePi implements Source {
@@ -126,7 +119,7 @@ export class FreePi implements Source {
   }
   private async guard(token: string, signal: AbortSignal) {
     const catalog = await this.read('/client-version', signal);
-    if (catalog.latest !== FREEPI_CLIENT_VERSION || typeof catalog.min !== 'string' || catalog.min !== '0.6.21') throw new SourceError('refused', 'Free-Pi client contract changed; review required');
+    if (catalog.latest !== FREEPI_CLIENT_VERSION || typeof catalog.min !== 'string' || catalog.min !== FREEPI_CLIENT_MIN) throw new SourceError('refused', 'Free-Pi client contract changed; review required');
     const models = Array.isArray(catalog.models) ? catalog.models.map(object).filter(model => model.id === FREEPI_MODEL) : [];
     if (models.length !== 1 || models[0]!.free !== true || models[0]!.stats_id !== 'deepseek/deepseek-v4.1-flash-1017') throw new SourceError('refused', 'Free-Pi exact free model offer is unavailable');
     const account = await this.read('/me/stats', signal, token);
@@ -167,11 +160,12 @@ export class FreePi implements Source {
       // Preserve provider-sponsored text exactly; never hide or rewrite ads.
       assertFreePiAccount(await this.read('/me/stats', signal, token), (this.options.now ?? Date.now)(), true);
       if (body.model !== 'deepseek-ai/deepseek-v41-flash-1017' || !Array.isArray(body.choices) || body.choices.length !== 1) throw new Error('Unexpected Free-Pi model');
+      observeServedModel(body.model);
       const choice = object(body.choices[0]), message = object(choice.message), usage = object(body.usage), calls = message.tool_calls;
       if (message.refusal) throw new SourceError('refused', 'Free-Pi refused this request');
       if (message.content !== undefined && message.content !== null && typeof message.content !== 'string') throw new Error('Invalid Free-Pi content');
       if (lengthLimited(choice.finish_reason)) return truncatedCompletion(message?.content, usage, choice.finish_reason);
-      const checkedCalls = calls == null ? [] : validatedCalls(calls, prepared.validators, request);
+      const checkedCalls = validatedCalls(calls, prepared.validators, request);
       if (!['stop', 'tool_calls'].includes(String(choice.finish_reason))
         || choice.finish_reason === 'tool_calls' && !checkedCalls.length || typeof message.content !== 'string' && !checkedCalls.length || !message.content && !checkedCalls.length) throw new Error('Invalid Free-Pi completion');
       return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(checkedCalls.length ? { calls: checkedCalls } : {}),
@@ -188,29 +182,16 @@ export class FreePi implements Source {
   async close() { this.shutdown.abort(); }
 }
 function prepareTools(request: ModelRequest) {
-  const messages: ModelRequest['messages'] = [];
+  const messages = coalesceParallelToolCalls(request.messages);
   try {
-    for (const message of request.messages) {
-      const previous = messages.at(-1);
-      if (message.role === 'assistant' && message.content === '' && message.tool_calls?.length && !message.tool_call_id
-        && previous?.role === 'assistant' && previous.content === '' && previous.tool_calls?.length && !previous.tool_call_id) previous.tool_calls = [...previous.tool_calls, ...message.tool_calls];
-      else messages.push({ ...message });
-    }
     // Validation only: never render a bridge prompt or execute a tool.
     new JsonToolBridge({ ...request, messages });
   } catch { throw requestRefusal('Free-Pi rejected invalid tools or an uncorrelated conversation'); }
   return { messages, validators: compileToolSchemas(request.tools, 'Free-Pi rejected a function tool schema') };
 }
 function validatedCalls(value: unknown, validators: Map<string, ValidateFunction>, request: ModelRequest): ToolCall[] {
-  if (!Array.isArray(value) || value.length > 16) throw new Error('Invalid Free-Pi tools');
-  const ids = new Set<string>();
-  return value.map(item => {
-    const call = object(item), fn = object(call.function);
-    if (typeof call.id !== 'string' || !call.id || call.id.length > 256 || ids.has(call.id) || call.type !== 'function' || typeof fn.name !== 'string' || !fn.name || typeof fn.arguments !== 'string'
-      || request.messages.some(message => message.tool_calls?.some(old => old.id === call.id))) throw new Error('Invalid Free-Pi tool call');
-    const args: unknown = JSON.parse(fn.arguments);
-    if (!args || typeof args !== 'object' || Array.isArray(args) || !validators.get(fn.name)?.(args)) throw new Error('Invalid Free-Pi tool arguments');
-    ids.add(call.id);
-    return { id: call.id, type: 'function', function: { name: fn.name, arguments: fn.arguments } };
+  return validateReturnedToolCalls(value, validators, {
+    historyMessages: [request.messages],
+    onInvalidCalls: () => { throw new Error('Invalid Free-Pi tools'); }
   });
 }

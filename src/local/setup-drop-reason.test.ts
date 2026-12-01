@@ -6,11 +6,73 @@ import { SetupTable } from './setup-table.js';
 import { BrowserSquire, setupProviders } from './setup.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { recordDataSharingConsent } from './data-sharing.js';
+import { readProviderRefusal } from './provider-refusal.js';
 
 let directory: string | undefined;
 afterEach(async () => {
   vi.unstubAllEnvs(); vi.restoreAllMocks();
   if (directory) await rm(directory, { recursive: true, force: true });
+});
+
+it('records a provider ban reported on the signup page and never opens it again on ordinary setup', async () => {
+  directory = await mkdtemp(join(tmpdir(), 'grunt-drop-reason-'));
+  const squire = new BrowserSquire({ directory });
+  const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive'
+    ? { status: 'stuck', session_id: 'beatapi-tab', observation: {
+      dom: '{"detail":"Free credit abuse across multiple accounts"}', safe_table: []
+    } }
+    : {});
+  const signup = () => squire.signup('beatapi', 'https://beatapi.io/dashboard/apikeys', 'Capture one key');
+  try {
+    await expect(signup()).rejects.toThrow('beatapi refused this account');
+    await expect(readProviderRefusal(directory, 'beatapi')).resolves.toBeDefined();
+    await expect(signup()).rejects.toThrow('usegrunt add beatapi --force');
+    expect(call.mock.calls.filter(([name]) => name === 'operate_drive')).toHaveLength(1);
+  } finally { await squire.close(); }
+});
+
+// Openference answers a suspended account's sign-in with /login?error=account_suspended,
+// a message the compact control map omits.
+const suspended = { url: 'https://openference.com/login?error=account_suspended', safe_table: [['@e:1', 'l', 'Sign in']] };
+
+it('records a suspension the drive lands on as an error redirect', async () => {
+  directory = await mkdtemp(join(tmpdir(), 'grunt-drop-reason-'));
+  const squire = new BrowserSquire({ directory });
+  const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive'
+    ? { status: 'low_confidence', session_id: 'openference-tab', observation: suspended } : {});
+  const signup = () => squire.signup('openference', 'https://openference.com/register', 'Capture one key');
+  try {
+    await expect(signup()).rejects.toThrow('openference refused this account');
+    await expect(readProviderRefusal(directory, 'openference')).resolves.toMatchObject({ reason: 'account banned' });
+    await expect(signup()).rejects.toThrow('usegrunt add openference --force');
+    expect(call.mock.calls.filter(([name]) => name === 'operate_drive')).toHaveLength(1);
+  } finally { await squire.close(); }
+});
+
+it('ends a fallback operator run on a suspension it observes and records it', async () => {
+  directory = await mkdtemp(join(tmpdir(), 'grunt-drop-reason-'));
+  const squire = new BrowserSquire({ directory, background: true });
+  const client = (squire as unknown as { client: { listTools(): Promise<unknown> } }).client;
+  vi.spyOn(client, 'listTools').mockResolvedValue({ tools: ['operate_drive', 'operate_observe', 'operate_click'].map(name => ({ name, inputSchema: { type: 'object' } })) });
+  const call = vi.spyOn(squire, 'call').mockImplementation(async name => {
+    if (name === 'operate_drive') return { status: 'low_confidence', session_id: 'openference-tab', observation: { url: 'https://openference.com/register', safe_table: [['@e:2', 'b', 'Continue with Google']] } };
+    if (name === 'operate_observe') return suspended;
+    return {};
+  });
+  const replies: unknown[] = [];
+  const agent = vi.fn(async (input: Parameters<Parameters<BrowserSquire['useSignupAgent']>[0]>[0]) => {
+    await input.call('operate_drive', {});
+    // The Google sign-in returned to the provider's error page; later steps stop.
+    replies.push(await input.call('operate_observe', {}), await input.call('operate_click', { ref: '@e:1' }));
+  });
+  squire.useSignupAgent(agent);
+  try {
+    await expect(squire.signup('openference', 'https://openference.com/register', 'Capture one key')).rejects.toThrow('openference refused this account');
+    expect(replies).toEqual([expect.objectContaining({ status: 'refused' }), expect.objectContaining({ status: 'refused' })]);
+    expect(agent).toHaveBeenCalledOnce();
+    expect(call.mock.calls.map(([name]) => name)).toEqual(['operate_drive', 'operate_observe', 'operate_finish']);
+    await expect(readProviderRefusal(directory, 'openference')).resolves.toBeDefined();
+  } finally { await squire.close(); }
 });
 
 it('prints Squire\'s own stop reason for a dropped signup in debug mode', async () => {
@@ -43,14 +105,14 @@ it('reports Squire\'s own reason without the debug line when debug mode is off',
 it('carries the provider page\'s own refusal words into the setup result', async () => {
   directory = await mkdtemp(join(tmpdir(), 'grunt-drop-reason-'));
   const squire = new BrowserSquire();
-  await recordDataSharingConsent(directory, ['fikra']);
+  await recordDataSharingConsent(directory, ['openference']);
   const page = '{"detail": "This network has been blocked for automated signup abuse.", "code": "source_blocked"}';
   vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive'
-    ? { status: 'stuck', session_id: 'fikra-tab', observation: { url: 'https://fikraapi.co.ke/account/signup', dom: page, safe_table: [] } }
+    ? { status: 'stuck', session_id: 'openference-tab', observation: { url: 'https://openference.com/register', dom: page, safe_table: [] } }
     : {});
   const settled: (string | undefined)[] = [];
-  const setupProvider = async () => { await squire.signup('fikra', 'https://fikraapi.co.ke/account/signup', 'Capture one key'); };
-  await setupFallbacks({ directory, squire, adapters: ['fikra'], signal: new AbortController().signal,
+  const setupProvider = async () => { await squire.signup('openference', 'https://openference.com/register', 'Capture one key'); };
+  await setupFallbacks({ directory, squire, adapters: ['openference'], signal: new AbortController().signal,
     notify: () => {}, connect: async () => {}, run: async () => {}, setupProvider, onSettled: (_id, _ok, reason) => { settled.push(reason); } });
   expect(settled).toEqual(['browser could not continue; the page says: This network has been blocked for automated signup abuse.']);
 });

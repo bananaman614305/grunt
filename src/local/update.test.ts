@@ -133,6 +133,7 @@ async function fixture(settings: Settings = {}) {
     const url = String(input); urls.push(url);
     if (url === 'https://registry.npmjs.org/usegrunt/latest') return new Response(JSON.stringify(metadata));
     if (url === metadata.dist.tarball) return new Response(settings.corrupt ? Buffer.from('bad archive') : archive);
+    if (url === 'http://127.0.0.1:18792/v1/observe?limit=0') return new Response(null, { status: 404 });
     expect(url).toBe('http://127.0.0.1:18792/v1/status');
     const updated = bundled ? (await readFile(entry, 'utf8')).includes('updated=true') : JSON.parse(await readFile(join(runtime, 'package.json'), 'utf8')).version === '1.2.3';
     if (settings.legacyStatus && !updated) return new Response('legacy status endpoint unavailable', { status: 404 });
@@ -149,7 +150,7 @@ async function fixture(settings: Settings = {}) {
   return { directory, runtime, piDirectory, options, calls, urls, metadata, preserved, replacement, legacyFile: settings.platform === 'darwin' ? plist : unit, counts: () => ({ stops, starts, active }) };
 }
 
-async function legacyPi(directory: string, port = 18792, contextWindow = 128000) {
+async function legacyPi(directory: string, port = 18792, contextWindow = 65536) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const path = join(directory, 'models.json');
   const saved = { defaultProvider: 'other', providers: { other: { apiKey: 'synthetic-private-other' }, grunt: {
@@ -181,7 +182,7 @@ it.each([true, false])('migrates the matching managed Pi window only after a suc
   const result = await updateRuntime({ ...f.options, notify: line => lines.push(line) });
   expect(result.active).toBe(active);
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 65536, maxTokens: 65536 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 128000, maxTokens: 65536 });
   expect(written.providers.grunt.baseUrl).toBe('http://127.0.0.1:18792/v1');
   expect(written.providers.grunt.models[1]).toEqual(pi.saved.providers.grunt.models[1]);
   expect(written.providers.other).toEqual(pi.saved.providers.other);
@@ -211,8 +212,20 @@ it('updates the managed Pi output budget without changing a custom working conte
   const f = await fixture(), pi = await legacyPi(f.piDirectory, 18792, 200000), lines: string[] = [];
   await updateRuntime({ ...f.options, notify: line => lines.push(line) });
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 200000, maxTokens: 65536 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 200000, maxTokens: 65536 });
   expect(lines).not.toContain('Updated the managed Pi working context');
+  await f.preserved();
+});
+
+it('migrates a managed Pi profile with legacy text+image input to text-only on update', async () => {
+  const f = await fixture(), pi = await legacyPi(f.piDirectory, 18792, 128000);
+  const current = JSON.parse(await readFile(pi.path, 'utf8'));
+  current.providers.grunt.models[0].input = ['text', 'image'];
+  current.providers.grunt.models[0].maxTokens = 65536;
+  await writeFile(pi.path, JSON.stringify(current), { mode: 0o600 });
+  await updateRuntime(f.options);
+  const written = JSON.parse(await readFile(pi.path, 'utf8'));
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 128000, maxTokens: 65536 });
   await f.preserved();
 });
 
@@ -238,11 +251,15 @@ it('fetches latest even from an older CLI and replaces only the managed runtime 
   const f = await fixture();
   const result = await updateRuntime(f.options);
   expect(result).toMatchObject({ version: '1.2.3', port: 18792, active: true });
-  expect(await readFile(join(result.backup, 'dist/local/main.js'), 'utf8')).toBe('original runtime');
+  expect(await readFile(join(result.backup!, 'dist/local/main.js'), 'utf8')).toBe('original runtime');
   expect(JSON.parse(await readFile(join(f.runtime, 'package.json'), 'utf8')).version).toBe('1.2.3');
   expect(f.urls[0]).toBe('https://registry.npmjs.org/usegrunt/latest');
   expect(f.counts()).toEqual({ stops: 1, starts: 1, active: true });
   expect(f.calls.some(call => call.args.some(arg => ['enable', 'daemon-reload', '/v1/models'].includes(arg)))).toBe(false);
+  const fetcher: typeof fetch = (input, init) => String(input).includes('/v1/observe')
+    ? Promise.resolve(Response.json({ version: 1, daemon: { version: result.version } })) : f.options.fetcher!(input, init);
+  expect(await updateRuntime({ ...f.options, fetcher })).toEqual({ version: '1.2.3', port: 18792, active: true });
+  expect(f.counts()).toEqual({ stops: 1, starts: 1, active: true });
   await f.preserved();
 });
 it.each(['linux', 'darwin'] as const)('updates the primary Grunt service without introducing a legacy identity on %s', async platform => {
@@ -400,7 +417,9 @@ it('updates older installed runtime manifests that have no version field', async
 it('updates an older managed daemon without a status endpoint without probing provider models', async () => {
   const f = await fixture({ legacyStatus: true });
   expect((await updateRuntime(f.options)).version).toBe('1.2.3');
-  expect(f.urls.filter(url => url.startsWith('http://'))).toEqual(['http://127.0.0.1:18792/v1/status', 'http://127.0.0.1:18792/v1/status']);
+  expect(f.urls.filter(url => url.startsWith('http://'))).toEqual([
+    'http://127.0.0.1:18792/v1/observe?limit=0', 'http://127.0.0.1:18792/v1/status', 'http://127.0.0.1:18792/v1/status'
+  ]);
   await f.preserved();
 });
 it('does not execute caller Node preloads or tar hooks while staging the official package', async () => {
@@ -428,7 +447,9 @@ it.each(['linux', 'darwin', 'win32'] as const)('updates the standalone daemon on
   if (platform === 'win32') {
     expect(await readFile(launcher, 'utf8')).toBe(before);
     expect(f.calls.filter(call => call.binary === 'schtasks.exe').map(call => call.args[0])).toEqual(['/end', '/run']);
-    expect(f.urls.filter(url => url.startsWith('http://'))).toEqual(['http://127.0.0.1:18792/v1/status', 'http://127.0.0.1:18792/v1/status']);
+    expect(f.urls.filter(url => url.startsWith('http://'))).toEqual([
+      'http://127.0.0.1:18792/v1/observe?limit=0', 'http://127.0.0.1:18792/v1/status', 'http://127.0.0.1:18792/v1/status'
+    ]);
   }
   await f.preserved();
 });

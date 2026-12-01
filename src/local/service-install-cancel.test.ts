@@ -8,7 +8,7 @@ import type * as FileSystem from 'node:fs/promises';
 import type * as OperatingSystem from 'node:os';
 
 const fixture = vi.hoisted(() => ({
-  spawn: vi.fn(), execFile: vi.fn(), copy: vi.fn(),
+  spawn: vi.fn(), execFile: vi.fn(), copy: vi.fn(), serve: vi.fn(),
   serviceEnvironment: '',
   abortAt: undefined as string | undefined, controller: undefined as AbortController | undefined
 }));
@@ -20,11 +20,15 @@ vi.mock('node:os', async original => {
   return { ...actual, homedir: () => process.env.GRUNT_TEST_INSTALL_HOME || actual.homedir() };
 });
 vi.mock('./squire-client-path.js', () => ({ saveSquireClientPath: vi.fn(async () => {}) }));
+vi.mock('@hono/node-server', () => ({ serve: fixture.serve }));
 
-import { installService, installBackgroundService, preflight } from './wizard.js';
+import { checkFallbackServices, checkService, installedSources, installService, installBackgroundService, preflight, resumeBackground, wizard } from './wizard.js';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection } from './automatic-pool.js';
+import { AntseedVikey } from './antseed-vikey.js';
+import { recordDataSharingConsent } from './data-sharing.js';
 import { installedPort } from './dashboard.js';
-import { serviceEnvironment } from './service-environment.js';
+import { start } from './main.js';
+import { serviceEnvironment } from './service-migration.js';
 
 let directory: string;
 const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -81,9 +85,12 @@ it('does not start an already-cancelled runtime installation', async () => {
 });
 
 it('cancels a held daemon copy before publishing files or changing the service', async () => {
+  const config = join(directory, 'grunt');
   const unit = join(directory, 'xdg', 'systemd', 'user', 'milo.service');
+  const original = `[Service]\nExecStart="${process.execPath}" "${join(config, 'runtime/dist/local/main.js')}"\n`;
   await mkdir(join(directory, 'xdg', 'systemd', 'user'), { recursive: true });
-  await writeFile(unit, 'previous service', { mode: 0o600 });
+  await writeFile(unit, original, { mode: 0o600 });
+  fixture.serviceEnvironment = `MILO_CONFIG_DIR=${config} MILO_PORT=18792`;
   const before = await stat(unit);
   let finishCopy!: () => void;
   fixture.copy.mockImplementationOnce(async (source: string, destination: string) => {
@@ -98,7 +105,7 @@ it('cancels a held daemon copy before publishing files or changing the service',
   await rejected;
   expect(fixture.spawn).not.toHaveBeenCalled();
   await expect(readFile(join(directory, 'grunt/runtime/daemon.mjs'))).rejects.toMatchObject({ code: 'ENOENT' });
-  expect(await readFile(unit, 'utf8')).toBe('previous service');
+  expect(await readFile(unit, 'utf8')).toBe(original);
   expect((await stat(unit)).mtimeMs).toBe(before.mtimeMs);
   expect(await readFile(join(directory, 'grunt', 'installed-sources.json'), 'utf8')).toBe('["opencode"]');
   await expect(readFile(join(directory, 'grunt', 'installed-port.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
@@ -175,6 +182,48 @@ it('copies just the daemon and registry and points the new systemd unit at the b
   expect(await readFile(join(directory, 'grunt/runtime/registry/adapters.json'), 'utf8')).toBe('adapters.json');
   await expect(stat(join(directory, 'grunt/runtime/package.json'))).rejects.toMatchObject({ code: 'ENOENT' });
   await expect(stat(join(directory, 'grunt/runtime/node_modules'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('adds a provider to the running daemon with the same unit and runtime', async () => {
+  const config = join(directory, 'grunt'), unit = join(directory, 'xdg/systemd/user/grunt.service');
+  await installService(['opencode']);
+  const original = await readFile(unit, 'utf8');
+  const before = await stat(unit);
+  const runtime = await stat(join(config, 'runtime/daemon.mjs'));
+  fixture.spawn.mockClear(); fixture.copy.mockClear();
+  fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => ({
+    stdout: args.includes('ActiveState') ? 'active' : `GRUNT_CONFIG_DIR=${config} GRUNT_PORT=18792 GRUNT_SOURCES=opencode`, stderr: ''
+  }));
+  fixture.serve.mockReturnValue({ close: vi.fn() });
+  vi.spyOn(AntseedVikey.prototype, 'available').mockResolvedValue(true);
+  const completion = vi.spyOn(AntseedVikey.prototype, 'complete').mockResolvedValue({ text: 'Provider ready' });
+  const base = 'http://127.0.0.1:18792';
+  vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => String(input).startsWith(`${base}/`)
+    ? dispatch(new Request(input, init)) : Promise.resolve(new Response(null, { status: 304 })));
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const listeners = signals.map(signal => process.listenerCount(signal));
+  const running = start({ GRUNT_CONFIG_DIR: config, GRUNT_PORT: '18792', GRUNT_DAEMON: '1', GRUNT_SOURCES: 'opencode', GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0' });
+  const dispatch: (request: Request) => Promise<Response> = fixture.serve.mock.calls[0]![0].fetch;
+  const sources = async () => (await (await dispatch(new Request(`${base}/v1/status`))).json()).sources as { id: string }[];
+  try {
+    expect((await sources()).some(source => source.id === 'antseed-vikey')).toBe(false);
+    await wizard('antseed-vikey', {
+      preflight, installedSources, installService, resumeBackground, checkService, checkFallbackServices,
+      connectSquire: async () => {}, setupFallbacks: async () => ({ unavailable: [] }),
+      setup: async () => { await recordDataSharingConsent(config, ['antseed-vikey']); return {}; },
+      approveDataSharing: async () => ({ approved: ['antseed-vikey'], skipped: [] })
+    });
+    expect((await sources()).some(source => source.id === 'antseed-vikey')).toBe(true);
+    expect(completion).toHaveBeenCalledOnce();
+    expect(fixture.spawn.mock.calls.map(([, args]) => args)).toEqual([['--user', 'show-environment']]);
+    expect(fixture.copy).not.toHaveBeenCalled();
+    expect(await readFile(unit, 'utf8')).toBe(original);
+    expect((await stat(unit)).ino).toBe(before.ino);
+    expect((await stat(join(config, 'runtime/daemon.mjs'))).ino).toBe(runtime.ino);
+  } finally {
+    await running.close();
+    for (const [index, signal] of signals.entries()) process.removeListener(signal, process.listeners(signal)[listeners[index]!] as () => void);
+  }
 });
 
 it.each(['milo', 'grunt'])('moves the installed %s unit to the bundle and keeps its custom drop-in and port', async identity => {
@@ -276,6 +325,7 @@ it.each(['owner.conf', lastOverrideName])('restores the old runtime and override
   await mkdir(runtime, { mode: 0o700 });
   const oldRuntime = join(runtime, 'previous-runtime');
   await writeFile(oldRuntime, 'old runtime');
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ version: 1, daemon: { version: '0.1.0' } })));
   fixture.execFile.mockImplementation(async (_binary: string, args: string[]) => {
     if (args.includes('Environment')) return { stdout: `MILO_CONFIG_DIR=${state} MILO_PORT=8792 MILO_SOURCES=opencode` };
     if (args.includes('ActiveState')) return { stdout: 'active' };
@@ -365,7 +415,7 @@ function mockWindowsTask(config: string, callbacks: { onEnd?: () => Promise<void
   return { definition: () => definition, state: () => state };
 }
 
-it('registers a limited Windows logon task and restarts it with the saved environment on rerun', async () => {
+it('registers a limited Windows logon task and leaves it running with the saved environment on rerun', async () => {
   Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
   const config = join(directory, 'Grunt & local state');
   vi.stubEnv('GRUNT_CONFIG_DIR', config);
@@ -388,7 +438,7 @@ it('registers a limited Windows logon task and restarts it with the saved enviro
   await installService(['kilo', 'opencode']);
   expect(await readFile(path, 'utf8')).toBe(launcher);
   const commands = fixture.execFile.mock.calls.filter(([binary]) => binary === 'schtasks.exe').map(([, args]) => args[0]);
-  expect(commands).toEqual(['/create', '/run', '/end', '/run']);
+  expect(commands).toEqual(['/create', '/run']);
   expect(fixture.spawn).not.toHaveBeenCalled();
   await chmod(join(config, 'installed-port.json'), 0o644);
   expect(await installedPort({ GRUNT_CONFIG_DIR: config })).toBe(18792);
@@ -429,10 +479,16 @@ it.each(['failed start', 'failed readiness', 'cancellation after stop'])('restor
   const previousSources = await readFile(join(config, 'installed-sources.json'), 'utf8');
   fixture.execFile.mockClear();
   replacing = true;
+  const oldVersion = () => Response.json({ version: 1, daemon: { version: '0.1.0' } });
+  vi.stubGlobal('fetch', vi.fn(async () => oldVersion()));
   if (failure === 'failed readiness') {
     let now = Date.now();
     vi.spyOn(Date, 'now').mockImplementation(() => now);
-    vi.stubGlobal('fetch', vi.fn(async () => { now += 90000; return new Response('not ready', { status: 503 }); }));
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      if (input.includes('/v1/observe')) return oldVersion();
+      now += 90000;
+      return new Response('not ready', { status: 503 });
+    }));
   }
   const expected = {
     'failed start': 'Replacement task failed to run',

@@ -5,9 +5,14 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { bundledRegistry, validateRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { Darus, DARUS_HOST, DARUS_MODEL } from './darus.js';
 import { configure } from './main.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
+
+const darusAdapter = migratedAdapter('darus');
+const DARUS_HOST = new URL(darusAdapter.declarative.baseUrl).hostname;
+const DARUS_MODEL = darusAdapter.model;
 
 const now = Date.parse('2026-11-20T04:00:00Z');
 let directory: string;
@@ -21,7 +26,7 @@ function transport(account: unknown = status(), model: unknown = offer(), answer
   return vi.fn<typeof fetch>(async url => String(url).endsWith('/v1/tpd') ? Response.json({ status: account })
     : String(url).endsWith('/v1/models') ? Response.json({ data: [model] }) : Response.json(answer));
 }
-const source = (fetcher: typeof fetch, access = grant) => new Darus({ directory, fetcher, now: () => now, loadGrant: async () => access });
+const source = (fetcher: typeof fetch, access = grant) => new DeclarativeApi('darus', { adapter: () => darusAdapter, directory, fetcher, now: () => now, loadGrant: async () => access });
 beforeEach(async () => { vi.spyOn(Date, 'now').mockReturnValue(now); directory = await mkdtemp(join(tmpdir(), 'darus-test-')); });
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); });
 
@@ -75,7 +80,7 @@ it('retains the exact daily refill time and limited state when routing checks av
   await recordDataSharingConsent(directory, ['darus']);
   await writePrivateProviderGrant('darus', grant, directory);
   const fetcher = transport({ ...status(), used: 10000000, remaining: 0 });
-  vi.stubGlobal('fetch', fetcher);
+  mockDeclarativeFetch(fetcher);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'darus' });
   try {
     await expect(sources.complete({ ...request(), model: 'grunt' }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: 72000 });
@@ -155,7 +160,7 @@ it('cancels a pending response body and never returns partial output', async () 
 it('routes auto requests through the exact configured native source', async () => {
   await recordDataSharingConsent(directory, ['darus']);
   await writePrivateProviderGrant('darus', grant, directory);
-  vi.stubGlobal('fetch', transport());
+  mockDeclarativeFetch(transport());
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'darus' });
   const app = createLocalApp(sources, { cwd: directory });
   try {

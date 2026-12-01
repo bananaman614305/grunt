@@ -3,16 +3,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { PromotionalApi, PROMOTIONAL_PROVIDERS, readPromotionalStream } from './promotional-api.js';
-import type { PromotionalProvider } from './promotional-api.js';
+import { MAX_REASONING_ONLY_MS, readPromotionalStream } from './promotional-api.js';
+import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
+import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { configure } from './main.js';
 import { createLocalApp } from './api.js';
 import { withDiagnosticContext } from './diagnostics.js';
 import type { DiagnosticEvent, DiagnosticsStore } from './diagnostics.js';
-import { Sources, SourceError, endingOf } from './source.js';
+import { Sources, SourceError, canReplay, endingOf } from './source.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
-import { setupPromotionalApi } from './promotional-setup.js';
+
+const openference = migratedAdapter('openference');
+const fikra = { ...migratedAdapter('fikra'), status: 'active' as const };
+const PROMOTIONAL_PROVIDERS = {
+  fikra: { host: new URL(fikra.declarative.baseUrl).hostname, model: fikra.model, expires: '2026-11-25T00:00:00Z' },
+  openference: { host: new URL(openference.declarative.baseUrl).hostname, model: openference.model, expires: '2027-01-01T00:00:00Z' }
+};
+type PromotionalProvider = keyof typeof PROMOTIONAL_PROVIDERS;
 
 const now = Date.parse('2026-11-20T03:00:00Z');
 let directory: string;
@@ -41,13 +49,14 @@ function transport(id: PromotionalProvider, catalog = offer(id), status = gate()
   });
 }
 function source(id: PromotionalProvider, fetcher: typeof fetch, clock = () => now, access = grant(id)) {
-  return new PromotionalApi(id, { directory, fetcher, now: clock, loadGrant: async () => access });
+  const options = { directory, fetcher, now: clock, loadGrant: async () => access };
+  return new DeclarativeApi(id, { ...options, adapter: () => id === 'openference' ? openference : fikra });
 }
 beforeEach(async () => { vi.spyOn(Date, 'now').mockReturnValue(now); directory = await mkdtemp(join(tmpdir(), 'promotional-api-')); });
 it('reports a locally expired Fikra promotion before connecting to Squire', async () => {
   vi.mocked(Date.now).mockReturnValue(Date.parse(PROMOTIONAL_PROVIDERS.fikra.expires));
   const connect = vi.fn();
-  await expect(setupPromotionalApi('fikra', {
+  await expect(setupDeclarativeApi(fikra, {
     directory, squire: { credentials: { list: vi.fn(), grant: vi.fn() } }, notify: vi.fn(), connect, background: false
   })).rejects.toMatchObject({ reason: 'free promotion expired' });
   expect(connect).not.toHaveBeenCalled();
@@ -66,7 +75,7 @@ it.each(['fikra', 'openference'] as const)('%s sends nothing without provider-sp
 it.each(['fikra', 'openference'] as const)('%s pins free alias, records usage, and never calls paid quote APIs', async id => {
   await recordDataSharingConsent(directory, [id]);
   const fetcher = transport(id);
-  await expect(source(id, fetcher).complete(request(id), AbortSignal.timeout(2000))).resolves.toEqual({ text: 'Hello', inputTokens: 200123, outputTokens: 2 });
+  await expect(source(id, fetcher).complete(request(id), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Hello', inputTokens: 200123, outputTokens: 2 });
   const body = JSON.parse(String(fetcher.mock.calls.at(-1)![1]?.body));
   expect(body).not.toHaveProperty('max_tokens');
   expect(body.model).toBe(PROMOTIONAL_PROVIDERS[id].model);
@@ -237,12 +246,13 @@ it('routes Fikra native tools through the Grunt HTTP interface with a mixed sour
   await recordDataSharingConsent(directory, ['fikra']);
   await writePrivateProviderGrant('fikra', grant('fikra'), directory);
   const normal = transport('fikra');
-  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url, init) => {
+  const configuredFetch = vi.fn<typeof fetch>(async (url, init) => {
     if (String(url).endsWith('/status.json')) return Response.json({ ...gate(), checked_at: new Date(now).toISOString(), expires_at: gate().expires_at });
     if (!String(url).endsWith('/chat/completions')) return normal(url, init);
     return Response.json({ model: PROMOTIONAL_PROVIDERS.fikra.model, choices: [{ message: { content: null,
       tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'ready', arguments: '{}' } }] } }] });
-  }));
+  });
+  mockDeclarativeFetch(configuredFetch);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'codex,fikra' }, () => preExpiryRegistry);
   try {
     const response = await createLocalApp(sources, { cwd: directory }).request('http://127.0.0.1:8788/v1/chat/completions', {
@@ -279,7 +289,7 @@ it('Openference streams native tools through Grunt HTTP and automatic selection'
     return streamResponse(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0,
       delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'ready', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] }]));
   });
-  vi.stubGlobal('fetch', fetcher);
+  mockDeclarativeFetch(fetcher);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'openference' });
   const app = createLocalApp(sources, { cwd: directory });
   try {
@@ -301,14 +311,16 @@ it('falls back from an Openference upstream rejection to free Fikra automaticall
   for (const id of ['fikra', 'openference'] as const) await writePrivateProviderGrant(id, grant(id), directory);
   vi.spyOn(Math, 'random').mockReturnValue(0);
   const sent: string[] = [];
-  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url, init) => {
+  const configuredFetch = vi.fn<typeof fetch>(async (url, init) => {
     const id = String(url).includes('openference') ? 'openference' : 'fikra';
     if (String(url).endsWith('/status.json')) return Response.json(gate());
     if (String(url).endsWith('/models')) return Response.json({ data: [offer(id)] });
     const body = JSON.parse(String(init?.body)); sent.push(body.model);
     return id === 'openference' ? Response.json({ error: { code: 'invalid_request_error' } }, { status: 422 })
       : Response.json({ model: PROMOTIONAL_PROVIDERS.fikra.model, choices: [{ message: { content: 'Hello' } }] });
-  }));
+  });
+  vi.stubGlobal('fetch', configuredFetch);
+  mockDeclarativeFetch(configuredFetch);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'openference,fikra' }, () => preExpiryRegistry);
   try {
     // Routing may use the first ready source without waiting for slower metadata.
@@ -397,4 +409,107 @@ it('records a content-free ending for a streamed reply and still refuses an unkn
   expect(endingOf(stopped)).toEqual({ finish: 'stop', providerFinish: 'stop', toolCalls: false, reasoningTokens: 2 });
   expect(stopped).toEqual({ text: 'Hello', inputTokens: 3, outputTokens: 4 });
   await expect(readPromotionalStream(stream('PRIVATE_REASON'), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).rejects.toBeDefined();
+});
+
+it('aborts a reasoning-only stream after MAX_REASONING_ONLY_MS with a replay-safe deadline timeout and fails over', async () => {
+  expect(MAX_REASONING_ONLY_MS).toBe(60000);
+  await recordDataSharingConsent(directory, ['openference']);
+  let tick: ReturnType<typeof setInterval> | undefined;
+  const cancel = vi.fn(() => clearInterval(tick));
+  const normal = transport('openference');
+  const fetcher = vi.fn<typeof fetch>((url, init) => String(url).endsWith('/chat/completions')
+    ? Promise.resolve(new Response(new ReadableStream({ start(controller) {
+      let step = 0;
+      tick = setInterval(() => {
+        step++;
+        const delta = step % 3 === 0 ? { reasoning_content: `step ${step}`, content: '\n' } : { reasoning_content: `step ${step}` };
+        controller.enqueue(new TextEncoder().encode(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model,
+          choices: [{ index: 0, delta, finish_reason: null }] }], false)));
+      }, 15);
+    }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } })) : normal(url, init));
+  const primary = new DeclarativeApi('openference', { directory, fetcher, now: () => now, loadGrant: async () => grant('openference'), adapter: () => openference, maxReasoningOnlyMs: 80 });
+  const failed = vi.fn();
+  const observedPrimary = Object.assign(primary, { failed });
+  const fallback = { id: 'fikra', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
+  // Idle timeout (250ms) is much larger than reasoning-only cap (80ms) so continuous reasoning only stops because of the reasoning cap.
+  const sources = new Sources([observedPrimary, fallback], undefined, new Set(), 250);
+  try {
+    await expect(sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'fallback' });
+    expect(fallback.complete).toHaveBeenCalledOnce();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(failed).toHaveBeenCalledOnce();
+    const error = failed.mock.calls[0]![0] as SourceError;
+    expect(error).toBeInstanceOf(SourceError);
+    expect(error).toMatchObject({ code: 'timeout', diagnostics: { failureReason: 'deadline' } });
+    expect(canReplay(error)).toBe(true);
+  } finally { clearInterval(tick); await sources.close(); }
+});
+
+it('aborts a stalled stream that emitted only a single reasoning chunk when the reasoning-only timer fires', async () => {
+  const cancel = vi.fn(), failure = vi.fn(), cleanup = vi.fn();
+  const response = new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(new TextEncoder().encode(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model,
+      choices: [{ index: 0, delta: { reasoning: 'Initial thought' }, finish_reason: null }] }], false)));
+  }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } });
+  const error = await readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
+    failure, cleanup, maxReasoningOnlyMs: 60
+  }).catch(err => err);
+  expect(error).toBeInstanceOf(SourceError);
+  expect(error).toMatchObject({ code: 'timeout', diagnostics: { failureReason: 'deadline' } });
+  expect(canReplay(error as SourceError)).toBe(true);
+  expect(failure).toHaveBeenCalledWith('deadline');
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(cleanup).not.toHaveBeenCalled();
+});
+
+it.each(['content', 'tool_calls'] as const)('allows reasoning that transitions to visible %s before maxReasoningOnlyMs to finish past the cap', async mode => {
+  const response = new Response(new ReadableStream({ async start(controller) {
+    const push = (chunks: unknown[], done = false) => controller.enqueue(new TextEncoder().encode(sse(chunks, done)));
+    push([{ model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { reasoning_content: 'Planning...' }, finish_reason: null }] }]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    if (mode === 'content') {
+      push([{ choices: [{ index: 0, delta: { content: 'Answer ' }, finish_reason: null }] }]);
+      await new Promise(resolve => setTimeout(resolve, 90));
+      push([{ choices: [{ index: 0, delta: { content: 'complete.' }, finish_reason: 'stop' }] }], true);
+    } else {
+      push([{ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'ready', arguments: '{' } }] }, finish_reason: null }] }]);
+      await new Promise(resolve => setTimeout(resolve, 90));
+      push([{ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '}' } }] }, finish_reason: 'tool_calls' }] }], true);
+    }
+    controller.close();
+  } }), { headers: { 'Content-Type': 'text/event-stream' } });
+  const reply = await readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
+    failure: vi.fn(), cleanup: vi.fn(), maxReasoningOnlyMs: 70
+  });
+  if (mode === 'content') expect(reply).toMatchObject({ text: 'Answer complete.' });
+  else expect(reply).toMatchObject({ calls: [{ id: 'call_1', function: { name: 'ready', arguments: '{}' } }] });
+});
+
+it('keeps the reasoning-only deadline armed after an index-only or empty tool fragment', async () => {
+  let tick: ReturnType<typeof setInterval> | undefined;
+  const cancel = vi.fn(() => clearInterval(tick));
+  const failure = vi.fn(), cleanup = vi.fn();
+  const response = new Response(new ReadableStream({ start(controller) {
+    const push = (chunks: unknown[]) => controller.enqueue(new TextEncoder().encode(sse(chunks, false)));
+    push([
+      { model: PROMOTIONAL_PROVIDERS.openference.model, choices: [{ index: 0, delta: { tool_calls: [{ index: 0 }] }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, type: 'function', function: { name: '', arguments: '   ' } }] }, finish_reason: null }] }
+    ]);
+    let step = 0;
+    tick = setInterval(() => {
+      step++;
+      push([{ choices: [{ index: 0, delta: { reasoning_content: `still thinking ${step}` }, finish_reason: null }] }]);
+    }, 15);
+  }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } });
+  try {
+    const error = await readPromotionalStream(response, PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000), {
+      failure, cleanup, maxReasoningOnlyMs: 75
+    }).catch(err => err);
+    expect(error).toBeInstanceOf(SourceError);
+    expect(error).toMatchObject({ code: 'timeout', diagnostics: { failureReason: 'deadline' } });
+    expect(canReplay(error as SourceError)).toBe(true);
+    expect(failure).toHaveBeenCalledWith('deadline');
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(cleanup).not.toHaveBeenCalled();
+  } finally { clearInterval(tick); }
 });

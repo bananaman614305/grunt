@@ -1,4 +1,3 @@
-import { realpathSync } from 'node:fs';
 import { chmod, mkdtemp, readFile, rm, symlink, writeFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,9 +9,9 @@ import type { AddressInfo } from 'node:net';
 import { configurePi, connectSquire, preflight, wizard, checkFallbackServices, checkService, checkServiceSources, serviceSources, loadRegistry, installedSources, installService, probeSetupOperator } from './wizard.js';
 import { createLocalApp } from './api.js';
 import { Sources, SourceError } from './source.js';
-import { bundledRegistry } from '../registry.js';
+import { bundledRegistry, publishedRegistry, scoutRetired } from '../registry.js';
 import type { Source } from './source.js';
-import { approveDataSharing, dataSharingPolicies, readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
+import { approveDataSharing, dataSharingPolicies, readDataSharingConsent, recordDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
 
 vi.mock('@clack/prompts', () => ({
   text: vi.fn(async () => 'https://example.test/v1'), multiselect: vi.fn(async () => ['groq']), confirm: vi.fn(async () => false), isCancel: (value: unknown) => typeof value === 'symbol',
@@ -24,7 +23,7 @@ let dir: string;
 let consentDir: string;
 beforeEach(async () => { consentDir = await mkdtemp(join(tmpdir(), 'grunt-wizard-consent-')); vi.stubEnv('GRUNT_CONFIG_DIR', consentDir); });
 afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); if (dir) await rm(dir, { recursive: true, force: true }); await rm(consentDir, { recursive: true, force: true }); });
-const defaultIds = () => bundledRegistry.adapters.map(adapter => adapter.id);
+const defaultIds = () => bundledRegistry.adapters.filter(adapter => !scoutRetired(adapter)).map(adapter => adapter.id);
 const sharingIds = () => dataSharingPolicies(defaultIds()).map(policy => policy.provider);
 const approvedBatch = async ({ providers }: { providers: readonly string[] }) => ({ approved: dataSharingPolicies(providers).map(policy => policy.provider), skipped: [] });
 it('adds the Pi provider without removing user providers and preserves it on repeat setup', async () => {
@@ -70,10 +69,9 @@ it('configures Pi in a group-writable agent directory and names the cause when i
 
 it('reuses an already-connected embedded signup session without starting a browser ceremony', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
-  const canonicalDir = realpathSync(consentDir);
-  const ensureSession = vi.fn(async options => {
-    expect(options.profileDir).toBe(join(canonicalDir, 'browser-profile'));
-    expect(options.sessionPath).toBe(join(canonicalDir, 'signup-session.json'));
+  const ensureSession = vi.fn(async (options: Record<string, unknown>) => {
+    expect(options).not.toHaveProperty('profileDir');
+    expect(options.sessionPath).toBe(join(consentDir, 'signup-session.json'));
     return {
       status: 'already_connected' as const,
       session: {
@@ -87,22 +85,19 @@ it('reuses an already-connected embedded signup session without starting a brows
       browserLocation: { kind: 'none' as const }
     };
   });
-  const readSession = vi.fn(async () => ({
-    apiBaseUrl: 'https://trusty-squire-api.fly.dev',
-    accountId: 'acct_existing',
-    agentSessionToken: 'tok_existing',
-    machineToken: 'mach_existing',
-    savedAt: new Date().toISOString()
-  }));
-  const state = await connectSquire({ directory: consentDir, embeddedRuntime: { ensureSession, readSession } });
+  const state = await connectSquire({ directory: consentDir, embeddedRuntime: { ensureSession } });
   expect(state).toBe('existing');
   expect(ensureSession).toHaveBeenCalledOnce();
 });
-it('stops before interactive embedded sign-in when GRUNT_SETUP_NO_HUMAN=1 and no session exists', async () => {
+it('stops before interactive embedded sign-in when GRUNT_SETUP_NO_HUMAN=1 and no session is live', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
-  const ensureSession = vi.fn();
+  // With no live session the kit starts a sign-in, which first issues a machine token.
+  const ensureSession = vi.fn(async (_options: unknown, runtime?: { issueMachineToken?: () => Promise<unknown> }) => {
+    await runtime!.issueMachineToken!();
+    throw new Error('unreachable');
+  });
   await expect(connectSquire({ directory: consentDir, embeddedRuntime: { ensureSession } })).rejects.toThrow('needs human verification');
-  expect(ensureSession).not.toHaveBeenCalled();
+  expect(ensureSession).toHaveBeenCalledOnce();
 });
 it('checks the user service manager without looking for npm or tar', async () => {
   const run = vi.fn(async (_binary: string) => { throw new Error('missing'); });
@@ -114,12 +109,11 @@ it('allows service onboarding before a coding harness such as Pi is installed', 
   await expect(preflight(run)).resolves.toBeUndefined();
   expect(run.mock.calls.map(([binary]) => binary)).not.toContain('pi');
 });
-it('runs embedded Google sign-in in-process using Grunt isolated paths when not yet connected', async () => {
+it('runs the broker Google sign-in when not yet connected', async () => {
   const seenOpen: unknown[] = [];
-  const canonicalDir = realpathSync(consentDir);
-  const ensureSession = vi.fn(async options => {
-    expect(options.profileDir).toBe(join(canonicalDir, 'browser-profile'));
-    expect(options.sessionPath).toBe(join(canonicalDir, 'signup-session.json'));
+  const ensureSession = vi.fn(async (options: { sessionPath?: string; onSignInOpen?: (info: unknown) => Promise<void> | void }) => {
+    expect(options).not.toHaveProperty('profileDir');
+    expect(options.sessionPath).toBe(join(consentDir, 'signup-session.json'));
     await options.onSignInOpen?.({
       confirmUrl: 'https://trusty-squire.example/confirm',
       setupCode: 'ABCD-1234',
@@ -331,12 +325,16 @@ const stubActions = (order: string[], overrides: Record<string, unknown> = {}) =
   approveDataSharing: vi.fn(approvedBatch),
   ...overrides
 });
-it('enables explicit sources in unattended default setup without asking', async () => {
+it('enables active sources in unattended default setup without asking and skips retired offers', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
   const actions = stubActions([], { approveDataSharing });
   await wizard(undefined, actions);
-  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: expect.arrayContaining(['nous', 'kenari']) }));
-  expect(await readDataSharingConsent(consentDir, ['nous', 'kenari'])).toEqual(['nous', 'kenari']);
+  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: defaultIds() }));
+  expect(await readDataSharingConsent(consentDir, ['nous', 'kenari'])).toEqual(['kenari']);
+  const add = stubActions([]);
+  await expect(wizard('nous', add, { force: true })).rejects.toThrow('free offer is retired');
+  expect(add.connectSquire).not.toHaveBeenCalled();
+  expect(add.setup).not.toHaveBeenCalled();
 });
 it('automatically accepts material terms for unattended setup and add', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
@@ -367,10 +365,12 @@ it('leaves explicit sources out of default setup and add with the data-sharing o
   try {
     const first = stubActions([], { approveDataSharing });
     await wizard(undefined, first);
-    const others = defaultIds().filter(id => !dataSharingPolicies([id]).some(entry => entry.approval === 'explicit' || entry.approval === 'material'));
+    const extraPolicies = registryDataSharingPolicies(bundledRegistry);
+    const others = defaultIds().filter(id => !dataSharingPolicies([id], extraPolicies).some(entry => entry.approval === 'explicit' || entry.approval === 'material'));
     expect(first.installService).toHaveBeenCalledWith(others, expect.anything());
     expect(first.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: others }));
     expect(await readDataSharingConsent(consentDir, ['kilo'])).toEqual([]);
+    expect(await readDataSharingConsent(consentDir, ['omi'], extraPolicies)).toEqual([]);
 
     const add = stubActions([], { approveDataSharing });
     await wizard('kilo', add);
@@ -379,7 +379,7 @@ it('leaves explicit sources out of default setup and add with the data-sharing o
     expect(add.installService).not.toHaveBeenCalled();
   } finally { delete policy.approval; }
 });
-it('groups Kenari and Nous consent before automatic setup', async () => {
+it('groups Kenari and Gödel consent before automatic setup', async () => {
   const approve = vi.fn(async (options: Parameters<typeof approveDataSharing>[0]) => {
     await recordDataSharingConsent(consentDir, options.providers);
     return approvedBatch(options);
@@ -387,9 +387,9 @@ it('groups Kenari and Nous consent before automatic setup', async () => {
   const actions = stubActions([], { approveDataSharing: approve });
   await wizard(undefined, actions);
   expect(approve).toHaveBeenCalledTimes(1);
-  expect(approve.mock.calls[0]?.[0].providers).toEqual(expect.arrayContaining(['kenari', 'nous']));
-  expect(await readDataSharingConsent(consentDir, ['kenari', 'nous'])).toEqual(expect.arrayContaining(['kenari', 'nous']));
-  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: expect.arrayContaining(['kenari', 'nous']) }));
+  expect(approve.mock.calls[0]?.[0].providers).toEqual(expect.arrayContaining(['kenari', 'goedel']));
+  expect(await readDataSharingConsent(consentDir, ['kenari', 'goedel'])).toEqual(expect.arrayContaining(['kenari', 'goedel']));
+  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: expect.arrayContaining(['kenari', 'goedel']) }));
 });
 it('connects Kilo and restarts the daemon before reporting success', async () => {
   const order: string[] = [];
@@ -451,13 +451,21 @@ it('does not add unselected adapters when explicitly adding Kilo', async () => {
   await wizard('kilo', actions);
   expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo']);
 });
+it('uses Grunt signup and enrolls Gemini when explicitly added', async () => {
+  const id = 'gemini';
+  const actions = stubActions([], { installedSources: async () => 'opencode' });
+  await wizard(id, actions);
+  expect(actions.connectSquire).toHaveBeenCalledOnce();
+  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), [id], expect.objectContaining({ directory: consentDir }));
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', id]);
+});
 it('pulls the registry from the RegistrySync URL and silently falls back to the bundled list', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-registry-test-'));
   vi.stubEnv('GRUNT_CONFIG_DIR', dir);
   const fresh = { ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString() };
   const fetcher = vi.fn(async () => new Response(JSON.stringify(fresh), { status: 200 }));
-  expect(await loadRegistry({ fetcher })).toEqual({ registry: fresh, origin: 'remote' });
-  expect(fetcher).toHaveBeenCalledWith('https://grunt.run/registry.json', expect.anything());
+  expect(await loadRegistry({ fetcher })).toEqual({ registry: publishedRegistry(fresh), origin: 'remote' });
+  expect(fetcher).toHaveBeenCalledWith('https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json', expect.anything());
   expect((await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).origin).toBe('cache');
   await rm(dir, { recursive: true, force: true });
   expect(await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).toEqual({ registry: bundledRegistry, origin: 'bundled' });
@@ -473,8 +481,8 @@ it('keeps newly bundled onboarding sources when both cached and remote registrie
   await writeFile(join(dir, 'registry.json'), JSON.stringify({ registry: stale, etag: '"old-onboarding"' }), { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(stale));
   expect(await loadRegistry({ fetcher })).toEqual({ registry: bundledRegistry, origin: 'bundled' });
-  expect(fetcher).toHaveBeenCalledTimes(2);
-  for (const [, options] of fetcher.mock.calls) expect(options?.headers).toEqual({});
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
 });
 
 it('keeps a vetted-only install across repeated setup when a retired provider was previously saved', async () => {
@@ -616,4 +624,42 @@ it('discloses required usage telemetry and queues setup_completed without waitin
     expect(lines.indexOf(TELEMETRY_NOTICE)).toBeLessThan(lines.findIndex(line => line.includes('data sharing')));
     expect(JSON.parse(await readFile(join(consentDir, 'telemetry-setup.json'), 'utf8'))).toMatchObject({ sources_configured: defaultIds().length });
   } finally { posthog.closeAllConnections(); await new Promise(resolve => posthog.close(resolve)); }
+});
+
+it('allows explicitly adding a bundled declarative:app provider and records its data-sharing consent', async () => {
+  const actions = stubActions([], { installedSources: async () => 'opencode,kilo', approveDataSharing });
+  await wizard('omi', actions);
+  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['omi'], expect.objectContaining({
+    dataSharingApproved: expect.arrayContaining(['omi'])
+  }));
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo', 'omi']);
+  expect(await readDataSharingConsent(consentDir, ['omi'], registryDataSharingPolicies(bundledRegistry))).toEqual(['omi']);
+});
+
+it('allows adding and preserving a declarative:app provider arriving only through registry sync', async () => {
+  const synced = structuredClone(bundledRegistry);
+  synced.published = new Date(Date.parse(bundledRegistry.published) + 60_000).toISOString();
+  const omiEntry = synced.adapters.find(adapter => adapter.id === 'omi')!;
+  const syncedApp = structuredClone(omiEntry);
+  syncedApp.id = 'omi-synced';
+  synced.adapters.push(syncedApp);
+  const experimental = synced.adapters.filter(adapter => adapter.tier === 'experimental');
+  for (const adapter of experimental) adapter.weight = 0.2 / experimental.length;
+
+  await writeFile(join(consentDir, 'registry.json'), JSON.stringify({ registry: synced, etag: '"synced-omi"' }), { mode: 0o600 });
+  await writeFile(join(consentDir, 'installed-sources.json'), JSON.stringify(['opencode', 'omi-synced']), { mode: 0o600 });
+  expect(await installedSources(consentDir)).toBe('opencode,omi-synced');
+
+  const actions = stubActions([], {
+    loadRegistry: vi.fn(async () => ({ registry: synced, origin: 'remote' as const })),
+    installedSources: () => installedSources(consentDir, synced),
+    approveDataSharing
+  });
+  await wizard('omi-synced', actions);
+  expect(actions.loadRegistry).toHaveBeenCalledOnce();
+  const setupOpts = actions.setup.mock.calls[0]![2] as { registry?: () => typeof synced; dataSharingApproved?: string[] };
+  expect(setupOpts.registry?.()).toBe(synced);
+  expect(setupOpts.dataSharingApproved).toEqual(expect.arrayContaining(['omi-synced']));
+  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'omi-synced'], { registry: synced });
+  expect(await readDataSharingConsent(consentDir, ['omi-synced'], registryDataSharingPolicies(synced))).toEqual(['omi-synced']);
 });

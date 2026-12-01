@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { bundledRegistry, localOptInAdapters } from '../registry.js';
+import { bundledRegistry, localOptInAdapters, publishedRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { configure } from './main.js';
 import { recordDataSharingConsent, requiresDataSharing } from './data-sharing.js';
@@ -36,10 +36,10 @@ const tools = [{ type: 'function' as const, function: { name: 'operate_drive', p
 const ask = (content: string, withTools = false): ModelRequest => ({ model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: withTools ? tools : [], stream: false });
 const source = (id: string, fail?: () => SourceError): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true),
   complete: vi.fn(async () => { if (fail) throw fail(); return { text: `${id} done` }; }) });
-function pool(fail: () => SourceError) {
+function pool(fail: () => SourceError, options: { sessionIdleTtlMs?: number } = {}) {
   let now = Date.parse('2026-11-20T00:00:00Z');
   const a = source('opencode', fail), b = source('kilo');
-  const sources = new Sources([a, b], { registry: () => registry, random: () => 0, now: () => now });
+  const sources = new Sources([a, b], { registry: () => registry, random: () => 0, now: () => now, ...options });
   return { a, b, sources, advance: (ms: number) => { now += ms; } };
 }
 // Each failure lands after the previous bench (<= 2 h) and within the 6 h window.
@@ -90,7 +90,9 @@ it('never retires a route for quota, which is availability rather than failure',
 });
 
 it('hands the driver\'s task to the next tool-capable route when its bound route is retired', async () => {
-  const routes = pool(() => new SourceError('upstream', 'Synthetic outage'));
+  // failRepeatedly advances the synthetic clock across multi-hour cooldowns to retire opencode;
+  // keep the task's binding alive across that simulated retirement window.
+  const routes = pool(() => new SourceError('upstream', 'Synthetic outage'), { sessionIdleTtlMs: 24 * 60 * 60 * 1000 });
   vi.mocked(routes.a.complete).mockResolvedValueOnce({ text: 'opencode drives' });
   const turn = ask('Set up the free zro provider', true);
   await expect(routes.sources.complete(turn, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode drives' });
@@ -107,6 +109,17 @@ it('does not route a scout-retired (expiring or inactive) adapter', async () => 
   const sources = new Sources([a, b], { registry: () => listed, random: () => 0 });
   await expect(sources.complete(ask('hello'), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'kilo done' });
   expect(a.complete).not.toHaveBeenCalled();
+});
+
+it('refuses an explicit model whose ended offer was removed from the feed', async () => {
+  const listed = publishedRegistry(bundledRegistry);
+  const fallback = source('kilo');
+  const sources = new Sources([fallback], { registry: () => listed });
+  try {
+    await expect(sources.complete({ ...ask('hello'), model: 'nous' }, AbortSignal.timeout(1000)))
+      .rejects.toThrow('free offer is retired');
+    expect(fallback.complete).not.toHaveBeenCalled();
+  } finally { await sources.close(); }
 });
 
 function pass(ids: string[], opened: number, succeeds: (id: string) => boolean) {
@@ -256,14 +269,14 @@ it('reaches every candidate across capped passes with persistent failures', asyn
 
 it.each(['earlier signup', 'driver discovery', 'expiry'] as const)('rechecks recommendation after %s before opening the next route', async change => {
   let now = Date.parse('2026-11-20T23:59:59Z');
-  const listed: Registry = { ...bundledRegistry, adapters: ['zro', 'runcrate'].map(id => ({
+  const listed: Registry = { ...bundledRegistry, adapters: ['runcrate', 'zro'].map(id => ({
     ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, fit: 'great', status: 'active', expires: '2026-11-20'
   })) };
-  const dir = await consented(['zro', 'runcrate']);
+  const dir = await consented(['runcrate', 'zro']);
   const recommended = () => recommendedAdapters(listed, now).map(adapter => adapter.id);
   let drivers = 0;
   const setup = vi.fn(async (options: { adapters?: string[] }) => {
-    if (options.adapters![0] === 'zro') {
+    if (options.adapters![0] === 'runcrate') {
       if (change === 'earlier signup') listed.adapters[1]!.status = 'inactive';
       if (change === 'expiry') now += 2000;
     }
@@ -280,15 +293,17 @@ it.each(['earlier signup', 'driver discovery', 'expiry'] as const)('rechecks rec
     recovery.trigger();
     await vi.waitFor(() => expect(setup).toHaveBeenCalledOnce(), { timeout: PASS_DEADLINE_MS });
     await vi.waitFor(async () => expect(await readSetupSession(dir)).toBeUndefined(), { timeout: PASS_DEADLINE_MS });
-    expect(setup.mock.calls.map(([options]) => options.adapters)).toEqual([['zro']]);
+    expect(setup.mock.calls.map(([options]) => options.adapters)).toEqual([['runcrate']]);
   } finally { await recovery.close(); }
 });
 
 it.each(['freepi', 'goedel'] as const)('excludes %s from private signup traffic while allowing reviewed public requests', async id => {
   const { FreePi } = await import('./freepi.js');
-  const { Goedel } = await import('./goedel.js');
+  const { DeclarativeApi } = await import('./declarative-api.js');
+  const { migratedAdapter } = await import('./fixtures/declarative-transport.js');
   const dir = await directory();
-  const route = id === 'freepi' ? new FreePi({ directory: dir }) : new Goedel({ directory: dir });
+  const route = id === 'freepi' ? new FreePi({ directory: dir })
+    : new DeclarativeApi('goedel', { directory: dir, adapter: () => migratedAdapter('goedel') });
   const sources = new Sources([route], { registry: () => bundledRegistry });
   const request = ask('Complete a provider signup', true);
   try {
@@ -423,7 +438,7 @@ it.each(['boot', 'hot-add', 'explicit', 'receipt'] as const)('distinguishes %s e
 });
 
 it('preserves the stable share for tool requests when a stable text route is unavailable to them', async () => {
-  const adapters = [['opencode', 0.6], ['kilo', 0.2], ['runcrate', 0.2]] as const;
+  const adapters = [['opencode', 0.6], ['kilo', 0.2], ['livekit', 0.2]] as const;
   const registry = { ...bundledRegistry, adapters: adapters.map(([id, weight]) => ({
     ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight
   })) };
@@ -432,5 +447,5 @@ it('preserves the stable share for tool requests when a stable text route is una
   const sources = new Sources(pool, { registry: () => registry, random: () => draw });
   await expect(sources.complete(ask('inside stable', true), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'kilo done' });
   draw = 0.81;
-  await expect(sources.complete(ask('outside stable', true), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'runcrate done' });
+  await expect(sources.complete(ask('outside stable', true), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'livekit done' });
 });

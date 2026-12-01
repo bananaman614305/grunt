@@ -2,19 +2,11 @@ import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readDataSharingConsent } from './data-sharing.js';
 import { Ifm, IFM_HOST, IFM_SERVICE } from './ifm.js';
-import { firstWorkingGrant, resolveSquireGrant, writePrivateProviderGrant } from './provider-grant.js';
-import type { BrowserSquire, SetupSquire } from './setup.js';
+import { firstWorkingGrant, listSquireApiKeyCredentials, resolveSquireGrant, writePrivateProviderGrant } from './provider-grant.js';
+import type { SquireSetupClient } from './setup-squire.js';
 
 export const IFM_STORE = { service: IFM_SERVICE, label: 'Grunt Free', api_hosts: [IFM_HOST], auth_shape: 'bearer' } as const;
-type Squire = SetupSquire & Partial<Pick<BrowserSquire, 'call'>>;
-interface SummaryCredential {
-  reference: string;
-  service?: string;
-  label?: string;
-  field_names?: string[];
-  allowed_hosts?: string[];
-  auth_strategy?: string;
-}
+type Squire = SquireSetupClient;
 
 /**
  * Connects an IFM key the person already holds. Unlike the other sources, this setup never signs up: IFM's
@@ -38,15 +30,13 @@ export async function setupIfm({ directory, squire, notify, connect, signal, bac
   }
   await connect?.();
   signal?.throwIfAborted();
-  if (!squire.call) throw new Error('IFM requires service-scoped vault lookup');
-  const result = await squire.call('list_credentials', { service: id, fields: 'summary' });
-  if (!Array.isArray(result.credentials)) throw new Error('IFM vault lookup did not complete');
-  const matches = (result.credentials as SummaryCredential[]).filter(item => item
-    && item.service === id && item.label === IFM_STORE.label
-    && item.reference?.startsWith('vault://')
-    && item.allowed_hosts?.length === 1 && item.allowed_hosts[0] === IFM_HOST
-    && (item.auth_strategy === undefined || item.auth_strategy === 'api_key')
-    && item.field_names?.length === 1 && /^(value|api_?key|token|key)$/i.test(item.field_names[0]!));
+  const matches = await listSquireApiKeyCredentials(squire, {
+    service: id,
+    label: IFM_STORE.label,
+    host: IFM_HOST,
+    exactHost: true,
+    displayName: 'IFM'
+  });
   if (!matches.length) throw new Error('IFM needs a key you created yourself, stored in Trusty Squire as service ifm, label Grunt Free, host api.ifm.ai');
   signal?.throwIfAborted();
   const grant = await firstWorkingGrant(

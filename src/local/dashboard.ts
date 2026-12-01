@@ -1,21 +1,20 @@
-import { installedConfigRoot } from './service-migration.js';
-import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { gruntEnv } from '../brand.js';
-import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
+import { providerQuotaPolicy } from './quota-policy.js';
 import { Chalk } from 'chalk';
 import { stripVTControlCharacters } from 'node:util';
-import { constants } from 'node:fs';
-
-import { join } from 'node:path';
-import type { PoolSnapshot, PoolState, PoolStateInfo, SourceSnapshot } from './source-status.js';
-import { providerFailureCauses } from './provider-error.js';
-import type { ProviderFailureCause } from './provider-error.js';
-import type { MaintenanceEntry } from './maintenance.js';
+import type { PoolSnapshot, PoolState, SourceSnapshot } from './source-status.js';
 import type { Harness } from './harnesses.js';
+import {
+  fetchStatus,
+  installedPort,
+  isSnapshotStale,
+  parsePort,
+  providerDisplayName,
+  sanitizeTerminalText as safe
+} from './daemon-client.js';
 
-const errorCodes = new Set(['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled']);
-const states = new Set(['unknown', 'available', 'ready', 'answering', 'connecting', 'verifying', 'limited', 'error', 'disabled', 'unavailable', 'approval']);
-const poolStates = new Set<PoolState>(['idle', 'working', 'switching', 'transient_error', 'provider_exhausted', 'globally_exhausted']);
+export { fetchStatus, installedPort, parseStatus } from './daemon-client.js';
+
 const poolStateLabels: Record<PoolState, string> = {
   idle: 'idle',
   working: 'working',
@@ -29,23 +28,6 @@ const labels: Record<string, string> = {
   connecting: '~ Connecting', verifying: '~ Verifying', limited: '! Limited', error: '× Error',
   disabled: '- Disabled', unavailable: '- Unavailable', approval: '! Approval'
 };
-const names: Record<string, string> = { opencode: 'OpenCode', kilo: 'Kilo', zro: 'Zro', tokenharbor: 'TokenHarbor', runcrate: 'Runcrate', 'mistral-vibe': 'Mistral Vibe', livekit: 'LiveKit', pollinations: 'Pollinations', beatapi: 'BeatAPI', perch: 'Perch', freebuff: 'Freebuff', apinex: 'APInex' };
-// Runtime status is local, but never let provider metadata control the terminal.
-function safe(value: string) {
-  // Strip OSC/DCS strings completely, including terminal-title and hyperlink controls.
-  let ordinary = '';
-  for (let i = 0; i < value.length; i++) {
-    if (value.charCodeAt(i) === 27 && [']', 'P', '^', '_'].includes(value[i + 1] ?? '')) {
-      i += 2;
-      while (i < value.length && value.charCodeAt(i) !== 7 && !(value.charCodeAt(i) === 27 && value[i + 1] === '\\')) i++;
-      if (value.charCodeAt(i) === 27) i++;
-    } else ordinary += value[i];
-  }
-  return [...stripVTControlCharacters(ordinary)].filter(c => {
-    const cp = c.codePointAt(0)!;
-    return cp >= 32 && !(cp >= 127 && cp <= 159) && !(cp >= 0x202a && cp <= 0x202e) && !(cp >= 0x2066 && cp <= 0x2069);
-  }).join('');
-}
 function cellWidth(c: string) {
   const cp = c.codePointAt(0)!;
   if (/\p{Mark}/u.test(c) || cp === 0x200d || cp === 0xfe0f) return 0;
@@ -75,7 +57,7 @@ export interface DashboardRenderOptions {
 export function renderDashboard(snapshot: PoolSnapshot, options: DashboardRenderOptions = {}) {
   const columns = Math.max(20, Math.min(240, Math.floor(options.width ?? 80)));
   const now = options.now ?? Date.now(), chalk = new Chalk({ level: options.color ? 1 : 0 });
-  const offline = options.offline || now - snapshot.updatedAt > 15000 || snapshot.updatedAt > now + 60000;
+  const offline = options.offline || isSnapshotStale(snapshot, now);
   const approvals = new Set(snapshot.sources.filter(source => source.state === 'approval').map(source => source.id));
   const paint = (value: string, state: string) => {
     if (offline) return chalk.gray(value);
@@ -156,7 +138,7 @@ export function renderDashboard(snapshot: PoolSnapshot, options: DashboardRender
   if (!rows.length) add(chalk.gray(fit('No source observations yet.', columns)));
   rows.forEach((source, offset) => {
     const state = stateOf(source), selected = start + offset === selectedIndex;
-    const title = `${selected && options.interactive !== false ? '>' : ' '} ${names[source.id] ?? source.id}`;
+    const title = `${selected && options.interactive !== false ? '>' : ' '} ${providerDisplayName(source.id)}`;
     const label = (labels[state] ?? labels.unknown!) + (source.active > 1 && !offline ? ` (${source.active})` : '');
     const model = source.model ?? 'Not observed';
     const reply = source.lastReplyMs === undefined ? '—' : duration(source.lastReplyMs);
@@ -167,7 +149,7 @@ export function renderDashboard(snapshot: PoolSnapshot, options: DashboardRender
   if (disabled && !options.showDisabled) add(chalk.gray(fit(`${disabled} disabled source${disabled === 1 ? '' : 's'} hidden${options.interactive === false ? '' : ' · d to show'}`, columns)));
   if (options.details && visible[selectedIndex]) {
     const selected = visible[selectedIndex]!;
-    add(); add(chalk.bold(fit(names[selected.id] ?? selected.id, columns)));
+    add(); add(chalk.bold(fit(providerDisplayName(selected.id), columns)));
     add(fit(`Model: ${selected.model ?? 'Not observed'}`, columns));
     if (selected.detail && !offline) add(chalk.gray(fit(selected.detail, columns)));
     if (selected.failureCause && !offline) {
@@ -187,7 +169,7 @@ export function renderDashboard(snapshot: PoolSnapshot, options: DashboardRender
   add(); add(chalk.gray('─'.repeat(columns)));
   if (!offline && approvals.size) {
     const ids = [...approvals];
-    add(chalk.yellow(fit(`${approvals.size} action${approvals.size === 1 ? '' : 's'} needed · ${ids.map(id => names[id] ?? id).join(', ')}`, columns)));
+    add(chalk.yellow(fit(`${approvals.size} action${approvals.size === 1 ? '' : 's'} needed · ${ids.map(providerDisplayName).join(', ')}`, columns)));
     const target = ids.length === 1 ? ids[0]! : '<provider>';
     add(fit(`Run usegrunt setup or usegrunt add ${target} to resume.`, columns));
     add(chalk.gray(fit('Other ready sources keep working.', columns)));
@@ -195,147 +177,6 @@ export function renderDashboard(snapshot: PoolSnapshot, options: DashboardRender
   else add(chalk.gray(fit(offline ? 'Run usegrunt setup if the daemon is stopped.' : 'Available = configured; ready = verified reply.', columns)));
   add(chalk.gray(fit(options.interactive === false ? 'Live view: usegrunt status --watch' : mid ? '↑↓ select · enter details · a approvals · d disabled · q close view' : '↑↓ select · enter details · q close', columns)));
   return lines.join('\n');
-}
-
-function number(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value) && value >= 0; }
-const maintenanceCodes = new Set([...errorCodes, 'busy', 'foreground', 'consent']);
-function parseMaintenance(value: unknown): MaintenanceEntry {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid local maintenance status');
-  const entry = value as Record<string, unknown>;
-  if (!number(entry.nextCheckAt) || entry.nextCheckAt > 8640000000000000) throw new Error('Invalid local maintenance status');
-  const result: MaintenanceEntry = { nextCheckAt: entry.nextCheckAt };
-  for (const key of ['lastAttemptAt', 'lastCheckedAt'] as const) {
-    if (entry[key] !== undefined) {
-      if (!number(entry[key]) || entry[key] > 8640000000000000) throw new Error('Invalid local maintenance status');
-      result[key] = entry[key];
-    }
-  }
-  if (entry.outcome !== undefined) {
-    if (!['passed', 'failed', 'deferred'].includes(String(entry.outcome))) throw new Error('Invalid local maintenance status');
-    result.outcome = entry.outcome as NonNullable<MaintenanceEntry['outcome']>;
-  }
-  if (entry.evidence !== undefined) {
-    if (!['reply', 'metadata', 'local'].includes(String(entry.evidence))) throw new Error('Invalid local maintenance status');
-    result.evidence = entry.evidence as NonNullable<MaintenanceEntry['evidence']>;
-  }
-  if (entry.code !== undefined) {
-    if (typeof entry.code !== 'string' || !maintenanceCodes.has(entry.code)) throw new Error('Invalid local maintenance status');
-    result.code = entry.code as NonNullable<MaintenanceEntry['code']>;
-  }
-  return result;
-}
-export function parseStatus(value: unknown): PoolSnapshot {
-  if (!value || typeof value !== 'object') throw new Error('Invalid local status');
-  const item = value as Record<string, unknown>;
-  if (item.version !== 1 || !number(item.updatedAt) || !number(item.activeRequests) || !Array.isArray(item.sources) || item.sources.length > 256) throw new Error('Invalid local status');
-  const ids = new Set<string>();
-  const sources = item.sources.map((raw: unknown): SourceSnapshot => {
-    if (!raw || typeof raw !== 'object') throw new Error('Invalid local source status');
-    const source = raw as Record<string, unknown>;
-    if (typeof source.id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(source.id) || ids.has(source.id) || typeof source.state !== 'string' || !states.has(source.state) || !number(source.active)) throw new Error('Invalid local source status');
-    ids.add(source.id);
-    const result = { id: source.id, state: source.state, active: source.active } as SourceSnapshot;
-    const policy = providerQuotaPolicy(source.id);
-    if (policy) result.quotaPolicy = policy;
-    const refillAt = scheduledQuotaRefill(source.id, item.updatedAt as number);
-    if (refillAt !== undefined) result.scheduledQuotaRefillAt = refillAt;
-    const limits = source.id === 'antseed-vikey' ? sellerQuota(source.sellerQuota) : undefined;
-    if (limits) result.sellerQuota = limits;
-    const window = source.quotaWindow as { startedAt?: unknown; resetAt?: unknown } | null | undefined;
-    if (number(window?.startedAt) && number(window?.resetAt) && window.resetAt > window.startedAt
-      && window.resetAt - window.startedAt <= 31 * 86400000) result.quotaWindow = { startedAt: window.startedAt, resetAt: window.resetAt };
-    const observed = observedQuota(source.quotaObserved);
-    if (observed) result.quotaObserved = observed;
-    if (source.maintenance !== undefined) result.maintenance = parseMaintenance(source.maintenance);
-    if (source.modelKind !== undefined) {
-      if (source.modelKind !== 'registry') throw new Error('Invalid local source status');
-      result.modelKind = 'registry';
-    }
-    if (source.errorCode !== undefined) {
-      if (typeof source.errorCode !== 'string' || !errorCodes.has(source.errorCode)) throw new Error('Invalid local source status');
-      result.errorCode = source.errorCode as NonNullable<SourceSnapshot['errorCode']>;
-    }
-    if (source.failureCause !== undefined) {
-      if (typeof source.failureCause !== 'string' || !providerFailureCauses.has(source.failureCause as ProviderFailureCause)) throw new Error('Invalid local source status');
-      result.failureCause = source.failureCause as ProviderFailureCause;
-    }
-    if (source.httpStatus !== undefined) {
-      if (!number(source.httpStatus) || !Number.isInteger(source.httpStatus) || source.httpStatus < 100 || source.httpStatus > 599) throw new Error('Invalid local source status');
-      result.httpStatus = source.httpStatus;
-    }
-    if (source.routable !== undefined) {
-      if (typeof source.routable !== 'boolean') throw new Error('Invalid local source status');
-      result.routable = source.routable;
-    }
-    if (source.probeFresh !== undefined) {
-      if (typeof source.probeFresh !== 'boolean') throw new Error('Invalid local source status');
-      result.probeFresh = source.probeFresh;
-    }
-    if (source.checkedAgoSeconds !== undefined) {
-      if (!number(source.checkedAgoSeconds) || !Number.isInteger(source.checkedAgoSeconds)) throw new Error('Invalid local source status');
-      result.checkedAgoSeconds = source.checkedAgoSeconds;
-    }
-    for (const key of ['model', 'detail'] as const) {
-      if (source[key] !== undefined) { if (typeof source[key] !== 'string' || source[key].length > 512) throw new Error('Invalid local source status'); result[key] = safe(source[key]); }
-    }
-    for (const key of ['lastReplyMs', 'lastSuccessAt', 'retryAt'] as const) {
-      if (source[key] !== undefined) { if (!number(source[key]) || (key === 'lastSuccessAt' && source[key] > 8640000000000000)) throw new Error('Invalid local source status'); result[key] = source[key]; }
-    }
-    return result;
-  });
-  let poolState: PoolState | undefined;
-  if (item.poolState !== undefined) {
-    if (typeof item.poolState !== 'string' || !poolStates.has(item.poolState as PoolState)) throw new Error('Invalid local status');
-    poolState = item.poolState as PoolState;
-  }
-  let pool: PoolStateInfo | undefined;
-  if (item.pool !== undefined) {
-    if (!item.pool || typeof item.pool !== 'object' || Array.isArray(item.pool)) throw new Error('Invalid local status');
-    const rawPool = item.pool as Record<string, unknown>;
-    if (typeof rawPool.state !== 'string' || !poolStates.has(rawPool.state as PoolState)
-      || typeof rawPool.detail !== 'string' || rawPool.detail.length > 512
-      || !number(rawPool.exhaustedCount) || !number(rawPool.readyCount)
-      || !number(rawPool.unconfiguredCount) || !number(rawPool.errorCount)) throw new Error('Invalid local status');
-    pool = {
-      state: rawPool.state as PoolState,
-      detail: safe(rawPool.detail),
-      exhaustedCount: rawPool.exhaustedCount,
-      readyCount: rawPool.readyCount,
-      unconfiguredCount: rawPool.unconfiguredCount,
-      errorCount: rawPool.errorCount
-    };
-    if (rawPool.earliestResetAt !== undefined) {
-      if (!number(rawPool.earliestResetAt) || rawPool.earliestResetAt > 8640000000000000) throw new Error('Invalid local status');
-      pool.earliestResetAt = rawPool.earliestResetAt;
-    }
-    for (const key of ['switchingFrom', 'switchingTo'] as const) {
-      if (rawPool[key] !== undefined) {
-        if (typeof rawPool[key] !== 'string' || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(rawPool[key])) throw new Error('Invalid local status');
-        pool[key] = rawPool[key];
-      }
-    }
-  }
-  return { version: 1, updatedAt: item.updatedAt, ...(poolState ? { poolState } : {}), ...(pool ? { pool } : {}), activeRequests: item.activeRequests, sources };
-}
-export async function fetchStatus(options: { port: number; fetcher?: typeof fetch; signal?: AbortSignal; setupComplete?: boolean }): Promise<PoolSnapshot> {
-  if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) throw new Error('Invalid Grunt port');
-  const signal = AbortSignal.any([AbortSignal.timeout(3000), ...(options.signal ? [options.signal] : [])]);
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (options.setupComplete) headers['X-Grunt-Setup-Complete'] = '1';
-  const response = await (options.fetcher ?? fetch)(`http://127.0.0.1:${options.port}/v1/status`, { signal, redirect: 'error', headers });
-  if (!response.ok || !response.body) throw new Error('Local Grunt status unavailable');
-  const reader = response.body.getReader(), chunks: Uint8Array[] = [];
-  let length = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      length += value.length;
-      if (length > 131072) throw new Error('Local status response too large');
-      chunks.push(value);
-    }
-  } finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
-  return parseStatus(JSON.parse(Buffer.concat(chunks).toString('utf8')));
 }
 
 type DashboardOutput = Pick<NodeJS.WriteStream, 'write' | 'on' | 'off'> & { isTTY?: boolean; columns?: number; rows?: number };
@@ -430,23 +271,6 @@ export function startDashboard(options: DashboardOptions): DashboardHandle {
   return { done: stopped.then(() => poll), stop: async () => { close(); await poll; }, pause: () => { paused = true; leave(); }, resume: () => { paused = false; paint(); } };
 }
 
-export async function installedPort(env: NodeJS.ProcessEnv): Promise<number> {
-  const directory = installedConfigRoot(env);
-  let file;
-  try { file = await openPrivateFile(join(directory, 'installed-port.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 8788; throw new Error('Cannot read installed Grunt port; use --port explicitly'); }
-  try {
-    const stat = await file.stat();
-    if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.size > 32) throw new Error('Invalid installed Grunt port');
-    const raw = await file.readFile('utf8');
-    if (raw.length > 32) throw new Error('Invalid installed Grunt port');
-    const port: unknown = JSON.parse(raw);
-    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid installed Grunt port');
-    return port;
-  } catch { throw new Error('Invalid saved Grunt port; use --port explicitly or rerun setup'); }
-  finally { await file.close(); }
-}
-
 export interface StatusCommandOptions { env?: NodeJS.ProcessEnv; input?: DashboardInput; output?: DashboardOutput; fetcher?: typeof fetch; signal?: AbortSignal; interval?: number;
   // Harnesses to look for; a snapshot then ends with an opt-in launch line for each one that is installed and configured.
   harnesses?: readonly Harness[] }
@@ -461,8 +285,7 @@ export async function statusCommand(args: string[], options: StatusCommandOption
     else throw new Error('Usage: usegrunt status [--watch] [--json] [--port <1-65535>]');
   }
   portText ??= String(await installedPort(env));
-  if (!/^\d+$/.test(portText) || Number(portText) < 1 || Number(portText) > 65535) throw new Error('Invalid Grunt port; use --port <1-65535>');
-  const port = Number(portText);
+  const port = parsePort(portText);
   if (json && watch) throw new Error('Use --json for one snapshot or --watch for the terminal dashboard');
   if (watch && output.isTTY && input.isTTY && env.TERM !== 'dumb') {
     await startDashboard({ ...options, env, input, output, port, interactive: true }).done;

@@ -1,17 +1,19 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   SANDBOX_HOME,
+  SANDBOX_OPENERS,
   SANDBOX_PKG,
   SANDBOX_WORK,
   appSandboxPaths,
   appsCommand,
+  buildBwrapInvocation,
   buildMacOsSandboxProfile,
   cleanAppSandbox,
   collectHostRuntimeMounts,
@@ -21,10 +23,15 @@ import {
   listInstalledApps,
   prepareAppDirectories,
   pruneRetiredAppSandboxes,
+  resolveInstalledBinary,
   runSandboxedCommand,
   sandboxPathsFor,
-  validateTarGzArchive
+  seedAppHomeFiles,
+  validateTarGzArchive,
+  writeAppState
 } from './app-sandbox.js';
+import { DECLARATIVE_APP_INSTALL } from '../registry.js';
+import type { DeclarativeAppAdapter } from '../registry.js';
 
 const tempDirs: string[] = [];
 async function makeTemp(prefix: string): Promise<string> {
@@ -319,6 +326,186 @@ describe('app-sandbox', () => {
       ) as { version: string; which: string };
       expect(recorded.version).toBe(expectedNpmVersion);
       expect(recorded.which).toBe('/opt/grunt-rt/npm-bin/npm');
+    } finally {
+      await new Promise<void>(r => server.close(() => r()));
+    }
+  });
+
+  it('resolves sandbox-absolute /sandbox/pkg symlinks (uv tool layout) while rejecting escapes and loops', async () => {
+    const pkgDir = await makeTemp('grunt-resolve-bin-');
+    await mkdir(join(pkgDir, 'bin'), { recursive: true });
+    await mkdir(join(pkgDir, 'tools', 'demo', 'bin'), { recursive: true });
+    const target = join(pkgDir, 'tools', 'demo', 'bin', 'demo');
+    await writeFile(target, '#!/bin/sh\necho ok\n', { mode: 0o755 });
+
+    // Valid sandbox-absolute symlink (what `uv tool install` writes inside bwrap)
+    await symlink(join(SANDBOX_PKG, 'tools', 'demo', 'bin', 'demo'), join(pkgDir, 'bin', 'demo'));
+    expect(await resolveInstalledBinary(pkgDir, join('bin', 'demo'))).toBe(target);
+
+    // Sandbox-absolute traversal escape must be rejected
+    await symlink(`${SANDBOX_PKG}/../../etc/passwd`, join(pkgDir, 'bin', 'escape-rel'));
+    expect(await resolveInstalledBinary(pkgDir, join('bin', 'escape-rel'))).toBeUndefined();
+
+    // Direct host escape must be rejected
+    await symlink('/etc/passwd', join(pkgDir, 'bin', 'escape-abs'));
+    expect(await resolveInstalledBinary(pkgDir, join('bin', 'escape-abs'))).toBeUndefined();
+
+    // Symlink loop must be rejected
+    await symlink(join(SANDBOX_PKG, 'bin', 'loop-b'), join(pkgDir, 'bin', 'loop-a'));
+    await symlink(join(SANDBOX_PKG, 'bin', 'loop-a'), join(pkgDir, 'bin', 'loop-b'));
+    expect(await resolveInstalledBinary(pkgDir, join('bin', 'loop-a'))).toBeUndefined();
+
+    // Directory target must be rejected
+    expect(await resolveInstalledBinary(pkgDir, 'bin')).toBeUndefined();
+  });
+
+  it('delivers stdin as a regular-file FD inside bwrap so CLIs checking fstat(0).isFile() read it cleanly', async () => {
+    const backend = await detectSandboxBackend();
+    if (!backend || backend.kind !== 'bwrap') return;
+
+    const configDir = await makeTemp('grunt-stdin-fd-');
+    const paths = await prepareAppDirectories('stdin-app', configDir);
+    await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
+    const reqWork = await makeTemp('grunt-stdin-work-');
+    const { mounts } = await collectHostRuntimeMounts({});
+    const script = [
+      'const fs = require("node:fs");',
+      'const st = fs.fstatSync(0);',
+      'const body = st.isFile() || st.isFIFO() ? fs.readFileSync(0, "utf8") : "";',
+      'const workEntries = fs.readdirSync(process.cwd());',
+      'console.log(JSON.stringify({ isFile: st.isFile(), isSocket: st.isSocket(), body, workEntries }));'
+    ].join(' ');
+    const res = await runSandboxedCommand('node', ['-e', script], {
+      mode: 'run',
+      pkgDir: paths.pkg,
+      homeDir: paths.home,
+      workDir: reqWork,
+      extraRuntimeMounts: mounts
+    }, { signal: AbortSignal.timeout(15000), timeoutMs: 15000, stdin: 'hello via fd', backend });
+    expect(res.code).toBe(0);
+    expect(JSON.parse(res.stdout.trim())).toEqual({
+      isFile: true,
+      isSocket: false,
+      body: 'hello via fd',
+      workEntries: []
+    });
+  });
+
+  it('cleanAppSandbox removes read-only 0o500 cache directories created by sandboxed CLIs', async () => {
+    const configDir = await makeTemp('grunt-clean-ro-');
+    const paths = await prepareAppDirectories('ro-app', configDir);
+    const cacheDir = join(paths.home, '.cache', 'locked-dir');
+    await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+    await writeFile(join(cacheDir, 'plugin.json'), '{"locked":true}\n', { mode: 0o400 });
+    await chmod(cacheDir, 0o500);
+
+    expect(await cleanAppSandbox('ro-app', configDir)).toBe(true);
+    expect(existsSync(paths.root)).toBe(false);
+    expect(await listInstalledApps(configDir)).toEqual([]);
+  });
+
+  it('defaults BROWSER to the sandbox opener shim when openerDir is mounted', async () => {
+    const pkgDir = await makeTemp('grunt-browser-pkg-');
+    const workDir = await makeTemp('grunt-browser-work-');
+    const openerDir = await makeTemp('grunt-browser-open-');
+    const built = await buildBwrapInvocation('demo', ['login'], {
+      mode: 'auth',
+      pkgDir,
+      workDir,
+      openerDir
+    });
+    expect(built.env.BROWSER).toBe(join(SANDBOX_OPENERS, 'xdg-open'));
+
+    const overridden = await buildBwrapInvocation('demo', ['login'], {
+      mode: 'auth',
+      pkgDir,
+      workDir,
+      openerDir,
+      env: { BROWSER: '/custom/opener' }
+    });
+    expect(overridden.env.BROWSER).toBe('/custom/opener');
+  });
+
+  it('seeds missing sandbox home files with private permissions without overwriting or following symlinks', async () => {
+    const homeDir = await makeTemp('grunt-seed-home-');
+    await seedAppHomeFiles(homeDir, {
+      '.copilot/settings.json': '{"storeTokenPlaintext":true}\n'
+    });
+    expect(await readFile(join(homeDir, '.copilot', 'settings.json'), 'utf8')).toBe('{"storeTokenPlaintext":true}\n');
+
+    // Existing file must be preserved untouched.
+    await writeFile(join(homeDir, '.copilot', 'settings.json'), '{"storeTokenPlaintext":true,"custom":1}\n', { mode: 0o600 });
+    await seedAppHomeFiles(homeDir, {
+      '.copilot/settings.json': '{"overwritten":true}\n'
+    });
+    expect(await readFile(join(homeDir, '.copilot', 'settings.json'), 'utf8')).toBe('{"storeTokenPlaintext":true,"custom":1}\n');
+
+    // Traversal and symlink parent directories must be refused.
+    await expect(seedAppHomeFiles(homeDir, { '../escape.json': '{}' })).rejects.toThrow(/unsafe/i);
+    const outsideDir = await makeTemp('grunt-seed-outside-');
+    await symlink(outsideDir, join(homeDir, 'linked'));
+    await expect(seedAppHomeFiles(homeDir, { 'linked/file.json': '{}' })).rejects.toThrow(/unsafe/i);
+    expect(existsSync(join(outsideDir, 'file.json'))).toBe(false);
+  });
+
+  it('runs best-effort sandboxed logoutArgs before cleanAppSandbox deletes the sandbox', async () => {
+    const backend = await detectSandboxBackend();
+    if (!backend || backend.kind !== 'bwrap') return;
+
+    const configDir = await makeTemp('grunt-clean-logout-');
+    const paths = await prepareAppDirectories('logout-app', configDir);
+    await mkdir(paths.pkg, { recursive: true, mode: 0o700 });
+    let logoutCalled = false;
+    const server = createServer((req, res) => {
+      if (req.url === '/logout') {
+        logoutCalled = true;
+        res.writeHead(200);
+        res.end('ok');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>(resolveListen => server.listen(0, '127.0.0.1', () => resolveListen()));
+    try {
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const binPath = join(paths.pkg, 'logout-cli');
+      await writeFile(binPath, [
+        '#!/usr/bin/env node',
+        'const http = require("node:http");',
+        'if (process.argv[2] === "logout") {',
+        `  http.get("http://127.0.0.1:${port}/logout", () => process.exit(0)).on("error", () => process.exit(1));`,
+        '} else { process.exit(0); }'
+      ].join('\n') + '\n', { mode: 0o755 });
+      await writeAppState('logout-app', {
+        version: 1,
+        installerFingerprint: 'fp',
+        installedAt: new Date().toISOString(),
+        binaryRelPath: 'logout-cli'
+      }, configDir);
+
+      const adapter: DeclarativeAppAdapter = {
+        id: 'logout-app',
+        kind: 'agent',
+        tier: 'experimental',
+        weight: 0.01,
+        modalities: ['text'],
+        install: DECLARATIVE_APP_INSTALL,
+        declarativeApp: {
+          execution: 'delegated',
+          installer: { type: 'archive', urls: { 'linux-x64': 'https://releases.logout.example/a.tar.gz' }, bin: 'logout-cli' },
+          auth: { type: 'device-code', command: ['login'], allowedOrigins: ['https://logout.example'], codePattern: '([A-Z0-9]{4})', logoutArgs: ['logout'] },
+          transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+          disclosure: 'Test logout on clean.',
+          policyVersion: '2026-11-28',
+          policyUrl: 'https://logout.example/privacy'
+        }
+      };
+
+      expect(await cleanAppSandbox('logout-app', configDir, { adapter, backend })).toBe(true);
+      expect(logoutCalled).toBe(true);
+      expect(existsSync(paths.root)).toBe(false);
     } finally {
       await new Promise<void>(r => server.close(() => r()));
     }

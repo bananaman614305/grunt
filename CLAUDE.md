@@ -3,7 +3,7 @@
 One TypeScript Node CLI and local inference router. Read README.md and docs/reference.md for setup and behavior.
 
 - `src/local/main.ts`: CLI and local daemon entry point (`usegrunt`, `grunt-local`).
-- `registry/adapters.json` and `site/registry.json`: static adapter registry served on GitHub Pages (`grunt.run`). `site/registry.json` is the published form without ended offers (`tsx src/registry.ts registry/adapters.json --publish site/registry.json`).
+- `registry/adapters.json` is the canonical registry that current daemons fetch from GitHub. GitHub Pages supplies the compatibility feeds at `grunt.run`. The v4 feed uses `--publish` for 0.10.28, v3 uses `--publish-v3` for 0.10.26 and 0.10.27, and v2 uses `--publish-v2` for 0.10.24 and 0.10.25. The v1 feed uses `--publish-v1` for older daemons.
 
 Run `pnpm lint`, `pnpm test`, and `pnpm build`. Use Node 22 or later.
 

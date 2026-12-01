@@ -1,3 +1,4 @@
+import { DeclarativeApi } from './declarative-api.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { StickyRouter } from './routing.js';
@@ -7,7 +8,6 @@ import { Kilo } from './kilo.js';
 import { MistralVibe } from './mistral-vibe.js';
 import { Perch } from './perch.js';
 import { Pollinations } from './pollinations.js';
-import { Zro } from './zro.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 
 // A request with function tools draws from native tool-calling sources before JSON-bridged ones
@@ -43,12 +43,13 @@ it.each([0, 0.2, 0.5, 0.99])('draws a native source for a first request with too
 it('keeps relative native weights within each tool tier', async () => {
   const picks = async (random: number) => {
     const picked: string[] = [];
-    const router = pool(mixed(), async item => { picked.push(item.id); return answer(item); }, { random: () => random }, { 'mistral-vibe': 100, perch: 100, kilo: 1, livekit: 3, runcrate: 1 });
+    const items = [source('mistral-vibe', true), source('perch', true), source('kilo'), source('livekit'), source('beatapi')];
+    const router = pool(items, async item => { picked.push(item.id); return answer(item); }, { random: () => random }, { 'mistral-vibe': 100, perch: 100, kilo: 1, livekit: 3, beatapi: 1 });
     await router.complete(ask(`weights ${random}`), AbortSignal.timeout(2000));
     return picked[0];
   };
-  // Kilo gets the stable share. LiveKit and Runcrate split the experimental share three to one.
-  expect(await picks(0.1)).toBe('kilo'); expect(await picks(0.94)).toBe('livekit'); expect(await picks(0.96)).toBe('runcrate');
+  // Kilo gets the stable share. LiveKit and BeatAPI split the experimental share three to one.
+  expect(await picks(0.1)).toBe('kilo'); expect(await picks(0.94)).toBe('livekit'); expect(await picks(0.96)).toBe('beatapi');
 });
 
 it('still draws a bridged source for a text-only request, with the unchanged weighted draw', async () => {
@@ -173,7 +174,7 @@ it('spreads concurrent text-only tasks across all idle sources as before', async
 
 it('marks exactly the JSON-bridged adapters, and keeps the mark through a consent guard', async () => {
   const bridged = [new MistralVibe(), new Perch(), new Pollinations()];
-  const native = [new Kilo(), new Zro()];
+  const native = [new Kilo(), new DeclarativeApi('zro')];
   expect(bridged.map(item => item.jsonToolBridge)).toEqual([true, true, true]);
   expect(native.map(item => item.jsonToolBridge === true)).toEqual([false, false]);
   expect(new ConsentSource(bridged[0]!, '/nonexistent').jsonToolBridge).toBe(true);

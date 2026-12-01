@@ -1,10 +1,12 @@
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { DelegatingSource } from './delegating-source.js';
+import { writePrivateFileAtomic } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError } from './source.js';
-import type { ModelRequest, Source } from './source.js';
+import { SourceError } from './source-contract.js';
+import type { ModelRequest, Source } from './source-contract.js';
+import { observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
 
 // A provider that answers a saved key with HTTP 403, or says the account is
 // banned, has refused this account. Signing up again only makes more accounts
@@ -20,11 +22,15 @@ const markerPath = (directory: string, provider: string) => {
   return join(directory, DIRECTORY, `${provider}.json`);
 };
 
+export function isAccountRefusalText(message: string): boolean {
+  return /\bbanned\b|\bfree[ -]credit abuse\b|\baccount(?:[_ ](?:has been|was|is))?[_ ](?:suspended|revoked|deactivated|disabled)\b/i.test(message);
+}
+
 export function isAccountRefusal(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (error instanceof ProviderRefusedError) return true;
   if (error instanceof SourceError && error.diagnostics?.httpStatus === 403) return true;
-  return /\bbanned\b/i.test(error.message);
+  return isAccountRefusalText(error.message);
 }
 
 export class ProviderRefusedError extends SetupRefusal {
@@ -45,10 +51,11 @@ export async function bannedResponse(response: Response): Promise<boolean> {
     while (size < 8192) {
       const part = await reader.read();
       if (part.done) break;
-      size += part.value.byteLength; chunks.push(part.value);
+      chunks.push(part.value.subarray(0, 8192 - size));
+      size += part.value.byteLength;
     }
   } catch { return false; } finally { void reader.cancel().catch(() => {}); }
-  return /\bbanned\b/i.test(Buffer.concat(chunks).toString('utf8'));
+  return isAccountRefusalText(Buffer.concat(chunks).toString('utf8'));
 }
 
 export async function readProviderRefusal(directory: string, provider: string): Promise<ProviderRefusal | undefined> {
@@ -72,13 +79,7 @@ export async function recordProviderRefusal(directory: string, provider: string,
     ...(status !== undefined ? { http_status: status } : {}),
     refused_at: new Date().toISOString()
   };
-  const path = markerPath(directory, provider);
-  await mkdir(join(directory, DIRECTORY), { recursive: true, mode: 0o700 });
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporary, JSON.stringify(refusal), { mode: 0o600, flag: 'wx' });
-    await rename(temporary, path);
-  } finally { await rm(temporary, { force: true }); }
+  await writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(refusal));
   return new ProviderRefusedError(provider, refusal);
 }
 export async function clearProviderRefusal(directory: string, provider: string): Promise<boolean> {
@@ -94,16 +95,31 @@ export async function assertProviderNotRefused(directory: string, provider: stri
 // Switches a refused source off in the daemon until the refusal is cleared.
 export class RefusalSource extends DelegatingSource {
   constructor(source: Source, private directory: string) { super(source); }
-  private async refused() { return Boolean(await readProviderRefusal(this.directory, this.id)); }
-  async available(signal?: AbortSignal) { return !await this.refused() && await super.available(signal); }
-  async healthCheck(signal?: AbortSignal) {
-    if (await this.refused()) return false;
+  override accountRefused() { return existsSync(markerPath(this.directory, this.id)); }
+  private async run<T>(operation: () => Promise<T>): Promise<T> {
+    try { return await operation(); }
+    catch (error) {
+      if (isAccountRefusal(error)) await recordProviderRefusal(this.directory, this.id, error);
+      throw error;
+    }
+  }
+  private async check(operation: () => Promise<boolean>, signal?: AbortSignal): Promise<boolean> {
     signal?.throwIfAborted();
-    return await (this.source.healthCheck?.(signal) ?? super.available(signal));
+    if (this.accountRefused()) return false;
+    const { result, error } = await this.run(() => withAvailabilityFailureCapture(async slot => ({
+      result: await operation(), error: slot.error
+    })));
+    if (!result && isAccountRefusal(error)) await recordProviderRefusal(this.directory, this.id, error);
+    observeAvailabilityFailure(error);
+    return result;
+  }
+  override available(signal?: AbortSignal) { return this.check(() => super.available(signal), signal); }
+  healthCheck(signal?: AbortSignal) {
+    return this.check(() => this.source.healthCheck?.(signal) ?? super.available(signal), signal);
   }
   async complete(request: ModelRequest, signal: AbortSignal, output?: () => void, beforeNativeWork?: () => void) {
     signal.throwIfAborted();
-    if (await this.refused()) throw new SourceError('refused', `${this.id} refused this account; run usegrunt add ${this.id} --force to retry`);
-    return super.complete(request, signal, output, beforeNativeWork);
+    if (this.accountRefused()) throw new SourceError('refused', `${this.id} refused this account; run usegrunt add ${this.id} --force to retry`);
+    return this.run(() => super.complete(request, signal, output, beforeNativeWork));
   }
 }

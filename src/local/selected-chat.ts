@@ -1,19 +1,20 @@
-import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source.js';
-import type { Completion, ModelRequest, ToolCall } from './source.js';
+import { lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
+import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
 import { classifyHttpFailure } from './provider-error.js';
+import { observeServedModel } from './diagnostic-types.js';
+import { quotaRetryAfter } from './quota-timing.js';
 
 export const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const tokens = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 
 export async function selectedStatus(id: string, response: Response) {
   if (response.ok) return;
-  const raw = response.headers.get('Retry-After');
-  const retry = raw === null ? NaN : /^\d+$/.test(raw) ? Number(raw) : Math.ceil((Date.parse(raw) - Date.now()) / 1000);
+  const retry = quotaRetryAfter(response.headers.get('Retry-After'));
   await response.body?.cancel();
   throw classifyHttpFailure({
     source: id,
     status: response.status,
-    ...(Number.isFinite(retry) && retry > 0 ? { retryAfter: retry } : {}),
+    ...(retry !== undefined ? { retryAfter: retry } : {}),
     paymentAsRefusal: true
   });
 }
@@ -25,6 +26,7 @@ export function selectedReply(id: string, payload: unknown, request: ModelReques
   if (!exactModel(body.model) || message.refusal || (message.tool_calls != null && !Array.isArray(message.tool_calls))) {
     throw new SourceError('upstream', `${id} returned an unexpected model or completion`);
   }
+  observeServedModel(body.model);
   if (lengthLimited(choice.finish_reason)) return truncatedCompletion(message?.content, usage, choice.finish_reason);
   const functions = new Set(request.tools.map(tool => object(tool.function).name));
   const ids = new Set(request.messages.flatMap(message => message.tool_calls?.map(call => call.id) ?? []));

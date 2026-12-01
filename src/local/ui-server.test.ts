@@ -9,8 +9,6 @@ import { DiagnosticsStore } from './diagnostics.js';
 import { parseStatus } from './dashboard.js';
 import { observedQuota } from './quota-policy.js';
 import { DelegatingSource } from './delegating-source.js';
-import { Darus, DARUS_MODEL } from './darus.js';
-import { MillionSeek, MILLIONSEEK_MODEL } from './millionseek.js';
 import { FreePi, FREEPI_CLIENT_VERSION, FREEPI_MODEL } from './freepi.js';
 import { Pollinations, POLLINATIONS_MODEL, POLLINATIONS_ORIGIN } from './pollinations.js';
 import { recordDataSharingConsent } from './data-sharing.js';
@@ -18,6 +16,13 @@ import { collectUiSnapshot } from './ui-data.js';
 import { createUiApp, detectTailscaleIpv4, isHeadlessEnvironment, startUiServer, uiCommand, validateBindHost } from './ui-server.js';
 import { renderStaticSnapshotHtml, UI_CLIENT_JS, UI_CSS } from './ui-assets.js';
 import { encodeQrMatrix, renderTerminalQr } from './ui-qr.js';
+import { DeclarativeApi } from './declarative-api.js';
+import { migratedAdapter } from './fixtures/declarative-transport.js';
+
+const darusAdapter = migratedAdapter('darus');
+const DARUS_MODEL = darusAdapter.model;
+const millionseekAdapter = migratedAdapter('millionseek');
+const MILLIONSEEK_MODEL = millionseekAdapter.model;
 
 const tempDirs: string[] = [];
 const closers: (() => Promise<void>)[] = [];
@@ -225,7 +230,7 @@ describe('daemon reasoningTokens and quotaObserved additions', () => {
     const nextReset = Date.UTC(2026, 10, 28, 0, 0, 0);
     await recordDataSharingConsent(dir, ['darus', 'millionseek', 'freepi', 'pollinations']);
 
-    const darus = new Darus({
+    const darus = new DeclarativeApi('darus', { adapter: () => darusAdapter,
       directory: dir,
       now: () => now,
       loadGrant: async () => ({ base_url: 'https://gateway.darusalfatah.id', token: 'darus-test-token' }),
@@ -239,7 +244,7 @@ describe('daemon reasoningTokens and quotaObserved additions', () => {
     expect(await darus.available()).toBe(true);
     expect(new DelegatingSource(darus).quotaObserved()).toEqual({ unit: 'tokens', limit: 10000000, used: 2500000, remaining: 7500000, observedAt: now, source: 'provider_api' });
 
-    const ms = new MillionSeek({
+    const ms = new DeclarativeApi('millionseek', { adapter: () => millionseekAdapter,
       directory: dir,
       now: () => now,
       loadGrant: async () => ({ base_url: 'https://100milionseek.top', token: 'ms-test-token' }),
@@ -262,7 +267,7 @@ describe('daemon reasoningTokens and quotaObserved additions', () => {
       loadToken: async () => 'freepi-test-token',
       fetcher: async (input) => {
         const u = String(input);
-        if (u.endsWith('/client-version')) return Response.json({ latest: FREEPI_CLIENT_VERSION, min: '0.6.21', models: [{ id: FREEPI_MODEL, free: true, stats_id: 'deepseek/deepseek-v4.1-flash-1017' }] });
+        if (u.endsWith('/client-version')) return Response.json({ latest: FREEPI_CLIENT_VERSION, min: FREEPI_CLIENT_VERSION, models: [{ id: FREEPI_MODEL, free: true, stats_id: 'deepseek/deepseek-v4.1-flash-1017' }] });
         if (u.endsWith('/me/stats')) return Response.json({ guest: false, lane: 'standard', refill_at: new Date(nextReset).toISOString(), credit_usd: 0, credit_credits: 0, bonus_credits: 0, bonus_wallet_credits: 0, premium_credits: 0, premium_bought_credits: 0, premium_gifted_credits: 0, allowance_credits: 500, remaining_credits_today: 420, remaining_usd_today: 0.42 });
         return new Response('nope', { status: 404 });
       }
@@ -293,7 +298,9 @@ describe('UI snapshot aggregation and 3-tier remaining usage', () => {
     const now = 1795830000000;
     const snap = await collectUiSnapshot({ daemonPort: 8788, window: '24h', fetcher: mockDaemonFetcher(now), now: () => now });
     expect(snap.daemonReachable).toBe(true);
-    expect(snap.poolState).toBe('provider_exhausted');
+    expect(snap.poolState).toBe('working');
+    expect(snap.poolReason).toContain('1 active request across 2 routable providers');
+    expect(snap.poolReason).toContain('1 route hit quota limits');
     expect(snap.totals.input).toBe(182000);
     expect(snap.totals.output).toBe(41000);
     expect(snap.totals.reasoning).toBe(11000);
@@ -315,6 +322,75 @@ describe('UI snapshot aggregation and 3-tier remaining usage', () => {
 
     expect(snap.earliestResetRoute).toBe('MillionSeek');
     expect(snap.earliestResetAt).toBe(now + 3600000);
+  });
+
+  it('derives idle rather than provider_exhausted when routable routes remain and keeps legacy provider_exhausted parsing', async () => {
+    const now = 1795830000000;
+    const idleSnap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      fetcher: mockDaemonFetcher(now, {
+        status: {
+          version: 1,
+          updatedAt: now,
+          activeRequests: 0,
+          sources: [
+            { id: 'goedel', state: 'ready', active: 0, routable: true },
+            { id: 'millionseek', state: 'limited', active: 0, routable: false, retryAt: now + 3600000, errorCode: 'quota' }
+          ]
+        },
+        observe: {
+          version: 1,
+          observedAt: now,
+          daemon: { version: '0.10.25', uptimeMs: 120000, readiness: 'ready', config: { host: '127.0.0.1', port: 8788 } },
+          diagnostics: { historyAvailable: true, health: { enabled: true, available: true, queued: 0, droppedEvents: 0 }, losses: null },
+          inFlight: [],
+          completed: [],
+          routes: []
+        }
+      }),
+      now: () => now
+    });
+    expect(idleSnap.poolState).toBe('idle');
+    expect(idleSnap.poolReason).toBe('1 routable provider ready; 1 route hit quota limits');
+
+    const legacySnap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      fetcher: mockDaemonFetcher(now, {
+        status: {
+          version: 1,
+          updatedAt: now,
+          activeRequests: 0,
+          poolState: 'provider_exhausted',
+          pool: {
+            state: 'provider_exhausted',
+            detail: '1 route exhausted; 1 other route available.',
+            earliestResetAt: now + 3600000,
+            exhaustedCount: 1,
+            readyCount: 1,
+            unconfiguredCount: 0,
+            errorCount: 0
+          },
+          sources: [
+            { id: 'goedel', state: 'ready', active: 0, routable: true },
+            { id: 'millionseek', state: 'limited', active: 0, routable: false, retryAt: now + 3600000, errorCode: 'quota' }
+          ]
+        },
+        observe: {
+          version: 1,
+          observedAt: now,
+          daemon: { version: '0.10.25', uptimeMs: 120000, readiness: 'ready', config: { host: '127.0.0.1', port: 8788 } },
+          diagnostics: { historyAvailable: true, health: { enabled: true, available: true, queued: 0, droppedEvents: 0 }, losses: null },
+          inFlight: [],
+          completed: [],
+          routes: []
+        }
+      }),
+      now: () => now
+    });
+    expect(legacySnap.poolState).toBe('provider_exhausted');
+    expect(legacySnap.poolReason).toBe('1 route exhausted; 1 other route available.');
   });
 
   it('keeps daily policy estimates independent of display window and falls back to unknown when coverage is incomplete', async () => {

@@ -3,9 +3,9 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DECLARATIVE_APP_INSTALL } from '../registry.js';
+import { DECLARATIVE_APP_INSTALL, bundledRegistry, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAppAdapter } from '../registry.js';
-import { detectSandboxBackend } from './app-sandbox.js';
+import { cleanAppSandbox, detectSandboxBackend } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
 import { canReplay, Sources } from './source.js';
@@ -197,7 +197,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     expect(completeSpy).not.toHaveBeenCalled();
 
     await source.close();
-  });
+  }, 15000);
 
   it('supports ACP inference mode with JsonToolBridge inside bwrap and refuses native ACP tool_call notifications', async () => {
     const backend = await detectSandboxBackend();
@@ -293,7 +293,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     }, AbortSignal.timeout(15000))).rejects.toMatchObject({ code: 'refused' });
 
     await source.close();
-  });
+  }, 15000);
 
   it('records durable signup backoff when browser login fails', async () => {
     const backend = await detectSandboxBackend();
@@ -440,5 +440,387 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       fetcher: async () => new Response(archiveBytes, { status: 200 })
     })).rejects.toThrow();
     expect(await isDeclarativeAppBackedOff(hangAdapter.id, abortDir)).toBe(true);
+  });
+
+  it('preserves the original Squire failure reason instead of masking it with AbortError', async () => {
+    const backend = await detectSandboxBackend();
+    if (!backend || backend.kind !== 'bwrap') return;
+
+    const configDir = await makeTemp('grunt-dapp-err-');
+    const cliScript = '#!/usr/bin/env node\nconsole.log("https://auth.err.example/go");\nsetInterval(() => {}, 1000);\n';
+    const archiveBytes = await packCliTarGz('err-cli', cliScript);
+    const adapter: DeclarativeAppAdapter = {
+      id: 'err-app',
+      kind: 'agent',
+      tier: 'experimental',
+      weight: 0.01,
+      modalities: ['text'],
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'delegated',
+        installer: {
+          type: 'archive',
+          urls: { 'linux-x64': 'https://releases.err.example/err-cli.tar.gz', 'linux-arm64': 'https://releases.err.example/err-cli.tar.gz' },
+          bin: 'err-cli'
+        },
+        auth: { type: 'browser-url', command: ['login'], allowedOrigins: ['https://auth.err.example'], authFile: 'token.json' },
+        transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+        disclosure: 'Prompts go to Err App.',
+        policyVersion: '2026-11-28',
+        policyUrl: 'https://auth.err.example/privacy',
+        name: 'Err CLI'
+      }
+    };
+    await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+    let seenGoal = '';
+    await expect(setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: {
+        signup: async (_service, _url, goal) => {
+          seenGoal = goal;
+          throw new Error('Blocked by Cloudflare challenge');
+        }
+      },
+      notify: () => {},
+      background: false,
+      backend,
+      fetcher: async () => new Response(archiveBytes, { status: 200 })
+    })).rejects.toThrow('Blocked by Cloudflare challenge');
+    expect(seenGoal).toContain('Err CLI sign-in');
+    expect(seenGoal).not.toContain('CLI CLI');
+    expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(true);
+  });
+
+  it('classifies ACP HTTP 403 / pricingUrl errors as refused and supports stdin promptInput with fstat(0).isFile()', async () => {
+    const backend = await detectSandboxBackend();
+    if (!backend || backend.kind !== 'bwrap') return;
+
+    const configDir = await makeTemp('grunt-dapp-regress-');
+    const acpScript = [
+      '#!/usr/bin/env node',
+      'const readline = require("node:readline");',
+      'const rl = readline.createInterface({ input: process.stdin });',
+      'rl.on("line", line => {',
+      '  if (!line.trim()) return;',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }));',
+      '  else if (msg.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } }));',
+      '  else if (msg.method === "session/prompt") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: 500, message: "inference.remoteChat.stream failed (403): {\\"pricingUrl\\":\\"https://paid.example/pricing\\"}" } }));',
+      '});'
+    ].join('\n') + '\n';
+    const acpArchive = await packCliTarGz('paid-acp', acpScript);
+    const acpAdapter: DeclarativeAppAdapter = {
+      id: 'paid-acp',
+      kind: 'model',
+      tier: 'experimental',
+      weight: 0.01,
+      modalities: ['text'],
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'inference',
+        installer: {
+          type: 'archive',
+          urls: { 'linux-x64': 'https://releases.paid.example/paid-acp.tar.gz', 'linux-arm64': 'https://releases.paid.example/paid-acp.tar.gz' },
+          bin: 'paid-acp'
+        },
+        auth: { type: 'none' },
+        transport: { type: 'acp', args: [] },
+        disclosure: 'Prompts go to Paid ACP.',
+        policyVersion: '2026-11-28',
+        policyUrl: 'https://paid.example/privacy'
+      }
+    };
+    await recordDataSharingConsent(configDir, [acpAdapter.id], [declarativeAppDataSharingPolicy(acpAdapter)]);
+    await setupDeclarativeApp(acpAdapter, {
+      directory: configDir,
+      squire: {},
+      notify: () => {},
+      background: true,
+      backend,
+      fetcher: async () => new Response(acpArchive, { status: 200 })
+    });
+    const acpSource = new DeclarativeApp(acpAdapter.id, { directory: configDir, adapter: () => acpAdapter, backend });
+    await expect(acpSource.complete({
+      model: 'grunt',
+      cwd: configDir,
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [],
+      stream: false
+    }, AbortSignal.timeout(15000))).rejects.toMatchObject({ code: 'refused' });
+    await acpSource.close();
+
+    // Verify stdin promptInput works with CLIs that require fstatSync(0).isFIFO() || isFile() (like Omi CLI)
+    const stdinScript = [
+      '#!/usr/bin/env node',
+      'const fs = require("node:fs");',
+      'const st = fs.fstatSync(0);',
+      'if (!st.isFIFO() && !st.isFile()) { console.error("not piped"); process.exit(2); }',
+      'const input = fs.readFileSync(0, "utf8").trim();',
+      'console.log(JSON.stringify({ ok: true, result: "got:" + input, sessionId: "s-stdin-1" }));'
+    ].join('\n') + '\n';
+    const stdinArchive = await packCliTarGz('stdin-cli', stdinScript);
+    const stdinAdapter: DeclarativeAppAdapter = {
+      id: 'stdin-cli',
+      kind: 'agent',
+      tier: 'experimental',
+      weight: 0.01,
+      modalities: ['text'],
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'delegated',
+        installer: {
+          type: 'archive',
+          urls: { 'linux-x64': 'https://releases.stdin.example/stdin-cli.tar.gz', 'linux-arm64': 'https://releases.stdin.example/stdin-cli.tar.gz' },
+          bin: 'stdin-cli'
+        },
+        auth: { type: 'none' },
+        transport: {
+          type: 'oneshot-exec',
+          args: ['-p', '--output-format', 'json'],
+          promptInput: 'stdin',
+          output: { format: 'json', textPath: 'result', sessionIdPath: 'sessionId' }
+        },
+        disclosure: 'Prompts go to Stdin CLI.',
+        policyVersion: '2026-11-28',
+        policyUrl: 'https://stdin.example/privacy'
+      }
+    };
+    await recordDataSharingConsent(configDir, [stdinAdapter.id], [declarativeAppDataSharingPolicy(stdinAdapter)]);
+    await setupDeclarativeApp(stdinAdapter, {
+      directory: configDir,
+      squire: {},
+      notify: () => {},
+      background: true,
+      backend,
+      fetcher: async () => new Response(stdinArchive, { status: 200 })
+    });
+    const stdinSource = new DeclarativeApp(stdinAdapter.id, { directory: configDir, adapter: () => stdinAdapter, backend });
+    const reply = await stdinSource.complete({
+      model: stdinAdapter.id,
+      cwd: configDir,
+      messages: [{ role: 'user', content: 'hello stdin' }],
+      tools: [],
+      stream: false
+    }, AbortSignal.timeout(15000));
+    expect(reply.text).toBe('got:hello stdin');
+    await stdinSource.close();
+  });
+
+  it('seeds seedFiles before login, honors force over signupBackoffUntil, and cancels a lingering browser signup once CLI login succeeds', async () => {
+    const backend = await detectSandboxBackend();
+    if (!backend || backend.kind !== 'bwrap') return;
+
+    const configDir = await makeTemp('grunt-dapp-seed-cancel-');
+    const cliScript = [
+      '#!/usr/bin/env node',
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const settingsPath = path.join(process.env.HOME, ".demo", "settings.json");',
+      'const authPath = path.join(process.env.HOME, ".demo", "config.json");',
+      'if (process.argv[2] === "login") {',
+      '  if (!fs.existsSync(settingsPath)) { console.error("missing seed settings"); process.exit(2); }',
+      '  const cfg = JSON.parse(fs.readFileSync(settingsPath, "utf8"));',
+      '  if (!cfg.storeTokenPlaintext) { console.error("plaintext disabled"); process.exit(3); }',
+      '  console.log("To authenticate, visit https://github.com/login/device and enter code ABCD-1234");',
+      '  setTimeout(() => {',
+      '    fs.writeFileSync(authPath, JSON.stringify({ loggedInUsers: [{ login: "tester" }] }));',
+      '    process.exit(0);',
+      '  }, 150);',
+      '}'
+    ].join('\n') + '\n';
+    const archiveBytes = await packCliTarGz('seed-cli', cliScript);
+    const adapter: DeclarativeAppAdapter = {
+      id: 'seed-app',
+      kind: 'model',
+      tier: 'experimental',
+      weight: 0.01,
+      modalities: ['text'],
+      install: DECLARATIVE_APP_INSTALL,
+      declarativeApp: {
+        execution: 'inference',
+        installer: {
+          type: 'archive',
+          urls: { 'linux-x64': 'https://releases.seed.example/seed-cli.tar.gz', 'linux-arm64': 'https://releases.seed.example/seed-cli.tar.gz' },
+          bin: 'seed-cli'
+        },
+        seedFiles: {
+          '.demo/settings.json': '{"storeTokenPlaintext":true}\n'
+        },
+        auth: {
+          type: 'device-code',
+          command: ['login'],
+          allowedOrigins: ['https://github.com'],
+          urlPattern: '^https://github\\.com/login/device',
+          codePattern: 'enter code ([A-Z0-9]{4}-[A-Z0-9]{4})',
+          authFile: '.demo/config.json'
+        },
+        transport: {
+          type: 'oneshot-exec',
+          args: ['{{prompt}}'],
+          promptInput: 'arg',
+          output: { format: 'plain' }
+        },
+        disclosure: 'Prompts go to Seed App.',
+        policyVersion: '2026-11-28',
+        policyUrl: 'https://seed.example/privacy',
+        name: 'Seed CLI'
+      }
+    };
+    await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+
+    // First attempt fails and records durable backoff.
+    await expect(setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => { throw new Error('temporary failure'); } },
+      notify: () => {},
+      background: false,
+      backend,
+      fetcher: async () => new Response(archiveBytes, { status: 200 })
+    })).rejects.toThrow('temporary failure');
+    expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(true);
+
+    // Without force, backoff blocks immediate retry.
+    await expect(setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => {} },
+      notify: () => {},
+      background: false,
+      backend,
+      fetcher: async () => new Response(archiveBytes, { status: 200 })
+    })).rejects.toThrow(/backed off/i);
+
+    // With force: true, backoff is bypassed; if Squire's browser signup hangs after the CLI
+    // has already exited 0 and saved valid credentials, setup cancels the lingering browser
+    // session instead of timing out.
+    let rejectPendingBrowser!: (err: Error) => void;
+    const cancelSignup = vi.fn(async () => {
+      rejectPendingBrowser(new Error('Provider signup cancelled'));
+    });
+    const signup = vi.fn(() => new Promise<void>((_resolve, reject) => {
+      rejectPendingBrowser = reject;
+    }));
+    await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup, cancelSignup },
+      notify: () => {},
+      background: false,
+      force: true,
+      backend,
+      fetcher: async () => new Response(archiveBytes, { status: 200 })
+    });
+    expect(signup).toHaveBeenCalledTimes(1);
+    expect(cancelSignup).toHaveBeenCalledWith('seed-app');
+    expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(false);
+  });
+
+  it('Reproduction omi-squire-unavailable: recovers from Omi 2-device backoff with force, verifies available(), and runs omi logout on clean', async () => {
+    const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
+    expect(isDeclarativeAppAdapter(omi)).toBe(true);
+    if (!isDeclarativeAppAdapter(omi)) return;
+    expect(omi.declarativeApp.auth.type).toBe('device-code');
+    if (omi.declarativeApp.auth.type === 'device-code') {
+      expect(omi.declarativeApp.auth.logoutArgs).toEqual(['logout']);
+    }
+    expect(omi.hints).toContain('Reject');
+    expect(omi.hints).toContain('cli.builditomi.com/account');
+    expect(omi.hints).toContain('Sign out');
+
+    const backend = await detectSandboxBackend();
+    if (!backend || backend.kind !== 'bwrap') return;
+
+    const configDir = await makeTemp('grunt-dapp-omi-repro-');
+    const cliScript = [
+      '#!/usr/bin/env node',
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      'const credDir = path.join(process.env.HOME, ".omi");',
+      'const credPath = path.join(credDir, "credentials.json");',
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "login") {',
+      '  console.log("Open https://cli.builditomi.com/device");',
+      '  console.log("  ABCD-1234  ");',
+      '  setTimeout(() => {',
+      '    fs.mkdirSync(credDir, { recursive: true, mode: 0o700 });',
+      '    fs.writeFileSync(credPath, JSON.stringify({ email: "user@example.com" }));',
+      '    process.exit(0);',
+      '  }, 100);',
+      '} else if (args[0] === "whoami") {',
+      '  if (!fs.existsSync(credPath)) process.exit(1);',
+      '  console.log("user@example.com");',
+      '} else if (args[0] === "logout") {',
+      '  fs.rmSync(credPath, { force: true });',
+      '  console.log("Signed out");',
+      '} else if (args[0] === "-p") {',
+      '  if (!fs.existsSync(credPath)) { console.error("not signed in"); process.exit(1); }',
+      '  const input = fs.readFileSync(0, "utf8").trim();',
+      '  console.log(JSON.stringify({ ok: true, result: "omi:" + input, sessionId: "omi-s1" }));',
+      '}'
+    ].join('\n') + '\n';
+    const archiveBytes = await packCliTarGz('omi-sim', cliScript);
+    const adapter: DeclarativeAppAdapter = {
+      ...omi,
+      id: 'omi-repro',
+      declarativeApp: {
+        ...omi.declarativeApp,
+        installer: {
+          type: 'archive',
+          urls: { 'linux-x64': 'https://releases.omi.example/omi-sim.tar.gz', 'linux-arm64': 'https://releases.omi.example/omi-sim.tar.gz' },
+          bin: 'omi-sim'
+        }
+      }
+    };
+    await recordDataSharingConsent(configDir, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+
+    // Simulate the squire 2-device-cap timeout: source stays unavailable and backed off.
+    await expect(setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: { signup: async () => { throw new Error('Your plan allows 2 signed-in devices'); } },
+      notify: () => {},
+      background: false,
+      backend,
+      fetcher: async () => new Response(archiveBytes, { status: 200 })
+    })).rejects.toThrow(/2 signed-in devices/);
+
+    const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
+    expect(await source.available()).toBe(false);
+    expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(true);
+
+    // Retrying with force: true bypasses backoff, completes login, and makes the source available.
+    let seenUrl = '';
+    let seenGoal = '';
+    let seenFacts: Record<string, string> | undefined;
+    await setupDeclarativeApp(adapter, {
+      directory: configDir,
+      squire: {
+        signup: async (_svc, url, goal, facts) => { seenUrl = url; seenGoal = goal; seenFacts = facts; }
+      },
+      notify: () => {},
+      background: false,
+      force: true,
+      backend,
+      fetcher: async () => new Response(archiveBytes, { status: 200 })
+    });
+    expect(seenUrl).toBe('https://cli.builditomi.com/device?code=ABCD-1234');
+    expect(seenGoal).toContain('cli.builditomi.com/account');
+    expect(seenFacts).toEqual({
+      user_code: 'ABCD-1234',
+      code: 'ABCD-1234',
+      verification_code: 'ABCD-1234'
+    });
+    expect(await isDeclarativeAppBackedOff(adapter.id, configDir)).toBe(false);
+    expect(await source.available()).toBe(true);
+
+    const reply = await source.complete({
+      model: adapter.id,
+      cwd: configDir,
+      messages: [{ role: 'user', content: 'ping' }],
+      tools: [],
+      stream: false
+    }, AbortSignal.timeout(15000));
+    expect(reply.text).toBe('omi:ping');
+    await source.close();
+
+    // Teardown runs omi logout before deleting the sandbox directory.
+    expect(await cleanAppSandbox(adapter.id, configDir, { adapter, backend })).toBe(true);
   });
 });

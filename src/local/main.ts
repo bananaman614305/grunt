@@ -1,51 +1,20 @@
 #!/usr/bin/env node
 import { configRoot as configDir, gruntEnv } from '../brand.js';
-import { disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, localOptInAdapters } from '../registry.js';
+import { bundledRegistry, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, resolveRegistryMigrations } from '../registry.js';
+import type { Adapter } from '../registry.js';
 import { recommendedAdapters, scoutRetired } from './routing.js';
 import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { basename, join } from 'node:path';
+import { basename } from 'node:path';
 import { serve } from '@hono/node-server';
 import { createLocalApp } from './api.js';
-import { OBSERVATION_PATH } from './observe.js';
+import { OBSERVATION_PATH } from './daemon-client.js';
 import type { ObservationRuntime } from './observe.js';
-import { positive } from './numbers.js';
-import { SourceError, Sources } from './source.js';
-import { MillionSeek } from './millionseek.js';
-import { FreePi } from './freepi.js';
-import { Nvidia } from './nvidia.js';
-import { Zro } from './zro.js';
-import { TokenHarbor } from './tokenharbor.js';
-import { Runcrate } from './runcrate.js';
-import { MistralVibe } from './mistral-vibe.js';
-import { LiveKit } from './livekit.js';
-import { Pollinations } from './pollinations.js';
-import { BeatAPI } from './beatapi.js';
-import { AntseedVikey } from './antseed-vikey.js';
-import { Kilo } from './kilo.js';
-import { Perch } from './perch.js';
-import { Nous } from './nous.js';
-import { Kenari } from './kenari.js';
-import { PromotionalApi } from './promotional-api.js';
-import { DeclarativeApi } from './declarative-api.js';
-import { DeclarativeApp, isDeclarativeAppBackedOff } from './declarative-app.js';
-import { CrowLLM } from './crowllm.js';
-import { Ifm } from './ifm.js';
-import { Aperture } from './aperture.js';
-import { Darus } from './darus.js';
-import { Goedel } from './goedel.js';
-import { Numes, NUMES_DEEPSEEK_FLASH_MODEL } from './numes.js';
-import { FREE_API_PROVIDERS } from './free-api.js';
-import { RegistrySource } from './registry-source.js';
-import { ConsentSource } from './consent-source.js';
-import { RefusalSource } from './provider-refusal.js';
-import { DATA_SHARING_OPT_OUT, readDataSharingConsent, refreshDataSharingConsent, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
-import { Codex } from './codex.js';
-import { OpenCode, DEFAULT_OPENCODE_MODELS } from './opencode.js';
-import type { Source } from './source.js';
-import { toolCapable } from './source.js';
-import { bundledRegistry } from '../registry.js';
-import type { Adapter, Registry } from '../registry.js';
+import { SourceError, toolCapable } from './source-contract.js';
+import type { Source } from './source-contract.js';
+import { isDeclarativeAppBackedOff } from './declarative-app.js';
+import { readProviderRefusal } from './provider-refusal.js';
+import { DATA_SHARING_OPT_OUT, readDataSharingConsent, refreshDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
 import { RegistrySync } from './registry.js';
 import { PostHogTelemetry } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -54,100 +23,15 @@ import { MAX_OPEN_ROUTES, SourceRecovery, codingCapableRoute } from './recovery.
 import { readKiloRoute, readSetupSession } from './setup-session.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { installedRuntimeVersion } from './runtime-version.js';
-import { automaticPoolSelection } from './automatic-pool.js';
 import { createRuntimeRoutingHistory } from './runtime-routing.js';
+import { configure } from './source-factory.js';
+
+export { configure } from './source-factory.js';
 export const HOST = '127.0.0.1';
-export function configure(env = process.env, registry: () => Registry = () => bundledRegistry, anonymousKilo = () => false) {
-  const opencodeModels = () => {
-    const override = gruntEnv('OPENCODE_MODEL', env);
-    if (override) return [override];
-    const adapter = registry().adapters.find(a => a.id === 'opencode');
-    // Older published registries pinned the original default. Upgrade that
-    // default while retaining explicit environment and custom-model overrides.
-    return adapter?.models ?? (adapter?.model && adapter.model !== 'big-pickle' ? [adapter.model] : DEFAULT_OPENCODE_MODELS);
-  };
-  const codexModel = gruntEnv('CODEX_MODEL', env), opencodeURL = gruntEnv('OPENCODE_URL', env);
-  const numesModel = gruntEnv('NUMES_MODEL', env);
-  const deepSeekFlash = numesModel === NUMES_DEEPSEEK_FLASH_MODEL;
-  const registered: Source[] = [new Codex(codexModel ? { model: codexModel } : {}), new Kilo({ directory: configDir(env), anonymous: anonymousKilo }), new Nvidia({ directory: configDir(env) }), new Zro({ directory: configDir(env) }), new TokenHarbor({ directory: configDir(env) }), new Runcrate({ directory: configDir(env) }), new MistralVibe({ directory: configDir(env) }), new LiveKit({ directory: configDir(env) }), new Pollinations({ directory: configDir(env) }), new BeatAPI({ directory: configDir(env) }), new Perch({ directory: configDir(env) }), new Nous({ directory: configDir(env), env }), new Kenari({ directory: configDir(env) }), new Numes({ directory: configDir(env), deepSeekFlash }), new Goedel({ directory: configDir(env) }), new Darus({ directory: configDir(env) }), new Aperture({ directory: configDir(env) }), new CrowLLM({ directory: configDir(env) }), new MillionSeek({ directory: configDir(env) }), new Ifm({ directory: configDir(env) }), new FreePi({ directory: configDir(env) }), new PromotionalApi('fikra', { directory: configDir(env) }), new PromotionalApi('openference', { directory: configDir(env) }), new OpenCode({ models: opencodeModels, configFile: join(configDir(env), 'opencode-free.json'), ...(opencodeURL ? { url: opencodeURL } : {}) })];
-  const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);
-  const curated = registry().adapters.filter(adapter => isSupportedAdapter(adapter)).map(adapter => adapter.id);
-  const managed = gruntEnv('DAEMON', env) === '1';
-  const selection = declared ? automaticPoolSelection(configDir(env), [...new Set(declared)], curated, managed)
-    : { sources: curated, automatic: true, explicit: [] };
-  const configured = selection.sources;
-  const optedIn = (gruntEnv('OPT_IN_SOURCES', env)?.split(',') ?? []).map(id => id.trim())
-    .filter(id => localOptInAdapters.some(adapter => adapter.id === id) || id === 'reflection-beam');
-  const ids = [...new Set([...configured, ...optedIn])].filter(id => id && !disabledAdapters.has(id)
-    && (!managed || id === 'codex' || knownAdapters.has(id) || curated.includes(id)));
-  if (numesModel !== undefined && (!deepSeekFlash || ids.length !== 1 || ids[0] !== 'numes')) {
-    throw new Error('The Numes qualification model requires the exact Numes-only source');
-  }
-  const explicit = new Set([...(selection.explicit ?? declared ?? []), ...optedIn]);
-  const enabledOptIns = localOptInAdapters.filter(adapter => explicit.has(adapter.id));
-  const localOptIns = new Set(enabledOptIns.map(adapter => adapter.id));
-  const routingRegistry = () => {
-    const current = registry();
-    const adapters = current.adapters.filter(adapter => !localOptIns.has(adapter.id)).map(adapter => {
-      if (adapter.id !== 'numes') return adapter;
-      if (deepSeekFlash) return { ...adapter, model: NUMES_DEEPSEEK_FLASH_MODEL };
-      const numes = { ...adapter, models: [NUMES_DEEPSEEK_FLASH_MODEL, FREE_API_PROVIDERS.numes.model] };
-      delete numes.model;
-      return numes;
-    });
-    return { ...current, adapters: [...adapters, ...enabledOptIns.map(adapter => {
-      const published = current.adapters.find(item => item.id === adapter.id);
-      return { ...adapter,
-        ...(published?.fit !== undefined ? { fit: published.fit } : {}),
-        ...(published?.status !== undefined ? { status: published.status } : {}),
-        ...(published?.expires !== undefined ? { expires: published.expires } : {}) };
-    })] };
-  };
-  // A manual GRUNT_SOURCES list containing an unregistered source like Codex
-  // deliberately keeps its ordered chain: the person chose that order (docs/reference.md).
-  // A managed automatic pool must not lose weighted, sticky routing because one preserved
-  // source has no registry entry. Those sources stay
-  // selectable by model id and run only after every routed source fails.
-  const isDeclarative = (id: string, current: Registry = routingRegistry()) =>
-    isDeclarativeAdapter(current.adapters.find(adapter => adapter.id === id));
-  const isDeclarativeApp = (id: string, current: Registry = routingRegistry()) =>
-    isDeclarativeAppAdapter(current.adapters.find(adapter => adapter.id === id));
-  const unrouted = new Set(ids.filter(id => !knownAdapters.has(id) && !localOptIns.has(id) && !isDeclarative(id) && !isDeclarativeApp(id)));
-  const routing = !unrouted.size || selection.automatic
-    ? { registry: routingRegistry, localOptIns, ...(unrouted.size ? { unrouted } : {}) } : undefined;
-  if (routing && unrouted.size) {
-    console.error(`grunt routing: ${[...unrouted].join(', ')} ${unrouted.size === 1 ? 'is' : 'are'} not in the provider registry, so ${unrouted.size === 1 ? 'it is' : 'they are'} not weighted or sticky-routed; ${unrouted.size === 1 ? 'it runs' : 'they run'} only when named as a model or after every routed source fails.`);
-  }
-  const build = (id: string, current: Registry = routingRegistry()) => {
-    let source = registered.find(source => source.id === id);
-    if (!source && id === 'antseed-vikey') {
-      const port = gruntEnv('ANTSEED_VIKEY_PORT', env);
-      source = new AntseedVikey(port ? { port } : {});
-    }
-    if (!source && id === 'reflection-beam') source = new Kilo({ directory: configDir(env), reflectionBeam: true });
-    const declarative = isDeclarative(id, current);
-    const declarativeApp = isDeclarativeApp(id, current);
-    if (!source && declarative) source = new DeclarativeApi(id, { directory: configDir(env), registry: routingRegistry });
-    if (!source && declarativeApp) source = new DeclarativeApp(id, { directory: configDir(env), registry: routingRegistry });
-    if (source && !registered.includes(source)) registered.push(source);
-    if (!source) throw new Error(`Unknown grunt source: ${id}`);
-    const consent = requiresDataSharing(id) && !['tokenharbor', 'nous', 'goedel', 'crowllm', 'fikra', 'openference', 'darus', 'aperture-ai'].includes(id) ? new ConsentSource(source, configDir(env)) : source;
-    // A provider that refused this account stays off until `usegrunt add <id> --force` clears it.
-    const guarded = new RefusalSource(consent, configDir(env));
-    return !routing && (knownAdapters.has(id) || localOptIns.has(id) || declarative || declarativeApp) ? new RegistrySource(guarded, routingRegistry) : guarded;
-  };
-  const sources = new Sources(ids.map(id => build(id)), routing, disabledAdapters);
-  sources.setChainRegistry(routingRegistry, localOptIns);
-  // Hot-add (docs/router.md): an automatic pool routes a newly listed shipped
-  // or declarative adapter without a restart. A manual GRUNT_SOURCES list stays fixed.
-  const adopt = (current: Registry) => {
-    if (!selection.automatic) return;
-    for (const adapter of current.adapters) {
-      if (isSupportedAdapter(adapter)
-        && !sources.sources.some(source => source.id === adapter.id)) sources.add(build(adapter.id, current));
-    }
-  };
-  return Object.assign(sources, { adopt });
+function positive(value: string | undefined, fallback: number): number {
+  const number = value === undefined ? fallback : Number(value);
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error('Pool size and timeout must be positive integers');
+  return number;
 }
 export function start(env = process.env) {
   const startedAt = Date.now();
@@ -183,6 +67,7 @@ export function start(env = process.env) {
   let sessionRead: Promise<unknown> = Promise.resolve();
   const refreshSession = (passive = false) => {
     const result = sessionRead.then(async () => {
+      sources.refreshPool();
       const session = await readSetupSession(directory);
       setupReleased ||= foreground && !session?.owned.size;
       foreground = Boolean(session?.owned.size);
@@ -240,7 +125,9 @@ export function start(env = process.env) {
       const drivable = await Promise.all(sources.sources.filter(toolCapable).map(async source => await live(source) && sources.dispatchEligible(source.id, request)));
       // Loaded on demand: the daemon's model API never needs harness code.
       const { signupDriver } = await import('./harnesses.js');
-      return signupDriver(port, { routed: drivable.some(Boolean), openCode: (await readDataSharingConsent(directory, ['opencode'])).includes('opencode') });
+      const openCode = !isRegistryRetired(registry, 'opencode') && !await readProviderRefusal(directory, 'opencode')
+        && (await readDataSharingConsent(directory, ['opencode'])).includes('opencode');
+      return signupDriver(port, { routed: drivable.some(Boolean), openCode });
     },
     opening: id => { opening = id; reconcile(); },
     signedUp: (id, ok) => telemetry.signup(id, ok),
@@ -257,11 +144,12 @@ export function start(env = process.env) {
     changed: current => {
       // A newer publication that changes a retired route's entry gives it a fresh try.
       // A weight-only change does not; every write rescales its tier's weights.
+      const previousAdapters = resolveRegistryMigrations(registry).adapters;
       const same = (adapter: Adapter) => {
-        const previous = registry.adapters.find(item => item.id === adapter.id);
+        const previous = previousAdapters.find(item => item.id === adapter.id);
         return !!previous && isDeepStrictEqual({ ...previous, weight: 0 }, { ...adapter, weight: 0 });
       };
-      if (published !== undefined && Date.parse(current.published) > Date.parse(published)) sources.unretire(current.adapters.filter(adapter => !same(adapter)).map(adapter => adapter.id));
+      if (published !== undefined && Date.parse(current.published) > Date.parse(published)) sources.unretire(resolveRegistryMigrations(current).adapters.filter(adapter => !same(adapter)).map(adapter => adapter.id));
       published = current.published;
       registry = current;
       sources.adopt(current);
@@ -298,8 +186,10 @@ export function start(env = process.env) {
       await ready;
       // Status still shows setup progress without starting the next acquisition pass.
       if (request.method !== 'GET' || path !== '/v1/diagnostics/metrics') {
-        const passive = request.method === 'GET' && path === '/v1/status' && request.headers.get('X-Grunt-Setup-Complete') !== '1';
-        await refreshSession(passive);
+        const statusRequest = request.method === 'GET' && path === '/v1/status';
+        const setupComplete = statusRequest && request.headers.get('X-Grunt-Setup-Complete') === '1';
+        if (setupComplete) await sync.load();
+        await refreshSession(statusRequest && !setupComplete);
       }
     }
     return app.fetch(request);
@@ -316,7 +206,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       if (process.argv.length > 3) throw new Error('Usage: usegrunt update');
       const { updateRuntime } = await import('./update.js');
       const result = await updateRuntime({ notify: line => console.log(line) });
-      console.log(`grunt updated to ${result.version}; ${result.active ? `daemon ready on port ${result.port}` : 'service remains stopped'}`);
+      console.log(`${result.backup ? 'grunt updated to' : 'grunt already running'} ${result.version}; ${result.active ? `daemon ready on port ${result.port}` : 'service remains stopped'}`);
     } catch (error) { console.error(error instanceof Error ? error.message : 'Could not update grunt'); process.exitCode = 1; }
   } else if (process.argv[2] === 'status') {
     const { statusCommand } = await import('./dashboard.js');

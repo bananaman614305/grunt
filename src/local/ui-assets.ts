@@ -296,13 +296,6 @@ tbody tr.selected { background: var(--raised); box-shadow: inset 3px 0 0 var(--a
 .tier-lbl.estimate { color: var(--warning); }
 .tier-lbl.unknown { color: var(--secondary); }
 .meter-track { height: 6px; border-radius: 2px; background: var(--bg); border: 1px solid var(--divider); overflow: hidden; margin-top: 5px; }
-.meter-bar { height: 100%; }
-.meter-bar.verified-ok { background: var(--success); }
-.meter-bar.verified-low { background: var(--warning); }
-.meter-bar.verified-empty { background: var(--failure); }
-.meter-bar.estimate-striped {
-  background: repeating-linear-gradient(-45deg, var(--warning), var(--warning) 5px, rgba(242, 198, 109, 0.35) 5px, rgba(242, 198, 109, 0.35) 10px);
-}
 .detail-panel {
   width: 360px;
   flex-shrink: 0;

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { Sources, SourceError } from './source.js';
+import { NO_TOOL_SOURCE, Sources, SourceError } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
@@ -38,7 +38,7 @@ it('keeps the existing host and origin protections on cached status', async () =
   expect(source.available).not.toHaveBeenCalled();
 });
 
-it('names skipped routes and safe reasons in a streamed tool request’s 429 body', async () => {
+it('keeps a streamed tool request’s 429 message to its first sentence', async () => {
   const ids = ['beatapi', 'perch', 'mistral-vibe', 'reflection-beam', 'opencode'];
   const adapters = ids.map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!);
   const [beatapi, perch, vibe, reflection, opencode] = ids.map(id => ({ ...fake(id), supportsFunctionTools: id !== 'opencode' })) as [Source, Source, Source, Source, Source];
@@ -56,12 +56,23 @@ it('names skipped routes and safe reasons in a streamed tool request’s 429 bod
         tools: [{ type: 'function', function: { name: 'probe', parameters: { type: 'object', properties: {} } } }] }) });
     expect(response.status).toBe(429);
     const { error } = await response.json();
-    expect(error.message).toContain('beatapi (setup incomplete: Squire could not finish; check Squire and rerun usegrunt setup)');
-    expect(error.message).toContain('perch (startup isolation check failed; inspect startup config and rerun usegrunt setup)');
-    expect(error.message).toContain('mistral-vibe (route refused the request; check provider access or select another route)');
-    expect(error.message).toContain('reflection-beam (free quota or rate limit reached)');
-    expect(error.message).toContain('opencode (function tools unsupported)');
-    expect(error.message).not.toContain('private');
+    expect(error.message).toBe(NO_TOOL_SOURCE);
+  } finally { await sources.close(); }
+});
+
+it('probes a route again right after its background signup succeeds', async () => {
+  const source = fake('pollinations');
+  vi.mocked(source.available).mockResolvedValue(false);
+  const now = 1000;
+  const sources = new Sources([source], { registry: () => bundledRegistry, now: () => now });
+  try {
+    expect(await sources.available(source)).toBe(false);
+    vi.mocked(source.available).mockResolvedValue(true);
+    // Within the negative window the stale probe still answers...
+    expect(await sources.available(source)).toBe(false);
+    // ...until the signup that opened the route settles.
+    sources.setSetupFailure('pollinations', undefined);
+    expect(await sources.available(source)).toBe(true);
   } finally { await sources.close(); }
 });
 
@@ -135,7 +146,7 @@ it('reflects failover cooldown, sanitizes raw errors, and reports expiry without
   vi.mocked(a.complete).mockRejectedValue(new SourceError('quota', 'synthetic-secret-error https://private.invalid', 120, 'synthetic-secret-output'));
   await sources.complete(request, new AbortController().signal);
   expect(sources.status().sources).toEqual([
-    expect.objectContaining({ id: 'opencode', state: 'limited', errorCode: 'quota', retryAt: 121000, active: 0, model: 'Free model rotation' }),
+    expect.objectContaining({ id: 'opencode', state: 'limited', errorCode: 'quota', retryAt: 121000, active: 0, model: 'deepseek-v4.1-flash-free' }),
     expect.objectContaining({ id: 'kilo', state: 'ready', active: 0 })
   ]);
   const calls = vi.mocked(a.available).mock.calls.length;

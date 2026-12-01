@@ -7,7 +7,8 @@ import { createLocalApp } from './api.js';
 import { DiagnosticsStore, observeAttemptDispatch, observeAttemptQueue } from './diagnostics.js';
 import { observeCommand } from './observe-cli.js';
 import type { Observation } from './observe.js';
-import { SourceError, Sources, truncatedCompletion } from './source.js';
+import { readPromotionalStream } from './promotional-api.js';
+import { emitStreamText, SourceError, Sources, truncatedCompletion } from './source.js';
 import type { Source } from './source.js';
 
 const host = 'http://127.0.0.1:8788';
@@ -141,6 +142,44 @@ it('uses the existing journal for recent history and the same local response for
   expect((await app.request(`${host}/v1/observe?limit=-1`)).status).toBe(400);
   expect((await app.request(`${host}/v1/observe`, { headers: { Origin: 'https://external.example' } })).status).toBe(403);
   expect((await app.request('http://external.example/v1/observe')).status).toBe(403);
+});
+
+it('reports the winning upstream model in response headers and observation history', async () => {
+  const model = '@cf/vendor/model-v2', prompt = 'private-input', answer = 'private-output';
+  const quota: Source = { id: 'quota', available: async () => true, complete: async () => {
+    observeAttemptDispatch({ model: 'failed-model' });
+    throw new SourceError('quota', 'Quota exhausted', 60);
+  } };
+  const winner: Source = { id: 'winner', available: async () => true, complete: async (request, signal) => {
+    observeAttemptDispatch({ model: 'requested-alias' });
+    const chunk = JSON.stringify({ model, choices: [{ index: 0, delta: { content: answer }, finish_reason: 'stop' }] });
+    const upstream = new Response(`data: ${chunk}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+    return readPromotionalStream(upstream, 'requested-alias', signal, {
+      failure: () => {}, cleanup: () => {}, verifyModel: value => value === model,
+      ...(request.stream ? { text: emitStreamText } : {})
+    });
+  } };
+  const { app, store } = await localApp([quota, winner]);
+  for (const stream of [false, true]) {
+    const response = await app.request(`${host}/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', stream, messages: [{ role: 'user', content: prompt }] }) });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain(answer);
+    const id = response.headers.get('X-Grunt-Request-Id')!;
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(response.headers.get('X-Grunt-Source')).toBe('winner');
+    expect(response.headers.get('X-Grunt-Model')).toBe(model);
+    await store.flush();
+    const observed = await (await app.request(`${host}/v1/observe?limit=2`)).text();
+    expect(JSON.parse(observed)).toMatchObject({ completed: expect.arrayContaining([
+      expect.objectContaining({ id, model: 'grunt', selectedRoute: 'winner', upstreamModel: model, outcome: 'passed' })
+    ]) });
+    expect(observed).not.toContain(prompt);
+    expect(observed).not.toContain(answer);
+  }
+  const output = vi.fn();
+  await observeCommand(['--limit', '1', '--port', '8788'], { output, fetcher: async input => app.request(String(input)) });
+  expect(output.mock.calls[0]?.[0]).toContain(`grunt → winner / ${model}`);
 });
 
 it('shows a request completed across separate batches when incidents fill the journal', async () => {

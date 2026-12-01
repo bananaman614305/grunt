@@ -3,49 +3,59 @@ import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
 import ipaddr from 'ipaddr.js';
-import { configRoot } from '../brand.js';
+import { configRoot, gruntEnv } from '../brand.js';
 import {
   DAY_PATTERN,
   ID_PATTERN,
+  SQUIRE_EGRESS_HOST,
+  bundledRegistry,
   disabledAdapters,
   isDeclarativeAdapter,
   isPublicDnsHostname,
   knownAdapters,
+  migratedAdapters,
+  resolveRegistryMigrations,
   safeApiPath,
   safePublicHttpsOrigin
 } from '../registry.js';
-import type { Adapter, DeclarativeAdapter, Registry } from '../registry.js';
+import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
 import { declarativeDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
-import { diagnosticFetch, observeAttemptDispatch, recordTransport } from './diagnostics.js';
-import type { SafeDiagnosticMetadata } from './diagnostics.js';
+import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
+import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
+import { FreeApi, isDeepSeekV41Model } from './free-api.js';
+import { verifiedDeepSeekFetch } from './deepseek-response.js';
+import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
+import { MetadataFlights } from './metadata-flight.js';
 import { readPromotionalStream } from './promotional-api.js';
+import { createActivityTimeout, readBoundedJson } from './http-transport.js';
 import {
   declarativeGrantAllowed,
   firstWorkingGrant,
+  accountIdentifier,
+  readAccountGrant,
   readDeclarativeProviderGrant,
+  readGrantReceipt,
+  resolveSquireGrant,
   validateProviderGrant,
+  validateGrantReceipt,
   writeDeclarativeProviderGrant
 } from './provider-grant.js';
 import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
-import type { BrowserSquire, SetupSquire } from './setup.js';
+import type { ObservedQuota } from './quota-policy.js';
+import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
+import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant } from './vault.js';
+import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import {
-  SourceError,
-  completionEnding,
-  lengthLimited,
-  requestRefusal,
-  truncatedCompletion,
-  withEnding
-} from './source.js';
-import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
+import { SourceError, completionEnding, lengthLimited, requestRefusal, truncatedCompletion, withEnding } from './source-contract.js';
+import { emitStreamText } from './attempt-context.js';
+import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
 export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
 const COMPLETION_MAX_BYTES = 4 * 1024 * 1024;
-const SQUIRE_EGRESS_HOST = 'trusty-squire-api.fly.dev';
 const MONETARY_KEY_PATTERN = /(?:^|[_-])(?:cost|price|pricing|fee|fees|rate|rates|charge|charged|charges|usd|cents|billed|billing|credit|credits|multiplier|per_1m|per_1k|per_token|per_million)(?:$|[_-])/i;
 const PRICING_METADATA_KEYS = new Set(['unit', 'currency']);
 const PRICING_PRIMARY_KEYS = new Set(['prompt', 'completion', 'input', 'output', 'request', 'token', 'input_token', 'output_token']);
@@ -184,10 +194,10 @@ export function isZeroPriceValue(value: unknown): boolean {
   return value === 0 || typeof value === 'string' && /^0(?:\.0+)?$/.test(value.trim());
 }
 
-export function declarativeRetired(adapter: Pick<Adapter, 'status' | 'expires'>, now = Date.now()): boolean {
+export function declarativeRetired(adapter: Pick<Adapter, 'status' | 'expires'> & { id?: string }, now = Date.now()): boolean {
   return adapter.status === 'inactive' || adapter.status === 'expiring'
-    || adapter.expires === undefined || !DAY_PATTERN.test(adapter.expires) || !Number.isFinite(Date.parse(adapter.expires))
-    || now >= Date.parse(adapter.expires) + DAY_MS;
+    || (adapter.expires === undefined ? !adapter.id || !migratedAdapters.has(adapter.id)
+      : !DAY_PATTERN.test(adapter.expires) || !Number.isFinite(Date.parse(adapter.expires)) || now >= Date.parse(adapter.expires) + DAY_MS);
 }
 
 // Recursively reject any nonzero monetary field in catalog offers, completions,
@@ -222,10 +232,12 @@ export function isUsageZeroCost(record: Record<string, unknown>): boolean {
 }
 
 // Verify a single /models catalog entry carries positive zero-price proof and no paid pricing fields.
-export function isCatalogOfferZeroPrice(offer: Record<string, unknown>, minContextLength?: number, now = Date.now()): boolean {
+export function isCatalogOfferZeroPrice(offer: Record<string, unknown>, minContextLength?: number, now = Date.now(), nestedFreeFlag = false): boolean {
   if (offer.is_free !== undefined && offer.is_free !== true) return false;
   if (offer.free !== undefined && offer.free !== true) return false;
-  if (hasNonZeroMonetaryField(offer)) return false;
+  const { free: freePricing, ...otherPricing } = object(offer.pricing);
+  const catalogFreeFlag = nestedFreeFlag && freePricing === true;
+  if (hasNonZeroMonetaryField(catalogFreeFlag ? { ...offer, pricing: otherPricing } : offer)) return false;
   if (typeof offer.expiration_date === 'string') {
     const parsed = Date.parse(offer.expiration_date);
     if (!Number.isFinite(parsed) || now >= parsed) return false;
@@ -233,18 +245,19 @@ export function isCatalogOfferZeroPrice(offer: Record<string, unknown>, minConte
   const capabilities = object(offer.capabilities);
   if (capabilities.tool_calling === false) return false;
   if (minContextLength !== undefined) {
-    const context = offer.context_length ?? offer.context_window;
+    const value = offer.context_length ?? offer.context_window;
+    const context = catalogFreeFlag && typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
     if (!count(context) || context < minContextLength) return false;
   }
 
   let positiveProof = offer.is_free === true || offer.free === true
     || (offer.price !== undefined && isZeroPriceValue(offer.price))
     || (offer.cost !== undefined && isZeroPriceValue(offer.cost))
-    || (offer.model_price !== undefined && isZeroPriceValue(offer.model_price));
+    || (offer.model_price !== undefined && isZeroPriceValue(offer.model_price)) || catalogFreeFlag;
 
   if (offer.pricing !== undefined) {
     if (offer.pricing === null || typeof offer.pricing !== 'object' || Array.isArray(offer.pricing)) return false;
-    const pricing = offer.pricing as Record<string, unknown>;
+    const pricing = catalogFreeFlag ? otherPricing : offer.pricing as Record<string, unknown>;
     let seenZeroPriceField = false;
     for (const [key, value] of Object.entries(pricing)) {
       if (value === undefined || value === null) continue;
@@ -258,6 +271,39 @@ export function isCatalogOfferZeroPrice(offer: Record<string, unknown>, minConte
     if (seenZeroPriceField) positiveProof = true;
   }
   return positiveProof;
+}
+
+function metadataValue(body: unknown, path: string): unknown {
+  return path.split('.').reduce<unknown>((value, key) => {
+    const parent = object(value);
+    return Object.hasOwn(parent, key) ? parent[key] : undefined;
+  }, body);
+}
+
+function matchesMetadata(check: DeclarativeMetadataCheck, body: unknown, headers: Headers, now: number): boolean {
+  if (check.freshness) {
+    const value = metadataValue(body, check.freshness.path);
+    if (typeof value !== 'string' || !(Math.abs(now - Date.parse(value)) <= check.freshness.maxAgeMs)) return false;
+  }
+  return Object.entries(check.equals ?? {}).every(([path, expected]) => metadataValue(body, path) === expected)
+    && Object.entries(check.equalsIfPresent ?? {}).every(([path, expected]) => {
+      const value = metadataValue(body, path);
+      return value === undefined || value === expected;
+    })
+    && Object.entries(check.includes ?? {}).every(([path, expected]) => {
+      const value = metadataValue(body, path);
+      return Array.isArray(value) && value.includes(expected);
+    })
+    && Object.entries(check.includesIfPresent ?? {}).every(([path, expected]) => {
+      const value = metadataValue(body, path);
+      return value === undefined || Array.isArray(value) && value.includes(expected);
+    })
+    && (check.zero ?? []).every(path => isZeroPriceValue(metadataValue(body, path)))
+    && Object.entries(check.minInteger ?? {}).every(([path, minimum]) => {
+      const value = metadataValue(body, path);
+      return count(value) && value >= minimum;
+    })
+    && Object.entries(check.headers ?? {}).every(([name, value]) => headers.get(name) === value);
 }
 
 function declarativeFingerprint(adapter: DeclarativeAdapter) {
@@ -278,40 +324,64 @@ function sameDeclarativeEntry(a: DeclarativeAdapter, b: DeclarativeAdapter): boo
   return isDeepStrictEqual(declarativeFingerprint(a), declarativeFingerprint(b));
 }
 
-export function declarativeSquireStore(adapter: DeclarativeAdapter) {
-  const origin = safePublicHttpsOrigin(adapter.declarative.baseUrl);
-  if (!origin) return undefined;
-  return {
-    service: adapter.id,
-    label: DECLARATIVE_STORE_LABEL,
-    api_hosts: [new URL(origin).hostname],
-    auth_shape: 'bearer' as const
-  };
+export function matchesDeclarativeModel(returned: unknown, expected: string, headers?: Headers): boolean {
+  if (typeof returned !== 'string' || !returned) return false;
+  if (returned === expected) return true;
+  // Gateways like OrcaRouter echo the upstream vendor's bare model ID in JSON
+  // while attesting the exact routed free model with zero fallback via header.
+  const routeHeader = headers?.get('x-orca-route');
+  if (routeHeader) {
+    const parts = routeHeader.split(';').map(part => part.trim());
+    const routed = parts.find(part => part.startsWith('model='))?.slice('model='.length);
+    const fallback = parts.find(part => part.startsWith('fallback='))?.slice('fallback='.length);
+    if (routed === expected && fallback === '0') {
+      const bare = expected.replace(/^[^/]+\//, '').replace(/(?::free|-free)$/i, '');
+      if (bare && returned === bare) return true;
+    }
+  }
+  return false;
 }
 
-async function readBoundedJson(response: Response, signal: AbortSignal, limit: number): Promise<Record<string, unknown>> {
-  if (!response.body) throw new Error('Missing response body');
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  const abort = () => { void reader.cancel().catch(() => {}); };
-  signal.addEventListener('abort', abort, { once: true });
-  try {
-    while (true) {
-      signal.throwIfAborted();
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      size += chunk.value.length;
-      if (size > limit) throw new Error('Oversized response');
-      chunks.push(chunk.value);
-    }
-    signal.throwIfAborted();
-    return object(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-  } finally {
-    signal.removeEventListener('abort', abort);
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
+// Exact extra Squire vault allowed_hosts verified during live provider trials
+// when a provider's signup host is a subdomain (not the apex) or key creation
+// occurs on a second verified provider host. Never infer shared parent domains.
+const VERIFIED_DECLARATIVE_VAULT_HOSTS: Readonly<Record<string, {
+  apiHost: string;
+  signupHost: string;
+  extra: readonly string[];
+}>> = {
+  anyapi: { apiHost: 'api.anyapi.ai', signupHost: 'dash.anyapi.ai', extra: ['*.anyapi.ai'] },
+  exaone: { apiHost: 'api.exaone.ai', signupHost: 'id.exaone.ai', extra: ['docs.exaone.ai', '*.exaone.ai'] },
+  orcarouter: { apiHost: 'api.orcarouter.ai', signupHost: 'www.orcarouter.ai', extra: ['*.orcarouter.ai'] }
+};
+
+export function isDeclarativeAllowedHost(adapterId: string, host: string, apiHost: string, signupHost: string): boolean {
+  const normalized = host.toLowerCase();
+  const normalizedApi = apiHost.toLowerCase();
+  const normalizedSignup = signupHost.toLowerCase();
+  if (normalized === normalizedApi || normalized === normalizedSignup || normalized === `*.${normalizedSignup}`) {
+    return true;
   }
+  const verified = Object.hasOwn(VERIFIED_DECLARATIVE_VAULT_HOSTS, adapterId)
+    ? VERIFIED_DECLARATIVE_VAULT_HOSTS[adapterId]
+    : undefined;
+  return !!verified
+    && verified.apiHost === normalizedApi
+    && verified.signupHost === normalizedSignup
+    && verified.extra.includes(normalized);
+}
+
+export function declarativeSquireStore(adapter: DeclarativeAdapter) {
+  if (adapter.declarative.anonymousGateway || adapter.declarative.compatibleApi?.accountPath) return undefined;
+  const origin = safePublicHttpsOrigin(adapter.declarative.baseUrl);
+  if (!origin) return undefined;
+  const setup = adapter.declarative.compatibleApi?.setup;
+  return {
+    service: adapter.declarative.vaultService ?? adapter.id,
+    label: setup?.label ?? DECLARATIVE_STORE_LABEL,
+    api_hosts: setup?.hosts ?? [new URL(origin).hostname],
+    auth_shape: 'bearer' as const
+  };
 }
 
 function validCalls(value: unknown): value is ToolCall[] {
@@ -329,12 +399,11 @@ function validCalls(value: unknown): value is ToolCall[] {
   });
 }
 
-function buildCompletion(text: string, calls: ToolCall[], usage: Record<string, unknown>, model: string, finish?: unknown): Completion {
+function buildCompletion(text: string, calls: ToolCall[], usage: Record<string, unknown>, model: string | undefined, finish?: unknown): Completion {
   const inputTokens = count(usage.prompt_tokens) ? usage.prompt_tokens : undefined;
   const outputTokens = count(usage.completion_tokens) ? usage.completion_tokens : undefined;
   return withEnding({
-    servedModel: model,
-    free: true,
+    ...(model ? { servedModel: model, free: true } : {}),
     text,
     ...(calls.length ? { calls } : {}),
     ...(inputTokens === undefined ? {} : { inputTokens }),
@@ -352,6 +421,58 @@ export interface DeclarativeApiOptions {
   now?: () => number;
   loadGrant?: () => Promise<FreeApiGrant>;
   timeout?: number;
+  maxReasoningOnlyMs?: number;
+}
+
+interface DailyAllowance extends QuotaWindow {
+  limit: number;
+  used: number;
+  remaining: number;
+}
+
+function dailyAllowance(config: DeclarativeDailyQuota, body: unknown, headers: Headers, now: number): DailyAllowance | undefined {
+  const fromHeaders = config.from === 'modelsHeaders';
+  const resetAt = new Date(now).setUTCHours(24, 0, 0, 0);
+  const startedAt = resetAt - DAY_MS;
+  if (fromHeaders ? Date.parse(headers.get(config.reset) ?? '') !== resetAt
+    : metadataValue(body, config.reset) !== new Date(startedAt).toISOString().slice(0, 10)) return;
+  const read = (path: string) => {
+    if (!fromHeaders) return metadataValue(body, path);
+    const value = headers.get(path);
+    return value !== null && /^\d+$/.test(value) ? Number(value) : undefined;
+  };
+  const limit = read(config.limit), used = read(config.used), remaining = read(config.remaining);
+  if (!count(limit) || !count(used) || !count(remaining) || used > limit || remaining !== limit - used
+    || (fromHeaders ? limit < config.tokens : limit !== config.tokens)) return;
+  return { startedAt, resetAt, limit, used, remaining };
+}
+
+interface VerifiedAccess {
+  adapter: DeclarativeAdapter;
+  grant: FreeApiGrant;
+  allowance?: DailyAllowance;
+  offerDeadline?: number;
+}
+
+interface AccountAllowance {
+  enabled: boolean;
+  exhausted: boolean;
+  window?: QuotaWindow;
+}
+
+function accountAllowance(config: DeclarativeAllowanceWindow, value: Record<string, unknown>, now: number): AccountAllowance {
+  const timestamp = (input: unknown) => typeof input === 'string'
+    && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(input) ? Date.parse(input) : NaN;
+  const startedAt = timestamp(value[config.start]);
+  const resetAt = config.reset.map(key => timestamp(value[key])).find(Number.isFinite);
+  const window = resetAt !== undefined && resetAt > startedAt && startedAt > 0 && startedAt <= now
+    && resetAt >= now - config.staleSeconds * 1000 && resetAt - startedAt <= 31 * DAY_MS ? { startedAt, resetAt } : undefined;
+  return { enabled: value[config.enabled] === true, exhausted: value[config.exhausted] === true, ...(window ? { window } : {}) };
+}
+
+export function bundledDeclarativeEntry(id: string): DeclarativeAdapter | undefined {
+  const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
+  return isDeclarativeAdapter(adapter) ? adapter : undefined;
 }
 
 // Generic OpenAI-compatible free-API source driven solely by validated registry
@@ -359,20 +480,61 @@ export interface DeclarativeApiOptions {
 // Squire grant host checks, data-sharing receipts, optional live /models
 // zero-price verification, TOCTOU entry pinning, exact pinned model attestation,
 // zero-cost checks across completions and every SSE event, native function
-// tools, and mandatory expiry cutoff.
+// tools, and enforcement of promotion deadlines.
 export class DeclarativeApi implements Source {
   readonly inferenceOnly = true;
   readonly supportsFunctionTools = true;
   private readonly shutdown = new AbortController();
+  private readonly metadata = new MetadataFlights();
+  private quota?: DailyAllowance;
+  private observed?: ObservedQuota;
+  private cached: { key: string; at: number; access: VerifiedAccess } | undefined;
+  private accountAllowance: { key: string; value: AccountAllowance } | undefined;
+  private allowanceKey: string | undefined;
+  private compatibleClient: { key: string; client: FreeApi; active: number } | undefined;
+  private readonly retiringClients = new Set<FreeApi>();
 
   constructor(readonly id: string, private options: DeclarativeApiOptions = {}) {
-    if (!ID_PATTERN.test(id) || knownAdapters.has(id) || disabledAdapters.has(id)) {
+    if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !migratedAdapters.has(id) || disabledAdapters.has(id)) {
       throw new Error(`Invalid declarative adapter id: ${id}`);
     }
   }
 
   get reportsProgress(): boolean {
-    return this.entry()?.declarative.stream === true;
+    const config = this.entry()?.declarative;
+    return config?.compatibleApi ? config.compatibleApi.reportStream === true : config?.stream === true;
+  }
+  get reportsOutput(): boolean { return migratedAdapters.has(this.id) && this.reportsProgress; }
+  get availabilityTimeoutMs() { return this.entry()?.declarative.compatibleApi?.liveHealthProbe ? 30000 : undefined; }
+  get firstOutputMs() { return this.entry()?.declarative.streamTiming?.firstOutputMs; }
+  get idleMs() { return this.entry()?.declarative.streamTiming?.idleMs; }
+  get slowUpstream() { return this.entry()?.declarative.streamTiming?.slowUpstream; }
+
+  quotaWindow(): QuotaWindow | undefined {
+    const window = this.accountAllowance?.value.window;
+    if (window && window.resetAt > this.now) return window;
+    return this.quota && { startedAt: this.quota.startedAt, resetAt: this.quota.resetAt };
+  }
+  quotaObserved(): ObservedQuota | undefined { return this.observed && { ...this.observed }; }
+
+  private observeDailyQuota(config: DeclarativeDailyQuota, body: unknown, headers: Headers) {
+    const now = this.now;
+    const allowance = dailyAllowance(config, body, headers, now);
+    if (allowance) {
+      this.quota = allowance;
+      this.observed = { unit: 'tokens', limit: allowance.limit, used: allowance.used, remaining: allowance.remaining,
+        observedAt: now, source: config.from === 'account' ? 'provider_api' : 'provider_header' };
+    }
+    return allowance;
+  }
+
+  private exhausted(allowance: DailyAllowance) {
+    return new SourceError('quota', `${this.id} free allowance is insufficient`, Math.max(1, Math.ceil((allowance.resetAt - this.now) / 1000)));
+  }
+
+  acceptsRequest(request: ModelRequest): boolean {
+    return !this.entry()?.declarative.publicContextOnly
+      || request.publicContext === true && !request.handoffPrompt && !request.imageInput;
   }
 
   private get now(): number {
@@ -395,17 +557,143 @@ export class DeclarativeApi implements Source {
   }
 
   private entry(): DeclarativeAdapter | undefined {
-    const candidate = this.options.adapter?.() ?? this.options.registry?.().adapters.find(adapter => adapter.id === this.id);
+    const { adapter, registry } = this.options;
+    const candidate = adapter ? adapter() : registry ? registry().adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
     if (!isDeclarativeAdapter(candidate) || candidate.id !== this.id) return undefined;
-    if (typeof candidate.expires !== 'string' || !DAY_PATTERN.test(candidate.expires) || !Number.isFinite(Date.parse(candidate.expires))) return undefined;
     if (!safePublicHttpsOrigin(candidate.declarative.baseUrl) || !safeApiPath(candidate.declarative.apiPath)) return undefined;
     if (candidate.declarative.zeroPriceCheck === 'models_catalog' && !safeApiPath(candidate.declarative.modelsEndpoint)) return undefined;
     return structuredClone(candidate);
   }
 
-  private async responseFailure(response: Response, endpoint: 'models' | 'chat.completions'): Promise<never> {
+  private async approved(adapter: DeclarativeAdapter) {
+    return adapter.declarative.compatibleApi?.noConsent === true
+      || (await readDataSharingConsent(this.options.directory ?? configRoot(), [this.id], [declarativeDataSharingPolicy(adapter)])).includes(this.id);
+  }
+
+  private async compatibleGrant(adapter: DeclarativeAdapter) {
+    if (!isVaultProvider(this.id)) throw new Error('Invalid compatible provider');
+    const directory = this.options.directory ?? configRoot();
+    const { receipt, accountPath } = adapter.declarative.compatibleApi!;
+    const supplied = this.options.loadGrant ? await this.options.loadGrant() : undefined;
+    if (receipt) return supplied ? validateGrantReceipt(this.id, receipt, supplied) : readGrantReceipt(this.id, receipt, directory);
+    if (accountPath) {
+      const raw = supplied ?? await readAccountGrant(this.id, accountPath.field, directory);
+      const grant = validateProviderGrant(raw);
+      const account = accountIdentifier(object(raw)[accountPath.field]);
+      return { ...grant, base_url: `${grant.base_url}${accountPath.prefix}/${account}${accountPath.suffix}` };
+    }
+    return validateProviderGrant(supplied ?? await readDeclarativeProviderGrant(this.id, directory));
+  }
+
+  private async readCompatibleMetadata(grant: FreeApiGrant, path: string, endpoint: 'account' | 'models', caller?: AbortSignal) {
+    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(caller ? [caller] : [])]);
+    const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, endpoint)(`${grant.base_url}${path}`, {
+      headers: { Authorization: `Bearer ${grant.token}` }, redirect: 'error', signal
+    });
+    if (!response.ok) { await response.body?.cancel(); return {}; }
+    return readBoundedJson(response, signal, MODELS_MAX_BYTES);
+  }
+
+  private compatibleAllowance(config: DeclarativeAllowanceWindow, grant: FreeApiGrant, caller?: AbortSignal) {
+    const key = credentialFingerprint(grant);
+    this.allowanceKey = key;
+    if (this.accountAllowance?.key !== key) this.accountAllowance = undefined;
+    return this.metadata.run(key, async signal => {
+      const body = await this.readCompatibleMetadata(grant, config.path, 'account', signal);
+      const value = accountAllowance(config, body, this.now);
+      if (this.allowanceKey === key) this.accountAllowance = { key, value };
+      return value;
+    }, caller);
+  }
+
+  private allowanceExhausted(config: DeclarativeAllowanceWindow, allowance: AccountAllowance, original?: SourceError) {
+    const remaining = allowance.window ? Math.ceil((allowance.window.resetAt - this.now) / 1000) : undefined;
+    const retry = remaining !== undefined && remaining <= 0 ? config.staleSeconds : remaining;
+    return new SourceError('quota', `${this.id} reports that its free allowance is exhausted`,
+      retry === undefined ? original?.retryAfter : Math.max(retry, original?.retryAfter ?? 0), original?.output, original?.diagnostics);
+  }
+
+  private async compatibleAvailable(adapter: DeclarativeAdapter, signal?: AbortSignal) {
+    if (!await this.approved(adapter)) {
+      this.allowanceKey = undefined;
+      this.accountAllowance = undefined;
+      return false;
+    }
+    const config = adapter.declarative.compatibleApi!;
+    const grant = await this.compatibleGrant(adapter);
+    signal?.throwIfAborted();
+    if (config.catalogAvailabilityPath) {
+      const { data } = await this.readCompatibleMetadata(grant, config.catalogAvailabilityPath, 'models', signal);
+      return Array.isArray(data) && data.some(row => object(row).id === adapter.model);
+    }
+    if (!config.allowance) return true;
+    const allowance = await this.compatibleAllowance(config.allowance, grant, signal);
+    if (allowance.enabled && allowance.exhausted) throw this.allowanceExhausted(config.allowance, allowance);
+    return allowance.enabled;
+  }
+
+  private async completeCompatible(adapter: DeclarativeAdapter, request: ModelRequest, signal: AbortSignal, output?: () => void) {
+    const config = adapter.declarative.compatibleApi!;
+    if (!await this.approved(adapter)) {
+      this.allowanceKey = undefined;
+      this.accountAllowance = undefined;
+      throw new SourceError('refused', `${this.id} data sharing is not approved; rerun usegrunt setup`);
+    }
+    const grant = await this.compatibleGrant(adapter).catch(() => undefined);
+    signal.throwIfAborted();
+    if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
+    if (!grant) throw new SourceError('logged_out', `${this.id} access is not configured`);
+    this.assertActiveEntry(adapter);
+    const last = this.accountAllowance;
+    if (config.allowance && last?.value.exhausted && last.value.window && last.value.window.resetAt > this.now
+      && last.key === credentialFingerprint(grant)) throw this.allowanceExhausted(config.allowance, last.value);
+    const attested = config.modelAttestation === 'deepseek-v4.1';
+    const clientKey = JSON.stringify(declarativeFingerprint(adapter));
+    if (this.compatibleClient && this.compatibleClient.key !== clientKey) {
+      const previous = this.compatibleClient;
+      this.compatibleClient = undefined;
+      if (previous.active === 0) void previous.client.close().catch(() => {});
+      else this.retiringClients.add(previous.client);
+    }
+    const entry = this.compatibleClient ??= {
+      key: clientKey,
+      active: 0,
+      client: new FreeApi(this.id, {
+        endpoint: { model: adapter.model, path: adapter.declarative.apiPath },
+        allowStream: adapter.declarative.stream === true,
+        preserveFinish: config.preserveFinish === true,
+        ...((this.options.timeout ?? adapter.declarative.timeoutMs) !== undefined ? { timeout: this.options.timeout ?? adapter.declarative.timeoutMs } : {}),
+        ...(config.dailyAllocationError !== undefined ? { dailyAllocationError: config.dailyAllocationError } : {}),
+        ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
+          : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: model => model === adapter.model })
+      })
+    };
+    entry.active += 1;
+    try {
+      return await entry.client.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined);
+    } catch (error) {
+      if (!config.allowance || !(error instanceof SourceError) || error.code !== 'quota' || signal.aborted) throw error;
+      const allowance = await this.compatibleAllowance(config.allowance, grant, signal).catch(() => undefined);
+      signal.throwIfAborted();
+      if (allowance?.enabled && allowance.exhausted) throw this.allowanceExhausted(config.allowance, allowance, error);
+      throw error;
+    } finally {
+      entry.active -= 1;
+      if (entry.active === 0 && this.retiringClients.delete(entry.client)) {
+        void entry.client.close().catch(() => {});
+      }
+    }
+  }
+
+  private async responseFailure(response: Response, endpoint: 'account' | 'models' | 'chat.completions', adapter: DeclarativeAdapter): Promise<never> {
     const body = await readQuotaError(response);
-    const retry = nousQuotaDelay(response.headers, body, this.now);
+    let retry = nousQuotaDelay(response.headers, body, this.now);
+    const code = adapter.declarative.dailyQuotaError;
+    if (response.status === 429 && code && (body.code === code || object(body.error).code === code)) {
+      const now = this.now;
+      const reset = Math.max(1, Math.ceil((new Date(now).setUTCHours(24, 0, 0, 0) - now) / 1000));
+      retry = adapter.declarative.dailyQuota?.from === 'modelsHeaders' ? reset ?? retry : retry ?? reset;
+    }
     throw classifyHttpFailure({
       source: this.id,
       status: response.status,
@@ -415,45 +703,136 @@ export class DeclarativeApi implements Source {
     });
   }
 
-  private async verifiedAccess(caller?: AbortSignal): Promise<{ adapter: DeclarativeAdapter; grant: FreeApiGrant } | undefined> {
+  private async verifiedAccess(caller?: AbortSignal, availability = false): Promise<VerifiedAccess | undefined> {
     const adapter = this.entry();
     if (!adapter || declarativeRetired(adapter, this.now)) return undefined;
     const directory = this.options.directory ?? configRoot();
     const policy = declarativeDataSharingPolicy(adapter);
     if (!(await readDataSharingConsent(directory, [this.id], [policy])).includes(this.id)) return undefined;
     const grant = validateProviderGrant(await (this.options.loadGrant?.() ?? readDeclarativeProviderGrant(this.id, directory)));
-    if (!declarativeGrantAllowed(grant, adapter.declarative.baseUrl)) return undefined;
+    const config = adapter.declarative;
+    const directOrigins = migratedAdapters.has(this.id) && isVaultProvider(this.id) ? providerDirectOrigins(this.id) : [];
+    if (!declarativeGrantAllowed(grant, config.baseUrl) && !directOrigins.includes(grant.base_url)) return undefined;
+    if (config.directKeyPrefix && new URL(grant.base_url).hostname !== SQUIRE_EGRESS_HOST
+      && (!grant.token.startsWith(config.directKeyPrefix) || !/^[A-Za-z0-9_-]+$/.test(grant.token.slice(config.directKeyPrefix.length)))) return undefined;
 
-    if (adapter.declarative.zeroPriceCheck === 'models_catalog') {
-      const modelsPath = adapter.declarative.modelsEndpoint;
-      if (!safeApiPath(modelsPath)) return undefined;
+    if (!config.dailyQuota) return this.checkMetadata(adapter, grant, availability, caller);
+    const now = this.now;
+    const key = JSON.stringify([credentialFingerprint(grant), declarativeFingerprint(adapter)]);
+    const cached = this.cached;
+    if (cached?.key === key && config.preflightCacheMs && now >= cached.at && now - cached.at < config.preflightCacheMs
+      && now < (cached.access.allowance?.resetAt ?? Infinity)) return cached.access;
+    const access = await this.metadata.run(key, signal => this.checkMetadata(adapter, grant, availability, signal), caller,
+      config.dailyQuota.from === 'modelsHeaders' ? 10000 : 5000);
+    if (access && config.preflightCacheMs) this.cached = { key, at: this.now, access };
+    return access;
+  }
+
+  private async checkMetadata(adapter: DeclarativeAdapter, grant: FreeApiGrant, availability: boolean, caller?: AbortSignal): Promise<VerifiedAccess | undefined> {
+    const config = adapter.declarative;
+    const quota = config.dailyQuota;
+    let allowance: DailyAllowance | undefined;
+    const read = async (path: string, endpoint: 'account' | 'models', maxBytes?: number) => {
+      if (!safeApiPath(path)) throw new SourceError('refused', 'Invalid declarative metadata path');
       const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(caller ? [caller] : [])]);
-      const response = await diagnosticFetch(this.transport(() => this.assertActiveEntry(adapter)), this.id, 'models')(`${grant.base_url}${modelsPath}`, {
+      const response = await diagnosticFetch(this.transport(() => this.assertActiveEntry(adapter)), this.id, endpoint)(`${grant.base_url}${path}`, {
         method: 'GET',
         redirect: 'error',
         signal,
         headers: { Authorization: `Bearer ${grant.token}`, 'User-Agent': 'grunt' }
       });
-      if (!response.ok) return await this.responseFailure(response, 'models');
-      const catalog = await readBoundedJson(response, signal, MODELS_MAX_BYTES);
+      if (!response.ok) return await this.responseFailure(response, endpoint, adapter);
+      if (maxBytes === undefined) await response.body?.cancel();
+      return { headers: response.headers, body: maxBytes === undefined ? {} : await readBoundedJson(response, signal, maxBytes) };
+    };
+    const checkAccount = async () => {
+      const check = config.account;
+      if (!check || !availability && check.availabilityOnly) return true;
+      const needsBody = check.equals || check.equalsIfPresent || check.includes || check.includesIfPresent || check.zero || check.minInteger || check.freshness || quota?.from === 'account';
+      const account = await read(check.path, 'account', needsBody ? check.maxBytes ?? MODELS_MAX_BYTES : undefined);
+      if (!matchesMetadata(check, account.body, account.headers, this.now)) return false;
+      if (quota?.from === 'account') allowance = this.observeDailyQuota(quota, account.body, account.headers);
+      return true;
+    };
+    const offerDeadline = config.freeOfferGate ? await this.checkPublicOffer(adapter, caller) : undefined;
+    if (config.freeOfferGate && offerDeadline === undefined) return undefined;
+    if (quota?.from !== 'account' && !await checkAccount()) return undefined;
+    if (config.zeroPriceCheck === 'models_catalog' && config.modelsEndpoint) {
+      const { body: catalog, headers } = await read(config.modelsEndpoint, 'models', MODELS_MAX_BYTES);
       if (!Array.isArray(catalog.data)) return undefined;
       const offers = catalog.data.map(object).filter(row => row.id === adapter.model);
       if (offers.length !== 1) return undefined;
-      if (!isCatalogOfferZeroPrice(offers[0]!, adapter.declarative.minContextLength, this.now)) return undefined;
+      const offer = offers[0]!;
+      // A quota multiplier measures tokens for an independently protected free
+      // pool. Match the declared catalog value before checking monetary fields.
+      if (config.catalog && !matchesMetadata(config.catalog, offer, headers, this.now)) return undefined;
+      if (quota?.from === 'modelsHeaders') {
+        const { quota_multiplier: _multiplier, ...priceFields } = offer;
+        if (hasNonZeroMonetaryField(priceFields)) return undefined;
+        allowance = this.observeDailyQuota(quota, catalog, headers);
+      } else if (!isCatalogOfferZeroPrice(offer, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true)) return undefined;
     }
+    if (quota?.from === 'account' && !await checkAccount()) return undefined;
 
     // Recheck expiry, retirement, and entry identity after preflight I/O so a
     // registry update mid-verification can never dispatch an unchecked entry.
     const latest = this.entry();
-    if (!latest || declarativeRetired(latest, this.now) || !sameDeclarativeEntry(adapter, latest)) return undefined;
-    return { adapter, grant };
+    if (!latest || declarativeRetired(latest, this.now) || this.now >= (offerDeadline ?? Infinity) || !sameDeclarativeEntry(adapter, latest)) return undefined;
+    if (quota && !allowance) return undefined;
+    if (allowance?.remaining === 0) throw this.exhausted(allowance);
+    return { adapter, grant, ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
+  }
+
+  private async checkPublicOffer(adapter: DeclarativeAdapter, caller?: AbortSignal) {
+    const gate = adapter.declarative.freeOfferGate!;
+    const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(caller ? [caller] : [])]);
+    const response = await diagnosticFetch(this.transport(() => this.assertActiveEntry(adapter)), this.id, 'account')(gate.url, { redirect: 'error', signal });
+    if (!response.ok) { await response.body?.cancel(); return; }
+    const body = await readBoundedJson(response, signal, MODELS_MAX_BYTES);
+    const instant = (path: string) => {
+      const value = metadataValue(body, path);
+      return typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value) ? Date.parse(value) : NaN;
+    };
+    const now = this.now, checkedAt = instant(gate.checkedAt), deadline = instant(gate.expiresAt);
+    if (metadataValue(body, gate.active) !== true || metadataValue(body, gate.model) !== adapter.model
+      || !Number.isFinite(deadline) || deadline <= now || !Number.isFinite(checkedAt) || Math.abs(now - checkedAt) > gate.maxAgeMs) return;
+    if (!gate.budgets.every(({ used, cap, integer }) => {
+      const consumed = metadataValue(body, used), limit = metadataValue(body, cap);
+      return typeof consumed === 'number' && typeof limit === 'number' && Number.isFinite(consumed) && Number.isFinite(limit)
+        && consumed >= 0 && consumed < limit && (!integer || count(consumed) && count(limit));
+    })) return;
+    return deadline;
   }
 
   async available(signal?: AbortSignal): Promise<boolean> {
-    try { return !!(await this.verifiedAccess(signal)); }
+    const entry = this.entry();
+    try {
+      if (entry?.declarative.freeOfferGate && declarativeRetired(entry, this.now)) {
+        const expired = new SourceError('refused', `${this.id} free promotion expired`);
+        expired.failureCause = 'offer_ended';
+        throw expired;
+      }
+      if (entry?.declarative.compatibleApi) return !declarativeRetired(entry, this.now) && await this.compatibleAvailable(entry, signal);
+      return !!(await this.verifiedAccess(signal, true));
+    }
     catch (error) {
+      if (entry?.declarative.compatibleApi?.liveHealthProbe) signal?.throwIfAborted();
       if (error instanceof SourceError && error.code === 'quota') throw error;
       observeAvailabilityFailure(error);
+      return false;
+    }
+  }
+
+  async healthCheck(caller?: AbortSignal) {
+    if (!this.entry()?.declarative.compatibleApi?.liveHealthProbe) return this.available(caller);
+    try {
+      const signal = AbortSignal.any([...(caller ? [caller] : []), AbortSignal.timeout(30000)]);
+      await this.complete({ model: this.id, cwd: this.options.directory ?? configRoot(), messages: [{ role: 'user', content: 'Reply with one word: ready' }],
+        tools: [], stream: false, maxTokens: 16 }, signal);
+      return true;
+    } catch (error) {
+      caller?.throwIfAborted();
+      if (error instanceof SourceError && error.code === 'quota') throw error;
       return false;
     }
   }
@@ -467,19 +846,29 @@ export class DeclarativeApi implements Source {
     if (request.tools.some(tool => tool.type !== 'function')) {
       throw requestRefusal(`${this.id} supports function tools only`, 'request_tools');
     }
+    if (!this.acceptsRequest(request)) throw requestRefusal(`${this.id} requires approved public request context`);
 
     const initial = this.entry();
     if (!initial) throw new SourceError('refused', `${this.id} is not in the current adapter registry`);
+    if (request.imageInput && !initial.modalities.includes('image')) throw requestRefusal(`${this.id} supports text requests only`);
     if (declarativeRetired(initial, this.now)) {
+      if (initial.declarative.freeOfferGate) throw new SourceError('refused', `${this.id} vetted free promotion expired; select another free route`);
       throw new SourceError('refused', `${this.id} declarative free offer expired or retired; select another free route`);
     }
+    if (initial.declarative.compatibleApi) return this.completeCompatible(initial, request, caller, progress);
     const directory = this.options.directory ?? configRoot();
     const policy = declarativeDataSharingPolicy(initial);
+    const unverified = initial.declarative.directKeyPrefix ? 'logged_out' : 'refused';
     if (!(await readDataSharingConsent(directory, [this.id], [policy])).includes(this.id)) {
-      throw new SourceError('refused', `${this.id} data sharing is not approved; rerun usegrunt setup`);
+      throw new SourceError(unverified, `${this.id} data sharing is not approved; rerun usegrunt setup`);
     }
 
-    let verified: { adapter: DeclarativeAdapter; grant: FreeApiGrant } | undefined;
+    let validators: ReturnType<typeof compileToolSchemas> | undefined;
+    if (initial.declarative.verifyToolSchema) {
+      try { new JsonToolBridge(request); } catch { throw requestRefusal(`Invalid ${this.id} tool definitions or conversation`); }
+      validators = compileToolSchemas(request.tools, `Invalid ${this.id} function schema`);
+    }
+    let verified: VerifiedAccess | undefined;
     try {
       verified = await this.verifiedAccess(caller);
     } catch (error) {
@@ -493,37 +882,88 @@ export class DeclarativeApi implements Source {
       throw new SourceError('refused', `${this.id} declarative free offer expired or retired; select another free route`);
     }
     if (!verified || !sameDeclarativeEntry(verified.adapter, latest)) {
-      throw new SourceError('refused', `${this.id} declarative free offer could not be verified`);
+      throw new SourceError(unverified, `${this.id} declarative free offer could not be verified`);
     }
 
-    const { adapter: current, grant } = verified;
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? 180000)]);
+    const { adapter: current, grant, allowance, offerDeadline } = verified;
+    const config = current.declarative;
+    const model = migratedAdapters.has(this.id) ? undefined : current.model;
+    const messages = coalesceParallelToolCalls(request.messages);
+    const checkedCalls = (calls: ToolCall[]) => {
+      if (!validators) return;
+      validateReturnedToolCalls(calls, validators, {
+        historyMessages: [messages],
+        onInvalidCalls: () => { throw new Error('Invalid tools'); }
+      });
+    };
+    const assertZero = (record: Record<string, unknown>) => {
+      if (!isUsageZeroCost(record)) throw new SourceError(config.verifyTokenUsage ? 'upstream' : 'refused',
+        `${this.id} reported a non-zero usage cost`);
+    };
+    const checkedUsage = (usage: Record<string, unknown>) => {
+      assertZero(usage);
+      if (config.verifyTokenUsage && (!count(usage.prompt_tokens) || !usage.prompt_tokens || !count(usage.completion_tokens)
+        || request.maxTokens !== undefined && usage.completion_tokens > request.maxTokens)) throw new Error('Invalid completion usage');
+    };
+    const payload = JSON.stringify({
+      model: current.model,
+      messages,
+      tools: request.tools.length ? request.tools : undefined,
+      stream: Boolean(config.stream),
+      ...(config.stream ? { stream_options: { include_usage: true } } : {}),
+      max_tokens: request.maxTokens
+    });
+    if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`);
+    if (allowance && config.dailyQuota?.boundedRequest) {
+      const bound = Buffer.byteLength(JSON.stringify({ messages, tools: request.tools })) + 4096 + (request.maxTokens ?? 0);
+      if (allowance.remaining < bound) throw this.exhausted(allowance);
+    }
+    const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? config.timeoutMs ?? 180000);
+    const signal = deadline.signal;
     let completionFailure: FailureReason | undefined;
+    let streamingResponse = false;
     try {
       observeAttemptDispatch({ model: current.model, account: 'vaulted', maxOutputTokens: request.maxTokens });
-      const response = await diagnosticFetch(this.transport(() => this.assertActiveEntry(current)), this.id, 'chat.completions')(`${grant.base_url}${current.declarative.apiPath}`, {
+      const beforeConnect = () => {
+        this.assertActiveEntry(current);
+        if (this.now >= Math.min(allowance?.resetAt ?? Infinity, offerDeadline ?? Infinity)) {
+          throw new SourceError('refused', `${this.id} allowance changed before dispatch`);
+        }
+      };
+      beforeConnect();
+      const response = await diagnosticFetch(this.transport(beforeConnect), this.id, 'chat.completions')(`${grant.base_url}${current.declarative.apiPath}`, {
         method: 'POST',
         redirect: 'error',
         signal,
         headers: {
           Authorization: `Bearer ${grant.token}`,
           'Content-Type': 'application/json',
-          'User-Agent': 'grunt'
+          'User-Agent': 'grunt',
+          ...(config.streamFallback && config.stream ? { Accept: 'text/event-stream, application/json' } : {})
         },
-        body: JSON.stringify({
-          model: current.model,
-          messages: request.messages,
-          tools: request.tools.length ? request.tools : undefined,
-          stream: Boolean(current.declarative.stream),
-          ...(current.declarative.stream ? { stream_options: { include_usage: true } } : {}),
-          max_tokens: request.maxTokens
-        })
+        body: payload
       });
-      if (!response.ok) return await this.responseFailure(response, 'chat.completions');
+      if (!response.ok) return await this.responseFailure(response, 'chat.completions', current);
+      if (config.rejectResponseHeaders?.some(name => response.headers.has(name))) {
+        await response.body?.cancel();
+        throw new SourceError('refused', `${this.id} reported a model failover`);
+      }
+      if (config.dailyQuota?.from === 'modelsHeaders' && !this.observeDailyQuota(config.dailyQuota, {}, response.headers)) {
+        await response.body?.cancel();
+        throw new Error('Unverified free quota');
+      }
 
-      if (current.declarative.stream) {
+      const isStream = response.headers.get('content-type')?.includes('text/event-stream');
+      const verifyModel = (value: unknown) => matchesDeclarativeModel(value, current.model, model ? response.headers : undefined);
+      if (config.streamFallback ? isStream : config.stream) {
+        streamingResponse = true;
+        deadline.touch();
         const result = await readPromotionalStream(response, current.model, signal, {
-          ...(progress ? { progress } : {}),
+          progress: () => { deadline.touch(); progress?.(); },
+          ...(request.stream && this.reportsOutput ? { text: emitStreamText } : {}),
+          ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
+          ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
+          verifyModel,
           failure: reason => { completionFailure = reason; },
           cleanup: () => {
             recordTransport({
@@ -531,65 +971,128 @@ export class DeclarativeApi implements Source {
               endpointLabel: 'chat.completions', httpStatus: response.status, failureReason: 'stream_cleanup'
             });
           },
-          event: chunk => {
-            if (!isUsageZeroCost(chunk)) {
-              throw new SourceError('refused', `${this.id} reported a non-zero usage cost`);
-            }
-          },
+          event: assertZero,
           result: usage => {
-            if (!isUsageZeroCost(usage)) {
-              throw new SourceError('refused', `${this.id} reported a non-zero usage cost`);
-            }
+            if (Object.keys(usage).length) checkedUsage(usage);
           }
         });
-        result.servedModel = current.model;
-        result.free = true;
+        if (result.finishReason !== 'length') checkedCalls(result.calls ?? []);
+        if (model) { result.servedModel = model; result.free = true; }
         return result;
       }
 
       const body = await readBoundedJson(response, signal, COMPLETION_MAX_BYTES);
-      if (body.model !== current.model) {
+      if (!verifyModel(body.model)) {
         throw new SourceError('upstream', `${this.id} returned unexpected model`);
       }
+      observeServedModel(body.model);
       const usage = object(body.usage);
-      if (!isUsageZeroCost(body) || !isUsageZeroCost(usage)) {
-        throw new SourceError('refused', `${this.id} reported a non-zero usage cost`);
-      }
+      assertZero(body);
+      checkedUsage(usage);
       if (!Array.isArray(body.choices) || !body.choices.length) throw new Error('Missing choices');
+      if (config.strictJsonFinish && body.choices.length !== 1) throw new Error('Unexpected choice count');
       const choice = object(body.choices[0]), message = object(choice.message);
       if (message.refusal) throw new SourceError('refused', `${this.id} refused the request`);
       if (lengthLimited(choice.finish_reason)) {
-        return truncatedCompletion(message.content, usage, choice.finish_reason, { servedModel: current.model, free: true });
+        return truncatedCompletion(message.content, usage, choice.finish_reason, model ? { servedModel: model, free: true } : undefined);
       }
-      const calls = message.tool_calls;
+      if (config.strictJsonFinish && !['stop', 'tool_calls'].includes(String(choice.finish_reason))) {
+        throw new Error('Unexpected completion finish');
+      }
+      const calls = message.tool_calls ?? undefined;
       if (calls !== undefined && !validCalls(calls) || typeof message.content !== 'string' && !(validCalls(calls) && calls.length)) {
         throw new Error('Invalid completion');
       }
       if (!message.content && !(validCalls(calls) && calls.length)) {
         throw new Error('Empty completion');
       }
-      return buildCompletion(typeof message.content === 'string' ? message.content : '', validCalls(calls) ? calls : [], usage, current.model, choice.finish_reason);
+      const valid = validCalls(calls) ? calls : [];
+      checkedCalls(valid);
+      return buildCompletion(typeof message.content === 'string' ? message.content : '', valid, usage, model, choice.finish_reason);
     } catch (error) {
+      this.cached = undefined;
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
-      if (signal.aborted) throw new SourceError('timeout', `${this.id} response timed out`);
+      if (signal.aborted) {
+        throw new SourceError('timeout', `${this.id} ${streamingResponse ? 'stream' : 'response'} timed out`, undefined, undefined, {
+          transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions',
+          ...(streamingResponse ? { httpStatus: 200 } : {}),
+          failureReason: 'deadline'
+        });
+      }
       if (error instanceof SourceError) throw error;
       const reason = completionFailure;
-      throw new SourceError('upstream', `${this.id} returned an invalid completion`, undefined, undefined, reason ? {
-        failureReason: reason,
+      const networkCode = extractNetworkCode(error);
+      throw new SourceError('upstream', `${this.id} returned an invalid completion`, undefined, undefined, reason || networkCode ? {
+        ...(reason ? { failureReason: reason } : {}),
+        ...(networkCode ? { networkCode } : {}),
         transport: 'http',
         httpMethod: 'POST',
         endpointLabel: 'chat.completions'
       } : undefined);
+    } finally {
+      deadline.clear();
     }
   }
 
   async close(): Promise<void> {
     this.shutdown.abort();
+    this.metadata.close();
+    const clients = [...this.retiringClients, ...(this.compatibleClient ? [this.compatibleClient.client] : [])];
+    this.retiringClients.clear();
+    this.compatibleClient = undefined;
+    await Promise.all(clients.map(client => client.close()));
   }
 }
 
-type DeclarativeSetupSquire = SetupSquire & Partial<Pick<BrowserSquire, 'signup' | 'call'>>;
+type DeclarativeSetupSquire = SquireSetupClient;
+
+export async function setupAccountPath(adapter: DeclarativeAdapter, { directory, signal, notify, env = process.env, fetcher = fetch }: {
+  directory: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv; fetcher?: typeof fetch; notify(line: string): void;
+}) {
+  const { id, model } = adapter;
+  const config = adapter.declarative.compatibleApi?.accountPath;
+  if (!config || !isVaultProvider(id)) throw new Error(`${id} account path is not configured`);
+  const name = adapter.declarative.name ?? id;
+  if (!(await readDataSharingConsent(directory, [id], [declarativeDataSharingPolicy(adapter)])).includes(id)) {
+    throw new Error(`${name} requires its current data-sharing approval`);
+  }
+  const source = new DeclarativeApi(id, { directory, adapter: () => adapter });
+  if (await source.available(signal)) { notify(`${name}: saved access reused`); return; }
+  const key = await readVaultGrant(id, directory, env);
+  if (!key) throw new Error(`${name} needs its API token: run usegrunt vault set ${id}`);
+  const read = async (path: string) => {
+    try {
+      const timeout = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(30000)]);
+      const response = await fetcher(`${key.base_url}${path}`, { headers: { Authorization: `Bearer ${key.token}` }, redirect: 'error', signal: timeout });
+      if (response.status !== 200) { await response.body?.cancel(); return {}; }
+      return await readBoundedJson(response, timeout, MODELS_MAX_BYTES);
+    } catch { signal?.throwIfAborted(); return {}; }
+  };
+  const setting = `${id.toUpperCase().replaceAll('-', '_')}_${config.field.toUpperCase()}`;
+  const configured = gruntEnv(setting, env)?.trim().toLowerCase();
+  const ids = new Set<string>();
+  if (configured) {
+    try { ids.add(accountIdentifier(configured)); }
+    catch { throw new Error(`GRUNT_${setting} is not a valid ${id} account ID`); }
+  } else {
+    const { result } = await read(config.discoveryPath);
+    for (const account of Array.isArray(result) ? result : []) {
+      try { ids.add(accountIdentifier(object(account).id)); } catch { /* Ignore invalid entries. */ }
+    }
+  }
+  const query = new URLSearchParams({ [config.catalogQuery]: config.catalogSearch });
+  for (const account of ids) {
+    signal?.throwIfAborted();
+    const response = await read(`${config.prefix}/${account}${config.suffix}${config.catalogPath}?${query}`);
+    if (response.success !== true || !Array.isArray(response.result) || !response.result.some(row => object(row).name === model)) continue;
+    signal?.throwIfAborted();
+    await writeDeclarativeProviderGrant(id, { [config.field]: account }, directory);
+    notify(`${name}: connected through the local Grunt vault`);
+    return;
+  }
+  throw new Error(`The API token in the local Grunt vault cannot reach ${name} on a listed account; set GRUNT_${setting} if the token lists none`);
+}
 
 export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: {
   directory: string;
@@ -614,7 +1117,9 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   if (!store) throw new Error(`${adapter.id} has an invalid API endpoint`);
   const apiHost = store.api_hosts[0]!;
   const signupHost = new URL(adapter.signup).hostname;
-  const allowedHost = (host: string) => host === apiHost || host === signupHost || host === `*.${signupHost}`;
+  const { legacyCredential, requirePrimaryHost, reuseAccountKey, setupInstructions, setupKeyName, vaultHosts } = adapter.declarative;
+  const allowedHost = (host: string) => isDeclarativeAllowedHost(adapter.id, host, apiHost, signupHost)
+    || vaultHosts?.some(allowed => host === allowed || allowed.startsWith('*.') && host.endsWith(allowed.slice(1)));
   const probeSource = (loadGrant?: () => Promise<FreeApiGrant>) => new DeclarativeApi(adapter.id, {
     directory,
     adapter: () => adapter,
@@ -632,33 +1137,47 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   await options.connect?.();
   const select = async () => {
     if (!squire.call) {
+      if (migratedAdapters.has(adapter.id)) throw new Error(`${adapter.id} requires scoped vault lookup`);
       const list = await squire.credentials.list();
-      return list.filter(item => item.service?.trim().toLowerCase() === adapter.id
+      return list.filter(item => item.service?.trim().toLowerCase() === store.service
         && item.auth_strategy !== 'username_password'
         && item.field_names.some(field => /^(?:value|api_?key|token|key)$/i.test(field)));
     }
-    const result = await squire.call('list_credentials', { service: adapter.id, fields: 'summary' });
+    const service = legacyCredential && legacyCredential.service !== store.service ? [store.service, legacyCredential.service] : store.service;
+    const result = await squire.call('list_credentials', { service, fields: 'summary' });
     if (!Array.isArray(result.credentials)) throw new Error(`${adapter.id} vault lookup incomplete`);
-    return (result.credentials as { service?: string; label?: string; reference?: string; allowed_hosts?: string[]; field_names?: string[]; auth_strategy?: string }[])
-      .filter(item => item?.service === adapter.id
-        && item.label === store.label
-        && item.reference?.startsWith('vault://')
-        && item.allowed_hosts?.includes(apiHost)
-        && item.allowed_hosts.every(allowedHost)
-        && (item.auth_strategy === undefined || item.auth_strategy === 'api_key')
-        && item.field_names?.length === 1
+    const dedicated = (result.credentials as { service?: string; label?: string; reference?: string; allowed_hosts?: string[]; field_names?: string[]; auth_strategy?: string | null }[])
+      .filter(item => item && (item.service === store.service && (item.label === store.label || store.service !== adapter.id)
+        || legacyCredential && item.service === legacyCredential.service && item.label === legacyCredential.label));
+    const matched = dedicated.filter(item => typeof item.reference === 'string' && item.reference.startsWith('vault://')
+        && Array.isArray(item.allowed_hosts)
+        && (requirePrimaryHost ? item.allowed_hosts[0] === apiHost : item.allowed_hosts.includes(apiHost)
+          || migratedAdapters.has(adapter.id) && isVaultProvider(adapter.id)
+            && providerDirectOrigins(adapter.id).some(origin => item.allowed_hosts!.includes(new URL(origin).hostname)))
+        && item.allowed_hosts.every(host => typeof host === 'string' && allowedHost(host))
+        && (item.auth_strategy === undefined || item.auth_strategy === null || item.auth_strategy === 'api_key')
+        && Array.isArray(item.field_names) && item.field_names.length === 1
         && /^(?:value|api_?key|token|key)$/i.test(item.field_names[0]!));
+    if (requirePrimaryHost && matched.length !== dedicated.length) {
+      throw new Error(`${adapter.id} needs a single API key with ${apiHost} as its first host`);
+    }
+    return matched;
   };
 
   let matches = await select();
   if (!matches.length) {
-    if (options.background) throw new Error(`${adapter.id} has no saved free API key`);
+    if (options.background && !migratedAdapters.has(adapter.id)) throw new Error(`${adapter.id} has no saved free API key`);
     if (!squire.signup) throw new Error(`${adapter.id} requires browser-capable Trusty Squire`);
     signal?.throwIfAborted();
+    const account = store.service === adapter.id ? 'account' : `${store.service} account`;
+    const key = reuseAccountKey
+      ? 'Use the account’s existing key. Create one only if the account has none.'
+      : `Reuse or create one key named ${setupKeyName ?? store.label}.`;
     await squire.signup(
-      adapter.id,
+      store.service,
       adapter.signup,
-      `Reuse this user's account and connected identity. If no account exists, create one ordinary personal free account. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Pause for the user only if Squire cannot finish a required verification step. Never skip or forge verification. Do not add a card, pay, top up, activate a paid plan, or create a second account. Reuse or create one key named ${store.label} and capture directly into Squire service ${adapter.id}, label ${store.label}, auth_shape bearer, api_hosts ["${apiHost}"]. Never show its value. Use only ${adapter.model}. If key model restrictions are offered, allow only this exact free model.`
+      `Reuse this user's ${account} and connected identity. If no account exists, create one ordinary personal free account. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Pause for the user only if Squire cannot finish a required verification step. Never skip or forge verification. Do not add a card, pay, top up, activate a paid plan, or create a second account. ${key} Capture directly into Squire service ${store.service}, label ${store.label}, auth_shape bearer, api_hosts ["${apiHost}"]. Never disclose its value. If key restrictions are offered, restrict it to ${adapter.model}.${setupInstructions ? ` ${setupInstructions}` : ''}`,
+      ...(setupKeyName ? [{ model: adapter.model, key_name: setupKeyName }] as const : [])
     );
     matches = await select();
   }
@@ -667,12 +1186,14 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
 
   const grant = await firstWorkingGrant(
     matches.map(item => item.reference!),
-    reference => squire.credentials.grant(reference),
+    async reference => migratedAdapters.has(adapter.id)
+      ? resolveSquireGrant(adapter.id, reference, squire, { directory, background: options.background, ...(signal ? { signal } : {}) })
+      : { ...await squire.credentials.grant(reference), storedInVault: false },
     candidate => probeSource(async () => candidate).available(signal),
     signal
   );
-  if (!grant) throw new Error(`${adapter.id} free catalog/grant verification failed`);
+  if (!grant) throw new Error(`${adapter.id} free catalog/grant could not be verified`);
   signal?.throwIfAborted();
-  await writeDeclarativeProviderGrant(adapter.id, grant, directory);
-  notify(`${adapter.id}: declarative free route connected`);
+  if (!grant.storedInVault) await writeDeclarativeProviderGrant(adapter.id, { base_url: grant.base_url, token: grant.token }, directory);
+  notify(`${adapter.id}: declarative free route connected${grant.storedInVault ? ' through local Grunt vault' : ''}`);
 }
