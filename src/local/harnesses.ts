@@ -461,37 +461,55 @@ function gruntRouteError(message) {
   }
 }
 
-function estimateMinPromptTokens(messages) {
-  if (!Array.isArray(messages)) return 0;
+function estimatePromptBounds(messages) {
+  if (!Array.isArray(messages)) return { minTokens: 0, minBytes: 0 };
   let chars = 0;
+  let bytes = 0;
+  const addText = (value) => {
+    if (typeof value !== 'string' || !value.length) return;
+    chars += value.length;
+    bytes += Buffer.byteLength(value, 'utf8');
+  };
   for (const message of messages) {
     if (!message || typeof message !== 'object') continue;
-    if (typeof message.content === 'string') chars += message.content.length;
+    if (typeof message.content === 'string') addText(message.content);
     else if (Array.isArray(message.content)) {
       for (const part of message.content) {
         if (!part || typeof part !== 'object') continue;
-        if (typeof part.text === 'string') chars += part.text.length;
-        if (typeof part.arguments === 'string') chars += part.arguments.length;
+        addText(part.text);
+        if (typeof part.arguments === 'string') addText(part.arguments);
         else if (part.arguments && typeof part.arguments === 'object') {
-          try { chars += JSON.stringify(part.arguments).length; } catch { /* ignore non-serializable */ }
+          try { addText(JSON.stringify(part.arguments)); } catch { /* ignore non-serializable */ }
         }
       }
     }
+    if (Array.isArray(message.tool_calls)) {
+      for (const call of message.tool_calls) {
+        addText(call?.function?.name);
+        addText(call?.function?.arguments);
+      }
+    }
   }
-  return Math.floor(chars / 6);
+  return { minTokens: Math.floor(chars / 6), minBytes: bytes };
 }
 
-function isSizeIncompatible(source, minPromptTokens) {
-  return Number.isFinite(source?.maxInputTokens) && Number.isFinite(minPromptTokens) && source.maxInputTokens < minPromptTokens;
+function isSizeIncompatible(source, minPromptTokens, minPromptBytes) {
+  if (Number.isFinite(source?.maxInputTokens) && Number.isFinite(minPromptTokens) && source.maxInputTokens < minPromptTokens) {
+    return true;
+  }
+  if (Number.isFinite(source?.maxRequestBytes) && Number.isFinite(minPromptBytes) && source.maxRequestBytes < minPromptBytes) {
+    return true;
+  }
+  return false;
 }
 
-function isToolRoutableSource(source, minPromptTokens) {
-  if (!source || typeof source !== 'object' || isSizeIncompatible(source, minPromptTokens)) return false;
+function isToolRoutableSource(source, minPromptTokens, minPromptBytes) {
+  if (!source || typeof source !== 'object' || isSizeIncompatible(source, minPromptTokens, minPromptBytes)) return false;
   if (source.toolRoutable !== undefined) return source.toolRoutable === true;
   return source.routable === true && source.supportsFunctionTools !== false && source.acceptsPrivateContext !== false;
 }
 
-async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromptTokens) {
+async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromptTokens, minPromptBytes, minResumeAt = 0) {
   const refused = new Set(Array.isArray(requestRefusedRoutes) ? requestRefusedRoutes : []);
   while (!signal.aborted) {
     let sources = [];
@@ -505,14 +523,17 @@ async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromp
       } else await response.body?.cancel();
     } catch { /* The daemon may be restarting while the pool recovers. */ }
 
-    if (sources.some(source => isToolRoutableSource(source, minPromptTokens))) return true;
     const now = Date.now();
+    const ready = sources.some(source => isToolRoutableSource(source, minPromptTokens, minPromptBytes));
+    if (ready && now >= minResumeAt) return true;
     const retryAt = Math.min(...sources
-      .filter(source => !isSizeIncompatible(source, minPromptTokens))
+      .filter(source => !isSizeIncompatible(source, minPromptTokens, minPromptBytes))
       .flatMap(source => [source?.retryAt, source?.toolRetryAt])
       .filter(time => Number.isFinite(time) && time > now));
     // Node timers cannot represent waits above this limit. Split long waits without polling.
-    const nextCheck = Number.isFinite(retryAt) ? retryAt : now + 30000;
+    const nextCheck = ready
+      ? minResumeAt
+      : Math.max(Number.isFinite(retryAt) ? retryAt : now + 30000, minResumeAt);
     while (!signal.aborted && Date.now() < nextCheck) {
       await sleepMs(Math.min(nextCheck - Date.now(), 2147483647), signal);
     }
@@ -574,19 +595,18 @@ export default function gruntSessionExtension(pi) {
     const baseUrl = resolveGruntBaseUrl(ctx);
     const signal = ctx.signal;
     if (!baseUrl || !signal || typeof pi.sendUserMessage !== 'function') return;
-    const startedAt = Date.now();
-    const contextTokens = typeof ctx?.getContextUsage === 'function' ? ctx.getContextUsage()?.tokens : undefined;
-    const minPromptTokens = typeof contextTokens === 'number' && Number.isFinite(contextTokens) && contextTokens > 0
-      ? contextTokens : estimateMinPromptTokens(event.messages);
-    // Keep the run active until the follow-up is queued. Pi drains it before settling,
-    // including sessions whose caller would exit as soon as an exhausted run settles.
-    if (!await waitForGruntRoute(baseUrl, signal, error.request_refused_routes, minPromptTokens) || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl
-      || ctx.hasPendingMessages()) return;
     const nextNudge = consecutiveResumeNudges + 1;
     const floorMs = RESUME_BACKOFF_BASE_MS * (3 ** (nextNudge - 1));
-    const remainingMs = floorMs - (Date.now() - startedAt);
-    if (remainingMs > 0) await sleepMs(remainingMs, signal);
-    if (signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl || ctx.hasPendingMessages()
+    const minResumeAt = Date.now() + floorMs;
+    const bounds = estimatePromptBounds(event.messages);
+    const contextTokens = typeof ctx?.getContextUsage === 'function' ? ctx.getContextUsage()?.tokens : undefined;
+    const minPromptTokens = typeof contextTokens === 'number' && Number.isFinite(contextTokens) && contextTokens > 0
+      ? contextTokens : bounds.minTokens;
+    const minPromptBytes = bounds.minBytes;
+    // Keep the run active until the follow-up is queued, and require a fresh
+    // eligible route observation after the backoff floor elapses before nudging.
+    if (!await waitForGruntRoute(baseUrl, signal, error.request_refused_routes, minPromptTokens, minPromptBytes, minResumeAt)
+      || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl || ctx.hasPendingMessages()
       || consecutiveResumeNudges >= MAX_CONSECUTIVE_RESUME_NUDGES) return;
     consecutiveResumeNudges += 1;
     // Deliver the follow-up before the next request, including when Pi retries

@@ -125,11 +125,13 @@ it.each([
   expect(sendUserMessage).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1);
   await resumed;
-  expect(fetcher).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:8788/v1/status', expect.any(Object));
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher).toHaveBeenNthCalledWith(1, 'http://127.0.0.1:8788/v1/status', expect.any(Object));
+  expect(fetcher).toHaveBeenNthCalledWith(2, 'http://127.0.0.1:8788/v1/status', expect.any(Object));
   expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
 });
 
-it('Pi grunt-session enforces toolRoutable, maxInputTokens, toolRetryAt, exponential floor backoff (5s, 15s, 45s), cap at 3, and resets on progress', async () => {
+it('Pi grunt-session enforces toolRoutable, maxInputTokens, maxRequestBytes, toolRetryAt, post-delay recheck, exponential floor backoff (5s, 15s, 45s), cap at 3, and resets on progress', async () => {
   vi.useFakeTimers({ now: 1_000_000 });
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-backoff-'));
   const path = join(dir, 'grunt-session.mjs');
@@ -150,7 +152,7 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, toolRetryAt, exponen
     getContextUsage: () => ({ tokens: 32000 })
   };
 
-  // 1) waitForGruntRoute skips toolRoutable:false (poor/bridged/toolHold) and size-incompatible sources, waking at toolRetryAt.
+  // 1) waitForGruntRoute skips toolRoutable:false (poor/bridged/toolHold) and size-incompatible sources, waking at toolRetryAt (> 5s floor).
   let poll = 0;
   const fetcher = vi.fn(async () => {
     poll += 1;
@@ -159,7 +161,7 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, toolRetryAt, exponen
         sources: [
           { id: 'orcarouter', routable: true, toolRoutable: false, maxInputTokens: 28000 },
           { id: 'small-route', routable: true, toolRoutable: true, maxInputTokens: 20000 },
-          { id: 'zro', routable: true, toolRoutable: false, toolRetryAt: Date.now() + 2000, maxInputTokens: 128000 }
+          { id: 'zro', routable: true, toolRoutable: false, toolRetryAt: Date.now() + 7000, maxInputTokens: 128000 }
         ]
       });
     }
@@ -170,16 +172,12 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, toolRetryAt, exponen
   vi.stubGlobal('fetch', fetcher);
 
   const nudge1 = end({ messages: [exhausted] }, ctx);
-  await vi.advanceTimersByTimeAsync(1999);
+  await vi.advanceTimersByTimeAsync(6999);
   expect(poll).toBe(1);
   expect(sendUserMessage).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(1); // t=2000: wakes at toolRetryAt, sees zro toolRoutable:true
-  expect(poll).toBe(2);
-  expect(sendUserMessage).not.toHaveBeenCalled(); // floor delay for nudge 1 is 5000ms (3000ms remaining)
-  await vi.advanceTimersByTimeAsync(2999);
-  expect(sendUserMessage).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(1);
+  await vi.advanceTimersByTimeAsync(1); // t=7000: wakes at toolRetryAt (floor 5000ms already satisfied)
   await nudge1;
+  expect(poll).toBe(2);
   expect(sendUserMessage).toHaveBeenCalledTimes(1);
 
   // 2) Nudge 2 waits 15s minimum floor delay.
@@ -223,6 +221,69 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, toolRetryAt, exponen
   await vi.advanceTimersByTimeAsync(5000);
   await afterStart;
   expect(sendUserMessage).toHaveBeenCalledTimes(6);
+
+  // 7) Acceptable token count + oversized body (maxRequestBytes) skips the byte-capped native route until a larger route recovers.
+  sessionStart({}, ctx);
+  let bytePoll = 0;
+  const byteFetcher = vi.fn(async () => {
+    bytePoll += 1;
+    if (bytePoll === 1) {
+      return Response.json({
+        sources: [
+          { id: 'byte-capped', routable: true, toolRoutable: true, maxInputTokens: 128000, maxRequestBytes: 1024 },
+          { id: 'zro', routable: false, toolRoutable: false, retryAt: Date.now() + 8000, maxInputTokens: 128000, maxRequestBytes: 1_048_576 }
+        ]
+      });
+    }
+    return Response.json({
+      sources: [
+        { id: 'byte-capped', routable: true, toolRoutable: true, maxInputTokens: 128000, maxRequestBytes: 1024 },
+        { id: 'zro', routable: true, toolRoutable: true, maxInputTokens: 128000, maxRequestBytes: 1_048_576 }
+      ]
+    });
+  });
+  vi.stubGlobal('fetch', byteFetcher);
+  const oversizedBodyMessages = [
+    { role: 'user', content: 'a'.repeat(2500) }, // low token count (~416), but 2500 UTF-8 bytes > 1024 maxRequestBytes
+    exhausted
+  ];
+  const smallTokenCtx = { ...ctx, getContextUsage: () => ({ tokens: 500 }) };
+  const afterBytes = end({ messages: oversizedBodyMessages }, smallTokenCtx);
+  await vi.advanceTimersByTimeAsync(7999);
+  expect(bytePoll).toBe(1);
+  expect(sendUserMessage).toHaveBeenCalledTimes(6);
+  await vi.advanceTimersByTimeAsync(1);
+  await afterBytes;
+  expect(bytePoll).toBe(2);
+  expect(sendUserMessage).toHaveBeenCalledTimes(7);
+
+  // 8) Rechecks eligibility after the floor elapses: if the sole route enters cooldown during the 5s delay, do NOT nudge until it actually recovers.
+  sessionStart({}, ctx);
+  let flapPoll = 0;
+  const flapFetcher = vi.fn(async () => {
+    flapPoll += 1;
+    if (flapPoll === 1) {
+      // Initially ready before the 5s floor elapses.
+      return Response.json({ sources: [{ id: 'zro', routable: true, toolRoutable: true }] });
+    }
+    if (flapPoll === 2) {
+      // Entered cooldown during the 5s floor delay -> must NOT send "Providers are back."
+      return Response.json({ sources: [{ id: 'zro', routable: false, toolRoutable: false, retryAt: Date.now() + 7000 }] });
+    }
+    // Recovered at t=12s -> now eligible to nudge.
+    return Response.json({ sources: [{ id: 'zro', routable: true, toolRoutable: true }] });
+  });
+  vi.stubGlobal('fetch', flapFetcher);
+  const afterFlap = end({ messages: [exhausted] }, ctx);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(flapPoll).toBe(2);
+  expect(sendUserMessage).toHaveBeenCalledTimes(7); // still no nudge!
+  await vi.advanceTimersByTimeAsync(6999);
+  expect(sendUserMessage).toHaveBeenCalledTimes(7);
+  await vi.advanceTimersByTimeAsync(1);
+  await afterFlap;
+  expect(flapPoll).toBe(3);
+  expect(sendUserMessage).toHaveBeenCalledTimes(8);
 });
 
 it.each([
