@@ -775,6 +775,11 @@ export const UI_CLIENT_JS = `(function () {
     return String(Math.round(n));
   }
 
+  function fmtExactInt(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n)) return '—';
+    return String(Math.round(n)).replace(/\\B(?=(\\d{3})+(?!\\d))/g, ',');
+  }
+
   function fmtAgeSec(ms) {
     const sec = Math.max(0, Math.floor(ms / 1000));
     if (sec < 60) return sec + 's';
@@ -1055,6 +1060,10 @@ export const UI_CLIENT_JS = `(function () {
     if (snap.poolState === 'working' && cc.total > 0) {
       return snap.activeRequests + ' active · ' + snap.routableCount + ' ready · ' + cc.total + ' cooling down' + breakdownParen + '.';
     }
+    if (snap.poolState === 'transient_error' && snap.routableCount > 0 && cc.total > 0) {
+      const readyPart = snap.routableCount + ' route' + (snap.routableCount === 1 ? '' : 's') + ' ready now';
+      return readyPart + ' · ' + cc.total + ' cooling down' + breakdownParen + '.';
+    }
     if (snap.poolState === 'provider_exhausted' && cc.total > 0) {
       return snap.routableCount + ' ready · ' + cc.total + ' cooling down' + breakdownParen + '.';
     }
@@ -1098,14 +1107,15 @@ export const UI_CLIENT_JS = `(function () {
         ? 'Cache unreported (0/' + cs.attempts + ' att)'
         : 'Cache split unreported (0/' + fmtNum(cs.attempts) + ' attempts)';
     }
+    const olderSuffix = cs.unmeasuredInput > 0 ? ' · ' + fmtNum(cs.unmeasuredInput) + ' older/unreported' : '';
     if (cs.kind === 'low_sample') {
       return compact
-        ? 'Low sample · ' + fmtNum(cs.cached) + ' / ' + fmtNum(cs.paired) + ' tok measured (' + fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' att)'
-        : 'Low sample · ' + fmtNum(cs.cached) + ' / ' + fmtNum(cs.paired) + ' tok measured (' + fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' attempts)';
+        ? 'Low sample · ' + fmtExactInt(cs.cached) + ' / ' + fmtExactInt(cs.paired) + ' tok measured (' + fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' att)' + olderSuffix
+        : 'Low sample · ' + fmtExactInt(cs.cached) + ' / ' + fmtExactInt(cs.paired) + ' tok measured (' + fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' attempts)' + olderSuffix;
     }
     return compact
-      ? cs.pctRounded + '% hit · ' + fmtNum(cs.cached) + ' / ' + fmtNum(cs.paired) + ' measured (' + fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' att)'
-      : cs.pctExact + '% cache hit · ' + fmtNum(cs.cached) + ' / ' + fmtNum(cs.paired) + ' measured (' + fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' attempts)';
+      ? cs.pctRounded + '% hit · ' + fmtExactInt(cs.cached) + ' / ' + fmtExactInt(cs.paired) + ' measured (' + fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' att)' + olderSuffix
+      : cs.pctExact + '% cache hit · ' + fmtExactInt(cs.cached) + ' / ' + fmtExactInt(cs.paired) + ' measured (' + fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' attempts)' + olderSuffix;
   }
 
   function renderSummary(snap) {
@@ -1157,13 +1167,13 @@ export const UI_CLIENT_JS = `(function () {
       } else if (cs.kind === 'low_sample') {
         cacheBox.className = 'cache-line';
         cacheBox.appendChild(el('span', { class: 'hit-pill low mono' }, 'Low sample'));
-        cacheBox.appendChild(el('span', { class: 'mono text-fg' }, fmtNum(cs.cached) + ' / ' + fmtNum(cs.paired) + ' tok measured'));
+        cacheBox.appendChild(el('span', { class: 'mono text-fg' }, fmtExactInt(cs.cached) + ' / ' + fmtExactInt(cs.paired) + ' tok measured'));
         cacheMeta.className = 'summary-sub muted mono';
         cacheMeta.textContent = fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' attempts reported cache' + (cs.unmeasuredInput > 0 ? ' · ' + fmtNum(cs.unmeasuredInput) + ' older/unreported' : '');
       } else {
         cacheBox.className = 'cache-line';
         cacheBox.appendChild(el('span', { class: 'hit-pill mono' }, cs.pctExact + '% cache hit'));
-        cacheBox.appendChild(el('span', { class: 'mono text-fg' }, fmtNum(cs.cached) + ' / ' + fmtNum(cs.paired) + ' measured'));
+        cacheBox.appendChild(el('span', { class: 'mono text-fg' }, fmtExactInt(cs.cached) + ' / ' + fmtExactInt(cs.paired) + ' measured'));
         cacheMeta.className = 'summary-sub muted mono';
         cacheMeta.textContent = fmtNum(cs.measured) + '/' + fmtNum(cs.attempts) + ' attempts reported cache' + (cs.unmeasuredInput > 0 ? ' · ' + fmtNum(cs.unmeasuredInput) + ' older/unreported' : '');
       }
@@ -1321,12 +1331,13 @@ export const UI_CLIENT_JS = `(function () {
     const baseText = new Date(cur.hour).toISOString().slice(5, 16) + ' UTC' + (curPartial ? ' (in progress)' : '') + ' · ' + fmtNum(curTot) + ' tok (in ' + fmtNum(cur.input) + ' · out ' + fmtNum(cur.output) + (cur.reasoning > 0 ? ', incl. ' + fmtNum(cur.reasoning) + ' rsn' : '') + ')';
     readout.appendChild(el('span', null, baseText));
     const curCs = analyzeCacheStats(cur);
+    const curOlder = curCs.unmeasuredInput > 0 ? ' · ' + fmtNum(curCs.unmeasuredInput) + ' older/unreported' : '';
     if (curCs.kind === 'measured') {
       readout.appendChild(el('span', { class: 'hit-pill' }, curCs.pctExact + '% hit'));
-      readout.appendChild(el('span', { class: 'text-sec' }, fmtNum(curCs.cached) + ' / ' + fmtNum(curCs.paired) + ' measured (' + fmtNum(curCs.measured) + '/' + fmtNum(curCs.attempts) + ' att)'));
+      readout.appendChild(el('span', { class: 'text-sec' }, fmtExactInt(curCs.cached) + ' / ' + fmtExactInt(curCs.paired) + ' measured (' + fmtNum(curCs.measured) + '/' + fmtNum(curCs.attempts) + ' att)' + curOlder));
     } else if (curCs.kind === 'low_sample') {
       readout.appendChild(el('span', { class: 'hit-pill low' }, 'Low sample'));
-      readout.appendChild(el('span', { class: 'text-sec' }, fmtNum(curCs.cached) + ' / ' + fmtNum(curCs.paired) + ' tok measured (' + fmtNum(curCs.measured) + '/' + fmtNum(curCs.attempts) + ' att)'));
+      readout.appendChild(el('span', { class: 'text-sec' }, fmtExactInt(curCs.cached) + ' / ' + fmtExactInt(curCs.paired) + ' tok measured (' + fmtNum(curCs.measured) + '/' + fmtNum(curCs.attempts) + ' att)' + curOlder));
     } else if (curCs.kind === 'unreported') {
       readout.appendChild(el('span', { class: 'text-sec' }, '· Cache unreported (0/' + curCs.attempts + ' att)'));
     }
@@ -1437,12 +1448,12 @@ export const UI_CLIENT_JS = `(function () {
       if (rCs.kind === 'measured') {
         const line = el('div', { class: 'sub-line mono cache-inline' });
         line.appendChild(el('span', { class: 'hit-pill' }, rCs.pctRounded + '% hit'));
-        line.appendChild(el('span', null, fmtNum(rCs.cached) + ' / ' + fmtNum(rCs.paired) + ' measured (' + fmtNum(rCs.measured) + '/' + fmtNum(rCs.attempts) + ' att)'));
+        line.appendChild(el('span', null, fmtExactInt(rCs.cached) + ' / ' + fmtExactInt(rCs.paired) + ' measured (' + fmtNum(rCs.measured) + '/' + fmtNum(rCs.attempts) + ' att)'));
         td4.appendChild(line);
       } else if (rCs.kind === 'low_sample') {
         const line = el('div', { class: 'sub-line mono cache-inline' });
         line.appendChild(el('span', { class: 'hit-pill low' }, 'Low sample'));
-        line.appendChild(el('span', null, fmtNum(rCs.cached) + ' / ' + fmtNum(rCs.paired) + ' tok measured (' + fmtNum(rCs.measured) + '/' + fmtNum(rCs.attempts) + ' att)'));
+        line.appendChild(el('span', null, fmtExactInt(rCs.cached) + ' / ' + fmtExactInt(rCs.paired) + ' tok measured (' + fmtNum(rCs.measured) + '/' + fmtNum(rCs.attempts) + ' att)'));
         td4.appendChild(line);
       } else if (rCs.kind === 'unreported') {
         td4.appendChild(el('div', { class: 'sub-line mono' }, 'Cache unreported (0/' + rCs.attempts + ' att)'));
@@ -1691,12 +1702,12 @@ export const UI_CLIENT_JS = `(function () {
     const rPaired = rCached + rUncached;
     const rCachedVal = rMeasuredCached > 0
       ? (rPaired >= CACHE_LOW_SAMPLE_TOKENS
-        ? fmtNum(rCached) + ' (' + ((rCached / rPaired) * 100).toFixed(1) + '% of ' + fmtNum(rPaired) + ' measured)'
-        : fmtNum(rCached) + ' / ' + fmtNum(rPaired) + ' tok measured (Low sample)')
+        ? fmtExactInt(rCached) + ' (' + ((rCached / rPaired) * 100).toFixed(1) + '% of ' + fmtExactInt(rPaired) + ' measured)'
+        : fmtExactInt(rCached) + ' / ' + fmtExactInt(rPaired) + ' tok measured (Low sample)')
       : 'Unreported';
     s3.appendChild(kvRow('Input tokens (gross)', fmtNum(r.tokens.input), true));
     s3.appendChild(kvRow('Cached input (measured)', rCachedVal, true));
-    s3.appendChild(kvRow('Uncached input (measured)', rMeasuredCached > 0 ? fmtNum(rUncached) : 'Unreported', true));
+    s3.appendChild(kvRow('Uncached input (measured)', rMeasuredCached > 0 ? fmtExactInt(rUncached) : 'Unreported', true));
     s3.appendChild(kvRow('Cache reporting coverage', fmtNum(rMeasuredCached) + ' / ' + fmtNum(rAttempts) + ' attempts' + (rUnkCached > 0 ? ' (' + fmtNum(rUnkCached) + ' unknown)' : ''), true));
     s3.appendChild(kvRow('Output tokens', fmtNum(r.tokens.output), true));
     s3.appendChild(kvRow('Reasoning (in output)', fmtNum(r.tokens.reasoning), true));
@@ -1806,6 +1817,11 @@ function fmtStaticNum(n: number): string {
   return String(Math.round(n));
 }
 
+function fmtStaticExactInt(n: number): string {
+  if (!Number.isFinite(n)) return '—';
+  return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
 function fmtStaticCountdown(epochMs: number, nowMs: number): string {
   const rem = Math.max(0, Math.ceil((epochMs - nowMs) / 1000));
   if (rem <= 0) return 'Due now';
@@ -1875,9 +1891,9 @@ function renderStaticCardCacheHtml(t: Pick<UiSnapshot['totals'], 'attempts' | 'i
   }
   const meta = `${fmtStaticNum(cs.measured)}/${fmtStaticNum(cs.attempts)} attempts reported cache${cs.unmeasuredInput > 0 ? ` · ${fmtStaticNum(cs.unmeasuredInput)} older/unreported` : ''}`;
   if (cs.kind === 'low_sample') {
-    return `<div class="cache-line"><span class="hit-pill low mono">Low sample</span><span class="mono text-fg">${escapeHtml(`${fmtStaticNum(cs.cached)} / ${fmtStaticNum(cs.paired)} tok measured`)}</span></div><div class="summary-sub muted mono">${escapeHtml(meta)}</div>`;
+    return `<div class="cache-line"><span class="hit-pill low mono">Low sample</span><span class="mono text-fg">${escapeHtml(`${fmtStaticExactInt(cs.cached)} / ${fmtStaticExactInt(cs.paired)} tok measured`)}</span></div><div class="summary-sub muted mono">${escapeHtml(meta)}</div>`;
   }
-  return `<div class="cache-line"><span class="hit-pill mono">${escapeHtml(`${cs.pctExact}% cache hit`)}</span><span class="mono text-fg">${escapeHtml(`${fmtStaticNum(cs.cached)} / ${fmtStaticNum(cs.paired)} measured`)}</span></div><div class="summary-sub muted mono">${escapeHtml(meta)}</div>`;
+  return `<div class="cache-line"><span class="hit-pill mono">${escapeHtml(`${cs.pctExact}% cache hit`)}</span><span class="mono text-fg">${escapeHtml(`${fmtStaticExactInt(cs.cached)} / ${fmtStaticExactInt(cs.paired)} measured`)}</span></div><div class="summary-sub muted mono">${escapeHtml(meta)}</div>`;
 }
 
 function renderStaticRouteCacheHtml(t: Pick<UiSnapshot['totals'], 'attempts' | 'input' | 'cachedInput' | 'uncachedInput' | 'unknownCachedInput'>): string {
@@ -1887,9 +1903,9 @@ function renderStaticRouteCacheHtml(t: Pick<UiSnapshot['totals'], 'attempts' | '
     return `<div class="sub-line mono">${escapeHtml(`Cache unreported (0/${cs.attempts} att)`)}</div>`;
   }
   if (cs.kind === 'low_sample') {
-    return `<div class="sub-line mono cache-inline"><span class="hit-pill low">Low sample</span><span>${escapeHtml(`${fmtStaticNum(cs.cached)} / ${fmtStaticNum(cs.paired)} tok measured (${fmtStaticNum(cs.measured)}/${fmtStaticNum(cs.attempts)} att)`)}</span></div>`;
+    return `<div class="sub-line mono cache-inline"><span class="hit-pill low">Low sample</span><span>${escapeHtml(`${fmtStaticExactInt(cs.cached)} / ${fmtStaticExactInt(cs.paired)} tok measured (${fmtStaticNum(cs.measured)}/${fmtStaticNum(cs.attempts)} att)`)}</span></div>`;
   }
-  return `<div class="sub-line mono cache-inline"><span class="hit-pill">${escapeHtml(`${cs.pctRounded}% hit`)}</span><span>${escapeHtml(`${fmtStaticNum(cs.cached)} / ${fmtStaticNum(cs.paired)} measured (${fmtStaticNum(cs.measured)}/${fmtStaticNum(cs.attempts)} att)`)}</span></div>`;
+  return `<div class="sub-line mono cache-inline"><span class="hit-pill">${escapeHtml(`${cs.pctRounded}% hit`)}</span><span>${escapeHtml(`${fmtStaticExactInt(cs.cached)} / ${fmtStaticExactInt(cs.paired)} measured (${fmtStaticNum(cs.measured)}/${fmtStaticNum(cs.attempts)} att)`)}</span></div>`;
 }
 
 function staticPoolMeta(snapshot: UiSnapshot): { tone: string; label: string } {
@@ -1939,6 +1955,9 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
       }
     } else if (snapshot.poolState === 'working' && coolingTotal > 0) {
       poolSub = `${snapshot.activeRequests} active · ${snapshot.routableCount} ready · ${coolingTotal} cooling down${breakdownParen}.`;
+    } else if (snapshot.poolState === 'transient_error' && snapshot.routableCount > 0 && coolingTotal > 0) {
+      const readyPart = `${snapshot.routableCount} route${snapshot.routableCount === 1 ? '' : 's'} ready now`;
+      poolSub = `${readyPart} · ${coolingTotal} cooling down${breakdownParen}.`;
     } else if (snapshot.poolState === 'provider_exhausted' && coolingTotal > 0) {
       poolSub = `${snapshot.routableCount} ready · ${coolingTotal} cooling down${breakdownParen}.`;
     }

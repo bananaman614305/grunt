@@ -481,10 +481,10 @@ describe('matched-denominator diagnostics, legacy SQLite rows, and dashboard cov
     expect(snap.totals).toMatchObject({ input: 1_502_000, cachedInput: 1500, uncachedInput: 500, unknownCachedInput: 5, attempts: 7 });
     const html = renderStaticSnapshotHtml(snap);
     expect(html).toContain('75.0% cache hit');
-    expect(html).toContain('1.5K / 2.0K measured');
+    expect(html).toContain('1,500 / 2,000 measured');
     expect(html).toContain('2/7 attempts reported cache · 1.50M older/unreported');
     expect(html).toContain('75% hit');
-    expect(html).toContain('1.5K / 2.0K measured (2/4 att)');
+    expect(html).toContain('1,500 / 2,000 measured (2/4 att)');
     expect(html).toContain('Cache unreported (0/3 att)');
     expect(html).not.toContain('<script');
 
@@ -565,7 +565,7 @@ describe('matched-denominator diagnostics, legacy SQLite rows, and dashboard cov
     expect(differingHtml).toContain('Cache split unreported (0/5 attempts)');
     expect(differingHtml).toContain('Cache unreported (0/3 att)');
     expect(differingHtml).toContain('75% hit');
-    expect(differingHtml).toContain('1.5K / 2.0K measured (2/2 att)');
+    expect(differingHtml).toContain('1,500 / 2,000 measured (2/2 att)');
 
     // Low-sample guard: measured input tokens below CACHE_LOW_SAMPLE_TOKENS (1000) renders Low sample with raw counts instead of 0%,
     // including 0/148 probe traffic and 0/0 measured input edge cases.

@@ -1075,9 +1075,14 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     expect(dom.el('sumDot').className).toBe('dot warning');
     expect(dom.el('sumStateSub').textContent).toBe('Failover in progress across healthy providers');
 
-    await dom.setSnapshot({ ...snap, poolState: 'transient_error', poolReason: '1 route cooling down from transient errors; 2 still routable' });
+    const transientSnap = { ...snap, poolState: 'transient_error' as const, poolReason: '1 route cooling down from transient errors; 2 still routable' };
+    await dom.setSnapshot(transientSnap);
     expect(dom.el('sumState').textContent).toBe('Transient error');
     expect(dom.el('sumDot').className).toBe('dot warning');
+    expect(dom.el('sumStateSub').textContent).toBe('2 routes ready now · 3 cooling down (2 limited, 1 errored).');
+    const transientStatic = renderStaticSnapshotHtml(transientSnap);
+    expect(transientStatic).toContain('Transient error');
+    expect(transientStatic).toContain('2 routes ready now · 3 cooling down (2 limited, 1 errored).');
 
     await dom.setSnapshot({ ...snap, poolState: 'provider_exhausted' });
     expect(dom.el('sumState').textContent).toBe('Provider exhausted');
@@ -1138,6 +1143,13 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
               outputTokens: 72_000, reasoningTokens: 28_000, unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 0
             },
             {
+              hour: prevHour,
+              dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'tokenharbor' },
+              count: 10, durationCount: 10, durationSumMs: 10000, durationMaxMs: 1500, durationHistogram: hist,
+              inputTokens: 500_000, cachedInputTokens: 0, uncachedInputTokens: 0,
+              outputTokens: 10_000, reasoningTokens: 0, unknownInput: 0, unknownCachedInput: 10, unknownOutput: 0, unknownReasoning: 10
+            },
+            {
               hour: curHour,
               dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'runcrate' },
               count: 4, durationCount: 4, durationSumMs: 4000, durationMaxMs: 1200, durationHistogram: hist,
@@ -1152,23 +1164,28 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
 
     const dom = await renderClientDom(snap, now);
 
-    // Card 2 leads with measured cache hit pill, explicit cached/measured denominator, and older/unreported note.
+    // Card 2 leads with measured cache hit pill, exact grouped cached/measured denominator, and older/unreported note.
     expect(dom.el('sumTokCache').children[0]?.className).toContain('hit-pill');
     expect(dom.el('sumTokCache').children[0]?.textContent).toBe('90.0% cache hit');
-    expect(dom.el('sumTokCache').children[1]?.textContent).toBe('1.85M / 2.06M measured');
-    expect(dom.el('sumTokCacheMeta').textContent).toContain('38/138 attempts reported cache');
-    expect(dom.el('sumTokCacheMeta').textContent).toContain('5.00M older/unreported');
+    expect(dom.el('sumTokCache').children[1]?.textContent).toBe('1,855,000 / 2,060,148 measured');
+    expect(dom.el('sumTokCacheMeta').textContent).toContain('38/148 attempts reported cache');
+    expect(dom.el('sumTokCacheMeta').textContent).toContain('5.50M older/unreported');
 
-    // Routes table shows hit pill on Kilo, Low sample on Runcrate (no 0%), and Cache unreported on TokenHarbor.
+    // Routes table shows exact grouped hit split on Kilo, Low sample on Runcrate (no 0%), and Cache unreported on TokenHarbor.
     const routeRowTexts = dom.el('routesTbody').children.map(tr => tr.textContent);
-    expect(routeRowTexts.find(t => t.includes('Kilo'))).toContain('90% hit1.85M / 2.06M measured (34/34 att)');
+    expect(routeRowTexts.find(t => t.includes('Kilo'))).toContain('90% hit1,855,000 / 2,060,000 measured (34/34 att)');
     const runcrateText = routeRowTexts.find(t => t.includes('Runcrate'))!;
     expect(runcrateText).toContain('Low sample');
     expect(runcrateText).toContain('0 / 148 tok measured (4/4 att)');
     expect(runcrateText).not.toContain('0%');
-    expect(routeRowTexts.find(t => t.includes('TokenHarbor'))).toContain('Cache unreported (0/100 att)');
+    expect(routeRowTexts.find(t => t.includes('TokenHarbor'))).toContain('Cache unreported (0/110 att)');
 
-    // Chart smart-selects prevHour (index 1, substantive traffic) rather than partial curHour (index 2, 148 measured tokens).
+    // Static snapshot HTML also renders exact grouped measured counts.
+    const mixedStatic = renderStaticSnapshotHtml(snap);
+    expect(mixedStatic).toContain('1,855,000 / 2,060,148 measured');
+    expect(mixedStatic).toContain('1,855,000 / 2,060,000 measured (34/34 att)');
+
+    // Chart smart-selects prevHour (index 1, substantive mixed-coverage traffic) rather than partial curHour (index 2, 148 measured tokens).
     const bars = dom.el('chartBars').children;
     expect(bars).toHaveLength(3);
     expect(bars[1]?.className).toContain('selected');
@@ -1176,7 +1193,8 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     expect(bars[2]?.className).not.toContain('selected');
     expect(dom.el('chartAxis').textContent).toContain('(in progress)');
     expect(dom.el('chartReadout').textContent).toContain('90.0% hit');
-    expect(dom.el('chartReadout').textContent).toContain('1.85M / 2.06M measured');
+    expect(dom.el('chartReadout').textContent).toContain('1,855,000 / 2,060,000 measured (34/44 att)');
+    expect(dom.el('chartReadout').textContent).toContain('500K older/unreported');
 
     // Clicking the partial current UTC hour pins selection and renders Low sample instead of 0%.
     bars[2]!.click();
