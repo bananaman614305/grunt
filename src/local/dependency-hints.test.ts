@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -8,7 +9,6 @@ import {
   SQUIRE_UPDATE_COMMAND,
   binaryInstallCommand,
   bwrapInstallCommand,
-  formatInstallGuidance,
   gitInstallCommand,
   harnessInstallCommand,
   missingBinaryMessage,
@@ -86,7 +86,7 @@ describe('dependency-hints', () => {
         .toContain('nvm install 22');
     });
 
-    it('covers Windows fnm, winget, choco, scoop, and official no-WinGet PowerShell MSI fallback', () => {
+    it('covers Windows fnm, winget, choco, scoop, and direct no-WinGet PowerShell MSI fallback', () => {
       expect(nodeInstallCommand({ platform: 'win32', hasCommand: has('fnm') })).toBe('fnm install 22 && fnm use 22');
       expect(nodeInstallCommand({ platform: 'win32', hasCommand: has('winget') }))
         .toBe('winget install --id OpenJS.NodeJS.LTS -e');
@@ -95,15 +95,14 @@ describe('dependency-hints', () => {
       expect(nodeInstallCommand({ platform: 'win32', hasCommand: has('scoop') }))
         .toBe('scoop install nodejs-lts');
 
+      const expectedX64 = `$v=(Invoke-RestMethod https://nodejs.org/dist/index.json | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1).version; $f="node-$v-x64.msi"; Invoke-WebRequest "https://nodejs.org/dist/$v/$f" -OutFile "$env:TEMP\\$f"; Start-Process msiexec.exe -Wait -ArgumentList '/i',"$env:TEMP\\$f"`;
       const fallbackX64 = nodeInstallCommand({ platform: 'win32', arch: 'x64', hasCommand: has() });
+      expect(fallbackX64).toBe(expectedX64);
+      expect(fallbackX64).not.toMatch(/^powershell\b/i);
       expect(fallbackX64).not.toContain('winget');
-      expect(fallbackX64).toContain('https://nodejs.org/dist/index.json');
-      expect(fallbackX64).toContain('node-$v-x64.msi');
-      expect(fallbackX64).toContain('msiexec.exe');
 
-      const fallbackArm64 = nodeInstallCommand({ platform: 'win32', arch: 'arm64', hasCommand: has() });
-      expect(fallbackArm64).not.toContain('winget');
-      expect(fallbackArm64).toContain('node-$v-arm64.msi');
+      const expectedArm64 = `$v=(Invoke-RestMethod https://nodejs.org/dist/index.json | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1).version; $f="node-$v-arm64.msi"; Invoke-WebRequest "https://nodejs.org/dist/$v/$f" -OutFile "$env:TEMP\\$f"; Start-Process msiexec.exe -Wait -ArgumentList '/i',"$env:TEMP\\$f"`;
+      expect(nodeInstallCommand({ platform: 'win32', arch: 'arm64', hasCommand: has() })).toBe(expectedArm64);
     });
   });
 
@@ -122,6 +121,7 @@ describe('dependency-hints', () => {
     expect(npmInstallCommand({ platform: 'darwin', hasCommand: has('brew') })).toContain('brew install node@22');
     expect(npmInstallCommand({ platform: 'win32', hasCommand: has('winget') })).toBe('winget install --id OpenJS.NodeJS.LTS -e');
     expect(npmInstallCommand({ platform: 'win32', hasCommand: has() })).not.toContain('winget');
+    expect(npmInstallCommand({ platform: 'win32', hasCommand: has() })).not.toMatch(/^powershell\b/i);
     expect(npmInstallCommand({ platform: 'win32', hasCommand: has() })).toContain('https://nodejs.org/dist/index.json');
 
     expect(bwrapInstallCommand({ platform: 'linux', hasCommand: has('apt-get') })).toBe('sudo apt-get update && sudo apt-get install -y bubblewrap');
@@ -129,7 +129,8 @@ describe('dependency-hints', () => {
     expect(bwrapInstallCommand({ platform: 'linux', hasCommand: has('pacman') })).toBe('sudo pacman -S --needed bubblewrap');
     expect(bwrapInstallCommand({ platform: 'linux', hasCommand: has('apk') })).toBe('sudo apk add bubblewrap');
     expect(bwrapInstallCommand({ platform: 'linux', hasCommand: has('zypper') })).toBe('sudo zypper install -y bubblewrap');
-    expect(bwrapInstallCommand({ platform: 'linux', hasCommand: has() })).toBeUndefined();
+    expect(bwrapInstallCommand({ platform: 'linux', hasCommand: has('xbps-install') })).toBe('sudo xbps-install -Sy bubblewrap');
+    expect(bwrapInstallCommand({ platform: 'linux', hasCommand: has('nix-env') })).toBe('nix-env -iA nixpkgs.bubblewrap');
 
     expect(uvInstallCommand({ platform: 'linux', hasCommand: has() })).toBe('curl -LsSf https://astral.sh/uv/install.sh | sh');
     expect(uvInstallCommand({ platform: 'darwin', hasCommand: has('brew') })).toBe('brew install uv');
@@ -137,17 +138,19 @@ describe('dependency-hints', () => {
     expect(uvInstallCommand({ platform: 'win32', hasCommand: has('winget') })).toBe('winget install --id astral-sh.uv -e');
     expect(uvInstallCommand({ platform: 'win32', hasCommand: has() })).toContain('astral.sh/uv/install.ps1');
 
-    // Never suggest unversioned distro python3 (e.g. Debian 12 ships Python 3.11) or mislabel uv-only as Python 3.12+.
+    // Never suggest unversioned distro python3 (e.g. Debian 12 ships Python 3.11) or shadow macOS python3 without PATH update.
     expect(python312InstallCommand({ platform: 'linux', hasCommand: has('apt-get') })).toBeUndefined();
     expect(python312InstallCommand({ platform: 'linux', hasCommand: has('dnf') })).toBeUndefined();
     expect(python312InstallCommand({ platform: 'linux', hasCommand: has('pacman') })).toBeUndefined();
-    expect(python312InstallCommand({ platform: 'darwin', hasCommand: has('brew') })).toBe('brew install python@3.12');
+    expect(python312InstallCommand({ platform: 'darwin', hasCommand: has('brew') }))
+      .toBe('brew install python@3.12 && export PATH="$(brew --prefix python@3.12)/libexec/bin:$PATH" && python3 --version');
     expect(python312InstallCommand({ platform: 'win32', hasCommand: has('winget') })).toBe('winget install --id Python.Python.3.12 -e');
     expect(python312InstallCommand({ platform: 'win32', hasCommand: has() })).toBeUndefined();
 
     expect(pythonInstallCommand({ platform: 'linux', hasCommand: has('apt-get') }))
       .toBe('curl -LsSf https://astral.sh/uv/install.sh | sh && uv python install 3.12');
-    expect(pythonInstallCommand({ platform: 'darwin', hasCommand: has('brew') })).toBe('brew install python@3.12');
+    expect(pythonInstallCommand({ platform: 'darwin', hasCommand: has('brew') }))
+      .toBe('brew install python@3.12 && export PATH="$(brew --prefix python@3.12)/libexec/bin:$PATH" && python3 --version');
     expect(pythonInstallCommand({ platform: 'win32', hasCommand: has('winget') })).toBe('winget install --id Python.Python.3.12 -e');
     expect(pythonInstallCommand({ platform: 'win32', hasCommand: has() }))
       .toContain('uv python install 3.12');
@@ -159,52 +162,61 @@ describe('dependency-hints', () => {
 
     const macBrewVibe = mistralVibeRuntimeMessage({ platform: 'darwin', hasCommand: has('brew') });
     expect(macBrewVibe).toContain('Run: brew install uv');
-    expect(macBrewVibe).toContain('Or install Python 3.12+: brew install python@3.12');
+    expect(macBrewVibe).toContain('Or install Python 3.12+: brew install python@3.12 && export PATH="$(brew --prefix python@3.12)/libexec/bin:$PATH" && python3 --version');
 
     expect(gitInstallCommand({ platform: 'linux', hasCommand: has('apt-get') })).toBe('sudo apt-get update && sudo apt-get install -y git');
-    expect(gitInstallCommand({ platform: 'linux', hasCommand: has() })).toBeUndefined();
     expect(gitInstallCommand({ platform: 'darwin', hasCommand: has('brew') })).toBe('brew install git');
     expect(gitInstallCommand({ platform: 'darwin', hasCommand: has() })).toBe('xcode-select --install');
     expect(gitInstallCommand({ platform: 'win32', hasCommand: has('winget') })).toBe('winget install --id Git.Git -e');
-    expect(gitInstallCommand({ platform: 'win32', hasCommand: has() })).toBeUndefined();
+    expect(gitInstallCommand({ platform: 'win32', hasCommand: has() })).toBe("Start-Process 'https://git-scm.com/downloads/win'");
 
     expect(tarInstallCommand({ platform: 'linux', hasCommand: has('apt-get') })).toBe('sudo apt-get update && sudo apt-get install -y tar');
     expect(tarInstallCommand({ platform: 'linux', hasCommand: has('dnf') })).toBe('sudo dnf install -y tar');
-    expect(tarInstallCommand({ platform: 'linux', hasCommand: has() })).toBeUndefined();
     expect(tarInstallCommand({ platform: 'darwin', hasCommand: has() })).toBe('xcode-select --install');
     expect(tarInstallCommand({ platform: 'win32', hasCommand: has('winget') })).toBe('winget install --id GnuWin32.Tar -e');
 
     expect(tmuxInstallCommand({ platform: 'linux', hasCommand: has('apt-get') })).toBe('sudo apt-get update && sudo apt-get install -y tmux');
-    expect(tmuxInstallCommand({ platform: 'linux', hasCommand: has() })).toBeUndefined();
     expect(tmuxInstallCommand({ platform: 'darwin', hasCommand: has('brew') })).toBe('brew install tmux');
-    expect(tmuxInstallCommand({ platform: 'darwin', hasCommand: has() })).toBeUndefined();
+    expect(tmuxInstallCommand({ platform: 'darwin', hasCommand: has() })).toContain('Homebrew/install/HEAD/install.sh');
 
     expect(scriptUtilInstallCommand({ platform: 'linux', hasCommand: has('apt-get') })).toBe('sudo apt-get update && sudo apt-get install -y bsdutils');
     expect(scriptUtilInstallCommand({ platform: 'linux', hasCommand: has('dnf') })).toBe('sudo dnf install -y util-linux');
-    expect(scriptUtilInstallCommand({ platform: 'linux', hasCommand: has() })).toBeUndefined();
     expect(scriptUtilInstallCommand({ platform: 'darwin', hasCommand: has() })).toBe('xcode-select --install');
 
-    const noMgrBwrap = formatInstallGuidance(
-      'Sandboxed app providers require bubblewrap (bwrap).',
+    // No-manager Linux fallbacks never blindly execute apt-get; they inspect /etc/os-release and print the distro's installer.
+    for (const cmd of [
       bwrapInstallCommand({ platform: 'linux', hasCommand: has() }),
-      { packageName: 'bubblewrap', verifyCommand: 'bwrap --version' },
-      'npx usegrunt setup'
-    );
-    expect(noMgrBwrap).not.toContain('apt-get');
-    expect(noMgrBwrap).toContain('bubblewrap');
-    expect(noMgrBwrap).toContain('bwrap --version');
-    expect(noMgrBwrap).toContain('npx usegrunt setup');
+      gitInstallCommand({ platform: 'linux', hasCommand: has() }),
+      tarInstallCommand({ platform: 'linux', hasCommand: has() }),
+      tmuxInstallCommand({ platform: 'linux', hasCommand: has() }),
+      scriptUtilInstallCommand({ platform: 'linux', hasCommand: has() })
+    ]) {
+      expect(cmd).toContain('/etc/os-release');
+      expect(cmd).not.toMatch(/^sudo apt-get\b/);
+    }
 
-    const noMgrMissingGit = missingBinaryMessage('git', 'git is not installed or executable on PATH', { platform: 'linux', hasCommand: has() });
-    expect(noMgrMissingGit).not.toContain('apt-get');
-    expect(noMgrMissingGit).toContain('command -v git');
+    if (process.platform === 'linux') {
+      const bwrapLookup = bwrapInstallCommand({ platform: 'linux', hasCommand: has() });
+      const liveOut = execFileSync('/bin/sh', ['-c', bwrapLookup], { env: { PATH: '' }, encoding: 'utf8' });
+      expect(liveOut).toContain('OS: ');
+      expect(liveOut).toContain('bubblewrap');
+
+      // Exercise the exact POSIX case branches across multiple distros with empty PATH.
+      const scriptLookup = scriptUtilInstallCommand({ platform: 'linux', hasCommand: has() });
+      const branchOnly = scriptLookup.replace('. /etc/os-release 2>/dev/null; ', '');
+      const fedoraOut = execFileSync('/bin/sh', ['-c', `ID=fedora; PRETTY_NAME="Fedora 41"; ${branchOnly}`], { env: { PATH: '' }, encoding: 'utf8' });
+      expect(fedoraOut).toContain('Run: sudo dnf install -y util-linux');
+      const debianOut = execFileSync('/bin/sh', ['-c', `ID=debian; PRETTY_NAME="Debian 12"; ${branchOnly}`], { env: { PATH: '' }, encoding: 'utf8' });
+      expect(debianOut).toContain('Run: sudo apt-get update && sudo apt-get install -y bsdutils');
+      const archOut = execFileSync('/bin/sh', ['-c', `ID=arch; PRETTY_NAME="Arch Linux"; ${branchOnly}`], { env: { PATH: '' }, encoding: 'utf8' });
+      expect(archOut).toContain('Run: sudo pacman -S --needed util-linux');
+    }
 
     expect(uvAndGitInstallGuidance('Install uv and Git.', ['git', 'uv'], { platform: 'linux', hasCommand: has('apt-get') }))
       .toContain('Run: sudo apt-get update && sudo apt-get install -y git && curl -LsSf https://astral.sh/uv/install.sh | sh');
     const noMgrNous = uvAndGitInstallGuidance('Install uv and Git.', ['git', 'uv'], { platform: 'linux', hasCommand: has() });
-    expect(noMgrNous).not.toContain('apt-get');
-    expect(noMgrNous).toContain('git --version');
-    expect(noMgrNous).toContain('Run: curl -LsSf https://astral.sh/uv/install.sh | sh');
+    expect(noMgrNous).toContain('Run (Git): . /etc/os-release');
+    expect(noMgrNous).toContain('Run (uv): curl -LsSf https://astral.sh/uv/install.sh | sh');
   });
 
   it('provides verified Trusty Squire, harness, binary, and system recovery commands', () => {

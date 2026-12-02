@@ -111,9 +111,9 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
     connect: 'pass', passBackground: true, passApproved: true, preferDirectFailureReason: true,
     failure: () => {
       const gitCmd = gitInstallCommand();
-      const installHint = gitCmd
-        ? `If uv or Git is missing, run: ${gitCmd} && ${uvInstallCommand()}`
-        : `If uv is missing, run: ${uvInstallCommand()} (and install git with your system package manager)`;
+      const installHint = gitCmd.includes('case ')
+        ? `Install uv (${uvInstallCommand()}) and locate your Git package (${gitCmd})`
+        : `If uv or Git is missing, run: ${gitCmd} && ${uvInstallCommand()}`;
       return `Nous setup needs Hermes device approval or an official Hermes installation. ${installHint}, then run usegrunt add nous; other free routes continue.`;
     }
   },

@@ -20,6 +20,17 @@ const HARNESS_INSTALL_COMMANDS: Record<string, string> = {
   claude: 'npm install --global @anthropic-ai/claude-code'
 };
 
+interface LinuxPackageNames {
+  debian: string;
+  rpm: string;
+  arch: string;
+  alpine: string;
+  suse: string;
+  void?: string;
+  nix?: string;
+  generic: string;
+}
+
 function envPathValue(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
   if (platform !== 'win32') return env.PATH ?? '/usr/local/bin:/usr/bin:/bin';
   const entry = Object.entries(env).find(([key]) => key.toUpperCase() === 'PATH');
@@ -74,6 +85,44 @@ function safeCliPath(path: string, platform: NodeJS.Platform): string {
   return shellQuote(clean);
 }
 
+/**
+ * Concrete POSIX command (built-ins only, works even with empty PATH) that
+ * identifies the Linux distro from /etc/os-release and prints the exact install
+ * command for the missing package without assuming apt-get exists.
+ */
+function linuxDistroLookupCommand(pkgs: LinuxPackageNames): string {
+  const voidPkg = pkgs.void ?? pkgs.generic;
+  return [
+    '. /etc/os-release 2>/dev/null;',
+    'echo "OS: ${PRETTY_NAME:-unknown} (${ID:-unknown})";',
+    'case "${ID:-} ${ID_LIKE:-}" in',
+    `*debian*|*ubuntu*) echo "Run: sudo apt-get update && sudo apt-get install -y ${pkgs.debian}" ;;`,
+    `*fedora*|*rhel*|*centos*) echo "Run: sudo dnf install -y ${pkgs.rpm}" ;;`,
+    `*arch*) echo "Run: sudo pacman -S --needed ${pkgs.arch}" ;;`,
+    `*alpine*) echo "Run: sudo apk add ${pkgs.alpine}" ;;`,
+    `*suse*) echo "Run: sudo zypper install -y ${pkgs.suse}" ;;`,
+    `*void*) echo "Run: sudo xbps-install -Sy ${voidPkg}" ;;`,
+    `*) echo "Install package: ${pkgs.generic} (see \${HOME_URL:-your distro package index})" ;;`,
+    'esac'
+  ].join(' ');
+}
+
+function linuxPackageInstallCommand(
+  pkgs: LinuxPackageNames,
+  hasCommand: (binary: string) => boolean,
+  options: { brewPackage?: string } = {}
+): string {
+  if (hasCommand('apt-get')) return `sudo apt-get update && sudo apt-get install -y ${pkgs.debian}`;
+  if (hasCommand('dnf')) return `sudo dnf install -y ${pkgs.rpm}`;
+  if (hasCommand('pacman')) return `sudo pacman -S --needed ${pkgs.arch}`;
+  if (hasCommand('apk')) return `sudo apk add ${pkgs.alpine}`;
+  if (hasCommand('zypper')) return `sudo zypper install -y ${pkgs.suse}`;
+  if (hasCommand('xbps-install')) return `sudo xbps-install -Sy ${pkgs.void ?? pkgs.generic}`;
+  if (pkgs.nix && hasCommand('nix-env')) return `nix-env -iA nixpkgs.${pkgs.nix}`;
+  if (options.brewPackage && hasCommand('brew')) return `brew install ${options.brewPackage}`;
+  return linuxDistroLookupCommand(pkgs);
+}
+
 /** Format a scannable CLI guidance message with an exact copy-pasteable command. */
 export function withRunHint(message: string, command: string, followUp?: string): string {
   const lines = [message, `Run: ${command}`];
@@ -81,25 +130,14 @@ export function withRunHint(message: string, command: string, followUp?: string)
   return lines.join('\n');
 }
 
-/** Format install guidance using a detected package manager command or an honest manual package instruction. */
-export function formatInstallGuidance(
-  message: string,
-  command: string | undefined,
-  fallback: { packageName: string; verifyCommand: string },
-  followUp?: string
-): string {
-  if (command) return withRunHint(message, command, followUp);
-  const lines = [
-    message,
-    `Install the ${fallback.packageName} package using your system package manager, then verify with: ${fallback.verifyCommand}`
-  ];
-  if (followUp) lines.push(`Then run: ${followUp}`);
-  return lines.join('\n');
-}
-
+/**
+ * Direct PowerShell command (no outer double-quoted `powershell -Command "..."`
+ * wrapper, so variables `$v`, `$f`, and `$_` are never prematurely expanded when
+ * pasted directly into PowerShell).
+ */
 function windowsNodeOfficialInstallerCommand(arch: string): string {
   const msiArch = arch === 'arm64' ? 'arm64' : 'x64';
-  return `powershell -NoProfile -Command "$v=(Invoke-RestMethod https://nodejs.org/dist/index.json|Where-Object{$_.version -like 'v22.*'}|Select-Object -First 1).version; $f=\\"node-$v-${msiArch}.msi\\"; Invoke-WebRequest \\"https://nodejs.org/dist/$v/$f\\" -OutFile \\"$env:TEMP\\$f\\"; Start-Process msiexec.exe -Wait -ArgumentList \\"/i\\",\\"$env:TEMP\\$f\\""`;
+  return `$v=(Invoke-RestMethod https://nodejs.org/dist/index.json | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1).version; $f="node-$v-${msiArch}.msi"; Invoke-WebRequest "https://nodejs.org/dist/$v/$f" -OutFile "$env:TEMP\\$f"; Start-Process msiexec.exe -Wait -ArgumentList '/i',"$env:TEMP\\$f"`;
 }
 
 export function nodeInstallCommand(depEnv?: DependencyEnv): string {
@@ -148,16 +186,14 @@ export function npmInstallCommand(depEnv?: DependencyEnv): string {
   return nodeInstallCommand(depEnv);
 }
 
-export function bwrapInstallCommand(depEnv?: DependencyEnv): string | undefined {
+export function bwrapInstallCommand(depEnv?: DependencyEnv): string {
   const { platform, hasCommand } = resolveEnv(depEnv);
   if (platform === 'darwin') return 'xcode-select --install';
   if (platform === 'win32') return 'wsl --install';
-  if (hasCommand('apt-get')) return 'sudo apt-get update && sudo apt-get install -y bubblewrap';
-  if (hasCommand('dnf')) return 'sudo dnf install -y bubblewrap';
-  if (hasCommand('pacman')) return 'sudo pacman -S --needed bubblewrap';
-  if (hasCommand('apk')) return 'sudo apk add bubblewrap';
-  if (hasCommand('zypper')) return 'sudo zypper install -y bubblewrap';
-  return undefined;
+  return linuxPackageInstallCommand(
+    { debian: 'bubblewrap', rpm: 'bubblewrap', arch: 'bubblewrap', alpine: 'bubblewrap', suse: 'bubblewrap', nix: 'bubblewrap', generic: 'bubblewrap' },
+    hasCommand
+  );
 }
 
 export function uvInstallCommand(depEnv?: DependencyEnv): string {
@@ -173,13 +209,16 @@ export function uvInstallCommand(depEnv?: DependencyEnv): string {
 
 /**
  * Returns a version-pinned Python 3.12+ native package install command only on
- * platforms/package managers that guarantee Python 3.12+ (avoiding unversioned
- * distro `python3` packages such as Debian 12's Python 3.11).
+ * platforms/package managers that guarantee `python3` resolves to Python 3.12+.
+ * On macOS with Homebrew, includes prepending `python@3.12/libexec/bin` to PATH
+ * and verifying `python3 --version` so an older system python3 does not shadow it.
  */
 export function python312InstallCommand(depEnv?: DependencyEnv): string | undefined {
   const { platform, hasCommand } = resolveEnv(depEnv);
   if (platform === 'win32' && hasCommand('winget')) return 'winget install --id Python.Python.3.12 -e';
-  if (platform === 'darwin' && hasCommand('brew')) return 'brew install python@3.12';
+  if (platform === 'darwin' && hasCommand('brew')) {
+    return 'brew install python@3.12 && export PATH="$(brew --prefix python@3.12)/libexec/bin:$PATH" && python3 --version';
+  }
   return undefined;
 }
 
@@ -194,7 +233,7 @@ export function pythonInstallCommand(depEnv?: DependencyEnv): string {
     : `${uvCmd} && uv python install 3.12`;
 }
 
-/** Formats Mistral Vibe runtime recovery guidance (uv everywhere, plus native Python 3.12 only where guaranteed). */
+/** Formats Mistral Vibe runtime recovery guidance (uv everywhere, plus verified Python 3.12 where supported). */
 export function mistralVibeRuntimeMessage(depEnv?: DependencyEnv): string {
   const lines = [
     'Mistral Vibe needs uv or Python 3.12+. Install either, then rerun usegrunt setup.',
@@ -206,65 +245,60 @@ export function mistralVibeRuntimeMessage(depEnv?: DependencyEnv): string {
   return lines.join('\n');
 }
 
-export function gitInstallCommand(depEnv?: DependencyEnv): string | undefined {
+export function gitInstallCommand(depEnv?: DependencyEnv): string {
   const { platform, hasCommand } = resolveEnv(depEnv);
   if (platform === 'win32') {
     if (hasCommand('winget')) return 'winget install --id Git.Git -e';
     if (hasCommand('choco')) return 'choco install git -y';
     if (hasCommand('scoop')) return 'scoop install git';
-    return undefined;
+    return "Start-Process 'https://git-scm.com/downloads/win'";
   }
   if (platform === 'darwin') {
     if (hasCommand('brew')) return 'brew install git';
     return 'xcode-select --install';
   }
-  if (hasCommand('apt-get')) return 'sudo apt-get update && sudo apt-get install -y git';
-  if (hasCommand('dnf')) return 'sudo dnf install -y git';
-  if (hasCommand('pacman')) return 'sudo pacman -S --needed git';
-  if (hasCommand('apk')) return 'sudo apk add git';
-  if (hasCommand('zypper')) return 'sudo zypper install -y git';
-  if (hasCommand('brew')) return 'brew install git';
-  return undefined;
+  return linuxPackageInstallCommand(
+    { debian: 'git', rpm: 'git', arch: 'git', alpine: 'git', suse: 'git', nix: 'git', generic: 'git' },
+    hasCommand,
+    { brewPackage: 'git' }
+  );
 }
 
-export function tarInstallCommand(depEnv?: DependencyEnv): string | undefined {
+export function tarInstallCommand(depEnv?: DependencyEnv): string {
   const { platform, hasCommand } = resolveEnv(depEnv);
   if (platform === 'win32') {
     if (hasCommand('winget')) return 'winget install --id GnuWin32.Tar -e';
     return 'where.exe tar';
   }
   if (platform === 'darwin') return 'xcode-select --install';
-  if (hasCommand('apt-get')) return 'sudo apt-get update && sudo apt-get install -y tar';
-  if (hasCommand('dnf')) return 'sudo dnf install -y tar';
-  if (hasCommand('pacman')) return 'sudo pacman -S --needed tar';
-  if (hasCommand('apk')) return 'sudo apk add tar';
-  if (hasCommand('zypper')) return 'sudo zypper install -y tar';
-  return undefined;
+  return linuxPackageInstallCommand(
+    { debian: 'tar', rpm: 'tar', arch: 'tar', alpine: 'tar', suse: 'tar', nix: 'gnutar', generic: 'tar' },
+    hasCommand
+  );
 }
 
-export function tmuxInstallCommand(depEnv?: DependencyEnv): string | undefined {
+export function tmuxInstallCommand(depEnv?: DependencyEnv): string {
   const { platform, hasCommand } = resolveEnv(depEnv);
   if (platform === 'win32') return 'wsl --install';
-  if (platform === 'darwin') return hasCommand('brew') ? 'brew install tmux' : undefined;
-  if (hasCommand('apt-get')) return 'sudo apt-get update && sudo apt-get install -y tmux';
-  if (hasCommand('dnf')) return 'sudo dnf install -y tmux';
-  if (hasCommand('pacman')) return 'sudo pacman -S --needed tmux';
-  if (hasCommand('apk')) return 'sudo apk add tmux';
-  if (hasCommand('zypper')) return 'sudo zypper install -y tmux';
-  if (hasCommand('brew')) return 'brew install tmux';
-  return undefined;
+  if (platform === 'darwin') {
+    if (hasCommand('brew')) return 'brew install tmux';
+    return '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" && brew install tmux';
+  }
+  return linuxPackageInstallCommand(
+    { debian: 'tmux', rpm: 'tmux', arch: 'tmux', alpine: 'tmux', suse: 'tmux', nix: 'tmux', generic: 'tmux' },
+    hasCommand,
+    { brewPackage: 'tmux' }
+  );
 }
 
-export function scriptUtilInstallCommand(depEnv?: DependencyEnv): string | undefined {
+export function scriptUtilInstallCommand(depEnv?: DependencyEnv): string {
   const { platform, hasCommand } = resolveEnv(depEnv);
   if (platform === 'win32') return 'wsl --install';
   if (platform === 'darwin') return 'xcode-select --install';
-  if (hasCommand('apt-get')) return 'sudo apt-get update && sudo apt-get install -y bsdutils';
-  if (hasCommand('dnf')) return 'sudo dnf install -y util-linux';
-  if (hasCommand('pacman')) return 'sudo pacman -S --needed util-linux';
-  if (hasCommand('apk')) return 'sudo apk add util-linux';
-  if (hasCommand('zypper')) return 'sudo zypper install -y util-linux';
-  return undefined;
+  return linuxPackageInstallCommand(
+    { debian: 'bsdutils', rpm: 'util-linux', arch: 'util-linux', alpine: 'util-linux', suse: 'util-linux', void: 'util-linux', nix: 'util-linux', generic: 'util-linux' },
+    hasCommand
+  );
 }
 
 export function uvAndGitInstallGuidance(
@@ -275,22 +309,14 @@ export function uvAndGitInstallGuidance(
 ): string {
   const { platform } = resolveEnv(depEnv);
   const commands: string[] = [];
-  let manualGit = false;
-  if (missing.includes('git')) {
-    const gitCmd = gitInstallCommand(depEnv);
-    if (gitCmd) commands.push(gitCmd);
-    else manualGit = true;
-  }
+  if (missing.includes('git')) commands.push(gitInstallCommand(depEnv));
   if (missing.includes('uv')) commands.push(uvInstallCommand(depEnv));
+  if (!commands.length) commands.push(uvInstallCommand(depEnv));
   const lines = [message];
-  if (manualGit) {
-    lines.push(
-      platform === 'win32'
-        ? 'Install Git from https://git-scm.com/downloads/win, then verify with: git --version'
-        : 'Install the git package using your system package manager, then verify with: git --version'
-    );
-  }
-  if (commands.length) {
+  if (commands.length === 2 && commands[0]!.includes('case ')) {
+    lines.push(`Run (Git): ${commands[0]}`);
+    lines.push(`Run (uv): ${commands[1]}`);
+  } else {
     lines.push(`Run: ${commands.join(platform === 'win32' ? '; ' : ' && ')}`);
   }
   if (followUp) lines.push(`Then run: ${followUp}`);
@@ -404,23 +430,8 @@ export function binaryInstallCommand(binary: string, depEnv?: DependencyEnv): st
   }
 }
 
-const SYSTEM_PACKAGE_NAMES: Record<string, string> = {
-  bwrap: 'bubblewrap',
-  bubblewrap: 'bubblewrap',
-  git: 'git',
-  tar: 'tar',
-  tmux: 'tmux',
-  script: 'util-linux (or bsdutils)'
-};
-
 export function missingBinaryMessage(binary: string, baseMessage: string, depEnv?: DependencyEnv): string {
   const command = binaryInstallCommand(binary, depEnv);
   if (command) return `${baseMessage}. Run: ${command}`;
-  const name = basename(binary);
-  const normalized = name.toLowerCase().replace(/\.(?:exe|cmd|bat)$/, '');
-  const pkg = SYSTEM_PACKAGE_NAMES[normalized];
-  if (pkg) {
-    return `${baseMessage}. Install the ${pkg} package using your system package manager, verify with: command -v ${normalized}, then run: npx usegrunt setup`;
-  }
-  return `${baseMessage}. Install ${name} on PATH, then run: npx usegrunt setup`;
+  return `${baseMessage}. Install ${basename(binary)} on PATH, then run: npx usegrunt setup`;
 }

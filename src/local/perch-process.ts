@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { SourceError } from './source-contract.js';
-import { formatInstallGuidance, scriptUtilInstallCommand } from './dependency-hints.js';
+import { scriptUtilInstallCommand, withRunHint } from './dependency-hints.js';
 
 export const PERCH_VERSION = '2.4.132';
 
@@ -156,10 +156,9 @@ export async function runPerchMemorySettings(binary: string, options: PerchProce
       }
     });
     child.stderr.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > Math.min(options.maxOutputBytes ?? 65536, 65536)) fail(new SourceError('upstream', 'Perch memory settings exceeded the supported size')); });
-    child.once('error', () => fail(new SourceError('not_installed', formatInstallGuidance(
+    child.once('error', () => fail(new SourceError('not_installed', withRunHint(
       'Perch requires the native script terminal utility for isolated settings.',
       scriptUtilInstallCommand(),
-      { packageName: 'util-linux (or bsdutils)', verifyCommand: 'command -v script' },
       'usegrunt add perch'
     ))));
     child.once('close', code => {
