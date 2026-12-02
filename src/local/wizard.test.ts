@@ -1079,9 +1079,11 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
   const { recordProviderRefusal } = await import('./provider-refusal.js');
 
   vi.stubEnv('GRUNT_POSTHOG_KEY', 'phc_test_step_summary');
-  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const events: string[] = [];
+  const log = vi.spyOn(console, 'log').mockImplementation(line => { events.push(String(line)); });
   const writes: string[] = [];
   vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { writes.push(String(chunk)); return true; });
+  const bannerSpy = vi.fn(async () => { events.push('BANNER_PLAYED'); return true; });
   const tableRows = new Map<string, string>();
   const originalSet = SetupTable.prototype.set;
   vi.spyOn(SetupTable.prototype, 'set').mockImplementation(function (this: InstanceType<typeof SetupTable>, kind, name, status) {
@@ -1096,6 +1098,7 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
   const optedOut = 'freepi';
 
   await wizard(undefined, {
+    banner: bannerSpy,
     preflight: vi.fn(async () => {}),
     connectSquire: vi.fn(async opts => {
       await opts?.onSignInOpen?.({
@@ -1127,6 +1130,11 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
   const written = writes.join('');
   const allLines = [...logged, ...written.split('\n')];
   const backgroundCount = allSupported.filter(id => id !== 'kilo' && id !== 'openference' && id !== optedOut).length;
+
+  // Opening Grunt pixel miner animation runs first, right before the Clack rail.
+  expect(bannerSpy).toHaveBeenCalledOnce();
+  expect(events.indexOf('BANNER_PLAYED')).toBe(0);
+  expect(events.indexOf('┌  grunt setup')).toBe(1);
 
   // Approved Clack rail structure and single-provider checkmark (no `name status` table).
   expect(logged).toContain('┌  grunt setup');
