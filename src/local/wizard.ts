@@ -530,8 +530,8 @@ export async function loadRegistry(options: { url?: string; fetcher?: typeof fet
   } finally { await registry.close(); }
 }
 const NO_CODING_AGENT_LABEL = 'No coding agent yet';
-export async function chooseSetupHarness(): Promise<Harness | undefined> {
-  const installed = await detectHarnesses();
+export async function chooseSetupHarness(table = new SetupTable(process.stdout, { live: false })): Promise<Harness | undefined> {
+  const installed = await table.wait('Detecting installed coding harnesses', () => detectHarnesses(), true);
   if (!process.stdin.isTTY || gruntEnv('SETUP_NO_HUMAN') === '1') return installed[0];
   const missingPi = !installed.some(tool => tool.id === 'pi');
   const selected = await withTerminal(() => select({
@@ -544,8 +544,7 @@ export async function chooseSetupHarness(): Promise<Harness | undefined> {
   }));
   if (isCancel(selected)) throw new Error('Setup cancelled');
   if (selected === 'install-pi') {
-    console.log('… Installing Pi coding harness');
-    await command('npm', ['install', '--global', '@earendil-works/pi-coding-agent']);
+    await table.wait('Installing Pi', () => command('npm', ['install', '--global', '@earendil-works/pi-coding-agent']), true);
     console.log('✓ Installed Pi coding harness');
     return HARNESSES.find(tool => tool.id === 'pi');
   }
@@ -662,7 +661,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     }
     const revised = !add && Boolean(actions.chooseHarness);
     if (revised) squire?.useBatchSignup();
-    const harness = revised ? await table.wait('Detecting installed coding harnesses', () => actions.chooseHarness!(), true) : undefined;
+    const harness = revised ? await actions.chooseHarness!(table) : undefined;
     // Keys pressed from here on are ignored rather than echoed into the output.
     table.captureKeys();
     if (revised) console.log(harness ? `✓ coding agent: ${harness.name}` : `… ${NO_CODING_AGENT_LABEL}`);

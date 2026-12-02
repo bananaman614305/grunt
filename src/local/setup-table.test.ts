@@ -1,14 +1,24 @@
+import * as childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { select } from '@clack/prompts';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import type { setupFallbacks } from './fallback-setup.js';
 import { SetupTable } from './setup-table.js';
 import { withTerminal } from './terminal.js';
-import { wizard } from './wizard.js';
+import { chooseSetupHarness, wizard } from './wizard.js';
 
-vi.mock('@clack/prompts', () => Object.fromEntries(['text', 'password', 'confirm', 'select', 'multiselect'].map(name => [name, vi.fn(() => { throw new Error(`Unexpected prompt: ${name}`); })])));
+vi.mock('node:child_process', async original => {
+  const actual = await original<typeof childProcess>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
+vi.mock('@clack/prompts', () => ({
+  ...Object.fromEntries(['text', 'password', 'confirm', 'select', 'multiselect'].map(name => [name, vi.fn(() => { throw new Error(`Unexpected prompt: ${name}`); })])),
+  isCancel: (value: unknown) => typeof value === 'symbol'
+}));
 let directory: string | undefined;
 afterEach(async () => {
   vi.restoreAllMocks(); vi.unstubAllEnvs();
@@ -72,9 +82,11 @@ it.each([40, 50, 60, 80])('keeps each row on one line with no stale characters a
   }
 });
 
-it('keeps one table in place through a full setup run with interleaved output', async () => {
+it('shows Pi installation and keeps one table in place through setup', async () => {
   directory = await mkdtemp(join(tmpdir(), 'grunt-setup-table-'));
   vi.stubEnv('GRUNT_CONFIG_DIR', directory);
+  vi.stubEnv('GRUNT_SETUP_NO_HUMAN', undefined);
+  vi.stubEnv('PATH', directory);
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] });
   onTestFinished(() => vi.useRealTimers());
   const screen = new Screen(50);
@@ -85,13 +97,27 @@ it('keeps one table in place through a full setup run with interleaved output', 
     Object.defineProperty(process.stdout, name, { configurable: true, value });
     onTestFinished(() => { if (previous) Object.defineProperty(process.stdout, name, previous); else Reflect.deleteProperty(process.stdout, name); });
   }
+  for (const [name, value] of [['isTTY', true], ['setRawMode', vi.fn()]] as const) {
+    const previous = Object.getOwnPropertyDescriptor(process.stdin, name);
+    Object.defineProperty(process.stdin, name, { configurable: true, value });
+    onTestFinished(() => { if (previous) Object.defineProperty(process.stdin, name, previous); else Reflect.deleteProperty(process.stdin, name); });
+  }
   vi.spyOn(process.stdout, 'write').mockImplementation(write);
   vi.spyOn(process.stderr, 'write').mockImplementation(write);
   // Vitest captures console itself; route it through stdout like Node does.
   vi.spyOn(console, 'log').mockImplementation((line: unknown) => { process.stdout.write(`${String(line)}\n`); });
   const ids = ['kilo', 'pollinations', 'zro', 'nous'];
   const kiloFrames: string[] = [], smokeFrames: string[] = [];
-  const { HARNESSES } = await import('./harnesses.js');
+  const installFrames: string[] = [];
+  vi.mocked(select).mockResolvedValueOnce('install-pi');
+  vi.mocked(childProcess.spawn).mockImplementationOnce(() => {
+    const child = new EventEmitter();
+    installFrames.push(screen.text().at(-1)!);
+    vi.advanceTimersByTime(3100);
+    installFrames.push(screen.text().at(-1)!);
+    queueMicrotask(() => child.emit('exit', 0));
+    return child as ReturnType<typeof childProcess.spawn>;
+  });
   const { BrowserSquire } = await import('./setup.js');
   const squire = new BrowserSquire();
   vi.spyOn(squire, 'close').mockImplementation(async () => {});
@@ -133,11 +159,14 @@ it('keeps one table in place through a full setup run with interleaved output', 
       kiloFrames.push(screen.text().at(-1)!);
     }),
     connectHarnesses: vi.fn(async () => []), setupFallbacks: signups,
-    chooseHarness: vi.fn(async () => HARNESSES[0]!), connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
+    chooseHarness: chooseSetupHarness, connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
     signupHarness: vi.fn(() => async () => {}), probeOperator: vi.fn(async () => true), createSquire: () => squire
   });
   const text = screen.text();
   const output = frames.join('');
+  expect(installFrames).toEqual(['… 0s Installing Pi', '… 3s Installing Pi']);
+  expect(childProcess.spawn).toHaveBeenCalledWith('npm', ['install', '--global', '@earendil-works/pi-coding-agent'], { stdio: 'ignore' });
+  expect(text).toContain('✓ Installed Pi coding harness');
   expect(kiloFrames).toEqual(['… 0s Checking anonymous Kilo access', '… 3s Checking anonymous Kilo access']);
   expect(smokeFrames).toEqual(['… 0s Testing a live reply from Grunt', '… 2s Testing a live reply from Grunt']);
   expect(output).toContain('✓ Verified model grunt answers live requests');
@@ -236,7 +265,6 @@ it('keeps row updates during a prompt and draws them once the prompt ends', asyn
 });
 
 it('swallows arrow keys while live, hands stdin to a prompt, and keeps Ctrl+C', async () => {
-  const { EventEmitter } = await import('node:events');
   const screen = new Screen(50);
   const keys = Object.assign(new EventEmitter(), { isTTY: true, setRawMode: vi.fn(), resume: vi.fn(), pause: vi.fn() });
   const table = new SetupTable(screen, { live: false, capture: [screen], input: keys as unknown as NodeJS.ReadStream });
@@ -260,7 +288,6 @@ it('swallows arrow keys while live, hands stdin to a prompt, and keeps Ctrl+C', 
 });
 
 it('ignores keys during the steps before the table appears and restores the terminal at the end', async () => {
-  const { EventEmitter } = await import('node:events');
   const screen = new Screen(50);
   const keys = Object.assign(new EventEmitter(), { isTTY: true, setRawMode: vi.fn(), resume: vi.fn(), pause: vi.fn() });
   const table = new SetupTable(screen, { live: false, capture: [screen], input: keys as unknown as NodeJS.ReadStream });

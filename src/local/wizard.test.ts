@@ -1120,7 +1120,6 @@ it('emits <=10-word summaries for every setup step and displays providers progre
     '… Checking Node.js and local service manager',
     `✓ Checked Node.js ${nodeMajor} and local service manager`,
     '… Enabling anonymous daily telemetry',
-    '… Detecting installed coding harnesses',
     '… Loading provider registry',
     '… Checking provider data sharing settings',
     '… Installing and starting local Grunt daemon',

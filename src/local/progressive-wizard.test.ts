@@ -360,7 +360,6 @@ it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving s
   expect(log.mock.calls.map(call => call[0])).toEqual([
     '… Checking Node.js and local service manager',
     `✓ Checked Node.js ${nodeMajor} and local service manager`,
-    '… Detecting installed coding harnesses',
     available ? '✓ coding agent: Pi' : '… No coding agent yet',
     '… Loading provider registry',
     '… Checking provider data sharing settings',
