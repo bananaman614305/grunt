@@ -646,30 +646,106 @@ describe('confirmed exhaustion and demand checks', () => {
     }
   });
 
-  it('preserves exhausted() arriving during pass teardown after a reserve pass broke on the target', async () => {
+  it('preserves exhausted() arriving during pass teardown while session.close() is pending', async () => {
     const dir = await directory();
-    let firedDuringTeardown = false;
+    let closeEntered!: () => void;
+    let releaseClose!: () => void;
+    const closing = new Promise<void>(resolve => { closeEntered = resolve; });
+    const closeGate = new Promise<void>(resolve => { releaseClose = resolve; });
+    let sessions = 0;
     const setup = vi.fn(async () => ({ unavailable: [] }));
     const recovery = new SourceRecovery({
       directory: dir,
       candidates: async () => ['zro', 'runcrate'],
-      open: async () => {
-        if (!firedDuringTeardown) {
-          firedDuringTeardown = true;
-          // Fires right after the reserve pass breaks out of the loop and enters session.close() teardown.
-          queueMicrotask(() => recovery.exhausted());
-        }
-        return RESERVE_GREAT_ROUTES;
+      open: async () => RESERVE_GREAT_ROUTES,
+      beginSession: async (sessionDir, ids) => {
+        const real = await beginSetupSession(sessionDir, ids);
+        if (++sessions > 1) return real;
+        return {
+          ...real,
+          close: async () => {
+            closeEntered();
+            await closeGate;
+            await real.close();
+          }
+        };
       },
       notify: () => {},
       setup
     });
     try {
       recovery.trigger();
+      await closing;
+      // Reserve pass already exited its loop on the cap and is blocked inside session.close().
+      expect(setup).not.toHaveBeenCalled();
+      recovery.exhausted();
+      releaseClose();
       await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
       await finished(dir);
+      expect(sessions).toBe(2);
       expect(adapters(setup)).toEqual(['zro']);
-    } finally { await recovery.close(); }
+    } finally {
+      releaseClose?.();
+      await recovery.close();
+    }
+  });
+
+  it.each(['candidates', 'driver'] as const)('consumes a failed exhaustion pass epoch when %s rejects persistently while preserving newer signals', async failingDep => {
+    const dir = await directory();
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let shouldFail = true;
+    let firstReject!: () => void;
+    let firstStarted!: () => void;
+    const started = new Promise<void>(resolve => { firstStarted = resolve; });
+    const rejectGate = new Promise<void>(resolve => { firstReject = resolve; });
+    let depCalls = 0;
+    const candidates = vi.fn(async () => {
+      if (failingDep === 'candidates') {
+        if (++depCalls === 1) { firstStarted(); await rejectGate; }
+        if (shouldFail) throw new Error('candidates unavailable');
+      }
+      return ['zro'];
+    });
+    const driver = vi.fn(async () => {
+      if (failingDep === 'driver') {
+        if (++depCalls === 1) { firstStarted(); await rejectGate; }
+        if (shouldFail) throw new Error('driver unavailable');
+      }
+      return undefined;
+    });
+    const setup = vi.fn(async () => ({ unavailable: [] }));
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates,
+      open: async () => RESERVE_GREAT_ROUTES,
+      driver,
+      notify: () => {},
+      setup
+    });
+    const dep = failingDep === 'candidates' ? candidates : driver;
+    try {
+      // Pass 1 starts for epoch 1; while it is paused, a newer exhausted() (epoch 2) arrives.
+      recovery.exhausted();
+      await started;
+      recovery.exhausted();
+      firstReject();
+      // Pass 1 consumes epoch 1; epoch 2 still launches once, consumes epoch 2 on rejection, and stops without spinning.
+      await vi.waitFor(() => expect(dep).toHaveBeenCalledTimes(2));
+      await finished(dir);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(dep).toHaveBeenCalledTimes(2);
+      expect(setup).not.toHaveBeenCalled();
+
+      // A subsequent exhaustion after the dependency recovers runs cleanly.
+      shouldFail = false;
+      recovery.exhausted();
+      await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
+      await finished(dir);
+    } finally {
+      firstReject?.();
+      await recovery.close();
+      quiet.mockRestore();
+    }
   });
 
   it('debounces repeated demandCheck calls when no eligible candidates remain until registry sync', async () => {

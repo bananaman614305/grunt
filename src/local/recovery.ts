@@ -58,6 +58,7 @@ export interface RecoveryOptions {
   // The route this pass is signing up now, or undefined between signups.
   opening?: (id: string | undefined) => void;
   setup?: typeof setupFallbacks;
+  beginSession?: typeof beginSetupSession;
   // The synced registry; signup hints follow it.
   registry?: () => Registry;
   // Each finished background signup, for the registry's route feedback.
@@ -168,12 +169,13 @@ export class SourceRecovery {
   private async recover(mode: RecoveryMode): Promise<void> {
     const notify = this.options.notify ?? console.error;
     const passEpoch = mode === 'exhausted' ? this.exhaustionEpoch : 0;
-    const session = await beginSetupSession(this.options.directory, []).catch(() => undefined);
+    const session = await (this.options.beginSession ?? beginSetupSession)(this.options.directory, []).catch(() => undefined);
     if (!session) {
       if (passEpoch > this.handledExhaustionEpoch) this.handledExhaustionEpoch = passEpoch;
       return;
     }
     const signal = AbortSignal.any([this.abort.signal, session.signal]);
+    let failed = false;
     try {
       signal.throwIfAborted();
       const skipFailedSinceSync = mode !== 'reserve';
@@ -237,8 +239,12 @@ export class SourceRecovery {
       if (!stoppedEarly && passEpoch > this.handledExhaustionEpoch) {
         this.handledExhaustionEpoch = passEpoch;
       }
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
       if (signal.aborted) this.handledExhaustionEpoch = this.exhaustionEpoch;
+      else if (failed && passEpoch > this.handledExhaustionEpoch) this.handledExhaustionEpoch = passEpoch;
       await session.close();
     }
   }
