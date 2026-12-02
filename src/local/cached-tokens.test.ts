@@ -17,7 +17,7 @@ import { selectedReply } from './selected-chat.js';
 import { extractCachedInputTokens, truncatedCompletion, validCachedInputTokens } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { SourceStatus } from './source-status.js';
-import { UI_CLIENT_JS, renderStaticSnapshotHtml } from './ui-assets.js';
+import { CACHE_LOW_SAMPLE_TOKENS, UI_CLIENT_JS, renderStaticSnapshotHtml } from './ui-assets.js';
 import { collectUiSnapshot } from './ui-data.js';
 
 const tempDirs: string[] = [];
@@ -480,8 +480,11 @@ describe('matched-denominator diagnostics, legacy SQLite rows, and dashboard cov
     // Matched denominator is 1500 / (1500 + 500) = 75.0% across 2/7 attempts, NEVER 1500 / 1,502,000!
     expect(snap.totals).toMatchObject({ input: 1_502_000, cachedInput: 1500, uncachedInput: 500, unknownCachedInput: 5, attempts: 7 });
     const html = renderStaticSnapshotHtml(snap);
-    expect(html).toContain('Cached 1.5K · Uncached 500 (75.0% hit · 2/7 attempts)');
-    expect(html).toContain('Cache 1.5Kc · 500u (75% · 2/4 att)');
+    expect(html).toContain('75.0% cache hit');
+    expect(html).toContain('1,500 / 2,000 measured');
+    expect(html).toContain('2/7 attempts reported cache · 1.50M older/unreported');
+    expect(html).toContain('75% hit');
+    expect(html).toContain('1,500 / 2,000 measured (2/4 att)');
     expect(html).toContain('Cache unreported (0/3 att)');
     expect(html).not.toContain('<script');
 
@@ -561,7 +564,43 @@ describe('matched-denominator diagnostics, legacy SQLite rows, and dashboard cov
     const differingHtml = renderStaticSnapshotHtml(differingSnap);
     expect(differingHtml).toContain('Cache split unreported (0/5 attempts)');
     expect(differingHtml).toContain('Cache unreported (0/3 att)');
-    expect(differingHtml).toContain('Cache 1.5Kc · 500u (75% · 2/2 att)');
+    expect(differingHtml).toContain('75% hit');
+    expect(differingHtml).toContain('1,500 / 2,000 measured (2/2 att)');
+
+    // Low-sample guard: measured input tokens below CACHE_LOW_SAMPLE_TOKENS (1000) renders Low sample with raw counts instead of 0%,
+    // including 0/148 probe traffic and 0/0 measured input edge cases.
+    expect(CACHE_LOW_SAMPLE_TOKENS).toBe(1000);
+    const lowSampleSnap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      now: () => now,
+      fetcher: makeFetcher([
+        {
+          hour,
+          dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'runcrate' },
+          count: 615, durationCount: 615, durationSumMs: 615000, durationMaxMs: 2000,
+          durationHistogram: Array.from({ length: 18 }, () => 0),
+          inputTokens: 36_000_000, cachedInputTokens: 0, uncachedInputTokens: 148,
+          outputTokens: 360_000, reasoningTokens: 0, unknownInput: 0, unknownCachedInput: 611, unknownOutput: 0, unknownReasoning: 615
+        },
+        {
+          hour,
+          dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'tokenharbor' },
+          count: 1, durationCount: 1, durationSumMs: 500, durationMaxMs: 500,
+          durationHistogram: Array.from({ length: 18 }, () => 0),
+          inputTokens: 0, cachedInputTokens: 0, uncachedInputTokens: 0,
+          outputTokens: 0, reasoningTokens: 0, unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 1
+        }
+      ])
+    });
+    const lowHtml = renderStaticSnapshotHtml(lowSampleSnap);
+    expect(lowHtml).toContain('Low sample');
+    expect(lowHtml).toContain('0 / 148 tok measured');
+    expect(lowHtml).toContain('0 / 148 tok measured (4/615 att)');
+    expect(lowHtml).toContain('0 / 0 tok measured (1/1 att)');
+    expect(lowHtml).not.toContain('0% hit');
+    expect(lowHtml).not.toContain('0.0% cache hit');
+    expect(lowHtml).not.toContain('NaN');
 
     // Verify client dashboard script has valid JavaScript syntax.
     expect(() => new Function(UI_CLIENT_JS)).not.toThrow();
