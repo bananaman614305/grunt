@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## 0.10.40 — 2026-12-02
+
+- Setup wizard: the first prompt explains which coding agent will use Grunt and what the browser helper does with no agent selected; slow steps show what Grunt is waiting on with an elapsed time updated in place; the provider table stays within the terminal height and collapses deferred providers into one count; when Squire's broker is not running, setup installs it with the same service installer `connect` uses and continues to Google sign-in (#343, `812def7`).
+
+## 0.10.39 — 2026-12-02
+
+- Recovery treats reconnecting a provider whose credentials already exist (for example BeatAPI's reused verified access or a verified native OpenCode login) as reuse rather than a new opening and advances to the next provider; the managed Pi extension resumes the same session once Grunt's status reports a routable route after pool exhaustion (#344, `3872b1e`).
+- Add `opper`, `axforge`, and `zai` as registry candidates with signup hints (#342, `ab794dc`).
+- Setup wizard: isolate Trusty Squire native addon crashes and Node ABI changes, print short step summaries, show providers only as they start signing up, finish with a `Ready!` summary and harness launch lines, and add the `grunt.run/harnesses` guide (#338, `1d97d56`).
+- Base background signups on a great-fit reserve with an exhaustion bypass and demand triggers (#341, `ee662fa`).
+
 ## 0.10.38 — 2026-12-01
 
 - Record provider qualification results across `registry/adapters.json` and all four published feeds: retire `alysis-code`, update `inferbase` and `tokenrouter` notes for deferred human verification during signup, and update `kyrune` notes for its pinned tool-probe outcome (#339, `bcf6015`).
