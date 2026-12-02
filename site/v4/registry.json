@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-02T02:02:55.101Z",
+  "published": "2026-12-02T02:17:57.246Z",
   "adapters": [
     {
       "id": "opencode",
@@ -514,7 +514,7 @@
         "auto"
       ],
       "docs": "https://inferbase.ai/pricing",
-      "notes": "Squire started a Cloudflare Turnstile solve, but the widget stayed unchecked and registration remains pending human verification."
+      "notes": "Free plan ($0, no card, 5,000 requests/month). Signup deferred with human verification not cleared. Squire returned fetch_started for Turnstile and the checkbox stayed unchecked."
     },
     {
       "id": "kyrune",
@@ -525,7 +525,7 @@
         "kyrune-mini-1.0-free"
       ],
       "docs": "https://kyrune.com/docs",
-      "notes": "Free signup and key are available. The pinned Grunt tool probe for kyrune-mini-1.0-free used a 180 s deadline and ended in a route refusal after 14.2 s with no model response."
+      "notes": "Free plan, no card. The pinned tool probe (180 s deadline) ended in Grunt pool exhaustion (14.2 s) without a model response. Kyrune’s upstream HTTP status was not captured."
     },
     {
       "id": "tokenrouter",
@@ -536,7 +536,7 @@
       ],
       "docs": "https://www.tokenrouter.com/models/deepseek/deepseek-v4.1-flash-1017-free/",
       "hints": "On https://www.tokenrouter.com/ press 'Sign Up' in the nav to open the 'Create an Account' dialog. Type the Squire email in 'Email' and press 'Send Code'; read the inbox now for the TokenRouter code and type it in 'Verification Code'. Type a new password in 'Password', tick 'Click to verify you're a human', tick 'Accept Conditions of Use' and 'Accept Terms of Use and Privacy Policy', then press 'Sign Up'. Then open /console, find API key management, create a key named grunt and copy it so it is stored, then finish. Use only model deepseek/deepseek-v4.1-flash-1017-free. Never top up, use 'Top up 8, get 2 free', or add a card (payments go through Stripe).",
-      "notes": "Cap verification passed, but Send Code opened a separate slider puzzle that Squire did not recognize. Registration is pending human verification."
+      "notes": "Free DeepSeek V4.1 Flash 1017 route ($0). Signup deferred with human verification not cleared. Cap passed, then Squire returned no_challenge while the Send Code slider remained open."
     }
   ],
   "retired": [
