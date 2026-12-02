@@ -736,6 +736,7 @@ it('recovers cleanly from a child SIGSEGV during ensureSignupSession after impor
   const finishSpy = vi.spyOn(SetupTable.prototype, 'finish');
 
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const terminal = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const squire = new BrowserSquire({
     directory: consentDir,
     squireOptions: { packagedDir: fakeSquirePkg, bundled: false, autoUpdate: false }
@@ -790,7 +791,7 @@ it('recovers cleanly from a child SIGSEGV during ensureSignupSession after impor
   expect(resumeBackground).toHaveBeenCalledOnce();
 
   const lines = log.mock.calls.map(call => String(call[0]));
-  expect(lines).toContain('… Connecting Trusty Squire for background signups');
+  expect(terminal.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain('… 0s Connecting Trusty Squire for background signups');
   expect(lines).toContain('! Trusty Squire native addon crashed (SIGSEGV / Node ABI mismatch)');
   expect(lines).toContain('  Reset cache and reconnect:');
   expect(lines).toContain('  rm -rf ~/.npm/_npx ~/.config/grunt/squire-runtime && npx usegrunt setup');
@@ -1126,7 +1127,7 @@ it('emits <=10-word summaries for every setup step and displays providers progre
     '… Starting local Grunt daemon on port 8788',
     '✓ Started local Grunt daemon on port 8788',
     '… Checking anonymous Kilo access',
-    '… Testing model grunt with a live prompt',
+    '… Testing a live reply from Grunt',
     '✓ Verified model grunt answers live requests',
     '… Configuring Pi to use grunt',
     '✓ Configured Pi to use grunt',

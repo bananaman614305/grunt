@@ -369,7 +369,7 @@ it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving s
     '… Starting local Grunt daemon on port 8788',
     '✓ Started local Grunt daemon on port 8788',
     '… Checking anonymous Kilo access',
-    '… Testing model grunt with a live prompt',
+    '… Testing a live reply from Grunt',
     '✓ Verified model grunt answers live requests',
     ...(available ? ['… Configuring Pi to use grunt', '✓ Configured Pi to use grunt'] : []),
     '… Connecting Trusty Squire for background signups',

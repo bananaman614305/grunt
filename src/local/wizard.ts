@@ -64,11 +64,11 @@ export async function command(binary: string, args: string[], interactive = fals
   });
   await (interactive ? withTerminal(run) : run());
 }
-function logEmbeddedSignInOpen(info: SignupCeremonyOpenInfo) {
+function logEmbeddedSignInOpen(info: SignupCeremonyOpenInfo, notify = console.log) {
   if (info.browserLocation.kind === 'virtual') {
-    console.log(`… sign in with Google in the Trusty Squire browser: ${info.browserLocation.url}`);
+    notify(`… sign in with Google in the Trusty Squire browser: ${info.browserLocation.url}`);
   } else if (info.browserLocation.kind === 'host_screen') {
-    console.log("… sign in with Google in the opened Trusty Squire browser window to continue setup");
+    notify("… sign in with Google in the opened Trusty Squire browser window to continue setup");
   }
 }
 export async function connectSquire(options: {
@@ -618,7 +618,7 @@ export async function prepareHarnesses(port: number, options: HarnessOptions = {
 export async function connectHarnesses(port: number, options: HarnessOptions = {}) {
   return (await prepareHarnesses(port, options))();
 }
-const wizardActions = { smokeTest, resumeBackground, probeOperator: probeSetupOperator, chooseHarness: chooseSetupHarness, connectHarness, signupHarness, listFreeModels, installedSources, createSquire: () => new BrowserSquire({ directory: installedConfigRoot(), onSignInOpen: logEmbeddedSignInOpen }), banner, preflight, connectSquire, setup, setupFallbacks, installService, configurePi, checkService, checkFallbackServices, loadRegistry, checkServiceSources, connectHarnesses, prepareHarnesses, approveDataSharing };
+const wizardActions = { smokeTest, resumeBackground, probeOperator: probeSetupOperator, chooseHarness: chooseSetupHarness, connectHarness, signupHarness, listFreeModels, installedSources, createSquire: (onSignInOpen: (info: SignupCeremonyOpenInfo) => void) => new BrowserSquire({ directory: installedConfigRoot(), onSignInOpen }), banner, preflight, connectSquire, setup, setupFallbacks, installService, configurePi, checkService, checkFallbackServices, loadRegistry, checkServiceSources, connectHarnesses, prepareHarnesses, approveDataSharing };
 type Optional = 'probeOperator' | 'chooseHarness' | 'connectHarness' | 'signupHarness' | 'listFreeModels' | 'installedSources' | 'createSquire' | 'banner' | 'loadRegistry' | 'checkServiceSources' | 'connectHarnesses' | 'prepareHarnesses' | 'configurePi' | 'approveDataSharing';
 // Shown whenever the build reports usage; docs/router.md#4-usage-telemetry lists every field.
 export const TELEMETRY_NOTICE = '✓ usage telemetry: on, required to use Grunt (anonymous daily counts to PostHog US; no prompts, keys or paths)';
@@ -626,18 +626,19 @@ export const HARNESS_GUIDE_URL = 'https://grunt.run/harnesses';
 export async function wizard(add?: string, actions: Omit<typeof wizardActions, Optional> & Partial<Pick<typeof wizardActions, Optional>> = wizardActions, options: { force?: boolean } = {}) {
   if (add === '') throw new Error('Specify a provider name. Run: usegrunt add <provider>');
   if (add && disabledAdapters.has(add)) throw new Error(`${add} routing is disabled. Run: usegrunt status`);
+  // The table appears once, for the signups, and stays in place until setup ends.
+  const table = new SetupTable(process.stdout, { live: false });
   let loadedRegistry: Registry | undefined;
   const bundledAddIds = supportedAddIds(bundledRegistry);
   if (add && !bundledAddIds.includes(add)) {
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(add)) throw new Error(`Choose a supported provider: ${bundledAddIds.join(', ')}. Run: usegrunt add <provider>`);
-    loadedRegistry = actions.loadRegistry ? (await actions.loadRegistry()).registry : readEffectiveRegistry(installedConfigRoot());
+    loadedRegistry = actions.loadRegistry
+      ? (await table.wait('Loading provider registry', () => actions.loadRegistry!())).registry
+      : readEffectiveRegistry(installedConfigRoot());
     const effectiveAddIds = supportedAddIds(loadedRegistry);
     if (!effectiveAddIds.includes(add)) throw new Error(`Choose a supported provider: ${effectiveAddIds.join(', ')}. Run: usegrunt add <provider>`);
   }
-  // Preliminary steps print as plain lines. The table appears once, for the
-  // signups, and stays in place until setup ends.
-  const table = new SetupTable(process.stdout, { live: false });
-  const squire = actions.createSquire?.();
+  const squire = actions.createSquire?.(info => logEmbeddedSignInOpen(info, line => table.notice(line)));
   let session: Awaited<ReturnType<typeof beginSetupSession>> | undefined;
   let connection: Promise<unknown> | undefined;
   let closing: Promise<void> | undefined;
@@ -645,15 +646,14 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
   const abortSetup = () => { void closeSquire().catch(() => {}); };
   const connectState = () => connection ??= actions.connectSquire({ ...(squire ? { squire } : {}), ...(session ? { signal: session.signal } : {}) });
   const connect = async (stepSummary = 'Connecting Trusty Squire for provider signups') => {
-    if (!connection) table.step(`… ${stepSummary}`);
-    await connectState();
+    if (connection) await connection;
+    else await table.wait(stepSummary, connectState, true);
   };
   // The setup table prints only the classified outcome for each provider.
   const notify = (_line: string) => {};
   try {
     await actions.banner?.();
-    table.step('… Checking Node.js and local service manager');
-    await actions.preflight();
+    await table.wait('Checking Node.js and local service manager', () => actions.preflight(), true);
     const nodeMajor = process.versions.node.split('.')[0] ?? process.versions.node;
     table.step(`✓ Checked Node.js ${nodeMajor} and local service manager`);
     if (postHogKey()) {
@@ -661,16 +661,14 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       console.log(TELEMETRY_NOTICE);
     }
     const revised = !add && Boolean(actions.chooseHarness);
-    if (revised) {
-      squire?.useBatchSignup();
-      table.step('… Detecting installed coding harnesses');
-    }
-    const harness = revised ? await actions.chooseHarness?.() : undefined;
+    if (revised) squire?.useBatchSignup();
+    const harness = revised ? await table.wait('Detecting installed coding harnesses', () => actions.chooseHarness!(), true) : undefined;
     // Keys pressed from here on are ignored rather than echoed into the output.
     table.captureKeys();
     if (revised) console.log(harness ? `✓ coding agent: ${harness.name}` : `… ${NO_CODING_AGENT_LABEL}`);
-    if (!loadedRegistry && actions.loadRegistry) table.step('… Loading provider registry');
-    const registry = loadedRegistry ?? (actions.loadRegistry ? (await actions.loadRegistry()).registry : readEffectiveRegistry(installedConfigRoot()));
+    const registry = loadedRegistry ?? (actions.loadRegistry
+      ? (await table.wait('Loading provider registry', () => actions.loadRegistry!(), true)).registry
+      : readEffectiveRegistry(installedConfigRoot()));
     if (add) {
       if (isRegistryRetired(registry, add)) throw new Error(`${add}: free offer is retired. Run: usegrunt status`);
       if (!options.force) await assertProviderNotRefused(installedConfigRoot(), add);
@@ -686,8 +684,10 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     const sources = add ? [...new Set([...(previous.length ? previous : defaults), add])] : requested;
     let sharingNotice: string | undefined;
     const extraPolicies = registryDataSharingPolicies(registry);
-    table.step('… Checking provider data sharing settings');
-    const consent = await (actions.approveDataSharing ?? approveDataSharing)({ directory: installedConfigRoot(), providers: [...new Set([...sources, 'opencode'])], ...(extraPolicies.length ? { extraPolicies } : {}), notice: line => { sharingNotice = line; } });
+    const consent = await table.wait('Checking provider data sharing settings', () => (actions.approveDataSharing ?? approveDataSharing)({
+      directory: installedConfigRoot(), providers: [...new Set([...sources, 'opencode'])],
+      ...(extraPolicies.length ? { extraPolicies } : {}), notice: line => { sharingNotice = line; }
+    }), true);
     const manualOff = consent.skipped.filter(requiresManualDataSharing);
     console.log(consent.skipped.length ? `– data sharing: off for ${consent.skipped.join(', ')} (${manualOff.length ? `${DATA_SHARING_MANUAL_APPROVAL}=${manualOff.join(',')} approves after you read its notice` : DATA_SHARING_OPT_OUT})`
       : sharingNotice ? `✓ ${sharingNotice.replace(/^Data sharing on: /, 'data sharing: on for ')}` : '✓ data sharing: on, no new sources');
@@ -704,27 +704,29 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       }
       table.start();
       try {
-        table.step(`… Setting up ${add}`);
         const directory = installedConfigRoot();
-        if (add === 'opencode') {
-          if (options.force) await clearProviderRefusal(directory, add);
-          const result = await actions.setupFallbacks({ directory, run: command, adapters: [add], notify, connect,
-            registry: () => registry, dataSharingApproved: consent.approved, ...(squire ? { squire } : {}) });
-          if (result.unavailable.includes(add)) throw new Error('OpenCode free model check failed. Run: usegrunt add opencode');
-        } else {
-          await actions.setup(notify, [add], { ...(squire ? { squire } : {}), dataSharingApproved: consent.approved, directory, registry: () => registry,
-            ...(add === 'beatapi' ? { upgradeBeatAPI: true } : {}), ...(options.force ? { force: true } : {}) });
-        }
-        table.step('… Updating local Grunt daemon');
+        await table.wait(`Setting up ${add}`, async () => {
+          if (add === 'opencode') {
+            if (options.force) await clearProviderRefusal(directory, add);
+            const result = await actions.setupFallbacks({ directory, run: command, adapters: [add], notify, connect,
+              registry: () => registry, dataSharingApproved: consent.approved, ...(squire ? { squire } : {}) });
+            if (result.unavailable.includes(add)) throw new Error('OpenCode free model check failed. Run: usegrunt add opencode');
+          } else {
+            await actions.setup(notify, [add], { ...(squire ? { squire } : {}), dataSharingApproved: consent.approved, directory, registry: () => registry,
+              ...(add === 'beatapi' ? { upgradeBeatAPI: true } : {}), ...(options.force ? { force: true } : {}) });
+          }
+        }, true);
         const nextSources = sources.filter(id => !skipped.has(id));
-        if (nextSources.some(id => !supportedSourceId(id, bundledRegistry))) await actions.installService(nextSources, { registry });
-        else await actions.installService(nextSources);
-        const port = await setupPort();
-        await actions.resumeBackground?.(port);
-        await actions.checkService(port);
-        table.step(`… Verifying ${add}`);
+        const port = await table.wait('Updating local Grunt daemon', async () => {
+          if (nextSources.some(id => !supportedSourceId(id, bundledRegistry))) await actions.installService(nextSources, { registry });
+          else await actions.installService(nextSources);
+          const port = await setupPort();
+          await actions.resumeBackground?.(port);
+          await actions.checkService(port);
+          return port;
+        }, true);
         const unavailable: string[] = [];
-        await actions.checkFallbackServices(unavailable, port, notify, [add]);
+        await table.wait(`Verifying ${add}`, () => actions.checkFallbackServices(unavailable, port, notify, [add]), true);
         table.set('source', add, unavailable.includes(add) ? 'skipped (key test failed)' : '✓ ready');
       } catch (error) { table.set('source', add, `skipped (${squire?.signupFailure(add) ?? setupFailureReason(error)})`); throw error; }
       table.finish();
@@ -733,20 +735,19 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     }
     const pool = [...new Set(ids)];
     const skipAnonymous = gruntEnv('SETUP_NO_ANONYMOUS') === '1';
-    session = await beginSetupSession(installedConfigRoot(), revised ? pool : ids, { anonymousKilo: revised && !skipAnonymous });
+    session = await table.wait('Preparing local setup session', () =>
+      beginSetupSession(installedConfigRoot(), revised ? pool : ids, { anonymousKilo: revised && !skipAnonymous }));
     session.signal.addEventListener('abort', abortSetup, { once: true });
     session.signal.throwIfAborted();
-    table.step('… Installing and starting local Grunt daemon');
-    await actions.installService(pool, { signal: session.signal, registry });
+    await table.wait('Installing and starting local Grunt daemon', () => actions.installService(pool, { signal: session!.signal, registry }), true);
     const port = await setupPort();
-    if (!revised && actions.prepareHarnesses) table.step('… Detecting installed coding harnesses');
-    const plan = revised ? undefined : await actions.prepareHarnesses?.(port, { table });
-    const applyHarnesses = plan ?? (async () => {
+    const plan = !revised && actions.prepareHarnesses
+      ? await table.wait('Detecting installed coding harnesses', () => actions.prepareHarnesses!(port, { table }), true) : undefined;
+    const applyHarnesses = () => table.wait<Harness[] | void>('Configuring coding agents', plan ?? (async () => {
       if (actions.connectHarnesses) await actions.connectHarnesses(port, { table });
       else await actions.configurePi?.(port);
-    });
-    table.step(`… Starting local Grunt daemon on port ${port}`);
-    await actions.checkService(port);
+    }));
+    await table.wait(`Starting local Grunt daemon on port ${port}`, () => actions.checkService(port), true);
     console.log(`✓ Started local Grunt daemon on port ${port}`);
     const unavailable: string[] = [];
     let activeChecks = 0;
@@ -769,9 +770,8 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     const smoke = async () => {
       if (smoked || !readyCount || passes <= smokedAt) return smoked;
       smokedAt = passes;
-      table.step('… Testing model grunt with a live prompt');
       try {
-        await actions.smokeTest(port, session!.signal);
+        await table.wait('Testing a live reply from Grunt', () => actions.smokeTest(port, session!.signal), true);
         smoked = true;
         table.step('✓ Verified model grunt answers live requests');
       } catch (error) {
@@ -780,7 +780,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       }
       return smoked;
     };
-    const onSettled = (id: string, available: boolean, reason?: string): Promise<void> => {
+    const onSettled = (id: string, available: boolean, reason?: string, checkLabel?: string): Promise<void> => {
       if (!ids.includes(id)) return Promise.reject(new Error('Unexpected provider setup result'));
       const existing = settled.get(id);
       if (existing) return existing;
@@ -788,14 +788,14 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         let passed = false;
         if (available) {
           try {
-            await check(async () => {
+            await table.wait(checkLabel ?? `Verifying ${id}`, () => check(async () => {
               session!.signal.throwIfAborted();
               await session!.verify(id);
               await actions.checkServiceSources?.(unavailable, notify, [id]);
               if (!unavailable.includes(id)) await actions.checkFallbackServices(unavailable, port, line => { if (line.endsWith('FAIL — quota exhausted')) reason = 'quota exhausted'; }, [id], { limit: 180000, interval: 2000, signal: session!.signal, retryPreparing: false });
               session!.signal.throwIfAborted();
               passed = !unavailable.includes(id);
-            });
+            }), Boolean(checkLabel));
           } catch { passed = false; }
         }
         if (passed) {
@@ -827,7 +827,11 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         signal: session!.signal, dataSharingApproved: consent.approved, ...(squire ? { squire } : {}), ...(kiloAccount ? { kiloAccount } : {}) });
       await parallelMap(adapters, id => onSettled(id, !outcome.unavailable.includes(id)));
     };
-    if (!revised) { table.step('… Setting up free AI providers'); table.start(); await provision(ids); }
+    if (!revised) {
+      table.step('… Setting up free AI providers');
+      table.start();
+      await table.wait('Setting up free AI providers', () => provision(ids));
+    }
     else {
       // Anonymous OpenCode first: it needs no signup, so its row shows what the
       // free-model check already knows. In this loop Kilo is an account signup.
@@ -840,8 +844,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       let operator: string | undefined;
       let operatorFailure: string | undefined;
       const deferred: string[] = [];
-      const configure = () => (actions.connectHarness ?? connectHarness)(harness!, port,
-        (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal }));
+      const configure = () => table.wait(`Configuring ${harness!.name} to use grunt`, () =>
+        (actions.connectHarness ?? connectHarness)(harness!, port,
+          (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal })), true);
       // OpenCode runs its own tools, so the router cannot reach it from another
       // harness. It and Pi's own providers drive through their own CLIs on free
       // models, whichever harness was chosen. The first that answers drives; the
@@ -855,9 +860,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           && consent.approved.includes('opencode') && await onPath('opencode');
         const reach = { openCode, pi: await onPath('pi') };
         if (!reach.openCode && !reach.pi) return false;
-        const models = await (actions.listFreeModels ?? listFreeModels)(reach, undefined, session!.signal);
+        const models = await table.wait('Finding free signup models', () => (actions.listFreeModels ?? listFreeModels)(reach, undefined, session!.signal));
         for (const [index, model] of models.entries()) {
-          try { await probeFreeModel(model, session!.signal); }
+          try { await table.wait(`Testing free model ${model.model}`, () => probeFreeModel(model, session!.signal)); }
           catch { session!.signal.throwIfAborted(); continue; }
           const [first, ...rest] = models.slice(index).map(each => (actions.signupHarness ?? signupHarness)(HARNESSES.find(item => item.id === each.harness)!, port, undefined, each.model));
           freeAgent = nextDriver(first!, ...rest);
@@ -888,15 +893,14 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       };
       const activate = async (source: string, bootstrap: boolean) => {
         if (!harness || !squire || unavailable.includes(source)) return false;
-        table.step(`… Checking ${source} for signup driving`);
         try {
-          if (!await (actions.probeOperator ?? probeSetupOperator)(port, source, session!.signal)) throw new OperatorProbeFailure('tool-call probe failed');
+          if (!await table.wait(`Checking ${source} for signup driving`, () =>
+            (actions.probeOperator ?? probeSetupOperator)(port, source, session!.signal), true)) throw new OperatorProbeFailure('tool-call probe failed');
         } catch (error) {
           session!.signal.throwIfAborted();
           console.log(`… operator: ${source} cannot drive signups (${error instanceof OperatorProbeFailure ? error.message : setupFailureReason(error)})`);
           return false;
         }
-        table.step(`… Configuring ${harness.name} to use grunt`);
         try {
           await configure();
           harnessReady = true;
@@ -913,9 +917,8 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         return true;
       };
       if (ids.includes('kilo') && !skipAnonymous) {
-        table.step('… Checking anonymous Kilo access');
         table.set('source', 'kilo', 'connecting');
-        await onSettled('kilo', true);
+        await onSettled('kilo', true, undefined, 'Checking anonymous Kilo access');
         const anonymousKilo = () => { remaining.splice(remaining.indexOf('kilo'), 1); };
         if (!unavailable.includes('kilo') && await smoke()) anonymousKilo();
         else if (!unavailable.includes('kilo') && ((driving = await activate('kilo', false)) || !harness)) anonymousKilo();
@@ -947,9 +950,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       for (const id of remaining) {
         if (smoked) break;
         await checkOperator();
-        table.step(!driving && harness && id !== 'opencode' ? `… Signing up ${id} via Trusty Squire` : `… Signing up ${id}`);
+        const label = !driving && harness && id !== 'opencode' ? `Signing up ${id} via Trusty Squire` : `Signing up ${id}`;
         table.set('source', id, 'connecting');
-        await provision([id], id === 'kilo');
+        await table.wait(label, () => provision([id], id === 'kilo'), true);
         if (!driving && id === 'opencode' && !unavailable.includes(id) && await freeDriver()) useFree();
         if (await smoke()) break;
         if ((!driving || anonymousDriver) && id !== 'opencode') driving = await activate(id, true) || driving;
@@ -965,9 +968,8 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         settled.delete(id);
         const failed = unavailable.indexOf(id);
         if (failed !== -1) unavailable.splice(failed, 1);
-        table.step(`… Retrying ${id} signup`);
         table.set('source', id, 'connecting');
-        await provision([id], id === 'kilo');
+        await table.wait(`Retrying ${id} signup`, () => provision([id], id === 'kilo'), true);
         if (!driving && id === 'opencode' && !unavailable.includes(id) && await freeDriver()) useFree();
         if (await smoke()) break;
         if ((!driving || anonymousDriver) && id !== 'opencode') driving = await activate(id, true) || driving;
@@ -980,7 +982,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     const version = installedRuntimeVersion();
     // Queued for the daemon to send, so setup never waits on the network.
     await queueSetupCompleted({ directory: installedConfigRoot(), sourcesConfigured: readyCount, ...(version ? { version } : {}) });
-    if (plan?.discoverLater && actions.connectHarnesses) firstReady = actions.connectHarnesses(port, { table });
+    if (plan?.discoverLater && actions.connectHarnesses) {
+      firstReady = table.wait('Configuring coding agents', () => actions.connectHarnesses!(port, { table }));
+    }
     for (const connected of (await firstReady) ?? []) configured.set(connected.id, connected);
     if (harnessReady && harness) configured.set(harness.id, harness);
     // Sources setup did not reach, or left for a retry, continue in the daemon's route pass.
@@ -991,10 +995,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     table.finish();
     // Setup ended before a route drove signups: point the chosen coding tool at grunt now.
     if (revised && smoked && harness && !harnessReady) {
-      console.log(`… Configuring ${harness.name} to use grunt`);
       try {
-        await (actions.connectHarness ?? connectHarness)(harness, port,
-          (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal }));
+        await table.wait(`Configuring ${harness.name} to use grunt`, () => (actions.connectHarness ?? connectHarness)(harness, port,
+          (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal })), true);
         harnessReady = true;
         configured.set(harness.id, harness);
         console.log(`✓ Configured ${harness.name} to use grunt`);
@@ -1005,9 +1008,8 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     }
     let squireNativeCrashed = false;
     if (revised && (connection || background.length)) {
-      console.log('… Connecting Trusty Squire for background signups');
       try {
-        await connectState();
+        await table.wait('Connecting Trusty Squire for background signups', connectState, true);
         console.log('✓ Connected Trusty Squire for background signups');
       } catch (error) {
         session.signal.throwIfAborted();
@@ -1027,10 +1029,11 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       }
     }
     if (revised) {
-      console.log(background.length ? '… Handing remaining providers to background service' : '… Finishing local setup session');
-      await closeSquire();
-      await session.close();
-      await actions.resumeBackground(port);
+      await table.wait(background.length ? 'Handing remaining providers to background service' : 'Finishing local setup session', async () => {
+        await closeSquire();
+        await session!.close();
+        await actions.resumeBackground(port);
+      }, true);
       if (background.length > 0 && !squireNativeCrashed) {
         console.log(`✓ Handed ${background.length} remaining ${background.length === 1 ? 'provider' : 'providers'} to background service`);
       }
@@ -1057,7 +1060,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
   } finally {
     table.finish();
     session?.signal.removeEventListener('abort', abortSetup);
-    try { await closeSquire(); }
-    finally { await session?.close(); }
+    try { await (squire ? table.wait('Closing browser helper', closeSquire) : closeSquire()); }
+    finally { if (session) await table.wait('Closing local setup session', () => session!.close()); }
   }
 }

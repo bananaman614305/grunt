@@ -30,6 +30,8 @@ export class SetupTable {
   private started = false;
   private live: boolean;
   private status = '';
+  private waits = new Set<{ label: string; started: number }>();
+  private ticker: NodeJS.Timeout | undefined;
   private held: string[] = [];
   private hooks: { stream: Stream; write: Write }[] = [];
   private write: (text: string) => void;
@@ -68,6 +70,12 @@ export class SetupTable {
       for (const row of this.rows.values()) if (row.status !== 'connecting' && !row.status.startsWith('waiting')) this.printRow(row.kind, row.name, row.status);
       return;
     }
+    this.watch();
+    this.captureKeys();
+    this.redraw();
+  }
+  private watch() {
+    if (this.stopObserving) return;
     this.hook();
     // A prompt (for example browser verification) owns the terminal: remove
     // the table, let the prompt print, then draw the table again below it.
@@ -83,8 +91,55 @@ export class SetupTable {
         this.draw();
       }
     });
-    this.captureKeys();
+  }
+  // Keep one elapsed-time line, including before the table starts and after it
+  // finishes. A nested wait describes the work currently blocking its caller.
+  async wait<T>(label: string, task: () => Promise<T>, announceInLogs = false): Promise<T> {
+    if (!this.output.isTTY) {
+      if (announceInLogs) this.step(`… ${label}`);
+      return task();
+    }
+    const wait = { label, started: performance.now() };
+    this.waits.add(wait);
+    const draw = () => { this.watch(); this.redraw(); };
+    // A quick background or cleanup operation need not flash a new line.
+    if (announceInLogs || this.tableVisible() || this.stopObserving) draw();
+    this.ticker ??= setInterval(draw, 1000).unref();
+    try { return await task(); }
+    finally {
+      if (this.waits.delete(wait)) {
+        if (this.waits.size === 0) this.stopTicker();
+        if (this.tableVisible() || (this.waits.size && this.stopObserving)) this.redraw();
+        else {
+          this.erase();
+          this.stopWatching();
+        }
+      }
+    }
+  }
+  // Human action can be required while an automated step is still running.
+  notice(line: string) {
+    const redraw = this.drawn.length > 0;
+    if (redraw) this.erase();
+    this.write(`${line}\n`);
+    if (redraw) this.redraw();
+  }
+  private redraw() {
     if (!this.paused) this.draw();
+  }
+  private stopTicker() {
+    clearInterval(this.ticker);
+    this.ticker = undefined;
+  }
+  private stopWatching() {
+    this.stopObserving?.();
+    this.stopObserving = undefined;
+    this.paused = false;
+    this.unhook();
+    this.flush();
+  }
+  private tableVisible() {
+    return this.live && !this.done;
   }
   // From now until finish(), keys pressed on the terminal are read and ignored
   // instead of echoing into setup's output. A prompt that owns the terminal
@@ -127,18 +182,21 @@ export class SetupTable {
     // Keys go back to the terminal even when the table never went live.
     this.stopKeys?.();
     this.release();
-    if (!this.live || this.done) return;
+    if (this.done) return;
+    this.waits.clear();
+    this.stopTicker();
+    if (!this.output.isTTY) { this.done = true; return; }
+    const showTable = this.tableVisible();
+    if (showTable) {
+      this.status = '';
+      this.redraw();
+    } else this.erase();
     this.done = true;
-    if (!this.output.isTTY) return;
-    this.stopObserving?.();
-    this.stopObserving = undefined;
-    if (!this.paused) { this.status = ''; this.draw(); }
-    this.paused = false;
-    this.unhook();
     this.drawn = [];
-    this.flush();
+    this.stopWatching();
+    if (!showTable) return;
     const columns = this.width();
-    const lines = this.lines(columns);
+    const lines = this.lines(columns, true);
     for (const [index, row] of [...this.rows.values()].entries()) {
       if ([...lines[index + 1]!].length > Math.max(1, columns - 1)) {
         this.write(`${row.name}: ${row.status}\n`);
@@ -175,11 +233,14 @@ export class SetupTable {
     const columns = this.output.columns;
     return columns && columns > 0 ? columns : 80;
   }
-  private lines(columns: number) {
+  private lines(columns: number, showTable = this.tableVisible()) {
     const rows = [...this.rows.values()];
     // Leave the last column empty: some terminals wrap when it is written.
     const width = Math.max(1, columns - 1);
-    const status = this.status ? [this.status] : [];
+    const current = [...this.waits].at(-1);
+    const text = current ? `… ${Math.floor((performance.now() - current.started) / 1000)}s ${current.label}` : this.status;
+    const status = text ? [text] : [];
+    if (!showTable) return status;
     if (columns >= 80) {
       return ['type    name                  status', ...rows.map(row => this.line(row.kind, row.name, row.status)), ...status];
     }
