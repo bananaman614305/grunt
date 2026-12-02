@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-02T00:36:38.445Z",
+  "published": "2026-12-02T02:02:55.101Z",
   "adapters": [
     {
       "id": "opencode",
@@ -442,7 +442,7 @@
         "auto"
       ],
       "docs": "https://inferbase.ai/pricing",
-      "notes": "Official Free plan: $0, no card, 5,000 req/month. Live trial 2026-11-28 blocked: both Google OAuth and email registration on /register are disabled behind a Cloudflare Turnstile challenge."
+      "notes": "Squire started a Cloudflare Turnstile solve, but the widget stayed unchecked and registration remains pending human verification."
     },
     {
       "id": "kyrune",
@@ -453,7 +453,7 @@
         "kyrune-mini-1.0-free"
       ],
       "docs": "https://kyrune.com/docs",
-      "notes": "Free plan, no card. Live trial 2026-11-28: signup/key worked, but kyrune-mini-1.0-free returned 503 KYRUNE_MODEL_DOWN, other models (deepseek-v4-flash-0731, glm-5.3-flash; 10/day) strip tools, and /api/ renders keys in an iframe."
+      "notes": "Free signup and key are available. The pinned Grunt tool probe for kyrune-mini-1.0-free used a 180 s deadline and ended in a route refusal after 14.2 s with no model response."
     },
     {
       "id": "tokenrouter",
@@ -464,19 +464,12 @@
       ],
       "docs": "https://www.tokenrouter.com/models/deepseek/deepseek-v4.1-flash-1017-free/",
       "hints": "On https://www.tokenrouter.com/ press 'Sign Up' in the nav to open the 'Create an Account' dialog. Type the Squire email in 'Email' and press 'Send Code'; read the inbox now for the TokenRouter code and type it in 'Verification Code'. Type a new password in 'Password', tick 'Click to verify you're a human', tick 'Accept Conditions of Use' and 'Accept Terms of Use and Privacy Policy', then press 'Sign Up'. Then open /console, find API key management, create a key named grunt and copy it so it is stored, then finish. Use only model deepseek/deepseek-v4.1-flash-1017-free. Never top up, use 'Top up 8, get 2 free', or add a card (payments go through Stripe).",
-      "notes": "DeepSeek V4.1 Flash 1017 free route at $0. Live trial 2026-11-28 blocked: email signup requires a Cap proof-of-work CAPTCHA and Google GSI popup hits COOP block."
-    },
-    {
-      "id": "alysis-code",
-      "signup": "https://alysiscode.com/login",
-      "name": "Alysis Code",
-      "docs": "https://alysisai.com/news/alysis-code-paid-plans",
-      "hints": "On /login ('Welcome back') press 'Continue with Google' and choose the Squire-connected Google account. If that is not possible, press 'New here? Create an account' and use the Squire email, grunt as the name and a new password. The free plan is automatic: 50 credits every 30 days, no card. Install the Linux CLI from https://alysisai.com/ and sign in with that account. Never choose the Beta or Alpha plans, open checkout or add a card.",
-      "notes": "Coding agent (desktop app + Linux CLI) by Alysis AI. Free plan: 50 credits per 30 days (up to $0.50 of usage), 4 hosted models, no card. Create-account form fields beyond 'Your name' were not seen."
+      "notes": "Cap verification passed, but Send Code opened a separate slider puzzle that Squire did not recognize. Registration is pending human verification."
     }
   ],
   "retired": [
     "goedel",
+    "alysis-code",
     "nous",
     "fikra"
   ]
