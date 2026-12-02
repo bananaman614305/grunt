@@ -32,8 +32,9 @@ jobs:
         run: |
           pnpm exec tsx src/registry.ts registry/adapters.json
           rm -rf dist/site
-          mkdir -p dist/site/v1 dist/site/v2 dist/site/v3 dist/site/v4
-          cp site/index.html site/404.html site/grunt.svg site/favicon.svg site/og.png site/CNAME dist/site/
+          mkdir -p dist/site/v1 dist/site/v2 dist/site/v3 dist/site/v4 dist/site/harnesses
+          cp site/index.html site/harnesses.html site/404.html site/grunt.svg site/favicon.svg site/og.png site/CNAME dist/site/
+          cp site/harnesses.html dist/site/harnesses/index.html
           touch dist/site/.nojekyll
           pnpm exec tsx src/registry.ts registry/adapters.json --publish-v1 dist/site/registry.json
           pnpm exec tsx src/registry.ts dist/site/registry.json
@@ -47,6 +48,8 @@ jobs:
       - name: Check staged site
         run: |
           test -f dist/site/index.html
+          test -f dist/site/harnesses.html
+          test -f dist/site/harnesses/index.html
           test -f dist/site/404.html
           test -f dist/site/grunt.svg
           test -f dist/site/favicon.svg

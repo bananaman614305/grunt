@@ -3,12 +3,16 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  SQUIRE_ABI_FILENAME,
+  SQUIRE_CRASH_RESET_COMMAND,
   SQUIRE_LATEST_URL,
   SQUIRE_PACKAGE_NAME,
   SQUIRE_RUNTIME_DIR,
+  SquireNativeCrashError,
   compareSemver,
   parseSemver,
   parseStableSemver,
+  probeSquireSignupEntry,
   resolveNpmCommand,
   resolveSquirePackage,
   squireClientPath
@@ -546,5 +550,159 @@ writeFileSync(join(distDir, 'signup.js'), 'export const SDK_MARKER = ' + JSON.st
         platform: 'win32'
       })
     ).rejects.toThrow('npm-cli.js');
+  });
+
+  it('tracks Node ABI for managed Squire runtimes and reinstalls or falls back on ABI mismatch', async () => {
+    const packagedDir = join(root, 'packaged-1.2.0');
+    await writeFakeSquirePackage(packagedDir, '1.2.0', { marker: 'packaged-1.2.0' });
+
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.5' })
+    );
+    const installer = createFakeInstaller();
+
+    // Install under Node ABI 127 (Node 22)
+    const first = await resolveSquirePackage(configDir, {
+      packagedDir,
+      bundled: false,
+      fetcher,
+      run: installer.run,
+      now: () => 1_700_000_000_000,
+      nodeModulesVersion: '127'
+    });
+    expect(first.source).toBe('managed');
+    expect(first.version).toBe('1.2.5');
+    expect(first.updated).toBe(true);
+    expect(installer.run).toHaveBeenCalledTimes(1);
+
+    const abiPath = join(configDir, SQUIRE_RUNTIME_DIR, 'versions', '1.2.5', SQUIRE_ABI_FILENAME);
+    const recordedAbi = JSON.parse(await readFile(abiPath, 'utf8')) as {
+      nodeModulesVersion: string;
+      platform: string;
+      arch: string;
+    };
+    expect(recordedAbi.nodeModulesVersion).toBe('127');
+
+    // Offline after switching to Node ABI 137 (Node 24): stale managed copy is rejected; packaged fallback is used.
+    const offlineAfterSwitch = await resolveSquirePackage(configDir, {
+      packagedDir,
+      bundled: false,
+      autoUpdate: false,
+      nodeModulesVersion: '137'
+    });
+    expect(offlineAfterSwitch.source).toBe('packaged');
+    expect(offlineAfterSwitch.version).toBe('1.2.0');
+
+    // Online immediately after switching to Node ABI 137: cooldown is bypassed and the stale 1.2.5 dir is replaced cleanly.
+    const reinstalled = await resolveSquirePackage(configDir, {
+      packagedDir,
+      bundled: false,
+      fetcher,
+      run: installer.run,
+      now: () => 1_700_000_005_000,
+      nodeModulesVersion: '137'
+    });
+    expect(reinstalled.source).toBe('managed');
+    expect(reinstalled.version).toBe('1.2.5');
+    expect(reinstalled.updated).toBe(true);
+    expect(installer.run).toHaveBeenCalledTimes(2);
+    const updatedAbi = JSON.parse(await readFile(abiPath, 'utf8')) as { nodeModulesVersion: string };
+    expect(updatedAbi.nodeModulesVersion).toBe('137');
+  });
+
+  it('isolates child-process SIGSEGV during Squire SDK load probe and falls back cleanly', async () => {
+    const packagedDir = join(root, 'packaged-healthy-1.2.0');
+    await writeFakeSquirePackage(packagedDir, '1.2.0', { marker: 'packaged-healthy' });
+
+    const crashingDir = join(root, 'packaged-segfault-1.2.0');
+    await writeFakeSquirePackage(crashingDir, '1.2.0', {
+      signupBody: 'process.kill(process.pid, "SIGSEGV");\n'
+    });
+
+    // Direct probe catches real child SIGSEGV without crashing the parent process.
+    const directError = await probeSquireSignupEntry(join(crashingDir, 'dist', 'signup.js'))
+      .then(() => undefined, error => error);
+    expect(directError).toBeInstanceOf(SquireNativeCrashError);
+    expect((directError as SquireNativeCrashError).signal).toBe('SIGSEGV');
+    expect((directError as SquireNativeCrashError).reason).toContain('SIGSEGV / Node ABI mismatch');
+    expect((directError as SquireNativeCrashError).reason).toContain(SQUIRE_CRASH_RESET_COMMAND);
+
+    // When a managed copy segfaults in its probe, loadEmbeddedSignupSdk falls back to the healthy packaged copy.
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.9' })
+    );
+    const crashingManagedInstaller = createFakeInstaller(async (prefix, version) => {
+      await writeFakeSquirePackage(
+        join(prefix, 'node_modules', '@trusty-squire', 'mcp'),
+        version,
+        { signupBody: 'process.kill(process.pid, "SIGSEGV");\n' }
+      );
+    });
+    const fallbackSdk = await loadEmbeddedSignupSdk(configDir, {
+      packagedDir,
+      bundled: false,
+      fetcher,
+      run: crashingManagedInstaller.run,
+      now: () => 1_700_000_000_000
+    }) as unknown as { SDK_MARKER: string };
+    expect(fallbackSdk.SDK_MARKER).toBe('packaged-healthy');
+
+    // When the packaged copy itself segfaults, loadEmbeddedSignupSdk rejects with SquireNativeCrashError instead of crashing.
+    await expect(
+      loadEmbeddedSignupSdk(configDir, {
+        packagedDir: crashingDir,
+        bundled: false,
+        autoUpdate: false
+      })
+    ).rejects.toThrow(SquireNativeCrashError);
+  });
+
+  it('preserves a typed SquireNativeCrashError on NODE_MODULE_VERSION mismatch under a matching managed marker when no fallback exists', async () => {
+    const packagedDir = join(root, 'packaged-healthy-abi-1.2.0');
+    await writeFakeSquirePackage(packagedDir, '1.2.0', { marker: 'packaged-abi-healthy' });
+
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.8' })
+    );
+    const mismatchedBinaryInstaller = createFakeInstaller(async (prefix, version) => {
+      const pkgDir = join(prefix, 'node_modules', '@trusty-squire', 'mcp');
+      await writeFakeSquirePackage(pkgDir, version, { marker: 'managed-abi-broken' });
+      // Add sqlite-native helper + fake better-sqlite3 that throws a real NODE_MODULE_VERSION error on load (exit code 1).
+      await mkdir(join(pkgDir, 'dist', 'bot'), { recursive: true });
+      await writeFile(join(pkgDir, 'dist', 'bot', 'sqlite-native.js'), 'export {};\n', { mode: 0o600 });
+      const sqlitePkgDir = join(prefix, 'node_modules', 'better-sqlite3');
+      await mkdir(sqlitePkgDir, { recursive: true });
+      await writeFile(
+        join(sqlitePkgDir, 'package.json'),
+        JSON.stringify({ name: 'better-sqlite3', version: '12.11.1', main: 'index.js' }),
+        { mode: 0o600 }
+      );
+      await writeFile(
+        join(sqlitePkgDir, 'index.js'),
+        'throw new Error("The module better_sqlite3.node was compiled against a different Node.js version using NODE_MODULE_VERSION 127. This version of Node.js requires NODE_MODULE_VERSION 137.");\n',
+        { mode: 0o600 }
+      );
+    });
+
+    // Install managed 1.2.8 (gets a matching node-abi.json marker); with a healthy packaged copy, fallback succeeds.
+    const fallbackSdk = await loadEmbeddedSignupSdk(configDir, {
+      packagedDir,
+      bundled: false,
+      fetcher,
+      run: mismatchedBinaryInstaller.run,
+      now: () => 1_700_000_000_000
+    }) as unknown as { SDK_MARKER: string };
+    expect(fallbackSdk.SDK_MARKER).toBe('packaged-abi-healthy');
+
+    // With no healthy fallback (bundled daemon, no packaged/hinted copy), the typed ABI failure is preserved.
+    const err = await loadEmbeddedSignupSdk(configDir, {
+      packagedDir: null,
+      bundled: true,
+      autoUpdate: false
+    }).then(() => undefined, error => error);
+    expect(err).toBeInstanceOf(SquireNativeCrashError);
+    expect((err as SquireNativeCrashError).abiMismatch).toBe(true);
+    expect((err as SquireNativeCrashError).reason).toContain('Node ABI mismatch');
+    expect((err as SquireNativeCrashError).reason).toContain(SQUIRE_CRASH_RESET_COMMAND);
   });
 });

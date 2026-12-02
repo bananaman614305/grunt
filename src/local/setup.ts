@@ -65,7 +65,8 @@ import type {
   SignupCeremonyOpenInfo,
   SignupSession
 } from './signup-mcp.js';
-import { setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
+import type { SquireResolutionOptions } from './squire-client-path.js';
+import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
@@ -497,6 +498,7 @@ export class BrowserSquire implements SetupSquire {
     registry?: () => Registry;
     signedUp?: (id: string, ok: boolean) => void;
     embeddedRuntime?: EmbeddedSignupRuntime;
+    squireOptions?: SquireResolutionOptions;
     onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
   } = {}) {
     this.client = this.createEmbeddedClient();
@@ -831,7 +833,8 @@ export class BrowserSquire implements SetupSquire {
           signal: this.signal,
           noHuman: gruntEnv('SETUP_NO_HUMAN') === '1',
           ...(this.options.background !== undefined ? { background: this.options.background } : {}),
-          ...(this.options.onSignInOpen ? { onSignInOpen: this.options.onSignInOpen } : {})
+          ...(this.options.onSignInOpen ? { onSignInOpen: this.options.onSignInOpen } : {}),
+          ...(this.options.squireOptions ? { squireOptions: this.options.squireOptions } : {})
         },
         this.options.embeddedRuntime
       );
@@ -839,7 +842,7 @@ export class BrowserSquire implements SetupSquire {
       this.connectionState = connected.state;
       this.metadata = undefined;
     } catch (error) {
-      if (isSignupConfigError(error) || this.signal.aborted) throw error;
+      if (isSignupConfigError(error) || error instanceof SetupRefusal || this.signal.aborted) throw error;
       const raw = error instanceof Error ? error.message : String(error);
       if (/needs human verification/i.test(raw)) throw error;
       const reason = connectionReason(redactVaultSecrets(raw));

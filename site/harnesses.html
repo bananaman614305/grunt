@@ -1,0 +1,191 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>grunt · connect your coding harness</title>
+<meta name="description" content="Concise setup instructions to point Pi, Claude Code, Codex, OpenCode, or any OpenAI/Anthropic-compatible harness at your local grunt server.">
+<link rel="icon" href="/favicon.svg">
+<meta property="og:title" content="grunt: connect your coding harness">
+<meta property="og:description" content="Point Pi, Claude Code, Codex, OpenCode, or any OpenAI/Anthropic-compatible harness at your local grunt model.">
+<meta property="og:image" content="https://grunt.run/og.png">
+<meta property="og:url" content="https://grunt.run/harnesses">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--bg:#120e0b;--bg2:#1a1410;--dirt:#2a1f17;--ground:#5a4030;--gold:#f4b41a;--gold2:#c4860c;
+--ink:#f3e7d3;--mute:#a8957c;--line:#3b2a1e;--cyan:#5ad1e6;--green:#6ee7a0;--red:#ff5a1f;--px:4px;
+--mono:ui-monospace,"JetBrains Mono","IBM Plex Mono",Menlo,Consolas,monospace}
+html{background:var(--bg);scroll-behavior:smooth}
+body{font-family:var(--mono);color:var(--ink);background:var(--bg);line-height:1.55;overflow-x:hidden}
+.site{background:var(--bg);position:relative;max-width:1040px;margin:0 auto;image-rendering:pixelated}
+.site:before{content:"";position:absolute;inset:0;pointer-events:none;z-index:5;
+background:repeating-linear-gradient(0deg,rgba(0,0,0,.18) 0 1px,transparent 1px 3px)}
+svg{display:block}
+.blk{width:16px;height:12px}
+.ptext{height:auto;width:calc(var(--w)*var(--s,4px));max-width:100%;aspect-ratio:var(--w)/8}
+nav{display:flex;align-items:center;justify-content:space-between;min-height:72px;padding:14px 28px;border-bottom:4px solid var(--line)}
+nav .logo{--s:4px}
+nav .links{display:flex;gap:22px;font-size:13px;color:var(--mute);align-items:center;flex-wrap:wrap}
+nav .links b{color:var(--gold);font-weight:700}
+nav a,footer a{color:inherit;text-decoration:none}
+nav .links a:hover,nav .links a.active,footer a:hover{color:var(--gold)}
+.copy{border:0;font-family:var(--mono);cursor:pointer;background:var(--gold);color:#1a1410;font-weight:700;padding:2px 10px;font-size:12px;flex:none}
+.copy:focus-visible,nav a:focus-visible,footer a:focus-visible{outline:3px solid var(--cyan);outline-offset:2px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+
+main{padding:44px 28px 64px}
+.eyebrow{font-size:12px;letter-spacing:.22em;text-transform:uppercase;color:var(--gold);margin-bottom:12px}
+h1{font-size:32px;line-height:1.2;font-weight:800;margin-bottom:12px;letter-spacing:-.01em}
+h1 .hl{color:var(--gold)}
+.lede{max-width:720px;color:var(--mute);font-size:14px;margin-bottom:28px}
+.lede code,.note code{color:var(--ink);background:var(--bg2);padding:1px 6px;border:1px solid var(--line)}
+.quick{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:36px}
+.chip{background:var(--bg2);border:3px solid var(--line);padding:8px 12px;font-size:12px;color:var(--mute)}
+.chip b{color:var(--cyan)}
+
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+.card{background:var(--bg2);border:4px solid var(--line);padding:18px;display:flex;flex-direction:column;gap:12px}
+.card.featured{border-color:var(--gold)}
+.card.wide{grid-column:1/-1;border-color:var(--line)}
+.card-hd{display:flex;justify-content:space-between;align-items:baseline;gap:12px;border-bottom:2px dashed var(--line);padding-bottom:8px}
+.card-hd h2{font-size:18px;color:var(--ink)}
+.card-hd span{font-size:11px;color:var(--gold);text-transform:uppercase;letter-spacing:.1em}
+.card p{font-size:13px;color:var(--mute)}
+.cmd{background:#000;border:3px solid var(--gold);padding:9px 12px;font-size:13px;display:flex;gap:10px;align-items:center;overflow-x:auto}
+.cmd i{font-style:normal;color:var(--mute);flex:none}
+.cmd code{font-family:inherit;color:var(--ink);white-space:nowrap;flex:1}
+pre{background:#000;border:3px solid var(--line);padding:12px 14px;font-family:var(--mono);font-size:12px;line-height:1.6;color:var(--ink);overflow-x:auto}
+pre .c{color:var(--mute)}
+pre .k{color:var(--cyan)}
+pre .v{color:var(--green)}
+.split{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.note{margin-top:28px;background:#000;border:4px solid var(--line);padding:16px 18px;font-size:13px;color:var(--mute)}
+.note b{color:var(--gold)}
+
+footer{border-top:4px solid var(--line);padding:24px 28px 30px;display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--mute)}
+footer .strip{display:flex;gap:4px}
+
+@media (max-width:760px){
+  nav{padding:14px 16px;flex-wrap:wrap;gap:10px}
+  nav .links{gap:12px;font-size:12px}
+  main{padding:28px 16px 44px}
+  h1{font-size:24px}
+  .grid,.split{grid-template-columns:1fr}
+  footer{flex-direction:column;gap:14px;padding:20px 16px}
+}
+</style></head><body>
+<div class="site">
+<nav>
+  <a href="/" aria-label="grunt home"><svg aria-hidden="true" focusable="false" class="ptext logo" viewBox="0 0 30 8" shape-rendering="crispEdges" style="--w:30"><g fill="#7a4f06"><rect x="2" y="1" width="1" height="1"/><rect x="3" y="1" width="1" height="1"/><rect x="4" y="1" width="1" height="1"/><rect x="5" y="1" width="1" height="1"/><rect x="1" y="2" width="1" height="1"/><rect x="1" y="3" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="4" y="4" width="1" height="1"/><rect x="5" y="4" width="1" height="1"/><rect x="1" y="5" width="1" height="1"/><rect x="5" y="5" width="1" height="1"/><rect x="1" y="6" width="1" height="1"/><rect x="5" y="6" width="1" height="1"/><rect x="2" y="7" width="1" height="1"/><rect x="3" y="7" width="1" height="1"/><rect x="4" y="7" width="1" height="1"/><rect x="7" y="1" width="1" height="1"/><rect x="8" y="1" width="1" height="1"/><rect x="9" y="1" width="1" height="1"/><rect x="10" y="1" width="1" height="1"/><rect x="7" y="2" width="1" height="1"/><rect x="11" y="2" width="1" height="1"/><rect x="7" y="3" width="1" height="1"/><rect x="11" y="3" width="1" height="1"/><rect x="7" y="4" width="1" height="1"/><rect x="8" y="4" width="1" height="1"/><rect x="9" y="4" width="1" height="1"/><rect x="10" y="4" width="1" height="1"/><rect x="7" y="5" width="1" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="7" y="6" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="7" y="7" width="1" height="1"/><rect x="11" y="7" width="1" height="1"/><rect x="13" y="1" width="1" height="1"/><rect x="17" y="1" width="1" height="1"/><rect x="13" y="2" width="1" height="1"/><rect x="17" y="2" width="1" height="1"/><rect x="13" y="3" width="1" height="1"/><rect x="17" y="3" width="1" height="1"/><rect x="13" y="4" width="1" height="1"/><rect x="17" y="4" width="1" height="1"/><rect x="13" y="5" width="1" height="1"/><rect x="17" y="5" width="1" height="1"/><rect x="13" y="6" width="1" height="1"/><rect x="17" y="6" width="1" height="1"/><rect x="14" y="7" width="1" height="1"/><rect x="15" y="7" width="1" height="1"/><rect x="16" y="7" width="1" height="1"/><rect x="19" y="1" width="1" height="1"/><rect x="23" y="1" width="1" height="1"/><rect x="19" y="2" width="1" height="1"/><rect x="20" y="2" width="1" height="1"/><rect x="23" y="2" width="1" height="1"/><rect x="19" y="3" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="23" y="3" width="1" height="1"/><rect x="19" y="4" width="1" height="1"/><rect x="22" y="4" width="1" height="1"/><rect x="23" y="4" width="1" height="1"/><rect x="19" y="5" width="1" height="1"/><rect x="23" y="5" width="1" height="1"/><rect x="19" y="6" width="1" height="1"/><rect x="23" y="6" width="1" height="1"/><rect x="19" y="7" width="1" height="1"/><rect x="23" y="7" width="1" height="1"/><rect x="25" y="1" width="1" height="1"/><rect x="26" y="1" width="1" height="1"/><rect x="27" y="1" width="1" height="1"/><rect x="28" y="1" width="1" height="1"/><rect x="29" y="1" width="1" height="1"/><rect x="27" y="2" width="1" height="1"/><rect x="27" y="3" width="1" height="1"/><rect x="27" y="4" width="1" height="1"/><rect x="27" y="5" width="1" height="1"/><rect x="27" y="6" width="1" height="1"/><rect x="27" y="7" width="1" height="1"/></g><g fill="#f4b41a"><rect x="1" y="0" width="1" height="1"/><rect x="2" y="0" width="1" height="1"/><rect x="3" y="0" width="1" height="1"/><rect x="4" y="0" width="1" height="1"/><rect x="0" y="1" width="1" height="1"/><rect x="0" y="2" width="1" height="1"/><rect x="0" y="3" width="1" height="1"/><rect x="3" y="3" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="0" y="4" width="1" height="1"/><rect x="4" y="4" width="1" height="1"/><rect x="0" y="5" width="1" height="1"/><rect x="4" y="5" width="1" height="1"/><rect x="1" y="6" width="1" height="1"/><rect x="2" y="6" width="1" height="1"/><rect x="3" y="6" width="1" height="1"/><rect x="6" y="0" width="1" height="1"/><rect x="7" y="0" width="1" height="1"/><rect x="8" y="0" width="1" height="1"/><rect x="9" y="0" width="1" height="1"/><rect x="6" y="1" width="1" height="1"/><rect x="10" y="1" width="1" height="1"/><rect x="6" y="2" width="1" height="1"/><rect x="10" y="2" width="1" height="1"/><rect x="6" y="3" width="1" height="1"/><rect x="7" y="3" width="1" height="1"/><rect x="8" y="3" width="1" height="1"/><rect x="9" y="3" width="1" height="1"/><rect x="6" y="4" width="1" height="1"/><rect x="8" y="4" width="1" height="1"/><rect x="6" y="5" width="1" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="6" y="6" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="12" y="0" width="1" height="1"/><rect x="16" y="0" width="1" height="1"/><rect x="12" y="1" width="1" height="1"/><rect x="16" y="1" width="1" height="1"/><rect x="12" y="2" width="1" height="1"/><rect x="16" y="2" width="1" height="1"/><rect x="12" y="3" width="1" height="1"/><rect x="16" y="3" width="1" height="1"/><rect x="12" y="4" width="1" height="1"/><rect x="16" y="4" width="1" height="1"/><rect x="12" y="5" width="1" height="1"/><rect x="16" y="5" width="1" height="1"/><rect x="13" y="6" width="1" height="1"/><rect x="14" y="6" width="1" height="1"/><rect x="15" y="6" width="1" height="1"/><rect x="18" y="0" width="1" height="1"/><rect x="22" y="0" width="1" height="1"/><rect x="18" y="1" width="1" height="1"/><rect x="19" y="1" width="1" height="1"/><rect x="22" y="1" width="1" height="1"/><rect x="18" y="2" width="1" height="1"/><rect x="20" y="2" width="1" height="1"/><rect x="22" y="2" width="1" height="1"/><rect x="18" y="3" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="22" y="3" width="1" height="1"/><rect x="18" y="4" width="1" height="1"/><rect x="22" y="4" width="1" height="1"/><rect x="18" y="5" width="1" height="1"/><rect x="22" y="5" width="1" height="1"/><rect x="18" y="6" width="1" height="1"/><rect x="22" y="6" width="1" height="1"/><rect x="24" y="0" width="1" height="1"/><rect x="25" y="0" width="1" height="1"/><rect x="26" y="0" width="1" height="1"/><rect x="27" y="0" width="1" height="1"/><rect x="28" y="0" width="1" height="1"/><rect x="26" y="1" width="1" height="1"/><rect x="26" y="2" width="1" height="1"/><rect x="26" y="3" width="1" height="1"/><rect x="26" y="4" width="1" height="1"/><rect x="26" y="5" width="1" height="1"/><rect x="26" y="6" width="1" height="1"/></g></svg></a>
+  <div class="links">
+    <a href="/#problem">how it works</a>
+    <a href="/#sources">sources</a>
+    <a href="/harnesses" class="active">harnesses</a>
+    <a href="https://github.com/bananaman614305/grunt" target="_blank" rel="noopener">GitHub ↗</a>
+    <b>npx usegrunt</b>
+  </div>
+</nav>
+
+<main>
+  <div class="eyebrow">▌ connect your coding harness</div>
+  <h1>Point your coding harness at <span class="hl">Grunt</span>.</h1>
+  <p class="lede">Grunt exposes OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages locally on port <code>8788</code>. No paid API key required — start using Grunt right away while remaining providers sign up in the background.</p>
+
+  <div class="quick">
+    <div class="chip">OpenAI endpoint: <b>http://127.0.0.1:8788/v1</b></div>
+    <div class="chip">Anthropic endpoint: <b>http://127.0.0.1:8788</b></div>
+    <div class="chip">Model: <b>grunt</b> · API key: <b>local</b></div>
+  </div>
+
+  <div class="grid">
+    <article class="card featured" id="pi">
+      <div class="card-hd"><h2>Pi</h2><span>Auto-configured</span></div>
+      <p>Configured automatically when you select Pi in setup, or add Grunt to <code>~/.pi/agent/models.json</code>:</p>
+      <div class="cmd"><i>$</i><code>pi --provider grunt --model grunt</code><button type="button" class="copy" data-cmd="pi --provider grunt --model grunt">COPY</button></div>
+<pre>{
+  <span class="k">"providers"</span>: {
+    <span class="k">"grunt"</span>: {
+      <span class="k">"baseUrl"</span>: <span class="v">"http://127.0.0.1:8788/v1"</span>,
+      <span class="k">"api"</span>: <span class="v">"openai-completions"</span>,
+      <span class="k">"apiKey"</span>: <span class="v">"local"</span>,
+      <span class="k">"models"</span>: [{ <span class="k">"id"</span>: <span class="v">"grunt"</span>, <span class="k">"name"</span>: <span class="v">"grunt"</span> }]
+    }
+  }
+}</pre>
+    </article>
+
+    <article class="card" id="claude">
+      <div class="card-hd"><h2>Claude Code</h2><span>Anthropic messages</span></div>
+      <p>Use the Grunt settings profile, or pass the Anthropic env vars for one session:</p>
+      <div class="cmd"><i>$</i><code>claude --settings ~/.claude/grunt.settings.json --model grunt</code><button type="button" class="copy" data-cmd="claude --settings ~/.claude/grunt.settings.json --model grunt">COPY</button></div>
+<pre><span class="c"># Or run directly without a settings file</span>
+ANTHROPIC_BASE_URL=<span class="v">http://127.0.0.1:8788</span> \
+ANTHROPIC_AUTH_TOKEN=<span class="v">local</span> \
+ANTHROPIC_API_KEY=<span class="v">""</span> \
+claude --model grunt</pre>
+    </article>
+
+    <article class="card" id="codex">
+      <div class="card-hd"><h2>Codex</h2><span>OpenAI responses</span></div>
+      <p>Start Codex with the Grunt profile, or save <code>~/.codex/grunt.config.toml</code>:</p>
+      <div class="cmd"><i>$</i><code>codex --profile grunt</code><button type="button" class="copy" data-cmd="codex --profile grunt">COPY</button></div>
+<pre><span class="k">model</span> = <span class="v">"grunt"</span>
+<span class="k">model_provider</span> = <span class="v">"grunt"</span>
+<span class="k">web_search</span> = <span class="v">"disabled"</span>
+
+[model_providers.grunt]
+<span class="k">name</span> = <span class="v">"grunt"</span>
+<span class="k">base_url</span> = <span class="v">"http://127.0.0.1:8788/v1"</span>
+<span class="k">wire_api</span> = <span class="v">"responses"</span></pre>
+    </article>
+
+    <article class="card" id="opencode">
+      <div class="card-hd"><h2>OpenCode</h2><span>OpenAI compatible</span></div>
+      <p>Run OpenCode with the Grunt profile, or add the provider to <code>~/.config/opencode/opencode.json</code>:</p>
+      <div class="cmd"><i>$</i><code>OPENCODE_CONFIG=~/.config/opencode/grunt.opencode.json opencode</code><button type="button" class="copy" data-cmd="OPENCODE_CONFIG=~/.config/opencode/grunt.opencode.json opencode">COPY</button></div>
+<pre>{
+  <span class="k">"provider"</span>: {
+    <span class="k">"grunt"</span>: {
+      <span class="k">"npm"</span>: <span class="v">"@ai-sdk/openai-compatible"</span>,
+      <span class="k">"options"</span>: { <span class="k">"baseURL"</span>: <span class="v">"http://127.0.0.1:8788/v1"</span>, <span class="k">"apiKey"</span>: <span class="v">"local"</span> },
+      <span class="k">"models"</span>: { <span class="k">"grunt"</span>: { <span class="k">"name"</span>: <span class="v">"grunt"</span> } }
+    }
+  }
+}</pre>
+    </article>
+
+    <article class="card wide" id="generic">
+      <div class="card-hd"><h2>Any OpenAI- or Anthropic-compatible harness</h2><span>Generic local API</span></div>
+      <p>Works with Cursor, Aider, Cline, and any OpenAI- or Anthropic-compatible tool (replace <code>8788</code> if you chose a custom <code>GRUNT_PORT</code>):</p>
+      <div class="split">
+<pre><span class="c"># OpenAI-compatible (Chat Completions / Responses)</span>
+<span class="k">OPENAI_BASE_URL</span>=<span class="v">http://127.0.0.1:8788/v1</span>
+<span class="k">OPENAI_API_KEY</span>=<span class="v">local</span>
+<span class="k">MODEL</span>=<span class="v">grunt</span></pre>
+<pre><span class="c"># Anthropic-compatible (Messages API)</span>
+<span class="k">ANTHROPIC_BASE_URL</span>=<span class="v">http://127.0.0.1:8788</span>
+<span class="k">ANTHROPIC_AUTH_TOKEN</span>=<span class="v">local</span>
+<span class="k">MODEL</span>=<span class="v">grunt</span></pre>
+      </div>
+    </article>
+  </div>
+
+  <div class="note">
+    <b>Watch background signups:</b> Run <code>usegrunt status</code> in your terminal or <code>usegrunt ui</code> in a browser to see providers join your pool in real time.
+  </div>
+</main>
+
+<footer>
+  <div aria-label="grunt" role="img"><svg aria-hidden="true" focusable="false" class="ptext logo" viewBox="0 0 30 8" shape-rendering="crispEdges" style="--w:30"><g fill="#7a4f06"><rect x="2" y="1" width="1" height="1"/><rect x="3" y="1" width="1" height="1"/><rect x="4" y="1" width="1" height="1"/><rect x="5" y="1" width="1" height="1"/><rect x="1" y="2" width="1" height="1"/><rect x="1" y="3" width="1" height="1"/><rect x="1" y="4" width="1" height="1"/><rect x="4" y="4" width="1" height="1"/><rect x="5" y="4" width="1" height="1"/><rect x="1" y="5" width="1" height="1"/><rect x="5" y="5" width="1" height="1"/><rect x="1" y="6" width="1" height="1"/><rect x="5" y="6" width="1" height="1"/><rect x="2" y="7" width="1" height="1"/><rect x="3" y="7" width="1" height="1"/><rect x="4" y="7" width="1" height="1"/><rect x="7" y="1" width="1" height="1"/><rect x="8" y="1" width="1" height="1"/><rect x="9" y="1" width="1" height="1"/><rect x="10" y="1" width="1" height="1"/><rect x="7" y="2" width="1" height="1"/><rect x="11" y="2" width="1" height="1"/><rect x="7" y="3" width="1" height="1"/><rect x="11" y="3" width="1" height="1"/><rect x="7" y="4" width="1" height="1"/><rect x="8" y="4" width="1" height="1"/><rect x="9" y="4" width="1" height="1"/><rect x="10" y="4" width="1" height="1"/><rect x="7" y="5" width="1" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="7" y="6" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="7" y="7" width="1" height="1"/><rect x="11" y="7" width="1" height="1"/><rect x="13" y="1" width="1" height="1"/><rect x="17" y="1" width="1" height="1"/><rect x="13" y="2" width="1" height="1"/><rect x="17" y="2" width="1" height="1"/><rect x="13" y="3" width="1" height="1"/><rect x="17" y="3" width="1" height="1"/><rect x="13" y="4" width="1" height="1"/><rect x="17" y="4" width="1" height="1"/><rect x="13" y="5" width="1" height="1"/><rect x="17" y="5" width="1" height="1"/><rect x="13" y="6" width="1" height="1"/><rect x="17" y="6" width="1" height="1"/><rect x="14" y="7" width="1" height="1"/><rect x="15" y="7" width="1" height="1"/><rect x="16" y="7" width="1" height="1"/><rect x="19" y="1" width="1" height="1"/><rect x="23" y="1" width="1" height="1"/><rect x="19" y="2" width="1" height="1"/><rect x="20" y="2" width="1" height="1"/><rect x="23" y="2" width="1" height="1"/><rect x="19" y="3" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="23" y="3" width="1" height="1"/><rect x="19" y="4" width="1" height="1"/><rect x="22" y="4" width="1" height="1"/><rect x="23" y="4" width="1" height="1"/><rect x="19" y="5" width="1" height="1"/><rect x="23" y="5" width="1" height="1"/><rect x="19" y="6" width="1" height="1"/><rect x="23" y="6" width="1" height="1"/><rect x="19" y="7" width="1" height="1"/><rect x="23" y="7" width="1" height="1"/><rect x="25" y="1" width="1" height="1"/><rect x="26" y="1" width="1" height="1"/><rect x="27" y="1" width="1" height="1"/><rect x="28" y="1" width="1" height="1"/><rect x="29" y="1" width="1" height="1"/><rect x="27" y="2" width="1" height="1"/><rect x="27" y="3" width="1" height="1"/><rect x="27" y="4" width="1" height="1"/><rect x="27" y="5" width="1" height="1"/><rect x="27" y="6" width="1" height="1"/><rect x="27" y="7" width="1" height="1"/></g><g fill="#f4b41a"><rect x="1" y="0" width="1" height="1"/><rect x="2" y="0" width="1" height="1"/><rect x="3" y="0" width="1" height="1"/><rect x="4" y="0" width="1" height="1"/><rect x="0" y="1" width="1" height="1"/><rect x="0" y="2" width="1" height="1"/><rect x="0" y="3" width="1" height="1"/><rect x="3" y="3" width="1" height="1"/><rect x="4" y="3" width="1" height="1"/><rect x="0" y="4" width="1" height="1"/><rect x="4" y="4" width="1" height="1"/><rect x="0" y="5" width="1" height="1"/><rect x="4" y="5" width="1" height="1"/><rect x="1" y="6" width="1" height="1"/><rect x="2" y="6" width="1" height="1"/><rect x="3" y="6" width="1" height="1"/><rect x="6" y="0" width="1" height="1"/><rect x="7" y="0" width="1" height="1"/><rect x="8" y="0" width="1" height="1"/><rect x="9" y="0" width="1" height="1"/><rect x="6" y="1" width="1" height="1"/><rect x="10" y="1" width="1" height="1"/><rect x="6" y="2" width="1" height="1"/><rect x="10" y="2" width="1" height="1"/><rect x="6" y="3" width="1" height="1"/><rect x="7" y="3" width="1" height="1"/><rect x="8" y="3" width="1" height="1"/><rect x="9" y="3" width="1" height="1"/><rect x="6" y="4" width="1" height="1"/><rect x="8" y="4" width="1" height="1"/><rect x="6" y="5" width="1" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="6" y="6" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="12" y="0" width="1" height="1"/><rect x="16" y="0" width="1" height="1"/><rect x="12" y="1" width="1" height="1"/><rect x="16" y="1" width="1" height="1"/><rect x="12" y="2" width="1" height="1"/><rect x="16" y="2" width="1" height="1"/><rect x="12" y="3" width="1" height="1"/><rect x="16" y="3" width="1" height="1"/><rect x="12" y="4" width="1" height="1"/><rect x="16" y="4" width="1" height="1"/><rect x="12" y="5" width="1" height="1"/><rect x="16" y="5" width="1" height="1"/><rect x="13" y="6" width="1" height="1"/><rect x="14" y="6" width="1" height="1"/><rect x="15" y="6" width="1" height="1"/><rect x="18" y="0" width="1" height="1"/><rect x="22" y="0" width="1" height="1"/><rect x="18" y="1" width="1" height="1"/><rect x="19" y="1" width="1" height="1"/><rect x="22" y="1" width="1" height="1"/><rect x="18" y="2" width="1" height="1"/><rect x="20" y="2" width="1" height="1"/><rect x="22" y="2" width="1" height="1"/><rect x="18" y="3" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="22" y="3" width="1" height="1"/><rect x="18" y="4" width="1" height="1"/><rect x="22" y="4" width="1" height="1"/><rect x="18" y="5" width="1" height="1"/><rect x="22" y="5" width="1" height="1"/><rect x="18" y="6" width="1" height="1"/><rect x="22" y="6" width="1" height="1"/><rect x="24" y="0" width="1" height="1"/><rect x="25" y="0" width="1" height="1"/><rect x="26" y="0" width="1" height="1"/><rect x="27" y="0" width="1" height="1"/><rect x="28" y="0" width="1" height="1"/><rect x="26" y="1" width="1" height="1"/><rect x="26" y="2" width="1" height="1"/><rect x="26" y="3" width="1" height="1"/><rect x="26" y="4" width="1" height="1"/><rect x="26" y="5" width="1" height="1"/><rect x="26" y="6" width="1" height="1"/></g></svg></div>
+  <div class="strip"><svg aria-hidden="true" focusable="false" class="blk" viewBox="0 0 4 3" shape-rendering="crispEdges"><rect width="4" height="3" fill="#f4b41a"/><rect width="4" height="1" fill="#ffffff" opacity=".28"/><rect y="2" width="4" height="1" fill="#000" opacity=".25"/></svg><svg aria-hidden="true" focusable="false" class="blk" viewBox="0 0 4 3" shape-rendering="crispEdges"><rect width="4" height="3" fill="#5ad1e6"/><rect width="4" height="1" fill="#ffffff" opacity=".28"/><rect y="2" width="4" height="1" fill="#000" opacity=".25"/></svg><svg aria-hidden="true" focusable="false" class="blk" viewBox="0 0 4 3" shape-rendering="crispEdges"><rect width="4" height="3" fill="#a78bfa"/><rect width="4" height="1" fill="#ffffff" opacity=".28"/><rect y="2" width="4" height="1" fill="#000" opacity=".25"/></svg><svg aria-hidden="true" focusable="false" class="blk" viewBox="0 0 4 3" shape-rendering="crispEdges"><rect width="4" height="3" fill="#6ee7a0"/><rect width="4" height="1" fill="#ffffff" opacity=".28"/><rect y="2" width="4" height="1" fill="#000" opacity=".25"/></svg><svg aria-hidden="true" focusable="false" class="blk" viewBox="0 0 4 3" shape-rendering="crispEdges"><rect width="4" height="3" fill="#ff8a3d"/><rect width="4" height="1" fill="#ffffff" opacity=".28"/><rect y="2" width="4" height="1" fill="#000" opacity=".25"/></svg><svg aria-hidden="true" focusable="false" class="blk" viewBox="0 0 4 3" shape-rendering="crispEdges"><rect width="4" height="3" fill="#f472b6"/><rect width="4" height="1" fill="#ffffff" opacity=".28"/><rect y="2" width="4" height="1" fill="#000" opacity=".25"/></svg></div>
+  <div>MIT · <a href="/">grunt.run</a> · <a href="https://github.com/bananaman614305/grunt" target="_blank" rel="noopener">GitHub ↗</a></div>
+</footer>
+<p class="sr" role="status" aria-live="polite" id="status"></p>
+</div>
+<script>
+document.querySelectorAll(".copy").forEach(btn => btn.addEventListener("click", async () => {
+  const cmd = btn.dataset.cmd, code = btn.previousElementSibling, status = document.getElementById("status");
+  try { await navigator.clipboard.writeText(cmd); btn.textContent = "COPIED"; status.textContent = "Copied " + cmd; }
+  catch { getSelection().selectAllChildren(code); btn.textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "PRESS ⌘C" : "PRESS CTRL+C"; status.textContent = "Command selected. " + btn.textContent + " to copy it."; }
+  setTimeout(() => { btn.textContent = "COPY"; }, 2000);
+}));
+</script>
+</body></html>

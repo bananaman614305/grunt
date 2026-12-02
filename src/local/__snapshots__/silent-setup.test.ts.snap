@@ -2,8 +2,16 @@
 
 exports[`runs the whole setup with zero prompts and enabled sharing sources (TTY: false, key works: false) 1`] = `
 "grunt — free AI inference, pooled on your machine
+… Checking Node.js and local service manager
+✓ Checked Node.js <major> and local service manager
+… Loading provider registry
+… Checking provider data sharing settings
 ✓ data sharing: on for kilo. Off: GRUNT_SETUP_NO_DATA_SHARING=1
-✓ local service: running on port 8788
+… Installing and starting local Grunt daemon
+… Detecting installed coding harnesses
+… Starting local Grunt daemon on port 8788
+✓ Started local Grunt daemon on port 8788
+… Setting up free AI providers
 type    name                  status
 source  opencode              ✓ ready
 tool    Pi                    ✓ connected
@@ -13,18 +21,27 @@ source  kilo                  ✓ ready
 source  tokenharbor           ✓ ready
 source  perch                 skipped (setup failed)
 source  zro                   skipped (key test failed)
-3 ready
+Ready! 3 providers active.
+Start using Grunt now on your favorite harness:
 → Pi on grunt: pi --grunt
 → Claude Code on grunt: claude --grunt
 → OpenCode on grunt: opencode --grunt
-Ready
+Other harnesses (Claude Code, Codex, OpenCode): https://grunt.run/harnesses
 "
 `;
 
 exports[`runs the whole setup with zero prompts and enabled sharing sources (TTY: false, key works: true) 1`] = `
 "grunt — free AI inference, pooled on your machine
+… Checking Node.js and local service manager
+✓ Checked Node.js <major> and local service manager
+… Loading provider registry
+… Checking provider data sharing settings
 ✓ data sharing: on for kilo. Off: GRUNT_SETUP_NO_DATA_SHARING=1
-✓ local service: running on port 8788
+… Installing and starting local Grunt daemon
+… Detecting installed coding harnesses
+… Starting local Grunt daemon on port 8788
+✓ Started local Grunt daemon on port 8788
+… Setting up free AI providers
 type    name                  status
 source  opencode              ✓ ready
 tool    Pi                    ✓ connected
@@ -34,10 +51,11 @@ source  kilo                  ✓ ready
 source  tokenharbor           ✓ ready
 source  perch                 skipped (setup failed)
 source  zro                   ✓ ready
-4 ready
+Ready! 4 providers active.
+Start using Grunt now on your favorite harness:
 → Pi on grunt: pi --grunt
 → Claude Code on grunt: claude --grunt
 → OpenCode on grunt: opencode --grunt
-Ready
+Other harnesses (Claude Code, Codex, OpenCode): https://grunt.run/harnesses
 "
 `;
