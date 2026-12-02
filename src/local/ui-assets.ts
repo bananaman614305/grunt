@@ -1702,12 +1702,12 @@ export const UI_CLIENT_JS = `(function () {
     const rPaired = rCached + rUncached;
     const rCachedVal = rMeasuredCached > 0
       ? (rPaired >= CACHE_LOW_SAMPLE_TOKENS
-        ? fmtExactInt(rCached) + ' (' + ((rCached / rPaired) * 100).toFixed(1) + '% of ' + fmtExactInt(rPaired) + ' measured)'
-        : fmtExactInt(rCached) + ' / ' + fmtExactInt(rPaired) + ' tok measured (Low sample)')
+        ? fmtNum(rCached) + ' (' + ((rCached / rPaired) * 100).toFixed(1) + '% of ' + fmtNum(rPaired) + ' measured)'
+        : fmtNum(rCached) + ' / ' + fmtNum(rPaired) + ' tok measured (Low sample)')
       : 'Unreported';
     s3.appendChild(kvRow('Input tokens (gross)', fmtNum(r.tokens.input), true));
     s3.appendChild(kvRow('Cached input (measured)', rCachedVal, true));
-    s3.appendChild(kvRow('Uncached input (measured)', rMeasuredCached > 0 ? fmtExactInt(rUncached) : 'Unreported', true));
+    s3.appendChild(kvRow('Uncached input (measured)', rMeasuredCached > 0 ? fmtNum(rUncached) : 'Unreported', true));
     s3.appendChild(kvRow('Cache reporting coverage', fmtNum(rMeasuredCached) + ' / ' + fmtNum(rAttempts) + ' attempts' + (rUnkCached > 0 ? ' (' + fmtNum(rUnkCached) + ' unknown)' : ''), true));
     s3.appendChild(kvRow('Output tokens', fmtNum(r.tokens.output), true));
     s3.appendChild(kvRow('Reasoning (in output)', fmtNum(r.tokens.reasoning), true));
