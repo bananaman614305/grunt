@@ -10,8 +10,10 @@ import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { HARNESSES, PI_MAX_OUTPUT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { FreeApi } from './free-api.js';
-import { SourceError, Sources } from './source.js';
+import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
+import { PoolExhaustedError } from './source-contract.js';
+import type { PoolSnapshot } from './source-status.js';
 
 let dir: string;
 afterEach(async () => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); if (dir) await rm(dir, { recursive: true, force: true }); });
@@ -91,36 +93,38 @@ it('Pi queues a user follow-up only for Grunt pool exhaustion', async () => {
 it('Pi resumes the same session after Grunt pool exhaustion and waits for the advertised retry time', async () => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-exhaustion-'));
-  const requests: Array<{ session: string | null; userText: string[] }> = [];
-  const statusTimes: number[] = [];
-  let retryAt = 0;
+  const requests: Array<{ session: string | null; userText: string[]; statusReads: number }> = [];
+  const statusReads: PoolSnapshot[] = [];
   let firstStatus: number | undefined;
-  const pool = new Sources([{ id: 'zro', supportsFunctionTools: true,
-    available: async () => true, complete: async () => {
-      if (!retryAt || Date.now() < retryAt) throw new SourceError('quota', 'All routes unavailable');
+  let resetsAt: number | undefined;
+  const retryAfter = 2;
+  const publicRoute: Source = {
+    id: 'freepi', supportsFunctionTools: true, available: async () => true,
+    acceptsRequest: request => request.publicContext === true,
+    complete: vi.fn(async () => ({ text: 'Public route answered' }))
+  };
+  const pool = new Sources([publicRoute, { id: 'zro', supportsFunctionTools: true,
+    available: async () => resetsAt === undefined || Date.now() >= resetsAt,
+    complete: async () => {
+      if (resetsAt === undefined) {
+        resetsAt = Date.now() + retryAfter * 1000;
+        throw new PoolExhaustedError('Fixture pool exhausted', { terminal: true, retryAfter });
+      }
+      if (Date.now() < resetsAt) throw new Error('Pi requested the model before the fixture cooldown expired');
       return { text: 'Resumed on the recovered route' };
     } }]);
   let app: ReturnType<typeof createLocalApp>;
   const server = serve({ hostname: '127.0.0.1', port: 0, fetch: async (request, env) => {
     const path = new URL(request.url).pathname;
-    if (path === '/v1/status') {
-      statusTimes.push(Date.now());
-      retryAt ||= Date.now() + 200;
-      return Response.json({ sources: [
-        { id: 'freepi', state: 'ready', routable: true, supportsFunctionTools: true, acceptsPrivateContext: false },
-        Date.now() < retryAt
-          ? { id: 'zro', state: 'limited', routable: false, supportsFunctionTools: true, retryAt }
-          : { id: 'zro', state: 'available', routable: true, supportsFunctionTools: true }
-      ] });
-    }
     if (path === '/v1/chat/completions') {
+      const readsBeforeRequest = statusReads.length;
       const { messages } = await request.clone().json() as { messages: Array<{ role: string; content: string | Array<{ text: string }> }> };
       const userText = messages.filter(message => message.role === 'user').map(({ content }) =>
         typeof content === 'string' ? content : content.map(part => part.text).join(''));
-      requests.push({ session: request.headers.get('x-grunt-session-id'), userText });
-      if (retryAt && Date.now() >= retryAt) pool.healthy('zro');
+      requests.push({ session: request.headers.get('x-grunt-session-id'), userText, statusReads: readsBeforeRequest });
     }
     const response = await app.fetch(request, env);
+    if (path === '/v1/status') statusReads.push(await response.clone().json() as PoolSnapshot);
     if (path === '/v1/chat/completions') firstStatus ??= response.status;
     return response;
   } });
@@ -129,6 +133,7 @@ it('Pi resumes the same session after Grunt pool exhaustion and waits for the ad
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
     app = createLocalApp(pool, { cwd: dir, port: address.port });
+    await pool.available(publicRoute);
     const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
     await configurePi(address.port, { env });
     const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
@@ -152,9 +157,17 @@ it('Pi resumes the same session after Grunt pool exhaustion and waits for the ad
     ]);
     expect(requests[0]!.session).toBeTruthy();
     expect(requests[1]!.session).toBe(requests[0]!.session);
-    expect(statusTimes).toHaveLength(2);
-    expect(statusTimes[0]!).toBeLessThan(retryAt);
-    expect(statusTimes[1]!).toBeGreaterThanOrEqual(retryAt);
+    expect(statusReads).toHaveLength(2);
+    const [limited, recovered] = statusReads;
+    const route = (snapshot: PoolSnapshot) => snapshot.sources.find(source => source.id === 'zro');
+    expect(limited!.sources).toContainEqual(expect.objectContaining({ id: 'freepi', routable: true, acceptsPrivateContext: false }));
+    expect(route(limited!)).toMatchObject({ state: 'limited', routable: false, retryAt: expect.any(Number) });
+    const retryAt = route(limited!)!.retryAt!;
+    expect(limited!.updatedAt).toBeLessThan(retryAt);
+    expect(recovered!.updatedAt).toBeGreaterThanOrEqual(retryAt);
+    expect(route(recovered!)).toMatchObject({ state: 'available', routable: true });
+    expect(requests.map(request => request.statusReads)).toEqual([0, 2]);
+    expect(publicRoute.complete).not.toHaveBeenCalled();
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.close();

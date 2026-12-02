@@ -177,9 +177,9 @@ export async function setupFallbacks(options: {
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   let connection: Promise<void> | undefined;
   const connect = () => connection ??= (async () => { if (options.connect) await options.connect(); else if (owned) await (squire as BrowserSquire).connect(); })();
-  const install = async (binary: string, pkg: string) => {
-    try { await options.run(binary, ['--version']); }
-    catch { await options.run('npm', ['install', '--global', pkg]); }
+  const installIfMissing = async (binary: string, pkg: string) => {
+    try { await options.run(binary, ['--version']); return false; }
+    catch { await options.run('npm', ['install', '--global', pkg]); return true; }
   };
   const settled = new Set<string>(), callbacks: Promise<void>[] = [], callbackFailures: unknown[] = [];
   const failures = new Map<string, string>();
@@ -231,9 +231,12 @@ export async function setupFallbacks(options: {
     const tasks: Record<string, () => Promise<void>> = {
       ...Object.fromEntries(Object.entries(FALLBACK_SPECS).map(([id, spec]) => [id, () => runSpec(id, spec)])),
       opencode: async () => { try {
-        await install('opencode', 'opencode-ai');
+        const installed = await installIfMissing('opencode', 'opencode-ai');
         const verify = options.verify ?? (() => verifyOpenCode(new OpenCode(), options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000)));
-        try { await verify(); }
+        try {
+          await verify();
+          if (!installed) options.onAccessReused?.('opencode');
+        }
         catch (error) {
           if (isAccountRefusal(error)) throw await recordProviderRefusal(options.directory, 'opencode', error);
           if (!(error instanceof SourceError) || error.code !== 'logged_out') throw error;
