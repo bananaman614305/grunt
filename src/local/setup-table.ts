@@ -1,16 +1,10 @@
 import { observeTerminal } from './terminal.js';
+import { createSetupUI, fitAnsi, SPINNER_FRAMES, visibleLength } from './setup-ui.js';
 
 type Output = Pick<NodeJS.WriteStream, 'write' | 'isTTY'> & { columns?: number; rows?: number };
 type Input = Pick<NodeJS.ReadStream, 'isTTY' | 'setRawMode' | 'resume' | 'pause' | 'on' | 'off'>;
 type Stream = Pick<NodeJS.WriteStream, 'write'>;
 type Write = NodeJS.WriteStream['write'];
-
-// Keep every row shorter than the terminal. A wrapped row takes two screen
-// lines, so moving the cursor up by the row count would overwrite other rows.
-function fit(text: string, width: number) {
-  const chars = [...text];
-  return chars.length <= width ? text : `${chars.slice(0, Math.max(0, width - 1)).join('')}…`;
-}
 
 export interface SetupTableOptions {
   // false: collect rows but draw nothing until start(). Setup prints its
@@ -21,7 +15,11 @@ export interface SetupTableOptions {
   capture?: Stream[];
   // Keys pressed while the table is live. Defaults to stdin for stdout.
   input?: Input;
+  // Render inside the Clack rail with animated spinner and compact provider list.
+  rail?: boolean;
 }
+
+export type WaitAnnouncement = boolean | { tty?: boolean; log?: boolean };
 
 // One terminal region for setup. Pipes receive each completed row once.
 export class SetupTable {
@@ -29,8 +27,10 @@ export class SetupTable {
   private drawn: string[] = [];
   private started = false;
   private live: boolean;
+  private rail: boolean;
   private status = '';
   private background = 0;
+  private frame = 0;
   private waits = new Set<{ label: string | (() => string); started: number; visibleLabel?: string }>();
   private ticker: NodeJS.Timeout | undefined;
   private held: string[] = [];
@@ -45,10 +45,14 @@ export class SetupTable {
   private stopKeys: (() => void) | undefined;
   constructor(private output: Output = process.stdout, options: SetupTableOptions = {}) {
     this.live = options.live ?? true;
+    this.rail = options.rail ?? false;
     this.capture = options.capture ?? (output === process.stdout ? [process.stdout, process.stderr] : []);
     this.input = options.input ?? (output === process.stdout ? process.stdin : undefined);
     const write = output.write;
     this.write = text => { write.call(output, text); };
+  }
+  private ui() {
+    return createSetupUI(this.output);
   }
   set(kind: 'tool' | 'source', name: string, status: string) {
     this.rows.set(`${kind}:${name}`, { kind, name, status });
@@ -64,6 +68,9 @@ export class SetupTable {
   }
   rowsWith(prefix: string) {
     return [...this.rows.values()].filter(row => row.status.startsWith(prefix)).map(row => row.name);
+  }
+  rowCount() {
+    return this.rows.size;
   }
   // Show the table and keep it in one place until finish().
   start() {
@@ -97,17 +104,26 @@ export class SetupTable {
   }
   // Keep one elapsed-time line, including before the table starts and after it
   // finishes. A nested wait describes the work currently blocking its caller.
-  async wait<T>(label: string | (() => string), task: () => Promise<T>, announceInLogs = false): Promise<T> {
+  async wait<T>(label: string | (() => string), task: () => Promise<T>, announce: WaitAnnouncement = false): Promise<T> {
+    const ttyImmediate = typeof announce === 'boolean' ? announce : Boolean(announce.tty);
+    const logAnnounce = typeof announce === 'boolean' ? announce : Boolean(announce.log);
     if (!this.output.isTTY) {
-      if (announceInLogs) this.step(`… ${typeof label === 'function' ? label() : label}`);
+      if (logAnnounce) {
+        const text = typeof label === 'function' ? label() : label;
+        this.step(this.rail ? this.ui().spinner(SPINNER_FRAMES[0], text, 0) : `… ${text}`);
+      }
       return task();
     }
+    if (this.waits.size === 0) this.frame = 0;
     const wait = { label, started: performance.now() };
     this.waits.add(wait);
     const draw = () => { this.watch(); this.redraw(); };
     // A quick background or cleanup operation need not flash a new line.
-    if (announceInLogs || this.tableVisible() || this.stopObserving) draw();
-    this.ticker ??= setInterval(draw, 1000).unref();
+    if (ttyImmediate || this.tableVisible() || this.stopObserving) draw();
+    this.ticker ??= setInterval(() => {
+      if (this.rail) this.frame = (this.frame + 1) % SPINNER_FRAMES.length;
+      draw();
+    }, this.rail ? 250 : 1000).unref();
     try { return await task(); }
     finally {
       if (this.waits.delete(wait)) {
@@ -195,7 +211,7 @@ export class SetupTable {
     if (showTable) {
       this.status = '';
       const layout = this.layout(columns);
-      if (!layout.compact) visibleRows = layout.lines.slice(1);
+      if (!layout.compact) visibleRows = layout.rowTexts;
       this.redraw();
       if (this.drawn.length) this.write('\n');
     } else this.erase();
@@ -203,12 +219,17 @@ export class SetupTable {
     this.drawn = [];
     this.stopWatching();
     for (const [index, row] of [...this.rows.values()].entries()) {
-      if ([...(visibleRows[index] ?? '')].length > Math.max(1, columns - 1)) {
-        this.write(`${row.name}: ${row.status}\n`);
+      if (visibleLength(visibleRows[index] ?? '') > Math.max(1, columns - 1)) {
+        const detail = `${row.name}: ${row.status}`;
+        this.write(`${this.rail ? this.ui().line(detail) : detail}\n`);
       }
     }
   }
   private printRow(kind: string, name: string, status: string) {
+    if (this.rail) {
+      this.write(`${this.ui().line(`${name.padEnd(16)} ${status}`)}\n`);
+      return;
+    }
     if (!this.started) { this.write('type    name                  status\n'); this.started = true; }
     this.write(this.line(kind, name, status) + '\n');
   }
@@ -238,48 +259,68 @@ export class SetupTable {
     const columns = this.output.columns;
     return columns && columns > 0 ? columns : 80;
   }
-  private rowLines(columns: number) {
+  private rowLines(columns: number): { header?: string; rows: string[] } {
     const rows = [...this.rows.values()];
-    if (!rows.length) return [];
+    if (!rows.length) return { rows: [] };
     // Leave the last column empty: some terminals wrap when it is written.
     const width = Math.max(1, columns - 1);
+    if (this.rail) {
+      const ui = this.ui();
+      const contentWidth = Math.max(1, width - 3);
+      const nameWidth = Math.min(Math.max(4, ...rows.map(row => row.name.length)), Math.max(4, Math.floor(contentWidth / 3)));
+      return {
+        rows: rows.map(row => ui.line(`${fitAnsi(row.name, nameWidth).padEnd(nameWidth)} ${ui.status(row.status)}`))
+      };
+    }
     if (columns >= 80) {
-      return ['type    name                  status', ...rows.map(row => this.line(row.kind, row.name, row.status))];
+      return {
+        header: 'type    name                  status',
+        rows: rows.map(row => this.line(row.kind, row.name, row.status))
+      };
     }
     // Narrow terminals (phones) drop the type column and shorten the name.
     const nameWidth = Math.min(Math.max(4, ...rows.map(row => row.name.length)), Math.max(4, Math.floor(width / 3)));
-    return [`${'name'.padEnd(nameWidth)} status`, ...rows.map(row => `${fit(row.name, nameWidth).padEnd(nameWidth)} ${row.status}`)];
+    return {
+      header: `${'name'.padEnd(nameWidth)} status`,
+      rows: rows.map(row => `${fitAnsi(row.name, nameWidth).padEnd(nameWidth)} ${row.status}`)
+    };
   }
   private height() {
     const rows = this.output.rows;
     return rows && rows > 0 ? rows : 24;
   }
   private layout(columns: number) {
+    const ui = this.rail ? this.ui() : undefined;
     const current = [...this.waits].at(-1);
     const label = typeof current?.label === 'function' ? current.label() : current?.label;
     if (current && label !== undefined && label !== current.visibleLabel) {
       if (current.visibleLabel !== undefined) current.started = performance.now();
       current.visibleLabel = label;
     }
-    const status = current ? `… ${Math.floor((performance.now() - current.started) / 1000)}s ${label}` : this.status;
+    const elapsed = current ? Math.floor((performance.now() - current.started) / 1000) : 0;
+    const status = current
+      ? (ui ? ui.spinner(SPINNER_FRAMES[this.frame % SPINNER_FRAMES.length]!, label ?? '', elapsed) : `… ${elapsed}s ${label}`)
+      : this.status;
     const footer = status ? [status] : [];
-    if (!this.tableVisible()) return { lines: footer, compact: false };
-    const background = this.background ? `${this.background} more continue in the background` : '';
-    const lines = [...this.rowLines(columns), ...(background ? [background] : []), ...footer];
-    if (lines.length <= this.height()) return { lines, compact: false };
+    if (!this.tableVisible()) return { lines: footer, compact: false, rowTexts: [] as string[] };
+    const { header, rows } = this.rowLines(columns);
+    const background = !this.rail && this.background ? `${this.background} more continue in the background` : '';
+    const lines = [...(header ? [header] : []), ...rows, ...(background ? [background] : []), ...footer];
+    if (lines.length <= this.height()) return { lines, compact: false, rowTexts: rows };
     const all = [...this.rows.values()];
     const ready = all.filter(row => row.status.startsWith('✓')).length;
     const pending = all.filter(row => row.status === 'connecting' || row.status.startsWith('waiting')).length;
     const attention = all.length - ready - pending;
-    const summary = [ready ? `${ready} ready` : '', pending ? `${pending} in progress` : '',
+    const summaryText = [ready ? `${ready} ready` : '', pending ? `${pending} in progress` : '',
       attention ? `${attention} need attention` : ''].filter(Boolean).join(' · ');
-    return { lines: [summary, background, status].filter(Boolean).slice(-this.height()), compact: true };
+    const summary = summaryText ? (ui ? ui.line(summaryText) : summaryText) : '';
+    return { lines: [summary, background, status].filter(Boolean).slice(-this.height()), compact: true, rowTexts: [] as string[] };
   }
   // The cursor stays on the last row. Bound movement to the visible screen
   // even if a resize reflowed or scrolled the previous frame.
   private rewind(columns: number) {
     if (!this.drawn.length) return '';
-    const rowsAbove = this.drawn.slice(0, -1).reduce((total, line) => total + Math.max(1, Math.ceil([...line].length / columns)), 0);
+    const rowsAbove = this.drawn.slice(0, -1).reduce((total, line) => total + Math.max(1, Math.ceil(visibleLength(line) / columns)), 0);
     const up = Math.min(rowsAbove, this.height() - 1);
     return `${up ? `\x1b[${up}A` : ''}\r`;
   }
@@ -289,7 +330,7 @@ export class SetupTable {
   }
   private draw() {
     const columns = this.width();
-    const lines = this.layout(columns).lines.map(line => fit(line, Math.max(1, columns - 1)));
+    const lines = this.layout(columns).lines.map(line => fitAnsi(line, Math.max(1, columns - 1)));
     let frame = this.rewind(columns);
     frame += lines.map(line => `\x1b[2K${line}`).join('\r\n');
     // Clear anything left below a shorter frame.
