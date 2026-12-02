@@ -47,7 +47,7 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(scoutRetired(adapter!, Date.parse('2026-12-01T19:00:00Z')), id).toBe(false);
   }
   // Non-DeepSeek, JSON-bridged CLI wrappers, and retired/inactive routes stay `possible` (unset `fit`).
-  for (const id of ['opencode', 'kilo', 'perch', 'numes', 'goedel', 'fikra', 'nous', 'mistral-vibe', 'pollinations']) {
+  for (const id of ['opencode', 'kilo', 'perch', 'numes', 'fikra', 'nous', 'mistral-vibe', 'pollinations']) {
     const adapter = bundledRegistry.adapters.find(a => a.id === id)!;
     expect(adapter.fit, id).toBeUndefined();
     expect(isLastResortAdapter(adapter), id).toBe(false);
@@ -64,7 +64,7 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   expect(() => validateRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(a => a.id === 'tokenharbor' ? { ...a, weight: 0.3 } : a) })).toThrow();
 });
 it.each([
-  { version: 2 }, { published: 'invalid' }, { adapters: [] },
+  { version: 2 }, { published: 'invalid' }, { adapters: [], retired: [] },
   { adapters: [{ ...bundledRegistry.adapters[0], weight: -1 }] },
   { adapters: [{ ...bundledRegistry.adapters[0], modalities: ['video'] }] },
   { adapters: [bundledRegistry.adapters[0], bundledRegistry.adapters[0]] }
@@ -187,7 +187,7 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
 });
 
 it('runs migrated providers with the same model and tier from canonical and legacy feeds', () => {
-  const ids = ['kenari', 'goedel', 'aperture-ai', 'openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor', 'cloudflare', 'reflection-beam'];
+  const ids = ['kenari', 'aperture-ai', 'openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor', 'cloudflare', 'reflection-beam'];
   const previousFeed = publishedV4Registry(bundledRegistry, Date.parse('2026-11-29'));
   expect(previousFeed.declarativeMigrations).toBeUndefined();
   expect(previousFeed.openAiMigrations).toBeUndefined();
@@ -235,6 +235,11 @@ it('keeps the Darus model alias accepted by released validators while resolving 
   expect(resolveRegistryMigrations(validateRegistry(stale)).adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
     model: 'gtw/deepseek-v4.1-flash-1017-FREE', declarative: { baseUrl: 'https://gtw.ai.id' }
   });
+});
+
+it('retires Goedel in the canonical registry before publication applies expiry rules', () => {
+  expect(bundledRegistry.retired ?? []).toContain('goedel');
+  expect(bundledRegistry.adapters.map(adapter => adapter.id)).not.toContain('goedel');
 });
 
 it('incorporates live Fly registry updates and advances published past legacy daemon caches', async () => {
@@ -627,8 +632,9 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
   expect(published.adapters.map(adapter => adapter.id)).not.toContain('zro');
   // An offer is still published through its last day.
   expect(published.adapters.map(adapter => adapter.id)).toContain('tokenharbor');
-  expect(published.retired).toEqual(expect.arrayContaining(['fikra', 'nous', 'zro']));
-  expect(published.adapters).toHaveLength(registry.adapters.length - published.retired!.length);
+  expect(published.retired).toEqual(expect.arrayContaining([...(registry.retired ?? []), 'fikra', 'nous', 'zro']));
+  const newlyRetired = published.retired!.filter(id => !registry.retired?.includes(id));
+  expect(published.adapters).toHaveLength(registry.adapters.length - newlyRetired.length);
   expect(Date.parse(published.published)).toBeGreaterThan(Date.parse(registry.published));
   expect(publishedRegistry(registry, now + 1000)).toEqual(published);
   const next = publishedRegistry(registry, now + 24 * 60 * 60 * 1000);

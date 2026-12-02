@@ -301,11 +301,11 @@ it.each(['freepi', 'goedel'] as const)('excludes %s from private signup traffic 
   vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-29T12:00:00Z'));
   const { FreePi } = await import('./freepi.js');
   const { DeclarativeApi } = await import('./declarative-api.js');
-  const { migratedAdapter } = await import('./fixtures/declarative-transport.js');
+  const { legacyGoedelRegistry, migratedAdapter } = await import('./fixtures/declarative-transport.js');
   const dir = await directory();
   const route = id === 'freepi' ? new FreePi({ directory: dir })
     : new DeclarativeApi('goedel', { directory: dir, adapter: () => migratedAdapter('goedel') });
-  const sources = new Sources([route], { registry: () => bundledRegistry });
+  const sources = new Sources([route], { registry: () => id === 'goedel' ? legacyGoedelRegistry : bundledRegistry });
   const request = ask('Complete a provider signup', true);
   try {
     expect(sources.dispatchEligible(id)).toBe(true);

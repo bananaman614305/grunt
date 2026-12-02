@@ -1,10 +1,24 @@
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { vi } from 'vitest';
-import { bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../../registry.js';
+import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../../registry.js';
+import type { DeclarativeAdapter, Registry } from '../../registry.js';
 import { declarativeTransport } from '../declarative-api.js';
 
+// Keep exercising the old transport and consent checks with a pre-retirement route.
+const legacyGoedel: DeclarativeAdapter = {
+  id: 'goedel', kind: 'model', tier: 'experimental', weight: 1 / 120, modalities: ['text'],
+  install: DECLARATIVE_OPENAI_INSTALL, signup: 'https://inference.goedelmachines.com/keys',
+  model: 'deepseek/deepseek-v4.1-flash', expires: '2026-11-30', declarative: bundledRegistry.declarativeMigrations!.goedel!
+};
+
+export const legacyGoedelRegistry: Registry = {
+  ...bundledRegistry, adapters: [...bundledRegistry.adapters, legacyGoedel],
+  retired: (bundledRegistry.retired ?? []).filter(id => id !== legacyGoedel.id)
+};
+
 export function migratedAdapter(id: string) {
+  if (id === legacyGoedel.id) return legacyGoedel;
   const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
   if (!isDeclarativeAdapter(adapter)) throw new Error(`Missing declarative adapter ${id}`);
   return adapter;

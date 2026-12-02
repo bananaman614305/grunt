@@ -6,7 +6,6 @@ import type { Registry } from '../registry.js';
 afterEach(() => { vi.restoreAllMocks(); });
 
 async function driveCalls(provider: string, url: string, options: { facts?: Record<string, string>; registry?: Registry; goal?: string } = {}) {
-  if (provider === 'goedel') vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-29T12:00:00Z'));
   const squire = new BrowserSquire(options.registry ? { registry: () => options.registry! } : {});
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', session_id: `${provider}-session` } : {});
   await squire.signup(provider, url, options.goal ?? 'Sign in and capture one API key.', options.facts);
@@ -36,18 +35,18 @@ it('puts hints before the shared safety rules, which stay last', async () => {
 });
 
 it('uses hints from the synced registry, as for provider routes', async () => {
-  const registry = synced('goedel', { hints: 'Synced hint: press Create key.' });
-  const [first] = await driveCalls('goedel', 'https://inference.goedelmachines.com/keys', { registry });
+  const registry = synced('darus', { hints: 'Synced hint: press Create key.' });
+  const [first] = await driveCalls('darus', 'https://gtw.ai.id/masuk', { registry });
   expect(String(first!.goal)).toContain('Synced hint: press Create key.');
-  expect(String(first!.goal)).not.toContain(bundledRegistry.adapters.find(a => a.id === 'goedel')!.hints!);
+  expect(String(first!.goal)).not.toContain(bundledRegistry.adapters.find(a => a.id === 'darus')!.hints!);
 });
 
 it('never takes the Squire store from registry data', async () => {
   expect(bundledRegistry.adapters.some(a => 'capture' in a)).toBe(false);
-  const registry = synced('goedel', { capture: { service: 'goedel', label: 'other', api_hosts: ['elsewhere.test'] } });
-  const [first] = await driveCalls('goedel', 'https://inference.goedelmachines.com/keys', { registry });
-  expect(first!.store).toEqual(squireStore('goedel'));
-  expect(first!.store).toEqual({ service: 'goedel', label: 'Grunt Free', api_hosts: ['api.goedelmachines.com'], auth_shape: 'bearer' });
+  const registry = synced('darus', { capture: { service: 'darus', label: 'other', api_hosts: ['elsewhere.test'] } });
+  const [first] = await driveCalls('darus', 'https://gtw.ai.id/masuk', { registry });
+  expect(first!.store).toEqual(squireStore('darus'));
+  expect(first!.store).toEqual({ service: 'darus', label: 'Grunt Free', api_hosts: ['gtw.ai.id'], auth_shape: 'bearer' });
   const added = synced('kilo', { capture: { service: 'kilo', label: 'grunt' } });
   const [kilo] = await driveCalls('kilo', 'https://app.kilo.ai/profile', { registry: added });
   expect(kilo).not.toHaveProperty('store');
@@ -73,11 +72,11 @@ it('leaves the goal and call unchanged for an entry without hints or a Squire st
 
 it('drops the hints at runtime rather than exceed the 4000-character drive goal', async () => {
   const long = 'x'.repeat(1990);
-  const registry = synced('goedel', { hints: long });
-  const [first] = await driveCalls('goedel', 'https://inference.goedelmachines.com/keys', { registry, goal: 'g'.repeat(2500) });
+  const registry = synced('darus', { hints: long });
+  const [first] = await driveCalls('darus', 'https://gtw.ai.id/masuk', { registry, goal: 'g'.repeat(2500) });
   expect(String(first!.goal)).not.toContain('Provider hints');
   expect(String(first!.goal).length).toBeLessThanOrEqual(4000);
-  const [fits] = await driveCalls('goedel', 'https://inference.goedelmachines.com/keys', { registry });
+  const [fits] = await driveCalls('darus', 'https://gtw.ai.id/masuk', { registry });
   expect(String(fits!.goal)).toContain(long);
 });
 
@@ -163,7 +162,6 @@ it.each([
   ['pollinations', 'grunt-free-pollinations', 'gen.pollinations.ai'],
   ['beatapi', 'grunt', 'api.beatapi.io'],
   ['kenari', 'Grunt Free', 'kenari.id'],
-  ['goedel', 'Grunt Free', 'api.goedelmachines.com'],
   ['openference', 'Grunt Free', 'api.openference.com'],
   ['darus', 'Grunt Free', 'gtw.ai.id'],
   ['aperture-ai', 'Grunt Free', 'www.aperture-ai.run'],
