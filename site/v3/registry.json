@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-02T15:34:02.269Z",
+  "published": "2026-12-02T16:12:18.002Z",
   "adapters": [
     {
       "id": "opencode",
@@ -74,7 +74,7 @@
       "id": "mistral-vibe",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -87,7 +87,7 @@
       "id": "livekit",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -101,7 +101,7 @@
       "id": "pollinations",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -114,7 +114,7 @@
       "id": "beatapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -128,7 +128,7 @@
       "id": "perch",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -141,7 +141,7 @@
       "id": "kenari",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -155,7 +155,7 @@
       "id": "numes",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -167,7 +167,7 @@
       "id": "openference",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -181,7 +181,7 @@
       "id": "darus",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -195,7 +195,7 @@
       "id": "aperture-ai",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -209,7 +209,7 @@
       "id": "reflection-beam",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -221,7 +221,7 @@
       "id": "millionseek",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -235,7 +235,7 @@
       "id": "freepi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -249,7 +249,7 @@
       "id": "omi",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -317,7 +317,7 @@
       "id": "exaone",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -343,7 +343,7 @@
       "id": "inferall",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -369,7 +369,7 @@
       "id": "anyapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -395,7 +395,7 @@
       "id": "orcarouter",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text"
       ],
@@ -418,10 +418,69 @@
       }
     },
     {
+      "id": "opper",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009523809523809523,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://platform.opper.ai/auth/new-user",
+      "model": "baidu:cn/ernie-5.5-flash-preview",
+      "fit": "poor",
+      "expires": "2027-02-28",
+      "hints": "Verified signup, no card. Open https://platform.opper.ai/auth/new-user (Auth0 page; Google and GitHub buttons exist, use the email field). Enter the email, click Continue; a 6-digit code arrives by email under Verify Your Identity; enter it and click Continue. Then set a password (Create a password to sign up) and click Continue; you land on the dashboard with a What's your organization called dialog, click Close for now. Open Settings > API Keys > Inference keys, click Create API key > Inference key, type the supplied key_name in the Name field (leave Project default, Type Personal, Expiration Never), click Create key. The key is shown once; click Copy key so it is stored, then I've saved it, and finish. No card, phone or captcha is asked for any of this. Verified with a new account at a $0 balance and no card: the launch-week free route and one other free route answer HTTP 200 on /chat/completions, while several other zero-priced routes return HTTP 402 plan_required asking you to add a card (pay-as-you-go), so do not assume every zero-priced route works. Free models are limited to 10 requests/min each and 50/day in total. Never open Billing & Credits, Activate, Add credits or Top up.",
+      "declarative": {
+        "baseUrl": "https://api.opper.ai",
+        "apiPath": "/v3/compat/chat/completions",
+        "modelsEndpoint": "/v3/compat/models",
+        "zeroPriceCheck": "models_catalog",
+        "stream": true,
+        "catalog": {
+          "equals": {
+            "opper.kind": "model"
+          }
+        },
+        "vaultHosts": [
+          "*.opper.ai"
+        ],
+        "disclosure": "Prompts and tool context are sent through Opper's API gateway to the upstream provider of a route that Opper lists at $0 on its free allowance (10 requests/min per model, 50/day total, no card). Opper publishes upstream data-retention flags per route in its catalog, but upstream retention and training guarantees are not independently verified.",
+        "policyVersion": "2026-12-02",
+        "policyUrl": "https://opper.ai/privacy-policy",
+        "name": "Opper"
+      }
+    },
+    {
+      "id": "zai",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009523809523809523,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://z.ai/model-api",
+      "model": "glm-4.5-flash",
+      "fit": "poor",
+      "expires": "2027-02-28",
+      "hints": "Signup is blocked for Squire: if an account is already vaulted for z.ai, reuse its key and never create a second account. Log in on https://z.ai/model-api opens chat.z.ai/auth (Phone Number Login, Continue with Email, Continue with Github, Continue with Google). Email signup needs Name, Email, Password (8-64 characters, letters and numbers) and a verification widget that opens an Aliyun drag-slider (Please drag the slider to restore the complete image), which needs a human or a drag-capable browser; operate_solve_captcha reports no_challenge. Google sign-in asks for the Google account's 2-step prompt on a phone. Once signed in (no card needed), open https://z.ai/manage-apikey/apikey-list, create a Standard API key named with the supplied key_name, copy it so it is stored, and finish. Use only routes listed as Free on https://docs.z.ai/guides/overview/pricing; paid routes answer HTTP 429 code 1113 (insufficient balance or no resource package). Do not open Billing or subscribe.",
+      "declarative": {
+        "baseUrl": "https://api.z.ai",
+        "apiPath": "/api/paas/v4/chat/completions",
+        "zeroPriceCheck": "none",
+        "stream": true,
+        "disclosure": "Prompts and tool context are sent to Z.ai (Zhipu AI) on a route its pricing page lists as Free. Z.ai's privacy policy governs retention and use of API data; upstream retention and training guarantees are not independently verified.",
+        "policyVersion": "2026-12-02",
+        "policyUrl": "https://docs.z.ai/legal-agreement/privacy-policy",
+        "name": "Z.ai"
+      }
+    },
+    {
       "id": "cloudflare",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473682,
+      "weight": 0.009523809523809523,
       "modalities": [
         "text",
         "image"
@@ -467,28 +526,12 @@
       "notes": "Free DeepSeek V4.1 Flash 1017 route ($0). Signup deferred with human verification not cleared. Cap passed, then Squire returned no_challenge while the Send Code slider remained open."
     },
     {
-      "id": "opper",
-      "signup": "https://opper.ai/sign-up/free",
-      "hints": "On https://opper.ai/sign-up/free create an account (no card is required for signup; an API key is issued immediately). Catalog free routes work without a card. For the launch-week free route, add a card first (pay-as-you-go, no minimum) because that route is classified as premium, then open https://platform.opper.ai/settings/api-keys, create a key named grunt, copy it so it is stored, and finish. Use the OpenAI-compatible base URL https://api.opper.ai/v3/compat. Never buy credits beyond adding the card required for that route.",
-      "name": "Opper",
-      "docs": "https://docs.opper.ai",
-      "notes": "Launch-week free API route is 100% off from 2026-11-30T00:00:00Z through 2026-12-07T00:00:00Z (Dec 6, 7 PM ET). Account signup needs no card and issues an API key; that free route is billed as premium, so a card must be added first (pay-as-you-go, no minimum). Rate limits unpublished. Research only; no account created."
-    },
-    {
       "id": "axforge",
       "signup": "https://console.axforge.ai",
-      "hints": "On https://console.axforge.ai create an account and complete the card check (nothing is charged). Then open https://console.axforge.ai/keys, create a key named grunt, copy it so it is stored, and finish. Use the OpenAI-compatible base URL https://api.axforge.ai/v1 (POST /v1/chat/completions). Stay on the included 3M free serverless tokens every 30 days. Never open Billing to top up or buy a paid plan.",
+      "hints": "Card required before any key. Verified signup: https://console.axforge.ai redirects to id.atom9.com (Atom9 ID). Click Create an account, enter email, password and confirm password, tick I accept the AxForge Terms and Conditions, click Create account. A 9-digit code arrives by email; enter it and click Continue. On Finish setting up tick I understand and agree and click Continue. In the console click Reject optional tracking, choose Personal, Continue, then Continue on How paying works. On Our rules click the More below button until the tick box unlocks, tick it and click I agree, save my acceptance. You then reach Unlock your free tokens, or pay: Check a card (Add a card link) gives 3M free tokens every 30 days and charges nothing but needs a bank-confirmed card, once per card; the other options are top-ups from $10.86 or a monthly plan. Until a card is checked, https://console.axforge.ai/keys redirects back to that page, so no API key can be created. Stop there unless a saved card is explicitly released. Never top up or pick a plan. Base URL https://api.axforge.ai/v1 (POST /v1/chat/completions); after the card check create a key named grunt at https://console.axforge.ai/keys.",
       "name": "AxForge",
       "docs": "https://axforge.ai/pricing",
-      "notes": "Every new account includes 3M free serverless tokens every 30 days. Console signup plus a card check (nothing charged). OpenAI-compatible API at https://api.axforge.ai/v1. Hosted in Stockholm / Malaga; the site says nothing sent is kept or trained on. No end date stated. Research only; no account created."
-    },
-    {
-      "id": "zai",
-      "signup": "https://z.ai/model-api",
-      "hints": "On https://z.ai/model-api register or log in. Then open https://z.ai/manage-apikey/apikey-list, create a Standard API key named grunt, copy it so it is stored, and finish. Use only the routes listed as Free on the official pricing page. OpenAI-compatible base URL https://api.z.ai/api/paas/v4/. Do not open Billing to top up, and do not subscribe to a paid plan.",
-      "name": "Z.ai",
-      "docs": "https://docs.z.ai/guides/overview/pricing",
-      "notes": "Official pricing lists several text and vision routes at Free with no published end date, quota, or credit cap. No card mentioned for those free routes. OpenAI-compatible endpoint https://api.z.ai/api/paas/v4/chat/completions. Create a Standard API key. Research only; no account created."
+      "notes": "Verified Dec 2: account creation needs email code only (no captcha, no phone), but the console is gated: Add a card (free-token card check, nothing charged) or pay. /keys redirects to the card page, so no key without a card. Offer: 3M free serverless tokens every 30 days. Hosted in Stockholm / Malaga; no end date stated."
     }
   ],
   "retired": [
