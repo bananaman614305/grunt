@@ -19,7 +19,7 @@ import { RegistrySync } from './registry.js';
 import { PostHogTelemetry } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createSourceMaintenance } from './runtime-maintenance.js';
-import { MAX_OPEN_ROUTES, SourceRecovery, countsTowardRecovery } from './recovery.js';
+import { RESERVE_GREAT_ROUTES, SourceRecovery, countsTowardRecovery, isGreatCodingRoute, isQuotaLow } from './recovery.js';
 import { readKiloRoute, readSetupSession } from './setup-session.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { installedRuntimeVersion } from './runtime-version.js';
@@ -102,7 +102,8 @@ export function start(env = process.env) {
     catch (error) { return error instanceof SourceError && error.code === 'timeout' ? undefined : false; }
   };
   const live = async (source: Source) => await configuredAccess(source) === true && sources.openRoute(source.id);
-  const maxOpenRoutes = positive(gruntEnv('MAX_OPEN_ROUTES', env), MAX_OPEN_ROUTES);
+  const maxOpenRoutes = positive(gruntEnv('MAX_OPEN_ROUTES', env), RESERVE_GREAT_ROUTES);
+  const adapterFor = (id: string) => registry.adapters.find(adapter => adapter.id === id);
   const recovery = new SourceRecovery({ directory, registry: () => registry, maxOpenRoutes,
     eligible: id => routable(id) && recommendedAdapters(registry).some(adapter => adapter.id === id),
     candidates: async () => {
@@ -116,8 +117,8 @@ export function start(env = process.env) {
       return ids;
     },
     open: async () => {
-      const countable = sources.sources.filter(source => countsTowardRecovery(source, directory, registry.adapters.find(adapter => adapter.id === source.id)));
-      return (await Promise.all(countable.map(live))).filter(Boolean).length;
+      const countable = sources.sources.filter(source => countsTowardRecovery(source, directory, adapterFor(source.id)));
+      return (await Promise.all(countable.map(async source => await live(source) && !isQuotaLow(source.quotaObserved?.())))).filter(Boolean).length;
     },
     // Driver candidates follow docs/router.md: a coding harness on model grunt,
     // which the router sends to the best open tool-capable route, then each free
@@ -139,8 +140,29 @@ export function start(env = process.env) {
   // access maintenance. Read the explicit operator policy once at startup.
   const acquireAccounts = gruntEnv('BACKGROUND_ACCOUNT_ACQUISITION', env) !== '0';
   const triggerRecovery = () => { if (acquireAccounts) recovery.trigger(); };
-  sources.setRecovery(triggerRecovery);
+  sources.setRecovery(options => {
+    if (!acquireAccounts) return;
+    if (options?.exhausted) recovery.exhausted();
+    else recovery.trigger();
+  });
   sources.setRouteDropped(() => { if (acquireAccounts) void recovery.lowRoutes(); });
+  sources.setDemandPressure(({ reason, source, activeRequests }) => {
+    if (!acquireAccounts) return;
+    if (reason === 'low_quota') {
+      if (isGreatCodingRoute(source, directory, adapterFor(source.id)) && isQuotaLow(source.quotaObserved?.())) {
+        void recovery.demandCheck();
+      }
+      return;
+    }
+    const readyGreat = sources.sources.filter(candidate =>
+      routable(candidate.id)
+      && sources.readyRoute(candidate.id)
+      && countsTowardRecovery(candidate, directory, adapterFor(candidate.id))
+    ).length;
+    if (activeRequests >= readyGreat && readyGreat < maxOpenRoutes) {
+      void recovery.demandCheck();
+    }
+  });
   let published: string | undefined;
   const sync = new RegistrySync({ directory, ...(env.GRUNT_REGISTRY_URL ? { url: env.GRUNT_REGISTRY_URL } : {}),
     changed: current => {

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
-import { MAX_OPEN_ROUTES, SourceRecovery, countsTowardRecovery } from './recovery.js';
+import { LOW_OPEN_ROUTES, MAX_OPEN_ROUTES, RESERVE_GREAT_ROUTES, SourceRecovery, countsTowardRecovery, isQuotaLow } from './recovery.js';
 import { OpenCode } from './opencode.js';
 import { FreePi } from './freepi.js';
 import { DeclarativeApi } from './declarative-api.js';
@@ -89,14 +89,27 @@ describe('source recovery', () => {
 describe('low open routes', () => {
   const adapters = (setup: ReturnType<typeof vi.fn>) => setup.mock.calls.map(call => (call as unknown as [{ adapters: string[] }])[0].adapters[0]);
 
-  it('starts a pass when a drop leaves fewer than two routes open', async () => {
+  it('starts a pass whenever a drop leaves healthy great reserve below the reserve target', async () => {
     const dir = await directory();
-    let open = 2;
+    let open = RESERVE_GREAT_ROUTES;
     const setup = vi.fn(async () => { open++; return { unavailable: [] }; });
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro'], open: async () => open, notify: () => {}, setup });
     await recovery.lowRoutes();
     expect(setup).not.toHaveBeenCalled();
-    open = 1;
+    open = RESERVE_GREAT_ROUTES - 1;
+    await recovery.lowRoutes();
+    await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
+    await recovery.close();
+  });
+
+  it('respects an explicit maxOpenRoutes override in lowRoutes', async () => {
+    const dir = await directory();
+    let open = 6;
+    const setup = vi.fn(async () => { open++; return { unavailable: [] }; });
+    const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro'], open: async () => open, maxOpenRoutes: 6, notify: () => {}, setup });
+    await recovery.lowRoutes();
+    expect(setup).not.toHaveBeenCalled();
+    open = 5;
     await recovery.lowRoutes();
     await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
     await recovery.close();
@@ -324,12 +337,48 @@ describe('Sources recovery trigger', () => {
   });
   const request = { model: 'grunt', cwd: '/tmp', messages: [{ role: 'user' as const, content: 'hi' }], tools: [], stream: false };
 
-  it('starts recovery when no source can answer', async () => {
+  it('starts confirmed-exhaustion recovery for automatic pool exhaustion and normal recovery for explicit single-route failure', async () => {
     const recover = vi.fn();
     const sources = new Sources([failing('opencode', 'quota')]);
     sources.setRecovery(recover);
     await expect(sources.complete(request, AbortSignal.timeout(1000))).rejects.toThrow('cannot answer');
     expect(recover).toHaveBeenCalledTimes(1);
+    expect(recover).toHaveBeenLastCalledWith({ exhausted: true });
+    await expect(sources.complete({ ...request, model: 'opencode' }, AbortSignal.timeout(1000))).rejects.toThrow('cannot answer');
+    expect(recover).toHaveBeenCalledTimes(2);
+    expect(recover).toHaveBeenLastCalledWith({ exhausted: false });
+  });
+
+  it('reports live dispatch concurrency and low-quota observations through setDemandPressure', async () => {
+    let observed: ReturnType<NonNullable<Source['quotaObserved']>> = { unit: 'tokens', limit: 1000, remaining: 500, observedAt: Date.now(), source: 'provider_header' };
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const routeA: Source = {
+      id: 'zro', supportsFunctionTools: true, available: async () => true, quotaObserved: () => observed,
+      complete: async () => { await firstGate; observed = { unit: 'tokens', limit: 1000, remaining: 100, observedAt: Date.now(), source: 'provider_header' }; return { text: 'a' }; }
+    };
+    const routeB: Source = {
+      id: 'runcrate', supportsFunctionTools: true, available: async () => true,
+      complete: async () => ({ text: 'b' })
+    };
+    const registry = { ...bundledRegistry, adapters: ['zro', 'runcrate'].map(id => ({ ...bundledRegistry.adapters.find(entry => entry.id === id)!, weight: 0.5 })) };
+    const sources = new Sources([routeA, routeB], { registry: () => registry, random: () => 0 });
+    const events: { reason: string; id: string; activeRequests: number }[] = [];
+    sources.setDemandPressure(({ reason, source, activeRequests }) => events.push({ reason, id: source.id, activeRequests }));
+    try {
+      await sources.models();
+      const first = sources.complete({ ...request, sessionId: 's1' }, AbortSignal.timeout(2000));
+      await vi.waitFor(() => expect(events).toContainEqual({ reason: 'dispatch', id: 'zro', activeRequests: 1 }));
+      const second = sources.complete({ ...request, sessionId: 's2' }, AbortSignal.timeout(2000));
+      await expect(second).resolves.toEqual({ text: 'b' });
+      expect(events).toContainEqual({ reason: 'dispatch', id: 'runcrate', activeRequests: 2 });
+      releaseFirst();
+      await expect(first).resolves.toEqual({ text: 'a' });
+      expect(events).toContainEqual({ reason: 'low_quota', id: 'zro', activeRequests: 0 });
+    } finally {
+      releaseFirst?.();
+      await sources.close();
+    }
   });
 
   it('does not start recovery for a refusal or a timeout', async () => {
@@ -396,14 +445,185 @@ it.each(['reused', 'unavailable', 'pre-signup error'])('does not count a %s setu
   } finally { await recovery.close(); }
 });
 
-it('counts coding-capable routes including OpenCode and excludes public-only Free-Pi and Gödel', async () => {
-  expect(MAX_OPEN_ROUTES).toBe(10);
+describe('confirmed exhaustion and demand checks', () => {
+  const adapters = (setup: ReturnType<typeof vi.fn>) => setup.mock.calls.map(call => (call as unknown as [{ adapters: string[] }])[0].adapters[0]);
+
+  it('bypasses stale open count on confirmed exhaustion and stops once a new route opens', async () => {
+    const dir = await directory();
+    const setup = vi.fn(async () => ({ unavailable: [] }));
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate', 'livekit'],
+      open: async () => RESERVE_GREAT_ROUTES + 2,
+      notify: () => {},
+      setup
+    });
+    try {
+      recovery.trigger();
+      await finished(dir);
+      expect(setup).not.toHaveBeenCalled();
+
+      recovery.exhausted();
+      await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
+      await finished(dir);
+      expect(adapters(setup)).toEqual(['zro']);
+    } finally { await recovery.close(); }
+  });
+
+  it('decouples failed signup attempts from the reserve target during confirmed exhaustion and prevents loops via failedSinceSync', async () => {
+    const dir = await directory();
+    const candidates = ['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi', 'openference', 'darus'];
+    const opened = new Set<string>();
+    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      if (id === 'openference' || id === 'darus') {
+        opened.add(id);
+        return { unavailable: [] };
+      }
+      return { unavailable: [id] };
+    });
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => candidates.filter(id => !opened.has(id)),
+      open: async () => RESERVE_GREAT_ROUTES,
+      notify: () => {},
+      setup
+    });
+    try {
+      // 5 failed signups exceed RESERVE_GREAT_ROUTES (4), yet recovery continues to the 6th working candidate and stops before the 7th.
+      recovery.exhausted();
+      await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi', 'openference']));
+      await finished(dir);
+
+      // Next exhausted pass skips the 5 candidates already in failedSinceSync and only tries the untried 7th candidate.
+      recovery.exhausted();
+      await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi', 'openference', 'darus']));
+      await finished(dir);
+
+      // Once every failing candidate is in failedSinceSync (with only failing ones left), repeated exhausted triggers do not spin.
+      setup.mockClear();
+      const allFail = new SourceRecovery({
+        directory: dir,
+        candidates: async () => ['zro', 'runcrate'],
+        open: async () => 0,
+        notify: () => {},
+        setup: vi.fn(async (options: { adapters?: string[] }) => ({ unavailable: options.adapters! }))
+      });
+      try {
+        allFail.exhausted();
+        await vi.waitFor(() => expect(allFail['failedSinceSync'].size).toBe(2));
+        await finished(dir);
+        const before = (allFail['options'].setup as ReturnType<typeof vi.fn>).mock.calls.length;
+        expect(before).toBe(2);
+        allFail.exhausted();
+        await finished(dir);
+        expect((allFail['options'].setup as ReturnType<typeof vi.fn>).mock.calls.length).toBe(before);
+        // Registry sync clears failedSinceSync so candidates can be retried after a fresh sync.
+        allFail.synced();
+        await vi.waitFor(() => expect((allFail['options'].setup as ReturnType<typeof vi.fn>).mock.calls.length).toBe(before + 2));
+        await finished(dir);
+      } finally { await allFail.close(); }
+    } finally { await recovery.close(); }
+  });
+
+  it('upgrades an in-flight reserve pass when confirmed exhaustion arrives mid-pass', async () => {
+    const dir = await directory();
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const setup = vi.fn(async (options: { adapters?: string[] }) => {
+      const id = options.adapters![0]!;
+      if (id === 'zro') await firstGate;
+      return id === 'openference' ? { unavailable: [] } : { unavailable: [id] };
+    });
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi', 'openference'],
+      open: async () => 0,
+      notify: () => {},
+      setup
+    });
+    try {
+      recovery.trigger();
+      await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
+      // Exhaustion arrives while the normal reserve pass (which would stop after 4 attempts) is mid-signup.
+      recovery.exhausted();
+      releaseFirst();
+      await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi', 'openference']));
+      await finished(dir);
+    } finally {
+      releaseFirst?.();
+      await recovery.close();
+    }
+  });
+
+  it('debounces repeated demandCheck calls when no eligible candidates remain until registry sync', async () => {
+    const dir = await directory();
+    let now = 1000;
+    const candidates = vi.fn(async () => ['zro']);
+    const setup = vi.fn(async () => ({ unavailable: ['zro'] }));
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates,
+      open: async () => 0,
+      now: () => now,
+      demandDebounceMs: 30_000,
+      notify: () => {},
+      setup
+    });
+    try {
+      await recovery.demandCheck();
+      await vi.waitFor(() => expect(setup).toHaveBeenCalledTimes(1));
+      await finished(dir);
+
+      const callsAfterFirst = candidates.mock.calls.length;
+      // First post-failure demandCheck discovers 0 non-failed candidates and arms the debounce.
+      await recovery.demandCheck();
+      expect(candidates.mock.calls.length).toBe(callsAfterFirst + 1);
+      // Repeated hot-path demand checks within the debounce window return in O(1) without querying candidates.
+      await recovery.demandCheck();
+      await recovery.demandCheck();
+      expect(candidates.mock.calls.length).toBe(callsAfterFirst + 1);
+      expect(setup).toHaveBeenCalledTimes(1);
+
+      // Registry sync clears both failedSinceSync and the debounce.
+      now += 1000;
+      recovery.synced();
+      await vi.waitFor(() => expect(setup).toHaveBeenCalledTimes(2));
+      await finished(dir);
+    } finally { await recovery.close(); }
+  });
+});
+
+it('counts only healthy, unexhausted great-fit coding routes and excludes possible, poor, public-only, and low-quota routes', async () => {
+  expect(RESERVE_GREAT_ROUTES).toBe(4);
+  expect(MAX_OPEN_ROUTES).toBe(4);
+  expect(LOW_OPEN_ROUTES).toBe(4);
   const dir = await directory();
   const listed = (id: string) => bundledRegistry.adapters.find(entry => entry.id === id);
-  expect(countsTowardRecovery(new OpenCode(), dir, listed('opencode'))).toBe(true);
+  // Unrated/possible routes (opencode, kilo in bundledRegistry) do not satisfy the great reserve.
+  expect(countsTowardRecovery(new OpenCode(), dir, listed('opencode'))).toBe(false);
+  expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, listed('kilo'))).toBe(false);
+  // Great-fit coding routes count when tool-capable, private-request-eligible, and above 20% quota.
+  expect(countsTowardRecovery(new OpenCode(), dir, { ...listed('opencode')!, fit: 'great' })).toBe(true);
+  expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, { ...listed('kilo')!, fit: 'great' })).toBe(true);
+  // Poor routes never count.
+  expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, { ...listed('kilo')!, fit: 'poor' })).toBe(false);
+  // Public-only routes (freepi is fit: great, goedel is public-only) do not count.
   expect(countsTowardRecovery(new FreePi({ directory: dir }), dir, listed('freepi'))).toBe(false);
-  expect(countsTowardRecovery(new DeclarativeApi('goedel', { adapter: () => adapter, directory: dir }), dir, adapter)).toBe(false);
-  expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, listed('kilo'))).toBe(true);
+  expect(countsTowardRecovery(new DeclarativeApi('goedel', { adapter: () => adapter, directory: dir }), dir, { ...adapter, fit: 'great' })).toBe(false);
+  // Non-tool-capable great route does not count.
+  const noTools: Source = { id: 'zro', supportsFunctionTools: false, available: async () => true, complete: async () => ({ text: 'ok' }) };
+  expect(countsTowardRecovery(noTools, dir, listed('zro'))).toBe(false);
+  // Quota headroom boundary (< 20% remaining excluded; >= 20% included; limit <= 0 ignored).
+  const withQuota = (quota: ReturnType<NonNullable<Source['quotaObserved']>>): Source => ({
+    id: 'darus', supportsFunctionTools: true, available: async () => true, complete: async () => ({ text: 'ok' }), quotaObserved: () => quota
+  });
+  expect(countsTowardRecovery(withQuota({ unit: 'tokens', limit: 1000, remaining: 200, observedAt: Date.now(), source: 'provider_api' }), dir, listed('darus'))).toBe(true);
+  expect(countsTowardRecovery(withQuota({ unit: 'tokens', limit: 1000, remaining: 199, observedAt: Date.now(), source: 'provider_api' }), dir, listed('darus'))).toBe(false);
+  expect(countsTowardRecovery(withQuota({ unit: 'tokens', limit: 1000, remaining: 0, observedAt: Date.now(), source: 'provider_api' }), dir, listed('darus'))).toBe(false);
+  expect(countsTowardRecovery(withQuota({ unit: 'tokens', limit: 0, remaining: 0, observedAt: Date.now(), source: 'provider_api' }), dir, listed('darus'))).toBe(true);
+  expect(isQuotaLow({ unit: 'credits', remaining: 0, observedAt: Date.now(), source: 'provider_api' })).toBe(true);
+  expect(isQuotaLow({ unit: 'credits', remaining: 1, observedAt: Date.now(), source: 'provider_api' })).toBe(false);
 });
 
 it('records one fixed-text outcome line per opening', async () => {
