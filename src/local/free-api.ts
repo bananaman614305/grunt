@@ -3,7 +3,7 @@ import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 
 import { join } from 'node:path';
-import { clampMaxTokens, completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, SourceError } from './source-contract.js';
+import { clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, SourceError } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
@@ -137,7 +137,7 @@ export class FreeApi implements Source {
             tools: request.tools.length ? request.tools : undefined, stream: wantStream,
             ...(wantStream ? { stream_options: { include_usage: true } } : {}),
             max_tokens: maxTokens,
-            ...upstreamReasoningParams(this.options.reasoning, request.reasoningEffort) })
+            ...upstreamReasoningParams(this.options.reasoning, effectiveReasoningEffort(request)) })
         });
       } catch (error) {
         caller.throwIfAborted();

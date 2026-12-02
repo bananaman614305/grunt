@@ -7,7 +7,7 @@ import { abortable, createActivityTimeout } from './http-transport.js';
 import { modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source-contract.js';
+import { completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { observeAvailabilityFailure } from './provider-error.js';
 import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
@@ -23,13 +23,21 @@ export const KILO_TEXT_MAX_BYTES = 2 * 1024 * 1024;
 export const KILO_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
 // Free models left out of the rotation for requests that carry function tools, for lack of credibility as a coding
 // agent. Each needs evidence, not a hunch; everything else stays. Checked against Kilo's public catalog and the
-// vendors' own cards on 2026-11-25, and against live multi-step coding reproductions on 2026-11-29.
+// vendors' own cards on 2026-11-25, live multi-step coding reproductions on 2026-11-29, and production tool traces on 2026-12-02.
 // - liquid/lfm-3-1.7b: 1.73B parameters, 8192-token output cap in the catalog, and its model card says it is not
 //   recommended for agentic coding or complex multi-step reasoning due to its small size.
 // - reflection/beam-free: repeatedly looped read-only file inspection and broad filesystem searches without making
 //   edits on multi-step coding tasks, displacing stronger tool-calling models in Kilo's rotation.
-// Text-only requests still use the whole rotation, and so does a tools request if this would leave nothing.
-export const KILO_NOT_FOR_TOOL_WORK: ReadonlySet<string> = new Set(['liquid/lfm-3-1.7b:free', KILO_BEAM]);
+// - recursive/flint-v1.0:free, baidu/ernie-5.5-flash:free, baidu/ernie-5.5-flash-preview:free: weak fallback models
+//   quarantined from coding tool calls rather than degrading multi-step sessions.
+// Text-only requests still use the whole rotation; tool requests refuse cleanly when no credible model remains.
+export const KILO_NOT_FOR_TOOL_WORK: ReadonlySet<string> = new Set([
+  'liquid/lfm-3-1.7b:free',
+  KILO_BEAM,
+  'recursive/flint-v1.0:free',
+  'baidu/ernie-5.5-flash:free',
+  'baidu/ernie-5.5-flash-preview:free'
+]);
 export const KILO_ORIGIN = 'https://ai-gateway.kilo.ai/api/v1';
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 function requestFailure(message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size') {
@@ -70,6 +78,7 @@ export interface KiloCatalog {
   models: string[];
   imageModels: string[];
   toolChoiceModels: string[];
+  reasoningModels: string[];
 }
 /** Nonbillable public metadata only. No account, API key, or paid fallback is used.
  * Returns the verified free models this route may use, in try order, together with
@@ -113,7 +122,11 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
       const parameters = rowById.get(id)!.supported_parameters;
       return Array.isArray(parameters) && parameters.includes('tool_choice');
     });
-    return { models, imageModels, toolChoiceModels };
+    const reasoningModels = models.filter(id => {
+      const parameters = rowById.get(id)!.supported_parameters;
+      return Array.isArray(parameters) && parameters.includes('reasoning');
+    });
+    return { models, imageModels, toolChoiceModels, reasoningModels };
   } catch (error) {
     if (options.signal?.aborted) throw new SourceError('cancelled', 'Kilo access check cancelled');
     if (signal.aborted) throw new SourceError('timeout', 'Kilo access check timed out');
@@ -251,11 +264,15 @@ export class Kilo implements Source {
       if (!await this.approved()) throw new SourceError('refused', 'Kilo data sharing is not approved; rerun usegrunt setup');
       signal.throwIfAborted();
       const maxBytes = wantsImage ? KILO_IMAGE_MAX_BYTES : KILO_TEXT_MAX_BYTES;
-      const wire = (model: string, supportsChoice = false) => {
+      const reasoningEffort = effectiveReasoningEffort(request);
+      const wire = (model: string, supportsChoice = false, supportsReasoning = false) => {
         const expected = supportsChoice && request.expectedFunctionCall;
         const toolChoice = expected ? expected.name ? { type: 'function', function: { name: expected.name } } : 'required' : undefined;
+        const reasoning = supportsReasoning && reasoningEffort !== undefined
+          ? reasoningEffort === 'none' ? { enabled: false } : { effort: reasoningEffort }
+          : undefined;
         const body = JSON.stringify({ model, messages, ...(request.tools.length ? { tools: request.tools } : {}),
-          tool_choice: toolChoice, stream: true, stream_options: { include_usage: true }, max_tokens: limit });
+          tool_choice: toolChoice, ...(reasoning ? { reasoning } : {}), stream: true, stream_options: { include_usage: true }, max_tokens: limit });
         if (Buffer.byteLength(body) > maxBytes) throw requestFailure('Kilo prompt exceeds the supported input size', 'request_size');
         return { body, constrained: toolChoice !== undefined };
       };
@@ -273,10 +290,12 @@ export class Kilo implements Source {
       let endpoint = grant ? `${grant.base_url}/api/gateway/chat/completions` : anonymousEndpoint;
       const ordered = (current: KiloCatalog) => {
         const live = wantsImage ? current.imageModels : current.models;
-        const agentic = needsFunctionTools(request) ? live.filter(id => !KILO_NOT_FOR_TOOL_WORK.has(id)) : live;
-        const rotation = agentic.length ? agentic : live;
-        const first = preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE], rotation);
-        return first ? [first, ...rotation.filter(id => id !== first)] : rotation;
+        const agentic = !pinned && needsFunctionTools(request) ? live.filter(id => !KILO_NOT_FOR_TOOL_WORK.has(id)) : live;
+        if (!pinned && needsFunctionTools(request) && !agentic.length) {
+          throw new SourceError('refused', 'No Kilo :free model currently qualifies for function-tool coding work');
+        }
+        const first = preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE], agentic);
+        return first ? [first, ...agentic.filter(id => id !== first)] : agentic;
       };
       let order = ordered(catalog);
       let refreshed = false;
@@ -284,7 +303,7 @@ export class Kilo implements Source {
       for (let index = 0; index < order.length; index++) {
         const model = order[index]!;
         try {
-          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model)), endpoint, grant, request, messages, validators, limit, signal, touchProgress);
+          const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model), catalog.reasoningModels.includes(model)), endpoint, grant, request, messages, validators, limit, signal, touchProgress);
           this.preferred = model; return completion;
         } catch (error) {
           // A revoked or expired saved token gets HTTP 401. Anonymous free access

@@ -333,6 +333,25 @@ export function upstreamReasoningParams(
   return {};
 }
 
+export function isDeepToolContinuation(request: Pick<ModelRequest, 'messages' | 'tools'>): boolean {
+  if (!request.tools.some(tool => tool.type === 'function') || request.messages.length <= 8) return false;
+  for (let i = request.messages.length - 1; i >= 0; i--) {
+    const role = request.messages[i]!.role;
+    if (role === 'system' || role === 'developer') continue;
+    return role === 'tool';
+  }
+  return false;
+}
+
+export function effectiveReasoningEffort(
+  request: Pick<ModelRequest, 'model' | 'messages' | 'tools'> & { reasoningEffort?: ReasoningEffort | undefined },
+  automatic = request.model === 'grunt'
+): ReasoningEffort | undefined {
+  if (request.reasoningEffort === 'none') return 'none';
+  if (automatic && isDeepToolContinuation(request)) return 'low';
+  return request.reasoningEffort;
+}
+
 export function validReasoningTokens(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }

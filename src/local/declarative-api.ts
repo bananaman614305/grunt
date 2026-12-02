@@ -50,7 +50,7 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { SourceError, clampMaxTokens, completionEnding, estimatedMinInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
+import { SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedMinInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
@@ -875,6 +875,9 @@ export class DeclarativeApi implements Source {
         if (config.catalog && !matchesMetadata(config.catalog, row, headers, this.now)) return false;
         if (quota?.from === 'modelsHeaders') {
           const { quota_multiplier: _multiplier, ...priceFields } = row;
+          if (typeof row.price_label === 'string' && /^\d+(?:\.\d+)?x\s+price$/i.test(row.price_label.trim())) {
+            delete priceFields.price_label;
+          }
           return !hasNonZeroMonetaryField(priceFields);
         }
         return (config.zeroPriceCheck === 'none' && id === adapter.model && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row))
@@ -1049,7 +1052,7 @@ export class DeclarativeApi implements Source {
       stream: Boolean(config.stream),
       ...(config.stream ? { stream_options: { include_usage: true } } : {}),
       max_tokens: maxTokens,
-      ...upstreamReasoningParams(config.reasoning, request.reasoningEffort)
+      ...upstreamReasoningParams(config.reasoning, effectiveReasoningEffort(request))
     });
     if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`, 'request_size');
     if (allowance && config.dailyQuota?.boundedRequest) {

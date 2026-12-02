@@ -216,16 +216,20 @@ it('rejects a completed reply containing a native tool part with a replay barrie
   await expect(driver.complete(request, AbortSignal.timeout(3000))).rejects.toMatchObject({ code: 'upstream', replay: 'unsafe' });
 });
 
-it('tries a native function route first and falls back to OpenCode when it is out of quota', async () => {
+it('refuses to fall back to JSON-bridged OpenCode on automatic tool requests when native routes are out of quota, while explicit opencode still works', async () => {
   const { driver, prompts } = backend(() => reply(calls));
   const native = { id: 'kilo', supportsFunctionTools: true, available: async () => true,
     complete: vi.fn(async () => { throw new SourceError('quota', 'Synthetic quota', 60); }) };
   const pool = new Sources([driver, native], { registry: () => bundledRegistry, random: () => 0 });
   try {
-    const result = await pool.complete({ ...request, model: 'grunt' }, AbortSignal.timeout(3000));
+    await expect(pool.complete({ ...request, model: 'grunt' }, AbortSignal.timeout(3000)))
+      .rejects.toMatchObject({ code: 'quota', retryAfter: 60 });
     expect(native.complete).toHaveBeenCalledOnce();
+    expect(prompts).toHaveLength(0);
+
+    const explicit = await pool.complete({ ...request, model: 'opencode' }, AbortSignal.timeout(3000));
     expect(prompts).toHaveLength(1);
-    expect(answeredBy.get(result)).toBe('opencode');
-    expect(result.calls?.[0].function).toEqual({ name: 'echo', arguments: '{"value":"ping"}' });
+    expect(answeredBy.get(explicit)).toBe('opencode');
+    expect(explicit.calls?.[0].function).toEqual({ name: 'echo', arguments: '{"value":"ping"}' });
   } finally { await pool.close(); }
 });

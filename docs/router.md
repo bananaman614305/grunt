@@ -107,7 +107,7 @@ enables acquisition.
 
 Grunt uses one simple, failure-only switching model for automatic (`model: "grunt"`) routing:
 
-1. **Quality tier first (`fit: "great" > "possible" > "poor"`).**
+1. **Quality tier first (`fit: "great" > "possible" > "poor"`), with a hard coding floor on tool calls.**
    Capability tier is declared on each adapter in `registry/adapters.json` via
    `fit` (missing `fit` defaults to `possible`). On every fresh draw or
    failover, the router restricts the draw strictly to the highest eligible
@@ -115,13 +115,17 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
    `fit: "poor"` (such as `reflection-beam`, `gemini-3.5-flash-lite`,
    `cloudflare` `gemma-4-26b`, `kenari` and `aperture-ai` `ernie-5.5-flash`,
    `anyapi` `nemotron-3.5-lightning`, and unmeasured non-DeepSeek routes like
-   `exaone`, `inferall`, `orcarouter`, `omi`, and `copilot`) are quarantined as
-   a strict last-resort tier: they never enter the draw while
-   any primary-quality route is eligible or probing within `COLD_PROBE_SETTLE_MS`
-   (350 ms), and they only answer when all primary routes are down,
-   quota-exhausted or unavailable. Observed latency and speed metrics only
-   weight routes **within the same quality tier** and can never promote a lower
-   tier over a higher tier.
+   `exaone`, `inferall`, `orcarouter`, `omi`, and `copilot`) are forbidden on
+   automatic function-tool coding draws: when all `great` and `possible` native
+   function-tool routes are cooling, quota-limited, or unavailable, automatic
+   tool requests fail cleanly with `PoolExhaustedError` instead of degrading
+   onto `fit: "poor"` or JSON-bridged CLI routes. On plain text-only requests
+   (`!needsFunctionTools`), `fit: "poor"` remains a strict last-resort tier:
+   they never enter the draw while any primary-quality route is eligible or
+   probing within `COLD_PROBE_SETTLE_MS` (350 ms), and they only answer when
+   all primary routes are down, quota-exhausted or unavailable. Observed
+   latency and speed metrics only weight routes **within the same quality
+   tier** and can never promote a lower tier over a higher tier.
 2. **Pin each session to one provider.**
    Conversations across all three local API surfaces (`/v1/chat/completions`,
    `/v1/messages`, `/v1/responses`) are keyed by an explicit session ID when
@@ -203,32 +207,20 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   Grunt cancels the other attempt without counting a failure. Named sources,
   already-pinned continuations, and agents that may perform local work keep a
   single attempt.
-- **Native tool sources first.** For a request with function tools that names no
-  source, a first draw and a fallback pick among the eligible sources in the
-  winning quality tier that call tools through the provider's own interface
-  before any JSON-bridged source (`mistral-vibe`, `perch`, `pollinations`; a
-  source marks itself with `jsonToolBridge`). The bridged model is only told in
-  prose to answer with a tool envelope, and one declined to use the Agent tool,
-  so it serves tool work only when no native source in that quality tier is
-  eligible: all are benched, limited, unavailable or already tried by this
-  call. A bridged-only pool works as before. When a bridged source is ready but
-  a native tool source of equal or better quality tier is still being checked,
-  the draw waits for that check (bounded like any admission check). Only the
-  draw set narrows, in the order quality tier (`great`, `possible`, `poor`),
-  then idle native, busy native, then bridged. Weights, scores, consent, quota
-  and cooldown are unchanged, and the weighted draw inside the chosen set is
-  the same. The 0.10.5 and 0.10.6 spreading holds: parallel subagents each
-  claim a distinct idle native source. With more subagents than idle native
-  sources the rest share busy native sources (as the idle-first rule already
-  shared busy routes) and do not move to an idle bridged one; a native source
-  that is limited by that load returns 429, is benched and the fallback reaches
-  the next native source, then a bridged one. A session already bound to a
-  bridged source keeps it while it answers: it is mid-session, a switch costs a
-  handoff for no observed failure, and the bridged route has already returned
-  valid envelopes for that session. It leaves only on failure, quota,
-  unavailability, idle expiry, or a new session ID. Text-only requests,
-  explicit source selection and routes with no tool support are unaffected. The
-  switch is the `NATIVE_TOOL_SOURCES_FIRST` constant in `src/local/routing.ts`.
+- **Native tool sources only on automatic tool calls.** For a request with
+  function tools that names no source, automatic routing (`StickyRouter` and
+  `Sources.chain`) draws only from eligible `fit: "great"` and `fit: "possible"`
+  sources that call tools through the provider's own interface, skipping
+  `fit: "poor"` routes and JSON-bridged CLI wrappers (`mistral-vibe`, `perch`,
+  `pollinations`, `copilot`, `opencode`; marked with `jsonToolBridge`). When no
+  eligible native `great`/`possible` tool route can serve the request, the
+  router returns `PoolExhaustedError` cleanly so harnesses can wait and resume
+  on real coding capacity rather than degrading the session. A session
+  previously pinned to a `fit: "poor"` or bridged source on a text-only turn
+  switches away cleanly with handoff when function tools are attached.
+  Text-only requests and explicit `model: "<id>"` source selections are
+  unaffected. The switch is the `NATIVE_TOOL_SOURCES_FIRST` constant in
+  `src/local/routing.ts`.
 - **Images.** A request with an image in the newest user message or a tool
   result that the assistant has yet to act on requires an adapter that supports
   image input. If none can handle the request's tools and modality, the router

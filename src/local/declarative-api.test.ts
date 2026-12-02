@@ -1368,3 +1368,57 @@ it('re-evaluates dynamic context limits on catalog refresh and grant change for 
     await pool.close();
   }
 });
+
+it('accepts millionseek quota-multiplier price_label ("1x price") on modelsHeaders routes while rejecting monetary price_label values', async () => {
+  const { migratedAdapter } = await import('./fixtures/declarative-transport.js');
+  const millionseekAdapter = migratedAdapter('millionseek');
+  const clock = Date.parse('2026-12-02T15:00:00Z');
+  const headers = {
+    'x-quota-limit': '500000000',
+    'x-quota-used': '0',
+    'x-quota-remaining': '500000000',
+    'x-quota-reset': '2026-12-03T00:00:00.000Z'
+  };
+  const statusPayload = {
+    updated_at: new Date(clock).toISOString(),
+    base_daily_tokens: 100000000,
+    model: { id: 'deepseek-v4.1-flash-free', context_length: 198000, max_output_tokens: 65536, tools: true },
+    allowance: { reset: '00:00 UTC', session_limit: 5, daily_tokens: 500000000 }
+  };
+  await recordDataSharingConsent(directory, ['millionseek']);
+
+  const runCheck = async (offer: Record<string, unknown>) => {
+    const fetcher = vi.fn<typeof fetch>(async input => {
+      if (String(input).endsWith('/api/status')) return Response.json(statusPayload);
+      if (String(input).endsWith('/v1/models')) return Response.json({ data: [offer] }, { headers });
+      return new Response(null, { status: 404 });
+    });
+    const source = new DeclarativeApi('millionseek', {
+      adapter: () => millionseekAdapter,
+      directory,
+      fetcher,
+      now: () => clock,
+      loadGrant: async () => ({ base_url: 'https://100milionseek.top', token: 'synthetic-millionseek-key' })
+    });
+    try {
+      return await source.available();
+    } finally {
+      await source.close();
+    }
+  };
+
+  const liveOffer = {
+    id: 'deepseek-v4.1-flash-free',
+    owned_by: '100milionseek',
+    context_length: 198000,
+    max_output_tokens: 65536,
+    quota_multiplier: 1,
+    price_label: '1x price'
+  };
+  expect(await runCheck(liveOffer)).toBe(true);
+  expect(await runCheck({ ...liveOffer, price_label: ' 1.5x Price ' })).toBe(true);
+  // Currency/paid price_label or other monetary fields must still be rejected.
+  expect(await runCheck({ ...liveOffer, price_label: '$0.10/1M' })).toBe(false);
+  expect(await runCheck({ ...liveOffer, price_label: '1x price ($0.10)' })).toBe(false);
+  expect(await runCheck({ ...liveOffer, price_per_token: 0.001 })).toBe(false);
+});

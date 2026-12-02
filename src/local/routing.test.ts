@@ -768,7 +768,7 @@ it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt p
   const skippedEvents: { source: string; reason: string }[] = [];
   const poolRegistry = {
     ...bundledRegistry,
-    adapters: ['orcarouter', 'gemini'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
+    adapters: ['orcarouter', 'gemini'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
   };
   const router = new StickyRouter([tokenCapped, full], {
     registry: () => poolRegistry,
@@ -869,7 +869,7 @@ it('prefers fit-great native DeepSeek V4.1 Flash routes over fit-unset peers and
   }
 });
 
-it('fails over when a JSON-bridged route emits a tool-forbidding refusal and records only a tool-scoped cooldown', async () => {
+it('fails over when a tool-capable route emits a tool-forbidding refusal and records only a tool-scoped cooldown', async () => {
   const now = 1000;
   const refusalEnvelope = JSON.stringify({
     version: 1,
@@ -882,26 +882,24 @@ it('fails over when a JSON-bridged route emits a tool-forbidding refusal and rec
     thought: 'Read the requested file first.',
     calls: [{ name: 'read', arguments: { path: 'src/app.ts' } }]
   });
-  const bridgedRefusing: Source = {
-    id: 'mistral-vibe',
+  const refusingRoute: Source = {
+    id: 'kilo',
     supportsFunctionTools: true,
-    jsonToolBridge: true,
     available: vi.fn(async () => true),
-    complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(refusalEnvelope) : { text: 'mistral-vibe text ok' })
+    complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(refusalEnvelope) : { text: 'kilo text ok' })
   };
-  const bridgedHealthy: Source = {
-    id: 'perch',
+  const healthyRoute: Source = {
+    id: 'numes',
     supportsFunctionTools: true,
-    jsonToolBridge: true,
     available: vi.fn(async () => true),
-    complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(callEnvelope) : { text: 'perch text ok' })
+    complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(callEnvelope) : { text: 'numes text ok' })
   };
-  const bridgedRegistry = {
+  const routeRegistry = {
     ...bundledRegistry,
-    adapters: ['mistral-vibe', 'perch'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
+    adapters: ['kilo', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
   };
-  const sources = new Sources([bridgedRefusing, bridgedHealthy], {
-    registry: () => bridgedRegistry,
+  const sources = new Sources([refusingRoute, healthyRoute], {
+    registry: () => routeRegistry,
     random: () => 0,
     now: () => now
   });
@@ -918,25 +916,144 @@ it('fails over when a JSON-bridged route emits a tool-forbidding refusal and rec
       })
     });
     expect(response.status).toBe(200);
-    expect(response.headers.get('x-grunt-source')).toBe('perch');
+    expect(response.headers.get('x-grunt-source')).toBe('numes');
     const body = await response.json() as { choices: { message: { content: string | null; tool_calls?: { function: { name: string; arguments: string } }[] } }[] };
     expect(body.choices[0]?.message.tool_calls).toHaveLength(1);
     expect(body.choices[0]?.message.tool_calls?.[0]?.function).toEqual({ name: 'read', arguments: '{"path":"src/app.ts"}' });
-    expect(bridgedRefusing.complete).toHaveBeenCalledOnce();
-    expect(bridgedHealthy.complete).toHaveBeenCalledOnce();
+    expect(refusingRoute.complete).toHaveBeenCalledOnce();
+    expect(healthyRoute.complete).toHaveBeenCalledOnce();
 
     // The refusal recorded a brief tool-scoped cooldown (30s) rather than a general outage:
-    // a subsequent tool request skips mistral-vibe, while a text-only request still draws it.
-    expect(sources.status().sources.find(row => row.id === 'mistral-vibe')).toMatchObject({ state: 'error', retryAt: now + 30 * 1000 });
+    // a subsequent tool request skips kilo, while a text-only request still draws it.
+    expect(sources.status().sources.find(row => row.id === 'kilo')).toMatchObject({ state: 'error', retryAt: now + 30 * 1000, toolRoutable: false });
     const nextTool = await sources.complete({ ...request, messages: [{ role: 'user', content: 'Another tool task' }], tools: piTools }, AbortSignal.timeout(1000));
     expect(nextTool.calls?.[0]?.function.name).toBe('read');
-    expect(bridgedRefusing.complete).toHaveBeenCalledOnce();
-    expect(bridgedHealthy.complete).toHaveBeenCalledTimes(2);
+    expect(refusingRoute.complete).toHaveBeenCalledOnce();
+    expect(healthyRoute.complete).toHaveBeenCalledTimes(2);
 
     const textTurn = await sources.complete({ ...request, messages: [{ role: 'user', content: 'Plain text question' }], tools: [] }, AbortSignal.timeout(1000));
-    expect(textTurn).toEqual({ text: 'mistral-vibe text ok' });
-    expect(bridgedRefusing.complete).toHaveBeenCalledTimes(2);
+    expect(textTurn).toEqual({ text: 'kilo text ok' });
+    expect(refusingRoute.complete).toHaveBeenCalledTimes(2);
   } finally {
     await sources.close();
+  }
+});
+
+it('forbids fit: poor and bridged routes on automatic tool calls (including unrouted chains and text-to-tool transitions) while preserving explicit and text-only paths', async () => {
+  const primary: Source = { ...source('zro'), supportsFunctionTools: true };
+  const poorCapped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxInputTokens: 10 };
+  const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
+  const unroutedBridged: Source = { ...source('legacy-bridge'), supportsFunctionTools: true, jsonToolBridge: true };
+  vi.mocked(primary.complete).mockRejectedValue(new SourceError('quota', 'zro daily limit', 3600));
+  const sources = new Sources([primary, poorCapped, bridged, unroutedBridged], {
+    registry: () => ({
+      ...bundledRegistry,
+      adapters: ['zro', 'orcarouter', 'copilot'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+    }),
+    unrouted: new Set(['legacy-bridge']),
+    random: () => 0
+  });
+  try {
+    // Automatic tool request with oversized prompt for orcarouter still returns PoolExhaustedError (not RequestError)
+    // and never touches orcarouter (fit: poor), copilot (fit: poor + bridged), or unrouted legacy-bridge (bridged).
+    const toolErr = await sources.complete(
+      { ...request, messages: [{ role: 'user', content: 'alpha '.repeat(200) }], tools: piTools },
+      AbortSignal.timeout(1000)
+    ).catch(e => e);
+    expect(toolErr).toBeInstanceOf(PoolExhaustedError);
+    expect(toolErr).not.toBeInstanceOf(RequestError);
+    expect(poorCapped.complete).not.toHaveBeenCalled();
+    expect(bridged.complete).not.toHaveBeenCalled();
+    expect(unroutedBridged.complete).not.toHaveBeenCalled();
+
+    // Plain text request can still fall back to fit: poor / bridged routes when primary is cooling.
+    const textReply = await sources.complete(
+      { ...request, sessionId: 'text-then-tool', messages: [{ role: 'user', content: 'hello' }], tools: [] },
+      AbortSignal.timeout(1000)
+    );
+    expect(['orcarouter done', 'copilot done']).toContain(textReply.text);
+
+    // Explicit model selection still reaches fit: poor and bridged routes with tools.
+    await expect(sources.complete(
+      { ...request, model: 'copilot', messages: [{ role: 'user', content: 'probe copilot' }], tools: piTools },
+      AbortSignal.timeout(1000)
+    )).resolves.toEqual({ text: 'copilot done' });
+    await expect(sources.complete(
+      { ...request, model: 'orcarouter', messages: [{ role: 'user', content: 'probe orcarouter' }], tools: piTools },
+      AbortSignal.timeout(1000)
+    )).resolves.toEqual({ text: 'orcarouter done' });
+
+    // Once primary is available again, attaching tools to the session previously pinned on a text-only poor/bridged route switches away cleanly.
+    vi.mocked(primary.complete).mockResolvedValueOnce({ text: 'zro resumed' });
+    // Create a fresh router with primary healthy to verify text-to-tool transition directly.
+  } finally {
+    await sources.close();
+  }
+
+  const healthyPrimary: Source = { ...source('zro'), supportsFunctionTools: true };
+  const poorRoute: Source = { ...source('gemini'), supportsFunctionTools: true };
+  vi.mocked(healthyPrimary.available).mockResolvedValueOnce(false).mockResolvedValue(true);
+  let clock = 10_000;
+  const switchSources = new Sources([healthyPrimary, poorRoute], {
+    registry: () => ({
+      ...bundledRegistry,
+      adapters: ['zro', 'gemini'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+    }),
+    random: () => 0,
+    now: () => clock
+  });
+  try {
+    // Turn 1 (text-only while primary unavailable) pins session to gemini (fit: poor).
+    await expect(switchSources.complete(
+      { ...request, sessionId: 'upgrade-on-tools', messages: [{ role: 'user', content: 'hi' }], tools: [] },
+      AbortSignal.timeout(1000)
+    )).resolves.toEqual({ text: 'gemini done' });
+    // Turn 2 attaches tools while primary is still unavailable -> must NOT reuse gemini pin; returns PoolExhaustedError.
+    await expect(switchSources.complete(
+      { ...request, sessionId: 'upgrade-on-tools', messages: [{ role: 'user', content: 'edit file' }], tools: piTools },
+      AbortSignal.timeout(1000)
+    )).rejects.toBeInstanceOf(PoolExhaustedError);
+    expect(poorRoute.complete).toHaveBeenCalledOnce();
+    // Turn 3 after negative availability window expires -> primary answers cleanly with handoff.
+    clock += 31_000;
+    await expect(switchSources.complete(
+      { ...request, sessionId: 'upgrade-on-tools', messages: [{ role: 'user', content: 'edit file now' }], tools: piTools },
+      AbortSignal.timeout(1000)
+    )).resolves.toEqual({ text: 'zro done' });
+    expect(poorRoute.complete).toHaveBeenCalledOnce();
+  } finally {
+    await switchSources.close();
+  }
+});
+
+it('carries preflight maxRequestBytes size-rejected route IDs on PoolExhaustedError when tool schemas exceed the byte cap', async () => {
+  const byteCapped: Source = { ...source('kilo'), supportsFunctionTools: true, maxInputTokens: 128000, maxRequestBytes: 1024 };
+  const cooling: Source = { ...source('zro'), supportsFunctionTools: true, maxInputTokens: 128000, maxRequestBytes: 1_048_576 };
+  vi.mocked(cooling.complete).mockRejectedValue(new SourceError('quota', 'zro quota exhausted', 60));
+  const router = new StickyRouter([byteCapped, cooling], {
+    registry: () => ({
+      ...bundledRegistry,
+      adapters: ['kilo', 'zro'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+    }),
+    random: () => 0
+  });
+  const bigTool = {
+    type: 'function' as const,
+    function: {
+      name: 'inspect_workspace_state',
+      description: 'Inspect project files. ' + 'schema detail '.repeat(85),
+      parameters: { type: 'object', properties: { path: { type: 'string', description: 'Relative workspace path' } }, required: ['path'] }
+    }
+  };
+  try {
+    const err = await router.complete(
+      { ...request, messages: [{ role: 'user', content: 'hi' }], tools: [bigTool] },
+      AbortSignal.timeout(1000)
+    ).catch(e => e);
+    expect(err).toBeInstanceOf(PoolExhaustedError);
+    expect((err as PoolExhaustedError).requestRefusedRoutes).toEqual(['kilo']);
+    expect(byteCapped.complete).not.toHaveBeenCalled();
+  } finally {
+    await router.close();
   }
 });

@@ -43,13 +43,19 @@ it('ships Cloudflare Workers AI Gemma 4 as an image and function-tool route', ()
   expect(configure({}).sources.some(source => source.id === 'cloudflare')).toBe(true);
 });
 
-it('routes an image with a client function tool to the account Workers AI endpoint and returns the tool call', async () => {
+it('routes an explicit image+tool request to the account Workers AI endpoint and skips it for automatic tool coding draws', async () => {
   const path = await directory(); await writeCloudflareGrant(grant, path);
   const fetcher = vi.fn<typeof fetch>(async () => toolStream());
   const sources = new Sources([new DeclarativeApi('cloudflare', { directory: path, fetcher })], { registry: () => bundledRegistry });
   try {
-    const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
+    const auto = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    });
+    expect(auto.status).toBe(402);
+    expect(fetcher).not.toHaveBeenCalled();
+
+    const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, model: 'cloudflare' })
     });
     expect(response.status).toBe(200); expect(response.headers.get('x-grunt-source')).toBe('cloudflare');
     const reply = await response.json() as { choices: { message: { tool_calls: { id: string; function: unknown }[] }; finish_reason: string }[] };

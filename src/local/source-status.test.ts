@@ -39,14 +39,14 @@ it('keeps the existing host and origin protections on cached status', async () =
 });
 
 it('keeps a streamed tool request’s 429 message to its first sentence', async () => {
-  const ids = ['beatapi', 'perch', 'mistral-vibe', 'reflection-beam', 'opencode'];
+  const ids = ['beatapi', 'perch', 'mistral-vibe', 'numes', 'opencode'];
   const adapters = ids.map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!);
-  const [beatapi, perch, vibe, reflection, opencode] = ids.map(id => ({ ...fake(id), supportsFunctionTools: id !== 'opencode' })) as [Source, Source, Source, Source, Source];
+  const [beatapi, perch, vibe, numes, opencode] = ids.map(id => ({ ...fake(id), supportsFunctionTools: id !== 'opencode' })) as [Source, Source, Source, Source, Source];
   vi.mocked(beatapi.available).mockResolvedValue(false);
   vi.mocked(perch.available).mockResolvedValue(false);
   vi.mocked(vibe.complete).mockRejectedValue(new SourceError('refused', 'private refusal detail'));
-  vi.mocked(reflection.complete).mockRejectedValue(new SourceError('quota', 'private quota detail', 45));
-  const sources = new Sources([beatapi, perch, vibe, reflection, opencode], { registry: () => ({ ...bundledRegistry, adapters }) });
+  vi.mocked(numes.complete).mockRejectedValue(new SourceError('quota', 'private quota detail', 45));
+  const sources = new Sources([beatapi, perch, vibe, numes, opencode], { registry: () => ({ ...bundledRegistry, adapters }) });
   sources.setSetupFailure('beatapi', 'browser could not continue; private browser detail');
   sources.setSetupFailure('perch', 'startup isolation check failed');
   const app = createLocalApp(sources);
@@ -254,5 +254,78 @@ it('surfaces providers blocked on human verification as approval state with a us
     expect(row.detail).not.toContain('Cloudflare');
     sources.healthy('darus');
     expect(sources.status().sources.find(item => item.id === 'darus')?.state).toBe('available');
+  } finally { await sources.close(); }
+});
+
+it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accurately on /v1/status', async () => {
+  let now = 10_000;
+  let releaseActive!: () => void;
+  const zro: Source = {
+    ...fake('zro'),
+    supportsFunctionTools: true,
+    maxInputTokens: 128000,
+    maxRequestBytes: 512000,
+    complete: vi.fn(async () => new Promise<Completion>(resolve => { releaseActive = () => resolve({ text: 'text ok' }); }))
+  };
+  const poor: Source = { ...fake('orcarouter'), supportsFunctionTools: true, maxInputTokens: 28000 };
+  const bridged: Source = { ...fake('mistral-vibe'), supportsFunctionTools: true, jsonToolBridge: true };
+  const publicOnly: Source = { ...fake('freepi'), supportsFunctionTools: true, acceptsRequest: req => req.publicContext === true };
+  const noTools: Source = { ...fake('opencode'), supportsFunctionTools: false };
+  const adapters = ['zro', 'orcarouter', 'mistral-vibe', 'freepi', 'opencode'].map(id => bundledRegistry.adapters.find(a => a.id === id)!);
+  const sources = new Sources([zro, poor, bridged, publicOnly, noTools], {
+    registry: () => ({ ...bundledRegistry, adapters }),
+    now: () => now
+  });
+  const app = createLocalApp(sources);
+  try {
+    for (const s of [zro, poor, bridged, publicOnly, noTools]) await sources.available(s);
+    const initial = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as { sources: Record<string, unknown>[] };
+    const byId = (rows: Record<string, unknown>[], id: string) => rows.find(row => row.id === id);
+
+    expect(byId(initial.sources, 'zro')).toMatchObject({
+      routable: true, toolRoutable: true, supportsFunctionTools: true, maxInputTokens: 128000, maxRequestBytes: 512000
+    });
+    expect(byId(initial.sources, 'orcarouter')).toMatchObject({
+      routable: true, toolRoutable: false, supportsFunctionTools: true, maxInputTokens: 28000
+    });
+    expect(byId(initial.sources, 'mistral-vibe')).toMatchObject({
+      routable: true, toolRoutable: false, supportsFunctionTools: true
+    });
+    expect(byId(initial.sources, 'freepi')).toMatchObject({
+      routable: true, toolRoutable: false, acceptsPrivateContext: false
+    });
+    expect(byId(initial.sources, 'opencode')).toMatchObject({
+      routable: true, toolRoutable: false, supportsFunctionTools: false
+    });
+
+    // Trigger a toolHold on zro via response_tools bad sample (30s tool-only cooldown), then start an active plain-text call
+    // so row.state stays 'answering' (routable: true, retryAt: undefined) while toolRoutable is false and toolRetryAt is exposed.
+    vi.mocked(zro.complete).mockRejectedValueOnce(new SourceError('upstream', 'bad tool call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
+    await expect(sources.complete({
+      ...request,
+      tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }]
+    }, AbortSignal.timeout(1000))).rejects.toThrow();
+
+    const cooled = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as { sources: Record<string, unknown>[] };
+    expect(byId(cooled.sources, 'zro')).toMatchObject({ routable: false, toolRoutable: false, retryAt: now + 30_000 });
+
+    const inFlightText = sources.complete({ ...request, model: 'zro', tools: [] }, AbortSignal.timeout(1000));
+    await vi.waitFor(() => expect(releaseActive).toBeTypeOf('function'));
+    const answering = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as { sources: Record<string, unknown>[] };
+    expect(byId(answering.sources, 'zro')).toMatchObject({
+      state: 'answering',
+      routable: true,
+      toolRoutable: false,
+      toolRetryAt: now + 30_000
+    });
+    expect(byId(answering.sources, 'zro')).not.toHaveProperty('retryAt');
+    releaseActive();
+    await inFlightText;
+
+    // After the toolHold expires, toolRoutable flips back to true.
+    now += 31_000;
+    const recovered = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as { sources: Record<string, unknown>[] };
+    expect(byId(recovered.sources, 'zro')).toMatchObject({ routable: true, toolRoutable: true });
+    expect(byId(recovered.sources, 'zro')).not.toHaveProperty('toolRetryAt');
   } finally { await sources.close(); }
 });

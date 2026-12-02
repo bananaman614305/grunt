@@ -34,10 +34,9 @@ export function recommendedAdapters(registry: Registry, now = Date.now()) {
     .sort((a, b) => rank(a) - rank(b) || b.weight - a.weight);
 }
 
-// A request with function tools draws from sources that call tools through the provider's own interface before it
-// draws from JSON-bridged ones (Source.jsonToolBridge), whose model is only asked, in prose, to answer with a tool
-// envelope and may decline. Only the draw set narrows: weights, consent, quota and cooldowns are untouched, and a
-// bridged source still serves when no native tool source is eligible. See docs/router.md.
+// Automatic requests with function tools require native function-calling routes
+// with fit "great" or "possible" (forbidding fit "poor" and JSON-bridged CLI
+// wrappers). Plain text requests and explicit source selections are unaffected.
 export const NATIVE_TOOL_SOURCES_FIRST = true;
 // A first draw whose ready sources are all busy waits at most this long for the admission checks of sources that
 // may be idle (a fallback waits for them as long as they run). Probes take 0.1 to 2.5 s; each is bounded at 5 s.
@@ -213,6 +212,9 @@ export class StickyRouter {
   auditAdapters() {
     return this.options.registry().adapters.map(({ id, tier, status, expires }) => ({ id, tier, status, expires }));
   }
+  adapterFit(id: string): Adapter['fit'] {
+    return this.options.registry().adapters.find(adapter => adapter.id === id)?.fit;
+  }
   registered(id: string) {
     if (knownAdapters.has(id) || this.options.localOptIns?.has(id)) return true;
     const adapter = this.options.registry().adapters.find(item => item.id === id);
@@ -259,7 +261,8 @@ export class StickyRouter {
     transient = true,
     pendingWait?: number,
     counts: { limited: number; unconfigured: number; errored: number } = { limited: 0, unconfigured: 0, errored: 0 },
-    sizeRefused = 0
+    sizeRefused = 0,
+    requestRefusedRoutes: readonly string[] = []
   ) {
     const now = this.now();
     const next = Math.min(...retryTimes);
@@ -273,6 +276,7 @@ export class StickyRouter {
       : shortPending
         ? Math.min(seconds ?? pendingWait, pendingWait, TRANSIENT_RETRY_WINDOW_SECONDS)
         : undefined;
+    const refusedRoutesOption = requestRefusedRoutes.length ? { requestRefusedRoutes } : {};
     // Sources that refused the request's own shape never contacted a provider and are not rate limited. Say
     // so, and when nothing is merely waiting (cooling, limited, busy, pending, failed this call), answer as an
     // invalid request rather than a quota wait. Any transient source keeps the retryable error.
@@ -283,6 +287,7 @@ export class StickyRouter {
         ? new RequestError(`${detail}, and no other tool-capable adapter is available; this request cannot be served as sent`)
         : new PoolExhaustedError(`${detail}; the other tool-capable adapters are cooling down or limited; retry after the reset`, {
           terminal: !shortTransient,
+          ...refusedRoutesOption,
           ...(retryAfter === undefined ? {} : { retryAfter })
         });
     }
@@ -293,6 +298,7 @@ export class StickyRouter {
         ? new RequestError(`${detail}, and no other eligible adapter is available; shorten the prompt or continue in a new conversation`)
         : new PoolExhaustedError(`${detail}; the other eligible adapters are cooling down or limited; retry after the reset`, {
           terminal: !shortTransient,
+          ...refusedRoutesOption,
           ...(retryAfter === undefined ? {} : { retryAfter })
         });
     }
@@ -307,6 +313,7 @@ export class StickyRouter {
         : `Grunt pool globally exhausted: No eligible adapter can serve right now${summary}. Run usegrunt status or usegrunt setup.`;
       return new PoolExhaustedError(message, {
         terminal: true,
+        ...refusedRoutesOption,
         ...(seconds === undefined ? {} : { retryAfter: seconds })
       });
     }
@@ -314,6 +321,7 @@ export class StickyRouter {
       toolsRequired ? NO_TOOL_SOURCE : 'No eligible adapter is available; finish setup or retry after quota resets',
       {
         terminal: false,
+        ...refusedRoutesOption,
         ...(transientRetryAfter === undefined ? {} : { retryAfter: transientRetryAfter })
       }
     );
@@ -521,6 +529,9 @@ export class StickyRouter {
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
             continue;
           }
+          if (toolsRequired && !toolCapable(source)) { skip(source.id, 'tools_unsupported'); continue; }
+          if (toolsRequired && bridgedTools(source)) { skip(source.id, 'native_tools_preferred'); continue; }
+          if (toolsRequired && adapter.fit === 'poor') { skip(source.id, 'quality_tier_preferred'); continue; }
           if (source.acceptsRequest && !source.acceptsRequest(requestFor(source.id))) {
             skip(source.id, 'context_not_approved');
             if (source.id === request.model) throw new SourceError('refused', `${source.id} requires approved request context`);
@@ -543,7 +554,6 @@ export class StickyRouter {
             skip(source.id, 'pending_setup');
             continue;
           }
-          if (toolsRequired && !toolCapable(source)) { skip(source.id, 'tools_unsupported'); continue; }
           if (this.retired(source.id)) { counts.errored++; skip(source.id, 'retired'); continue; }
           if (this.trialBusy(source.id)) {
             const wait = this.pendingWithinWindow(source.id);
@@ -642,11 +652,15 @@ export class StickyRouter {
             pendingWait = pendingWait === undefined ? probeWait : Math.min(pendingWait, probeWait);
           }
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
-          const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model) && !this.options.unrouted?.has(source.id) && (!toolsRequired || toolCapable(source)) && this.imageListed(source.id));
+          const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model)
+            && !this.options.unrouted?.has(source.id)
+            && (!toolsRequired || toolCapable(source) && !bridgedTools(source) && this.adapterFit(source.id) !== 'poor')
+            && this.imageListed(source.id));
           const toolRefusedCount = [...refused].filter(id => !sizeRefused.has(id)).length;
+          const requestRefusedRoutes = [...new Set([...refused, ...sizeRefused])];
           const failure = imageRefused ? new RequestError('This request needs an image, but no source on this route accepts image input; remove the image or continue in text')
             : imageRefusal && !transient ? new SourceError('refused', imageRefusal.message, undefined, undefined, imageRefusal.diagnostics)
-            : this.exhausted(toolsRequired, retryTimes, toolRefusedCount, transient, pendingWait, counts, sizeRefused.size);
+            : this.exhausted(toolsRequired, retryTimes, toolRefusedCount, transient, pendingWait, counts, sizeRefused.size, requestRefusedRoutes);
           // Keep the task reserved until its fallback has settled.
           if (!explicit && fallback) return await fallback(failure, signal);
           throw failure;
@@ -781,8 +795,8 @@ export class StickyRouter {
             && !dispatchBlockReason(source.id) && !this.awaitingProbe(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
             && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
             && !exceedsSizeLimit(source, requestFor(source.id))
-            && adapters.some(a => a.id === source.id && fitRank(a.fit) <= primaryFitRank)
-            && (!toolsRequired || toolCapable(source) && (!NATIVE_TOOL_SOURCES_FIRST || bridgedTools(source) === bridgedTools(primary)));
+            && adapters.some(a => a.id === source.id && fitRank(a.fit) <= primaryFitRank && (!toolsRequired || a.fit !== 'poor'))
+            && (!toolsRequired || toolCapable(source) && !bridgedTools(source));
           const backup = () => {
             const source = this.sources.find(source => !attempted.has(source.id) && !this.busy(source.id) && backupEligible(source));
             if (source) { attempted.add(source.id); hedged = true; }
