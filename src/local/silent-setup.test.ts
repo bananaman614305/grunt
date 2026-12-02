@@ -1,14 +1,20 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import * as childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { wizard, prepareHarnesses } from './wizard.js';
+import { wizard, prepareHarnesses, chooseSetupHarness } from './wizard.js';
 import { banner } from './banner.js';
 import { BrowserSquire } from './setup.js';
 import { bundledRegistry } from '../registry.js';
 import { readDataSharingConsent } from './data-sharing.js';
 import type { Harness } from './harnesses.js';
 
+vi.mock('node:child_process', async original => {
+  const actual = await original<typeof childProcess>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 vi.mock('@clack/prompts', () => Object.fromEntries(['text', 'password', 'confirm', 'select', 'multiselect'].map(name => [name, vi.fn(() => { throw new Error(`Unexpected prompt: ${name}`); })])));
 let directory: string;
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); if (directory) await rm(directory, { recursive: true, force: true }); });
@@ -66,19 +72,97 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
     expect(await readDataSharingConsent(directory, ids)).toEqual(['opencode', 'kilo', 'tokenharbor', 'perch']);
     const prompts = await import('@clack/prompts');
     for (const name of ['text', 'password', 'confirm', 'select', 'multiselect'] as const) expect(prompts[name]).not.toHaveBeenCalled();
-    // One plain launch line per connected harness, plus harness guide link, with no terminal control codes.
-    const launch = output.slice(output.lastIndexOf('→ Pi on grunt'));
-    expect(launch).toBe('→ Pi on grunt: pi --grunt\n→ Claude Code on grunt: claude --grunt\n→ OpenCode on grunt: opencode --grunt\nOther harnesses (Claude Code, Codex, OpenCode): https://grunt.run/harnesses\n');
-    if (!tty) expect(output.replace(/Checked Node\.js \d+/, 'Checked Node.js <major>')).toMatchSnapshot();
+    // Tool-agnostic Ready footer with API, connected harnesses, grunt.run/harnesses, and usegrunt status.
+    const footer = output.slice(output.lastIndexOf('└  Ready!'));
+    expect(footer).toBe([
+      '└  Ready! Use Grunt with any coding tool:',
+      '   API:       http://127.0.0.1:8788 (model: grunt)',
+      '   Pi:        pi --grunt',
+      '   Claude Code: claude --grunt',
+      '   OpenCode:  opencode --grunt',
+      '   All tools: grunt.run/harnesses',
+      '   Progress:  usegrunt status',
+      ''
+    ].join('\n'));
+    if (!tty) expect(output).toMatchSnapshot();
     else {
       expect(output).toContain('✓ connected');
       expect(output).toContain(keyWorks ? '✓ ready' : 'skipped (key test failed)');
-      expect(output).toContain(keyWorks ? 'Ready! 4 providers active.' : 'Ready! 3 providers active.');
-      expect(output.endsWith('Other harnesses (Claude Code, Codex, OpenCode): https://grunt.run/harnesses\n')).toBe(true);
+      expect(output).toContain('└  Ready! Use Grunt with any coding tool:');
+      expect(output.endsWith('   Progress:  usegrunt status\n')).toBe(true);
       expect(output).not.toMatch(/disclosure|personally|confirm|goal|approval|dashboard/i);
       // Raw mode while the table is live, and the terminal is restored afterwards.
       expect(setRawMode.mock.calls).toEqual([[true], [false]]);
     }
+  } finally {
+    if (rawMode) Object.defineProperty(process.stdin, 'setRawMode', rawMode);
+    else Reflect.deleteProperty(process.stdin, 'setRawMode');
+    if (inputTTY) Object.defineProperty(process.stdin, 'isTTY', inputTTY);
+    else Reflect.deleteProperty(process.stdin, 'isTTY');
+    if (oldTTY) Object.defineProperty(process.stdout, 'isTTY', oldTTY);
+    else Reflect.deleteProperty(process.stdout, 'isTTY');
+  }
+});
+
+it.each(['present', 'missing', 'install-failed'] as const)('never prompts for a coding agent and uses or auto-installs Pi (%s)', async mode => {
+  directory = await mkdtemp(join(tmpdir(), 'grunt-silent-pi-'));
+  vi.stubEnv('GRUNT_CONFIG_DIR', directory);
+  vi.stubEnv('GRUNT_SETUP_NO_HUMAN', undefined);
+  vi.stubEnv('PATH', directory);
+  if (mode === 'present') {
+    await writeFile(join(directory, 'pi'), '', { mode: 0o755 });
+  }
+  const inputTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  const rawMode = Object.getOwnPropertyDescriptor(process.stdin, 'setRawMode');
+  const oldTTY = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+  const setRawMode = vi.fn(() => process.stdin);
+  Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+  Object.defineProperty(process.stdin, 'setRawMode', { configurable: true, value: setRawMode });
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+  vi.mocked(childProcess.spawn).mockClear();
+  if (mode !== 'present') {
+    vi.mocked(childProcess.spawn).mockImplementationOnce(() => {
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit('exit', mode === 'missing' ? 0 : 1));
+      return child as ReturnType<typeof childProcess.spawn>;
+    });
+  }
+  let output = '';
+  vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { output += String(chunk); return true; });
+  vi.spyOn(console, 'log').mockImplementation(line => { output += String(line) + '\n'; });
+  const ids = ['kilo', 'zro'];
+  try {
+    await wizard(undefined, {
+      preflight: async () => {},
+      installedSources: async () => '',
+      connectSquire: async () => 'existing' as const,
+      setup: async () => ({}),
+      installService: async () => {},
+      checkService: async () => {},
+      smokeTest: async () => {},
+      resumeBackground: async () => {},
+      checkFallbackServices: async () => {},
+      setupFallbacks: async () => ({ unavailable: [] }),
+      loadRegistry: async () => ({ registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'bundled' }),
+      approveDataSharing: async () => ({ approved: ids, skipped: [] }),
+      chooseHarness: chooseSetupHarness,
+      connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' }))
+    });
+    const prompts = await import('@clack/prompts');
+    expect(prompts.select).not.toHaveBeenCalled();
+    if (mode === 'present') {
+      expect(childProcess.spawn).not.toHaveBeenCalled();
+      expect(output).toContain('✓ Signup helper ready (Pi)');
+    } else if (mode === 'missing') {
+      expect(childProcess.spawn).toHaveBeenCalledWith('npm', ['install', '--global', '@earendil-works/pi-coding-agent'], { stdio: 'ignore' });
+      expect(output).toContain('✓ Installed Pi signup helper');
+    } else {
+      expect(childProcess.spawn).toHaveBeenCalledWith('npm', ['install', '--global', '@earendil-works/pi-coding-agent'], { stdio: 'ignore' });
+      expect(output).toContain('! Pi install failed; continuing without Pi');
+      expect(output).toContain('└  Ready! Use Grunt with any coding tool:');
+    }
+    // Raw mode is always restored on exit (never stuck).
+    expect(setRawMode.mock.calls.at(-1)).toEqual([false]);
   } finally {
     if (rawMode) Object.defineProperty(process.stdin, 'setRawMode', rawMode);
     else Reflect.deleteProperty(process.stdin, 'setRawMode');

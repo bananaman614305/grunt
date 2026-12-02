@@ -2,60 +2,52 @@
 
 exports[`runs the whole setup with zero prompts and enabled sharing sources (TTY: false, key works: false) 1`] = `
 "grunt — free AI inference, pooled on your machine
-… Checking Node.js and local service manager
-✓ Checked Node.js <major> and local service manager
-… Loading provider registry
-… Checking provider data sharing settings
-✓ data sharing: on for kilo. Off: GRUNT_SETUP_NO_DATA_SHARING=1
-… Installing and starting local Grunt daemon
-… Detecting installed coding harnesses
-… Starting local Grunt daemon on port 8788
-✓ Started local Grunt daemon on port 8788
-… Setting up free AI providers
-type    name                  status
-source  opencode              ✓ ready
-tool    Pi                    ✓ connected
-tool    Claude Code           ✓ connected
-tool    OpenCode              ✓ connected
-source  kilo                  ✓ ready
-source  tokenharbor           ✓ ready
-source  perch                 skipped (setup failed)
-source  zro                   skipped (key test failed)
-Ready! 3 providers active.
-Start using Grunt now on your favorite harness:
-→ Pi on grunt: pi --grunt
-→ Claude Code on grunt: claude --grunt
-→ OpenCode on grunt: opencode --grunt
-Other harnesses (Claude Code, Codex, OpenCode): https://grunt.run/harnesses
+┌  grunt setup
+│
+◇  Local setup
+│  ✓ Local service running (port 8788)
+│  opencode         ✓ ready
+│  Pi               ✓ connected
+│  Claude Code      ✓ connected
+│  OpenCode         ✓ connected
+│  kilo             ✓ ready
+│  tokenharbor      ✓ ready
+│  perch            skipped (setup failed)
+│  zro              skipped (key test failed)
+│  · Data sharing on (no prompts/keys)
+│
+└  Ready! Use Grunt with any coding tool:
+   API:       http://127.0.0.1:8788 (model: grunt)
+   Pi:        pi --grunt
+   Claude Code: claude --grunt
+   OpenCode:  opencode --grunt
+   All tools: grunt.run/harnesses
+   Progress:  usegrunt status
 "
 `;
 
 exports[`runs the whole setup with zero prompts and enabled sharing sources (TTY: false, key works: true) 1`] = `
 "grunt — free AI inference, pooled on your machine
-… Checking Node.js and local service manager
-✓ Checked Node.js <major> and local service manager
-… Loading provider registry
-… Checking provider data sharing settings
-✓ data sharing: on for kilo. Off: GRUNT_SETUP_NO_DATA_SHARING=1
-… Installing and starting local Grunt daemon
-… Detecting installed coding harnesses
-… Starting local Grunt daemon on port 8788
-✓ Started local Grunt daemon on port 8788
-… Setting up free AI providers
-type    name                  status
-source  opencode              ✓ ready
-tool    Pi                    ✓ connected
-tool    Claude Code           ✓ connected
-tool    OpenCode              ✓ connected
-source  kilo                  ✓ ready
-source  tokenharbor           ✓ ready
-source  perch                 skipped (setup failed)
-source  zro                   ✓ ready
-Ready! 4 providers active.
-Start using Grunt now on your favorite harness:
-→ Pi on grunt: pi --grunt
-→ Claude Code on grunt: claude --grunt
-→ OpenCode on grunt: opencode --grunt
-Other harnesses (Claude Code, Codex, OpenCode): https://grunt.run/harnesses
+┌  grunt setup
+│
+◇  Local setup
+│  ✓ Local service running (port 8788)
+│  opencode         ✓ ready
+│  Pi               ✓ connected
+│  Claude Code      ✓ connected
+│  OpenCode         ✓ connected
+│  kilo             ✓ ready
+│  tokenharbor      ✓ ready
+│  perch            skipped (setup failed)
+│  zro              ✓ ready
+│  · Data sharing on (no prompts/keys)
+│
+└  Ready! Use Grunt with any coding tool:
+   API:       http://127.0.0.1:8788 (model: grunt)
+   Pi:        pi --grunt
+   Claude Code: claude --grunt
+   OpenCode:  opencode --grunt
+   All tools: grunt.run/harnesses
+   Progress:  usegrunt status
 "
 `;

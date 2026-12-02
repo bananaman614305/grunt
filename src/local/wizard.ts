@@ -17,20 +17,21 @@ import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeA
 import type { Registry } from '../registry.js';
 import { AUTOMATIC_POOL_FILE, writeAutomaticPool } from './automatic-pool.js';
 import { banner } from './banner.js';
-import { approveDataSharing, DATA_SHARING_MANUAL_APPROVAL, DATA_SHARING_OPT_OUT, registryDataSharingPolicies, requiresManualDataSharing } from './data-sharing.js';
-import { configurePi, connectHarness, detectHarnesses, HARNESSES, launchLines, listFreeModels, nextDriver, onPath, probeFreeModel, signupHarness, runHarness } from './harnesses.js';
+import { approveDataSharing, DATA_SHARING_MANUAL_APPROVAL, registryDataSharingPolicies, requiresManualDataSharing } from './data-sharing.js';
+import { configurePi, connectHarness, detectHarnesses, HARNESSES, listFreeModels, nextDriver, onPath, probeFreeModel, signupHarness, runHarness } from './harnesses.js';
 import type { Harness } from './harnesses.js';
 import type { EmbeddedSignupRuntime, SignupAgent, SignupCeremonyOpenInfo } from './signup-mcp.js';
 import { beginSetupSession } from './setup-session.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { bootoutService, installedConfigRoot, launchAgent, legacyService, migrateServiceEnvironment, prepareServiceMigration, replaceServiceEntry, serviceEnvironment, systemdEnvironment, systemdQuote, xml } from './service-migration.js';
 import { SetupTable } from './setup-table.js';
+import { createSetupUI, wrapWords } from './setup-ui.js';
+import type { SetupUI } from './setup-ui.js';
 import { setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
 import { assertProviderNotRefused, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
 import { fetchStatus } from './daemon-client.js';
 import { postHogKey, queueSetupCompleted } from './telemetry.js';
 import { installedRuntimeVersion, runningRuntimeVersion } from './runtime-version.js';
-import { select, isCancel } from '@clack/prompts';
 import { registerWindowsService, removeWindowsService, startWindowsService, stopWindowsService, taskScheduler, windowsService, writeWindowsLauncher } from './windows-service.js';
 import { SQUIRE_CRASH_RESET_COMMAND, SquireNativeCrashError, saveSquireClientPath } from './squire-client-path.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
@@ -63,14 +64,43 @@ export async function command(binary: string, args: string[], interactive = fals
   });
   await (interactive ? withTerminal(run) : run());
 }
-function logEmbeddedSignInOpen(info: SignupCeremonyOpenInfo, notify = console.log) {
+export function formatEmbeddedSignInOpen(
+  info: SignupCeremonyOpenInfo,
+  options: { backgroundCount?: number; ui?: SetupUI } = {}
+): string[] {
+  const ui = options.ui ?? createSetupUI();
+  const count = options.backgroundCount ?? 0;
+  const heading = count > 0
+    ? `Sign in with Google for ${count} more free ${count === 1 ? 'provider' : 'providers'}`
+    : 'Sign in with Google to add free providers';
+  const lines = [
+    ui.blank(),
+    ui.phaseActive(heading),
+    ui.line('Trusty Squire (trustysquire.ai) signs them up'),
+    ui.line('in the background.')
+  ];
   if (info.browserLocation.kind === 'virtual') {
-    notify('… sign in with Google in the Trusty Squire browser');
-    notify(info.browserLocation.url);
+    lines.push(
+      ui.blank(),
+      ui.line('Open this link to sign in:'),
+      '',
+      info.browserLocation.url,
+      ''
+    );
   } else if (info.browserLocation.kind === 'host_screen') {
-    notify("… sign in with Google in the opened Trusty Squire browser window to continue setup");
+    lines.push(
+      ui.blank(),
+      ui.line('Finish Google sign-in in the opened browser window.')
+    );
   }
-  notify(`Trusty Squire sign-in code: ${info.setupCode}`);
+  return lines;
+}
+function logEmbeddedSignInOpen(
+  info: SignupCeremonyOpenInfo,
+  notify: (line: string) => void = console.log,
+  options: { backgroundCount?: number; ui?: SetupUI } = {}
+) {
+  notify(formatEmbeddedSignInOpen(info, options).join('\n'));
 }
 function squireSignInFailure(error: unknown) {
   const message = error instanceof Error ? error.message : '';
@@ -132,7 +162,9 @@ async function enableLinger(signal?: AbortSignal) {
   try { await command('loginctl', ['--no-ask-password', 'enable-linger'], false, signal); }
   catch {
     signal?.throwIfAborted();
-    console.log('– local service: stops at logout until lingering is enabled; run loginctl enable-linger');
+    const ui = createSetupUI(process.stdout);
+    console.log(ui.info('Service stops at logout (enable-linger off)'));
+    console.log(ui.indent('Run: loginctl enable-linger'));
   }
 }
 const isPublicContextSource = (source: string) => {
@@ -543,26 +575,25 @@ export async function loadRegistry(options: { url?: string; fetcher?: typeof fet
     return { registry: registry.current, origin: (offline ? cached ? 'cache' : 'bundled' : 'remote') as RegistryOrigin };
   } finally { await registry.close(); }
 }
-const NO_CODING_AGENT_LABEL = 'No coding agent yet';
-export async function chooseSetupHarness(table = new SetupTable(process.stdout, { live: false })): Promise<Harness | undefined> {
-  const installed = await table.wait('Detecting installed coding harnesses', () => detectHarnesses(), true);
-  if (!process.stdin.isTTY || gruntEnv('SETUP_NO_HUMAN') === '1') return installed[0];
-  const missingPi = !installed.some(tool => tool.id === 'pi');
-  const selected = await withTerminal(() => select({
-    message: 'Which coding agent should use Grunt?',
-    options: [
-      ...installed.map(tool => ({ value: tool.id as string, label: tool.name, hint: 'Helps with signups and uses Grunt for coding' })),
-      ...(missingPi ? [{ value: 'install-pi', label: 'Install Pi', hint: 'Installs Pi for signups and coding with Grunt' }] : []),
-      { value: 'jev', label: NO_CODING_AGENT_LABEL, hint: 'Browser helper handles signups. Add an agent later.' }
-    ]
-  }));
-  if (isCancel(selected)) throw new Error('Setup cancelled');
-  if (selected === 'install-pi') {
-    await table.wait('Installing Pi', () => command('npm', ['install', '--global', '@earendil-works/pi-coding-agent']), true);
-    console.log('✓ Installed Pi coding harness');
-    return HARNESSES.find(tool => tool.id === 'pi');
+export type HarnessSetupStatus = 'ready' | 'installed' | 'failed';
+export async function chooseSetupHarness(
+  table = new SetupTable(process.stdout, { live: false, rail: true }),
+  options: { onStatus?: (status: HarnessSetupStatus, detail?: string) => void } = {}
+): Promise<Harness | undefined> {
+  const pi = HARNESSES.find(tool => tool.id === 'pi');
+  if (!pi) return undefined;
+  if (await onPath(pi.binary)) {
+    options.onStatus?.('ready');
+    return pi;
   }
-  return installed.find(tool => tool.id === selected);
+  try {
+    await table.wait('Installing Pi signup helper', () => command('npm', ['install', '--global', '@earendil-works/pi-coding-agent']), true);
+    options.onStatus?.('installed');
+    return pi;
+  } catch (error) {
+    options.onStatus?.('failed', setupFailureReason(error));
+    return undefined;
+  }
 }
 // A text reply can pass on a source that cannot drive an MCP tool. Require
 // an actual, correctly formed tool call from the exact newly admitted source.
@@ -637,31 +668,33 @@ const wizardActions = { smokeTest, resumeBackground, probeOperator: probeSetupOp
   banner, preflight, connectSquire, setup, setupFallbacks, installService, configurePi, checkService, checkFallbackServices, loadRegistry, checkServiceSources, connectHarnesses, prepareHarnesses, approveDataSharing };
 type Optional = 'probeOperator' | 'chooseHarness' | 'connectHarness' | 'signupHarness' | 'listFreeModels' | 'installedSources' | 'createSquire' | 'banner' | 'loadRegistry' | 'checkServiceSources' | 'connectHarnesses' | 'prepareHarnesses' | 'configurePi' | 'approveDataSharing';
 // Shown whenever the build reports usage; docs/router.md#4-usage-telemetry lists every field.
-export const TELEMETRY_NOTICE = '✓ usage telemetry: on, required to use Grunt (anonymous daily counts to PostHog US; no prompts, keys or paths)';
+export const TELEMETRY_NOTICE = 'Telemetry & data sharing on (no prompts/keys)';
 export const HARNESS_GUIDE_URL = 'https://grunt.run/harnesses';
 export async function wizard(add?: string, actions: Omit<typeof wizardActions, Optional> & Partial<Pick<typeof wizardActions, Optional>> = wizardActions, options: { force?: boolean } = {}) {
   if (add === '') throw new Error('Specify a provider name. Run: usegrunt add <provider>');
   if (add && disabledAdapters.has(add)) throw new Error(`${add} routing is disabled. Run: usegrunt status`);
-  // The table appears once, for the signups, and stays in place until setup ends.
-  const table = new SetupTable(process.stdout, { live: false });
+  const ui = createSetupUI(process.stdout);
+  // The table appears once, when multiple providers run, and stays in place until setup ends.
+  const table = new SetupTable(process.stdout, { live: false, rail: true });
   let loadedRegistry: Registry | undefined;
   const bundledAddIds = supportedAddIds(bundledRegistry);
   if (add && !bundledAddIds.includes(add)) {
     if (!/^[a-z][a-z0-9-]{0,63}$/.test(add)) throw new Error(`Choose a supported provider: ${bundledAddIds.join(', ')}. Run: usegrunt add <provider>`);
     loadedRegistry = actions.loadRegistry
-      ? (await table.wait('Loading provider registry', () => actions.loadRegistry!())).registry
+      ? (await table.wait('Loading provider registry', () => actions.loadRegistry!(), { tty: true, log: false })).registry
       : readEffectiveRegistry(installedConfigRoot());
     const effectiveAddIds = supportedAddIds(loadedRegistry);
     if (!effectiveAddIds.includes(add)) throw new Error(`Choose a supported provider: ${effectiveAddIds.join(', ')}. Run: usegrunt add <provider>`);
   }
   let squireStage: string | undefined;
+  let pendingBackgroundCount = 0;
   const onBrokerStart = () => {
     squireStage = 'Starting Trusty Squire browser service';
-    if (!process.stdout.isTTY) table.notice(`… ${squireStage}`);
+    if (!process.stdout.isTTY) table.notice(ui.info(squireStage));
   };
   const onSignInOpen = (info: SignupCeremonyOpenInfo) => {
     squireStage = 'Waiting for Google sign-in';
-    logEmbeddedSignInOpen(info, line => table.notice(line));
+    logEmbeddedSignInOpen(info, line => table.notice(line), { backgroundCount: pendingBackgroundCount, ui });
   };
   const squire = actions.createSquire?.(onSignInOpen, onBrokerStart);
   let session: Awaited<ReturnType<typeof beginSetupSession>> | undefined;
@@ -673,29 +706,36 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     ...(squire ? { squire } : { onSignInOpen, onBrokerStart }), ...(session ? { signal: session.signal } : {})
   }).finally(() => { squireStage = undefined; });
   const squireWait = (name: string) => () => squireStage ?? name;
-  const connect = async (stepSummary = 'Connecting Trusty Squire for provider signups') => {
+  const connect = async (stepSummary = 'Connecting Trusty Squire') => {
     if (connection) await connection;
-    else await table.wait(squireWait(stepSummary), connectState, true);
+    else await table.wait(squireWait(stepSummary), connectState, { tty: true, log: false });
   };
   // The setup table prints only the classified outcome for each provider.
   const notify = (_line: string) => {};
   try {
     await actions.banner?.();
-    await table.wait('Checking Node.js and local service manager', () => actions.preflight(), true);
-    const nodeMajor = process.versions.node.split('.')[0] ?? process.versions.node;
-    table.step(`✓ Checked Node.js ${nodeMajor} and local service manager`);
-    if (postHogKey()) {
-      table.step('… Enabling anonymous daily telemetry');
-      console.log(TELEMETRY_NOTICE);
-    }
+    console.log(ui.header(add ? `grunt add ${add}` : 'grunt setup'));
+    console.log(ui.blank());
+    console.log(ui.phase(add ? `Adding ${add}` : 'Local setup'));
+    await table.wait('Checking environment', () => actions.preflight(), { tty: true, log: false });
     const revised = !add && Boolean(actions.chooseHarness);
     if (revised) squire?.useBatchSignup();
-    const harness = revised ? await actions.chooseHarness!(table) : undefined;
+    let harnessStatus: HarnessSetupStatus | undefined;
+    const harness = revised
+      ? await (actions.chooseHarness === chooseSetupHarness
+        ? chooseSetupHarness(table, { onStatus: status => { harnessStatus = status; } })
+        : actions.chooseHarness!(table))
+      : undefined;
     // Keys pressed from here on are ignored rather than echoed into the output.
     table.captureKeys();
-    if (revised) console.log(harness ? `✓ coding agent: ${harness.name}` : `… ${NO_CODING_AGENT_LABEL}`);
+    if (revised) {
+      if (harnessStatus === 'installed') console.log(ui.success('Installed Pi signup helper'));
+      else if (harness) console.log(ui.success(`Signup helper ready (${harness.name})`));
+      else if (harnessStatus === 'failed') console.log(ui.warn('Pi install failed; continuing without Pi'));
+      else console.log(ui.info('Signup helper skipped (using browser)'));
+    }
     const registry = loadedRegistry ?? (actions.loadRegistry
-      ? (await table.wait('Loading provider registry', () => actions.loadRegistry!(), true)).registry
+      ? (await table.wait('Loading provider registry', () => actions.loadRegistry!(), { tty: true, log: false })).registry
       : readEffectiveRegistry(installedConfigRoot()));
     if (add) {
       if (isRegistryRetired(registry, add)) throw new Error(`${add}: free offer is retired. Run: usegrunt status`);
@@ -710,25 +750,41 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       table.set('source', id, 'off (account refused)');
     }))).filter(id => id !== undefined);
     const sources = add ? [...new Set([...(previous.length ? previous : defaults), add])] : requested;
-    let sharingNotice: string | undefined;
     const extraPolicies = registryDataSharingPolicies(registry);
-    const consent = await table.wait('Checking provider data sharing settings', () => (actions.approveDataSharing ?? approveDataSharing)({
+    const consent = await table.wait('Checking data sharing settings', () => (actions.approveDataSharing ?? approveDataSharing)({
       directory: installedConfigRoot(), providers: [...new Set([...sources, 'opencode'])],
-      ...(extraPolicies.length ? { extraPolicies } : {}), notice: line => { sharingNotice = line; }
-    }), true);
+      ...(extraPolicies.length ? { extraPolicies } : {}), notice: () => {}
+    }), { tty: true, log: false });
     const manualOff = consent.skipped.filter(requiresManualDataSharing);
-    console.log(consent.skipped.length ? `– data sharing: off for ${consent.skipped.join(', ')} (${manualOff.length ? `${DATA_SHARING_MANUAL_APPROVAL}=${manualOff.join(',')} approves after you read its notice` : DATA_SHARING_OPT_OUT})`
-      : sharingNotice ? `✓ ${sharingNotice.replace(/^Data sharing on: /, 'data sharing: on for ')}` : '✓ data sharing: on, no new sources');
+    const emitDisclosure = () => {
+      const telemetryOn = Boolean(postHogKey());
+      if (!consent.skipped.length) {
+        console.log(ui.info(telemetryOn ? TELEMETRY_NOTICE : 'Data sharing on (no prompts/keys)'));
+        return;
+      }
+      if (telemetryOn) console.log(ui.info('Telemetry on (no prompts/keys)'));
+      const skippedLines = wrapWords(`Data sharing off: ${consent.skipped.join(', ')}`, 49);
+      console.log(ui.info(skippedLines[0]!));
+      for (const extra of skippedLines.slice(1)) console.log(ui.indent(ui.chalk.dim(extra)));
+      if (manualOff.length) {
+        for (const hint of wrapWords(`Approve: ${DATA_SHARING_MANUAL_APPROVAL}=${manualOff.join(',')}`, 49)) {
+          console.log(ui.indent(ui.chalk.dim(hint)));
+        }
+      }
+    };
     squire?.approveDataSharing?.(consent.approved);
     const skipped = new Set(consent.skipped);
     const ids = requested.filter(id => !skipped.has(id));
     for (const id of requested) if (skipped.has(id)) table.set('source', id, 'off (data sharing not approved)');
-    if (!ids.length) return;
+    if (!ids.length) {
+      emitDisclosure();
+      return;
+    }
     if (add) {
       table.set('source', add, 'connecting');
       if (!['opencode', 'nous', 'reflection-beam', 'antseed-vikey'].includes(add)) {
         await connect(`Connecting Trusty Squire for ${add}`);
-        console.log('✓ Trusty Squire: signed in');
+        console.log(ui.success('Signed in with Trusty Squire'));
       }
       table.start();
       try {
@@ -743,22 +799,24 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
             await actions.setup(notify, [add], { ...(squire ? { squire } : {}), dataSharingApproved: consent.approved, directory, registry: () => registry,
               ...(add === 'beatapi' ? { upgradeBeatAPI: true } : {}), ...(options.force ? { force: true } : {}) });
           }
-        }, true);
+        }, { tty: true, log: false });
         const nextSources = sources.filter(id => !skipped.has(id));
-        const port = await table.wait('Updating local Grunt daemon', async () => {
+        const port = await table.wait('Updating local service', async () => {
           if (nextSources.some(id => !supportedSourceId(id, bundledRegistry))) await actions.installService(nextSources, { registry });
           else await actions.installService(nextSources);
           const port = await setupPort();
           await actions.resumeBackground?.(port);
           await actions.checkService(port);
           return port;
-        }, true);
+        }, { tty: true, log: false });
         const unavailable: string[] = [];
-        await table.wait(`Verifying ${add}`, () => actions.checkFallbackServices(unavailable, port, notify, [add]), true);
+        await table.wait(`Verifying ${add}`, () => actions.checkFallbackServices(unavailable, port, notify, [add]), { tty: true, log: false });
         table.set('source', add, unavailable.includes(add) ? 'skipped (key test failed)' : '✓ ready');
       } catch (error) { table.set('source', add, `skipped (${squire?.signupFailure(add) ?? setupFailureReason(error)})`); throw error; }
       table.finish();
-      console.log('Ready');
+      emitDisclosure();
+      console.log(ui.blank());
+      console.log(ui.end('Ready'));
       return;
     }
     const pool = [...new Set(ids)];
@@ -767,16 +825,16 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       beginSetupSession(installedConfigRoot(), revised ? pool : ids, { anonymousKilo: revised && !skipAnonymous }));
     session.signal.addEventListener('abort', abortSetup, { once: true });
     session.signal.throwIfAborted();
-    await table.wait('Installing and starting local Grunt daemon', () => actions.installService(pool, { signal: session!.signal, registry }), true);
+    await table.wait('Starting local service', () => actions.installService(pool, { signal: session!.signal, registry }), { tty: true, log: false });
     const port = await setupPort();
     const plan = !revised && actions.prepareHarnesses
-      ? await table.wait('Detecting installed coding harnesses', () => actions.prepareHarnesses!(port, { table }), true) : undefined;
-    const applyHarnesses = () => table.wait<Harness[] | void>('Configuring coding agents', plan ?? (async () => {
+      ? await table.wait('Detecting coding tools', () => actions.prepareHarnesses!(port, { table }), { tty: true, log: false }) : undefined;
+    const applyHarnesses = () => table.wait<Harness[] | void>('Configuring coding tools', plan ?? (async () => {
       if (actions.connectHarnesses) await actions.connectHarnesses(port, { table });
       else await actions.configurePi?.(port);
     }));
-    await table.wait(`Starting local Grunt daemon on port ${port}`, () => actions.checkService(port), true);
-    console.log(`✓ Started local Grunt daemon on port ${port}`);
+    await table.wait(`Starting local service (port ${port})`, () => actions.checkService(port), { tty: true, log: false });
+    console.log(ui.success(`Local service running (port ${port})`));
     const unavailable: string[] = [];
     let activeChecks = 0;
     const queuedChecks: (() => void)[] = [];
@@ -788,9 +846,11 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     };
     const settled = new Map<string, Promise<void>>();
     let firstReady: Promise<Harness[] | void> | undefined;
-    // Harnesses setup configured and checked: each gets its opt-in launch line before Ready.
+    // Harnesses setup configured and checked: each gets its launch line in the Ready footer.
     const configured = new Map<string, Harness>();
     let readyCount = 0;
+    let firstReadyId: string | undefined;
+    let tableStarted = false;
     let harnessReady = false;
     // Foreground setup ends at the first ready route that also answers a real
     // request through model grunt. The daemon's route pass opens the rest.
@@ -799,12 +859,11 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       if (smoked || !readyCount || passes <= smokedAt) return smoked;
       smokedAt = passes;
       try {
-        await table.wait('Testing a live reply from Grunt', () => actions.smokeTest(port, session!.signal), true);
+        await table.wait('Testing live reply from Grunt', () => actions.smokeTest(port, session!.signal), { tty: true, log: false });
         smoked = true;
-        table.step('✓ Verified model grunt answers live requests');
       } catch (error) {
         session!.signal.throwIfAborted();
-        table.step(`… smoke test: ${setupFailureReason(error)}; continuing setup`);
+        table.step(ui.info(`Smoke test failed (${setupFailureReason(error)}); retrying`));
       }
       return smoked;
     };
@@ -823,13 +882,14 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
               if (!unavailable.includes(id)) await actions.checkFallbackServices(unavailable, port, line => { if (line.endsWith('FAIL — quota exhausted')) reason = 'quota exhausted'; }, [id], { limit: 180000, interval: 2000, signal: session!.signal, retryPreparing: false });
               session!.signal.throwIfAborted();
               passed = !unavailable.includes(id);
-            }), Boolean(checkLabel));
+            }), checkLabel ? { tty: true, log: false } : false);
           } catch { passed = false; }
         }
         if (passed) {
           await session!.release(id);
           readyCount++;
           passes++;
+          if (!firstReadyId) firstReadyId = id;
           table.set('source', id, '✓ ready');
           if (!revised) {
             firstReady ??= applyHarnesses();
@@ -856,9 +916,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       await parallelMap(adapters, id => onSettled(id, !outcome.unavailable.includes(id)));
     };
     if (!revised) {
-      table.step('… Setting up free AI providers');
+      tableStarted = true;
       table.start();
-      await table.wait('Setting up free AI providers', () => provision(ids));
+      await table.wait('Setting up free AI providers', () => provision(ids), { tty: true, log: false });
     }
     else {
       // Anonymous OpenCode first: it needs no signup, so its row shows what the
@@ -872,9 +932,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       let operator: string | undefined;
       let operatorFailure: string | undefined;
       const deferred: string[] = [];
-      const configure = () => table.wait(`Configuring ${harness!.name} to use grunt`, () =>
+      const configure = () => table.wait(`Configuring ${harness!.name}`, () =>
         (actions.connectHarness ?? connectHarness)(harness!, port,
-          (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal })), true);
+          (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal })), { tty: true, log: false });
       // OpenCode runs its own tools, so the router cannot reach it from another
       // harness. It and Pi's own providers drive through their own CLIs on free
       // models, whichever harness was chosen. The first that answers drives; the
@@ -917,16 +977,19 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         useOperator(true);
         driving = Boolean(squire);
         anonymousDriver = driving;
-        table.step(`✓ model: ${freeLabel} (free)`);
+        table.step(ui.success(`Signup model: ${freeLabel} (free)`));
       };
       const activate = async (source: string, bootstrap: boolean) => {
         if (!harness || !squire || unavailable.includes(source)) return false;
         try {
           if (!await table.wait(`Checking ${source} for signup driving`, () =>
-            (actions.probeOperator ?? probeSetupOperator)(port, source, session!.signal), true)) throw new OperatorProbeFailure('tool-call probe failed');
+            (actions.probeOperator ?? probeSetupOperator)(port, source, session!.signal), { tty: true, log: false })) throw new OperatorProbeFailure('tool-call probe failed');
         } catch (error) {
           session!.signal.throwIfAborted();
-          console.log(`… operator: ${source} cannot drive signups (${error instanceof OperatorProbeFailure ? error.message : setupFailureReason(error)})`);
+          const detail = error instanceof OperatorProbeFailure ? error.message : setupFailureReason(error);
+          for (const [index, line] of wrapWords(`Operator ${source} skipped (${detail})`, 49).entries()) {
+            console.log(index === 0 ? ui.info(line) : ui.indent(ui.chalk.dim(line)));
+          }
           return false;
         }
         try {
@@ -935,10 +998,13 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           useOperator();
         } catch (error) {
           session!.signal.throwIfAborted();
-          console.log(`… operator: ${source} cannot drive signups (${harness.id} setup failed: ${setupFailureReason(error)})`);
+          const detail = `${harness.id} setup failed: ${setupFailureReason(error)}`;
+          for (const [index, line] of wrapWords(`Operator ${source} skipped (${detail})`, 49).entries()) {
+            console.log(index === 0 ? ui.info(line) : ui.indent(ui.chalk.dim(line)));
+          }
           return false;
         }
-        table.step(bootstrap ? `✓ operator: ${source} via ${harness.id}` : '✓ model: grunt (kilo anonymous)');
+        table.step(ui.success(bootstrap ? `Operator: ${source} via ${harness.id}` : 'Signup model: grunt (kilo anonymous)'));
         operator = source;
         anonymousDriver = false;
         table.set('source', source, '✓ ready · operator');
@@ -946,7 +1012,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       };
       if (ids.includes('kilo') && !skipAnonymous) {
         table.set('source', 'kilo', 'connecting');
-        await onSettled('kilo', true, undefined, 'Checking anonymous Kilo access');
+        await onSettled('kilo', true, undefined, 'Checking free provider (kilo)');
         const anonymousKilo = () => { remaining.splice(remaining.indexOf('kilo'), 1); };
         if (!unavailable.includes('kilo') && await smoke()) anonymousKilo();
         else if (!unavailable.includes('kilo') && ((driving = await activate('kilo', false)) || !harness)) anonymousKilo();
@@ -956,51 +1022,58 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           const failed = unavailable.indexOf('kilo');
           if (failed !== -1) unavailable.splice(failed, 1);
           else readyCount--;
+          if (firstReadyId === 'kilo') firstReadyId = undefined;
           await session.hold('kilo');
           await session.useKiloAccount();
         }
       }
-      if (!smoked && !driving && await freeDriver()) useFree();
-      if (!smoked && !driving && harness) console.log(skipAnonymous ? `– operator: anonymous Kilo off (GRUNT_SETUP_NO_ANONYMOUS=1); using Squire`
-        : '… operator: no working anonymous model; using Squire');
-      table.start();
-      const checkOperator = async () => {
-        if (!operatorFailure) return;
-        driving = false;
-        squire?.useSignupAgent(undefined);
-        if (operator && !unavailable.includes(operator)) table.set('source', operator, '✓ ready');
-        operator = undefined;
-        const failure = operatorFailure;
-        operatorFailure = undefined;
-        if (await freeDriver()) { table.step(`… operator: ${failure}; using ${freeLabel} (free)`); useFree(); }
-        else table.step(`… operator: ${failure}; using Squire`);
-      };
-      for (const id of remaining) {
-        if (smoked) break;
-        await checkOperator();
-        const label = !driving && harness && id !== 'opencode' ? `Signing up ${id} via Trusty Squire` : `Signing up ${id}`;
-        table.set('source', id, 'connecting');
-        await table.wait(label, () => provision([id], id === 'kilo'), true);
-        if (!driving && id === 'opencode' && !unavailable.includes(id) && await freeDriver()) useFree();
-        if (await smoke()) break;
-        if ((!driving || anonymousDriver) && id !== 'opencode') driving = await activate(id, true) || driving;
-        // The operator stopped mid-signup: retry this one with the next driver.
-        if (harness && operatorFailure) {
-          deferred.push(id);
-          table.set('source', id, 'waiting (retry)');
+      if (!smoked) {
+        if (!driving && await freeDriver()) useFree();
+        if (!driving && harness) {
+          console.log(ui.info(skipAnonymous
+            ? 'Anonymous Kilo off; using Trusty Squire'
+            : 'No anonymous driver; using Trusty Squire'));
         }
-      }
-      for (const id of deferred) {
-        if (smoked) break;
-        await checkOperator();
-        settled.delete(id);
-        const failed = unavailable.indexOf(id);
-        if (failed !== -1) unavailable.splice(failed, 1);
-        table.set('source', id, 'connecting');
-        await table.wait(`Retrying ${id} signup`, () => provision([id], id === 'kilo'), true);
-        if (!driving && id === 'opencode' && !unavailable.includes(id) && await freeDriver()) useFree();
-        if (await smoke()) break;
-        if ((!driving || anonymousDriver) && id !== 'opencode') driving = await activate(id, true) || driving;
+        tableStarted = true;
+        table.start();
+        const checkOperator = async () => {
+          if (!operatorFailure) return;
+          driving = false;
+          squire?.useSignupAgent(undefined);
+          if (operator && !unavailable.includes(operator)) table.set('source', operator, '✓ ready');
+          operator = undefined;
+          const failure = operatorFailure;
+          operatorFailure = undefined;
+          if (await freeDriver()) { table.step(ui.info(`Operator ${failure}; using ${freeLabel}`)); useFree(); }
+          else table.step(ui.info(`Operator ${failure}; using Trusty Squire`));
+        };
+        for (const id of remaining) {
+          if (smoked) break;
+          await checkOperator();
+          const label = !driving && harness && id !== 'opencode' ? `Signing up ${id} via Trusty Squire` : `Signing up ${id}`;
+          table.set('source', id, 'connecting');
+          await table.wait(label, () => provision([id], id === 'kilo'), { tty: true, log: false });
+          if (!driving && id === 'opencode' && !unavailable.includes(id) && await freeDriver()) useFree();
+          if (await smoke()) break;
+          if ((!driving || anonymousDriver) && id !== 'opencode') driving = await activate(id, true) || driving;
+          // The operator stopped mid-signup: retry this one with the next driver.
+          if (harness && operatorFailure) {
+            deferred.push(id);
+            table.set('source', id, 'waiting (retry)');
+          }
+        }
+        for (const id of deferred) {
+          if (smoked) break;
+          await checkOperator();
+          settled.delete(id);
+          const failed = unavailable.indexOf(id);
+          if (failed !== -1) unavailable.splice(failed, 1);
+          table.set('source', id, 'connecting');
+          await table.wait(`Retrying ${id} signup`, () => provision([id], id === 'kilo'), { tty: true, log: false });
+          if (!driving && id === 'opencode' && !unavailable.includes(id) && await freeDriver()) useFree();
+          if (await smoke()) break;
+          if ((!driving || anonymousDriver) && id !== 'opencode') driving = await activate(id, true) || driving;
+        }
       }
     }
     await Promise.all(settled.values());
@@ -1011,33 +1084,38 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     // Queued for the daemon to send, so setup never waits on the network.
     await queueSetupCompleted({ directory: installedConfigRoot(), sourcesConfigured: readyCount, ...(version ? { version } : {}) });
     if (plan?.discoverLater && actions.connectHarnesses) {
-      firstReady = table.wait('Configuring coding agents', () => actions.connectHarnesses!(port, { table }));
+      firstReady = table.wait('Configuring coding tools', () => actions.connectHarnesses!(port, { table }));
     }
     for (const connected of (await firstReady) ?? []) configured.set(connected.id, connected);
     if (harnessReady && harness) configured.set(harness.id, harness);
     // Sources setup did not reach, or left for a retry, continue in the daemon's route pass.
     const background = [...new Set([...ids.filter(id => !settled.has(id)), ...table.rowsWith('waiting (retry)')])];
+    pendingBackgroundCount = background.length;
     table.setBackground(background);
     // Finish the table and restore terminal mode before configuring harnesses or connecting Squire.
     table.finish();
+    if (revised && !tableStarted && firstReadyId) {
+      console.log(ui.success(`First free provider ready (${firstReadyId})`));
+    }
+    emitDisclosure();
     // Setup ended before a route drove signups: point the chosen coding tool at grunt now.
     if (revised && smoked && harness && !harnessReady) {
       try {
-        await table.wait(`Configuring ${harness.name} to use grunt`, () => (actions.connectHarness ?? connectHarness)(harness, port,
-          (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal })), true);
+        await table.wait(`Configuring ${harness.name}`, () => (actions.connectHarness ?? connectHarness)(harness, port,
+          (binary, args, env) => runHarness(binary, args, env, 45000, { signal: session!.signal })), { tty: true, log: false });
         harnessReady = true;
         configured.set(harness.id, harness);
-        console.log(`✓ Configured ${harness.name} to use grunt`);
       } catch (error) {
         session.signal.throwIfAborted();
-        console.log(`… ${harness.id} setup failed: ${setupFailureReason(error)}; rerun usegrunt setup`);
+        console.log(ui.warn(`${harness.name} config failed: ${setupFailureReason(error)}`));
       }
     }
     let squireNativeCrashed = false;
+    let squireConnected = false;
     if (revised && (connection || background.length)) {
       try {
-        await table.wait(squireWait('Connecting Trusty Squire for background signups'), connectState, true);
-        console.log('✓ Connected Trusty Squire for background signups');
+        await table.wait(squireWait('Connecting Trusty Squire'), connectState, { tty: true, log: false });
+        squireConnected = true;
       } catch (error) {
         session.signal.throwIfAborted();
         if (error instanceof SquireNativeCrashError) {
@@ -1047,43 +1125,38 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
             : error.abiMismatch
               ? 'Node ABI mismatch'
               : 'native crash / Node ABI mismatch';
-          console.log(`! Trusty Squire native addon crashed (${detail})`);
-          console.log('  Reset cache and reconnect:');
-          console.log(`  ${SQUIRE_CRASH_RESET_COMMAND}`);
+          console.log(ui.warn(`Trusty Squire native addon crashed (${detail})`));
+          console.log(ui.indent('Reset cache and reconnect:'));
+          console.log(ui.indent(SQUIRE_CRASH_RESET_COMMAND));
         } else {
-          console.log(`✗ Trusty Squire sign-in failed: ${squireSignInFailure(error)}`);
+          console.log(ui.error('Trusty Squire sign-in failed'));
+          for (const line of wrapWords(squireSignInFailure(error), 49)) console.log(ui.indent(line));
         }
       }
     }
     if (revised) {
-      await table.wait(background.length ? 'Handing remaining providers to background service' : 'Finishing local setup session', async () => {
+      await table.wait(background.length ? 'Starting background signups' : 'Finishing local setup', async () => {
         await closeSquire();
         await session!.close();
         await actions.resumeBackground(port);
-      }, true);
-      if (background.length > 0 && !squireNativeCrashed) {
-        console.log(`✓ Handed ${background.length} remaining ${background.length === 1 ? 'provider' : 'providers'} to background service`);
+      }, { tty: true, log: false });
+      if (squireConnected) {
+        console.log(ui.success(background.length > 0
+          ? `Signed in — ${background.length} more ${background.length === 1 ? 'provider' : 'providers'} in background`
+          : 'Signed in with Trusty Squire'));
       }
     }
-    const providerWord = readyCount === 1 ? 'provider' : 'providers';
-    if (background.length > 0 && squireNativeCrashed) {
-      console.log(`Ready! ${readyCount} ${providerWord} active now (background signups paused until Squire connects).`);
-    } else if (background.length > 0) {
-      console.log(`Ready! ${readyCount} ${providerWord} active; ${background.length} more sign up in background.`);
-    } else {
-      console.log(`Ready! ${readyCount} ${providerWord} active.`);
+    const guideHost = HARNESS_GUIDE_URL.replace(/^https?:\/\//, '');
+    console.log(ui.blank());
+    console.log(ui.end('Ready! Use Grunt with any coding tool:'));
+    console.log(ui.footerRow('API:', `http://127.0.0.1:${port} (model: grunt)`));
+    for (const tool of configured.values()) {
+      console.log(ui.footerRow(`${tool.name}:`, tool.launch(port)));
     }
-    const launches = launchLines([...configured.values()], port);
-    if (launches.length) {
-      console.log('Start using Grunt now on your favorite harness:');
-      for (const line of launches) console.log(line);
-      console.log(`Other harnesses (Claude Code, Codex, OpenCode): ${HARNESS_GUIDE_URL}`);
-    } else {
-      console.log(`Start using Grunt now on your favorite harness: ${HARNESS_GUIDE_URL}`);
-    }
-    if (background.length > 0) {
-      console.log('Watch background progress: usegrunt status · usegrunt ui');
-    }
+    console.log(ui.footerRow('All tools:', guideHost));
+    console.log(ui.footerRow('Progress:', background.length > 0 && squireNativeCrashed
+      ? 'usegrunt status (background paused)'
+      : 'usegrunt status'));
   } finally {
     table.finish();
     session?.signal.removeEventListener('abort', abortSetup);

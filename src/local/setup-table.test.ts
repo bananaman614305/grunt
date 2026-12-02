@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from 'node:util';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -41,8 +42,9 @@ class Screen {
     return this.lines[this.row]!;
   }
   write(data: string) {
-    const pattern = /\x1b\[(\d*)([AJK])|\r|\n|[^\x1b\r\n]/gu;
+    const pattern = /\x1b\[[0-9;]*m|\x1b\[(\d*)([AJK])|\r|\n|[^\x1b\r\n]/gu;
     for (const [token, count, command] of data.matchAll(pattern)) {
+      if (token.startsWith('\x1b[') && token.endsWith('m')) continue;
       if (command === 'A') { this.row = Math.max(this.top, this.row - Number(count || 1)); }
       else if (command === 'K') this.cell().splice(0);
       else if (command === 'J') { this.cell().splice(this.col); this.lines.splice(this.row + 1); }
@@ -105,17 +107,19 @@ it.each([1, 4, 12, 40])('summarizes overflowing provider rows without scrolling 
   ]);
 });
 
-it('shows Pi installation and keeps one table in place through setup', async () => {
+it('auto-installs Pi without prompting and keeps one compact rail list in place through setup', async () => {
   directory = await mkdtemp(join(tmpdir(), 'grunt-setup-table-'));
   vi.stubEnv('GRUNT_CONFIG_DIR', directory);
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', undefined);
+  vi.stubEnv('NO_COLOR', undefined);
+  vi.stubEnv('TERM', 'xterm-256color');
   vi.stubEnv('PATH', directory);
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] });
   onTestFinished(() => vi.useRealTimers());
-  const screen = new Screen(50);
+  const screen = new Screen(54);
   const frames: string[] = [];
   const write = (chunk: unknown) => { frames.push(String(chunk)); return screen.write(String(chunk)); };
-  for (const [name, value] of [['isTTY', true], ['columns', 50]] as const) {
+  for (const [name, value] of [['isTTY', true], ['columns', 54]] as const) {
     const previous = Object.getOwnPropertyDescriptor(process.stdout, name);
     Object.defineProperty(process.stdout, name, { configurable: true, value });
     onTestFinished(() => { if (previous) Object.defineProperty(process.stdout, name, previous); else Reflect.deleteProperty(process.stdout, name); });
@@ -132,7 +136,6 @@ it('shows Pi installation and keeps one table in place through setup', async () 
   const ids = ['kilo', 'pollinations', 'zro', 'nous'];
   const kiloFrames: string[] = [], smokeFrames: string[] = [];
   const installFrames: string[] = [];
-  vi.mocked(select).mockResolvedValueOnce('install-pi');
   vi.mocked(childProcess.spawn).mockImplementationOnce(() => {
     const child = new EventEmitter();
     installFrames.push(screen.text().at(-1)!);
@@ -166,7 +169,7 @@ it('shows Pi installation and keeps one table in place through setup', async () 
       .map(adapter => ({ ...adapter, status: 'active' as const })) }, origin: 'remote' as const })),
     approveDataSharing: vi.fn(async options => { options.notice?.('Data sharing on: nous. Off: GRUNT_SETUP_NO_DATA_SHARING=1'); return { approved: ids, skipped: [] }; }),
     installService: vi.fn(async () => {}), checkService: vi.fn(async () => {}),
-    // Grunt answers only once zro is ready, so three signups run under the table.
+    // Grunt answers only once zro is ready, so three signups run under the compact rail list.
     smokeTest: vi.fn<(port: number, signal: AbortSignal) => Promise<void>>().mockImplementationOnce(async () => {
       smokeFrames.push(screen.text().at(-1)!);
       vi.advanceTimersByTime(2100);
@@ -187,50 +190,84 @@ it('shows Pi installation and keeps one table in place through setup', async () 
   });
   const text = screen.text();
   const output = frames.join('');
-  expect(installFrames).toEqual(['… 0s Installing Pi', '… 3s Installing Pi']);
+  // Never prompts with select; installs Pi directly with animated Clack rail spinner.
+  expect(select).not.toHaveBeenCalled();
+  expect(installFrames).toEqual(['│  ◒ Installing Pi signup helper…', '│  ◒ Installing Pi signup helper (3s)…']);
   expect(childProcess.spawn).toHaveBeenCalledWith('npm', ['install', '--global', '@earendil-works/pi-coding-agent'], { stdio: 'ignore' });
-  expect(text).toContain('✓ Installed Pi coding harness');
-  expect(kiloFrames).toEqual(['… 0s Checking anonymous Kilo access', '… 3s Checking anonymous Kilo access']);
-  expect(smokeFrames).toEqual(['… 0s Testing a live reply from Grunt', '… 2s Testing a live reply from Grunt']);
-  expect(output).toContain('✓ Verified model grunt answers live requests');
-  expect(text.some(line => /^… \d+s /.test(line))).toBe(false);
+  expect(text).toContain('│  ✓ Installed Pi signup helper');
+  expect(kiloFrames).toEqual(['│  ◒ Checking free provider (kilo)…', '│  ◒ Checking free provider (kilo) (3s)…']);
+  expect(smokeFrames).toEqual(['│  ◒ Testing live reply from Grunt…', '│  ◒ Testing live reply from Grunt (2s)…']);
+  expect(text.some(line => /^│\s+[◒◐◓◑]/.test(line))).toBe(false);
+  // Real ANSI styling is emitted on TTY.
+  expect(output).toMatch(/\x1b\[\d+m/);
+  // No legacy `name status` header in rail mode, and every rendered line fits within 54 visible columns.
+  expect(text.some(line => /^name\s+status$/.test(line))).toBe(false);
+  for (const line of text) expect([...line].length, line).toBeLessThanOrEqual(54);
   const at = (pattern: RegExp) => text.findIndex(line => pattern.test(line));
-  expect(output).toContain('… 0s Checking Node.js and local service manager');
-  const steps = [/^✓ Checked Node\.js \d+ and local service manager$/, /^✓ coding agent: Pi$/, /^✓ data sharing: on for nous\. Off: GRUNT_SETUP/, /^✓ Started local Grunt daemon on port \d+$/,
-    /^✓ model: grunt \(kilo anonymous\)$/];
+  const steps = [
+    /^┌  grunt setup$/,
+    /^◇  Local setup$/,
+    /^│  ✓ Installed Pi signup helper$/,
+    /^│  ✓ Local service running \(port \d+\)$/
+  ];
   const positions = steps.map(at);
   expect(positions.every(position => position >= 0)).toBe(true);
   expect(positions).toEqual([...positions].sort((a, b) => a - b));
-  for (const pattern of steps) expect(text.filter(line => pattern.test(line))).toHaveLength(1);
-  // One header in scrollback plus screen, after every preliminary step.
-  expect(text.filter(line => /^name\s+status$/.test(line))).toHaveLength(1);
-  const header = at(/^name\s+status$/);
-  expect(header).toBeGreaterThan(Math.max(...positions));
-  // Only providers that actually ran sit under the header (progressive display, no untouched nous row).
-  expect(text.slice(header + 1, header + 4)).toEqual([
-    expect.stringMatching(/^kilo\s+✓ ready · operator$/),
-    expect.stringMatching(/^pollinations\s+✓ ready$/),
-    expect.stringMatching(/^zro\s+✓ ready$/)
+  // Only providers that actually ran sit in the compact rail list (progressive display, no untouched nous row).
+  const kiloRow = at(/^│  kilo\s+✓ ready · operator$/);
+  expect(kiloRow).toBeGreaterThan(positions.at(-1)!);
+  expect(text.slice(kiloRow, kiloRow + 3)).toEqual([
+    expect.stringMatching(/^│  kilo\s+✓ ready · operator$/),
+    expect.stringMatching(/^│  pollinations\s+✓ ready$/),
+    expect.stringMatching(/^│  zro\s+✓ ready$/)
   ]);
-  expect(text.some(line => /^nous\s+/.test(line))).toBe(false);
-  // A terminal prompt printed while the table was paused, above the table.
-  expect(at(/^\[sudo\] password for grunt:$/)).toBeLessThan(header);
+  expect(text.some(line => /^│  nous\s+/.test(line))).toBe(false);
+  // A terminal prompt printed while the table was paused, above the provider list.
+  expect(at(/^\[sudo\] password for grunt:$/)).toBeLessThan(kiloRow);
   expect(at(/^tmux installed$/)).toBe(at(/^\[sudo\] password for grunt:$/) + 1);
-  // Output held during signups prints above the table at a pause, or below it
-  // once the table is final. Each line appears once.
+  // Output held during signups prints once each.
   for (const id of ['pollinations', 'zro']) expect(text.filter(line => line === `grunt setup: ${id}: debug`)).toHaveLength(1);
-  // Setup ends once grunt answers; nous continues in the background.
   expect(text.some(line => /nous: debug/.test(line))).toBe(false);
-  expect(text[header + 4]).toBe('1 more continue in the background');
-  const after = text.slice(header + 5).join('');
-  expect(output).toContain('… 0s Connecting Trusty Squire for background');
-  expect(after).toContain('✓ Connected Trusty Squire for background signups');
-  expect(output).toContain('… 0s Handing remaining providers to background');
-  expect(after).toContain('✓ Handed 1 remaining provider to background service');
-  expect(after).toMatch(/Ready! 3 providers active; 1 more sign up in ?background\./);
-  expect(after).toContain('→ Pi on grunt: pi --provider grunt --model grunt');
-  expect(after).toContain('https://grunt.run/harnesses');
-  expect(after).toContain('Watch background progress: usegrunt status · usegrunt ui');
+  const after = text.slice(kiloRow + 3);
+  expect(after).toContain('│  ✓ Signed in — 1 more provider in background');
+  expect(after).toContain('└  Ready! Use Grunt with any coding tool:');
+  expect(after).toContain('   API:       http://127.0.0.1:8788 (model: grunt)');
+  expect(after).toContain('   Pi:        pi --provider grunt --model grunt');
+  expect(after).toContain('   All tools: grunt.run/harnesses');
+  expect(after).toContain('   Progress:  usegrunt status');
+});
+
+it('measures ANSI-styled rail rows by visible width and respects NO_COLOR', async () => {
+  vi.stubEnv('NO_COLOR', undefined);
+  vi.stubEnv('TERM', 'xterm-256color');
+  const screen = new Screen(54);
+  const frames: string[] = [];
+  const write = screen.write.bind(screen);
+  screen.write = (data: string) => { frames.push(data); return write(data); };
+  const table = new SetupTable(screen, { rail: true });
+  table.set('source', 'kilo', '✓ ready');
+  table.set('source', 'pollinations', 'skipped (browser needs extra verification step here)');
+  table.finish();
+  expect(frames.join('')).toMatch(/\x1b\[\d+m/);
+  for (const frame of frames) {
+    for (const rawLine of frame.replace(/\x1b\[\d*[AJK]|\r/g, '').split('\n')) {
+      const plain = stripVTControlCharacters(rawLine);
+      if (plain.startsWith('│  pollinations: ')) continue;
+      expect([...plain].length, plain).toBeLessThan(54);
+    }
+  }
+  expect(screen.text().join('')).toContain('pollinations: skipped (browser needs extra verification step here)');
+
+  vi.stubEnv('NO_COLOR', '1');
+  const plainScreen = new Screen(54);
+  const plainFrames: string[] = [];
+  const plainWrite = plainScreen.write.bind(plainScreen);
+  plainScreen.write = (data: string) => { plainFrames.push(data); return plainWrite(data); };
+  const plainTable = new SetupTable(plainScreen, { rail: true });
+  plainTable.set('source', 'kilo', '✓ ready');
+  plainTable.finish();
+  expect(plainFrames.join('')).not.toMatch(/\x1b\[[0-9;]*m/);
+  expect(plainScreen.text()).toEqual(['│  kilo ✓ ready']);
 });
 
 it('holds a line written between two redraws instead of leaving a second header', () => {

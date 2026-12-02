@@ -1,3 +1,5 @@
+import * as childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, chmod, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +9,10 @@ import { chooseSetupHarness, connectSquire, wizard } from './wizard.js';
 import { bundledRegistry } from '../registry.js';
 import type { setupFallbacks } from './fallback-setup.js';
 
+vi.mock('node:child_process', async original => {
+  const actual = await original<typeof childProcess>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
 vi.mock('@clack/prompts', () => ({
   select: vi.fn(async () => 'jev'),
   multiselect: vi.fn(async () => []), confirm: vi.fn(async () => false), isCancel: (value: unknown) => typeof value === 'symbol',
@@ -31,30 +37,37 @@ const actions = (ids = ['kilo', 'perch']) => ({
   setupFallbacks: vi.fn(async (_options: Parameters<typeof setupFallbacks>[0]) => ({ unavailable: [] as string[] }))
 });
 
-it.each([true, false])('explains the setup choices (Pi installed: %s)', async piInstalled => {
+it.each([true, false])('uses Pi directly without prompting and installs Pi automatically when missing (Pi installed: %s)', async piInstalled => {
   for (const binary of piInstalled ? ['pi', 'opencode'] : ['opencode']) {
     await writeFile(join(directory, binary), '', { mode: 0o755 });
   }
   vi.stubEnv('PATH', directory);
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', undefined);
   vi.mocked(select).mockClear();
+  vi.mocked(childProcess.spawn).mockClear();
+  if (!piInstalled) {
+    vi.mocked(childProcess.spawn).mockImplementationOnce(() => {
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit('exit', 0));
+      return child as ReturnType<typeof childProcess.spawn>;
+    });
+  }
   const stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
   Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+  let selected;
   try {
-    await chooseSetupHarness();
+    selected = await chooseSetupHarness();
   } finally {
     if (stdinTTY) Object.defineProperty(process.stdin, 'isTTY', stdinTTY);
     else Reflect.deleteProperty(process.stdin, 'isTTY');
   }
-  expect(select).toHaveBeenCalledExactlyOnceWith({
-    message: 'Which coding agent should use Grunt?',
-    options: [
-      ...(piInstalled ? [{ value: 'pi', label: 'Pi', hint: 'Helps with signups and uses Grunt for coding' }] : []),
-      { value: 'opencode', label: 'OpenCode', hint: 'Helps with signups and uses Grunt for coding' },
-      ...(!piInstalled ? [{ value: 'install-pi', label: 'Install Pi', hint: 'Installs Pi for signups and coding with Grunt' }] : []),
-      { value: 'jev', label: 'No coding agent yet', hint: 'Browser helper handles signups. Add an agent later.' }
-    ]
-  });
+  expect(select).not.toHaveBeenCalled();
+  expect(selected?.id).toBe('pi');
+  if (piInstalled) {
+    expect(childProcess.spawn).not.toHaveBeenCalled();
+  } else {
+    expect(childProcess.spawn).toHaveBeenCalledWith('npm', ['install', '--global', '@earendil-works/pi-coding-agent'], { stdio: 'ignore' });
+  }
 });
 
 it('serves and connects coding tools after the first verified provider while another signup is still waiting', async () => {
@@ -356,34 +369,21 @@ it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving s
   expect(stub.smokeTest).toHaveBeenCalledExactlyOnceWith(8788, expect.any(AbortSignal));
   expect(stub.setupFallbacks).not.toHaveBeenCalled();
   expect(signupHarness).not.toHaveBeenCalled();
-  const nodeMajor = process.versions.node.split('.')[0] ?? process.versions.node;
   expect(log.mock.calls.map(call => call[0])).toEqual([
-    '… Checking Node.js and local service manager',
-    `✓ Checked Node.js ${nodeMajor} and local service manager`,
-    available ? '✓ coding agent: Pi' : '… No coding agent yet',
-    '… Loading provider registry',
-    '… Checking provider data sharing settings',
-    '✓ data sharing: on, no new sources',
-    '… Installing and starting local Grunt daemon',
-    '… Starting local Grunt daemon on port 8788',
-    '✓ Started local Grunt daemon on port 8788',
-    '… Checking anonymous Kilo access',
-    '… Testing a live reply from Grunt',
-    '✓ Verified model grunt answers live requests',
-    ...(available ? ['… Configuring Pi to use grunt', '✓ Configured Pi to use grunt'] : []),
-    '… Connecting Trusty Squire for background signups',
-    '✓ Connected Trusty Squire for background signups',
-    '… Handing remaining providers to background service',
-    '✓ Handed 1 remaining provider to background service',
-    'Ready! 1 provider active; 1 more sign up in background.',
-    ...(available
-      ? [
-          'Start using Grunt now on your favorite harness:',
-          '→ Pi on grunt: pi --provider grunt --model grunt',
-          'Other harnesses (Claude Code, Codex, OpenCode): https://grunt.run/harnesses'
-        ]
-      : ['Start using Grunt now on your favorite harness: https://grunt.run/harnesses']),
-    'Watch background progress: usegrunt status · usegrunt ui'
+    '┌  grunt setup',
+    '│',
+    '◇  Local setup',
+    available ? '│  ✓ Signup helper ready (Pi)' : '│  · Signup helper skipped (using browser)',
+    '│  ✓ Local service running (port 8788)',
+    '│  ✓ First free provider ready (kilo)',
+    '│  · Data sharing on (no prompts/keys)',
+    '│  ✓ Signed in — 1 more provider in background',
+    '│',
+    '└  Ready! Use Grunt with any coding tool:',
+    '   API:       http://127.0.0.1:8788 (model: grunt)',
+    ...(available ? ['   Pi:        pi --provider grunt --model grunt'] : []),
+    '   All tools: grunt.run/harnesses',
+    '   Progress:  usegrunt status'
   ]);
 });
 
@@ -393,9 +393,9 @@ it('prints no launch line for a harness whose connection failed', async () => {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], connectHarness: vi.fn(async () => { throw new Error('check failed'); }) });
   const lines = log.mock.calls.map(call => String(call[0]));
-  expect(lines.some(line => line.startsWith('→ '))).toBe(false);
-  expect(lines).toContain('Ready! 1 provider active; 1 more sign up in background.');
-  expect(lines).toContain('Start using Grunt now on your favorite harness: https://grunt.run/harnesses');
+  expect(lines.some(line => line.trimStart().startsWith('Pi:'))).toBe(false);
+  expect(lines).toContain('└  Ready! Use Grunt with any coding tool:');
+  expect(lines).toContain('   All tools: grunt.run/harnesses');
 });
 
 it('keeps a ready route when Squire bootstrap fails before the background handoff', async () => {
@@ -405,8 +405,9 @@ it('keeps a ready route when Squire bootstrap fails before the background handof
   await expect(wizard(undefined, { ...stub, chooseHarness: async () => undefined })).resolves.toBeUndefined();
   expect(stub.connectSquire).toHaveBeenCalledOnce();
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
-  expect(log.mock.calls.map(call => call[0])).toContain('✗ Trusty Squire sign-in failed: the browser service could not be reached');
-  expect(log.mock.calls.map(call => call[0])).toContain('Ready! 1 provider active; 1 more sign up in background.');
+  expect(log.mock.calls.map(call => call[0])).toContain('│  ✗ Trusty Squire sign-in failed');
+  expect(log.mock.calls.map(call => call[0])).toContain('│    the browser service could not be reached');
+  expect(log.mock.calls.map(call => call[0])).toContain('└  Ready! Use Grunt with any coding tool:');
 });
 
 it('starts the missing broker and opens Google sign-in from the wizard', async () => {
@@ -473,8 +474,12 @@ export function ensureSignupSession(options) {
         env: { ...process.env, TRUSTY_SQUIRE_PROFILE_DIR: profile, TRUSTY_SQUIRE_BROKER_SOCKET: socket } } }) });
   expect(await readFile(join(dist, 'broker-started'), 'utf8')).toBe(profile);
   const output = write.mock.calls.map(([value]) => String(value)).join('');
-  expect(output).toMatch(/Starting Trusty Squire browser service[\s\S]*Trusty Squire sign-in code: DEMO-2345/);
-  expect(log.mock.calls.map(call => call[0])).toContain('✓ Connected Trusty Squire for background signups');
+  expect(output).toContain('Starting Trusty Squire browser service');
+  expect(output).toContain('Trusty Squire (trustysquire.ai)');
+  expect(output).toContain('\n\nhttps://example.invalid/browser\n\n');
+  expect(output).not.toContain('Trusty Squire sign-in code');
+  expect(output).not.toContain('DEMO-2345');
+  expect(log.mock.calls.map(call => call[0])).toContain('│  ✓ Signed in — 1 more provider in background');
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
 });
 
@@ -498,9 +503,9 @@ it('says why the anonymous Kilo model cannot drive signups', async () => {
   await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
     signupHarness: vi.fn(() => async () => {}), probeOperator, createSquire: () => new BrowserSquire() });
   const lines = log.mock.calls.map(call => String(call[0]));
-  expect(lines).toContain('… smoke test: quota exhausted; continuing setup');
-  expect(lines).toContain('… operator: kilo cannot drive signups (tool-call probe was answered by opencode)');
-  expect(lines).not.toContain('✓ model: grunt (kilo anonymous)');
+  expect(lines).toContain('│  · Smoke test failed (quota exhausted); retrying');
+  expect(lines.map(line => line.replace(/^│\s+·?\s*/, '')).join(' ')).toContain('Operator kilo skipped (tool-call probe was answered by opencode)');
+  expect(lines).not.toContain('│  ✓ Signup model: grunt (kilo anonymous)');
   expect(stub.smokeTest).toHaveBeenCalledTimes(2);
 });
 
@@ -521,7 +526,7 @@ it('drives every later signup with a working anonymous Kilo model', async () => 
   await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
     signupHarness: vi.fn(() => async () => {}), probeOperator, createSquire: () => squire });
   const lines = log.mock.calls.map(call => String(call[0]));
-  expect(lines).toContain('✓ model: grunt (kilo anonymous)');
+  expect(lines).toContain('│  ✓ Signup model: grunt (kilo anonymous)');
   expect(stub.setupFallbacks.mock.calls.map(call => call[0].adapters)).toEqual([['zro']]);
   expect(lines.filter(line => /bootstrap: .* via Squire/.test(line))).toEqual([]);
   expect(probeOperator).toHaveBeenCalledExactlyOnceWith(expect.any(Number), 'kilo', expect.any(AbortSignal));
@@ -611,9 +616,8 @@ it('shows providers progressively as they start without dumping untouched waitin
     expect(own[0]).toBe(`${id}: connecting`);
   }
   expect(history.filter(line => line.startsWith('zro: '))).toEqual([]);
-  expect(log.mock.calls.map(call => String(call[0]))).toContain(
-    'Ready! 1 provider active; 1 more sign up in background.'
-  );
+  expect(log.mock.calls.map(call => String(call[0]))).toContain('│  ✓ Signed in — 1 more provider in background');
+  expect(log.mock.calls.map(call => String(call[0]))).toContain('└  Ready! Use Grunt with any coding tool:');
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
 });
 
@@ -812,7 +816,7 @@ it.each([true, false])('walks every free harness model before Squire drives alon
   expect(listFreeModels).toHaveBeenCalledExactlyOnceWith({ openCode: true, pi: true }, undefined, expect.any(AbortSignal));
   expect((await readFile(probes, 'utf8')).trim().split('\n')).toEqual(['opencode opencode/big-pickle', 'opencode opencode/glm-free', 'pi vendor/model:free']);
   expect(driven).toEqual(piAnswers ? ['pi:openrouter/vendor/model:free'] : []);
-  expect(lines).toContain(piAnswers ? '✓ model: openrouter/vendor/model:free (free)' : '… operator: no working anonymous model; using Squire');
+  expect(lines).toContain(piAnswers ? '│  ✓ Signup model: openrouter/vendor/model:free (free)' : '│  · No anonymous driver; using Trusty Squire');
 });
 
 it('checks anonymous OpenCode before any signup, so its row shows the state its free-model check found', async () => {
@@ -847,9 +851,8 @@ it('checks anonymous OpenCode before any signup, so its row shows the state its 
   expect(stub.setupFallbacks.mock.calls.map(call => call[0].adapters)).toEqual([['opencode']]);
   expect(Object.fromEntries(rows)).toEqual({ kilo: 'waiting', opencode: '✓ ready' });
   expect(background).toHaveBeenCalledExactlyOnceWith(['kilo', 'beatapi']);
-  expect(log.mock.calls.map(call => String(call[0]))).toContain(
-    'Ready! 1 provider active; 2 more sign up in background.'
-  );
+  expect(log.mock.calls.map(call => String(call[0]))).toContain('│  ✓ Signed in — 2 more providers in background');
+  expect(log.mock.calls.map(call => String(call[0]))).toContain('└  Ready! Use Grunt with any coding tool:');
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
   expect(order).toEqual(['opencode', 'squire', 'background']);
 });
