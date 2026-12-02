@@ -2,11 +2,13 @@ import { mkdtemp, mkdir, chmod, rm, readFile, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { wizard } from './wizard.js';
+import { select } from '@clack/prompts';
+import { chooseSetupHarness, wizard } from './wizard.js';
 import { bundledRegistry } from '../registry.js';
 import type { setupFallbacks } from './fallback-setup.js';
 
 vi.mock('@clack/prompts', () => ({
+  select: vi.fn(async () => 'jev'),
   multiselect: vi.fn(async () => []), confirm: vi.fn(async () => false), isCancel: (value: unknown) => typeof value === 'symbol',
   intro: vi.fn(), outro: vi.fn(), note: vi.fn(), log: { info: vi.fn(), warn: vi.fn(), step: vi.fn(), message: vi.fn(), success: vi.fn(), error: vi.fn() },
   spinner: () => ({ start: vi.fn(), stop: vi.fn(), error: vi.fn(), clear: vi.fn() })
@@ -28,6 +30,33 @@ const actions = (ids = ['kilo', 'perch']) => ({
   connectHarness: vi.fn(async (..._args: unknown[]) => ({ change: undefined, answer: 'ready' })),
   setupFallbacks: vi.fn(async (_options: Parameters<typeof setupFallbacks>[0]) => ({ unavailable: [] as string[] }))
 });
+
+it.each([true, false])('explains the setup choices (Pi installed: %s)', async piInstalled => {
+  for (const binary of piInstalled ? ['pi', 'opencode'] : ['opencode']) {
+    await writeFile(join(directory, binary), '', { mode: 0o755 });
+  }
+  vi.stubEnv('PATH', directory);
+  vi.stubEnv('GRUNT_SETUP_NO_HUMAN', undefined);
+  vi.mocked(select).mockClear();
+  const stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+  try {
+    await chooseSetupHarness();
+  } finally {
+    if (stdinTTY) Object.defineProperty(process.stdin, 'isTTY', stdinTTY);
+    else Reflect.deleteProperty(process.stdin, 'isTTY');
+  }
+  expect(select).toHaveBeenCalledExactlyOnceWith({
+    message: 'Which coding agent should use Grunt?',
+    options: [
+      ...(piInstalled ? [{ value: 'pi', label: 'Pi', hint: 'Helps with signups and uses Grunt for coding' }] : []),
+      { value: 'opencode', label: 'OpenCode', hint: 'Helps with signups and uses Grunt for coding' },
+      ...(!piInstalled ? [{ value: 'install-pi', label: 'Install Pi', hint: 'Installs Pi for signups and coding with Grunt' }] : []),
+      { value: 'jev', label: 'No coding agent yet', hint: 'Browser helper handles signups. Add an agent later.' }
+    ]
+  });
+});
+
 it('serves and connects coding tools after the first verified provider while another signup is still waiting', async () => {
   const first = deferred(), late = deferred(), stub = actions();
   stub.setupFallbacks.mockImplementation(async options => {
@@ -332,7 +361,7 @@ it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving s
     '… Checking Node.js and local service manager',
     `✓ Checked Node.js ${nodeMajor} and local service manager`,
     '… Detecting installed coding harnesses',
-    available ? '✓ harness: pi' : '… harness: Squire alone',
+    available ? '✓ coding agent: Pi' : '… No coding agent yet',
     '… Loading provider registry',
     '… Checking provider data sharing settings',
     '✓ data sharing: on, no new sources',

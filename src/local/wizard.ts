@@ -529,16 +529,17 @@ export async function loadRegistry(options: { url?: string; fetcher?: typeof fet
     return { registry: registry.current, origin: (offline ? cached ? 'cache' : 'bundled' : 'remote') as RegistryOrigin };
   } finally { await registry.close(); }
 }
+const NO_CODING_AGENT_LABEL = 'No coding agent yet';
 export async function chooseSetupHarness(): Promise<Harness | undefined> {
   const installed = await detectHarnesses();
   if (!process.stdin.isTTY || gruntEnv('SETUP_NO_HUMAN') === '1') return installed[0];
   const missingPi = !installed.some(tool => tool.id === 'pi');
   const selected = await withTerminal(() => select({
-    message: 'Choose a coding harness for setup',
+    message: 'Which coding agent should use Grunt?',
     options: [
-      ...installed.map(tool => ({ value: tool.id as string, label: tool.name })),
-      ...(missingPi ? [{ value: 'install-pi', label: 'Install Pi' }] : []),
-      { value: 'jev', label: 'Use Squire alone' }
+      ...installed.map(tool => ({ value: tool.id as string, label: tool.name, hint: 'Helps with signups and uses Grunt for coding' })),
+      ...(missingPi ? [{ value: 'install-pi', label: 'Install Pi', hint: 'Installs Pi for signups and coding with Grunt' }] : []),
+      { value: 'jev', label: NO_CODING_AGENT_LABEL, hint: 'Browser helper handles signups. Add an agent later.' }
     ]
   }));
   if (isCancel(selected)) throw new Error('Setup cancelled');
@@ -667,7 +668,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     const harness = revised ? await actions.chooseHarness?.() : undefined;
     // Keys pressed from here on are ignored rather than echoed into the output.
     table.captureKeys();
-    if (revised) console.log(harness ? `✓ harness: ${harness.id}` : '… harness: Squire alone');
+    if (revised) console.log(harness ? `✓ coding agent: ${harness.name}` : `… ${NO_CODING_AGENT_LABEL}`);
     if (!loadedRegistry && actions.loadRegistry) table.step('… Loading provider registry');
     const registry = loadedRegistry ?? (actions.loadRegistry ? (await actions.loadRegistry()).registry : readEffectiveRegistry(installedConfigRoot()));
     if (add) {
