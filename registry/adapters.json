@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-02T16:01:02.000Z",
+  "published": "2026-12-02T16:03:13.000Z",
   "adapters": [
     {
       "id": "opencode",
@@ -584,10 +584,10 @@
     {
       "id": "opper",
       "signup": "https://platform.opper.ai/auth/new-user",
-      "hints": "Verified signup, no card. Open https://platform.opper.ai/auth/new-user (Auth0 page; Google and GitHub buttons exist, use the email field). Enter the email, click Continue; a 6-digit code arrives by email under Verify Your Identity; enter it and click Continue. Then set a password (Create a password to sign up) and click Continue; you land on the dashboard with a What's your organization called dialog, click Close for now. Open Settings > API Keys > Inference keys, click Create API key > Inference key, type the name grunt in the Name field (leave Project default, Type Personal, Expiration Never), click Create key. The key is shown once; click Copy key so it is stored, then I've saved it, and finish. No card is asked for any of this. Use the OpenAI-compatible base URL https://api.opper.ai/v3/compat. Without a card only the routes the models list marks free work, and a request to any premium route, even one priced at zero, returns HTTP 402 plan_required asking you to add a card (pay-as-you-go). Never open Billing & Credits, Activate, Add credits or Top up.",
+      "hints": "Verified signup, no card. Open https://platform.opper.ai/auth/new-user (Auth0 page; Google and GitHub buttons exist, use the email field). Enter the email, click Continue; a 6-digit code arrives by email under Verify Your Identity; enter it and click Continue. Then set a password (Create a password to sign up) and click Continue; you land on the dashboard with a What's your organization called dialog, click Close for now. Open Settings > API Keys > Inference keys, click Create API key > Inference key, type the name grunt in the Name field (leave Project default, Type Personal, Expiration Never), click Create key. The key is shown once; click Copy key so it is stored, then I've saved it, and finish. No card is asked for any of this. Use the OpenAI-compatible base URL https://api.opper.ai/v3/compat. Verified with a new account at a $0 balance and no card: the launch-week free route answers HTTP 200 on /chat/completions, while several other zero-priced routes return HTTP 402 plan_required asking you to add a card (pay-as-you-go), so do not assume every zero-priced route works. Never open Billing & Credits, Activate, Add credits or Top up.",
       "name": "Opper",
       "docs": "https://docs.opper.ai",
-      "notes": "Verified Dec 2: signup is email code plus password, no captcha, no card; API key issued with no card. Balance is $0 and service shows paused, but free routes still answer: 10 requests/min each, 50/day total. Premium routes, including the launch-week zero-priced ones, return 402 and need a card. Free routes: 1 of 8 zero-priced tested worked."
+      "notes": "Verified Dec 2 with a new account and no card: email code plus password signup, no captcha; API key issued with no card. Balance $0 and the console says service paused, yet the launch-week free route returned HTTP 200 (so no card needed for it). The 4 other zero-priced routes tested returned 402 plan_required. Billing page: free models 10 requests/min each, 50/day total."
     },
     {
       "id": "axforge",
