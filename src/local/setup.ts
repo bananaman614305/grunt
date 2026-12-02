@@ -163,7 +163,7 @@ async function probeGrant(source: Source, location: string, caller?: AbortSignal
   }
 }
 
-export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean } ) {
+export async function setupProviders(squire: SetupSquire, router: { addGrant(platform: string, grant: { base_url: string; token: string }, context?: { exported?: boolean }): Promise<void>; addVerifiedGrant?(platform: string, grant: { base_url: string; token: string }, context?: GrantContext): Promise<void>; hasKey?(platform: string): Promise<boolean> }, options: { providers: Provider[]; notify: (line: string) => void; signal?: AbortSignal | undefined; directory?: string; background?: boolean; exportToVault?: boolean; stageExport?: boolean; onAccessReused?: (id: string) => void } ) {
   const pending: string[] = [];
   const dropped: string[] = [];
   const drop = (provider: string, reason?: string, diagnostic?: SquireDiagnostic) => {
@@ -187,7 +187,12 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
     };
     await assertProviderNotRefused(options.directory ?? configRoot(), provider);
     try {
-      if (await router.hasKey?.(provider)) { options.signal?.throwIfAborted(); options.notify(`${provider}: connected`); continue; }
+      if (await router.hasKey?.(provider)) {
+        options.signal?.throwIfAborted();
+        options.onAccessReused?.(provider);
+        options.notify(`${provider}: connected`);
+        continue;
+      }
     } catch (error) { await stopIfRefused(error); rememberFailure(error); }
     let triedLocalVault = false;
     if (isVaultProvider(provider)) {
@@ -291,6 +296,7 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
 
 async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSquire, options: {
   directory: string; notify(line: string): void; signal: AbortSignal | undefined; background?: boolean; exportToVault?: boolean;
+  onAccessReused?: (id: string) => void;
 }) {
   const { id } = adapter;
   const { directory, signal } = options;
@@ -1490,7 +1496,7 @@ export async function bootstrapKilo(squire: SetupSquire, directory: string, noti
   if (result.dropped.length) throw new SetupFailure('no verified Kilo credential');
 }
 
-export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; dataSharingApproved?: readonly string[]; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean } = {}) {
+export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; dataSharingApproved?: readonly string[]; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; onAccessReused?: (id: string) => void } = {}) {
   const retired = providers.find(provider => disabledAdapters.has(provider));
   if (retired) throw new Error(`${retired} routing is disabled. Run: usegrunt status`);
   const location = options.directory ?? configRoot();
@@ -1525,9 +1531,13 @@ export async function setup(notify = console.log, providers: string[] = [], opti
   const squire = options.squire ?? owned!;
   const ensureConnected = async () => { if (options.connect) await options.connect(); else await owned?.connect(); };
   const signalOpt = options.signal ? { signal: options.signal } : {};
+  const reuseOpt = options.onAccessReused ? { onAccessReused: options.onAccessReused } : {};
+  const recordReuse = (id: string, result: unknown) => {
+    if (result === 'reused') options.onAccessReused?.(id);
+  };
   const consume = async (id: string, task: () => Promise<unknown>) => {
     if (!providers.includes(id)) return;
-    await task();
+    recordReuse(id, await task());
     providers = providers.filter(provider => provider !== id);
   };
   try {
@@ -1535,7 +1545,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       const declarative = currentRegistry.adapters.find(adapter => adapter.id === provider) ?? bundledDeclarativeEntry(provider);
       if (provider === 'gemini' && declarative?.signup) {
         const signupUrl = declarative.signup;
-        await setupGemini(signupUrl, {
+        const result = await setupGemini(signupUrl, {
           directory: location, notify,
           signup: async goal => {
             const capture = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'captureGeminiKey'>>).captureGeminiKey;
@@ -1546,29 +1556,30 @@ export async function setup(notify = console.log, providers: string[] = [], opti
           ...(options.background !== undefined ? { background: options.background } : {}),
           ...signalOpt
         });
+        recordReuse(provider, result);
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAdapter(declarative) && declarative.declarative.anonymousGateway === 'kilo') {
         await verifyKiloAccess({ pinned: declarative, ...signalOpt });
         notify(`${declarative.declarative.name ?? provider}: exact free access verified; no account or API key required`);
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAdapter(declarative) && declarative.declarative.compatibleApi?.accountPath) {
-        await setupAccountPath(declarative, { directory: location, notify, ...signalOpt });
+        recordReuse(provider, await setupAccountPath(declarative, { directory: location, notify, ...signalOpt }));
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAdapter(declarative) && !declarative.declarative.compatibleApi) {
-        await setupDeclarativeApi(declarative, {
+        recordReuse(provider, await setupDeclarativeApi(declarative, {
           directory: location, squire, notify, background: options.background ?? false,
           connect: ensureConnected, ...signalOpt
-        });
+        }));
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAppAdapter(declarative)) {
-        await setupDeclarativeApp(declarative, {
+        recordReuse(provider, await setupDeclarativeApp(declarative, {
           directory: location,
           squire: squire as SetupSquire & Partial<Pick<BrowserSquire, 'signup' | 'cancelSignup'>>,
           notify,
           background: options.background ?? false,
           ...(options.force ? { force: true } : {}),
           connect: ensureConnected, ...signalOpt
-        });
+        }));
         providers = providers.filter(id => id !== provider);
       }
     }
@@ -1620,7 +1631,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     for (const provider of ['pollinations', 'beatapi', 'perch'] as const) {
       await consume(provider, async () => {
         if (typeof browser.signup !== 'function') throw new Error(`${provider} signup requires a browser-capable Squire client. Run: ${SQUIRE_CONNECT_COMMAND}`);
-        await hybridSetups[provider]({
+        return hybridSetups[provider]({
           directory: location, squire: browser, dataSharingApproved: approved, notify, ...signalOpt,
           ...(provider !== 'perch' && options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
           ...(provider === 'beatapi' && options.upgradeBeatAPI ? { upgradeExisting: true } : {})
@@ -1634,7 +1645,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     for (const [provider, label, runSetup] of nativeBrowserSetups) {
       await consume(provider, async () => {
         if (typeof browser.signup !== 'function') throw new Error(`${label} native signup requires a browser-capable Squire client. Run: ${SQUIRE_CONNECT_COMMAND}`);
-        await runSetup({ directory: location, squire: browser, notify, ...signalOpt });
+        return runSetup({ directory: location, squire: browser, notify, ...signalOpt });
       });
     }
     const compatible = providers.map(id => currentRegistry.adapters.find(entry => entry.id === id) ?? bundledDeclarativeEntry(id))
@@ -1643,7 +1654,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       declarative.compatibleApi?.billingChecks ? 0 : declarative.compatibleApi?.receipt ? 1 : 2;
     for (const entry of compatible.sort((a, b) => setupOrder(a) - setupOrder(b))) {
       await consume(entry.id, () => setupCompatibleApi(entry, squire, {
-        directory: location, notify, signal: options.signal,
+        directory: location, notify, signal: options.signal, ...reuseOpt,
         ...(options.background !== undefined ? { background: options.background } : {}),
         ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {})
       }));
@@ -1664,7 +1675,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
             }
           }
         }, {
-          providers: ['nvidia'], notify, directory: location, ...signalOpt,
+          providers: ['nvidia'], notify, directory: location, ...signalOpt, ...reuseOpt,
           ...(options.background !== undefined ? { background: options.background } : {}),
           ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {})
         });

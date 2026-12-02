@@ -9,6 +9,7 @@ import { RefusalSource, clearProviderRefusal, readProviderRefusal } from './prov
 import { Sources } from './source.js';
 import { bundledRegistry } from '../registry.js';
 import { recordDataSharingConsent } from './data-sharing.js';
+import { setupFallbacks } from './fallback-setup.js';
 import { planSteps } from './fixtures/key-only-goal.js';
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-beatapi-setup-test-')); await recordDataSharingConsent(directory, ['beatapi']); });
@@ -87,8 +88,20 @@ function noProvisioning(f: ReturnType<typeof fixture>) {
   expect(f.squire.credentials.grant).not.toHaveBeenCalled(); expect(f.squire.approveDataSharing).not.toHaveBeenCalled();
 }
 it.each([false, true])('reuses a healthy saved grant with no browser or vault operations (background=%s)', async background => {
-  const original = await savedReceipt(), f = fixture(); await setupBeatAPI({ directory, ...f, background });
+  const original = await savedReceipt(), f = fixture();
+  await expect(setupBeatAPI({ directory, ...f, background })).resolves.toBe('reused');
   noProvisioning(f); expect(f.fetcher).toHaveBeenCalledTimes(1); expect(await readFile(beatapiGrantPath(directory), 'utf8')).toBe(original);
+});
+it('relays reuse of the installed BeatAPI grant through fallback setup', async () => {
+  await savedReceipt();
+  const f = fixture(), onAccessReused = vi.fn();
+  vi.stubGlobal('fetch', f.fetcher);
+  try {
+    await expect(setupFallbacks({ directory, squire: f.squire, adapters: ['beatapi'], background: true, acquire: true,
+      connect: async () => {}, run: vi.fn(), notify: vi.fn(), onAccessReused })).resolves.toEqual({ unavailable: [] });
+    expect(onAccessReused).toHaveBeenCalledExactlyOnceWith('beatapi');
+    expect(f.squire.signup).not.toHaveBeenCalled();
+  } finally { vi.unstubAllGlobals(); }
 });
 it('migrates explicit legacy setup without browser or vault operations after an exact key model check', async () => {
   await savedReceipt();

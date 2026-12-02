@@ -274,6 +274,13 @@ export class Perch implements Source {
   constructor(private options: { directory?: string; timeout?: number; processes?: PerchProcesses } = {}) {}
   private get directory() { return this.options.directory ?? directoryDefault(); }
   private get processes() { return this.options.processes ?? defaultProcesses; }
+  async hasConfiguredAccess() {
+    try {
+      await assertPerchPrivateAuth(this.directory);
+      await readPerchFreePlanReceipt(this.directory);
+      return true;
+    } catch { return false; }
+  }
   private async track<T>(task: Promise<T>) { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
   private async ready(signal: AbortSignal) {
     signal.throwIfAborted();

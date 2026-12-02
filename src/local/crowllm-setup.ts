@@ -21,7 +21,7 @@ export async function setupCrowLLM({ directory, squire, notify, connect, signal,
   signal?.throwIfAborted();
   if (await new CrowLLM({ directory }).available()) {
     notify('CrowLLM: verified zero-price GLM route reused');
-    return;
+    return 'reused' as const;
   }
   await connect?.();
   signal?.throwIfAborted();

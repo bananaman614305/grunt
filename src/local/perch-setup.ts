@@ -174,7 +174,7 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
 }
 
 /** Foreground verifies normal Starter activation; background only reuses verified native state. */
-export async function setupPerch(options: PerchSetupOptions): Promise<void> {
+export async function setupPerch(options: PerchSetupOptions): Promise<'reused' | void> {
   const approved = [...new Set([...(options.dataSharingApproved ?? []), ...await readDataSharingConsent(options.directory, DATA_SHARING_POLICIES.map(policy => policy.provider))])];
   if (!approved.includes('perch')) throw new Error('Perch data sharing requires the grouped setup approval. Run: usegrunt add perch');
   const deadline = new AbortController(), signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
@@ -207,7 +207,7 @@ export async function setupPerch(options: PerchSetupOptions): Promise<void> {
       } catch { if (signal.aborted || options.background) throw setupFailure(); }
       if (memory) {
         if (!sameEmail(identity.email, email(memory.email))) throw setupFailure();
-        completed = true; options.notify?.('Perch: existing Starter native login and memory-off settings verified'); return;
+        completed = true; options.notify?.('Perch: existing Starter native login and memory-off settings verified'); return 'reused';
       }
     }
     if (saved && identity && !sameEmail(saved.email, identity.email)) throw setupFailure();

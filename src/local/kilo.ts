@@ -207,6 +207,9 @@ export class Kilo implements Source {
     try { return validateProviderGrant(await readPrivateProviderGrant('kilo', this.options.directory ?? providerGrantDirectory())); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new SourceError('refused', 'Kilo vault grant is invalid'); }
   }
+  hasConfiguredAccess() {
+    return this.options.pinned || this.options.anonymous?.() ? Promise.resolve(false) : this.grant().then(Boolean, () => false);
+  }
   private async track<T>(task: Promise<T>) { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
   async available() {
     return this.track((async () => { try {

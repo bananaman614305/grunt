@@ -227,6 +227,13 @@ export class Sources {
     }
     return true;
   }
+  async signupCandidate(source: Source) {
+    if (!this.needsSignup(source.id)) return false;
+    try {
+      if (await source.hasConfiguredAccess?.()) return false;
+      return !await this.available(source) && this.needsSignup(source.id);
+    } catch { return false; }
+  }
   poolState() { return this.status(false).poolState ?? 'idle'; }
   dispatchEligible(id: string, request?: ModelRequest) {
     const router = this.registeredRouter;
@@ -285,9 +292,11 @@ export class Sources {
       }
     });
     const maintenance = this.maintenance?.();
+    const privateRequest: ModelRequest = { model: 'grunt', cwd: '', messages: [], tools: [], stream: false };
     for (const row of snapshot.sources) {
       const source = this.sources.find(candidate => candidate.id === row.id);
       if (source) row.supportsFunctionTools = toolCapable(source);
+      if (source?.acceptsRequest) row.acceptsPrivateContext = source.acceptsRequest(privateRequest);
       const policy = providerQuotaPolicy(row.id);
       if (policy) row.quotaPolicy = policy;
       const refillAt = scheduledQuotaRefill(row.id, snapshot.updatedAt);

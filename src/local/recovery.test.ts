@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
+import { setupFallbacks } from './fallback-setup.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
 import { LOW_OPEN_ROUTES, MAX_OPEN_ROUTES, RESERVE_GREAT_ROUTES, SourceRecovery, countsTowardRecovery, isQuotaLow } from './recovery.js';
 import { OpenCode } from './opencode.js';
@@ -483,17 +484,21 @@ it('owns the setup lease during discovery and every signup, then releases it', a
 });
 
 
-it.each(['reused', 'unavailable', 'pre-signup error'])('does not count a %s setup result as a signup', async outcome => {
-  const dir = await directory(), signedUp = vi.fn();
-  const setup = vi.fn(async () => {
+it.each(['reused', 'unavailable', 'pre-signup error'])('does not count a %s setup result as a signup or an opening', async outcome => {
+  const dir = await directory(), signedUp = vi.fn(), notify = vi.fn();
+  const setup = vi.fn(async ({ onAccessReused }: { onAccessReused?: (id: string) => void }) => {
     if (outcome === 'pre-signup error') throw new Error('vault unavailable');
-    return { unavailable: outcome === 'unavailable' ? ['goedel'] : [] };
+    if (outcome === 'reused') onAccessReused?.('zro');
+    return { unavailable: outcome === 'unavailable' ? ['zro'] : [] };
   });
-  const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['goedel'], open: async () => 0, notify: () => {}, setup, signedUp });
+  const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro'], open: async () => 0, notify, setup, signedUp });
   try {
-    recovery.trigger();
-    await vi.waitFor(() => expect(setup).toHaveBeenCalledTimes(1));
-    await recovery.close();
+    recovery.exhausted();
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledWith('grunt routes: no unopened providers left'));
+    await finished(dir);
+    expect(setup).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls.filter(([line]) => line === 'grunt routes: no unopened providers left')).toHaveLength(1);
+    expect(notify).not.toHaveBeenCalledWith('grunt routes: zro opened');
     expect(signedUp).not.toHaveBeenCalled();
   } finally { await recovery.close(); }
 });
@@ -501,14 +506,20 @@ it.each(['reused', 'unavailable', 'pre-signup error'])('does not count a %s setu
 describe('confirmed exhaustion and demand checks', () => {
   const adapters = (setup: ReturnType<typeof vi.fn>) => setup.mock.calls.map(call => (call as unknown as [{ adapters: string[] }])[0].adapters[0]);
 
-  it('bypasses stale open count on confirmed exhaustion and stops once a new route opens', async () => {
+  it('bypasses stale open count on exhaustion, reuses the native OpenCode login, and continues to a new route', async () => {
     const dir = await directory();
-    const setup = vi.fn(async () => ({ unavailable: [] }));
+    await recordDataSharingConsent(dir, ['opencode']);
+    vi.stubEnv('OPENCODE_CONFIG', undefined);
+    const verify = vi.fn(async () => {}), run = vi.fn(async () => {}), connect = vi.fn(async (_id: string | undefined) => {});
+    const setup = vi.fn((options: Parameters<typeof setupFallbacks>[0]) => setupFallbacks({
+      ...options, verify, run, connect: () => connect(options.adapters?.[0]), setupProvider: async () => ({})
+    }));
+    const notify = vi.fn();
     const recovery = new SourceRecovery({
       directory: dir,
-      candidates: async () => ['zro', 'runcrate', 'livekit'],
+      candidates: async () => ['opencode', 'runcrate', 'livekit'],
       open: async () => RESERVE_GREAT_ROUTES + 2,
-      notify: () => {},
+      notify,
       setup
     });
     try {
@@ -517,9 +528,16 @@ describe('confirmed exhaustion and demand checks', () => {
       expect(setup).not.toHaveBeenCalled();
 
       recovery.exhausted();
-      await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
+      await vi.waitFor(() => expect(adapters(setup)).toEqual(['opencode', 'runcrate']));
       await finished(dir);
-      expect(adapters(setup)).toEqual(['zro']);
+      expect(adapters(setup)).toEqual(['opencode', 'runcrate']);
+      expect(run).toHaveBeenCalledExactlyOnceWith('opencode', ['--version']);
+      expect(verify).toHaveBeenCalledOnce();
+      expect(connect).not.toHaveBeenCalledWith('opencode');
+      expect(notify).toHaveBeenCalledWith('grunt routes: opencode existing access reused');
+      expect(notify).not.toHaveBeenCalledWith('grunt routes: opencode opened');
+      expect(notify).toHaveBeenCalledWith('grunt routes: runcrate opened');
+      expect(notify).not.toHaveBeenCalledWith('grunt routes: no unopened providers left');
     } finally { await recovery.close(); }
   });
 

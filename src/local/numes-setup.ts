@@ -19,7 +19,7 @@ export async function setupNumes(options: {
   signal?.throwIfAborted();
   if (await new Numes({ directory }).available()) {
     notify('Numes: verified free access reused');
-    return;
+    return 'reused' as const;
   }
   await options.connect?.();
   signal?.throwIfAborted();

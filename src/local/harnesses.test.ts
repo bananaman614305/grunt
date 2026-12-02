@@ -12,6 +12,8 @@ import { HARNESSES, PI_MAX_OUTPUT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
+import { PoolExhaustedError } from './source-contract.js';
+import type { PoolSnapshot } from './source-status.js';
 
 let dir: string;
 afterEach(async () => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); if (dir) await rm(dir, { recursive: true, force: true }); });
@@ -65,6 +67,112 @@ it('Pi managed extension defaults only bash calls without an explicit timeout', 
   expect(explicit).toEqual({ command: 'sleep 300', timeout: 600 });
   expect(read).toEqual({ path: 'notes.txt' });
 });
+
+it('Pi queues a user follow-up only for Grunt pool exhaustion', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-follow-up-'));
+  const path = join(dir, 'grunt-session.mjs');
+  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(pathToFileURL(path).href) as { default: (pi: Record<string, unknown>) => void };
+  const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
+  const sendUserMessage = vi.fn();
+  mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
+  const fetcher = vi.fn(async () => Response.json({ sources: [{ routable: true }] }));
+  vi.stubGlobal('fetch', fetcher);
+  const end = handlers.get('agent_end')!;
+  const ctx = { model: { provider: 'grunt', baseUrl: 'http://127.0.0.1:8788/v1' },
+    signal: new AbortController().signal, hasPendingMessages: () => false };
+  const exhausted = { role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage: '402: {"type":"pool_exhausted"}' };
+  await end({ messages: [{ ...exhausted, provider: 'other' }] }, ctx);
+  await end({ messages: [{ ...exhausted, errorMessage: '402: {"type":"billing_error"}' }] }, ctx);
+  expect(fetcher).not.toHaveBeenCalled();
+  await end({ messages: [exhausted] }, ctx);
+  expect(fetcher).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:8788/v1/status', expect.any(Object));
+  expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
+});
+
+it('Pi resumes the same session after Grunt pool exhaustion and waits for the advertised retry time', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-exhaustion-'));
+  const requests: Array<{ session: string | null; userText: string[]; statusReads: number }> = [];
+  const statusReads: PoolSnapshot[] = [];
+  let firstStatus: number | undefined;
+  let resetsAt: number | undefined;
+  const retryAfter = 2;
+  const publicRoute: Source = {
+    id: 'freepi', supportsFunctionTools: true, available: async () => true,
+    acceptsRequest: request => request.publicContext === true,
+    complete: vi.fn(async () => ({ text: 'Public route answered' }))
+  };
+  const pool = new Sources([publicRoute, { id: 'zro', supportsFunctionTools: true,
+    available: async () => resetsAt === undefined || Date.now() >= resetsAt,
+    complete: async () => {
+      if (resetsAt === undefined) {
+        resetsAt = Date.now() + retryAfter * 1000;
+        throw new PoolExhaustedError('Fixture pool exhausted', { terminal: true, retryAfter });
+      }
+      if (Date.now() < resetsAt) throw new Error('Pi requested the model before the fixture cooldown expired');
+      return { text: 'Resumed on the recovered route' };
+    } }]);
+  let app: ReturnType<typeof createLocalApp>;
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: async (request, env) => {
+    const path = new URL(request.url).pathname;
+    if (path === '/v1/chat/completions') {
+      const readsBeforeRequest = statusReads.length;
+      const { messages } = await request.clone().json() as { messages: Array<{ role: string; content: string | Array<{ text: string }> }> };
+      const userText = messages.filter(message => message.role === 'user').map(({ content }) =>
+        typeof content === 'string' ? content : content.map(part => part.text).join(''));
+      requests.push({ session: request.headers.get('x-grunt-session-id'), userText, statusReads: readsBeforeRequest });
+    }
+    const response = await app.fetch(request, env);
+    if (path === '/v1/status') statusReads.push(await response.clone().json() as PoolSnapshot);
+    if (path === '/v1/chat/completions') firstStatus ??= response.status;
+    return response;
+  } });
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    app = createLocalApp(pool, { cwd: dir, port: address.port });
+    await pool.available(publicRoute);
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    await configurePi(address.port, { env });
+    const result = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--provider', 'grunt', '--model', 'grunt', '--session-dir', join(dir, 'sessions'),
+        '-p', 'Do the original task.'
+      ], { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', chunk => { stdout += chunk.toString(); });
+      child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+      const timer = setTimeout(() => { child.kill(); reject(new Error(`pi timed out: ${stderr}`)); }, 15_000);
+      child.on('error', error => { clearTimeout(timer); reject(error); });
+      child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+    });
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain('Resumed on the recovered route');
+    expect(firstStatus).toBe(402);
+    expect(requests.map(request => request.userText)).toEqual([
+      ['Do the original task.'], ['Do the original task.', 'Providers are back. Continue where you left off.']
+    ]);
+    expect(requests[0]!.session).toBeTruthy();
+    expect(requests[1]!.session).toBe(requests[0]!.session);
+    expect(statusReads).toHaveLength(2);
+    const [limited, recovered] = statusReads;
+    const route = (snapshot: PoolSnapshot) => snapshot.sources.find(source => source.id === 'zro');
+    expect(limited!.sources).toContainEqual(expect.objectContaining({ id: 'freepi', routable: true, acceptsPrivateContext: false }));
+    expect(route(limited!)).toMatchObject({ state: 'limited', routable: false, retryAt: expect.any(Number) });
+    const retryAt = route(limited!)!.retryAt!;
+    expect(limited!.updatedAt).toBeLessThan(retryAt);
+    expect(recovered!.updatedAt).toBeGreaterThanOrEqual(retryAt);
+    expect(route(recovered!)).toMatchObject({ state: 'available', routable: true });
+    expect(requests.map(request => request.statusReads)).toEqual([0, 2]);
+    expect(publicRoute.complete).not.toHaveBeenCalled();
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 20_000);
 
 it('Pi setup merges managed fields while keeping extra models, provider fields and custom model settings', async () => {
   const f = await piFixture();

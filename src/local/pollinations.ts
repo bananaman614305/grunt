@@ -236,6 +236,7 @@ export class Pollinations implements Source {
   constructor(private options: { directory?: string; fetcher?: typeof fetch; timeout?: number; loadGrant?: () => Promise<PollinationsGrant> } = {}) {}
   quotaObserved() { return this.observed ? { ...this.observed } : undefined; }
   private grant() { return (this.options.loadGrant?.() ?? readPollinationsGrant(this.options.directory)).then(validateGrant); }
+  hasConfiguredAccess() { return this.grant().then(() => true, () => false); }
   private async approved() { return (await readDataSharingConsent(this.options.directory ?? directory(), [this.id])).includes(this.id); }
   private async track<T>(task: Promise<T>): Promise<T> { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
   private verifyAccess(grant: PollinationsGrant, signal: AbortSignal) {

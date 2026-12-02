@@ -26,7 +26,7 @@ export async function setupIfm({ directory, squire, notify, connect, signal, bac
   signal?.throwIfAborted();
   if (await new Ifm({ directory }).available()) {
     notify('IFM: K2 Horizon route reused');
-    return;
+    return 'reused' as const;
   }
   await connect?.();
   signal?.throwIfAborted();

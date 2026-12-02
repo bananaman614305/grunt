@@ -602,6 +602,20 @@ export class DeclarativeApi implements Source {
     return validateProviderGrant(supplied ?? await readDeclarativeProviderGrant(this.id, directory));
   }
 
+  private async grant() {
+    return validateProviderGrant(await (this.options.loadGrant?.() ?? readDeclarativeProviderGrant(this.id, this.options.directory ?? configRoot())));
+  }
+
+  async hasConfiguredAccess() {
+    const adapter = this.entry();
+    if (!adapter) return false;
+    try {
+      if (adapter.declarative.compatibleApi) await this.compatibleGrant(adapter);
+      else await this.grant();
+      return true;
+    } catch { return false; }
+  }
+
   private async readCompatibleMetadata(grant: FreeApiGrant, path: string, endpoint: 'account' | 'models', caller?: AbortSignal) {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(caller ? [caller] : [])]);
     const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, endpoint)(`${grant.base_url}${path}`, {
@@ -792,7 +806,7 @@ export class DeclarativeApi implements Source {
     const directory = this.options.directory ?? configRoot();
     const policy = declarativeDataSharingPolicy(adapter);
     if (!(await readDataSharingConsent(directory, [this.id], [policy])).includes(this.id)) return undefined;
-    const grant = validateProviderGrant(await (this.options.loadGrant?.() ?? readDeclarativeProviderGrant(this.id, directory)));
+    const grant = await this.grant();
     const config = adapter.declarative;
     const directOrigins = migratedAdapters.has(this.id) && isVaultProvider(this.id) ? providerDirectOrigins(this.id) : [];
     if (!declarativeGrantAllowed(grant, config.baseUrl) && !directOrigins.includes(grant.base_url)) return undefined;
@@ -1187,7 +1201,7 @@ export async function setupAccountPath(adapter: DeclarativeAdapter, { directory,
     throw new Error(`${name} requires its current data-sharing approval`);
   }
   const source = new DeclarativeApi(id, { directory, adapter: () => adapter });
-  if (await source.available(signal)) { notify(`${name}: saved access reused`); return; }
+  if (await source.available(signal)) { notify(`${name}: saved access reused`); return 'reused' as const; }
   const key = await readVaultGrant(id, directory, env);
   if (!key) throw new Error(`${name} needs its API token: run usegrunt vault set ${id}`);
   const read = async (path: string) => {
@@ -1232,7 +1246,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   background: boolean;
   fetcher?: typeof fetch;
   now?: () => number;
-}): Promise<void> {
+}): Promise<'reused' | void> {
   const { directory, squire, notify, signal } = options;
   const now = (options.now ?? Date.now)();
   if (declarativeRetired(adapter, now)) {
@@ -1260,7 +1274,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   signal?.throwIfAborted();
   if (await probeSource().available(signal)) {
     notify(`${adapter.id}: declarative free route reused`);
-    return;
+    return 'reused';
   }
 
   await options.connect?.();

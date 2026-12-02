@@ -160,13 +160,19 @@ export class MistralVibe implements Source {
   private shutdown = new AbortController();
   private pending = new Set<Promise<unknown>>();
   constructor(private options: { directory?: string; binary?: string; timeout?: number } = {}) {}
+  private async configured(paths: ReturnType<typeof mistralVibePaths>) {
+    await readMistralVibeFreePlanReceipt(this.options.directory);
+    const home = await lstat(paths.home), auth = await lstat(join(paths.home, '.env'));
+    if (!home.isDirectory() || home.isSymbolicLink() || !hasOwnerMode(home, 0, 0o077)
+        || !auth.isFile() || auth.isSymbolicLink() || !hasOwnerMode(auth, 0o600) || auth.size === 0) throw new Error('Unsafe native auth');
+  }
+  hasConfiguredAccess() {
+    return this.configured(mistralVibePaths(this.options.directory)).then(() => true, () => false);
+  }
   private async ready() {
     const paths = mistralVibePaths(this.options.directory);
     try {
-      await readMistralVibeFreePlanReceipt(this.options.directory);
-      const home = await lstat(paths.home), auth = await lstat(join(paths.home, '.env'));
-      if (!home.isDirectory() || home.isSymbolicLink() || !hasOwnerMode(home, 0, 0o077)
-          || !auth.isFile() || auth.isSymbolicLink() || !hasOwnerMode(auth, 0o600) || auth.size === 0) throw new Error('Unsafe native auth');
+      await this.configured(paths);
       await access(this.options.binary ?? paths.binary, constants.X_OK);
     } catch (error) {
       if (error instanceof SourceError) throw error;

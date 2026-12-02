@@ -8,6 +8,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { measureCurrentMetadata } from '../../scripts/metadata-benchmark.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
+import { MetadataFlights } from './metadata-flight.js';
 
 const darusAdapter = migratedAdapter('darus');
 const DARUS_HOST = new URL(darusAdapter.declarative.baseUrl).hostname;
@@ -118,12 +119,23 @@ it('shares BeatAPI availability with dispatch preflight but freshly checks the b
 it('retains Darus protected-balance and exact-offer validation for shared checks', async () => {
   const held = gate();
   const f = fixture('darus', async url => { await held.pending; return url.endsWith('/tpd') ? Response.json({ status: { protectBalance: false } }) : reply(url); });
-  const available = f.source.available(); await vi.waitFor(() => expect(f.fetcher).toHaveBeenCalledTimes(1));
-  const complete = f.source.complete(request('darus'), new AbortController().signal);
-  const rejected = expect(complete).rejects.toMatchObject({ code: 'refused' });
-  await new Promise(resolve => setTimeout(resolve, 20)); held.release(); expect(await available).toBe(false); await rejected;
-  expect(f.fetcher).toHaveBeenCalledTimes(2); expect(f.fetcher.mock.calls.some(([url]) => String(url).endsWith('/completions'))).toBe(false);
-  await f.source.close();
+  const read = vi.spyOn(MetadataFlights.prototype, 'run');
+  try {
+    const available = f.source.available();
+    await vi.waitFor(() => expect(f.fetcher).toHaveBeenCalledTimes(1));
+    const complete = f.source.complete(request('darus'), new AbortController().signal);
+    const joined = vi.waitFor(() => {
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(read.mock.calls[1]![0]).toBe(read.mock.calls[0]![0]);
+    }).finally(held.release);
+    await Promise.all([joined, expect(available).resolves.toBe(false), expect(complete).rejects.toMatchObject({ code: 'refused' })]);
+    expect(f.fetcher).toHaveBeenCalledTimes(2);
+    expect(f.fetcher.mock.calls.some(([url]) => String(url).endsWith('/completions'))).toBe(false);
+  } finally {
+    held.release();
+    read.mockRestore();
+    await f.source.close();
+  }
 });
 
 it.each(['beatapi', 'darus'] as const)('rechecks source-specific consent before joining %s metadata', async kind => {

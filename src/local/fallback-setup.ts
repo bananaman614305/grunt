@@ -148,6 +148,7 @@ export async function setupFallbacks(options: {
   registry?: () => Registry;
   signedUp?: (id: string, ok: boolean) => void;
   onSettled?: (id: string, available: boolean, reason?: string) => void | Promise<void>;
+  onAccessReused?: (id: string) => void;
   onStarted?: (id: string) => void;
   // Fallback operator for an owned background browser (the router's driver).
   agent?: SignupAgent;
@@ -156,6 +157,7 @@ export async function setupFallbacks(options: {
   if (options.registry && options.squire instanceof BrowserSquire) options.squire.useRegistry(options.registry);
   const owned = squire instanceof BrowserSquire && !options.squire;
   const reuseOnly = options.background === true && options.acquire !== true;
+  const reuseOpt = options.onAccessReused ? { onAccessReused: options.onAccessReused } : {};
   const requested = [...new Set(options.adapters ?? ['opencode'])];
   // A registry may list account-based providers first. Keep their shared
   // browser login from occupying every worker before anonymous routes start.
@@ -175,9 +177,9 @@ export async function setupFallbacks(options: {
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   let connection: Promise<void> | undefined;
   const connect = () => connection ??= (async () => { if (options.connect) await options.connect(); else if (owned) await (squire as BrowserSquire).connect(); })();
-  const install = async (binary: string, pkg: string) => {
-    try { await options.run(binary, ['--version']); }
-    catch { await options.run('npm', ['install', '--global', pkg]); }
+  const installIfMissing = async (binary: string, pkg: string) => {
+    try { await options.run(binary, ['--version']); return false; }
+    catch { await options.run('npm', ['install', '--global', pkg]); return true; }
   };
   const settled = new Set<string>(), callbacks: Promise<void>[] = [], callbackFailures: unknown[] = [];
   const failures = new Map<string, string>();
@@ -207,6 +209,7 @@ export async function setupFallbacks(options: {
         await (options.setupProvider ?? setup)(options.notify, [id], {
           squire: squire as SetupSquire,
           directory: options.directory,
+          ...reuseOpt,
           ...(spec.connect === 'pass' ? { connect } : {}),
           ...(spec.passBackground ? { background: reuseOnly } : {}),
           ...(spec.passApproved ? { dataSharingApproved: approved } : {}),
@@ -228,9 +231,12 @@ export async function setupFallbacks(options: {
     const tasks: Record<string, () => Promise<void>> = {
       ...Object.fromEntries(Object.entries(FALLBACK_SPECS).map(([id, spec]) => [id, () => runSpec(id, spec)])),
       opencode: async () => { try {
-        await install('opencode', 'opencode-ai');
+        const installed = await installIfMissing('opencode', 'opencode-ai');
         const verify = options.verify ?? (() => verifyOpenCode(new OpenCode(), options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000)));
-        try { await verify(); }
+        try {
+          await verify();
+          if (!installed) options.onAccessReused?.('opencode');
+        }
         catch (error) {
           if (isAccountRefusal(error)) throw await recordProviderRefusal(options.directory, 'opencode', error);
           if (!(error instanceof SourceError) || error.code !== 'logged_out') throw error;
@@ -292,7 +298,7 @@ export async function setupFallbacks(options: {
           const declarative = currentRegistry.adapters.find(adapter => adapter.id === id);
           const task = tasks[id] ?? (isDeclarativeAdapter(declarative) || isDeclarativeAppAdapter(declarative) || id === 'gemini' ? async () => { try {
             await (options.setupProvider ?? setup)(options.notify, [id], { squire: squire as SetupSquire, directory: options.directory,
-              connect, background: reuseOnly, dataSharingApproved: approved,
+              connect, background: reuseOnly, dataSharingApproved: approved, ...reuseOpt,
               ...(options.registry ? { registry: options.registry } : {}),
               ...(options.signal ? { signal: options.signal } : {}) });
           } catch (error) {

@@ -135,6 +135,7 @@ export class OpenCode implements Source {
     }
     return process.env.OPENCODE_CONFIG;
   }
+  hasConfiguredAccess() { return this.configFile().then(Boolean, () => false); }
   async complete(request: ModelRequest, caller: AbortSignal) {
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? REQUEST_TIMEOUT_MS)]);
     signal.throwIfAborted();

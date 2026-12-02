@@ -185,6 +185,7 @@ export class SourceRecovery {
       const reserveTarget = this.reserveTarget();
       let attempts = 0;
       let stoppedEarly = false;
+      let opened = false;
       const needsExhaustionOpen = () => this.hasUnhandledExhaustion() && this.openedSinceExhaustion === 0;
       for (const id of ordered) {
         if (signal.aborted) { stoppedEarly = true; break; }
@@ -209,9 +210,11 @@ export class SourceRecovery {
         notify(`grunt routes: opening ${id}${agent ? ' with the fallback operator' : ''}`);
         this.options.opening?.(id);
         let reason: string | undefined;
+        let reused = false;
         const outcome = await (this.options.setup ?? setupFallbacks)({
           directory: this.options.directory, adapters: [id], background: true, acquire: true, notify, signal,
           onSettled: (_id, available, failure) => { if (!available) reason = failure; },
+          onAccessReused: () => { reused = true; },
           ...(agent ? { agent } : {}), ...(this.options.registry ? { registry: this.options.registry } : {}),
           ...(this.options.signedUp ? { signedUp: this.options.signedUp } : {}),
           run: async (binary, args, interactive) => {
@@ -230,12 +233,20 @@ export class SourceRecovery {
           this.failed.add(id);
           this.failedSinceSync.add(id);
         } else if (!signal.aborted) {
-          this.openedSinceExhaustion++;
-          if (this.hasUnhandledExhaustion()) this.handledExhaustionEpoch = this.exhaustionEpoch;
+          if (reused) attempts--;
+          else {
+            opened = true;
+            this.openedSinceExhaustion++;
+            if (this.hasUnhandledExhaustion()) this.handledExhaustionEpoch = this.exhaustionEpoch;
+          }
         }
         // A durable, fixed-text outcome per opening (setupFailureReason never copies upstream text).
-        if (!signal.aborted) notify(`grunt routes: ${id} ${failure === undefined ? 'opened' : `not opened (${failure})`}`);
+        if (!signal.aborted) {
+          const result = failure !== undefined ? `not opened (${failure})` : reused ? 'existing access reused' : 'opened';
+          notify(`grunt routes: ${id} ${result}`);
+        }
       }
+      if (!opened && !stoppedEarly && !signal.aborted) notify('grunt routes: no unopened providers left');
       if (!stoppedEarly && passEpoch > this.handledExhaustionEpoch) {
         this.handledExhaustionEpoch = passEpoch;
       }

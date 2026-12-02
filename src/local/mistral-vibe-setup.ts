@@ -248,7 +248,7 @@ export async function setupMistralVibe(options: MistralVibeSetupOptions) {
     const credential = await lstat(join(paths.home, '.env'));
     if (!credential.isFile() || (credential.mode & 0o077) !== 0) throw new Error(`Native login needs repair. Run: ${privateFileFixCommand(join(paths.home, '.env'))} && usegrunt add mistral-vibe`);
     await nativeLogin(options, 'check');
-    return;
+    return 'reused' as const;
   } catch {
     // A failed native identity check revokes the saved eligibility immediately.
     // A later browser refusal must not leave an old Free receipt usable.

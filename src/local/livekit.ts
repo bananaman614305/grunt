@@ -144,11 +144,18 @@ export class LiveKit implements Source {
   private cachedToken: { token: string; key: string; expiresAt: number } | undefined;
   constructor(private options: { directory?: string; binary?: string; fetcher?: typeof fetch; timeout?: number; nativeDirectory?: string; now?: () => number } = {}) {}
   private get now() { return (this.options.now ?? Date.now)(); }
+  private async configured(paths: ReturnType<typeof livekitPaths>) {
+    const receipt = await readLiveKitFreeBuildReceipt(this.options.directory);
+    await validateLiveKitNativeConfig(paths.nativeHome);
+    return receipt;
+  }
+  hasConfiguredAccess() {
+    return this.configured(livekitPaths(this.options.directory, this.options.nativeDirectory)).then(() => true, () => false);
+  }
   private async ready() {
     const paths = livekitPaths(this.options.directory, this.options.nativeDirectory);
     try {
-      const receipt = await readLiveKitFreeBuildReceipt(this.options.directory);
-      await validateLiveKitNativeConfig(paths.nativeHome);
+      const receipt = await this.configured(paths);
       await access(this.options.binary ?? paths.binary, constants.X_OK);
       return { paths, receipt };
     } catch (error) {

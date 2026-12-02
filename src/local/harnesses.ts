@@ -57,6 +57,7 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
@@ -427,6 +428,33 @@ function resolveGruntBaseUrl(ctx) {
   }
 }
 
+async function waitForGruntRoute(baseUrl, signal) {
+  while (!signal.aborted) {
+    let sources = [];
+    try {
+      const response = await fetch(baseUrl + '/status', {
+        redirect: 'error', signal: AbortSignal.any([signal, AbortSignal.timeout(5000)])
+      });
+      if (response.ok) {
+        const status = await response.json();
+        if (Array.isArray(status?.sources)) sources = status.sources;
+      } else await response.body?.cancel();
+    } catch { /* The daemon may be restarting while the pool recovers. */ }
+
+    if (sources.some(source => source?.routable === true
+      && source.supportsFunctionTools !== false && source.acceptsPrivateContext !== false)) return true;
+    const now = Date.now();
+    const retryAt = Math.min(...sources.map(source => source?.retryAt)
+      .filter(time => Number.isFinite(time) && time > now));
+    // Node timers cannot represent waits above this limit. Split long waits without polling.
+    const nextCheck = Number.isFinite(retryAt) ? retryAt : now + 30000;
+    while (!signal.aborted && Date.now() < nextCheck) {
+      await sleep(Math.min(nextCheck - Date.now(), 2147483647), undefined, { signal }).catch(() => {});
+    }
+  }
+  return false;
+}
+
 export default function gruntSessionExtension(pi) {
   pi.on('tool_call', (event) => {
     if (event.toolName === 'bash' && event.input.timeout === undefined) {
@@ -440,6 +468,22 @@ export default function gruntSessionExtension(pi) {
     if (typeof sessionId === 'string' && sessionId.trim()) {
       event.headers['X-Grunt-Session-Id'] = sessionId.trim();
     }
+  });
+
+  pi.on('agent_end', async (event, ctx) => {
+    const last = event.messages.at(-1);
+    if (last?.role !== 'assistant' || last.provider !== 'grunt' || last.stopReason !== 'error'
+      || !/^402(?:[: ]).*"type"\\s*:\\s*"pool_exhausted"/s.test(last.errorMessage ?? '')) return;
+    const baseUrl = resolveGruntBaseUrl(ctx);
+    const signal = ctx.signal;
+    if (!baseUrl || !signal || typeof pi.sendUserMessage !== 'function') return;
+    // Keep the run active until the follow-up is queued. Pi drains it before settling,
+    // including sessions whose caller would exit as soon as an exhausted run settles.
+    if (!await waitForGruntRoute(baseUrl, signal) || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl
+      || ctx.hasPendingMessages()) return;
+    // Deliver the follow-up before the next request, including when Pi retries
+    // the failed request automatically based on the provider's error text.
+    pi.sendUserMessage('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
   });
 
   if (typeof pi.registerTool !== 'function') return;

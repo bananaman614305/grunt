@@ -31,6 +31,7 @@ export class DelegatingSource implements Source {
   get maxRequestBytes() { return this.source.maxRequestBytes; }
   get maxInputTokens() { return this.source.maxInputTokens; }
   accountRefused() { return this.source.accountRefused?.() ?? false; }
+  hasConfiguredAccess() { return this.source.hasConfiguredAccess?.() ?? Promise.resolve(false); }
 
   available(signal?: AbortSignal) {
     signal?.throwIfAborted();
