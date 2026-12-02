@@ -5,12 +5,13 @@ import { access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { SourceError } from './source-contract.js';
+import { missingBinaryMessage } from './dependency-hints.js';
 const exec = promisify(execFile);
 export async function executable(name: string) {
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
     try { const path = join(dir, name); await access(path, constants.X_OK); return path; } catch { /* next PATH entry */ }
   }
-  throw new SourceError('not_installed', `${name} is not installed or executable on PATH`);
+  throw new SourceError('not_installed', missingBinaryMessage(name, `${name} is not installed or executable on PATH`));
 }
 export interface Multiplexer {
   start(id: string, cwd: string, binary: string, continuation?: string): Promise<void>;

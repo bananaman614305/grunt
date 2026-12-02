@@ -352,7 +352,7 @@ it('keeps a ready route when Squire bootstrap fails before the background handof
   await expect(wizard(undefined, { ...stub, chooseHarness: async () => undefined })).resolves.toBeUndefined();
   expect(stub.connectSquire).toHaveBeenCalledOnce();
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
-  expect(log.mock.calls.map(call => call[0])).toContain('✗ Trusty Squire: Squire unavailable');
+  expect(log.mock.calls.map(call => call[0])).toContain('✗ Trusty Squire: Squire unavailable (run: npx @trusty-squire/mcp connect)');
   expect(log.mock.calls.at(-1)).toEqual(['Ready']);
 });
 

@@ -54,7 +54,7 @@ async function readStdinSecret(): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) {
     chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk as Buffer);
-    if (Buffer.concat(chunks).byteLength > 32768) throw new Error('API key input is too large');
+    if (Buffer.concat(chunks).byteLength > 32768) throw new Error('API key input is too large. Retry with: usegrunt vault set <provider>');
   }
   return Buffer.concat(chunks).toString('utf8').trim();
 }
@@ -99,7 +99,7 @@ export async function vaultCommand(args: string[], io: VaultCommandIO = {}): Pro
   if (subcommand === 'set') {
     const provider = args[1];
     if (!provider || !isVaultProvider(provider)) {
-      throw new Error(`Unknown vault provider. Supported providers: ${Object.keys(PROVIDER_DIRECT_ORIGINS).join(', ')}`);
+      throw new Error(`Unknown vault provider. Supported providers: ${Object.keys(PROVIDER_DIRECT_ORIGINS).join(', ')}. Run: usegrunt vault --help`);
     }
     let origin: string | undefined;
     for (let i = 2; i < args.length; i++) {
@@ -111,7 +111,7 @@ export async function vaultCommand(args: string[], io: VaultCommandIO = {}): Pro
     }
     const pinned = validateDirectOrigin(provider, origin ?? defaultProviderOrigin(provider));
     const secret = (await (io.readSecret ? io.readSecret(provider) : promptSecret(provider))).trim();
-    if (!secret) throw new Error(`No API key provided for ${provider}`);
+    if (!secret) throw new Error(`No API key provided for ${provider}. Run: usegrunt vault set ${provider}`);
     const saved = await writeVaultEntry(provider, { api_key: secret, origin: pinned, source: 'import' }, directory);
     log(`${saved.provider}: stored privately in local Grunt vault (${saved.origin})`);
     return;
@@ -120,7 +120,7 @@ export async function vaultCommand(args: string[], io: VaultCommandIO = {}): Pro
   if (subcommand === 'export') {
     const provider = args[1];
     if (!provider || !isVaultProvider(provider)) {
-      throw new Error(`Unknown vault provider. Supported providers: ${Object.keys(PROVIDER_DIRECT_ORIGINS).join(', ')}`);
+      throw new Error(`Unknown vault provider. Supported providers: ${Object.keys(PROVIDER_DIRECT_ORIGINS).join(', ')}. Run: usegrunt vault --help`);
     }
     let origin: string | undefined;
     for (let i = 2; i < args.length; i++) {
@@ -141,7 +141,7 @@ export async function vaultCommand(args: string[], io: VaultCommandIO = {}): Pro
         && item.auth_strategy !== 'username_password'
         && item.field_names.some(field => isApiKeyFieldName(field, provider))
       );
-      if (!match) throw new Error(`No saved Trusty Squire API key credential found for ${provider}`);
+      if (!match) throw new Error(`No saved Trusty Squire API key credential found for ${provider}. Run: usegrunt add ${provider} or usegrunt vault set ${provider}`);
       const exported = await squire.materializeDirectVaultGrant(provider, match.reference, {
         directory,
         origin: pinned,

@@ -59,7 +59,7 @@ export class Codex {
       if (signal.aborted) throw replayTimeout('Codex login check timed out', true);
       throw error;
     }
-    if (!/Logged in using ChatGPT/i.test(login)) throw new SourceError('logged_out', 'Codex requires an existing ChatGPT login');
+    if (!/Logged in using ChatGPT/i.test(login)) throw new SourceError('logged_out', 'Codex requires an existing ChatGPT login. Run: codex login');
     const turns = userTurns(request), prompt = turns.at(-1);
     if (!prompt) throw new SourceError('upstream', 'No user text in this request');
     const cwd = await realpath(request.cwd);

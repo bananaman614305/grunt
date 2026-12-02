@@ -13,6 +13,7 @@ import { DATA_SHARING_POLICIES, readDataSharingConsent, registryDataSharingPolic
 import type { Source } from './source-contract.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { setupFailureReason } from './setup-failure.js';
+import { SQUIRE_CONNECT_COMMAND, pythonInstallCommand, uvAndGitInstallCommand, uvInstallCommand } from './dependency-hints.js';
 
 export type Signup = Pick<BrowserSquire, 'signup' | 'credentials'>;
 interface FallbackProviderSpec {
@@ -56,15 +57,15 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
   },
   ifm: {
     connect: 'pass', passBackground: true, passApproved: true,
-    failure: 'IFM setup is pending: it needs a key you created yourself in Trusty Squire. Other routes remain available.'
+    failure: () => `IFM setup is pending: it needs a key you created yourself in Trusty Squire (${SQUIRE_CONNECT_COMMAND}), then run usegrunt add ifm. Other routes remain available.`
   },
   crowllm: {
     connect: 'pass', passBackground: true, passApproved: true,
-    failure: 'CrowLLM free setup is pending. Other routes remain available.'
+    failure: 'CrowLLM free setup is pending. Run usegrunt add crowllm to retry; other routes remain available.'
   },
   numes: {
     connect: 'pass', passBackground: true, passApproved: true,
-    failure: 'Numes free setup is pending. Other routes remain available.'
+    failure: 'Numes free setup is pending. Run usegrunt add numes to retry; other routes remain available.'
   },
   tokenharbor: {
     connect: 'always', requireRuns: true, passApproved: true,
@@ -79,7 +80,7 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
   'mistral-vibe': {
     connect: 'always', passApproved: true,
     success: 'Mistral Vibe: native free GLM 5.3 Flash access connected through Squire',
-    failure: 'Mistral Vibe native free setup incomplete. Install uv or Python 3.12+ if missing, then rerun usegrunt setup; other routes remain available.'
+    failure: () => `Mistral Vibe native free setup incomplete. Install uv (${uvInstallCommand()}) or Python 3.12+ (${pythonInstallCommand()}) if missing, then rerun usegrunt setup; other routes remain available.`
   },
   livekit: {
     connect: 'always',
@@ -103,7 +104,7 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
   },
   nous: {
     connect: 'pass', passBackground: true, passApproved: true, preferDirectFailureReason: true,
-    failure: 'Nous setup needs Hermes device approval or an official Hermes installation; other free routes continue.'
+    failure: () => `Nous setup needs Hermes device approval or an official Hermes installation. If uv or Git is missing, run: ${uvAndGitInstallCommand()}, then run usegrunt add nous; other free routes continue.`
   },
   nvidia: {
     connect: 'always', requireRuns: true,
@@ -191,7 +192,7 @@ export async function setupFallbacks(options: {
     const runSpec = async (id: string, spec: FallbackProviderSpec) => {
       try {
         if (spec.connect === 'always' || (spec.connect === 'unlessReuseOnly' && !reuseOnly)) await connect();
-        if (spec.requireRuns && !squire.runs) throw new Error('Provider signup requires Squire');
+        if (spec.requireRuns && !squire.runs) throw new Error(`Provider signup requires Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
         await (options.setupProvider ?? setup)(options.notify, [id], {
           squire: squire as SetupSquire,
           directory: options.directory,
@@ -231,7 +232,7 @@ export async function setupFallbacks(options: {
             await squire.signup('opencode', 'https://opencode.ai/auth', "Use the user's existing OpenCode account or sign up for free access. Use operate_extract to store an OpenCode Zen API key directly in this user's Squire vault under service opencode. Never include its value in your answer. No payment, paid plans, extra accounts or account switching. Stop if free access requires payment. Report human verification for browser handoff; do not bypass it.");
             credential = await findCredential();
           }
-          if (!credential) throw new Error('No OpenCode access was created');
+          if (!credential) throw new Error('No OpenCode access was created. Run: usegrunt add opencode');
           const grant = await squire.credentials.grant(credential.reference);
           const path = join(options.directory, 'opencode-free.json');
           await mkdir(options.directory, { recursive: true, mode: 0o700 });
@@ -287,7 +288,7 @@ export async function setupFallbacks(options: {
             failedSetup(id, error);
             options.notify(`${id}: ${id === 'gemini' ? '' : 'declarative '}free setup pending; other routes remain available.`);
           } } : undefined);
-          if (!task) throw new Error('Unsupported vetted adapter');
+          if (!task) throw new Error('Unsupported vetted adapter. Run: usegrunt --help');
           await task();
           available = !unavailable.includes(id);
         } finally { onSettled(id, available); }

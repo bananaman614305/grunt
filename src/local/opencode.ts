@@ -243,7 +243,7 @@ export class OpenCode implements Source {
         if (missingModel(error)) throw new ModelNotFound('OpenCode');
         const upstream = worker?.failure();
         if (upstream) throw upstream;
-        if (error.name === 'ProviderAuthError' || error.data?.statusCode === 401) throw new SourceError('logged_out', 'OpenCode free model requires sign-in');
+        if (error.name === 'ProviderAuthError' || error.data?.statusCode === 401) throw new SourceError('logged_out', 'OpenCode free model requires sign-in. Run: usegrunt add opencode');
         if (error.data?.statusCode === 429) throw new SourceError('quota', 'OpenCode free model quota exhausted',
           quotaRetryAfter(error.data.responseHeaders?.['retry-after'] ?? null), bridge ? undefined : text);
         throw new SourceError('refused', 'OpenCode provider refused the request');
