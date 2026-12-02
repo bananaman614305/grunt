@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
+import type * as Prompts from '@clack/prompts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { wizard, prepareHarnesses, chooseSetupHarness } from './wizard.js';
 import { banner } from './banner.js';
@@ -16,7 +17,10 @@ vi.mock('node:child_process', async original => {
   const actual = await original<typeof childProcess>();
   return { ...actual, spawn: vi.fn(actual.spawn) };
 });
-vi.mock('@clack/prompts', () => Object.fromEntries(['text', 'password', 'confirm', 'select', 'multiselect'].map(name => [name, vi.fn(() => { throw new Error(`Unexpected prompt: ${name}`); })])));
+vi.mock('@clack/prompts', async importOriginal => ({
+  ...await importOriginal<typeof Prompts>(),
+  ...Object.fromEntries(['text', 'password', 'confirm', 'select', 'multiselect'].map(name => [name, vi.fn(() => { throw new Error(`Unexpected prompt: ${name}`); })]))
+}));
 let directory: string;
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); if (directory) await rm(directory, { recursive: true, force: true }); });
 

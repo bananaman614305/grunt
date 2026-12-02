@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type * as Prompts from '@clack/prompts';
 import { select } from '@clack/prompts';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
@@ -16,7 +17,8 @@ vi.mock('node:child_process', async original => {
   const actual = await original<typeof childProcess>();
   return { ...actual, spawn: vi.fn(actual.spawn) };
 });
-vi.mock('@clack/prompts', () => ({
+vi.mock('@clack/prompts', async importOriginal => ({
+  ...await importOriginal<typeof Prompts>(),
   ...Object.fromEntries(['text', 'password', 'confirm', 'select', 'multiselect'].map(name => [name, vi.fn(() => { throw new Error(`Unexpected prompt: ${name}`); })])),
   isCancel: (value: unknown) => typeof value === 'symbol'
 }));
@@ -268,6 +270,21 @@ it('measures ANSI-styled rail rows by visible width and respects NO_COLOR', asyn
   plainTable.finish();
   expect(plainFrames.join('')).not.toMatch(/\x1b\[[0-9;]*m/);
   expect(plainScreen.text()).toEqual(['│  kilo ✓ ready']);
+
+  // Piped output (non-TTY) never emits ANSI codes even when FORCE_COLOR=1 is set.
+  vi.stubEnv('NO_COLOR', undefined);
+  vi.stubEnv('FORCE_COLOR', '1');
+  const pipedChunks: string[] = [];
+  const pipedOutput = { isTTY: false as const, write: (chunk: string) => { pipedChunks.push(chunk); return true; } };
+  const pipedTable = new SetupTable(pipedOutput, { rail: true });
+  pipedTable.set('source', 'kilo', '✓ ready');
+  pipedTable.finish();
+  const { createSetupUI } = await import('./setup-ui.js');
+  const pipedUi = createSetupUI(pipedOutput);
+  const pipedAll = [pipedChunks.join(''), pipedUi.header('grunt setup'), pipedUi.phase('Local setup'), pipedUi.success('Signup helper ready (Pi)'), pipedUi.end('Ready!')].join('\n');
+  expect(pipedAll).not.toMatch(/\x1b\[[0-9;]*m/);
+  expect(pipedAll).toContain('┌  grunt setup');
+  expect(pipedAll).toContain('│  kilo             ✓ ready');
 });
 
 it('holds a line written between two redraws instead of leaving a second header', () => {

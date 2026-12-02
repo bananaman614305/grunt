@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, chmod, rm, readFile, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type * as Prompts from '@clack/prompts';
 import { select } from '@clack/prompts';
 import { chooseSetupHarness, connectSquire, wizard } from './wizard.js';
 import { bundledRegistry } from '../registry.js';
@@ -13,11 +14,10 @@ vi.mock('node:child_process', async original => {
   const actual = await original<typeof childProcess>();
   return { ...actual, spawn: vi.fn(actual.spawn) };
 });
-vi.mock('@clack/prompts', () => ({
+vi.mock('@clack/prompts', async importOriginal => ({
+  ...await importOriginal<typeof Prompts>(),
   select: vi.fn(async () => 'jev'),
-  multiselect: vi.fn(async () => []), confirm: vi.fn(async () => false), isCancel: (value: unknown) => typeof value === 'symbol',
-  intro: vi.fn(), outro: vi.fn(), note: vi.fn(), log: { info: vi.fn(), warn: vi.fn(), step: vi.fn(), message: vi.fn(), success: vi.fn(), error: vi.fn() },
-  spinner: () => ({ start: vi.fn(), stop: vi.fn(), error: vi.fn(), clear: vi.fn() })
+  multiselect: vi.fn(async () => []), confirm: vi.fn(async () => false), isCancel: (value: unknown) => typeof value === 'symbol'
 }));
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
 let directory: string;

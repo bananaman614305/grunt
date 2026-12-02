@@ -4,6 +4,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type * as Prompts from '@clack/prompts';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BrowserSquire } from './setup.js';
 import type { setupFallbacks } from './fallback-setup.js';
@@ -20,12 +21,20 @@ vi.mock('node:child_process', async original => {
   const actual = await original<typeof childProcess>();
   return { ...actual, spawn: vi.fn(actual.spawn) };
 });
-vi.mock('@clack/prompts', () => ({
-  select: vi.fn(() => { throw new Error('Unexpected prompt: select'); }),
-  text: vi.fn(async () => 'https://example.test/v1'), multiselect: vi.fn(async () => ['groq']), confirm: vi.fn(async () => false), isCancel: (value: unknown) => typeof value === 'symbol',
-  intro: vi.fn(), outro: vi.fn(), note: vi.fn(), log: { info: vi.fn(), warn: vi.fn(), step: vi.fn(), message: vi.fn(), success: vi.fn(), error: vi.fn() },
-  spinner: () => ({ start: vi.fn(), stop: vi.fn(), error: vi.fn(), clear: vi.fn() })
-}));
+vi.mock('@clack/prompts', async importOriginal => {
+  const actual = await importOriginal<typeof Prompts>();
+  return {
+    ...actual,
+    select: vi.fn(() => { throw new Error('Unexpected prompt: select'); }),
+    text: vi.fn(async () => 'https://example.test/v1'),
+    multiselect: vi.fn(async () => ['groq']),
+    confirm: vi.fn(async () => false),
+    isCancel: (value: unknown) => typeof value === 'symbol',
+    intro: vi.fn(actual.intro),
+    outro: vi.fn(actual.outro),
+    log: { ...actual.log, warn: vi.fn(actual.log.warn) }
+  };
+});
 
 let dir: string;
 let consentDir: string;
@@ -216,8 +225,8 @@ it('starts the service before connecting the free providers on default installs'
   };
   await wizard(undefined, actions);
   const { intro, outro } = await import('@clack/prompts');
-  expect(intro).not.toHaveBeenCalled();
-  expect(outro).not.toHaveBeenCalled();
+  expect(intro).toHaveBeenCalled();
+  expect(outro).toHaveBeenCalled();
   expect(order).toEqual(['service', 'fallbacks']);
   expect(actions.setupFallbacks.mock.calls.map(([options]) => options.adapters)).toEqual([defaultIds()]);
   expect(actions.setup).not.toHaveBeenCalled();
@@ -800,14 +809,17 @@ it('recovers cleanly from a child SIGSEGV during ensureSignupSession after impor
 
   const lines = log.mock.calls.map(call => stripVTControlCharacters(String(call[0])));
   expect(stripVTControlCharacters(terminal.mock.calls.map(([chunk]) => String(chunk)).join(''))).toContain('Connecting Trusty Squire…');
-  expect(lines).toContain('│  ! Trusty Squire native addon crashed (SIGSEGV / Node ABI mismatch)');
+  expect(lines).toContain('│  ! Trusty Squire native addon crashed');
+  expect(lines).toContain('│    (SIGSEGV / Node ABI mismatch)');
   expect(lines).toContain('│    Reset cache and reconnect:');
-  expect(lines).toContain('│    rm -rf ~/.npm/_npx ~/.config/grunt/squire-runtime && npx usegrunt setup');
+  expect(lines).toContain('│    rm -rf ~/.npm/_npx ~/.config/grunt/squire-runtime');
+  expect(lines).toContain('│    npx usegrunt setup');
   expect(lines).toContain('└  Ready! Use Grunt with any coding tool:');
   expect(lines).toContain('   API:       http://127.0.0.1:8788 (model: grunt)');
   expect(lines).toContain('   Pi:        pi --provider grunt --model grunt');
   expect(lines).toContain(`   All tools: ${HARNESS_GUIDE_URL.replace(/^https?:\/\//, '')}`);
   expect(lines).toContain('   Progress:  usegrunt status (background paused)');
+  for (const line of lines) expect([...line].length, line).toBeLessThanOrEqual(54);
   // Sanity check exported error type
   expect(new SquireNativeCrashError('SIGSEGV', undefined).signal).toBe('SIGSEGV');
 });
@@ -876,11 +888,13 @@ it('shows the native recovery block and cache-reset command on a managed NODE_MO
 
   expect(await readSetupSession(consentDir)).toBeUndefined();
   expect(resumeBackground).toHaveBeenCalledOnce();
-  const lines = log.mock.calls.map(call => String(call[0]));
-  expect(lines).toContain('│  ! Trusty Squire native addon crashed (Node ABI mismatch)');
+  const lines = log.mock.calls.map(call => stripVTControlCharacters(String(call[0])));
+  expect(lines).toContain('│  ! Trusty Squire native addon crashed');
+  expect(lines).toContain('│    (Node ABI mismatch)');
   expect(lines).toContain('│    Reset cache and reconnect:');
-  expect(lines).toContain(`│    ${SQUIRE_CRASH_RESET_COMMAND}`);
+  for (const step of SQUIRE_CRASH_RESET_COMMAND.split(' && ')) expect(lines).toContain(`│    ${step}`);
   expect(lines).toContain('   Progress:  usegrunt status (background paused)');
+  for (const line of lines) expect([...line].length, line).toBeLessThanOrEqual(54);
 });
 
 it('preserves the native recovery block and cache-reset command when fallback throws an ordinary error after a managed ABI mismatch', async () => {
@@ -966,12 +980,14 @@ export async function ensureSignupSession() {
   expect(await readFile(fallbackMarker, 'utf8')).toBe('attempted\n');
   expect(await readSetupSession(consentDir)).toBeUndefined();
   expect(resumeBackground).toHaveBeenCalledOnce();
-  const lines = log.mock.calls.map(call => String(call[0]));
-  expect(lines).toContain('│  ! Trusty Squire native addon crashed (Node ABI mismatch)');
+  const lines = log.mock.calls.map(call => stripVTControlCharacters(String(call[0])));
+  expect(lines).toContain('│  ! Trusty Squire native addon crashed');
+  expect(lines).toContain('│    (Node ABI mismatch)');
   expect(lines).toContain('│    Reset cache and reconnect:');
-  expect(lines).toContain(`│    ${SQUIRE_CRASH_RESET_COMMAND}`);
+  for (const step of SQUIRE_CRASH_RESET_COMMAND.split(' && ')) expect(lines).toContain(`│    ${step}`);
   expect(lines).toContain('   Progress:  usegrunt status (background paused)');
   expect(lines.some(line => line.includes('✗ Trusty Squire sign-in failed'))).toBe(false);
+  for (const line of lines) expect([...line].length, line).toBeLessThanOrEqual(54);
 });
 
 it('escalates to SIGKILL when cancellation aborts a Squire child that ignores SIGTERM', async () => {
@@ -1076,7 +1092,6 @@ it('streams onSignInOpen and returns session cleanly from the isolated child con
 it('renders the approved 54-column Clack rail layout with no 1-row table, no copy code, and trustysquire.ai exposed', async () => {
   const { HARNESSES } = await import('./harnesses.js');
   const { SetupTable } = await import('./setup-table.js');
-  const { recordProviderRefusal } = await import('./provider-refusal.js');
 
   vi.stubEnv('GRUNT_POSTHOG_KEY', 'phc_test_step_summary');
   const events: string[] = [];
@@ -1091,11 +1106,8 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
     return originalSet.call(this, kind, name, status);
   });
 
-  // Record one explicitly refused provider and one data-sharing opt-out alongside the full bundled registry.
-  await recordProviderRefusal(consentDir, 'openference', new Error('account suspended'));
   const allSupported = defaultIds();
   expect(allSupported.length).toBeGreaterThan(10);
-  const optedOut = 'freepi';
 
   await wizard(undefined, {
     banner: bannerSpy,
@@ -1112,10 +1124,7 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
     setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
     installedSources: vi.fn(async () => ''),
     loadRegistry: vi.fn(async () => ({ registry: bundledRegistry, origin: 'remote' as const })),
-    approveDataSharing: vi.fn(async () => ({
-      approved: allSupported.filter(id => id !== optedOut),
-      skipped: [optedOut]
-    })),
+    approveDataSharing: vi.fn(async () => ({ approved: allSupported, skipped: [] })),
     installService: vi.fn(async () => {}),
     checkService: vi.fn(async () => {}),
     checkServiceSources: vi.fn(async () => {}),
@@ -1129,7 +1138,7 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
   const logged = log.mock.calls.map(call => String(call[0]));
   const written = writes.join('');
   const allLines = [...logged, ...written.split('\n')];
-  const backgroundCount = allSupported.filter(id => id !== 'kilo' && id !== 'openference' && id !== optedOut).length;
+  const backgroundCount = allSupported.filter(id => id !== 'kilo').length;
 
   // Opening Grunt pixel miner animation runs first, right before the Clack rail.
   expect(bannerSpy).toHaveBeenCalledOnce();
@@ -1142,7 +1151,7 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
   expect(logged).toContain('│  ✓ Signup helper ready (Pi)');
   expect(logged).toContain('│  ✓ Local service running (port 8788)');
   expect(logged).toContain('│  ✓ First free provider ready (kilo)');
-  expect(logged).toContain('│  · Telemetry on (no prompts/keys)');
+  expect(logged).toContain('│  · Telemetry & data sharing on (no prompts/keys)');
   expect(logged).toContain(`│  ✓ Signed in — ${backgroundCount} more providers in background`);
   expect(allLines.some(line => /^name\s+status$/.test(line.trim()))).toBe(false);
   expect(allLines.some(line => line.includes('data sharing: on, no new sources'))).toBe(false);
@@ -1163,12 +1172,9 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
     expect([...plain].length, plain).toBeLessThanOrEqual(54);
   }
 
-  // Progressive display: only kilo plus explicitly refused/opted-out entries recorded; zero waiting dump.
+  // Only kilo was touched on the clean 1-row happy path; no waiting dump.
   expect(tableRows.get('kilo')).toBe('✓ ready');
-  expect(tableRows.get('openference')).toBe('off (account refused)');
-  expect(tableRows.get(optedOut)).toBe('off (data sharing not approved)');
-  expect([...tableRows.values()].some(status => status === 'waiting' || status === 'background')).toBe(false);
-  expect(tableRows.size).toBe(3);
+  expect(tableRows.size).toBe(1);
 
   // Tool-agnostic Ready footer.
   expect(logged).toContain('└  Ready! Use Grunt with any coding tool:');
@@ -1176,6 +1182,50 @@ it('renders the approved 54-column Clack rail layout with no 1-row table, no cop
   expect(logged).toContain('   Pi:        pi --provider grunt --model grunt');
   expect(logged).toContain('   All tools: grunt.run/harnesses');
   expect(logged).toContain('   Progress:  usegrunt status');
+});
+
+it('shows the compact rail provider list when anonymous Kilo succeeds alongside a persisted refusal or opt-out', async () => {
+  const { HARNESSES } = await import('./harnesses.js');
+  const { recordProviderRefusal } = await import('./provider-refusal.js');
+
+  await recordProviderRefusal(consentDir, 'openference', new Error('account suspended'));
+  const allSupported = defaultIds();
+  const optedOut = 'freepi';
+  const logged: string[] = [];
+  const written: string[] = [];
+  vi.spyOn(console, 'log').mockImplementation(line => { logged.push(String(line)); });
+  vi.spyOn(process.stdout, 'write').mockImplementation(chunk => { written.push(String(chunk)); return true; });
+
+  await wizard(undefined, {
+    preflight: vi.fn(async () => {}),
+    connectSquire: vi.fn(async () => 'existing' as const),
+    setup: vi.fn(async () => ({})),
+    setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
+    installedSources: vi.fn(async () => ''),
+    loadRegistry: vi.fn(async () => ({ registry: bundledRegistry, origin: 'remote' as const })),
+    approveDataSharing: vi.fn(async () => ({
+      approved: allSupported.filter(id => id !== optedOut),
+      skipped: [optedOut]
+    })),
+    installService: vi.fn(async () => {}),
+    checkService: vi.fn(async () => {}),
+    checkServiceSources: vi.fn(async () => {}),
+    checkFallbackServices: vi.fn(async () => {}),
+    smokeTest: vi.fn(async () => {}),
+    resumeBackground: vi.fn(async () => {}),
+    chooseHarness: vi.fn(async () => HARNESSES[0]!),
+    connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' }))
+  });
+
+  const tableLines = written.join('').split('\n').filter(Boolean);
+  expect(tableLines).toContain('│  openference      off (account refused)');
+  expect(tableLines).toContain('│  freepi           off (data sharing not approved)');
+  expect(tableLines).toContain('│  kilo             ✓ ready');
+  expect(tableLines.some(line => /^name\s+status$/.test(line.trim()))).toBe(false);
+  expect(logged).not.toContain('│  ✓ First free provider ready (kilo)');
+  for (const line of [...logged, ...tableLines]) {
+    expect([...stripVTControlCharacters(line)].length, line).toBeLessThanOrEqual(54);
+  }
 });
 
 it('formats embedded Google sign-in for host_screen desktop browsers with trustysquire.ai and no copy code', () => {

@@ -1092,6 +1092,12 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     const background = [...new Set([...ids.filter(id => !settled.has(id)), ...table.rowsWith('waiting (retry)')])];
     pendingBackgroundCount = background.length;
     table.setBackground(background);
+    // Keep the single checkmark line for a clean 1-row Kilo happy path, and show
+    // the compact rail provider list whenever another provider was refused/skipped.
+    if (revised && !tableStarted && table.rowCount() > 1) {
+      tableStarted = true;
+      table.start();
+    }
     // Finish the table and restore terminal mode before configuring harnesses or connecting Squire.
     table.finish();
     if (revised && !tableStarted && firstReadyId) {
@@ -1125,9 +1131,12 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
             : error.abiMismatch
               ? 'Node ABI mismatch'
               : 'native crash / Node ABI mismatch';
-          console.log(ui.warn(`Trusty Squire native addon crashed (${detail})`));
+          console.log(ui.warn('Trusty Squire native addon crashed'));
+          console.log(ui.indent(`(${detail})`));
           console.log(ui.indent('Reset cache and reconnect:'));
-          console.log(ui.indent(SQUIRE_CRASH_RESET_COMMAND));
+          for (const step of SQUIRE_CRASH_RESET_COMMAND.split(' && ')) {
+            console.log(ui.indent(step));
+          }
         } else {
           console.log(ui.error('Trusty Squire sign-in failed'));
           for (const line of wrapWords(squireSignInFailure(error), 49)) console.log(ui.indent(line));

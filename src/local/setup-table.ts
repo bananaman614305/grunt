@@ -69,6 +69,9 @@ export class SetupTable {
   rowsWith(prefix: string) {
     return [...this.rows.values()].filter(row => row.status.startsWith(prefix)).map(row => row.name);
   }
+  rowCount() {
+    return this.rows.size;
+  }
   // Show the table and keep it in one place until finish().
   start() {
     if (this.live) return;
