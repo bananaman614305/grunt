@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
 import { wizard, prepareHarnesses, chooseSetupHarness } from './wizard.js';
 import { banner } from './banner.js';
@@ -73,7 +74,8 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
     const prompts = await import('@clack/prompts');
     for (const name of ['text', 'password', 'confirm', 'select', 'multiselect'] as const) expect(prompts[name]).not.toHaveBeenCalled();
     // Tool-agnostic Ready footer with API, connected harnesses, grunt.run/harnesses, and usegrunt status.
-    const footer = output.slice(output.lastIndexOf('└  Ready!'));
+    const plain = stripVTControlCharacters(output);
+    const footer = plain.slice(plain.lastIndexOf('└  Ready!'));
     expect(footer).toBe([
       '└  Ready! Use Grunt with any coding tool:',
       '   API:       http://127.0.0.1:8788 (model: grunt)',
@@ -84,13 +86,15 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
       '   Progress:  usegrunt status',
       ''
     ].join('\n'));
-    if (!tty) expect(output).toMatchSnapshot();
-    else {
-      expect(output).toContain('✓ connected');
-      expect(output).toContain(keyWorks ? '✓ ready' : 'skipped (key test failed)');
-      expect(output).toContain('└  Ready! Use Grunt with any coding tool:');
-      expect(output.endsWith('   Progress:  usegrunt status\n')).toBe(true);
-      expect(output).not.toMatch(/disclosure|personally|confirm|goal|approval|dashboard/i);
+    if (!tty) {
+      expect(output).not.toMatch(/\x1b\[[0-9;]*m/);
+      expect(output).toMatchSnapshot();
+    } else {
+      expect(plain).toContain('✓ connected');
+      expect(plain).toContain(keyWorks ? '✓ ready' : 'skipped (key test failed)');
+      expect(plain).toContain('└  Ready! Use Grunt with any coding tool:');
+      expect(plain.endsWith('   Progress:  usegrunt status\n')).toBe(true);
+      expect(plain).not.toMatch(/disclosure|personally|confirm|goal|approval|dashboard/i);
       // Raw mode while the table is live, and the terminal is restored afterwards.
       expect(setRawMode.mock.calls).toEqual([[true], [false]]);
     }
@@ -150,16 +154,17 @@ it.each(['present', 'missing', 'install-failed'] as const)('never prompts for a 
     });
     const prompts = await import('@clack/prompts');
     expect(prompts.select).not.toHaveBeenCalled();
+    const plain = stripVTControlCharacters(output);
     if (mode === 'present') {
       expect(childProcess.spawn).not.toHaveBeenCalled();
-      expect(output).toContain('✓ Signup helper ready (Pi)');
+      expect(plain).toContain('✓ Signup helper ready (Pi)');
     } else if (mode === 'missing') {
       expect(childProcess.spawn).toHaveBeenCalledWith('npm', ['install', '--global', '@earendil-works/pi-coding-agent'], { stdio: 'ignore' });
-      expect(output).toContain('✓ Installed Pi signup helper');
+      expect(plain).toContain('✓ Installed Pi signup helper');
     } else {
       expect(childProcess.spawn).toHaveBeenCalledWith('npm', ['install', '--global', '@earendil-works/pi-coding-agent'], { stdio: 'ignore' });
-      expect(output).toContain('! Pi install failed; continuing without Pi');
-      expect(output).toContain('└  Ready! Use Grunt with any coding tool:');
+      expect(plain).toContain('! Pi install failed; continuing without Pi');
+      expect(plain).toContain('└  Ready! Use Grunt with any coding tool:');
     }
     // Raw mode is always restored on exit (never stuck).
     expect(setRawMode.mock.calls.at(-1)).toEqual([false]);
