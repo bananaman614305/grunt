@@ -159,7 +159,7 @@ it('moves last pass\'s failed signups to the end so they cannot starve the rest'
   expect(run.order).toHaveLength(MAX_OPEN_ROUTES);
   recovery.trigger(); await finished(recovery);
   expect(run.order).toHaveLength(2 * MAX_OPEN_ROUTES);
-  expect(run.order.slice(MAX_OPEN_ROUTES, MAX_OPEN_ROUTES + 2).map(entry => entry.id)).toEqual(['millionseek', 'livekit']);
+  expect(run.order.slice(MAX_OPEN_ROUTES, MAX_OPEN_ROUTES + 2).map(entry => entry.id)).toEqual(ids.slice(MAX_OPEN_ROUTES, MAX_OPEN_ROUTES + 2));
   await recovery.close();
 });
 
@@ -256,8 +256,9 @@ it('reaches every candidate across capped passes with persistent failures', asyn
   const run = pass(ids, 0, () => false);
   const dir = await consented(ids);
   const recovery = new SourceRecovery({ directory: dir, ...run.options });
+  const passes = Math.ceil((2 * ids.length) / MAX_OPEN_ROUTES);
   try {
-    for (let i = 1; i <= 5; i++) {
+    for (let i = 1; i <= passes; i++) {
       recovery.trigger();
       await vi.waitFor(() => expect(run.order).toHaveLength(i * MAX_OPEN_ROUTES), { timeout: PASS_DEADLINE_MS });
       await vi.waitFor(async () => expect(await readSetupSession(dir)).toBeUndefined(), { timeout: PASS_DEADLINE_MS });

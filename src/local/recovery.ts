@@ -5,21 +5,27 @@ import { setupFallbacks } from './fallback-setup.js';
 import { approveDataSharing, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
 import { setupFailureReason } from './setup-failure.js';
 import { toolCapable } from './source-contract.js';
-import { isLastResortAdapter } from '../registry.js';
 import type { ModelRequest, Source } from './source-contract.js';
+import { LOW_QUOTA_RATIO, isQuotaLow } from './quota-policy.js';
 import type { SignupAgent } from './signup-mcp.js';
 import type { Adapter, Registry } from '../registry.js';
 
+export { LOW_QUOTA_RATIO, isQuotaLow };
+
 const exec = promisify(execFile);
 const RUN_TIMEOUT_MS = 10 * 60000;
-// N in docs/router.md: the most coding-capable routes the daemon keeps open by itself.
-export const MAX_OPEN_ROUTES = 10;
-// Below this many open routes, a route leaving the open set starts a pass at once.
-export const LOW_OPEN_ROUTES = 2;
+// Warm reserve target: healthy, unexhausted great-fit coding routes kept open in background.
+export const RESERVE_GREAT_ROUTES = 4;
+// Backwards-compatible alias for the default reserve target (GRUNT_MAX_OPEN_ROUTES overrides it).
+export const MAX_OPEN_ROUTES = RESERVE_GREAT_ROUTES;
+// Below the reserve target, a route leaving the open set starts a pass at once.
+export const LOW_OPEN_ROUTES = RESERVE_GREAT_ROUTES;
+// Cooldown for hot-path demand checks after finding zero eligible non-failed candidates.
+export const DEMAND_EMPTY_DEBOUNCE_MS = 30_000;
 
-// The open-route target is for ordinary coding routes with client-owned tools.
-export function countsTowardRecovery(source: Source, cwd: string, adapter: Adapter | undefined): boolean {
-  if (!adapter || isLastResortAdapter(adapter) || !toolCapable(source)) return false;
+// Great-fit coding routes with client-owned tools that accept ordinary private requests.
+export function isGreatCodingRoute(source: Source, cwd: string, adapter: Adapter | undefined): boolean {
+  if (!adapter || adapter.fit !== 'great' || !toolCapable(source)) return false;
   if (!source.acceptsRequest) return true;
   const sample: ModelRequest = {
     model: 'grunt',
@@ -31,13 +37,19 @@ export function countsTowardRecovery(source: Source, cwd: string, adapter: Adapt
   return source.acceptsRequest(sample);
 }
 
+// The warm reserve target counts only great-fit ordinary coding routes that are not
+// already exhausted or near-depleted (< 20% remaining) in their observed quota window.
+export function countsTowardRecovery(source: Source, cwd: string, adapter: Adapter | undefined): boolean {
+  return isGreatCodingRoute(source, cwd, adapter) && !isQuotaLow(source.quotaObserved?.());
+}
+
 export interface RecoveryOptions {
   directory: string;
   // Routes worth opening that are not open now, best first.
   candidates: () => Promise<readonly string[]>;
-  // How many non-poor coding routes are open (available and not retired).
+  // How many healthy, unexhausted great-fit coding routes are open.
   open: () => Promise<number>;
-  // Optional override for MAX_OPEN_ROUTES.
+  // Optional override for RESERVE_GREAT_ROUTES / MAX_OPEN_ROUTES.
   maxOpenRoutes?: number;
   eligible?: (id: string) => boolean;
   // Signup driver selection follows docs/router.md.
@@ -46,71 +58,149 @@ export interface RecoveryOptions {
   // The route this pass is signing up now, or undefined between signups.
   opening?: (id: string | undefined) => void;
   setup?: typeof setupFallbacks;
+  beginSession?: typeof beginSetupSession;
   // The synced registry; signup hints follow it.
   registry?: () => Registry;
   // Each finished background signup, for the registry's route feedback.
   signedUp?: (id: string, ok: boolean) => void;
   settled?: (id: string, reason: string | undefined) => void;
+  now?: () => number;
+  demandDebounceMs?: number;
 }
 
+type RecoveryMode = 'reserve' | 'demand' | 'exhausted';
+
 // One greedy pass over the registry's recommended routes (docs/router.md): sign
-// up one at a time, best first, until N routes are open or N attempts are made.
-// The registry loop, request failures and low open routes trigger it; one pass
-// runs at a time, and a trigger during a pass joins it.
+// up one at a time, best first, until the great-fit reserve target is met (or, on
+// confirmed pool exhaustion, until at least one usable route opens or every eligible
+// non-failed candidate has been tried). One pass runs at a time, and triggers during
+// a pass join it.
 export class SourceRecovery {
   private running: Promise<void> | undefined;
+  private checkingDemand = false;
+  private demandEmptyUntil = 0;
+  private exhaustionEpoch = 0;
+  private handledExhaustionEpoch = 0;
+  private openedSinceExhaustion = 0;
   private readonly abort = new AbortController();
   private failed = new Set<string>();
   private failedSinceSync = new Set<string>();
   constructor(private options: RecoveryOptions) {}
-  trigger(): void { this.start(false); }
+  private reserveTarget(): number {
+    return this.options.maxOpenRoutes !== undefined && Number.isInteger(this.options.maxOpenRoutes) && this.options.maxOpenRoutes > 0
+      ? this.options.maxOpenRoutes : RESERVE_GREAT_ROUTES;
+  }
+  private now(): number { return (this.options.now ?? Date.now)(); }
+  private hasUnhandledExhaustion(): boolean {
+    return this.exhaustionEpoch > this.handledExhaustionEpoch;
+  }
+  trigger(options?: { exhausted?: boolean }): void {
+    this.start(options?.exhausted ? 'exhausted' : 'reserve');
+  }
+  // Real user request hit confirmed pool exhaustion: bypass the reserve cap and
+  // keep trying eligible non-failed candidates until at least one new route opens.
+  exhausted(): void { this.trigger({ exhausted: true }); }
   // After each registry sync: a full pass, and failed signups may be tried again.
-  synced(): void { this.failedSinceSync.clear(); this.trigger(); }
-  // A route left the open set. With fewer than LOW_OPEN_ROUTES open, start the
-  // pass now over candidates that have not failed since the last registry sync.
-  // A pass never starts another, so failed signups cannot loop.
+  synced(): void {
+    this.failedSinceSync.clear();
+    this.demandEmptyUntil = 0;
+    this.trigger();
+  }
+  // A route left the open set. Whenever healthy great reserve is below the reserve
+  // target, start a pass over candidates that have not failed since the last sync.
   async lowRoutes(): Promise<void> {
-    if (this.running || this.abort.signal.aborted) return;
+    if (this.running || this.checkingDemand || this.abort.signal.aborted) return;
+    this.checkingDemand = true;
     try {
-      if (await this.options.open() >= LOW_OPEN_ROUTES) return;
+      if (await this.options.open() >= this.reserveTarget()) return;
       if (!(await this.eligible(true)).length) return;
+      this.start('demand');
     } catch { return; }
-    this.start(true);
+    finally { this.checkingDemand = false; }
   }
-  private start(low: boolean): void {
+  // Lightweight hot-path demand check (concurrency saturation or < 20% observed quota).
+  // Deduplicates against in-flight checks/passes and debounces when no candidates remain.
+  async demandCheck(): Promise<void> {
+    if (this.running || this.checkingDemand || this.abort.signal.aborted) return;
+    if (this.now() < this.demandEmptyUntil) return;
+    this.checkingDemand = true;
+    try {
+      if (await this.options.open() >= this.reserveTarget()) return;
+      if (!(await this.eligible(true)).length) {
+        const debounce = this.options.demandDebounceMs ?? DEMAND_EMPTY_DEBOUNCE_MS;
+        if (debounce > 0) this.demandEmptyUntil = this.now() + debounce;
+        return;
+      }
+      this.start('demand');
+    } catch { return; }
+    finally { this.checkingDemand = false; }
+  }
+  private start(mode: RecoveryMode): void {
+    if (mode === 'exhausted') {
+      this.exhaustionEpoch++;
+      this.openedSinceExhaustion = 0;
+    }
     if (this.running || this.abort.signal.aborted) return;
-    this.running = this.recover(low).catch(error => {
-      console.error(`grunt recovery stopped: ${error instanceof Error ? error.message : 'unknown error'}`);
-    }).finally(() => { this.running = undefined; });
+    this.launch(mode);
   }
-  private async eligible(low: boolean): Promise<string[]> {
-    const candidates = [...await this.options.candidates()].filter(id => !low || !this.failedSinceSync.has(id));
+  private launch(mode: RecoveryMode): void {
+    this.running = this.recover(mode).catch(error => {
+      console.error(`grunt recovery stopped: ${error instanceof Error ? error.message : 'unknown error'}`);
+    }).finally(() => {
+      this.running = undefined;
+      if (this.hasUnhandledExhaustion() && !this.abort.signal.aborted) {
+        this.launch('exhausted');
+      }
+    });
+  }
+  private async eligible(skipFailedSinceSync: boolean): Promise<string[]> {
+    const candidates = [...await this.options.candidates()].filter(id => !skipFailedSinceSync || !this.failedSinceSync.has(id));
     const extraPolicies = this.options.registry ? registryDataSharingPolicies(this.options.registry()) : [];
     const sharing = candidates.filter(id => requiresDataSharing(id, extraPolicies));
     const { approved: consent } = await approveDataSharing({ directory: this.options.directory, providers: sharing,
       extraPolicies, notice: this.options.notify ?? console.error }).catch(() => ({ approved: [] }));
     const approved = new Set(consent);
-    return candidates.filter(id => (!requiresDataSharing(id, extraPolicies) || approved.has(id)) && (!low || !this.options.eligible || this.options.eligible(id)));
+    return candidates.filter(id => (!requiresDataSharing(id, extraPolicies) || approved.has(id)) && (!skipFailedSinceSync || !this.options.eligible || this.options.eligible(id)));
   }
   async close(): Promise<void> {
     this.abort.abort();
     await this.running;
   }
-  private async recover(low: boolean): Promise<void> {
+  private async recover(mode: RecoveryMode): Promise<void> {
     const notify = this.options.notify ?? console.error;
-    const session = await beginSetupSession(this.options.directory, []).catch(() => undefined);
-    if (!session) return;
+    const passEpoch = mode === 'exhausted' ? this.exhaustionEpoch : 0;
+    const session = await (this.options.beginSession ?? beginSetupSession)(this.options.directory, []).catch(() => undefined);
+    if (!session) {
+      if (passEpoch > this.handledExhaustionEpoch) this.handledExhaustionEpoch = passEpoch;
+      return;
+    }
     const signal = AbortSignal.any([this.abort.signal, session.signal]);
+    let failed = false;
     try {
       signal.throwIfAborted();
-      const eligible = await this.eligible(low);
-      if (!low) this.failed = new Set([...this.failed].filter(id => eligible.includes(id)));
+      const skipFailedSinceSync = mode !== 'reserve';
+      const eligible = await this.eligible(skipFailedSinceSync);
+      if (!skipFailedSinceSync) this.failed = new Set([...this.failed].filter(id => eligible.includes(id)));
       const ordered = [...eligible.filter(id => !this.failed.has(id)), ...[...this.failed].filter(id => eligible.includes(id))];
-      const maxOpen = this.options.maxOpenRoutes !== undefined && Number.isInteger(this.options.maxOpenRoutes) && this.options.maxOpenRoutes > 0
-        ? this.options.maxOpenRoutes : MAX_OPEN_ROUTES;
+      const reserveTarget = this.reserveTarget();
       let attempts = 0;
+      let stoppedEarly = false;
+      const needsExhaustionOpen = () => this.hasUnhandledExhaustion() && this.openedSinceExhaustion === 0;
       for (const id of ordered) {
-        if (signal.aborted || attempts >= maxOpen || await this.options.open() >= maxOpen) break;
+        if (signal.aborted) { stoppedEarly = true; break; }
+        if (!needsExhaustionOpen()) {
+          if (attempts >= reserveTarget) {
+            stoppedEarly = true;
+            break;
+          }
+          const openCount = await this.options.open();
+          if (signal.aborted) { stoppedEarly = true; break; }
+          // Re-check exhaustion after awaiting open() so an exhausted() arriving during the await is preserved.
+          if (openCount >= reserveTarget && !needsExhaustionOpen()) {
+            stoppedEarly = true;
+            break;
+          }
+        }
         // Re-checked per signup: the first route that opens drives the rest.
         const agent = await this.options.driver?.();
         signal.throwIfAborted();
@@ -139,10 +229,23 @@ export class SourceRecovery {
         if (failure !== undefined) {
           this.failed.add(id);
           this.failedSinceSync.add(id);
+        } else if (!signal.aborted) {
+          this.openedSinceExhaustion++;
+          if (this.hasUnhandledExhaustion()) this.handledExhaustionEpoch = this.exhaustionEpoch;
         }
         // A durable, fixed-text outcome per opening (setupFailureReason never copies upstream text).
         if (!signal.aborted) notify(`grunt routes: ${id} ${failure === undefined ? 'opened' : `not opened (${failure})`}`);
       }
-    } finally { await session.close(); }
+      if (!stoppedEarly && passEpoch > this.handledExhaustionEpoch) {
+        this.handledExhaustionEpoch = passEpoch;
+      }
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      if (signal.aborted) this.handledExhaustionEpoch = this.exhaustionEpoch;
+      else if (failed && passEpoch > this.handledExhaustionEpoch) this.handledExhaustionEpoch = passEpoch;
+      await session.close();
+    }
   }
 }

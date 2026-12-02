@@ -154,6 +154,18 @@ export interface ObservedQuota {
 const observedUnits = new Set<ObservedQuota['unit']>(['tokens', 'credits', 'requests', 'usd']);
 const observedSources = new Set<ObservedQuota['source']>(['provider_header', 'provider_api']);
 
+// Below this fraction of observed remaining quota (when limit > 0), a route is considered
+// near-depleted: it no longer counts toward the warm reserve and triggers proactive signup.
+export const LOW_QUOTA_RATIO = 0.2;
+
+export function isQuotaLow(observed: ObservedQuota | undefined, ratio = LOW_QUOTA_RATIO): boolean {
+  if (!observed) return false;
+  if (observed.limit !== undefined) {
+    return Number.isFinite(observed.limit) && observed.limit > 0 && observed.remaining / observed.limit < ratio;
+  }
+  return observed.remaining <= 0;
+}
+
 export function observedQuota(value: unknown): ObservedQuota | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return;
   const row = value as Record<string, unknown>;

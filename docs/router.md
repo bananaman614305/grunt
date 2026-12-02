@@ -2,7 +2,9 @@
 
 The registry lists free routes Grunt knows and accepts ratings from the daily scout.
 The daemon opens routes greedily from that list, best-rated first, until it has
-`MAX_OPEN_ROUTES` (N = 6) open. The signup driver selection and handoff rules
+a warm reserve of `RESERVE_GREAT_ROUTES` (`MAX_OPEN_ROUTES`, default N = 4;
+overridable via `GRUNT_MAX_OPEN_ROUTES`) healthy, unexhausted `fit: "great"`
+coding routes open. The signup driver selection and handoff rules
 are described below. Every request records success, failure and latency
 per route. The router turns that record into a score and a back-off, and
 retires a route that keeps failing. Every six hours the daemon re-reads the
@@ -25,12 +27,21 @@ enables acquisition.
 - **Consent.** Before acquiring providers, the daemon applies the default
   approval and opt-out rules in the [setup reference](reference.md#free-api-and-account-setup).
   The registry is the vetted list.
-- **Cap.** A route is *open* when its source reports `available()` and the
-  router permits dispatch (including registry, setup and cooldown checks).
-  The pass runs signups one at a time and stops as soon as N routes are open;
-  it does not close routes already opened by setup or earlier use. A pass
-  also makes at most N signup attempts. Untried candidates come first; failed candidates
+- **Cap.** A route counts toward the warm reserve when it is a `fit: "great"`
+  tool-capable ordinary coding route (`possible` and `poor` routes do not satisfy
+  the reserve), reports `available()`, is permitted by the router (registry, setup
+  and cooldown checks), and is not exhausted or near-depleted (`quotaObserved`
+  below 20% remaining when `limit > 0`, or zero remaining when no limit is
+  reported). Normal reserve passes run signups one at a time and stop as soon as
+  N healthy `great` routes are open (default N = 4, or `GRUNT_MAX_OPEN_ROUTES`)
+  or N signup attempts have been made; they do not close routes already opened
+  by setup or earlier use. Untried candidates come first; failed candidates
   rotate to the end after each attempt, so repeated failures can't starve the rest.
+  When a real automatic request hits confirmed pool exhaustion (`PoolExhaustedError`
+  / zero eligible routes), recovery runs an exhaustion pass that bypasses the
+  reserve cap and decouples failed attempts from N, trying eligible non-failed
+  candidates until at least one usable route opens (or all eligible candidates
+  for that pass have been tried).
 - **Driver.** Before each signup, the pass checks for an open tool-capable
   route eligible for the signup request. When a coding harness is installed,
   it hands Squire a fallback operator: the first harness found on `PATH`
@@ -282,17 +293,27 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 - **Loop.** `RegistrySync` fetches the registry every `REGISTRY_INTERVAL`
   (6 h, aligned to UTC midnight), keeping the ETag and the newer-publication
   rule. After each fetch it starts the [usage telemetry send](#4-usage-telemetry)
-  without waiting for it, and starts one acquisition pass. So do the earlier
-  recovery triggers: quota, logged-out and not-installed failures. So does a
-  route leaving the open set (an observed availability loss, bench, quota hold,
-  retirement or bar) when
-  fewer than 2 routes remain open, if a candidate remains whose signup has
-  not failed since the last registry fetch. Successful signups remain eligible
-  for reacquisition. A pass never starts another; failed signups wait for the
-  next fetch unless a request-failure trigger retries them. Only one
-  pass runs at a time, a trigger during a pass joins it, and none runs while
-  foreground `usegrunt setup` holds its session. After the
-  [setup flow](reference.md#free-api-and-account-setup) releases its session,
+  without waiting for it, and starts one acquisition pass. Between syncs,
+  acquisition is triggered dynamically by usage need:
+  - **Reserve dip on route drop:** whenever a route leaves the open set (an
+    observed availability loss, bench, quota hold, retirement or bar) and fewer
+    than N healthy `great` routes (default 4) remain open.
+  - **Concurrency saturation:** when a request is dispatched and active
+    concurrent requests are at least the count of ready, unexhausted `great`
+    coding routes while the reserve is below N.
+  - **Pre-exhaustion quota warning:** when a `great` coding route observes
+    fewer than 20% remaining in `quotaObserved` (`limit > 0`), proactively
+    triggering signup before it hits HTTP 429.
+  - **Confirmed pool exhaustion:** when an automatic request fails with
+    `PoolExhaustedError` / quota / unavailability, bypassing the reserve cap
+    until at least one new candidate opens.
+  All dynamic and exhaustion triggers skip candidates whose signup has already
+  failed since the last registry sync (`failedSinceSync`), remain non-blocking,
+  and share single-pass concurrency so failed signups cannot loop. Successful
+  signups remain eligible for reacquisition. Only one pass runs at a time, a
+  trigger during a pass joins it (and an exhaustion signal upgrades an in-flight
+  pass), and none runs while foreground `usegrunt setup` holds its session. After
+  the [setup flow](reference.md#free-api-and-account-setup) releases its session,
   setup explicitly notifies the daemon to start a pass for the remaining
   signups. The route a pass is signing up shows as connecting in status.
 - **Hot-add.** In the automatic pool, a newly listed shipped or declarative
