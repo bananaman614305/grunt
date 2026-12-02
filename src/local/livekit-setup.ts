@@ -177,7 +177,7 @@ export async function setupLiveKit(options: SetupOptions) {
       if (before.some(project => project.selector === receipt.projectSelector && project.id === receipt.projectId && project.url === receipt.projectURL)) {
         await nativeConfig(native);
         await verifyProject(binary, receipt.projectSelector, work, options.signal);
-        return;
+        return 'reused' as const;
       }
     } catch { options.signal?.throwIfAborted(); }
     // A fresh browser check replaces any previous billing approval immediately.

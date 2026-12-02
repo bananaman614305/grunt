@@ -52,6 +52,7 @@ export class Nvidia implements Source {
   constructor(private options: { directory?: string; fetcher?: typeof fetch; timeout?: number; loadGrant?: () => Promise<NvidiaGrant> } = {}) {}
   private get fetcher() { return this.options.fetcher ?? fetch; }
   private async grant() { return validateGrant(await (this.options.loadGrant?.() ?? readNvidiaGrant(this.options.directory))); }
+  hasConfiguredAccess() { return this.grant().then(() => true, () => false); }
   private hasModel(grant: NvidiaGrant, caller?: AbortSignal) {
     const key = createHash('sha256').update(JSON.stringify(grant)).digest('hex');
     if (this.catalog?.key === key && this.catalog.expires > Date.now()) return Promise.resolve(this.catalog.listed);

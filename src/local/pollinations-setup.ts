@@ -69,7 +69,7 @@ const eligible = (credential: Credential) => credential.service?.trim().toLowerC
 const owned = (credential: Credential) => (credential.label ?? credential.name)?.trim().toLowerCase() === POLLINATIONS_STORE.label;
 
 /** All secrets stay in Squire's vault or the private backend grant file. */
-export async function setupPollinations(options: PollinationsSetupOptions): Promise<void> {
+export async function setupPollinations(options: PollinationsSetupOptions): Promise<'reused' | void> {
   if (options.background) {
     const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(10000)]);
     try {
@@ -78,7 +78,7 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
       if (!approved.includes('pollinations') || (options.dataSharingApproved && !options.dataSharingApproved.includes('pollinations'))) throw foregroundNeeded();
       const saved = await bounded(() => readPollinationsGrant(options.directory), signal);
       await bounded(() => verifyPollinationsAccess(saved, { signal, ...(options.fetcher ? { fetcher: options.fetcher } : {}) }), signal);
-      return;
+      return 'reused';
     } catch { throw foregroundNeeded(); }
   }
   const approved = [...new Set([...(options.dataSharingApproved ?? []), ...await readDataSharingConsent(options.directory, DATA_SHARING_POLICIES.map(policy => policy.provider))])];
@@ -98,7 +98,7 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
       const saved = await bounded(() => readPollinationsGrant(options.directory), signal);
       await bounded(() => verifyPollinationsAccess(saved, guards), signal);
       options.notify?.('Pollinations: existing zero-budget free community GLM access verified');
-      return;
+      return 'reused';
     } catch (error) { if (signal.aborted) throw failure(); if (isAccountRefusal(error)) throw error; }
     // A failed fresh verification must never leave an older receipt usable.
     await invalidate();

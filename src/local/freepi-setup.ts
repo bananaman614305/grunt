@@ -13,7 +13,7 @@ export async function setupFreePi({ directory, squire, signal: caller, backgroun
 }) {
   if (!(await readDataSharingConsent(directory, ['freepi'])).includes('freepi')) throw new Error('Free-Pi requires its explicit material trace-sale approval');
   caller?.throwIfAborted();
-  if (await new FreePi({ directory, fetcher }).available()) { notify('Free-Pi: verified free account reused'); return; }
+  if (await new FreePi({ directory, fetcher }).available()) { notify('Free-Pi: verified free account reused'); return 'reused' as const; }
   if (background) throw new Error('Free-Pi needs foreground GitHub device authorization');
   const signal = AbortSignal.any([AbortSignal.timeout(900000), ...(caller ? [caller] : [])]);
   const post = async (path: string, body: unknown) => {

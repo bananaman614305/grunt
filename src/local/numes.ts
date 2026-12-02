@@ -81,6 +81,7 @@ export class Numes implements Source {
     return readDataSharingConsent(this.directory, [policy]).then(ids => ids.includes(policy));
   }
   private grant() { return this.options.loadGrant?.() ?? readFreeApiGrant(this.id, this.directory); }
+  hasConfiguredAccess() { return this.grant().then(() => true, () => false); }
   private metadataKey(base: string, headers: Headers, path: string) {
     return createHash('sha256').update(JSON.stringify([base, headers.get('Authorization'), path])).digest('hex');
   }

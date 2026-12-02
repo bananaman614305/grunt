@@ -110,9 +110,9 @@ export function start(env = process.env) {
       const ids: string[] = [];
       for (const adapter of recommendedAdapters(registry)) {
         const source = sources.sources.find(source => source.id === adapter.id);
-        if (!source || !routable(source.id) || !sources.needsSignup(source.id)) continue;
+        if (!source || !routable(source.id)) continue;
         if (isDeclarativeAppAdapter(adapter) && await isDeclarativeAppBackedOff(adapter.id, directory)) continue;
-        if (await configuredAccess(source) === false && sources.needsSignup(source.id)) ids.push(source.id);
+        if (await sources.signupCandidate(source)) ids.push(source.id);
       }
       return ids;
     },

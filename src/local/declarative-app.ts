@@ -214,6 +214,15 @@ export class DeclarativeApp implements Source {
     return this.entry()?.declarativeApp.execution === 'inference';
   }
 
+  async hasConfiguredAccess() {
+    const authFile = this.entry()?.declarativeApp.auth.authFile;
+    if (!authFile) return false;
+    try {
+      const file = await lstat(join(appSandboxPaths(this.id, this.directory).home, authFile));
+      return file.isFile() && !file.isSymbolicLink() && file.size > 0;
+    } catch { return false; }
+  }
+
   private async ready(signal: AbortSignal): Promise<{ adapter: DeclarativeAppAdapter; binaryRelPath: string }> {
     signal.throwIfAborted();
     const adapter = this.entry();
@@ -477,7 +486,7 @@ export async function setupDeclarativeApp(
     now?: () => number;
     backend?: SandboxBackend;
   }
-): Promise<void> {
+): Promise<'reused' | void> {
   const { directory, squire, notify, signal: caller } = options;
   const now = (options.now ?? Date.now)();
   if (declarativeAppRetired(adapter, now)) {
@@ -500,7 +509,7 @@ export async function setupDeclarativeApp(
 
   // Hold the per-app lock across auth recheck, backoff check, pre-login attempt
   // persistence, browser login, post-login verification, and final state update.
-  await withAppLock(`${resolve(directory)}:${adapter.id}`, async () => {
+  return await withAppLock(`${resolve(directory)}:${adapter.id}`, async () => {
     await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
     const state = (await readAppState(adapter.id, directory)) ?? installedState;
 
@@ -508,7 +517,7 @@ export async function setupDeclarativeApp(
     // never launch a second login.
     if (await checkAppAuth(adapter, directory, state.binaryRelPath, signal, options.backend)) {
       notify(`${adapter.id}: sandboxed app reused existing login`);
-      return;
+      return 'reused';
     }
 
     const auth = adapter.declarativeApp.auth;

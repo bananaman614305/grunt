@@ -99,6 +99,7 @@ export class FreePi implements Source {
     try { return await (this.options.loadToken?.() ?? readFreePiToken(this.directory)); }
     catch { throw new SourceError('logged_out', 'Free-Pi native login is required'); }
   }
+  hasConfiguredAccess() { return this.token().then(() => true, () => false); }
   private async read(path: string, signal: AbortSignal, token?: string, body?: unknown) {
     const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, path === '/me/stats' ? 'account' : path === '/client-version' ? 'models' : 'chat.completions')(`${FREEPI_BASE}${path}`, {
       method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal,

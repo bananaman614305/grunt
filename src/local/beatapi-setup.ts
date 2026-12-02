@@ -28,7 +28,7 @@ const ownedKey = (c: Credential) => typeof c?.service === 'string' && c.service.
   && (c.auth_strategy == null || c.auth_strategy === 'api_key')
   && Array.isArray(c.field_names) && c.field_names.some(f => typeof f === 'string' && ['value', 'apikey', 'key', 'token', 'secret'].includes(f.toLowerCase().replace(/[^a-z]/g, '')))
   && Array.isArray(c.allowed_hosts) && c.allowed_hosts[0] === BEATAPI_STORE.api_hosts[0];
-export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<void> {
+export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reused' | void> {
   // The caller may carry approvals already recorded by this wizard turn, but
   // an unknown or changed policy cannot silently inherit another provider's.
   if (!DATA_SHARING_POLICIES.some(policy => policy.provider === 'beatapi')) throw new Error('BeatAPI data-sharing policy is unavailable');
@@ -49,7 +49,7 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<void> 
     if (usage.credit_balance !== grant.baseline_balance) throw failure();
     if (grant.version !== 1 || options.background || !options.upgradeExisting) {
       options.notify?.('BeatAPI: existing verified free access reused');
-      return;
+      return 'reused';
     }
     verifiedLegacy = grant;
   } catch (error) {

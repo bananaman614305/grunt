@@ -520,6 +520,8 @@ export interface Source {
   // (5xx gateway errors, resets, first-output timeouts). See SlowUpstreamPolicy.
   slowUpstream?: SlowUpstreamPolicy | undefined;
   availabilityTimeoutMs?: number | undefined;
+  // Local access can remain configured when a live availability probe fails.
+  hasConfiguredAccess?(): Promise<boolean>;
   available(signal?: AbortSignal): Promise<boolean>;
   accountRefused?(): boolean;
   acceptsRequest?(request: ModelRequest): boolean;

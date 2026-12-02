@@ -85,7 +85,8 @@ it('rotates the two vetted free models through Grunt only after one shared coold
   await writeBeatAPIGrant(saved, directory);
   expect(await readBeatAPIGrant(directory)).toEqual(saved);
   const f = rotatingFixture();
-  const app = createLocalApp(new Sources([f.source]));
+  const sources = new Sources([f.source]);
+  const app = createLocalApp(sources);
   const chat = () => app.request('http://localhost:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request())
   });
@@ -95,9 +96,14 @@ it('rotates the two vetted free models through Grunt only after one shared coold
     expect((await response.json()).usage.prompt_tokens).toBe(210081);
     expect(f.dispatched.at(-1)).toBe(model);
     await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 60 });
+    expect(await f.source.available()).toBe(false);
+    expect(await sources.signupCandidate(f.source)).toBe(false);
     f.advance(60_000);
   }
   expect(f.dispatched).toEqual([BEATAPI_MODEL, BEATAPI_GLM_MODEL, BEATAPI_MODEL]);
+  await rm(beatapiGrantPath(directory));
+  expect(await sources.signupCandidate(f.source)).toBe(true);
+  await sources.close();
 });
 it('keeps an existing receipt pinned to DeepSeek after each successful request', async () => {
   await writeBeatAPIGrant(grant(), directory);

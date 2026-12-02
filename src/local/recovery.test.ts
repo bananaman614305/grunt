@@ -483,17 +483,21 @@ it('owns the setup lease during discovery and every signup, then releases it', a
 });
 
 
-it.each(['reused', 'unavailable', 'pre-signup error'])('does not count a %s setup result as a signup', async outcome => {
-  const dir = await directory(), signedUp = vi.fn();
-  const setup = vi.fn(async () => {
+it.each(['reused', 'unavailable', 'pre-signup error'])('does not count a %s setup result as a signup or an opening', async outcome => {
+  const dir = await directory(), signedUp = vi.fn(), notify = vi.fn();
+  const setup = vi.fn(async ({ onAccessReused }: { onAccessReused?: (id: string) => void }) => {
     if (outcome === 'pre-signup error') throw new Error('vault unavailable');
-    return { unavailable: outcome === 'unavailable' ? ['goedel'] : [] };
+    if (outcome === 'reused') onAccessReused?.('zro');
+    return { unavailable: outcome === 'unavailable' ? ['zro'] : [] };
   });
-  const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['goedel'], open: async () => 0, notify: () => {}, setup, signedUp });
+  const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro'], open: async () => 0, notify, setup, signedUp });
   try {
-    recovery.trigger();
-    await vi.waitFor(() => expect(setup).toHaveBeenCalledTimes(1));
-    await recovery.close();
+    recovery.exhausted();
+    await vi.waitFor(() => expect(notify).toHaveBeenCalledWith('grunt routes: no unopened providers left'));
+    await finished(dir);
+    expect(setup).toHaveBeenCalledTimes(1);
+    expect(notify.mock.calls.filter(([line]) => line === 'grunt routes: no unopened providers left')).toHaveLength(1);
+    expect(notify).not.toHaveBeenCalledWith('grunt routes: zro opened');
     expect(signedUp).not.toHaveBeenCalled();
   } finally { await recovery.close(); }
 });
@@ -501,14 +505,18 @@ it.each(['reused', 'unavailable', 'pre-signup error'])('does not count a %s setu
 describe('confirmed exhaustion and demand checks', () => {
   const adapters = (setup: ReturnType<typeof vi.fn>) => setup.mock.calls.map(call => (call as unknown as [{ adapters: string[] }])[0].adapters[0]);
 
-  it('bypasses stale open count on confirmed exhaustion and stops once a new route opens', async () => {
+  it('bypasses stale open count on exhaustion, skips reused access, and stops once a new route opens', async () => {
     const dir = await directory();
-    const setup = vi.fn(async () => ({ unavailable: [] }));
+    const setup = vi.fn(async ({ adapters, onAccessReused }: { adapters?: string[]; onAccessReused?: (id: string) => void }) => {
+      if (adapters?.[0] === 'zro') onAccessReused?.('zro');
+      return { unavailable: [] };
+    });
+    const notify = vi.fn();
     const recovery = new SourceRecovery({
       directory: dir,
       candidates: async () => ['zro', 'runcrate', 'livekit'],
       open: async () => RESERVE_GREAT_ROUTES + 2,
-      notify: () => {},
+      notify,
       setup
     });
     try {
@@ -517,9 +525,12 @@ describe('confirmed exhaustion and demand checks', () => {
       expect(setup).not.toHaveBeenCalled();
 
       recovery.exhausted();
-      await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
+      await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro', 'runcrate']));
       await finished(dir);
-      expect(adapters(setup)).toEqual(['zro']);
+      expect(adapters(setup)).toEqual(['zro', 'runcrate']);
+      expect(notify).toHaveBeenCalledWith('grunt routes: zro existing access reused');
+      expect(notify).toHaveBeenCalledWith('grunt routes: runcrate opened');
+      expect(notify).not.toHaveBeenCalledWith('grunt routes: no unopened providers left');
     } finally { await recovery.close(); }
   });
 

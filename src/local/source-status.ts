@@ -44,6 +44,7 @@ export interface SourceSnapshot {
   // whether its cached admission probe is still fresh enough to skip a new check.
   checkedAgoSeconds?: number;
   routable?: boolean;
+  acceptsPrivateContext?: boolean;
   probeFresh?: boolean;
   retryAt?: number;
   supportsFunctionTools?: boolean;

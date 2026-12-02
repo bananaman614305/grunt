@@ -110,7 +110,7 @@ export async function setupGemini(signupUrl: string, options: {
   if (!(await readDataSharingConsent(directory, [id])).includes(id)) throw new Error(`${id} requires data-sharing approval`);
   if (await verifiedGrant(directory).catch(() => undefined)) {
     notify(`${id}: saved free account reused`);
-    return;
+    return 'reused' as const;
   }
   if (options.background) throw new Error(`${id} has no verified free account`);
   const store = GEMINI_STORE;
