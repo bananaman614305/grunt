@@ -624,7 +624,9 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         const exhausted = err instanceof PoolExhaustedError && err.terminal;
         const type = invalid ? 'invalid_request_error' : exhausted ? 'pool_exhausted' : api === 'messages' ? 'api_error' : 'server_error';
         const code = exhausted ? 'globally_exhausted' : err.code;
-        return { err, exhausted, body: { ...(api === 'messages' ? { type: 'error' } : {}), error: { type, code, message: err.message } } };
+        const requestRefusedRoutes = api === 'chat' && err instanceof PoolExhaustedError ? err.requestRefusedRoutes : [];
+        const error = { type, code, message: err.message, ...(requestRefusedRoutes.length ? { request_refused_routes: requestRefusedRoutes } : {}) };
+        return { err, exhausted, body: { ...(api === 'messages' ? { type: 'error' } : {}), error } };
       };
       try {
         if (request.cwdSource === 'scratch') await mkdir(request.cwd, { recursive: true });

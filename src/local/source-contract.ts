@@ -28,22 +28,30 @@ export class SourceError extends Error {
   constructor(public code: ErrorCode, message: string, public retryAfter?: number, public output?: string, public diagnostics?: SafeDiagnosticMetadata) { super(message); }
 }
 
+export interface RouteSkip {
+  detail: string;
+  refusedRequest?: boolean;
+}
+
 // Returned when every candidate route failed or is unavailable. `terminal` distinguishes
 // hard global exhaustion (HTTP 402, stop retrying) from a short transient wait (HTTP 429).
 export class PoolExhaustedError extends SourceError {
   readonly terminal: boolean;
   readonly poolState: 'transient_error' | 'globally_exhausted';
+  readonly requestRefusedRoutes: readonly string[];
   constructor(message: string, options: {
     terminal: boolean;
     retryAfter?: number;
     code?: ErrorCode;
     diagnostics?: SafeDiagnosticMetadata;
     output?: string;
+    requestRefusedRoutes?: readonly string[];
   }) {
     super(options.code ?? 'quota', message, options.retryAfter, options.output, options.diagnostics);
     this.terminal = options.terminal;
     this.poolState = options.terminal ? 'globally_exhausted' : 'transient_error';
     this.failureCause = options.terminal ? 'exhausted' : 'transient';
+    this.requestRefusedRoutes = options.requestRefusedRoutes ?? [];
   }
 }
 

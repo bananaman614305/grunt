@@ -5,7 +5,7 @@ import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
 import { RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, estimatedMinInputTokens, estimatedRequestBytes, needsFunctionTools, toolCapable, NO_TOOL_SOURCE } from './source-contract.js';
-import type { Completion, ErrorCode, ModelRequest, SlowUpstreamPolicy, Source } from './source-contract.js';
+import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
@@ -391,10 +391,10 @@ export class StickyRouter {
       void launch(primary, releasePrimary);
     });
   }
-  async complete(request: ModelRequest, signal: AbortSignal, fallback?: (reason: SourceError, signal: AbortSignal) => Promise<Completion>, skipped = new Map<string, string>()): Promise<Completion> {
+  async complete(request: ModelRequest, signal: AbortSignal, fallback?: (reason: SourceError, signal: AbortSignal) => Promise<Completion>, skipped = new Map<string, RouteSkip>()): Promise<Completion> {
     return withRoutingWorkload(currentRoutingWorkload(request), () => this.route(request, signal, fallback, skipped));
   }
-  private async route(request: ModelRequest, signal: AbortSignal, fallback: ((reason: SourceError, signal: AbortSignal) => Promise<Completion>) | undefined, skipped: Map<string, string>): Promise<Completion> {
+  private async route(request: ModelRequest, signal: AbortSignal, fallback: ((reason: SourceError, signal: AbortSignal) => Promise<Completion>) | undefined, skipped: Map<string, RouteSkip>): Promise<Completion> {
     signal = AbortSignal.any([signal, this.shutdown.signal]);
     signal.throwIfAborted();
     await this.observation.refreshRoutingHistory();
@@ -474,7 +474,7 @@ export class StickyRouter {
       this.options.observe?.(source, reason, true);
       const code = reason === 'cooldown' || reason === 'retired' ? this.cooldown(source)?.code : undefined;
       const detail = observation.routeSkip(source, reason, code);
-      if (detail) skipped.set(source, detail);
+      if (detail) skipped.set(source, { detail, refusedRequest: reason === 'request_too_large' || reason === 'request_refused' });
     };
     const dispatchBlockReason = (id: string): DiagnosticEvent['reason'] => {
       const adapter = this.options.registry().adapters.find(a => a.id === id
@@ -810,14 +810,14 @@ export class StickyRouter {
               refused.add(source.id);
               if (failure.diagnostics?.failureReason === 'request_size') {
                 sizeRefused.add(source.id);
-                skipped.set(source.id, 'prompt exceeds route context or size limit');
+                skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });
               } else if (textRequest !== request && failure.diagnostics?.failureReason === 'request_body' && this.supportsInput(source.id, true)) {
                 imageRefusal ??= failure;
-                skipped.set(source.id, 'no free vision model is currently available');
+                skipped.set(source.id, { detail: 'no free vision model is currently available' });
               } else {
-                skipped.set(source.id, 'rejected the tool definitions or tool history');
+                skipped.set(source.id, { detail: 'rejected the tool definitions or tool history', refusedRequest: true });
               }
-            } else skipped.set(source.id, observation.routeFailure(source.id, failure.code) ?? 'request failed');
+            } else skipped.set(source.id, { detail: observation.routeFailure(source.id, failure.code) ?? 'request failed' });
             await this.recordFailure(source.id, failure, false, admittedAt);
           };
           const result = await this.raceAttempts(primary, signal, backup, run, source => { task.source = source.id; },
