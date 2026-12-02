@@ -13,6 +13,7 @@ import {
 } from '../registry.js';
 import type { Adapter, DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppErrorPatterns, DeclarativeAppOneshotOutput, Registry } from '../registry.js';
 import { openAcpClient } from './acp-client.js';
+import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import {
   appSandboxPaths,
   collectHostRuntimeMounts,
@@ -114,10 +115,10 @@ function extractOneshotReply(stdout: string, output: DeclarativeAppOneshotOutput
 function classifyCliError(id: string, combined: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
   const sample = stripAnsi(combined).slice(0, 16384);
   if (patterns?.quota && new RegExp(patterns.quota, 'i').test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
-  if (patterns?.loggedOut && new RegExp(patterns.loggedOut, 'i').test(sample)) return new SourceError('logged_out', `${id} requires sign-in`);
+  if (patterns?.loggedOut && new RegExp(patterns.loggedOut, 'i').test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
   if (patterns?.refused && new RegExp(patterns.refused, 'i').test(sample)) return new SourceError('refused', `${id} refused the request`);
   if (/quota|rate.?limit|usage.?limit|too many requests|credits?.*exhaust/i.test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
-  if (/not logged in|logged out|sign.?in|unauthorized|authentication required|login required|401/i.test(sample)) return new SourceError('logged_out', `${id} requires sign-in`);
+  if (/not logged in|logged out|sign.?in|unauthorized|authentication required|login required|401/i.test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
   return new SourceError('upstream', `${id} CLI request failed`);
 }
 
@@ -484,7 +485,7 @@ export async function setupDeclarativeApp(
   }
   const policy = declarativeAppDataSharingPolicy(adapter);
   if (!(await readDataSharingConsent(directory, [adapter.id], [policy])).includes(adapter.id)) {
-    throw new Error(`${adapter.id} requires current data-sharing approval`);
+    throw new Error(`${adapter.id} requires current data-sharing approval. Run: usegrunt add ${adapter.id}`);
   }
   const signal = AbortSignal.any([AbortSignal.timeout(600000), ...(caller ? [caller] : [])]);
 
@@ -519,10 +520,10 @@ export async function setupDeclarativeApp(
       throw new Error(`${adapter.id} sign-in is backed off until ${new Date(state.signupBackoffUntil).toISOString()}`);
     }
     if (options.background) {
-      throw new Error(`${adapter.id} requires foreground browser sign-in`);
+      throw new Error(`${adapter.id} requires foreground browser sign-in. Run: usegrunt add ${adapter.id}`);
     }
     if (!squire.signup) {
-      throw new Error(`${adapter.id} requires browser-capable Trusty Squire`);
+      throw new Error(`${adapter.id} requires browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
     }
 
     await options.connect?.();
@@ -631,7 +632,7 @@ export async function setupDeclarativeApp(
         }
       });
       if (failure) throw failure;
-      if (result.code !== 0 || !pairing) throw new Error(`${adapter.id} CLI login did not complete`);
+      if (result.code !== 0 || !pairing) throw new Error(`${adapter.id} CLI login did not complete. Run: usegrunt add ${adapter.id}`);
       let authed = false;
       if (!pairingSettled && squire.cancelSignup) {
         authed = await checkAppAuth(adapter, directory, state.binaryRelPath, signal, backend);
@@ -648,7 +649,7 @@ export async function setupDeclarativeApp(
         authed = await checkAppAuth(adapter, directory, state.binaryRelPath, signal, backend);
       }
       if (!authed) {
-        throw new Error(`${adapter.id} login completed but status check still reports signed out`);
+        throw new Error(`${adapter.id} login completed but status check still reports signed out. Run: usegrunt add ${adapter.id}`);
       }
       await writeAppState(adapter.id, {
         version: 1,

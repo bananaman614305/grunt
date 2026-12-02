@@ -30,7 +30,7 @@ export { configure } from './source-factory.js';
 export const HOST = '127.0.0.1';
 function positive(value: string | undefined, fallback: number): number {
   const number = value === undefined ? fallback : Number(value);
-  if (!Number.isSafeInteger(number) || number < 1) throw new Error('Pool size and timeout must be positive integers');
+  if (!Number.isSafeInteger(number) || number < 1) throw new Error('Pool size and timeout must be positive integers. Check GRUNT_PORT / GRUNT_MAX_OPEN_ROUTES or run: usegrunt --help');
   return number;
 }
 export function start(env = process.env) {
@@ -90,7 +90,7 @@ export function start(env = process.env) {
     return result;
   };
   const port = positive(gruntEnv('PORT', env), 8788);
-  if (port > 65535) throw new Error('GRUNT_PORT must be at most 65535');
+  if (port > 65535) throw new Error('GRUNT_PORT must be at most 65535. Set GRUNT_PORT to 1-65535 (or unset it), then run: usegrunt setup');
   // Open routes (docs/router.md): listed, not scout-retired or router-retired, and configured.
   const routable = (id: string) => {
     const adapter = registry.adapters.find(adapter => adapter.id === id);
@@ -219,26 +219,26 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       const { updateRuntime } = await import('./update.js');
       const result = await updateRuntime({ notify: line => console.log(line) });
       console.log(`${result.backup ? 'grunt updated to' : 'grunt already running'} ${result.version}; ${result.active ? `daemon ready on port ${result.port}` : 'service remains stopped'}`);
-    } catch (error) { console.error(error instanceof Error ? error.message : 'Could not update grunt'); process.exitCode = 1; }
+    } catch (error) { console.error(error instanceof Error ? error.message : 'Could not update grunt. Run: usegrunt update'); process.exitCode = 1; }
   } else if (process.argv[2] === 'status') {
     const { statusCommand } = await import('./dashboard.js');
     const { HARNESSES } = await import('./harnesses.js');
     try { await statusCommand(process.argv.slice(3), { harnesses: HARNESSES }); }
-    catch (error) { console.error(error instanceof Error ? error.message : 'Could not read grunt status'); process.exitCode = 1; }
+    catch (error) { console.error(error instanceof Error ? error.message : 'Could not read grunt status. Run: usegrunt status'); process.exitCode = 1; }
   } else if (process.argv[2] === 'ui' || process.argv[2] === 'dashboard') {
     try { const { uiCommand } = await import('./ui-server.js'); await uiCommand(process.argv.slice(3)); }
-    catch (error) { console.error(error instanceof Error ? error.message : 'Could not start the local Grunt UI'); process.exitCode = 1; }
+    catch (error) { console.error(error instanceof Error ? error.message : 'Could not start the local Grunt UI. Run: usegrunt ui --help'); process.exitCode = 1; }
   } else if (process.argv[2] === 'observe') {
     try { const { observeCommand } = await import('./observe-cli.js'); await observeCommand(process.argv.slice(3)); }
-    catch (error) { console.error(error instanceof Error ? error.message : 'Could not observe the local Grunt daemon'); process.exitCode = 1; }
+    catch (error) { console.error(error instanceof Error ? error.message : 'Could not observe the local Grunt daemon. Run: usegrunt observe --help'); process.exitCode = 1; }
   } else if (process.argv[2] === 'efficiency') {
     try { const { efficiencyCommand } = await import('./efficiency-cli.js'); await efficiencyCommand(process.argv.slice(3)); }
-    catch { console.error('Grunt efficiency command failed; check arguments and local measurement availability.'); process.exitCode = 1; }
+    catch { console.error('Grunt efficiency command failed; check arguments and local measurement availability. Run: usegrunt efficiency --help'); process.exitCode = 1; }
   } else if (process.argv[2] === 'execution-host') {
     try {
       const { executionHostCommand } = await import('./efficiency-host.js');
       await executionHostCommand(process.argv.slice(3));
-    } catch (error) { console.error(error instanceof Error ? error.message : 'Grunt execution host failed'); process.exitCode = 1; }
+    } catch (error) { console.error(error instanceof Error ? error.message : 'Grunt execution host failed. Run: usegrunt --help'); process.exitCode = 1; }
   } else if (process.argv[2] === 'jobs') {
     console.error('Grunt background jobs were removed. Use your coding harness\'s own background tasks and subagents (Claude Code, Codex and OpenCode have them built in).');
     process.exitCode = 1;
@@ -249,12 +249,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     try {
       const { vaultCommand } = await import('./vault-cli.js');
       await vaultCommand(process.argv.slice(3));
-    } catch (error) { console.error(error instanceof Error ? error.message : 'Grunt vault command failed'); process.exitCode = 1; }
+    } catch (error) { console.error(error instanceof Error ? error.message : 'Grunt vault command failed. Run: usegrunt vault --help'); process.exitCode = 1; }
   } else if (process.argv[2] === 'apps') {
     try {
       const { appsCommand } = await import('./app-sandbox.js');
       await appsCommand(process.argv.slice(3));
-    } catch (error) { console.error(error instanceof Error ? error.message : 'Grunt apps command failed'); process.exitCode = 1; }
+    } catch (error) { console.error(error instanceof Error ? error.message : 'Grunt apps command failed. Run: usegrunt apps list'); process.exitCode = 1; }
   } else if (['--help', '-h'].includes(process.argv[2] ?? '')) {
     console.log('Usage: usegrunt [setup | update | add <provider> [--force] | apps <list|clean [<id>|--all]> | vault <list|set|export|remove> | status [--watch] [--json] [--port <port>] | ui [--port <port>] [--ui-port <port>] [--no-open] [--bind <ip> | --tailscale] [--snapshot <file.html>] | observe [--limit <N>] [--json] [--port <port>] | efficiency metrics [--port <port>] [--since <epoch-ms>] [--until <epoch-ms>] | execution-host <serve|tick|status> --config <private-policy.json>]\n\nRun setup to connect free sources, apps to inspect or clean sandboxed CLI apps, vault to manage direct local API keys, update to refresh the installed daemon, status --watch for the terminal view, or ui (alias dashboard) for the local web console.\nRun observe --help for request, attempt, and daemon diagnostics.');
   } else if (['setup', 'add'].includes(process.argv[2] ?? '') || (!process.argv[2] && basename(process.argv[1]) === 'usegrunt' && process.env.GRUNT_DAEMON !== '1')) {
@@ -262,7 +262,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
     try {
       await wizard(process.argv[2] === 'add' ? process.argv[3] ?? '' : undefined, undefined, { force: process.argv[2] === 'add' && process.argv.slice(4).includes('--force') });
     }
-    catch (error) { console.error(error instanceof Error ? error.message : 'grunt setup failed'); process.exitCode = 1; }
+    catch (error) { console.error(error instanceof Error ? error.message : 'grunt setup failed. Run: npx usegrunt setup'); process.exitCode = 1; }
   } else if (!process.argv[2] || process.argv[2] === 'serve') start();
   else { console.error('Unknown grunt command. Run usegrunt --help.'); process.exitCode = 1; }
 }

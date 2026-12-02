@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { gruntEnv } from '../brand.js';
 import { executable } from './multiplexer.js';
 import { checkNousProfile, nousHermesPaths } from './nous.js';
+import { privateDirFixCommand, uvAndGitInstallGuidance, withRunHint } from './dependency-hints.js';
 
 const hermesRevision = 'd2184961137dce23c92dc587040ce652be6dcb61';
 const exec = promisify(execFile);
@@ -49,16 +50,26 @@ async function ensureHermes(directory: string, signal: AbortSignal) {
     return paths;
   } catch {
     signal.throwIfAborted();
-    if (gruntEnv('HERMES_ROOT')) throw new Error('The configured official Hermes Agent is missing its proxy dependencies');
+    if (gruntEnv('HERMES_ROOT')) throw new Error('The configured official Hermes Agent is missing its proxy dependencies. Unset GRUNT_HERMES_ROOT or run: usegrunt add nous');
     paths = nousHermesPaths(directory, { ...process.env, GRUNT_HERMES_ROOT: join(directory, 'nous-client') });
   }
-  let git: string, uv: string;
-  try { [git, uv] = await Promise.all([executable('git'), executable('uv')]); }
-  catch { throw new Error('Install uv and Git, or install the official Hermes Agent, then rerun usegrunt setup'); }
+  const [gitResult, uvResult] = await Promise.allSettled([executable('git'), executable('uv')]);
+  if (gitResult.status === 'rejected' || uvResult.status === 'rejected') {
+    const missing: ('git' | 'uv')[] = [
+      ...(gitResult.status === 'rejected' ? ['git' as const] : []),
+      ...(uvResult.status === 'rejected' ? ['uv' as const] : [])
+    ];
+    throw new Error(uvAndGitInstallGuidance(
+      'Install uv and Git, or install the official Hermes Agent, then rerun usegrunt setup.',
+      missing
+    ));
+  }
+  const git = gitResult.value;
+  const uv = uvResult.value;
   await mkdir(directory, { mode: 0o700, recursive: true });
   const parent = await lstat(directory);
   if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o777) !== 0o700) {
-    throw new Error('Nous installation needs a private Grunt configuration directory');
+    throw new Error(withRunHint('Nous installation needs a private Grunt configuration directory.', privateDirFixCommand(directory), 'usegrunt add nous'));
   }
   const stage = await mkdtemp(join(directory, '.nous-client-'));
   try {
@@ -84,7 +95,7 @@ async function ensureHermes(directory: string, signal: AbortSignal) {
     signal.throwIfAborted();
     // Another foreground setup may have finished the same installation.
     try { await checkRuntime(); }
-    catch { throw new Error('Could not install the pinned official Hermes Agent'); }
+    catch { throw new Error('Could not install the pinned official Hermes Agent. Verify git and uv are on PATH, then run: usegrunt add nous'); }
   } finally { await rm(stage, { recursive: true, force: true }); }
   await access(paths.python, constants.X_OK);
   await access(paths.entry, constants.R_OK);
@@ -95,7 +106,7 @@ export async function setupNous({ directory, background, signal: caller, notify,
   caller?.throwIfAborted();
   const signal = AbortSignal.any([...(caller ? [caller] : []), AbortSignal.timeout(1_080_000)]);
   if (!await checkNousProfile(directory, signal)) {
-    if (background || gruntEnv('SETUP_NO_HUMAN') === '1') throw new Error('Nous needs foreground Hermes device approval');
+    if (background || gruntEnv('SETUP_NO_HUMAN') === '1') throw new Error('Nous needs foreground Hermes device approval. Run: usegrunt add nous');
     let login: ChildProcessByStdio<null, Readable, null>;
     if (spawnLogin) login = spawnLogin();
     else {
@@ -103,7 +114,7 @@ export async function setupNous({ directory, background, signal: caller, notify,
       await mkdir(paths.home, { recursive: true, mode: 0o700 });
       const info = await lstat(paths.home);
       if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700) {
-        throw new Error('Nous needs a private Hermes profile');
+        throw new Error(withRunHint('Nous needs a private Hermes profile.', privateDirFixCommand(paths.home), 'usegrunt add nous'));
       }
       signal.throwIfAborted();
       login = spawn(paths.python, [paths.entry, 'auth', 'add', 'nous', '--type', 'oauth', '--no-browser', '--scope', 'inference:invoke'], {

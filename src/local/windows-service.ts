@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { daemonFile } from './daemon-files.js';
 import { openPrivateFile, writePrivateFileAtomic } from './private-file.js';
 import { xml } from './service-migration.js';
+import { serviceStatusCommand } from './dependency-hints.js';
 
 type Run = (command: string, args: string[]) => Promise<string>;
 const launcher = 'launch.mjs';
@@ -26,11 +27,11 @@ async function launcherEnvironment(directory: string): Promise<Record<string, st
   const file = await openPrivateFile(join(runtime(directory), launcher), constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const info = await file.stat();
-    if (!info.isFile() || info.size > 65536) throw new Error('The Grunt task launcher is unsafe');
+    if (!info.isFile() || info.size > 65536) throw new Error('The Grunt task launcher is unsafe. Run: npx usegrunt setup');
     const line = (await file.readFile('utf8')).split('\n')[0] ?? '';
-    if (!line.startsWith(prefix) || !line.endsWith(';')) throw new Error('The Grunt task launcher is invalid');
+    if (!line.startsWith(prefix) || !line.endsWith(';')) throw new Error('The Grunt task launcher is invalid. Run: npx usegrunt setup');
     const env = JSON.parse(line.slice(prefix.length, -1)) as Record<string, string>;
-    if (!env || env.GRUNT_CONFIG_DIR !== directory || Object.values(env).some(value => typeof value !== 'string')) throw new Error('The existing Grunt task uses a different configuration directory');
+    if (!env || env.GRUNT_CONFIG_DIR !== directory || Object.values(env).some(value => typeof value !== 'string')) throw new Error(`The existing Grunt task uses a different configuration directory. Inspect with: ${serviceStatusCommand({ platform: 'win32' })}`);
     return env;
   } finally { await file.close(); }
 }
@@ -58,7 +59,7 @@ async function query(directory: string, run: Run): Promise<Task | undefined> {
   if (!result) return;
   const task = JSON.parse(result) as Task;
   if (!task.limited || typeof task.node !== 'string' || !isAbsolute(task.node) || !/^node(?:\.exe)?$/i.test(basename(task.node))
-    || task.args !== argumentsFor(directory) || ![1, 2, 3, 4].includes(task.state)) throw new Error('The existing Windows task does not use the managed Grunt launcher');
+    || task.args !== argumentsFor(directory) || ![1, 2, 3, 4].includes(task.state)) throw new Error(`The existing Windows task does not use the managed Grunt launcher. Inspect with: ${serviceStatusCommand({ platform: 'win32' })}`);
   return task;
 }
 
@@ -76,7 +77,7 @@ export async function stopWindowsService(directory: string, run: Run) {
     if (idle(await query(directory, run))) return;
     await delay(250);
   }
-  throw new Error('Could not confirm the Grunt Windows task is stopped');
+  throw new Error(`Could not confirm the Grunt Windows task is stopped. Run: schtasks.exe /end /tn ${taskName(directory)}`);
 }
 
 export async function startWindowsService(directory: string, run: Run) {
@@ -89,7 +90,7 @@ export async function removeWindowsService(directory: string, run: Run) {
 
 export async function registerWindowsService(directory: string, run: Run) {
   const sid = (await run('whoami.exe', ['/user', '/fo', 'csv', '/nh'])).match(/"\s*,\s*"(S-1-(?:\d+-)*\d+)"\s*$/)?.[1];
-  if (!sid) throw new Error('Could not determine the Windows user for the Grunt task');
+  if (!sid) throw new Error('Could not determine the Windows user for the Grunt task. Verify Windows identity with: whoami.exe /user');
   // Separate the executable and arguments and remove Task Scheduler's default
   // time and battery limits. Logon and limited privileges match /sc onlogon /rl limited.
   const definition = `<?xml version="1.0" encoding="UTF-16"?>

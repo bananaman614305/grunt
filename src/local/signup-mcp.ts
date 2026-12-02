@@ -28,6 +28,7 @@ import { isDeclarativeAdapter, safePublicHttpsOrigin } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { resolveFallbackSquirePackage, resolveSquirePackage } from './squire-client-path.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
+import { SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND, withRunHint } from './dependency-hints.js';
 import {
   defaultProviderOrigin,
   extractCredentialSecret,
@@ -56,7 +57,11 @@ export const GRUNT_SIGNUP_SESSION_FILE = 'signup-session.json';
 
 type SignupSdk = typeof SignupSdkModule;
 
-export const SQUIRE_KIT_TOO_OLD = 'This Trusty Squire release runs signups in a separate browser profile; update Trusty Squire, then rerun usegrunt setup';
+export const SQUIRE_KIT_TOO_OLD = withRunHint(
+  'This Trusty Squire release runs signups in a separate browser profile; update Trusty Squire, then rerun usegrunt setup.',
+  SQUIRE_UPDATE_COMMAND,
+  'npx usegrunt setup'
+);
 
 // Grunt owns no browser profile. A kit that still exports its profile-isolation
 // check launches Chrome on an app-owned profile instead of the machine's broker.
@@ -211,7 +216,7 @@ export async function ensureEmbeddedSignupSession(
   // is reused and a new sign-in stops before it starts.
   const nonInteractive = options.noHuman === true || options.background === true;
   const blockInteractiveLogin = async (): Promise<never> => {
-    throw new Error('Squire login needs human verification; stopped before onboarding');
+    throw new Error(withRunHint('Squire login needs human verification; stopped before onboarding.', SQUIRE_CONNECT_COMMAND, 'npx usegrunt setup'));
   };
   const connectRuntime: SignupConnectRuntime | undefined = nonInteractive
     ? {

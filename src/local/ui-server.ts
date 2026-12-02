@@ -15,6 +15,7 @@ import { collectUiSnapshot, parseUiWindow } from './ui-data.js';
 import type { UiSnapshot, UiWindow } from './ui-data.js';
 import { renderStaticSnapshotHtml, renderUiHtml, renderUnauthorizedHtml, UI_CLIENT_JS, UI_CSS } from './ui-assets.js';
 import { renderTerminalQr } from './ui-qr.js';
+import { tailscaleConnectCommand } from './dependency-hints.js';
 
 export const DEFAULT_UI_PORT = 8789;
 const SESSION_COOKIE = 'grunt_ui_session';
@@ -56,14 +57,14 @@ function readCookie(header: string | undefined, name: string): string | undefine
 export function validateBindHost(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed || trimmed === '0.0.0.0' || trimmed === '::' || trimmed === '*') {
-    throw new Error('Refusing wildcard bind address; pass a specific loopback, LAN, or Tailscale IPv4 address');
+    throw new Error('Refusing wildcard bind address; pass a specific loopback, LAN, or Tailscale IPv4 address. Example: usegrunt ui --bind 127.0.0.1');
   }
-  if (!ipaddr.isValid(trimmed)) throw new Error(`Invalid bind IP address: ${trimmed}`);
+  if (!ipaddr.isValid(trimmed)) throw new Error(`Invalid bind IP address: ${trimmed}. Example: usegrunt ui --bind 127.0.0.1`);
   const parsed = ipaddr.parse(trimmed);
-  if (parsed.kind() !== 'ipv4') throw new Error('Only specific IPv4 addresses are supported for --bind');
+  if (parsed.kind() !== 'ipv4') throw new Error('Only specific IPv4 addresses are supported for --bind. Example: usegrunt ui --bind 127.0.0.1');
   const range = parsed.range();
   if (range !== 'loopback' && range !== 'private' && range !== 'carrierGradeNat') {
-    throw new Error(`Refusing non-private bind address (${range}); bind only to loopback, LAN, or Tailscale IPv4`);
+    throw new Error(`Refusing non-private bind address (${range}); bind only to loopback, LAN, or Tailscale IPv4. Example: usegrunt ui --bind 127.0.0.1`);
   }
   return parsed.toNormalizedString();
 }
@@ -433,7 +434,7 @@ export async function uiCommand(args: string[], deps: UiCommandDeps = {}): Promi
   const daemonPort = parseDaemonPort(portText, { min: 1, errorMessage: 'Invalid Grunt daemon port; must be between 1 and 65535' });
 
   if (values.snapshot !== undefined) {
-    if (!values.snapshot.trim()) throw new Error('Provide a file path for --snapshot');
+    if (!values.snapshot.trim()) throw new Error('Provide a file path for --snapshot. Example: usegrunt ui --snapshot grunt-status.html');
     const snap = await collectUiSnapshot({
       daemonPort,
       window: '24h',
@@ -446,11 +447,11 @@ export async function uiCommand(args: string[], deps: UiCommandDeps = {}): Promi
     return;
   }
 
-  if (values.bind && values.tailscale) throw new Error('Use either --bind <ip> or --tailscale, not both');
+  if (values.bind && values.tailscale) throw new Error('Use either --bind <ip> or --tailscale, not both. Example: usegrunt ui --tailscale');
   let bindHost = '127.0.0.1';
   if (values.tailscale) {
     const tsIp = detectTailscaleIpv4(deps.interfaces?.());
-    if (!tsIp) throw new Error('No Tailscale IPv4 address (100.64.0.0/10) found; pass --bind <ip> explicitly or connect Tailscale');
+    if (!tsIp) throw new Error(`No Tailscale IPv4 address (100.64.0.0/10) found; pass --bind <ip> explicitly or connect Tailscale. Run: ${tailscaleConnectCommand({ platform })} or usegrunt ui --bind <ip>`);
     bindHost = tsIp;
   } else if (values.bind) {
     bindHost = validateBindHost(values.bind);

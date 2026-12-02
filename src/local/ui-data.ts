@@ -178,7 +178,7 @@ function medianFromHistogram(histogram: readonly number[]): number | null {
 
 function actionCommandFor(source: SourceSnapshot): string | null {
   if (source.state === 'approval') return `usegrunt add ${source.id}`;
-  if (source.errorCode === 'logged_out') return `usegrunt add ${source.id}`;
+  if (source.errorCode === 'logged_out' || source.errorCode === 'not_installed') return `usegrunt add ${source.id}`;
   if (source.state === 'unavailable' && source.errorCode !== 'refused') return `usegrunt add ${source.id}`;
   return null;
 }
@@ -284,12 +284,12 @@ export async function collectUiSnapshot(options: {
       window: options.window,
       daemonPort: options.daemonPort,
       daemonReachable: false,
-      daemonError: error instanceof Error ? error.message : 'Local Grunt daemon unreachable',
+      daemonError: error instanceof Error ? error.message : 'Local Grunt daemon unreachable. Run usegrunt setup if the daemon is stopped.',
       daemonVersion: null,
       daemonUptimeMs: null,
       daemonReadiness: null,
       poolState: 'idle',
-      poolReason: `Local Grunt daemon unreachable on 127.0.0.1:${options.daemonPort}`,
+      poolReason: `Local Grunt daemon unreachable on 127.0.0.1:${options.daemonPort}. Run usegrunt setup if the daemon is stopped.`,
       activeRequests: 0,
       routableCount: 0,
       limitedCount: 0,

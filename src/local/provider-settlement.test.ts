@@ -175,7 +175,7 @@ it('waits for successful provider observers even after an unsupported provider f
     provider.resolve(); await observed.promise;
     expect(finished).toBe(false);
   } finally { provider.resolve(); observer.resolve(); }
-  expect((await pending as { reason: Error }).reason.message).toBe('Unsupported vetted adapter');
+  expect((await pending as { reason: Error }).reason.message).toBe('Unsupported vetted adapter. Run: usegrunt --help');
   expect(events).toContainEqual(['zro', true]);
 });
 

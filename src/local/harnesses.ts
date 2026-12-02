@@ -9,6 +9,7 @@ import { signupMcp } from './signup-mcp.js';
 import type { SignupAgent } from './signup-mcp.js';
 import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
+import { missingBinaryMessage } from './dependency-hints.js';
 
 // Writes a whole config file only when its text changes, after copying the old
 // file aside. Repeated setup runs therefore leave files and backups untouched.
@@ -38,7 +39,7 @@ async function readJson(path: string, what: string) {
   try { return objectOrEmpty(JSON.parse(await readFile(path, 'utf8')), what); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {};
-    throw new Error(`Cannot read ${what}; repair it before retrying setup`, { cause: error });
+    throw new Error(`Cannot read ${what}; repair it before retrying setup. Run: npx usegrunt setup`, { cause: error });
   }
 }
 
@@ -680,7 +681,7 @@ const piProvider = (port: number, contextWindow = PI_WORKING_CONTEXT_TOKENS) => 
   models: [{ id: 'grunt', name: 'grunt', reasoning: true, input: [...PI_MODEL_INPUT], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: { ...PI_MODEL_COMPAT } }] });
 interface PiContextOptions { workingContextTokens?: number; fromContextWindows?: readonly number[] }
 interface PiConfigureOptions extends PiContextOptions { env?: NodeJS.ProcessEnv }
-const piFailure = (reason: string) => new SetupRefusal(reason, `Cannot safely update Pi models config: ${reason}. Repair it before retrying setup`);
+const piFailure = (reason: string) => new SetupRefusal(reason, `Cannot safely update Pi models config: ${reason}. Repair it, then run: npx usegrunt setup`);
 // Group write is the umask 002 default (Ubuntu's per-user groups); write by every user is not.
 const privatePiMode = (mode: number) => process.platform === 'win32' || (mode & 0o002) === 0;
 function piContext(env: NodeJS.ProcessEnv, explicit?: number) {
@@ -917,7 +918,7 @@ export async function configureOpenCode(port = 8788): Promise<Change> {
   if (jsonc !== undefined) {
     const errors: Parameters<typeof parse>[1] = [];
     const saved = parse(jsonc, errors, { allowTrailingComma: true });
-    if (errors.length) throw new Error('Cannot read OpenCode JSONC config');
+    if (errors.length) throw new Error('Cannot read OpenCode JSONC config; repair it, then run: npx usegrunt setup');
     const providers = objectOrEmpty(objectOrEmpty(saved, 'OpenCode JSONC config').provider, 'OpenCode JSONC providers');
     if (JSON.stringify(providers.grunt) === JSON.stringify(openCodeProvider(port))) return profile();
     return combine(await writeConfig(path, applyEdits(jsonc, modify(jsonc, ['provider', 'grunt'], openCodeProvider(port), { formattingOptions: { insertSpaces: true, tabSize: 2 } }))), await profile());
@@ -1079,7 +1080,9 @@ export async function runHarness(binary: string, args: string[], env: Record<str
       };
       running.stdout.on('data', (chunk: Buffer) => { stdout = (stdout + chunk.toString()).slice(-65536); watch(stdout); });
       running.stderr.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-65536); watch(stderr); });
-      running.once('error', error => reject(new Error(error.name === 'AbortError' ? `${binary} did not answer within ${Math.round(timeoutMs / 1000)} seconds` : `Could not run ${binary}`)));
+      running.once('error', error => reject(new Error(error.name === 'AbortError'
+        ? `${binary} did not answer within ${Math.round(timeoutMs / 1000)} seconds`
+        : missingBinaryMessage(binary, `Could not run ${binary}`))));
       running.once('close', code => {
         const reason = setupFailureReason(new Error(stdout + '\n' + stderr));
         // A failed exit that prints the model's own error names it: a rate limit

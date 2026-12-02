@@ -10,6 +10,7 @@ import { routingFailureSignature, toolFailureSignature, currentRoutingWorkload, 
 import type { RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './provider-error.js';
+import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 
 // Negative admission evidence may delay discovery, never authorize dispatch.
 // Share one bounded window across routing, model-list and recovery metadata reads.
@@ -86,7 +87,7 @@ const detail: Record<SourceState, string> = {
   unknown: 'No runtime activity observed yet', available: 'Configured; awaiting a verified reply', ready: 'A successful reply was observed',
   answering: 'Request in progress', connecting: 'Setup or a background check is in progress', verifying: 'Setup is verifying this source', approval: 'Needs foreground verification',
   limited: 'Free quota or rate limit reached', error: 'Source failed; another source may answer', disabled: 'Routing is disabled',
-  unavailable: 'Not currently available; setup may be needed'
+  unavailable: 'Not currently available; run usegrunt setup'
 };
 
 // This observer records only events the runtime already performs. Reading a
@@ -206,7 +207,11 @@ export class SourceStatus {
         entry.failureCause = 'transient';
         entry.setupFailure = 'provider timed out during setup; retry later'; break;
       case 'Squire unavailable': case 'browser could not continue':
-        entry.setupFailure = 'setup incomplete: Squire could not finish; check Squire and rerun usegrunt setup'; break;
+        entry.setupFailure = `setup incomplete: Squire could not finish; run ${SQUIRE_CONNECT_COMMAND} then usegrunt setup`; break;
+      case 'required software unavailable':
+        entry.setupFailure = `setup incomplete: required software unavailable; run usegrunt add ${id}`; break;
+      case 'requires uv or a newer Python':
+        entry.setupFailure = `setup incomplete: requires uv or Python 3.12+; run usegrunt add ${id}`; break;
       default: entry.setupFailure = 'setup incomplete; run usegrunt setup'; break;
     }
   }
