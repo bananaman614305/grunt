@@ -106,6 +106,12 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
   orcarouter: { refill: 'provider-reported',
     detail: 'Models ending in -free are priced at $0 in /v1/models and never bill a wallet, subject to free-tier rate limits and GitHub-verified account access. Per-model free capacity limits return HTTP 429 with Retry-After.',
     documentation: 'https://docs.orcarouter.ai/routing/free-models' },
+  opper: { refill: 'daily', limits: [{ amount: 50, unit: 'requests', period: 'day', scope: 'account' }],
+    detail: 'Free accounts need no card. Free models are limited to 10 requests per minute each and 50 requests per day in total, per the Opper billing page. Zero-priced premium routes return HTTP 402 plan_required until a card is added. Exact reset time is unpublished.',
+    documentation: 'https://docs.opper.ai/overview/quickstart' },
+  zai: { refill: 'provider-reported',
+    detail: 'Routes listed as Free on the Z.ai pricing page carry no published quota or end date. Congestion returns HTTP 429 code 1305 and exhausted or unavailable balance returns HTTP 429 code 1113, with no published reset.',
+    documentation: 'https://docs.z.ai/guides/overview/pricing' },
 };
 
 export function providerQuotaPolicy(id: string): QuotaPolicy | undefined {

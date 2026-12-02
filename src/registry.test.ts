@@ -27,7 +27,7 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   // The owner excludes Cloudflare Qwen; the Cloudflare route pins Gemma 4.
   expect(bundledRegistry.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
   // Weak/tiny and unmeasured non-DeepSeek routes stay configured in the registry strictly as last-resort (`fit: 'poor'`).
-  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'omi', 'copilot'];
+  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot'];
   for (const id of lastResortIds) {
     const adapter = bundledRegistry.adapters.find(a => a.id === id);
     expect(adapter, id).toBeDefined();
@@ -248,10 +248,10 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'inferbase', 'kyrune', 'tokenrouter', 'opper', 'axforge', 'zai'
+    'inferbase', 'kyrune', 'tokenrouter', 'axforge'
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
-  for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter']) {
+  for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper', 'zai']) {
     const promoted = bundledRegistry.adapters.find(adapter => adapter.id === id);
     expect(isDeclarativeAdapter(promoted)).toBe(true);
   }
@@ -267,6 +267,20 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(sync.current.published).toBe(bundledRegistry.published);
   await sync.sync();
   expect(sync.current).toEqual(publishedRegistry(bundledRegistry));
+});
+it('publishes Opper and Z.ai as verified declarative OpenAI-compatible adapters', () => {
+  const opper = bundledRegistry.adapters.find(adapter => adapter.id === 'opper');
+  const zai = bundledRegistry.adapters.find(adapter => adapter.id === 'zai');
+  expect(isDeclarativeAdapter(opper) && isDeclarativeAdapter(zai)).toBe(true);
+  if (!isDeclarativeAdapter(opper) || !isDeclarativeAdapter(zai)) return;
+  expect([opper.declarative.baseUrl, opper.declarative.apiPath, opper.declarative.modelsEndpoint]).toEqual(['https://api.opper.ai', '/v3/compat/chat/completions', '/v3/compat/models']);
+  expect([zai.declarative.baseUrl, zai.declarative.apiPath, zai.declarative.modelsEndpoint]).toEqual(['https://api.z.ai', '/api/paas/v4/chat/completions', undefined]);
+  expect(opper.signup).toBe('https://platform.opper.ai/auth/new-user');
+  expect(opper.hints).toContain('6-digit code');
+  expect(zai.hints).toContain('Aliyun drag-slider');
+  const axforge = (bundledRegistry.candidates ?? []).find(candidate => candidate.id === 'axforge');
+  expect(axforge?.hints).toContain('id.atom9.com');
+  expect(axforge?.hints).toContain('Unlock your free tokens, or pay');
 });
 it('never sends an explicit registry override to another host', async () => {
   const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new Error('offline'));
