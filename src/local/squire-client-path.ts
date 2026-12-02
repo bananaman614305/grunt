@@ -30,6 +30,7 @@ export const SQUIRE_PROBE_TIMEOUT_MS = 15_000;
 
 const HINT_FILENAME = 'squire-client-path';
 const VERSIONS_DIR = 'versions';
+const BROKER_RUNTIME_MARKER = '.broker-service';
 const STATE_FILENAME = 'state.json';
 const MAX_METADATA_BYTES = 512 * 1024;
 const MAX_MANIFEST_BYTES = 256 * 1024;
@@ -810,11 +811,19 @@ async function pruneOldManagedVersions(versionsDir: string, keepVersion: string)
 
     for (const item of valid) {
       if (!retained.has(item.name)) {
+        // The user service may still execute this copy after Grunt updates.
+        if (await lstat(join(versionsDir, item.name, BROKER_RUNTIME_MARKER)).catch(() => undefined)) continue;
         await rm(join(versionsDir, item.name), { recursive: true, force: true }).catch(() => {});
       }
     }
   } catch {
     // Pruning older runtime copies is best-effort.
+  }
+}
+
+export function squireBrokerRuntimeMarker(directory: string, candidate: ResolvedSquirePackage): string | undefined {
+  if (candidate.source === 'managed' && candidate.version) {
+    return join(directory, SQUIRE_RUNTIME_DIR, VERSIONS_DIR, candidate.version, BROKER_RUNTIME_MARKER);
   }
 }
 

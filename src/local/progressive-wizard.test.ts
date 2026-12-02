@@ -2,11 +2,13 @@ import { mkdtemp, mkdir, chmod, rm, readFile, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { wizard } from './wizard.js';
+import { select } from '@clack/prompts';
+import { chooseSetupHarness, connectSquire, wizard } from './wizard.js';
 import { bundledRegistry } from '../registry.js';
 import type { setupFallbacks } from './fallback-setup.js';
 
 vi.mock('@clack/prompts', () => ({
+  select: vi.fn(async () => 'jev'),
   multiselect: vi.fn(async () => []), confirm: vi.fn(async () => false), isCancel: (value: unknown) => typeof value === 'symbol',
   intro: vi.fn(), outro: vi.fn(), note: vi.fn(), log: { info: vi.fn(), warn: vi.fn(), step: vi.fn(), message: vi.fn(), success: vi.fn(), error: vi.fn() },
   spinner: () => ({ start: vi.fn(), stop: vi.fn(), error: vi.fn(), clear: vi.fn() })
@@ -28,6 +30,33 @@ const actions = (ids = ['kilo', 'perch']) => ({
   connectHarness: vi.fn(async (..._args: unknown[]) => ({ change: undefined, answer: 'ready' })),
   setupFallbacks: vi.fn(async (_options: Parameters<typeof setupFallbacks>[0]) => ({ unavailable: [] as string[] }))
 });
+
+it.each([true, false])('explains the setup choices (Pi installed: %s)', async piInstalled => {
+  for (const binary of piInstalled ? ['pi', 'opencode'] : ['opencode']) {
+    await writeFile(join(directory, binary), '', { mode: 0o755 });
+  }
+  vi.stubEnv('PATH', directory);
+  vi.stubEnv('GRUNT_SETUP_NO_HUMAN', undefined);
+  vi.mocked(select).mockClear();
+  const stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+  try {
+    await chooseSetupHarness();
+  } finally {
+    if (stdinTTY) Object.defineProperty(process.stdin, 'isTTY', stdinTTY);
+    else Reflect.deleteProperty(process.stdin, 'isTTY');
+  }
+  expect(select).toHaveBeenCalledExactlyOnceWith({
+    message: 'Which coding agent should use Grunt?',
+    options: [
+      ...(piInstalled ? [{ value: 'pi', label: 'Pi', hint: 'Helps with signups and uses Grunt for coding' }] : []),
+      { value: 'opencode', label: 'OpenCode', hint: 'Helps with signups and uses Grunt for coding' },
+      ...(!piInstalled ? [{ value: 'install-pi', label: 'Install Pi', hint: 'Installs Pi for signups and coding with Grunt' }] : []),
+      { value: 'jev', label: 'No coding agent yet', hint: 'Browser helper handles signups. Add an agent later.' }
+    ]
+  });
+});
+
 it('serves and connects coding tools after the first verified provider while another signup is still waiting', async () => {
   const first = deferred(), late = deferred(), stub = actions();
   stub.setupFallbacks.mockImplementation(async options => {
@@ -331,8 +360,7 @@ it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving s
   expect(log.mock.calls.map(call => call[0])).toEqual([
     '… Checking Node.js and local service manager',
     `✓ Checked Node.js ${nodeMajor} and local service manager`,
-    '… Detecting installed coding harnesses',
-    available ? '✓ harness: pi' : '… harness: Squire alone',
+    available ? '✓ coding agent: Pi' : '… No coding agent yet',
     '… Loading provider registry',
     '… Checking provider data sharing settings',
     '✓ data sharing: on, no new sources',
@@ -340,7 +368,7 @@ it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving s
     '… Starting local Grunt daemon on port 8788',
     '✓ Started local Grunt daemon on port 8788',
     '… Checking anonymous Kilo access',
-    '… Testing model grunt with a live prompt',
+    '… Testing a live reply from Grunt',
     '✓ Verified model grunt answers live requests',
     ...(available ? ['… Configuring Pi to use grunt', '✓ Configured Pi to use grunt'] : []),
     '… Connecting Trusty Squire for background signups',
@@ -377,8 +405,77 @@ it('keeps a ready route when Squire bootstrap fails before the background handof
   await expect(wizard(undefined, { ...stub, chooseHarness: async () => undefined })).resolves.toBeUndefined();
   expect(stub.connectSquire).toHaveBeenCalledOnce();
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
-  expect(log.mock.calls.map(call => call[0])).toContain('✗ Trusty Squire: Squire unavailable (run: npx @trusty-squire/mcp connect)');
+  expect(log.mock.calls.map(call => call[0])).toContain('✗ Trusty Squire sign-in failed: the browser service could not be reached');
   expect(log.mock.calls.map(call => call[0])).toContain('Ready! 1 provider active; 1 more sign up in background.');
+});
+
+it('starts the missing broker and opens Google sign-in from the wizard', async () => {
+  vi.stubEnv('GRUNT_SETUP_NO_HUMAN', undefined);
+  const stub = actions(['kilo', 'zro']);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { HARNESSES } = await import('./harnesses.js');
+  const { BrowserSquire } = await import('./setup.js');
+  const sdk = new URL('../../node_modules/@trusty-squire/mcp/dist/signup.js', import.meta.url).href;
+  const pkg = join(directory, 'sdk');
+  const dist = join(pkg, 'dist');
+  const profile = join(directory, 'browser');
+  const socket = join(directory, 'missing.sock');
+  await mkdir(join(dist, 'install'), { recursive: true });
+  await mkdir(join(dist, 'bot'), { recursive: true });
+  await writeFile(join(pkg, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version: '1.2.5', type: 'module' }));
+  await writeFile(join(dist, 'bin.js'), 'export {};');
+  await writeFile(join(dist, 'bot', 'profile-path.js'), `export const currentProfileDir = () => ${JSON.stringify(profile)};`);
+  await writeFile(join(dist, 'install', 'broker-service.js'), `
+import { writeFile } from 'node:fs/promises';
+export async function installBrokerService(profile) {
+  await writeFile(new URL('../broker-started', import.meta.url), profile, { flag: 'wx' });
+}`);
+  await writeFile(join(dist, 'signup.js'), `
+import { existsSync } from 'node:fs';
+import { ensureSignupSession as ensure } from ${JSON.stringify(sdk)};
+const { connectBroker } = await import(new URL('bot/broker/discovery.js', ${JSON.stringify(sdk)}));
+export function ensureSignupSession(options) {
+  const started = Date.now();
+  let claimed = false;
+  return ensure({ ...options, existingSession: null }, {
+    readProfileAccount: async () => null,
+    detectAsn: async () => null,
+    issueMachineToken: async () => ({ machine_token: 'fixture_machine' }),
+    installInitiate: async () => ({
+      confirm_url: 'https://example.invalid/confirm', setup_code: 'DEMO-2345'
+    }),
+    hasDisplay: () => false,
+    requestCeremony: async request => {
+      if (!existsSync(new URL('./broker-started', import.meta.url))) {
+        // Retain one real SDK socket attempt, then advance past its deadline.
+        const clock = Date.now;
+        let reads = 0;
+        Date.now = () => clock() + (reads++ > 2 ? 10001 : 0);
+        try { await connectBroker(${JSON.stringify(socket)}, { ceremony: true, onDemand: false }); }
+        finally { Date.now = clock; }
+      }
+      return request.action === 'start'
+        ? { state: 'live', browser_location: { kind: 'virtual', url: 'https://example.invalid/browser' } }
+        : { state: claimed ? 'none' : 'live' };
+    },
+    sleep: async () => { claimed = true; },
+    readAccountSession: async () => claimed ? {
+      account_id: 'fixture', api_base_url: 'https://example.invalid', agent_session_token: 'fixture_session',
+      machine_token: 'fixture_machine', saved_at: new Date(started).toISOString()
+    } : null,
+    detectProviders: async () => ['google']
+  });
+}`);
+  await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], connectSquire,
+    createSquire: (onSignInOpen, onBrokerStart) => new BrowserSquire({ directory, onSignInOpen, onBrokerStart,
+      squireOptions: { packagedDir: pkg, bundled: false, autoUpdate: false,
+        env: { ...process.env, TRUSTY_SQUIRE_PROFILE_DIR: profile, TRUSTY_SQUIRE_BROKER_SOCKET: socket } } }) });
+  expect(await readFile(join(dist, 'broker-started'), 'utf8')).toBe(profile);
+  const output = write.mock.calls.map(([value]) => String(value)).join('');
+  expect(output).toMatch(/Starting Trusty Squire browser service[\s\S]*Trusty Squire sign-in code: DEMO-2345/);
+  expect(log.mock.calls.map(call => call[0])).toContain('✓ Connected Trusty Squire for background signups');
+  expect(stub.resumeBackground).toHaveBeenCalledOnce();
 });
 
 it('says why the anonymous Kilo model cannot drive signups', async () => {
@@ -723,6 +820,7 @@ it('checks anonymous OpenCode before any signup, so its row shows the state its 
   const { HARNESSES } = await import('./harnesses.js');
   const { BrowserSquire } = await import('./setup.js');
   const { SetupTable } = await import('./setup-table.js');
+  const background = vi.spyOn(SetupTable.prototype, 'setBackground');
   const rows = new Map<string, string>();
   const set = SetupTable.prototype.set;
   vi.spyOn(SetupTable.prototype, 'set').mockImplementation(function (this: InstanceType<typeof SetupTable>, kind, name, status) {
@@ -747,8 +845,8 @@ it('checks anonymous OpenCode before any signup, so its row shows the state its 
   await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire,
     probeOperator: vi.fn(async () => false), signupHarness: () => async () => {} });
   expect(stub.setupFallbacks.mock.calls.map(call => call[0].adapters)).toEqual([['opencode']]);
-  // Anonymous Kilo was attempted and handed off to background; untouched beatapi stays off-screen but is counted in background handoff.
-  expect(Object.fromEntries(rows)).toEqual({ kilo: 'background', opencode: '✓ ready' });
+  expect(Object.fromEntries(rows)).toEqual({ kilo: 'waiting', opencode: '✓ ready' });
+  expect(background).toHaveBeenCalledExactlyOnceWith(['kilo', 'beatapi']);
   expect(log.mock.calls.map(call => String(call[0]))).toContain(
     'Ready! 1 provider active; 2 more sign up in background.'
   );

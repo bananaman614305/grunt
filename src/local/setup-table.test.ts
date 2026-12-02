@@ -1,14 +1,24 @@
+import * as childProcess from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { select } from '@clack/prompts';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import type { setupFallbacks } from './fallback-setup.js';
 import { SetupTable } from './setup-table.js';
 import { withTerminal } from './terminal.js';
-import { wizard } from './wizard.js';
+import { chooseSetupHarness, wizard } from './wizard.js';
 
-vi.mock('@clack/prompts', () => Object.fromEntries(['text', 'password', 'confirm', 'select', 'multiselect'].map(name => [name, vi.fn(() => { throw new Error(`Unexpected prompt: ${name}`); })])));
+vi.mock('node:child_process', async original => {
+  const actual = await original<typeof childProcess>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
+vi.mock('@clack/prompts', () => ({
+  ...Object.fromEntries(['text', 'password', 'confirm', 'select', 'multiselect'].map(name => [name, vi.fn(() => { throw new Error(`Unexpected prompt: ${name}`); })])),
+  isCancel: (value: unknown) => typeof value === 'symbol'
+}));
 let directory: string | undefined;
 afterEach(async () => {
   vi.restoreAllMocks(); vi.unstubAllEnvs();
@@ -22,13 +32,18 @@ class Screen {
   lines: string[][] = [[]];
   row = 0;
   col = 0;
+  private top = 0;
   isTTY = true as const;
-  constructor(public columns: number) {}
-  private cell() { while (this.lines.length <= this.row) this.lines.push([]); return this.lines[this.row]!; }
+  constructor(public columns: number, public rows = 40) {}
+  private cell() {
+    this.top = Math.max(this.top, this.row - this.rows + 1);
+    while (this.lines.length <= this.row) this.lines.push([]);
+    return this.lines[this.row]!;
+  }
   write(data: string) {
     const pattern = /\x1b\[(\d*)([AJK])|\r|\n|[^\x1b\r\n]/gu;
     for (const [token, count, command] of data.matchAll(pattern)) {
-      if (command === 'A') { this.row = Math.max(0, this.row - Number(count || 1)); }
+      if (command === 'A') { this.row = Math.max(this.top, this.row - Number(count || 1)); }
       else if (command === 'K') this.cell().splice(0);
       else if (command === 'J') { this.cell().splice(this.col); this.lines.splice(this.row + 1); }
       else if (token === '\r') this.col = 0;
@@ -72,22 +87,60 @@ it.each([40, 50, 60, 80])('keeps each row on one line with no stale characters a
   }
 });
 
-it('keeps one table in place through a full setup run with interleaved output', async () => {
+it.each([1, 4, 12, 40])('summarizes overflowing provider rows without scrolling the live table (%i rows)', height => {
+  const screen = new Screen(54, height);
+  const table = new SetupTable(screen);
+  table.set('source', 'kilo', '✓ ready');
+  table.set('source', 'pollinations', 'skipped (browser needs confirmation)');
+  const background = Array.from({ length: 44 }, (_, i) => `provider-${i}`);
+  for (const id of background) table.set('source', id, 'connecting');
+  expect(screen.text()).toEqual(['1 ready · 44 in progress · 1 need attention']);
+  table.setBackground(background);
+  table.finish();
+  expect(screen.text()).toEqual(height === 1 ? ['44 more continue in the background'] : [
+    'name         status',
+    'kilo         ✓ ready',
+    'pollinations skipped (browser needs confirmation)',
+    '44 more continue in the background'
+  ]);
+});
+
+it('shows Pi installation and keeps one table in place through setup', async () => {
   directory = await mkdtemp(join(tmpdir(), 'grunt-setup-table-'));
   vi.stubEnv('GRUNT_CONFIG_DIR', directory);
+  vi.stubEnv('GRUNT_SETUP_NO_HUMAN', undefined);
+  vi.stubEnv('PATH', directory);
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'performance'] });
+  onTestFinished(() => vi.useRealTimers());
   const screen = new Screen(50);
-  const write = (chunk: unknown) => screen.write(String(chunk));
+  const frames: string[] = [];
+  const write = (chunk: unknown) => { frames.push(String(chunk)); return screen.write(String(chunk)); };
   for (const [name, value] of [['isTTY', true], ['columns', 50]] as const) {
     const previous = Object.getOwnPropertyDescriptor(process.stdout, name);
     Object.defineProperty(process.stdout, name, { configurable: true, value });
     onTestFinished(() => { if (previous) Object.defineProperty(process.stdout, name, previous); else Reflect.deleteProperty(process.stdout, name); });
+  }
+  for (const [name, value] of [['isTTY', true], ['setRawMode', vi.fn()]] as const) {
+    const previous = Object.getOwnPropertyDescriptor(process.stdin, name);
+    Object.defineProperty(process.stdin, name, { configurable: true, value });
+    onTestFinished(() => { if (previous) Object.defineProperty(process.stdin, name, previous); else Reflect.deleteProperty(process.stdin, name); });
   }
   vi.spyOn(process.stdout, 'write').mockImplementation(write);
   vi.spyOn(process.stderr, 'write').mockImplementation(write);
   // Vitest captures console itself; route it through stdout like Node does.
   vi.spyOn(console, 'log').mockImplementation((line: unknown) => { process.stdout.write(`${String(line)}\n`); });
   const ids = ['kilo', 'pollinations', 'zro', 'nous'];
-  const { HARNESSES } = await import('./harnesses.js');
+  const kiloFrames: string[] = [], smokeFrames: string[] = [];
+  const installFrames: string[] = [];
+  vi.mocked(select).mockResolvedValueOnce('install-pi');
+  vi.mocked(childProcess.spawn).mockImplementationOnce(() => {
+    const child = new EventEmitter();
+    installFrames.push(screen.text().at(-1)!);
+    vi.advanceTimersByTime(3100);
+    installFrames.push(screen.text().at(-1)!);
+    queueMicrotask(() => child.emit('exit', 0));
+    return child as ReturnType<typeof childProcess.spawn>;
+  });
   const { BrowserSquire } = await import('./setup.js');
   const squire = new BrowserSquire();
   vi.spyOn(squire, 'close').mockImplementation(async () => {});
@@ -114,16 +167,36 @@ it('keeps one table in place through a full setup run with interleaved output', 
     approveDataSharing: vi.fn(async options => { options.notice?.('Data sharing on: nous. Off: GRUNT_SETUP_NO_DATA_SHARING=1'); return { approved: ids, skipped: [] }; }),
     installService: vi.fn(async () => {}), checkService: vi.fn(async () => {}),
     // Grunt answers only once zro is ready, so three signups run under the table.
-    smokeTest: vi.fn<(port: number, signal: AbortSignal) => Promise<void>>().mockRejectedValueOnce(new Error('quota exhausted')).mockRejectedValueOnce(new Error('quota exhausted')).mockResolvedValue(),
+    smokeTest: vi.fn<(port: number, signal: AbortSignal) => Promise<void>>().mockImplementationOnce(async () => {
+      smokeFrames.push(screen.text().at(-1)!);
+      vi.advanceTimersByTime(2100);
+      smokeFrames.push(screen.text().at(-1)!);
+      throw new Error('quota exhausted');
+    }).mockRejectedValueOnce(new Error('quota exhausted')).mockResolvedValue(),
     resumeBackground: vi.fn(async () => {}),
-    checkServiceSources: vi.fn(async () => {}), checkFallbackServices: vi.fn(async () => {}),
+    checkServiceSources: vi.fn(async () => {}),
+    checkFallbackServices: vi.fn(async (_unavailable, _port, _notify, selected) => {
+      if (selected?.[0] !== 'kilo') return;
+      kiloFrames.push(screen.text().at(-1)!);
+      vi.advanceTimersByTime(3100);
+      kiloFrames.push(screen.text().at(-1)!);
+    }),
     connectHarnesses: vi.fn(async () => []), setupFallbacks: signups,
-    chooseHarness: vi.fn(async () => HARNESSES[0]!), connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
+    chooseHarness: chooseSetupHarness, connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
     signupHarness: vi.fn(() => async () => {}), probeOperator: vi.fn(async () => true), createSquire: () => squire
   });
   const text = screen.text();
+  const output = frames.join('');
+  expect(installFrames).toEqual(['… 0s Installing Pi', '… 3s Installing Pi']);
+  expect(childProcess.spawn).toHaveBeenCalledWith('npm', ['install', '--global', '@earendil-works/pi-coding-agent'], { stdio: 'ignore' });
+  expect(text).toContain('✓ Installed Pi coding harness');
+  expect(kiloFrames).toEqual(['… 0s Checking anonymous Kilo access', '… 3s Checking anonymous Kilo access']);
+  expect(smokeFrames).toEqual(['… 0s Testing a live reply from Grunt', '… 2s Testing a live reply from Grunt']);
+  expect(output).toContain('✓ Verified model grunt answers live requests');
+  expect(text.some(line => /^… \d+s /.test(line))).toBe(false);
   const at = (pattern: RegExp) => text.findIndex(line => pattern.test(line));
-  const steps = [/^… Checking Node\.js and local service manager$/, /^✓ harness: pi$/, /^✓ data sharing: on for nous\. Off: GRUNT_SETUP/, /^✓ Started local Grunt daemon on port \d+$/,
+  expect(output).toContain('… 0s Checking Node.js and local service manager');
+  const steps = [/^✓ Checked Node\.js \d+ and local service manager$/, /^✓ coding agent: Pi$/, /^✓ data sharing: on for nous\. Off: GRUNT_SETUP/, /^✓ Started local Grunt daemon on port \d+$/,
     /^✓ model: grunt \(kilo anonymous\)$/];
   const positions = steps.map(at);
   expect(positions.every(position => position >= 0)).toBe(true);
@@ -148,10 +221,11 @@ it('keeps one table in place through a full setup run with interleaved output', 
   for (const id of ['pollinations', 'zro']) expect(text.filter(line => line === `grunt setup: ${id}: debug`)).toHaveLength(1);
   // Setup ends once grunt answers; nous continues in the background.
   expect(text.some(line => /nous: debug/.test(line))).toBe(false);
-  const after = text.slice(header + 4).join('');
-  expect(after).toContain('… Connecting Trusty Squire for background signups');
+  expect(text[header + 4]).toBe('1 more continue in the background');
+  const after = text.slice(header + 5).join('');
+  expect(output).toContain('… 0s Connecting Trusty Squire for background');
   expect(after).toContain('✓ Connected Trusty Squire for background signups');
-  expect(after).toContain('… Handing remaining providers to background service');
+  expect(output).toContain('… 0s Handing remaining providers to background');
   expect(after).toContain('✓ Handed 1 remaining provider to background service');
   expect(after).toMatch(/Ready! 3 providers active; 1 more sign up in ?background\./);
   expect(after).toContain('→ Pi on grunt: pi --provider grunt --model grunt');
@@ -197,18 +271,24 @@ it('keeps row updates during a prompt and draws them once the prompt ends', asyn
   table.set('source', 'kilo', 'connecting');
   table.set('source', 'zro', 'connecting');
   table.start();
-  await withTerminal(async () => {
-    screen.write('Verify zro in your browser\n');
-    table.set('source', 'kilo', '✓ ready');
-    screen.write('Finished verifying zro? yes\n');
+  await table.wait('Signing up zro', async () => {
+    table.notice('Open the browser to continue');
+    expect(screen.text().at(-1)).toMatch(/^… \d+s Signing up zro$/);
+    await withTerminal(async () => {
+      screen.write('Verify zro in your browser\n');
+      table.set('source', 'kilo', '✓ ready');
+      expect(screen.text()).toEqual(['Open the browser to continue', 'Verify zro in your browser']);
+      screen.write('Finished verifying zro? yes\n');
+    });
+    expect(screen.text().at(-1)).toMatch(/^… \d+s Signing up zro$/);
   });
   table.set('source', 'zro', '✓ ready');
   table.finish();
-  expect(screen.text()).toEqual(['Verify zro in your browser', 'Finished verifying zro? yes', 'name status', 'kilo ✓ ready', 'zro  ✓ ready']);
+  expect(screen.text()).toEqual(['Open the browser to continue', 'Verify zro in your browser',
+    'Finished verifying zro? yes', 'name status', 'kilo ✓ ready', 'zro  ✓ ready']);
 });
 
 it('swallows arrow keys while live, hands stdin to a prompt, and keeps Ctrl+C', async () => {
-  const { EventEmitter } = await import('node:events');
   const screen = new Screen(50);
   const keys = Object.assign(new EventEmitter(), { isTTY: true, setRawMode: vi.fn(), resume: vi.fn(), pause: vi.fn() });
   const table = new SetupTable(screen, { live: false, capture: [screen], input: keys as unknown as NodeJS.ReadStream });
@@ -232,7 +312,6 @@ it('swallows arrow keys while live, hands stdin to a prompt, and keeps Ctrl+C', 
 });
 
 it('ignores keys during the steps before the table appears and restores the terminal at the end', async () => {
-  const { EventEmitter } = await import('node:events');
   const screen = new Screen(50);
   const keys = Object.assign(new EventEmitter(), { isTTY: true, setRawMode: vi.fn(), resume: vi.fn(), pause: vi.fn() });
   const table = new SetupTable(screen, { live: false, capture: [screen], input: keys as unknown as NodeJS.ReadStream });

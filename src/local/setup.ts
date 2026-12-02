@@ -505,6 +505,7 @@ export class BrowserSquire implements SetupSquire {
     signedUp?: (id: string, ok: boolean) => void;
     embeddedRuntime?: EmbeddedSignupRuntime;
     squireOptions?: SquireResolutionOptions;
+    onBrokerStart?: () => void;
     onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
   } = {}) {
     this.client = this.createEmbeddedClient();
@@ -839,6 +840,7 @@ export class BrowserSquire implements SetupSquire {
           signal: this.signal,
           noHuman: gruntEnv('SETUP_NO_HUMAN') === '1',
           ...(this.options.background !== undefined ? { background: this.options.background } : {}),
+          ...(this.options.onBrokerStart ? { onBrokerStart: this.options.onBrokerStart } : {}),
           ...(this.options.onSignInOpen ? { onSignInOpen: this.options.onSignInOpen } : {}),
           ...(this.options.squireOptions ? { squireOptions: this.options.squireOptions } : {})
         },
