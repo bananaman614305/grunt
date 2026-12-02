@@ -123,7 +123,7 @@ it('keeps one table in place through a full setup run with interleaved output', 
   });
   const text = screen.text();
   const at = (pattern: RegExp) => text.findIndex(line => pattern.test(line));
-  const steps = [/^… Checking Node\.js and local service manager$/, /^✓ harness: pi$/, /^✓ data sharing: on for nous\. Off: GRUNT_SETUP/, /^✓ Started local Grunt daemon on port \d+$/,
+  const steps = [/^… Checking Node\.js and local service manager$/, /^✓ coding agent: Pi$/, /^✓ data sharing: on for nous\. Off: GRUNT_SETUP/, /^✓ Started local Grunt daemon on port \d+$/,
     /^✓ model: grunt \(kilo anonymous\)$/];
   const positions = steps.map(at);
   expect(positions.every(position => position >= 0)).toBe(true);
