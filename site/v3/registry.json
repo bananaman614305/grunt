@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-01T18:33:00.003Z",
+  "published": "2026-12-02T00:36:38.445Z",
   "adapters": [
     {
       "id": "opencode",
@@ -476,8 +476,8 @@
     }
   ],
   "retired": [
-    "nous",
     "goedel",
+    "nous",
     "fikra"
   ]
 }

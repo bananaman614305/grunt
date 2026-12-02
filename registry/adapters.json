@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-01T18:33:00.000Z",
+  "published": "2026-12-02T00:36:38.443Z",
   "adapters": [
     {
       "id": "opencode",
@@ -178,24 +178,10 @@
       "model": "z-ai/glm-5.3-flash:free"
     },
     {
-      "id": "goedel",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.008333333333333333,
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:goedel",
-      "signup": "https://inference.goedelmachines.com/keys",
-      "model": "deepseek/deepseek-v4.1-flash",
-      "expires": "2026-11-30",
-      "hints": "On /keys type grunt in 'Key name', keep 'Free · prompts kept' selected, check the 'I agree to the Terms' checkbox, press 'Create key'. The new key (prefix sk-gm-free-) is shown with 'Copy key': press 'Copy key' so it is stored, then finish."
-    },
-    {
       "id": "fikra",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.008333333333333333,
+      "weight": 0.016666666666666666,
       "modalities": [
         "text"
       ],
@@ -1101,5 +1087,8 @@
       "url": "https://github.com/login/device",
       "goal": "Complete the official Free-Pi GitHub device sign-in for this user's existing GitHub identity. Enter the current device code {deviceCode}. Confirm the visible app is Free-Pi and asks only for read-only email scope. Use normal Squire OAuth controls and any required human approval. Do not create duplicate accounts, add cards, buy/earn credits, enable subscriptions, referrals or rewards, or change account settings. Free-Pi trace-sale terms have been separately approved by this user. Stop if different permissions or payment are requested. Do not expose a token or device authorization URL outside this private sign-in flow."
     }
-  }
+  },
+  "retired": [
+    "goedel"
+  ]
 }

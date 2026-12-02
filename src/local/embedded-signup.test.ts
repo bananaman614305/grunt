@@ -13,7 +13,7 @@ import { setupBeatAPI } from './beatapi-setup.js';
 import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, pollinationsGrantPath, readPollinationsGrant } from './pollinations.js';
 import { setupPollinations } from './pollinations-setup.js';
 import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
-import { migratedAdapter } from './fixtures/declarative-transport.js';
+import { legacyGoedelRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 
 let directory: string;
 
@@ -453,6 +453,7 @@ it('wires embedded capture into local Grunt vault for BeatAPI, Pollinations, and
 
     // Goedel (stores directly in vault.json and does not leave a legacy goedel.json file)
     vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-29T12:00:00Z'));
+    squire.useRegistry(() => legacyGoedelRegistry);
     const fetcher = vi.fn<typeof fetch>(async (url, init) => {
       expect(String(url)).toBe('https://api.goedelmachines.com/v1/key');
       expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${keys.goedel}`);
