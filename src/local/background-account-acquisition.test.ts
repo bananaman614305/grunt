@@ -22,9 +22,13 @@ vi.mock('./registry.js', async importOriginal => {
 
 import { start } from './main.js';
 import { SourceRecovery } from './recovery.js';
-import { Sources } from './source.js';
+import { SourceError, Sources } from './source.js';
 import { BrowserSquire } from './setup.js';
 import { DailyMaintenance } from './maintenance.js';
+import { DeclarativeApi } from './declarative-api.js';
+import * as fallbackSetup from './fallback-setup.js';
+import * as harnesses from './harnesses.js';
+import { readSetupSession } from './setup-session.js';
 import { bundledRegistry } from '../registry.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 
@@ -36,6 +40,60 @@ afterEach(async () => {
   vi.restoreAllMocks(); vi.clearAllMocks();
   await Promise.all(directories.splice(0).map(directory => rm(directory, { recursive: true, force: true })));
 });
+
+it.each([
+  { nonPoor: 2, poor: 10, limited: 0, opens: true },
+  { nonPoor: 10, poor: 0, limited: 4, opens: true },
+  { nonPoor: 10, poor: 0, limited: 0, opens: false }
+])('checks the signup cap with $nonPoor non-poor, $poor poor and $limited quota-limited routes', async ({ nonPoor, poor, limited, opens }) => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-recovery-cap-')); directories.push(directory);
+  const template = bundledRegistry.adapters.find(adapter => adapter.id === 'anyapi')!;
+  const candidate = 'signup-candidate';
+  const adapters = Array.from({ length: nonPoor + poor + 1 }, (_, index) => ({
+    ...template,
+    id: index === nonPoor + poor ? candidate : `test-route-${index}`,
+    fit: index < nonPoor || index === nonPoor + poor ? 'great' as const : 'poor' as const
+  }));
+  daemon.serve.mockReturnValue({ close: daemon.serverClose });
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockImplementation(async function (this: DeclarativeApi) { return this.id !== candidate; });
+  vi.spyOn(DeclarativeApi.prototype, 'complete').mockRejectedValue(new SourceError('quota', 'Fixture quota exhausted', 120));
+  const openRoute = vi.spyOn(Sources.prototype, 'openRoute');
+  vi.spyOn(Sources.prototype, 'needsSignup').mockImplementation(id => id === candidate);
+  vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
+  vi.spyOn(harnesses, 'signupDriver').mockResolvedValue(undefined);
+  const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockResolvedValue({ unavailable: [] });
+  const trigger = vi.spyOn(SourceRecovery.prototype, 'trigger').mockImplementation(() => {});
+  vi.spyOn(SourceRecovery.prototype, 'lowRoutes').mockResolvedValue(undefined);
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
+  const running = start({ GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18794' });
+  try {
+    daemon.options!.changed!({ ...bundledRegistry, adapters });
+    await vi.waitFor(() => expect(daemon.started).toHaveBeenCalledOnce(), WAIT);
+    const { fetch } = daemon.serve.mock.calls[0]![0] as { fetch: (request: Request) => Promise<Response> };
+    const base = 'http://127.0.0.1:18794';
+    for (const adapter of adapters.slice(0, limited)) {
+      const response = await fetch(new Request(`${base}/v1/chat/completions`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: adapter.id, cwd: directory, messages: [{ role: 'user', content: 'Say hello' }] })
+      }));
+      expect(response.status).toBe(402);
+    }
+    const status = await (await fetch(new Request(`${base}/v1/status`))).json() as { sources: { id: string; state: string }[] };
+    expect(status.sources.filter(source => source.state === 'limited').map(source => source.id)).toEqual(adapters.slice(0, limited).map(adapter => adapter.id));
+    trigger.mockRestore();
+    daemon.options!.synced!();
+    await vi.waitFor(() => expect(openRoute.mock.calls.length).toBeGreaterThanOrEqual(nonPoor), WAIT);
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+    if (opens) expect(signup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ adapters: [candidate], background: true }));
+    else expect(signup).not.toHaveBeenCalled();
+  } finally {
+    await running.close();
+    for (const signal of signals) for (const listener of process.listeners(signal)) {
+      if (!original.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
+    }
+  }
+}, WAIT.timeout * 2);
 
 it.each([
   { settings: { GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0' }, enabled: false },

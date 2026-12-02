@@ -19,7 +19,7 @@ import { RegistrySync } from './registry.js';
 import { PostHogTelemetry } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createSourceMaintenance } from './runtime-maintenance.js';
-import { MAX_OPEN_ROUTES, SourceRecovery, codingCapableRoute } from './recovery.js';
+import { MAX_OPEN_ROUTES, SourceRecovery, countsTowardRecovery } from './recovery.js';
 import { readKiloRoute, readSetupSession } from './setup-session.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { installedRuntimeVersion } from './runtime-version.js';
@@ -115,8 +115,10 @@ export function start(env = process.env) {
       }
       return ids;
     },
-    // Count routes that support client-owned function calls on ordinary requests.
-    open: async () => (await Promise.all(sources.sources.filter(source => codingCapableRoute(source, directory)).map(live))).filter(Boolean).length,
+    open: async () => {
+      const countable = sources.sources.filter(source => countsTowardRecovery(source, directory, registry.adapters.find(adapter => adapter.id === source.id)));
+      return (await Promise.all(countable.map(live))).filter(Boolean).length;
+    },
     // Driver candidates follow docs/router.md: a coding harness on model grunt,
     // which the router sends to the best open tool-capable route, then each free
     // model an installed harness CLI reaches on its own.

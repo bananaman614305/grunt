@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
-import { MAX_OPEN_ROUTES, SourceRecovery, codingCapableRoute } from './recovery.js';
+import { MAX_OPEN_ROUTES, SourceRecovery, countsTowardRecovery } from './recovery.js';
 import { OpenCode } from './opencode.js';
 import { FreePi } from './freepi.js';
 import { DeclarativeApi } from './declarative-api.js';
@@ -399,10 +399,11 @@ it.each(['reused', 'unavailable', 'pre-signup error'])('does not count a %s setu
 it('counts coding-capable routes including OpenCode and excludes public-only Free-Pi and Gödel', async () => {
   expect(MAX_OPEN_ROUTES).toBe(10);
   const dir = await directory();
-  expect(codingCapableRoute(new OpenCode(), dir)).toBe(true);
-  expect(codingCapableRoute(new FreePi({ directory: dir }), dir)).toBe(false);
-  expect(codingCapableRoute(new DeclarativeApi('goedel', { adapter: () => adapter, directory: dir }), dir)).toBe(false);
-  expect(codingCapableRoute(new Kilo({ directory: dir }), dir)).toBe(true);
+  const listed = (id: string) => bundledRegistry.adapters.find(entry => entry.id === id);
+  expect(countsTowardRecovery(new OpenCode(), dir, listed('opencode'))).toBe(true);
+  expect(countsTowardRecovery(new FreePi({ directory: dir }), dir, listed('freepi'))).toBe(false);
+  expect(countsTowardRecovery(new DeclarativeApi('goedel', { adapter: () => adapter, directory: dir }), dir, adapter)).toBe(false);
+  expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, listed('kilo'))).toBe(true);
 });
 
 it('records one fixed-text outcome line per opening', async () => {
