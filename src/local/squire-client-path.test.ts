@@ -15,6 +15,7 @@ import {
   probeSquireSignupEntry,
   resolveNpmCommand,
   resolveSquirePackage,
+  squireBrokerRuntimeMarker,
   squireClientPath
 } from './squire-client-path.js';
 import type { SquireInstallRun } from './squire-client-path.js';
@@ -429,25 +430,26 @@ describe('on-need @trusty-squire/mcp updates', () => {
     expect(afterCacheCleanup.SDK_MARKER).toBe('managed-1.2.6');
   });
 
-  it('prefers a newer packaged copy over an older managed copy and prunes old managed versions', async () => {
+  it.each([false, true])('prefers a newer packaged copy and preserves a broker runtime (%s)', async pinBrokerRuntime => {
     const oldPackaged = join(root, 'packaged-1.2.0');
     await writeFakeSquirePackage(oldPackaged, '1.2.0', { marker: 'packaged-1.2.0' });
     const installer = createFakeInstaller();
     let clock = 1_700_000_000_000;
 
     for (const version of ['1.2.1', '1.2.2', '1.2.3']) {
-      await resolveSquirePackage(configDir, {
+      const runtime = await resolveSquirePackage(configDir, {
         packagedDir: oldPackaged,
         bundled: false,
         fetcher: vi.fn<typeof fetch>(async () => registryResponse({ name: SQUIRE_PACKAGE_NAME, version })),
         run: installer.run,
         now: () => clock
       });
+      if (pinBrokerRuntime && version === '1.2.1') await writeFile(squireBrokerRuntimeMarker(configDir, runtime)!, '');
       clock += 20 * 60 * 1000;
     }
 
     const retained = (await readdir(join(configDir, SQUIRE_RUNTIME_DIR, 'versions'))).sort();
-    expect(retained).toEqual(['1.2.2', '1.2.3']);
+    expect(retained).toEqual(pinBrokerRuntime ? ['1.2.1', '1.2.2', '1.2.3'] : ['1.2.2', '1.2.3']);
 
     // After usegrunt upgrades to ship 1.4.0, packaged 1.4.0 wins over older managed 1.2.3.
     const newerPackaged = join(root, 'packaged-1.4.0');

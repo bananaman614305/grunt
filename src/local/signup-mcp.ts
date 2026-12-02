@@ -20,7 +20,6 @@ import type {
   SignupResult,
   SignupRunRuntime,
   SignupSession,
-  connectSignupProfile as connectSignupProfileFn,
   createSignupSession as createSignupSessionFn,
   ensureSignupSession as ensureSignupSessionFn,
   runSignup as runSignupFn
@@ -35,9 +34,11 @@ import {
   probeSquireSignupEntry,
   resolveFallbackSquirePackage,
   resolveSquirePackage,
-  sanitizeSquireEnv
+  sanitizeSquireEnv,
+  squireBrokerRuntimeMarker
 } from './squire-client-path.js';
 import type { ResolvedSquirePackage, SquireResolutionOptions } from './squire-client-path.js';
+import { SetupRefusal } from './setup-failure.js';
 import { SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND, withRunHint } from './dependency-hints.js';
 import {
   defaultProviderOrigin,
@@ -152,7 +153,6 @@ export function isSignupConfigError(error: unknown): boolean {
 
 export interface EmbeddedSignupRuntime {
   ensureSession?: typeof ensureSignupSessionFn;
-  connectSession?: typeof connectSignupProfileFn;
   createSignupSession?: typeof createSignupSessionFn;
   runSignup?: typeof runSignupFn;
   connectRuntime?: SignupConnectRuntime;
@@ -218,6 +218,7 @@ export function vaultProviderForService(service: string): VaultProvider | undefi
 const ISOLATED_CONNECT_SCRIPT = `
 import { createRequire } from 'node:module';
 import { existsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -241,7 +242,8 @@ process.on('message', async msg => {
   if (msg.kind !== 'start' || started) return;
   started = true;
   try {
-    const sdk = await import(pathToFileURL(msg.signupEntry).href);
+    const signupUrl = pathToFileURL(msg.signupEntry);
+    const sdk = await import(signupUrl.href);
     if ('assertIsolatedProfileDir' in sdk) {
       sendAndExit({ kind: 'error', name: 'Error', message: msg.kitTooOldMessage });
       return;
@@ -284,15 +286,15 @@ process.on('message', async msg => {
           installInitiate: blockInteractiveLogin
         }
       : undefined;
-    const connect = msg.reauthenticate ? sdk.connectSignupProfile : sdk.ensureSignupSession;
-    if (typeof connect !== 'function') throw new Error(msg.kitTooOldMessage);
-    const result = await connect(
+    let signInOpened = false;
+    const connect = () => sdk.ensureSignupSession(
       {
         sessionPath: msg.sessionPath,
         agentIdentity: 'grunt',
         consentOperatorInboxOtp: true,
         signal: abortController.signal,
         onSignInOpen: info => {
+          signInOpened = true;
           if (typeof process.send === 'function') {
             process.send({ kind: 'sign_in_open', info });
           }
@@ -300,6 +302,35 @@ process.on('message', async msg => {
       },
       connectRuntime
     );
+    let result;
+    try {
+      result = await connect();
+    } catch (error) {
+      // Only the SDK's no-dispatch socket refusal proves that the service is
+      // missing or down. A busy, outdated or differently bound broker stays in place.
+      if (msg.nonInteractive || !msg.recoverBroker || signInOpened
+        || !String(error?.message).startsWith('Trusty Squire broker not running: socket unavailable')) throw error;
+      abortController.signal.throwIfAborted();
+      process.send?.({ kind: 'broker_starting' });
+      try {
+        const { installBrokerService } = await import(new URL('./install/broker-service.js', signupUrl).href);
+        const { currentProfileDir } = await import(new URL('./bot/profile-path.js', signupUrl).href);
+        if (msg.brokerRuntimeMarker) {
+          await writeFile(msg.brokerRuntimeMarker, '', { mode: 0o600, flag: 'wx' }).catch(error => {
+            if (error.code !== 'EEXIST') throw error;
+          });
+        }
+        abortController.signal.throwIfAborted();
+        await installBrokerService(currentProfileDir());
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/NODE_MODULE_VERSION|was compiled against a different Node\\.js/i.test(message)) throw error;
+        sendAndExit({ kind: 'broker_setup_failed', message });
+        return;
+      }
+      abortController.signal.throwIfAborted();
+      result = await connect();
+    }
     if (result.status === 'already_connected' || result.status === 'connected') {
       sendAndExit({
         kind: 'ok',
@@ -324,6 +355,8 @@ process.on('message', async msg => {
 
 type IsolatedConnectMessage =
   | { kind: 'sign_in_open'; info: SignupCeremonyOpenInfo }
+  | { kind: 'broker_starting' }
+  | { kind: 'broker_setup_failed'; message: string }
   | { kind: 'ok'; state: 'existing' | 'installed'; session: SignupSession }
   | { kind: 'abi_mismatch'; message: string }
   | { kind: 'error'; name?: string; message: string };
@@ -332,9 +365,10 @@ async function runIsolatedEnsureSignupSession(input: {
   signupEntry: string;
   sessionPath: string;
   nonInteractive: boolean;
-  reauthenticate: boolean;
   rejectAbiMismatch: boolean;
   signal?: AbortSignal;
+  brokerRuntimeMarker?: string;
+  onBrokerStart?: () => void;
   onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
   squireOptions?: SquireResolutionOptions;
 }): Promise<{ state: 'existing' | 'installed'; session: SignupSession; sessionPath: string }> {
@@ -354,7 +388,7 @@ async function runIsolatedEnsureSignupSession(input: {
     );
 
     let stderr = '';
-    let outcome: Exclude<IsolatedConnectMessage, { kind: 'sign_in_open' }> | undefined;
+    let outcome: Exclude<IsolatedConnectMessage, { kind: 'sign_in_open' | 'broker_starting' }> | undefined;
     let settled = false;
     let aborted = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -406,6 +440,10 @@ async function runIsolatedEnsureSignupSession(input: {
     child.on('message', (raw: unknown) => {
       if (!raw || typeof raw !== 'object' || !('kind' in raw)) return;
       const msg = raw as IsolatedConnectMessage;
+      if (msg.kind === 'broker_starting') {
+        input.onBrokerStart?.();
+        return;
+      }
       if (msg.kind === 'sign_in_open') {
         if (input.onSignInOpen) {
           pendingCallbacks.push(Promise.resolve(input.onSignInOpen(msg.info)).catch(() => {}));
@@ -435,6 +473,16 @@ async function runIsolatedEnsureSignupSession(input: {
         }
         if (outcome?.kind === 'abi_mismatch') {
           finish(() => reject(new SquireNativeCrashError(undefined, typeof code === 'number' ? code : undefined, { abiMismatch: true })));
+          return;
+        }
+        if (outcome?.kind === 'broker_setup_failed') {
+          const message = outcome.message;
+          const reason = /working .*user manager|Failed to connect to bus/i.test(message)
+            ? 'the user service manager could not start the browser service'
+            : /not running after user service startup/i.test(message)
+              ? 'the browser service did not become ready after startup'
+              : 'the browser service could not be installed or started';
+          finish(() => reject(new SetupRefusal(reason, reason)));
           return;
         }
         if (outcome?.kind === 'error') {
@@ -468,7 +516,8 @@ async function runIsolatedEnsureSignupSession(input: {
         signupEntry: input.signupEntry,
         sessionPath: input.sessionPath,
         nonInteractive: input.nonInteractive,
-        reauthenticate: input.reauthenticate,
+        recoverBroker: Boolean(input.onBrokerStart),
+        brokerRuntimeMarker: input.brokerRuntimeMarker,
         rejectAbiMismatch: input.rejectAbiMismatch,
         kitTooOldMessage: SQUIRE_KIT_TOO_OLD
       });
@@ -496,7 +545,7 @@ export async function ensureEmbeddedSignupSession(
     signal?: AbortSignal;
     noHuman?: boolean;
     background?: boolean;
-    reauthenticate?: boolean;
+    onBrokerStart?: () => void;
     onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
     squireOptions?: SquireResolutionOptions;
   } = {},
@@ -511,26 +560,29 @@ export async function ensureEmbeddedSignupSession(
   // Without a person, an existing session (Grunt's or the profile's account)
   // is reused and a new sign-in stops before it starts.
   const nonInteractive = options.noHuman === true || options.background === true;
-  const reauthenticate = options.reauthenticate === true && !nonInteractive;
-  const runtimeConnect = reauthenticate ? runtime.connectSession : runtime.ensureSession;
-
-  if (!runtimeConnect && !runtime.connectRuntime) {
+  if (!runtime.ensureSession && !runtime.connectRuntime) {
     const resolutionOptions: SquireResolutionOptions | undefined =
       options.squireOptions || options.signal
         ? { ...options.squireOptions, ...(options.signal ? { signal: options.signal } : {}) }
         : undefined;
     const resolved = await resolveSquirePackage(directory, resolutionOptions);
-    const runCandidate = (candidate: ResolvedSquirePackage) =>
-      runIsolatedEnsureSignupSession({
+    let brokerRecoveryStarted = false;
+    const runCandidate = (candidate: ResolvedSquirePackage) => {
+      const marker = squireBrokerRuntimeMarker(directory, candidate);
+      return runIsolatedEnsureSignupSession({
         signupEntry: candidate.signupEntry,
         sessionPath,
         nonInteractive,
-        reauthenticate,
+        ...(!nonInteractive && options.onBrokerStart && !brokerRecoveryStarted ? {
+          onBrokerStart: () => { brokerRecoveryStarted = true; options.onBrokerStart!(); },
+          ...(marker ? { brokerRuntimeMarker: marker } : {})
+        } : {}),
         rejectAbiMismatch: candidate.source === 'managed',
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.onSignInOpen ? { onSignInOpen: options.onSignInOpen } : {}),
         ...(resolutionOptions ? { squireOptions: resolutionOptions } : {})
       });
+    };
     try {
       return await runCandidate(resolved);
     } catch (error) {
@@ -538,7 +590,7 @@ export async function ensureEmbeddedSignupSession(
       const shouldRetryFallback =
         resolved.source === 'managed'
         && (error instanceof SquireNativeCrashError
-          || (!isSignupConfigError(error) && !(error instanceof Error && /needs human verification/i.test(error.message))));
+          || (!(error instanceof SetupRefusal) && !isSignupConfigError(error) && !(error instanceof Error && /needs human verification/i.test(error.message))));
       if (shouldRetryFallback) {
         const fallback = await resolveFallbackSquirePackage(directory, resolutionOptions);
         if (fallback) {
@@ -557,7 +609,7 @@ export async function ensureEmbeddedSignupSession(
     }
   }
 
-  const sdk = runtimeConnect
+  const sdk = runtime.ensureSession
     ? undefined
     : await loadEmbeddedSignupSdk(
         directory,
@@ -578,7 +630,7 @@ export async function ensureEmbeddedSignupSession(
       }
     : runtime.connectRuntime;
 
-  const connect = runtimeConnect ?? (reauthenticate ? sdk!.connectSignupProfile : sdk!.ensureSignupSession);
+  const connect = runtime.ensureSession ?? sdk!.ensureSignupSession;
   const result = await connect(
     {
       sessionPath,

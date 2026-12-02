@@ -31,7 +31,7 @@ export class SetupTable {
   private live: boolean;
   private status = '';
   private background = 0;
-  private waits = new Set<{ label: string | (() => string); started: number }>();
+  private waits = new Set<{ label: string | (() => string); started: number; visibleLabel?: string }>();
   private ticker: NodeJS.Timeout | undefined;
   private held: string[] = [];
   private hooks: { stream: Stream; write: Write }[] = [];
@@ -257,6 +257,10 @@ export class SetupTable {
   private layout(columns: number) {
     const current = [...this.waits].at(-1);
     const label = typeof current?.label === 'function' ? current.label() : current?.label;
+    if (current && label !== undefined && label !== current.visibleLabel) {
+      if (current.visibleLabel !== undefined) current.started = performance.now();
+      current.visibleLabel = label;
+    }
     const status = current ? `… ${Math.floor((performance.now() - current.started) / 1000)}s ${label}` : this.status;
     const footer = status ? [status] : [];
     if (!this.tableVisible()) return { lines: footer, compact: false };

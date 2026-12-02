@@ -6,7 +6,6 @@ import { select } from '@clack/prompts';
 import { chooseSetupHarness, connectSquire, wizard } from './wizard.js';
 import { bundledRegistry } from '../registry.js';
 import type { setupFallbacks } from './fallback-setup.js';
-import type { EmbeddedSignupRuntime } from './signup-mcp.js';
 
 vi.mock('@clack/prompts', () => ({
   select: vi.fn(async () => 'jev'),
@@ -410,35 +409,71 @@ it('keeps a ready route when Squire bootstrap fails before the background handof
   expect(log.mock.calls.map(call => call[0])).toContain('Ready! 1 provider active; 1 more sign up in background.');
 });
 
-it('opens Google sign-in from the wizard after a saved Squire session is rejected', async () => {
+it('starts the missing broker and opens Google sign-in from the wizard', async () => {
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', undefined);
   const stub = actions(['kilo', 'zro']);
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
   const { HARNESSES } = await import('./harnesses.js');
   const { BrowserSquire } = await import('./setup.js');
-  const ensureSession = vi.fn<NonNullable<EmbeddedSignupRuntime['ensureSession']>>()
-    .mockRejectedValueOnce(new Error('Saved Squire session expired (HTTP 401)'));
-  const connectSession = vi.fn<NonNullable<EmbeddedSignupRuntime['connectSession']>>()
-    .mockImplementationOnce(async options => {
-      await options.onSignInOpen?.({
-        confirmUrl: 'https://example.invalid/confirm',
-        setupCode: 'DEMO-2345',
-        browserLocation: { kind: 'virtual', url: 'https://example.invalid/browser' }
-      });
-      return {
-        status: 'connected',
-        session: { apiBaseUrl: 'https://example.invalid', accountId: 'fixture',
-          agentSessionToken: 'fixture_session', machineToken: 'fixture_machine', savedAt: new Date().toISOString() },
-        providers: ['google'],
-        browserLocation: { kind: 'virtual', url: 'https://example.invalid/browser' }
-      };
-    });
+  const sdk = new URL('../../node_modules/@trusty-squire/mcp/dist/signup.js', import.meta.url).href;
+  const pkg = join(directory, 'sdk');
+  const dist = join(pkg, 'dist');
+  const profile = join(directory, 'browser');
+  const socket = join(directory, 'missing.sock');
+  await mkdir(join(dist, 'install'), { recursive: true });
+  await mkdir(join(dist, 'bot'), { recursive: true });
+  await writeFile(join(pkg, 'package.json'), JSON.stringify({ name: '@trusty-squire/mcp', version: '1.2.5', type: 'module' }));
+  await writeFile(join(dist, 'bin.js'), 'export {};');
+  await writeFile(join(dist, 'bot', 'profile-path.js'), `export const currentProfileDir = () => ${JSON.stringify(profile)};`);
+  await writeFile(join(dist, 'install', 'broker-service.js'), `
+import { writeFile } from 'node:fs/promises';
+export async function installBrokerService(profile) {
+  await writeFile(new URL('../broker-started', import.meta.url), profile, { flag: 'wx' });
+}`);
+  await writeFile(join(dist, 'signup.js'), `
+import { existsSync } from 'node:fs';
+import { ensureSignupSession as ensure } from ${JSON.stringify(sdk)};
+const { connectBroker } = await import(new URL('bot/broker/discovery.js', ${JSON.stringify(sdk)}));
+export function ensureSignupSession(options) {
+  const started = Date.now();
+  let claimed = false;
+  return ensure({ ...options, existingSession: null }, {
+    readProfileAccount: async () => null,
+    detectAsn: async () => null,
+    issueMachineToken: async () => ({ machine_token: 'fixture_machine' }),
+    installInitiate: async () => ({
+      confirm_url: 'https://example.invalid/confirm', setup_code: 'DEMO-2345'
+    }),
+    hasDisplay: () => false,
+    requestCeremony: async request => {
+      if (!existsSync(new URL('./broker-started', import.meta.url))) {
+        // Retain one real SDK socket attempt, then advance past its deadline.
+        const clock = Date.now;
+        let reads = 0;
+        Date.now = () => clock() + (reads++ > 2 ? 10001 : 0);
+        try { await connectBroker(${JSON.stringify(socket)}, { ceremony: true, onDemand: false }); }
+        finally { Date.now = clock; }
+      }
+      return request.action === 'start'
+        ? { state: 'live', browser_location: { kind: 'virtual', url: 'https://example.invalid/browser' } }
+        : { state: claimed ? 'none' : 'live' };
+    },
+    sleep: async () => { claimed = true; },
+    readAccountSession: async () => claimed ? {
+      account_id: 'fixture', api_base_url: 'https://example.invalid', agent_session_token: 'fixture_session',
+      machine_token: 'fixture_machine', saved_at: new Date(started).toISOString()
+    } : null,
+    detectProviders: async () => ['google']
+  });
+}`);
   await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], connectSquire,
-    createSquire: onSignInOpen => new BrowserSquire({ directory, onSignInOpen, embeddedRuntime: { ensureSession, connectSession } }) });
-  expect(ensureSession).toHaveBeenCalledOnce();
-  expect(connectSession).toHaveBeenCalledOnce();
-  expect(write.mock.calls.map(([value]) => String(value)).join('')).toContain('Trusty Squire sign-in code: DEMO-2345');
+    createSquire: (onSignInOpen, onBrokerStart) => new BrowserSquire({ directory, onSignInOpen, onBrokerStart,
+      squireOptions: { packagedDir: pkg, bundled: false, autoUpdate: false,
+        env: { ...process.env, TRUSTY_SQUIRE_PROFILE_DIR: profile, TRUSTY_SQUIRE_BROKER_SOCKET: socket } } }) });
+  expect(await readFile(join(dist, 'broker-started'), 'utf8')).toBe(profile);
+  const output = write.mock.calls.map(([value]) => String(value)).join('');
+  expect(output).toMatch(/Starting Trusty Squire browser service[\s\S]*Trusty Squire sign-in code: DEMO-2345/);
   expect(log.mock.calls.map(call => call[0])).toContain('✓ Connected Trusty Squire for background signups');
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
 });

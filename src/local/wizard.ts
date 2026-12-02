@@ -72,10 +72,6 @@ function logEmbeddedSignInOpen(info: SignupCeremonyOpenInfo, notify = console.lo
   }
   notify(`Trusty Squire sign-in code: ${info.setupCode}`);
 }
-function squireSignInRequired(error: unknown) {
-  return error instanceof Error
-    && /\b(?:not signed in|logged out|sign-in required|unauthorized|401|(?:expired|stale) session|session (?:has )?expired|session is stale)\b/i.test(error.message);
-}
 function squireSignInFailure(error: unknown) {
   const message = error instanceof Error ? error.message : '';
   if (/needs human verification/i.test(message)) return 'Google sign-in needs you to complete it in an interactive setup';
@@ -83,8 +79,7 @@ function squireSignInFailure(error: unknown) {
   if (/sign-in ended|sign-in expired/i.test(message)) return 'the sign-in window closed before Google sign-in finished';
   if (/cancelled/i.test(message)) return 'Google sign-in was cancelled';
   if (/timed out|timeout/i.test(message)) return 'Google sign-in timed out';
-  if (squireSignInRequired(error)) return 'the sign-in session was rejected';
-  if (/\b(?:fetch failed|network|ECONNREFUSED|ENOTFOUND|broker unavailable)\b/i.test(message)) return 'the browser service could not be reached';
+  if (/\b(?:fetch failed|network|ECONNREFUSED|ENOTFOUND|broker unavailable|broker not running)\b/i.test(message)) return 'the browser service could not be reached';
   const reason = setupFailureReason(error);
   return reason === 'Squire unavailable' || reason === 'setup failed' ? 'Google sign-in could not be started' : reason;
 }
@@ -92,7 +87,7 @@ export async function connectSquire(options: {
   squire?: BrowserSquire;
   signal?: AbortSignal;
   directory?: string;
-  reauthenticate?: boolean;
+  onBrokerStart?: () => void;
   onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
   embeddedRuntime?: EmbeddedSignupRuntime;
   squireOptions?: SquireResolutionOptions;
@@ -101,13 +96,13 @@ export async function connectSquire(options: {
   const squire = options.squire ?? new BrowserSquire({
     directory: options.directory ?? installedConfigRoot(),
     ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.onBrokerStart ? { onBrokerStart: options.onBrokerStart } : {}),
     onSignInOpen: options.onSignInOpen ?? logEmbeddedSignInOpen,
     ...(options.embeddedRuntime ? { embeddedRuntime: options.embeddedRuntime } : {}),
     ...(options.squireOptions ? { squireOptions: options.squireOptions } : {})
   });
   try {
-    if (options.reauthenticate) await squire.connect(true);
-    else await squire.connect();
+    await squire.connect();
     options.signal?.throwIfAborted();
     return squire.connectState;
   } finally {
@@ -636,7 +631,10 @@ export async function prepareHarnesses(port: number, options: HarnessOptions = {
 export async function connectHarnesses(port: number, options: HarnessOptions = {}) {
   return (await prepareHarnesses(port, options))();
 }
-const wizardActions = { smokeTest, resumeBackground, probeOperator: probeSetupOperator, chooseHarness: chooseSetupHarness, connectHarness, signupHarness, listFreeModels, installedSources, createSquire: (onSignInOpen: (info: SignupCeremonyOpenInfo) => void) => new BrowserSquire({ directory: installedConfigRoot(), onSignInOpen }), banner, preflight, connectSquire, setup, setupFallbacks, installService, configurePi, checkService, checkFallbackServices, loadRegistry, checkServiceSources, connectHarnesses, prepareHarnesses, approveDataSharing };
+const wizardActions = { smokeTest, resumeBackground, probeOperator: probeSetupOperator, chooseHarness: chooseSetupHarness, connectHarness, signupHarness, listFreeModels, installedSources,
+  createSquire: (onSignInOpen: (info: SignupCeremonyOpenInfo) => void, onBrokerStart: () => void) =>
+    new BrowserSquire({ directory: installedConfigRoot(), onSignInOpen, onBrokerStart }),
+  banner, preflight, connectSquire, setup, setupFallbacks, installService, configurePi, checkService, checkFallbackServices, loadRegistry, checkServiceSources, connectHarnesses, prepareHarnesses, approveDataSharing };
 type Optional = 'probeOperator' | 'chooseHarness' | 'connectHarness' | 'signupHarness' | 'listFreeModels' | 'installedSources' | 'createSquire' | 'banner' | 'loadRegistry' | 'checkServiceSources' | 'connectHarnesses' | 'prepareHarnesses' | 'configurePi' | 'approveDataSharing';
 // Shown whenever the build reports usage; docs/router.md#4-usage-telemetry lists every field.
 export const TELEMETRY_NOTICE = '✓ usage telemetry: on, required to use Grunt (anonymous daily counts to PostHog US; no prompts, keys or paths)';
@@ -656,22 +654,25 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     const effectiveAddIds = supportedAddIds(loadedRegistry);
     if (!effectiveAddIds.includes(add)) throw new Error(`Choose a supported provider: ${effectiveAddIds.join(', ')}. Run: usegrunt add <provider>`);
   }
-  let signInOpened = false;
+  let squireStage: string | undefined;
+  const onBrokerStart = () => {
+    squireStage = 'Starting Trusty Squire browser service';
+    if (!process.stdout.isTTY) table.notice(`… ${squireStage}`);
+  };
   const onSignInOpen = (info: SignupCeremonyOpenInfo) => {
-    signInOpened = true;
+    squireStage = 'Waiting for Google sign-in';
     logEmbeddedSignInOpen(info, line => table.notice(line));
   };
-  const squire = actions.createSquire?.(onSignInOpen);
+  const squire = actions.createSquire?.(onSignInOpen, onBrokerStart);
   let session: Awaited<ReturnType<typeof beginSetupSession>> | undefined;
   let connection: Promise<unknown> | undefined;
   let closing: Promise<void> | undefined;
   const closeSquire = () => closing ??= (async () => { await squire?.close(); })();
   const abortSetup = () => { void closeSquire().catch(() => {}); };
-  const connectState = (reauthenticate = false) => connection ??= actions.connectSquire({
-    ...(squire ? { squire } : { onSignInOpen }), ...(session ? { signal: session.signal } : {}),
-    ...(reauthenticate ? { reauthenticate: true } : {})
-  });
-  const squireWait = (name: string) => () => signInOpened ? 'Waiting for Google sign-in' : name;
+  const connectState = () => connection ??= actions.connectSquire({
+    ...(squire ? { squire } : { onSignInOpen, onBrokerStart }), ...(session ? { signal: session.signal } : {})
+  }).finally(() => { squireStage = undefined; });
+  const squireWait = (name: string) => () => squireStage ?? name;
   const connect = async (stepSummary = 'Connecting Trusty Squire for provider signups') => {
     if (connection) await connection;
     else await table.wait(squireWait(stepSummary), connectState, true);
@@ -1035,15 +1036,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     let squireNativeCrashed = false;
     if (revised && (connection || background.length)) {
       try {
-        await table.wait(squireWait('Connecting Trusty Squire for background signups'), async () => {
-          try { await connectState(); }
-          catch (error) {
-            session!.signal.throwIfAborted();
-            if (signInOpened || gruntEnv('SETUP_NO_HUMAN') === '1' || !squireSignInRequired(error)) throw error;
-            connection = undefined;
-            await connectState(true);
-          }
-        }, true);
+        await table.wait(squireWait('Connecting Trusty Squire for background signups'), connectState, true);
         console.log('✓ Connected Trusty Squire for background signups');
       } catch (error) {
         session.signal.throwIfAborted();

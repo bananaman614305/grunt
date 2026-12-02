@@ -499,6 +499,7 @@ export class BrowserSquire implements SetupSquire {
     signedUp?: (id: string, ok: boolean) => void;
     embeddedRuntime?: EmbeddedSignupRuntime;
     squireOptions?: SquireResolutionOptions;
+    onBrokerStart?: () => void;
     onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
   } = {}) {
     this.client = this.createEmbeddedClient();
@@ -822,18 +823,18 @@ export class BrowserSquire implements SetupSquire {
     controller.abort(new Error('Provider signup cancelled'));
     await this.finishSession(provider);
   }
-  connect(reauthenticate = false): Promise<void> {
-    return this.connection ??= this.connectOnce(reauthenticate).catch(error => { this.connection = undefined; throw error; });
+  connect(): Promise<void> {
+    return this.connection ??= this.connectOnce().catch(error => { this.connection = undefined; throw error; });
   }
-  private async connectOnce(reauthenticate: boolean) {
+  private async connectOnce() {
     try {
       const connected = await ensureEmbeddedSignupSession(
         {
           directory: this.directory,
           signal: this.signal,
           noHuman: gruntEnv('SETUP_NO_HUMAN') === '1',
-          reauthenticate,
           ...(this.options.background !== undefined ? { background: this.options.background } : {}),
+          ...(this.options.onBrokerStart ? { onBrokerStart: this.options.onBrokerStart } : {}),
           ...(this.options.onSignInOpen ? { onSignInOpen: this.options.onSignInOpen } : {}),
           ...(this.options.squireOptions ? { squireOptions: this.options.squireOptions } : {})
         },
