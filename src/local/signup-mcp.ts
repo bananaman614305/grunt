@@ -130,7 +130,15 @@ export async function loadEmbeddedSignupSdk(
     if (resolved.source === 'managed') {
       const fallback = await resolveFallbackSquirePackage(directory, options);
       if (fallback) {
-        return await loadCandidate(fallback);
+        try {
+          return await loadCandidate(fallback);
+        } catch (fallbackError) {
+          if (options?.signal?.aborted) throw fallbackError;
+          if (error instanceof SquireNativeCrashError && !(fallbackError instanceof SquireNativeCrashError)) {
+            throw error;
+          }
+          throw fallbackError;
+        }
       }
     }
     throw error;
@@ -347,10 +355,16 @@ async function runIsolatedEnsureSignupSession(input: {
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     const pendingCallbacks: Promise<void>[] = [];
 
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
+
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
-      if (killTimer) clearTimeout(killTimer);
       input.signal?.removeEventListener('abort', onAbort);
       fn();
     };
@@ -364,9 +378,16 @@ async function runIsolatedEnsureSignupSession(input: {
       }
       if (child.exitCode === null && child.signalCode === null) {
         child.kill('SIGTERM');
-        killTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-        }, 2000);
+        if (!killTimer) {
+          // Keep escalation active until the child actually exits so a process
+          // stuck in native code or ignoring SIGTERM is terminated promptly.
+          killTimer = setTimeout(() => {
+            killTimer = undefined;
+            if (child.exitCode === null && child.signalCode === null) {
+              child.kill('SIGKILL');
+            }
+          }, 2000);
+        }
       }
       finish(() => reject(input.signal?.reason ?? new Error('Squire connection cancelled')));
     };
@@ -389,11 +410,15 @@ async function runIsolatedEnsureSignupSession(input: {
       outcome = msg;
     });
 
+    child.once('exit', clearKillTimer);
+
     child.once('error', error => {
+      clearKillTimer();
       finish(() => reject(error));
     });
 
     child.once('close', (code, signal) => {
+      clearKillTimer();
       void Promise.allSettled(pendingCallbacks).then(() => {
         if (aborted || input.signal?.aborted) {
           finish(() => reject(input.signal?.reason ?? new Error('Squire connection cancelled')));
@@ -507,7 +532,15 @@ export async function ensureEmbeddedSignupSession(
       if (shouldRetryFallback) {
         const fallback = await resolveFallbackSquirePackage(directory, resolutionOptions);
         if (fallback) {
-          return await runCandidate(fallback);
+          try {
+            return await runCandidate(fallback);
+          } catch (fallbackError) {
+            if (options.signal?.aborted) throw fallbackError;
+            if (error instanceof SquireNativeCrashError && !(fallbackError instanceof SquireNativeCrashError)) {
+              throw error;
+            }
+            throw fallbackError;
+          }
         }
       }
       throw error;

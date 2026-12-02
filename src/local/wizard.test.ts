@@ -874,6 +874,159 @@ it('shows the native recovery block and cache-reset command on a managed NODE_MO
   expect(lines).toContain('Ready! 1 provider active now (background signups paused until Squire connects).');
 });
 
+it('preserves the native recovery block and cache-reset command when fallback throws an ordinary error after a managed ABI mismatch', async () => {
+  const { HARNESSES } = await import('./harnesses.js');
+  const { BrowserSquire } = await import('./setup.js');
+  const { SQUIRE_ABI_FILENAME, SQUIRE_CRASH_RESET_COMMAND, SQUIRE_RUNTIME_DIR, currentSquireNodeAbi } = await import('./squire-client-path.js');
+  const { readSetupSession } = await import('./setup-session.js');
+
+  const versionDir = join(consentDir, SQUIRE_RUNTIME_DIR, 'versions', '1.2.5');
+  const pkgDir = join(versionDir, 'node_modules', '@trusty-squire', 'mcp');
+  await mkdir(join(consentDir, SQUIRE_RUNTIME_DIR), { mode: 0o700 });
+  await mkdir(join(consentDir, SQUIRE_RUNTIME_DIR, 'versions'), { mode: 0o700 });
+  await mkdir(versionDir, { mode: 0o700 });
+  await mkdir(join(pkgDir, 'dist', 'bot'), { recursive: true, mode: 0o700 });
+  await writeFile(join(versionDir, SQUIRE_ABI_FILENAME), JSON.stringify(currentSquireNodeAbi()) + '\n', { mode: 0o600 });
+  await writeFile(
+    join(pkgDir, 'package.json'),
+    JSON.stringify({ name: '@trusty-squire/mcp', version: '1.2.5', type: 'module' }),
+    { mode: 0o600 }
+  );
+  await writeFile(join(pkgDir, 'dist', 'bin.js'), 'export default {};\n', { mode: 0o600 });
+  await writeFile(join(pkgDir, 'dist', 'signup.js'), 'export async function ensureSignupSession() { return { status: "already_connected", session: {} }; }\n', { mode: 0o600 });
+  await writeFile(join(pkgDir, 'dist', 'bot', 'sqlite-native.js'), 'export {};\n', { mode: 0o600 });
+  const sqliteDir = join(versionDir, 'node_modules', 'better-sqlite3');
+  await mkdir(sqliteDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(sqliteDir, 'package.json'), JSON.stringify({ name: 'better-sqlite3', version: '12.11.1', main: 'index.js' }), { mode: 0o600 });
+  await writeFile(
+    join(sqliteDir, 'index.js'),
+    'throw new Error("The module better_sqlite3.node was compiled against a different Node.js version using NODE_MODULE_VERSION 127. This version of Node.js requires NODE_MODULE_VERSION 137.");\n',
+    { mode: 0o600 }
+  );
+
+  // Create a packaged fallback that imports cleanly but fails with an ordinary error on connect.
+  const fallbackPkgDir = join(consentDir, 'fallback-squire-ordinary-error');
+  const fallbackMarker = join(consentDir, 'fallback-attempted.txt');
+  await mkdir(join(fallbackPkgDir, 'dist'), { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(fallbackPkgDir, 'package.json'),
+    JSON.stringify({ name: '@trusty-squire/mcp', version: '1.2.4', type: 'module' }),
+    { mode: 0o600 }
+  );
+  await writeFile(join(fallbackPkgDir, 'dist', 'bin.js'), 'export default {};\n', { mode: 0o600 });
+  await writeFile(
+    join(fallbackPkgDir, 'dist', 'signup.js'),
+    `import { writeFileSync } from 'node:fs';
+export async function ensureSignupSession() {
+  writeFileSync(${JSON.stringify(fallbackMarker)}, 'attempted\\n');
+  throw new Error('broker socket unavailable');
+}\n`,
+    { mode: 0o600 }
+  );
+
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const squire = new BrowserSquire({
+    directory: consentDir,
+    squireOptions: { packagedDir: fallbackPkgDir, bundled: false, autoUpdate: false }
+  });
+  const resumeBackground = vi.fn(async () => {});
+  const ids = ['kilo', 'zro'];
+
+  await expect(wizard(undefined, {
+    preflight: vi.fn(async () => {}),
+    connectSquire: vi.fn(async opts => connectSquire({ ...opts, directory: consentDir })),
+    setup: vi.fn(async () => ({})),
+    setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
+    installedSources: vi.fn(async () => ''),
+    loadRegistry: vi.fn(async () => ({
+      registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) },
+      origin: 'remote' as const
+    })),
+    approveDataSharing: vi.fn(async () => ({ approved: ids, skipped: [] })),
+    installService: vi.fn(async () => {}),
+    checkService: vi.fn(async () => {}),
+    checkServiceSources: vi.fn(async () => {}),
+    checkFallbackServices: vi.fn(async () => {}),
+    smokeTest: vi.fn(async () => {}),
+    resumeBackground,
+    chooseHarness: vi.fn(async () => HARNESSES[0]!),
+    connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
+    createSquire: () => squire
+  })).resolves.toBeUndefined();
+
+  expect(await readFile(fallbackMarker, 'utf8')).toBe('attempted\n');
+  expect(await readSetupSession(consentDir)).toBeUndefined();
+  expect(resumeBackground).toHaveBeenCalledOnce();
+  const lines = log.mock.calls.map(call => String(call[0]));
+  expect(lines).toContain('! Trusty Squire native addon crashed (Node ABI mismatch)');
+  expect(lines).toContain('  Reset cache and reconnect:');
+  expect(lines).toContain(`  ${SQUIRE_CRASH_RESET_COMMAND}`);
+  expect(lines).toContain('Ready! 1 provider active now (background signups paused until Squire connects).');
+  expect(lines.some(line => line.startsWith('✗ Trusty Squire:'))).toBe(false);
+});
+
+it('escalates to SIGKILL when cancellation aborts a Squire child that ignores SIGTERM', async () => {
+  const fakeSquirePkg = join(consentDir, 'fake-squire-ignores-sigterm');
+  const pidFile = join(consentDir, 'squire-child.pid');
+  await mkdir(join(fakeSquirePkg, 'dist'), { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(fakeSquirePkg, 'package.json'),
+    JSON.stringify({ name: '@trusty-squire/mcp', version: '1.2.5', type: 'module' }),
+    { mode: 0o600 }
+  );
+  await writeFile(join(fakeSquirePkg, 'dist', 'bin.js'), 'export default {};\n', { mode: 0o600 });
+  await writeFile(
+    join(fakeSquirePkg, 'dist', 'signup.js'),
+    `import { writeFileSync } from 'node:fs';
+export async function ensureSignupSession() {
+  process.on('SIGTERM', () => {});
+  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+  await new Promise(() => {
+    setInterval(() => {}, 1000);
+  });
+}\n`,
+    { mode: 0o600 }
+  );
+
+  const controller = new AbortController();
+  const pending = connectSquire({
+    directory: consentDir,
+    signal: controller.signal,
+    squireOptions: { packagedDir: fakeSquirePkg, bundled: false, autoUpdate: false }
+  });
+
+  let childPid: number | undefined;
+  try {
+    await vi.waitFor(async () => {
+      const raw = (await readFile(pidFile, 'utf8')).trim();
+      expect(raw).toMatch(/^\d+$/);
+      childPid = Number(raw);
+    }, { timeout: 5000, interval: 50 });
+
+    // Child is alive before abort.
+    expect(() => process.kill(childPid!, 0)).not.toThrow();
+
+    controller.abort(new Error('cancel setup'));
+    await expect(pending).rejects.toThrow('cancel setup');
+
+    // Escalation timer remains active after cancellation and terminates the SIGTERM-ignoring child via SIGKILL.
+    await vi.waitFor(() => {
+      let alive = true;
+      try {
+        process.kill(childPid!, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') alive = false;
+        else throw error;
+      }
+      expect(alive).toBe(false);
+    }, { timeout: 6000, interval: 100 });
+  } finally {
+    if (childPid !== undefined) {
+      try { process.kill(childPid, 'SIGKILL'); } catch {}
+    }
+  }
+}, 15000);
+
 it('streams onSignInOpen and returns session cleanly from the isolated child connect process', async () => {
   const fakeSquirePkg = join(consentDir, 'fake-squire-isolated-ok');
   await mkdir(join(fakeSquirePkg, 'dist'), { recursive: true });
