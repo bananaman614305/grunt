@@ -33,6 +33,7 @@ import { installedRuntimeVersion, runningRuntimeVersion } from './runtime-versio
 import { select, isCancel } from '@clack/prompts';
 import { registerWindowsService, removeWindowsService, startWindowsService, stopWindowsService, taskScheduler, windowsService, writeWindowsLauncher } from './windows-service.js';
 import { SQUIRE_CRASH_RESET_COMMAND, SquireNativeCrashError, saveSquireClientPath } from './squire-client-path.js';
+import type { SquireResolutionOptions } from './squire-client-path.js';
 
 export const configDir = (env = process.env) => configRoot(env);
 export async function command(binary: string, args: string[], interactive = false, signal?: AbortSignal, env?: NodeJS.ProcessEnv) {
@@ -58,13 +59,15 @@ export async function connectSquire(options: {
   directory?: string;
   onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
   embeddedRuntime?: EmbeddedSignupRuntime;
+  squireOptions?: SquireResolutionOptions;
 } = {}) {
   options.signal?.throwIfAborted();
   const squire = options.squire ?? new BrowserSquire({
     directory: options.directory ?? installedConfigRoot(),
     ...(options.signal ? { signal: options.signal } : {}),
     onSignInOpen: options.onSignInOpen ?? logEmbeddedSignInOpen,
-    ...(options.embeddedRuntime ? { embeddedRuntime: options.embeddedRuntime } : {})
+    ...(options.embeddedRuntime ? { embeddedRuntime: options.embeddedRuntime } : {}),
+    ...(options.squireOptions ? { squireOptions: options.squireOptions } : {})
   });
   try {
     await squire.connect();
@@ -984,7 +987,12 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         session.signal.throwIfAborted();
         if (error instanceof SquireNativeCrashError) {
           squireNativeCrashed = true;
-          console.log(`! Trusty Squire native addon crashed (${error.signal ?? 'native crash'} / Node ABI mismatch)`);
+          const detail = error.signal
+            ? `${error.signal} / Node ABI mismatch`
+            : error.abiMismatch
+              ? 'Node ABI mismatch'
+              : 'native crash / Node ABI mismatch';
+          console.log(`! Trusty Squire native addon crashed (${detail})`);
           console.log('  Reset cache and reconnect:');
           console.log(`  ${SQUIRE_CRASH_RESET_COMMAND}`);
         } else {

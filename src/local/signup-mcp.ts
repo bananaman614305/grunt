@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -26,7 +27,15 @@ import type {
 import { configRoot } from '../brand.js';
 import { isDeclarativeAdapter, safePublicHttpsOrigin } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { probeSquireSignupEntry, resolveFallbackSquirePackage, resolveSquirePackage } from './squire-client-path.js';
+import {
+  SquireNativeCrashError,
+  classifyNativeCrashExit,
+  isNodeAbiMismatchText,
+  probeSquireSignupEntry,
+  resolveFallbackSquirePackage,
+  resolveSquirePackage,
+  sanitizeSquireEnv
+} from './squire-client-path.js';
 import type { ResolvedSquirePackage, SquireResolutionOptions } from './squire-client-path.js';
 import {
   defaultProviderOrigin,
@@ -191,11 +200,259 @@ export function vaultProviderForService(service: string): VaultProvider | undefi
   return isVaultProvider(normalized) ? normalized : undefined;
 }
 
+const ISOLATED_CONNECT_SCRIPT = `
+import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const abortController = new AbortController();
+let started = false;
+
+function sendAndExit(payload, exitCode = 0) {
+  if (typeof process.send === 'function') {
+    process.send(payload, () => process.exit(exitCode));
+  } else {
+    process.exit(exitCode);
+  }
+}
+
+process.on('message', async msg => {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.kind === 'abort') {
+    abortController.abort(new Error('Squire connection cancelled'));
+    return;
+  }
+  if (msg.kind !== 'start' || started) return;
+  started = true;
+  try {
+    const sdk = await import(pathToFileURL(msg.signupEntry).href);
+    if ('assertIsolatedProfileDir' in sdk) {
+      sendAndExit({ kind: 'error', name: 'Error', message: msg.kitTooOldMessage });
+      return;
+    }
+    if (msg.rejectAbiMismatch) {
+      const sqliteHelper = join(dirname(msg.signupEntry), 'bot', 'sqlite-native.js');
+      if (existsSync(sqliteHelper)) {
+        const req = createRequire(msg.signupEntry);
+        let Database;
+        try {
+          Database = req('better-sqlite3');
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (/NODE_MODULE_VERSION|was compiled against a different Node\\.js/i.test(message)) {
+            sendAndExit({ kind: 'abi_mismatch', message });
+            return;
+          }
+        }
+        if (typeof Database === 'function') {
+          try {
+            const db = new Database(':memory:');
+            db.close();
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            if (/NODE_MODULE_VERSION|was compiled against a different Node\\.js/i.test(message)) {
+              sendAndExit({ kind: 'abi_mismatch', message });
+              return;
+            }
+          }
+        }
+      }
+    }
+    const blockInteractiveLogin = async () => {
+      throw new Error('Squire login needs human verification; stopped before onboarding');
+    };
+    const connectRuntime = msg.nonInteractive
+      ? {
+          detectAsn: async () => null,
+          issueMachineToken: blockInteractiveLogin,
+          installInitiate: blockInteractiveLogin
+        }
+      : undefined;
+    const result = await sdk.ensureSignupSession(
+      {
+        sessionPath: msg.sessionPath,
+        agentIdentity: 'grunt',
+        consentOperatorInboxOtp: true,
+        signal: abortController.signal,
+        onSignInOpen: info => {
+          if (typeof process.send === 'function') {
+            process.send({ kind: 'sign_in_open', info });
+          }
+        }
+      },
+      connectRuntime
+    );
+    if (result.status === 'already_connected' || result.status === 'connected') {
+      sendAndExit({
+        kind: 'ok',
+        state: result.status === 'already_connected' ? 'existing' : 'installed',
+        session: result.session
+      });
+      return;
+    }
+    const reason = ('reason' in result && result.reason) || \`Embedded sign-in ended with status \${result.status}\`;
+    sendAndExit({ kind: 'error', name: 'Error', message: String(reason) });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const name = error instanceof Error ? error.name : 'Error';
+    if (/NODE_MODULE_VERSION|was compiled against a different Node\\.js/i.test(message)) {
+      sendAndExit({ kind: 'abi_mismatch', message });
+      return;
+    }
+    sendAndExit({ kind: 'error', name, message });
+  }
+});
+`;
+
+type IsolatedConnectMessage =
+  | { kind: 'sign_in_open'; info: SignupCeremonyOpenInfo }
+  | { kind: 'ok'; state: 'existing' | 'installed'; session: SignupSession }
+  | { kind: 'abi_mismatch'; message: string }
+  | { kind: 'error'; name?: string; message: string };
+
+async function runIsolatedEnsureSignupSession(input: {
+  signupEntry: string;
+  sessionPath: string;
+  nonInteractive: boolean;
+  rejectAbiMismatch: boolean;
+  signal?: AbortSignal;
+  onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
+  squireOptions?: SquireResolutionOptions;
+}): Promise<{ state: 'existing' | 'installed'; session: SignupSession; sessionPath: string }> {
+  input.signal?.throwIfAborted();
+  const execPath = input.squireOptions?.execPath ?? process.execPath;
+  const rawEnv = input.squireOptions?.env ?? process.env;
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      execPath,
+      ['--input-type=module', '-e', ISOLATED_CONNECT_SCRIPT],
+      {
+        env: sanitizeSquireEnv(rawEnv),
+        stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+        windowsHide: true
+      }
+    );
+
+    let stderr = '';
+    let outcome: Exclude<IsolatedConnectMessage, { kind: 'sign_in_open' }> | undefined;
+    let settled = false;
+    let aborted = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const pendingCallbacks: Promise<void>[] = [];
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (killTimer) clearTimeout(killTimer);
+      input.signal?.removeEventListener('abort', onAbort);
+      fn();
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      try {
+        if (child.connected) child.send({ kind: 'abort' });
+      } catch {
+        // IPC channel may already be closed.
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGTERM');
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        }, 2000);
+      }
+      finish(() => reject(input.signal?.reason ?? new Error('Squire connection cancelled')));
+    };
+
+    input.signal?.addEventListener('abort', onAbort, { once: true });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString('utf8')).slice(-16384);
+    });
+
+    child.on('message', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object' || !('kind' in raw)) return;
+      const msg = raw as IsolatedConnectMessage;
+      if (msg.kind === 'sign_in_open') {
+        if (input.onSignInOpen) {
+          pendingCallbacks.push(Promise.resolve(input.onSignInOpen(msg.info)).catch(() => {}));
+        }
+        return;
+      }
+      outcome = msg;
+    });
+
+    child.once('error', error => {
+      finish(() => reject(error));
+    });
+
+    child.once('close', (code, signal) => {
+      void Promise.allSettled(pendingCallbacks).then(() => {
+        if (aborted || input.signal?.aborted) {
+          finish(() => reject(input.signal?.reason ?? new Error('Squire connection cancelled')));
+          return;
+        }
+        if (outcome?.kind === 'ok') {
+          finish(() => resolve({ state: outcome!.kind === 'ok' ? outcome!.state : 'existing', session: outcome!.kind === 'ok' ? outcome!.session : ({} as SignupSession), sessionPath: input.sessionPath }));
+          return;
+        }
+        if (outcome?.kind === 'abi_mismatch') {
+          finish(() => reject(new SquireNativeCrashError(undefined, typeof code === 'number' ? code : undefined, { abiMismatch: true })));
+          return;
+        }
+        if (outcome?.kind === 'error') {
+          if (isNodeAbiMismatchText(outcome.message)) {
+            finish(() => reject(new SquireNativeCrashError(undefined, typeof code === 'number' ? code : undefined, { abiMismatch: true })));
+            return;
+          }
+          const safeMessage = redactVaultSecrets(outcome.message || 'Embedded sign-in failed');
+          const err = new Error(safeMessage);
+          if (outcome.name === 'SignupConfigError') err.name = 'SignupConfigError';
+          finish(() => reject(err));
+          return;
+        }
+        const crash = classifyNativeCrashExit(code, signal);
+        if (crash.crashed) {
+          finish(() => reject(new SquireNativeCrashError(crash.signal, crash.exitCode)));
+          return;
+        }
+        if (isNodeAbiMismatchText(stderr)) {
+          finish(() => reject(new SquireNativeCrashError(undefined, crash.exitCode, { abiMismatch: true })));
+          return;
+        }
+        const detail = redactVaultSecrets(stderr.split('\n').map(line => line.trim()).filter(Boolean).slice(-2).join(' '));
+        finish(() => reject(new Error(detail || 'Trusty Squire embedded signup exited unexpectedly')));
+      });
+    });
+
+    try {
+      child.send({
+        kind: 'start',
+        signupEntry: input.signupEntry,
+        sessionPath: input.sessionPath,
+        nonInteractive: input.nonInteractive,
+        rejectAbiMismatch: input.rejectAbiMismatch,
+        kitTooOldMessage: SQUIRE_KIT_TOO_OLD
+      });
+    } catch (error) {
+      finish(() => reject(error));
+    }
+  });
+}
+
 /**
  * Ensures a Squire account session for signups through
  * `@trusty-squire/mcp/signup`. The kit reuses Grunt's saved session or the
  * account the machine's broker profile serves, and starts the broker's Google
  * sign-in only when neither is live. Grunt owns no browser profile.
+ *
+ * When running against the real native-backed SDK (no injected test runtime),
+ * both importing `@trusty-squire/mcp/signup` and executing `ensureSignupSession`
+ * run inside an isolated child Node process so any native addon crash (SIGSEGV)
+ * or ABI mismatch during module load or profile/SQLite access cannot terminate
+ * the setup process.
  */
 export async function ensureEmbeddedSignupSession(
   options: {
@@ -204,12 +461,12 @@ export async function ensureEmbeddedSignupSession(
     noHuman?: boolean;
     background?: boolean;
     onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
+    squireOptions?: SquireResolutionOptions;
   } = {},
   runtime: EmbeddedSignupRuntime = {}
 ): Promise<{ state: 'existing' | 'installed'; session: SignupSession; sessionPath: string }> {
   options.signal?.throwIfAborted();
   const directory = options.directory ?? configRoot();
-  const sdk = await loadEmbeddedSignupSdk(directory, options.signal ? { signal: options.signal } : undefined);
   const sessionPath = join(directory, GRUNT_SIGNUP_SESSION_FILE);
   await mkdir(directory, { recursive: true, mode: 0o700 });
   options.signal?.throwIfAborted();
@@ -217,6 +474,50 @@ export async function ensureEmbeddedSignupSession(
   // Without a person, an existing session (Grunt's or the profile's account)
   // is reused and a new sign-in stops before it starts.
   const nonInteractive = options.noHuman === true || options.background === true;
+
+  if (!runtime.ensureSession && !runtime.connectRuntime) {
+    const resolutionOptions: SquireResolutionOptions | undefined =
+      options.squireOptions || options.signal
+        ? { ...options.squireOptions, ...(options.signal ? { signal: options.signal } : {}) }
+        : undefined;
+    const resolved = await resolveSquirePackage(directory, resolutionOptions);
+    const runCandidate = (candidate: ResolvedSquirePackage) =>
+      runIsolatedEnsureSignupSession({
+        signupEntry: candidate.signupEntry,
+        sessionPath,
+        nonInteractive,
+        rejectAbiMismatch: candidate.source === 'managed',
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.onSignInOpen ? { onSignInOpen: options.onSignInOpen } : {}),
+        ...(resolutionOptions ? { squireOptions: resolutionOptions } : {})
+      });
+    try {
+      return await runCandidate(resolved);
+    } catch (error) {
+      if (options.signal?.aborted) throw error;
+      const shouldRetryFallback =
+        resolved.source === 'managed'
+        && (error instanceof SquireNativeCrashError
+          || (!isSignupConfigError(error) && !(error instanceof Error && /needs human verification/i.test(error.message))));
+      if (shouldRetryFallback) {
+        const fallback = await resolveFallbackSquirePackage(directory, resolutionOptions);
+        if (fallback) {
+          return await runCandidate(fallback);
+        }
+      }
+      throw error;
+    }
+  }
+
+  const sdk = runtime.ensureSession
+    ? undefined
+    : await loadEmbeddedSignupSdk(
+        directory,
+        options.squireOptions || options.signal
+          ? { ...options.squireOptions, ...(options.signal ? { signal: options.signal } : {}) }
+          : undefined
+      );
+
   const blockInteractiveLogin = async (): Promise<never> => {
     throw new Error('Squire login needs human verification; stopped before onboarding');
   };
@@ -229,7 +530,7 @@ export async function ensureEmbeddedSignupSession(
       }
     : runtime.connectRuntime;
 
-  const ensure = runtime.ensureSession ?? sdk.ensureSignupSession;
+  const ensure = runtime.ensureSession ?? sdk!.ensureSignupSession;
   const result = await ensure(
     {
       sessionPath,

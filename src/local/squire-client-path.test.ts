@@ -656,4 +656,53 @@ writeFileSync(join(distDir, 'signup.js'), 'export const SDK_MARKER = ' + JSON.st
       })
     ).rejects.toThrow(SquireNativeCrashError);
   });
+
+  it('preserves a typed SquireNativeCrashError on NODE_MODULE_VERSION mismatch under a matching managed marker when no fallback exists', async () => {
+    const packagedDir = join(root, 'packaged-healthy-abi-1.2.0');
+    await writeFakeSquirePackage(packagedDir, '1.2.0', { marker: 'packaged-abi-healthy' });
+
+    const fetcher = vi.fn<typeof fetch>(async () =>
+      registryResponse({ name: SQUIRE_PACKAGE_NAME, version: '1.2.8' })
+    );
+    const mismatchedBinaryInstaller = createFakeInstaller(async (prefix, version) => {
+      const pkgDir = join(prefix, 'node_modules', '@trusty-squire', 'mcp');
+      await writeFakeSquirePackage(pkgDir, version, { marker: 'managed-abi-broken' });
+      // Add sqlite-native helper + fake better-sqlite3 that throws a real NODE_MODULE_VERSION error on load (exit code 1).
+      await mkdir(join(pkgDir, 'dist', 'bot'), { recursive: true });
+      await writeFile(join(pkgDir, 'dist', 'bot', 'sqlite-native.js'), 'export {};\n', { mode: 0o600 });
+      const sqlitePkgDir = join(prefix, 'node_modules', 'better-sqlite3');
+      await mkdir(sqlitePkgDir, { recursive: true });
+      await writeFile(
+        join(sqlitePkgDir, 'package.json'),
+        JSON.stringify({ name: 'better-sqlite3', version: '12.11.1', main: 'index.js' }),
+        { mode: 0o600 }
+      );
+      await writeFile(
+        join(sqlitePkgDir, 'index.js'),
+        'throw new Error("The module better_sqlite3.node was compiled against a different Node.js version using NODE_MODULE_VERSION 127. This version of Node.js requires NODE_MODULE_VERSION 137.");\n',
+        { mode: 0o600 }
+      );
+    });
+
+    // Install managed 1.2.8 (gets a matching node-abi.json marker); with a healthy packaged copy, fallback succeeds.
+    const fallbackSdk = await loadEmbeddedSignupSdk(configDir, {
+      packagedDir,
+      bundled: false,
+      fetcher,
+      run: mismatchedBinaryInstaller.run,
+      now: () => 1_700_000_000_000
+    }) as unknown as { SDK_MARKER: string };
+    expect(fallbackSdk.SDK_MARKER).toBe('packaged-abi-healthy');
+
+    // With no healthy fallback (bundled daemon, no packaged/hinted copy), the typed ABI failure is preserved.
+    const err = await loadEmbeddedSignupSdk(configDir, {
+      packagedDir: null,
+      bundled: true,
+      autoUpdate: false
+    }).then(() => undefined, error => error);
+    expect(err).toBeInstanceOf(SquireNativeCrashError);
+    expect((err as SquireNativeCrashError).abiMismatch).toBe(true);
+    expect((err as SquireNativeCrashError).reason).toContain('Node ABI mismatch');
+    expect((err as SquireNativeCrashError).reason).toContain(SQUIRE_CRASH_RESET_COMMAND);
+  });
 });

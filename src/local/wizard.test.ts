@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, rm, symlink, writeFile, stat } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -669,7 +669,7 @@ it('allows adding and preserving a declarative:app provider arriving only throug
   expect(await readDataSharingConsent(consentDir, ['omi-synced'], registryDataSharingPolicies(synced))).toEqual(['omi-synced']);
 });
 
-it('recovers cleanly from a child SIGSEGV at Trusty Squire connect, restores raw mode, and hands off background signups', async () => {
+it('recovers cleanly from a child SIGSEGV during ensureSignupSession after import succeeds, restores raw mode, and hands off background signups', async () => {
   const { EventEmitter } = await import('node:events');
   const { HARNESSES } = await import('./harnesses.js');
   const { BrowserSquire } = await import('./setup.js');
@@ -678,9 +678,24 @@ it('recovers cleanly from a child SIGSEGV at Trusty Squire connect, restores raw
   const { readSetupSession } = await import('./setup-session.js');
   const { HARNESS_GUIDE_URL } = await import('./wizard.js');
 
-  // Write a real crashing signup module whose child probe dies with SIGSEGV.
-  const crashingEntry = join(consentDir, 'crashing-signup.mjs');
-  await writeFile(crashingEntry, 'process.kill(process.pid, "SIGSEGV");\n', { mode: 0o600 });
+  // Write a fake @trusty-squire/mcp package whose dist/signup.js IMPORTS cleanly
+  // (passing probeSquireSignupEntry), then crashes with SIGSEGV when ensureSignupSession()
+  // executes (simulating a native crash when opening the Chrome profile/SQLite database).
+  const fakeSquirePkg = join(consentDir, 'fake-squire-session-crash');
+  await mkdir(join(fakeSquirePkg, 'dist'), { recursive: true });
+  await writeFile(
+    join(fakeSquirePkg, 'package.json'),
+    JSON.stringify({ name: '@trusty-squire/mcp', version: '1.2.5', type: 'module' }),
+    { mode: 0o600 }
+  );
+  await writeFile(join(fakeSquirePkg, 'dist', 'bin.js'), 'export default {};\n', { mode: 0o600 });
+  await writeFile(
+    join(fakeSquirePkg, 'dist', 'signup.js'),
+    'export async function ensureSignupSession() { process.kill(process.pid, "SIGSEGV"); }\n',
+    { mode: 0o600 }
+  );
+  // Prove static import probe passes cleanly before connect runs.
+  await expect(probeSquireSignupEntry(join(fakeSquirePkg, 'dist', 'signup.js'))).resolves.toBeUndefined();
 
   const rawCalls: boolean[] = [];
   const fakeStdin = Object.assign(new EventEmitter(), {
@@ -698,7 +713,10 @@ it('recovers cleanly from a child SIGSEGV at Trusty Squire connect, restores raw
   const finishSpy = vi.spyOn(SetupTable.prototype, 'finish');
 
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-  const squire = new BrowserSquire({ directory: consentDir });
+  const squire = new BrowserSquire({
+    directory: consentDir,
+    squireOptions: { packagedDir: fakeSquirePkg, bundled: false, autoUpdate: false }
+  });
   const closeSpy = vi.spyOn(squire, 'close').mockResolvedValue();
   const resumeBackground = vi.fn(async () => {});
   let rawModeAtSquireConnect: boolean | undefined;
@@ -707,11 +725,10 @@ it('recovers cleanly from a child SIGSEGV at Trusty Squire connect, restores raw
   try {
     await expect(wizard(undefined, {
       preflight: vi.fn(async () => {}),
-      connectSquire: vi.fn(async () => {
+      connectSquire: vi.fn(async opts => {
         rawModeAtSquireConnect = rawCalls.at(-1);
-        // Exercises the real out-of-process child probe that terminates with SIGSEGV.
-        await probeSquireSignupEntry(crashingEntry);
-        return 'existing' as const;
+        // Exercises the real connectSquire -> BrowserSquire.connect -> isolated child ensureSignupSession path.
+        return connectSquire({ ...opts, directory: consentDir });
       }),
       setup: vi.fn(async () => ({})),
       setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
@@ -761,6 +778,114 @@ it('recovers cleanly from a child SIGSEGV at Trusty Squire connect, restores raw
   expect(lines).toContain('Watch background progress: usegrunt status · usegrunt ui');
   // Sanity check exported error type
   expect(new SquireNativeCrashError('SIGSEGV', undefined).signal).toBe('SIGSEGV');
+});
+
+it('shows the native recovery block and cache-reset command on a managed NODE_MODULE_VERSION mismatch with no fallback', async () => {
+  const { HARNESSES } = await import('./harnesses.js');
+  const { BrowserSquire } = await import('./setup.js');
+  const { SQUIRE_ABI_FILENAME, SQUIRE_CRASH_RESET_COMMAND, SQUIRE_RUNTIME_DIR, currentSquireNodeAbi } = await import('./squire-client-path.js');
+  const { readSetupSession } = await import('./setup-session.js');
+
+  // Create a managed Squire 1.2.5 runtime with a MATCHING node-abi.json marker,
+  // but an incompatible better-sqlite3 binary that throws NODE_MODULE_VERSION (normal exit 1).
+  const versionDir = join(consentDir, SQUIRE_RUNTIME_DIR, 'versions', '1.2.5');
+  const pkgDir = join(versionDir, 'node_modules', '@trusty-squire', 'mcp');
+  await mkdir(join(consentDir, SQUIRE_RUNTIME_DIR), { mode: 0o700 });
+  await mkdir(join(consentDir, SQUIRE_RUNTIME_DIR, 'versions'), { mode: 0o700 });
+  await mkdir(versionDir, { mode: 0o700 });
+  await mkdir(join(pkgDir, 'dist', 'bot'), { recursive: true, mode: 0o700 });
+  await writeFile(join(versionDir, SQUIRE_ABI_FILENAME), JSON.stringify(currentSquireNodeAbi()) + '\n', { mode: 0o600 });
+  await writeFile(
+    join(pkgDir, 'package.json'),
+    JSON.stringify({ name: '@trusty-squire/mcp', version: '1.2.5', type: 'module' }),
+    { mode: 0o600 }
+  );
+  await writeFile(join(pkgDir, 'dist', 'bin.js'), 'export default {};\n', { mode: 0o600 });
+  await writeFile(join(pkgDir, 'dist', 'signup.js'), 'export async function ensureSignupSession() { return { status: "already_connected", session: {} }; }\n', { mode: 0o600 });
+  await writeFile(join(pkgDir, 'dist', 'bot', 'sqlite-native.js'), 'export {};\n', { mode: 0o600 });
+  const sqliteDir = join(versionDir, 'node_modules', 'better-sqlite3');
+  await mkdir(sqliteDir, { recursive: true, mode: 0o700 });
+  await writeFile(join(sqliteDir, 'package.json'), JSON.stringify({ name: 'better-sqlite3', version: '12.11.1', main: 'index.js' }), { mode: 0o600 });
+  await writeFile(
+    join(sqliteDir, 'index.js'),
+    'throw new Error("The module better_sqlite3.node was compiled against a different Node.js version using NODE_MODULE_VERSION 127. This version of Node.js requires NODE_MODULE_VERSION 137.");\n',
+    { mode: 0o600 }
+  );
+
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const squire = new BrowserSquire({
+    directory: consentDir,
+    squireOptions: { packagedDir: null, bundled: true, autoUpdate: false }
+  });
+  const resumeBackground = vi.fn(async () => {});
+  const ids = ['kilo', 'zro'];
+
+  await expect(wizard(undefined, {
+    preflight: vi.fn(async () => {}),
+    connectSquire: vi.fn(async opts => connectSquire({ ...opts, directory: consentDir })),
+    setup: vi.fn(async () => ({})),
+    setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
+    installedSources: vi.fn(async () => ''),
+    loadRegistry: vi.fn(async () => ({
+      registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) },
+      origin: 'remote' as const
+    })),
+    approveDataSharing: vi.fn(async () => ({ approved: ids, skipped: [] })),
+    installService: vi.fn(async () => {}),
+    checkService: vi.fn(async () => {}),
+    checkServiceSources: vi.fn(async () => {}),
+    checkFallbackServices: vi.fn(async () => {}),
+    smokeTest: vi.fn(async () => {}),
+    resumeBackground,
+    chooseHarness: vi.fn(async () => HARNESSES[0]!),
+    connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
+    createSquire: () => squire
+  })).resolves.toBeUndefined();
+
+  expect(await readSetupSession(consentDir)).toBeUndefined();
+  expect(resumeBackground).toHaveBeenCalledOnce();
+  const lines = log.mock.calls.map(call => String(call[0]));
+  expect(lines).toContain('! Trusty Squire native addon crashed (Node ABI mismatch)');
+  expect(lines).toContain('  Reset cache and reconnect:');
+  expect(lines).toContain(`  ${SQUIRE_CRASH_RESET_COMMAND}`);
+  expect(lines).toContain('Ready! 1 provider active now (background signups paused until Squire connects).');
+});
+
+it('streams onSignInOpen and returns session cleanly from the isolated child connect process', async () => {
+  const fakeSquirePkg = join(consentDir, 'fake-squire-isolated-ok');
+  await mkdir(join(fakeSquirePkg, 'dist'), { recursive: true });
+  await writeFile(
+    join(fakeSquirePkg, 'package.json'),
+    JSON.stringify({ name: '@trusty-squire/mcp', version: '1.2.5', type: 'module' }),
+    { mode: 0o600 }
+  );
+  await writeFile(join(fakeSquirePkg, 'dist', 'bin.js'), 'export default {};\n', { mode: 0o600 });
+  await writeFile(
+    join(fakeSquirePkg, 'dist', 'signup.js'),
+    `export async function ensureSignupSession(options) {
+      await options.onSignInOpen?.({ browserLocation: { kind: 'host_screen' } });
+      return {
+        status: 'connected',
+        session: {
+          apiBaseUrl: 'https://trusty-squire-api.fly.dev',
+          accountId: 'acct_child',
+          agentSessionToken: 'tok_child',
+          machineToken: 'mach_child',
+          savedAt: '2026-12-01T00:00:00.000Z'
+        }
+      };
+    }\n`,
+    { mode: 0o600 }
+  );
+
+  const opened: unknown[] = [];
+  const state = await connectSquire({
+    directory: consentDir,
+    onSignInOpen: info => { opened.push(info); },
+    squireOptions: { packagedDir: fakeSquirePkg, bundled: false, autoUpdate: false }
+  });
+  expect(state).toBe('installed');
+  expect(opened).toEqual([{ browserLocation: { kind: 'host_screen' } }]);
 });
 
 it('emits <=10-word summaries for every setup step and displays providers progressively without a waiting dump', async () => {

@@ -42,16 +42,52 @@ const WINDOWS_CRASH_CODES = new Set([3221225477, -1073741819, 3221225495, -10737
 
 export const SQUIRE_CRASH_RESET_COMMAND = 'rm -rf ~/.npm/_npx ~/.config/grunt/squire-runtime && npx usegrunt setup';
 
+export function isNodeAbiMismatchText(text: string): boolean {
+  return /NODE_MODULE_VERSION|was compiled against a different Node\.js/i.test(text);
+}
+
+export function classifyNativeCrashExit(code: number | null | undefined, signal: string | null | undefined): {
+  crashed: boolean;
+  signal: string | undefined;
+  exitCode: number | undefined;
+} {
+  if (signal) {
+    return { crashed: true, signal, exitCode: undefined };
+  }
+  if (typeof code === 'number') {
+    const posixSignal = POSIX_SIGNAL_CODES[code];
+    if (posixSignal || code >= 128 || WINDOWS_CRASH_CODES.has(code)) {
+      return { crashed: true, signal: posixSignal, exitCode: code };
+    }
+  }
+  return { crashed: false, signal: undefined, exitCode: typeof code === 'number' ? code : undefined };
+}
+
 export class SquireNativeCrashError extends SetupRefusal {
   readonly signal: string | undefined;
   readonly exitCode: number | undefined;
-  constructor(signal: string | undefined, exitCode: number | undefined, nodeVersion = process.version) {
-    const detail = signal ?? (exitCode !== undefined ? `exit ${exitCode}` : 'native crash');
-    const reason = `native addon crashed (${detail} / Node ABI mismatch on Node ${nodeVersion}); reset cache and reconnect: ${SQUIRE_CRASH_RESET_COMMAND}`;
+  readonly abiMismatch: boolean;
+  constructor(
+    signal: string | undefined,
+    exitCode: number | undefined,
+    options: string | { nodeVersion?: string; abiMismatch?: boolean } = {}
+  ) {
+    const normalized = typeof options === 'string' ? { nodeVersion: options } : options;
+    const nodeVersion = normalized.nodeVersion ?? process.version;
+    const abiMismatch = normalized.abiMismatch ?? false;
+    const detail = signal
+      ? `${signal} / Node ABI mismatch`
+      : abiMismatch
+        ? 'Node ABI mismatch'
+        : exitCode !== undefined
+          ? `exit ${exitCode} / Node ABI mismatch`
+          : 'native crash / Node ABI mismatch';
+    const reason = `native addon crashed (${detail} on Node ${nodeVersion}); reset cache and reconnect: ${SQUIRE_CRASH_RESET_COMMAND}`;
     super(reason, `Trusty Squire ${reason}`);
     this.name = 'SquireNativeCrashError';
     this.signal = signal;
     this.exitCode = exitCode;
+    this.abiMismatch = abiMismatch;
   }
 }
 
@@ -319,7 +355,7 @@ export async function resolveNpmCommand(
   return { binary: 'npm', args: [...npmArgs] };
 }
 
-function sanitizeInstallEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function sanitizeSquireEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(
     Object.entries(env).filter(([key]) =>
       !/^npm_config_/i.test(key) && !/^(?:node_options|node_path|tar_options)$/i.test(key)
@@ -843,7 +879,7 @@ async function installManagedVersion(
       npmCommand.binary,
       npmCommand.args,
       {
-        env: sanitizeInstallEnv(rawEnv),
+        env: sanitizeSquireEnv(rawEnv),
         timeout: installTimeoutMs,
         ...(options?.signal ? { signal: options.signal } : {})
       }
@@ -1125,7 +1161,7 @@ export async function probeSquireSignupEntry(
     pending = (async () => {
       const rawEnv = options?.env ?? process.env;
       const env: NodeJS.ProcessEnv = {
-        ...sanitizeInstallEnv(rawEnv),
+        ...sanitizeSquireEnv(rawEnv),
         ...(options?.rejectAbiMismatch ? { GRUNT_SQUIRE_REJECT_ABI_MISMATCH: '1' } : {})
       };
       try {
@@ -1151,17 +1187,19 @@ export async function probeSquireSignupEntry(
         if (execError.killed && execError.signal === 'SIGTERM') {
           throw new Error('Trusty Squire native load probe timed out');
         }
-        if (execError.signal) {
-          throw new SquireNativeCrashError(execError.signal, undefined);
+        const crash = classifyNativeCrashExit(
+          typeof execError.code === 'number' ? execError.code : null,
+          execError.signal
+        );
+        if (crash.crashed) {
+          throw new SquireNativeCrashError(crash.signal, crash.exitCode);
         }
-        if (typeof execError.code === 'number') {
-          const posixSignal = POSIX_SIGNAL_CODES[execError.code];
-          if (posixSignal || execError.code >= 128 || WINDOWS_CRASH_CODES.has(execError.code)) {
-            throw new SquireNativeCrashError(posixSignal, execError.code);
-          }
+        const stderr = typeof execError.stderr === 'string' ? execError.stderr : '';
+        if (isNodeAbiMismatchText(stderr) || isNodeAbiMismatchText(execError.message ?? '')) {
+          throw new SquireNativeCrashError(undefined, crash.exitCode, { abiMismatch: true });
         }
-        const detail = typeof execError.stderr === 'string'
-          ? execError.stderr.split('\n').map(line => line.trim()).filter(Boolean).slice(-2).join(' ')
+        const detail = stderr
+          ? stderr.split('\n').map(line => line.trim()).filter(Boolean).slice(-2).join(' ')
           : '';
         throw new Error(detail || 'Trusty Squire signup module failed load probe');
       }
