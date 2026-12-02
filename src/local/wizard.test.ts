@@ -668,3 +668,185 @@ it('allows adding and preserving a declarative:app provider arriving only throug
   expect(actions.installService).toHaveBeenCalledWith(['opencode', 'omi-synced'], { registry: synced });
   expect(await readDataSharingConsent(consentDir, ['omi-synced'], registryDataSharingPolicies(synced))).toEqual(['omi-synced']);
 });
+
+it('recovers cleanly from a child SIGSEGV at Trusty Squire connect, restores raw mode, and hands off background signups', async () => {
+  const { EventEmitter } = await import('node:events');
+  const { HARNESSES } = await import('./harnesses.js');
+  const { BrowserSquire } = await import('./setup.js');
+  const { SetupTable } = await import('./setup-table.js');
+  const { probeSquireSignupEntry, SquireNativeCrashError } = await import('./squire-client-path.js');
+  const { readSetupSession } = await import('./setup-session.js');
+  const { HARNESS_GUIDE_URL } = await import('./wizard.js');
+
+  // Write a real crashing signup module whose child probe dies with SIGSEGV.
+  const crashingEntry = join(consentDir, 'crashing-signup.mjs');
+  await writeFile(crashingEntry, 'process.kill(process.pid, "SIGSEGV");\n', { mode: 0o600 });
+
+  const rawCalls: boolean[] = [];
+  const fakeStdin = Object.assign(new EventEmitter(), {
+    isTTY: true,
+    setRawMode: vi.fn((mode: boolean) => { rawCalls.push(mode); }),
+    resume: vi.fn(),
+    pause: vi.fn()
+  });
+  const previousStdoutTTY = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+  const previousStdinTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+  const previousSetRawMode = Object.getOwnPropertyDescriptor(process.stdin, 'setRawMode');
+  Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
+  Object.defineProperty(process.stdin, 'isTTY', { configurable: true, value: true });
+  Object.defineProperty(process.stdin, 'setRawMode', { configurable: true, value: fakeStdin.setRawMode });
+  const finishSpy = vi.spyOn(SetupTable.prototype, 'finish');
+
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const squire = new BrowserSquire({ directory: consentDir });
+  const closeSpy = vi.spyOn(squire, 'close').mockResolvedValue();
+  const resumeBackground = vi.fn(async () => {});
+  let rawModeAtSquireConnect: boolean | undefined;
+
+  const ids = ['kilo', 'zro', 'pollinations'];
+  try {
+    await expect(wizard(undefined, {
+      preflight: vi.fn(async () => {}),
+      connectSquire: vi.fn(async () => {
+        rawModeAtSquireConnect = rawCalls.at(-1);
+        // Exercises the real out-of-process child probe that terminates with SIGSEGV.
+        await probeSquireSignupEntry(crashingEntry);
+        return 'existing' as const;
+      }),
+      setup: vi.fn(async () => ({})),
+      setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
+      installedSources: vi.fn(async () => ''),
+      loadRegistry: vi.fn(async () => ({
+        registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) },
+        origin: 'remote' as const
+      })),
+      approveDataSharing: vi.fn(async () => ({ approved: ids, skipped: [] })),
+      installService: vi.fn(async () => {}),
+      checkService: vi.fn(async () => {}),
+      checkServiceSources: vi.fn(async () => {}),
+      checkFallbackServices: vi.fn(async () => {}),
+      smokeTest: vi.fn(async () => {}),
+      resumeBackground,
+      chooseHarness: vi.fn(async () => HARNESSES[0]!),
+      connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })),
+      createSquire: () => squire
+    })).resolves.toBeUndefined();
+  } finally {
+    if (previousStdoutTTY) Object.defineProperty(process.stdout, 'isTTY', previousStdoutTTY);
+    else Reflect.deleteProperty(process.stdout, 'isTTY');
+    if (previousStdinTTY) Object.defineProperty(process.stdin, 'isTTY', previousStdinTTY);
+    else Reflect.deleteProperty(process.stdin, 'isTTY');
+    if (previousSetRawMode) Object.defineProperty(process.stdin, 'setRawMode', previousSetRawMode);
+    else Reflect.deleteProperty(process.stdin, 'setRawMode');
+  }
+
+  expect(finishSpy).toHaveBeenCalled();
+  // Raw mode was restored to false before Trusty Squire connect ran.
+  expect(rawModeAtSquireConnect).toBe(false);
+  expect(rawCalls.at(-1)).toBe(false);
+  // Session closed and background handoff still ran.
+  expect(closeSpy).toHaveBeenCalledOnce();
+  expect(await readSetupSession(consentDir)).toBeUndefined();
+  expect(resumeBackground).toHaveBeenCalledOnce();
+
+  const lines = log.mock.calls.map(call => String(call[0]));
+  expect(lines).toContain('… Connecting Trusty Squire for background signups…');
+  expect(lines.some(line => line.startsWith('✗ Trusty Squire: native addon crashed (SIGSEGV)') && line.includes('npx --yes usegrunt@latest setup'))).toBe(true);
+  expect(lines).toContain('1 ready; 2 more will sign up automatically in the background (check progress: usegrunt status or usegrunt ui)');
+  expect(lines).toContain(`Start using Grunt now on your favorite harness: ${HARNESS_GUIDE_URL}`);
+  expect(lines.at(-1)).toBe('Ready');
+  // Sanity check exported error type
+  expect(new SquireNativeCrashError('SIGSEGV', undefined).signal).toBe('SIGSEGV');
+});
+
+it('emits <=10-word summaries for every setup step and displays providers progressively without a waiting dump', async () => {
+  const { HARNESSES } = await import('./harnesses.js');
+  const { SetupTable } = await import('./setup-table.js');
+  const { recordProviderRefusal } = await import('./provider-refusal.js');
+  const { HARNESS_GUIDE_URL } = await import('./wizard.js');
+
+  vi.stubEnv('GRUNT_POSTHOG_KEY', 'phc_test_step_summary');
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const stepLines: string[] = [];
+  const originalStep = SetupTable.prototype.step;
+  vi.spyOn(SetupTable.prototype, 'step').mockImplementation(function (this: InstanceType<typeof SetupTable>, line: string) {
+    stepLines.push(line);
+    return originalStep.call(this, line);
+  });
+  const tableRows = new Map<string, string>();
+  const originalSet = SetupTable.prototype.set;
+  vi.spyOn(SetupTable.prototype, 'set').mockImplementation(function (this: InstanceType<typeof SetupTable>, kind, name, status) {
+    if (kind === 'source') tableRows.set(name, status);
+    return originalSet.call(this, kind, name, status);
+  });
+
+  // Record one explicitly refused provider and one data-sharing opt-out alongside the full bundled registry.
+  await recordProviderRefusal(consentDir, 'openference', new Error('account suspended'));
+  const allSupported = defaultIds();
+  expect(allSupported.length).toBeGreaterThan(10);
+  const optedOut = 'freepi';
+
+  await wizard(undefined, {
+    preflight: vi.fn(async () => {}),
+    connectSquire: vi.fn(async () => 'existing' as const),
+    setup: vi.fn(async () => ({})),
+    setupFallbacks: vi.fn(async () => ({ unavailable: [] })),
+    installedSources: vi.fn(async () => ''),
+    loadRegistry: vi.fn(async () => ({ registry: bundledRegistry, origin: 'remote' as const })),
+    approveDataSharing: vi.fn(async () => ({
+      approved: allSupported.filter(id => id !== optedOut),
+      skipped: [optedOut]
+    })),
+    installService: vi.fn(async () => {}),
+    checkService: vi.fn(async () => {}),
+    checkServiceSources: vi.fn(async () => {}),
+    checkFallbackServices: vi.fn(async () => {}),
+    smokeTest: vi.fn(async () => {}),
+    resumeBackground: vi.fn(async () => {}),
+    chooseHarness: vi.fn(async () => HARNESSES[0]!),
+    connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' }))
+  });
+
+  const logged = log.mock.calls.map(call => String(call[0]));
+  const allProgressSteps = [...new Set([...stepLines, ...logged].filter(line => line.startsWith('… ') && line.endsWith('…')))];
+
+  // Every major setup phase emits a step summary before running.
+  for (const expected of [
+    '… Checking environment and service manager…',
+    '… Enabling anonymous usage telemetry…',
+    '… Detecting installed coding harnesses…',
+    '… Loading provider registry…',
+    '… Checking provider data sharing settings…',
+    '… Installing and starting local Grunt service…',
+    '… Waiting for local Grunt service…',
+    '… Checking anonymous Kilo access…',
+    '… Testing model grunt…',
+    '… Configuring Pi to use grunt…',
+    '… Connecting Trusty Squire for background signups…',
+    '… Handing remaining providers to background service…'
+  ]) {
+    expect(allProgressSteps).toContain(expected);
+  }
+
+  // Every emitted step description stays at most 10 words (both with and without leading symbol).
+  for (const line of allProgressSteps) {
+    const wordsWithoutPrefix = line.replace(/^…\s+/, '').trim().split(/\s+/);
+    const totalTokens = line.trim().split(/\s+/);
+    expect(wordsWithoutPrefix.length, line).toBeLessThanOrEqual(10);
+    expect(totalTokens.length, line).toBeLessThanOrEqual(10);
+  }
+
+  // Progressive display: only kilo (which ran) plus explicitly refused/opted-out entries appear; zero waiting dump.
+  expect(tableRows.get('kilo')).toBe('✓ ready');
+  expect(tableRows.get('openference')).toBe('off (account refused)');
+  expect(tableRows.get(optedOut)).toBe('off (data sharing not approved)');
+  expect([...tableRows.values()].some(status => status === 'waiting' || status === 'background')).toBe(false);
+  expect(tableRows.size).toBe(3);
+
+  // Completion output reports exact background count and links to grunt.run/harnesses.
+  const backgroundCount = allSupported.filter(id => id !== 'kilo' && id !== 'openference' && id !== optedOut).length;
+  expect(logged).toContain(`1 ready; ${backgroundCount} more will sign up automatically in the background (check progress: usegrunt status or usegrunt ui)`);
+  expect(logged).toContain('→ Pi on grunt: pi --provider grunt --model grunt');
+  expect(logged).toContain(`Start using Grunt now on your favorite harness: ${HARNESS_GUIDE_URL}`);
+  expect(logged.at(-1)).toBe('Ready');
+});

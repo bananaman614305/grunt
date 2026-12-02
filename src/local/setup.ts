@@ -65,7 +65,7 @@ import type {
   SignupCeremonyOpenInfo,
   SignupSession
 } from './signup-mcp.js';
-import { setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
+import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
@@ -838,7 +838,7 @@ export class BrowserSquire implements SetupSquire {
       this.connectionState = connected.state;
       this.metadata = undefined;
     } catch (error) {
-      if (isSignupConfigError(error) || this.signal.aborted) throw error;
+      if (isSignupConfigError(error) || error instanceof SetupRefusal || this.signal.aborted) throw error;
       const raw = error instanceof Error ? error.message : String(error);
       if (/needs human verification/i.test(raw)) throw error;
       const reason = connectionReason(redactVaultSecrets(raw));

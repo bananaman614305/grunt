@@ -26,8 +26,8 @@ import type {
 import { configRoot } from '../brand.js';
 import { isDeclarativeAdapter, safePublicHttpsOrigin } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { resolveFallbackSquirePackage, resolveSquirePackage } from './squire-client-path.js';
-import type { SquireResolutionOptions } from './squire-client-path.js';
+import { probeSquireSignupEntry, resolveFallbackSquirePackage, resolveSquirePackage } from './squire-client-path.js';
+import type { ResolvedSquirePackage, SquireResolutionOptions } from './squire-client-path.js';
 import {
   defaultProviderOrigin,
   extractCredentialSecret,
@@ -93,23 +93,30 @@ export async function loadEmbeddedSignupSdk(
 ): Promise<SignupSdk> {
   const bundled = options?.bundled ?? (typeof GRUNT_DAEMON_BUNDLE !== 'undefined');
   const resolved = await resolveSquirePackage(directory, options);
-  const useBarePackagedImport =
-    resolved.source === 'packaged' && !bundled && options?.packagedDir === undefined;
-  const specifier = useBarePackagedImport
-    ? '@trusty-squire/mcp/signup'
-    : pathToFileURL(resolved.signupEntry).href;
+  const loadCandidate = async (candidate: ResolvedSquirePackage): Promise<SignupSdk> => {
+    await probeSquireSignupEntry(candidate.signupEntry, {
+      ...(options?.execPath ? { execPath: options.execPath } : {}),
+      ...(options?.env ? { env: options.env } : {}),
+      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(options?.probeTimeoutMs !== undefined ? { probeTimeoutMs: options.probeTimeoutMs } : {}),
+      rejectAbiMismatch: candidate.source === 'managed'
+    });
+    const useBarePackagedImport =
+      candidate.source === 'packaged' && !bundled && options?.packagedDir === undefined;
+    const specifier = useBarePackagedImport
+      ? '@trusty-squire/mcp/signup'
+      : pathToFileURL(candidate.signupEntry).href;
+    return brokerKit(await importSignupModule(specifier));
+  };
 
   try {
-    return brokerKit(await importSignupModule(specifier));
+    return await loadCandidate(resolved);
   } catch (error) {
+    if (options?.signal?.aborted) throw error;
     if (resolved.source === 'managed') {
       const fallback = await resolveFallbackSquirePackage(directory, options);
       if (fallback) {
-        const fallbackSpecifier =
-          fallback.source === 'packaged' && !bundled && options?.packagedDir === undefined
-            ? '@trusty-squire/mcp/signup'
-            : pathToFileURL(fallback.signupEntry).href;
-        return brokerKit(await importSignupModule(fallbackSpecifier));
+        return await loadCandidate(fallback);
       }
     }
     throw error;

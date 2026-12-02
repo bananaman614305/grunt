@@ -2,8 +2,15 @@
 
 exports[`runs the whole setup with zero prompts and enabled sharing sources (TTY: false, key works: false) 1`] = `
 "grunt — free AI inference, pooled on your machine
+… Checking environment and service manager…
+… Loading provider registry…
+… Checking provider data sharing settings…
 ✓ data sharing: on for kilo. Off: GRUNT_SETUP_NO_DATA_SHARING=1
+… Installing and starting local Grunt service…
+… Detecting installed coding harnesses…
+… Waiting for local Grunt service…
 ✓ local service: running on port 8788
+… Setting up free AI providers…
 type    name                  status
 source  opencode              ✓ ready
 tool    Pi                    ✓ connected
@@ -17,14 +24,22 @@ source  zro                   skipped (key test failed)
 → Pi on grunt: pi --grunt
 → Claude Code on grunt: claude --grunt
 → OpenCode on grunt: opencode --grunt
+Start using Grunt now on your favorite harness: https://grunt.run/harnesses
 Ready
 "
 `;
 
 exports[`runs the whole setup with zero prompts and enabled sharing sources (TTY: false, key works: true) 1`] = `
 "grunt — free AI inference, pooled on your machine
+… Checking environment and service manager…
+… Loading provider registry…
+… Checking provider data sharing settings…
 ✓ data sharing: on for kilo. Off: GRUNT_SETUP_NO_DATA_SHARING=1
+… Installing and starting local Grunt service…
+… Detecting installed coding harnesses…
+… Waiting for local Grunt service…
 ✓ local service: running on port 8788
+… Setting up free AI providers…
 type    name                  status
 source  opencode              ✓ ready
 tool    Pi                    ✓ connected
@@ -38,6 +53,7 @@ source  zro                   ✓ ready
 → Pi on grunt: pi --grunt
 → Claude Code on grunt: claude --grunt
 → OpenCode on grunt: opencode --grunt
+Start using Grunt now on your favorite harness: https://grunt.run/harnesses
 Ready
 "
 `;

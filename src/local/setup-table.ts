@@ -54,6 +54,9 @@ export class SetupTable {
     if (this.output.isTTY) { if (!this.done && !this.paused) this.draw(); }
     else if (status !== 'connecting' && !status.startsWith('waiting')) this.printRow(kind, name, status);
   }
+  has(kind: 'tool' | 'source', name: string) {
+    return this.rows.has(`${kind}:${name}`);
+  }
   rowsWith(prefix: string) {
     return [...this.rows.values()].filter(row => row.status.startsWith(prefix)).map(row => row.name);
   }

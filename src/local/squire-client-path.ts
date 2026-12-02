@@ -6,17 +6,20 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { hasOwnerMode, openPrivateFile, removeGroupWrite } from './private-file.js';
+import { SetupRefusal } from './setup-failure.js';
 
 const execute = promisify(execFile);
 
 export const SQUIRE_PACKAGE_NAME = '@trusty-squire/mcp';
 export const SQUIRE_COMPATIBLE_MAJOR = 1;
 export const SQUIRE_RUNTIME_DIR = 'squire-runtime';
+export const SQUIRE_ABI_FILENAME = 'node-abi.json';
 export const SQUIRE_LATEST_URL = 'https://registry.npmjs.org/@trusty-squire%2Fmcp/latest';
 export const SQUIRE_CHECK_COOLDOWN_MS = 15 * 60 * 1000;
 export const SQUIRE_FAILURE_COOLDOWN_MS = 2 * 60 * 1000;
 export const SQUIRE_METADATA_TIMEOUT_MS = 5_000;
 export const SQUIRE_INSTALL_TIMEOUT_MS = 120_000;
+export const SQUIRE_PROBE_TIMEOUT_MS = 15_000;
 
 const HINT_FILENAME = 'squire-client-path';
 const VERSIONS_DIR = 'versions';
@@ -24,8 +27,31 @@ const STATE_FILENAME = 'state.json';
 const MAX_METADATA_BYTES = 512 * 1024;
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const MAX_STATE_BYTES = 32 * 1024;
+const MAX_ABI_BYTES = 4 * 1024;
 const MAX_RETAINED_VERSIONS = 2;
 const MISSING_SQUIRE_MESSAGE = 'Connect Trusty Squire separately, then rerun usegrunt setup';
+
+const POSIX_SIGNAL_CODES: Record<number, string> = {
+  132: 'SIGILL',
+  134: 'SIGABRT',
+  135: 'SIGBUS',
+  136: 'SIGFPE',
+  139: 'SIGSEGV'
+};
+const WINDOWS_CRASH_CODES = new Set([3221225477, -1073741819, 3221225495, -1073741801, 3221226505, -1073740791]);
+
+export class SquireNativeCrashError extends SetupRefusal {
+  readonly signal: string | undefined;
+  readonly exitCode: number | undefined;
+  constructor(signal: string | undefined, exitCode: number | undefined, nodeVersion = process.version) {
+    const detail = signal ?? (exitCode !== undefined ? `exit ${exitCode}` : 'native crash');
+    const reason = `native addon crashed (${detail}) on Node ${nodeVersion}; rerun: npx --yes usegrunt@latest setup`;
+    super(reason, `Trusty Squire ${reason}`);
+    this.name = 'SquireNativeCrashError';
+    this.signal = signal;
+    this.exitCode = exitCode;
+  }
+}
 
 const STABLE_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const ANY_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
@@ -55,9 +81,27 @@ export interface SquireResolutionOptions {
   packagedDir?: string | null;
   metadataTimeoutMs?: number;
   installTimeoutMs?: number;
+  probeTimeoutMs?: number;
   cooldownMs?: number;
   failureCooldownMs?: number;
   env?: NodeJS.ProcessEnv;
+  nodeModulesVersion?: string;
+  platform?: NodeJS.Platform;
+  arch?: string;
+}
+
+export interface SquireNodeAbi {
+  nodeModulesVersion: string;
+  platform: NodeJS.Platform;
+  arch: string;
+}
+
+export function currentSquireNodeAbi(options?: Pick<SquireResolutionOptions, 'nodeModulesVersion' | 'platform' | 'arch'>): SquireNodeAbi {
+  return {
+    nodeModulesVersion: options?.nodeModulesVersion ?? process.versions.modules,
+    platform: options?.platform ?? process.platform,
+    arch: options?.arch ?? process.arch
+  };
 }
 
 export interface ResolvedSquirePackage {
@@ -83,6 +127,7 @@ interface SquireUpdateState {
   failedAt?: number;
   latestVersion?: string;
   activeVersion?: string;
+  nodeModulesVersion?: string;
 }
 
 type RemoteVersionResult =
@@ -331,11 +376,54 @@ async function readManifestFromPackageDir(packageDir: string, strictOwned: boole
   return JSON.parse(await readFile(manifestPath, 'utf8')) as { name?: unknown; version?: unknown };
 }
 
-async function verifyManagedVersionDir(versionDir: string, expectedVersion: string): Promise<LocalSquireCandidate | undefined> {
+async function readManagedNodeAbi(versionDir: string): Promise<SquireNodeAbi | undefined> {
+  const abiPath = join(versionDir, SQUIRE_ABI_FILENAME);
+  let file: Awaited<ReturnType<typeof openPrivateFile>>;
+  try {
+    file = await openPrivateFile(abiPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return undefined;
+  }
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || !hasOwnerMode(info, 0o600) || info.size > MAX_ABI_BYTES) return undefined;
+    const raw = JSON.parse(await file.readFile('utf8')) as Record<string, unknown>;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    if (typeof raw.nodeModulesVersion !== 'string' || !raw.nodeModulesVersion) return undefined;
+    if (typeof raw.platform !== 'string' || !raw.platform) return undefined;
+    if (typeof raw.arch !== 'string' || !raw.arch) return undefined;
+    return {
+      nodeModulesVersion: raw.nodeModulesVersion,
+      platform: raw.platform as NodeJS.Platform,
+      arch: raw.arch
+    };
+  } catch {
+    return undefined;
+  } finally {
+    await file.close();
+  }
+}
+
+function matchesNodeAbi(recorded: SquireNodeAbi | undefined, expected: SquireNodeAbi): boolean {
+  return recorded !== undefined
+    && recorded.nodeModulesVersion === expected.nodeModulesVersion
+    && recorded.platform === expected.platform
+    && recorded.arch === expected.arch;
+}
+
+async function verifyManagedVersionDir(
+  versionDir: string,
+  expectedVersion: string,
+  expectedAbi: SquireNodeAbi
+): Promise<LocalSquireCandidate | undefined> {
   const parsedExpected = parseStableSemver(expectedVersion);
   if (!parsedExpected || parsedExpected.major !== SQUIRE_COMPATIBLE_MAJOR) return undefined;
   try {
     await assertOwnedPrivateDir(versionDir);
+    const recordedAbi = await readManagedNodeAbi(versionDir);
+    if (!matchesNodeAbi(recordedAbi, expectedAbi)) {
+      return undefined;
+    }
     const nodeModulesDir = join(versionDir, 'node_modules');
     const scopeDir = join(nodeModulesDir, '@trusty-squire');
     const packageDir = join(scopeDir, 'mcp');
@@ -486,7 +574,10 @@ async function readHintedSquirePackage(directory: string): Promise<LocalSquireCa
   };
 }
 
-async function readManagedSquirePackage(directory: string): Promise<LocalSquireCandidate | undefined> {
+async function readManagedSquirePackage(
+  directory: string,
+  expectedAbi: SquireNodeAbi
+): Promise<LocalSquireCandidate | undefined> {
   const runtimeRoot = join(directory, SQUIRE_RUNTIME_DIR);
   const versionsDir = join(runtimeRoot, VERSIONS_DIR);
   try {
@@ -511,7 +602,7 @@ async function readManagedSquirePackage(directory: string): Promise<LocalSquireC
     .sort((a, b) => compareSemver(b.parsed, a.parsed));
 
   for (const entry of compatible) {
-    const verified = await verifyManagedVersionDir(join(versionsDir, entry.name), entry.name);
+    const verified = await verifyManagedVersionDir(join(versionsDir, entry.name), entry.name, expectedAbi);
     if (verified) return verified;
   }
   return undefined;
@@ -568,6 +659,7 @@ async function readUpdateState(directory: string): Promise<SquireUpdateState | u
     if (typeof raw.failedAt === 'number' && Number.isFinite(raw.failedAt)) state.failedAt = raw.failedAt;
     if (typeof raw.latestVersion === 'string') state.latestVersion = raw.latestVersion;
     if (typeof raw.activeVersion === 'string') state.activeVersion = raw.activeVersion;
+    if (typeof raw.nodeModulesVersion === 'string') state.nodeModulesVersion = raw.nodeModulesVersion;
     return state;
   } catch {
     return undefined;
@@ -686,6 +778,7 @@ async function installManagedVersion(
   if (!parsed || parsed.major !== SQUIRE_COMPATIBLE_MAJOR) {
     throw new Error('Refusing incompatible Squire version');
   }
+  const abi = currentSquireNodeAbi(options);
 
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const runtimeRoot = join(directory, SQUIRE_RUNTIME_DIR);
@@ -694,7 +787,7 @@ async function installManagedVersion(
   await ensurePrivateDir(versionsDir);
 
   const targetDir = join(versionsDir, targetVersion);
-  const existing = await verifyManagedVersionDir(targetDir, targetVersion);
+  const existing = await verifyManagedVersionDir(targetDir, targetVersion, abi);
   if (existing) return existing;
 
   const temporary = await mkdtemp(join(runtimeRoot, '.install-'));
@@ -754,30 +847,48 @@ async function installManagedVersion(
       }
     );
 
+    await writeFile(
+      join(staging, SQUIRE_ABI_FILENAME),
+      JSON.stringify(abi) + '\n',
+      { flag: 'wx', mode: 0o600 }
+    );
+
     if (process.platform !== 'win32') {
       await removeGroupWrite(staging);
       await chmod(staging, 0o700);
     }
 
-    const verifiedStaging = await verifyManagedVersionDir(staging, targetVersion);
+    const verifiedStaging = await verifyManagedVersionDir(staging, targetVersion, abi);
     if (!verifiedStaging) {
       throw new Error('Installed Squire package failed verification');
     }
 
+    const staleBackup = join(temporary, 'stale');
+    let movedStale = false;
     try {
       await rename(staging, targetDir);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'EEXIST' || code === 'ENOTEMPTY') {
-        const raced = await verifyManagedVersionDir(targetDir, targetVersion);
+        const raced = await verifyManagedVersionDir(targetDir, targetVersion, abi);
         if (raced) return raced;
+        await rename(targetDir, staleBackup);
+        movedStale = true;
+        try {
+          await rename(staging, targetDir);
+        } catch (swapError) {
+          if (movedStale) await rename(staleBackup, targetDir).catch(() => {});
+          throw swapError;
+        }
+      } else {
+        throw error;
       }
-      throw error;
     }
 
-    const verifiedTarget = await verifyManagedVersionDir(targetDir, targetVersion);
+    const verifiedTarget = await verifyManagedVersionDir(targetDir, targetVersion, abi);
     if (!verifiedTarget) {
       await rm(targetDir, { recursive: true, force: true }).catch(() => {});
+      if (movedStale) await rename(staleBackup, targetDir).catch(() => {});
       throw new Error('Published Squire runtime failed verification');
     }
 
@@ -809,8 +920,9 @@ async function resolveLocalCandidates(
   bestLocal: LocalSquireCandidate | undefined;
 }> {
   const bundled = isBundledDaemon(options);
+  const abi = currentSquireNodeAbi(options);
   const [managed, hinted, packaged] = await Promise.all([
-    readManagedSquirePackage(directory),
+    readManagedSquirePackage(directory, abi),
     bundled ? readHintedSquirePackage(directory) : Promise.resolve(undefined),
     !bundled || options?.packagedDir !== undefined ? readPackagedSquirePackage(options) : Promise.resolve(undefined)
   ]);
@@ -846,6 +958,7 @@ async function resolveSquirePackageUncoalesced(
   options?: SquireResolutionOptions
 ): Promise<ResolvedSquirePackage> {
   options?.signal?.throwIfAborted();
+  const abi = currentSquireNodeAbi(options);
   const { managed, bestLocal } = await resolveLocalCandidates(directory, options);
 
   if (!shouldAutoUpdate(options)) {
@@ -859,7 +972,7 @@ async function resolveSquirePackageUncoalesced(
   const failureCooldownMs = options?.failureCooldownMs ?? SQUIRE_FAILURE_COOLDOWN_MS;
   const state = await readUpdateState(directory);
 
-  if (bestLocal && state) {
+  if (bestLocal && state && state.nodeModulesVersion === abi.nodeModulesVersion) {
     const withinSuccessCooldown =
       state.checkedAt !== undefined && currentTime >= state.checkedAt && currentTime - state.checkedAt < cooldownMs;
     const withinFailureCooldown =
@@ -877,7 +990,7 @@ async function resolveSquirePackageUncoalesced(
     remote = await fetchLatestCompatibleVersion(fetcher, metadataTimeoutMs, options?.signal);
   } catch (error) {
     if (options?.signal?.aborted) throw error;
-    await writeUpdateState(directory, { ...state, failedAt: now() });
+    await writeUpdateState(directory, { ...state, failedAt: now(), nodeModulesVersion: abi.nodeModulesVersion });
     if (bestLocal) return toResolved(bestLocal, false);
     throw new Error(MISSING_SQUIRE_MESSAGE);
   }
@@ -885,6 +998,7 @@ async function resolveSquirePackageUncoalesced(
   if (remote.status === 'incompatible') {
     await writeUpdateState(directory, {
       checkedAt: now(),
+      nodeModulesVersion: abi.nodeModulesVersion,
       ...(remote.version ? { latestVersion: remote.version } : {}),
       ...(managed?.version ? { activeVersion: managed.version } : {})
     });
@@ -896,6 +1010,7 @@ async function resolveSquirePackageUncoalesced(
     await writeUpdateState(directory, {
       checkedAt: now(),
       latestVersion: remote.version,
+      nodeModulesVersion: abi.nodeModulesVersion,
       ...(managed?.version ? { activeVersion: managed.version } : {})
     });
     return toResolved(bestLocal, false);
@@ -906,12 +1021,13 @@ async function resolveSquirePackageUncoalesced(
     await writeUpdateState(directory, {
       checkedAt: now(),
       latestVersion: remote.version,
-      activeVersion: remote.version
+      activeVersion: remote.version,
+      nodeModulesVersion: abi.nodeModulesVersion
     });
     return toResolved(installed, true);
   } catch (error) {
     if (options?.signal?.aborted) throw error;
-    await writeUpdateState(directory, { ...state, failedAt: now() });
+    await writeUpdateState(directory, { ...state, failedAt: now(), nodeModulesVersion: abi.nodeModulesVersion });
     if (bestLocal) return toResolved(bestLocal, false);
     throw new Error(MISSING_SQUIRE_MESSAGE);
   }
@@ -921,19 +1037,23 @@ export function resolveSquirePackage(
   directory: string,
   options?: SquireResolutionOptions
 ): Promise<ResolvedSquirePackage> {
+  const abi = currentSquireNodeAbi(options);
   const canCoalesce =
     options?.fetcher === undefined
     && options?.run === undefined
     && options?.now === undefined
     && options?.signal === undefined
     && options?.packagedDir === undefined
+    && options?.nodeModulesVersion === undefined
+    && options?.platform === undefined
+    && options?.arch === undefined
     && shouldAutoUpdate(options);
 
   if (!canCoalesce) {
     return resolveSquirePackageUncoalesced(directory, options);
   }
 
-  const key = `${resolve(directory)}:${isBundledDaemon(options) ? '1' : '0'}`;
+  const key = `${resolve(directory)}:${isBundledDaemon(options) ? '1' : '0'}:${abi.nodeModulesVersion}`;
   const existing = inFlightResolutions.get(key);
   if (existing) return existing;
 
@@ -943,6 +1063,114 @@ export function resolveSquirePackage(
     }
   });
   inFlightResolutions.set(key, pending);
+  return pending;
+}
+
+const SQUIRE_LOAD_PROBE_SCRIPT = `
+import { createRequire } from 'node:module';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const entryPath = process.argv[1];
+await import(pathToFileURL(entryPath).href);
+const sqliteHelper = join(dirname(entryPath), 'bot', 'sqlite-native.js');
+if (existsSync(sqliteHelper)) {
+  const req = createRequire(entryPath);
+  let Database;
+  try {
+    Database = req('better-sqlite3');
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (process.env.GRUNT_SQUIRE_REJECT_ABI_MISMATCH === '1'
+      && /NODE_MODULE_VERSION|was compiled against a different Node\\.js/i.test(message)) {
+      throw error;
+    }
+  }
+  if (typeof Database === 'function') {
+    try {
+      const db = new Database(':memory:');
+      db.close();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (process.env.GRUNT_SQUIRE_REJECT_ABI_MISMATCH === '1'
+        && /NODE_MODULE_VERSION|was compiled against a different Node\\.js/i.test(message)) {
+        throw error;
+      }
+    }
+  }
+}
+`;
+
+const probedSignupEntries = new Map<string, Promise<void>>();
+
+/**
+ * Verifies in an isolated child Node process that importing Squire's signup
+ * entry point (and initializing any native addons such as sharp and
+ * better-sqlite3) does not terminate with a native crash signal (e.g. SIGSEGV).
+ * Safe to call repeatedly; verified entries are cached by path, ABI, and stat.
+ */
+export async function probeSquireSignupEntry(
+  signupEntry: string,
+  options?: Pick<SquireResolutionOptions, 'execPath' | 'env' | 'signal' | 'probeTimeoutMs'> & { rejectAbiMismatch?: boolean }
+): Promise<void> {
+  options?.signal?.throwIfAborted();
+  const execPath = options?.execPath ?? process.execPath;
+  const info = await stat(signupEntry);
+  const cacheKey = `${resolve(signupEntry)}\0${execPath}\0${process.versions.modules}\0${info.mtimeMs}:${info.size}\0${options?.rejectAbiMismatch ? '1' : '0'}`;
+  let pending = probedSignupEntries.get(cacheKey);
+  if (!pending) {
+    pending = (async () => {
+      const rawEnv = options?.env ?? process.env;
+      const env: NodeJS.ProcessEnv = {
+        ...sanitizeInstallEnv(rawEnv),
+        ...(options?.rejectAbiMismatch ? { GRUNT_SQUIRE_REJECT_ABI_MISMATCH: '1' } : {})
+      };
+      try {
+        await execute(
+          execPath,
+          ['--input-type=module', '-e', SQUIRE_LOAD_PROBE_SCRIPT, '--', signupEntry],
+          {
+            env,
+            windowsHide: true,
+            timeout: options?.probeTimeoutMs ?? SQUIRE_PROBE_TIMEOUT_MS,
+            maxBuffer: 256 * 1024,
+            ...(options?.signal ? { signal: options.signal } : {})
+          }
+        );
+      } catch (error) {
+        if (options?.signal?.aborted) throw options.signal.reason ?? error;
+        const execError = error as NodeJS.ErrnoException & {
+          signal?: string | null;
+          killed?: boolean;
+          code?: number | string | null;
+          stderr?: string;
+        };
+        if (execError.killed && execError.signal === 'SIGTERM') {
+          throw new Error('Trusty Squire native load probe timed out');
+        }
+        if (execError.signal) {
+          throw new SquireNativeCrashError(execError.signal, undefined);
+        }
+        if (typeof execError.code === 'number') {
+          const posixSignal = POSIX_SIGNAL_CODES[execError.code];
+          if (posixSignal || execError.code >= 128 || WINDOWS_CRASH_CODES.has(execError.code)) {
+            throw new SquireNativeCrashError(posixSignal, execError.code);
+          }
+        }
+        const detail = typeof execError.stderr === 'string'
+          ? execError.stderr.split('\n').map(line => line.trim()).filter(Boolean).slice(-2).join(' ')
+          : '';
+        throw new Error(detail || 'Trusty Squire signup module failed load probe');
+      }
+    })().catch(error => {
+      if (probedSignupEntries.get(cacheKey) === pending) {
+        probedSignupEntries.delete(cacheKey);
+      }
+      throw error;
+    });
+    probedSignupEntries.set(cacheKey, pending);
+  }
   return pending;
 }
 

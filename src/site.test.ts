@@ -94,4 +94,28 @@ describe("grunt.run landing page", () => {
       expect(siteWorkflow).not.toContain(forbidden);
     }
   });
+
+  it("publishes concise harness setup instructions at /harnesses for Pi, Claude Code, Codex, OpenCode, and generic clients", () => {
+    const harnessesPath = new URL("../site/harnesses.html", import.meta.url);
+    expect(existsSync(harnessesPath)).toBe(true);
+    const harnessesHtml = readFileSync(harnessesPath, "utf8");
+
+    expect(html).toContain('href="/harnesses"');
+    expect(siteWorkflow).toContain("site/harnesses.html");
+    expect(siteWorkflow).toContain("dist/site/harnesses/index.html");
+    expect(siteWorkflow).toContain("test -f dist/site/harnesses.html");
+    expect(siteWorkflow).toContain("test -f dist/site/harnesses/index.html");
+
+    expect(harnessesHtml).toContain("https://grunt.run/harnesses");
+    expect(harnessesHtml).toContain("http://127.0.0.1:8788/v1");
+    expect(harnessesHtml).toContain("http://127.0.0.1:8788");
+    expect(harnessesHtml).toContain("pi --provider grunt --model grunt");
+    expect(harnessesHtml).toContain("claude --settings ~/.claude/grunt.settings.json --model grunt");
+    expect(harnessesHtml).toContain("codex --profile grunt");
+    expect(harnessesHtml).toContain("OPENCODE_CONFIG=~/.config/opencode/grunt.opencode.json opencode");
+    expect(harnessesHtml).toContain("OPENAI_BASE_URL");
+    expect(harnessesHtml).toContain("ANTHROPIC_BASE_URL");
+    expect(harnessesHtml).toContain("usegrunt status");
+    expect(harnessesHtml).toContain("usegrunt ui");
+  });
 });

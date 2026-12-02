@@ -66,9 +66,9 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
     expect(await readDataSharingConsent(directory, ids)).toEqual(['opencode', 'kilo', 'tokenharbor', 'perch']);
     const prompts = await import('@clack/prompts');
     for (const name of ['text', 'password', 'confirm', 'select', 'multiselect'] as const) expect(prompts[name]).not.toHaveBeenCalled();
-    // One plain launch line per connected harness, just before Ready, with no terminal control codes.
+    // One plain launch line per connected harness, plus harness guide link, just before Ready, with no terminal control codes.
     const launch = output.slice(output.lastIndexOf('→ Pi on grunt'));
-    expect(launch).toBe('→ Pi on grunt: pi --grunt\n→ Claude Code on grunt: claude --grunt\n→ OpenCode on grunt: opencode --grunt\nReady\n');
+    expect(launch).toBe('→ Pi on grunt: pi --grunt\n→ Claude Code on grunt: claude --grunt\n→ OpenCode on grunt: opencode --grunt\nStart using Grunt now on your favorite harness: https://grunt.run/harnesses\nReady\n');
     if (!tty) expect(output).toMatchSnapshot();
     else {
       expect(output).toContain('✓ connected');
