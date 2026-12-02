@@ -327,27 +327,35 @@ it.each([true, false])('finishes at anonymous Kilo once grunt answers, leaving s
   expect(stub.smokeTest).toHaveBeenCalledExactlyOnceWith(8788, expect.any(AbortSignal));
   expect(stub.setupFallbacks).not.toHaveBeenCalled();
   expect(signupHarness).not.toHaveBeenCalled();
+  const nodeMajor = process.versions.node.split('.')[0] ?? process.versions.node;
   expect(log.mock.calls.map(call => call[0])).toEqual([
-    '… Checking environment and service manager…',
-    '… Detecting installed coding harnesses…',
+    '… Checking Node.js and local service manager',
+    `✓ Checked Node.js ${nodeMajor} and local service manager`,
+    '… Detecting installed coding harnesses',
     available ? '✓ harness: pi' : '… harness: Squire alone',
-    '… Loading provider registry…',
-    '… Checking provider data sharing settings…',
+    '… Loading provider registry',
+    '… Checking provider data sharing settings',
     '✓ data sharing: on, no new sources',
-    '… Installing and starting local Grunt service…',
-    '… Waiting for local Grunt service…',
-    '✓ local service: running on port 8788',
-    '… Checking anonymous Kilo access…',
-    '… Testing model grunt…',
-    '✓ smoke test: grunt answered',
-    ...(available ? ['… Configuring Pi to use grunt…', '✓ pi: uses grunt'] : []),
-    '… Connecting Trusty Squire for background signups…',
-    '✓ Trusty Squire: already set up and signed in, skipped',
-    '… Handing remaining providers to background service…',
-    '1 ready; 1 more will sign up automatically in the background (check progress: usegrunt status or usegrunt ui)',
-    ...(available ? ['→ Pi on grunt: pi --provider grunt --model grunt'] : []),
-    'Start using Grunt now on your favorite harness: https://grunt.run/harnesses',
-    'Ready'
+    '… Installing and starting local Grunt daemon',
+    '… Starting local Grunt daemon on port 8788',
+    '✓ Started local Grunt daemon on port 8788',
+    '… Checking anonymous Kilo access',
+    '… Testing model grunt with a live prompt',
+    '✓ Verified model grunt answers live requests',
+    ...(available ? ['… Configuring Pi to use grunt', '✓ Configured Pi to use grunt'] : []),
+    '… Connecting Trusty Squire for background signups',
+    '✓ Connected Trusty Squire for background signups',
+    '… Handing remaining providers to background service',
+    '✓ Handed 1 remaining provider to background service',
+    'Ready! 1 provider active; 1 more sign up in background.',
+    ...(available
+      ? [
+          'Start using Grunt now on your favorite harness:',
+          '→ Pi on grunt: pi --provider grunt --model grunt',
+          'Other harnesses (Claude Code, Codex, OpenCode): https://grunt.run/harnesses'
+        ]
+      : ['Start using Grunt now on your favorite harness: https://grunt.run/harnesses']),
+    'Watch background progress: usegrunt status · usegrunt ui'
   ]);
 });
 
@@ -358,7 +366,8 @@ it('prints no launch line for a harness whose connection failed', async () => {
   await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], connectHarness: vi.fn(async () => { throw new Error('check failed'); }) });
   const lines = log.mock.calls.map(call => String(call[0]));
   expect(lines.some(line => line.startsWith('→ '))).toBe(false);
-  expect(lines.at(-1)).toBe('Ready');
+  expect(lines).toContain('Ready! 1 provider active; 1 more sign up in background.');
+  expect(lines).toContain('Start using Grunt now on your favorite harness: https://grunt.run/harnesses');
 });
 
 it('keeps a ready route when Squire bootstrap fails before the background handoff', async () => {
@@ -369,7 +378,7 @@ it('keeps a ready route when Squire bootstrap fails before the background handof
   expect(stub.connectSquire).toHaveBeenCalledOnce();
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
   expect(log.mock.calls.map(call => call[0])).toContain('✗ Trusty Squire: Squire unavailable');
-  expect(log.mock.calls.at(-1)).toEqual(['Ready']);
+  expect(log.mock.calls.map(call => call[0])).toContain('Ready! 1 provider active; 1 more sign up in background.');
 });
 
 it('says why the anonymous Kilo model cannot drive signups', async () => {
@@ -506,7 +515,7 @@ it('shows providers progressively as they start without dumping untouched waitin
   }
   expect(history.filter(line => line.startsWith('zro: '))).toEqual([]);
   expect(log.mock.calls.map(call => String(call[0]))).toContain(
-    '1 ready; 1 more will sign up automatically in the background (check progress: usegrunt status or usegrunt ui)'
+    'Ready! 1 provider active; 1 more sign up in background.'
   );
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
 });
@@ -741,7 +750,7 @@ it('checks anonymous OpenCode before any signup, so its row shows the state its 
   // Anonymous Kilo was attempted and handed off to background; untouched beatapi stays off-screen but is counted in background handoff.
   expect(Object.fromEntries(rows)).toEqual({ kilo: 'background', opencode: '✓ ready' });
   expect(log.mock.calls.map(call => String(call[0]))).toContain(
-    '1 ready; 2 more will sign up automatically in the background (check progress: usegrunt status or usegrunt ui)'
+    'Ready! 1 provider active; 2 more sign up in background.'
   );
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
   expect(order).toEqual(['opencode', 'squire', 'background']);

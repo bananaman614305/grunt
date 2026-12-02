@@ -66,14 +66,15 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
     expect(await readDataSharingConsent(directory, ids)).toEqual(['opencode', 'kilo', 'tokenharbor', 'perch']);
     const prompts = await import('@clack/prompts');
     for (const name of ['text', 'password', 'confirm', 'select', 'multiselect'] as const) expect(prompts[name]).not.toHaveBeenCalled();
-    // One plain launch line per connected harness, plus harness guide link, just before Ready, with no terminal control codes.
+    // One plain launch line per connected harness, plus harness guide link, with no terminal control codes.
     const launch = output.slice(output.lastIndexOf('→ Pi on grunt'));
-    expect(launch).toBe('→ Pi on grunt: pi --grunt\n→ Claude Code on grunt: claude --grunt\n→ OpenCode on grunt: opencode --grunt\nStart using Grunt now on your favorite harness: https://grunt.run/harnesses\nReady\n');
-    if (!tty) expect(output).toMatchSnapshot();
+    expect(launch).toBe('→ Pi on grunt: pi --grunt\n→ Claude Code on grunt: claude --grunt\n→ OpenCode on grunt: opencode --grunt\nOther harnesses (Claude Code, Codex, OpenCode): https://grunt.run/harnesses\n');
+    if (!tty) expect(output.replace(/Checked Node\.js \d+/, 'Checked Node.js <major>')).toMatchSnapshot();
     else {
       expect(output).toContain('✓ connected');
       expect(output).toContain(keyWorks ? '✓ ready' : 'skipped (key test failed)');
-      expect(output.endsWith('Ready\n')).toBe(true);
+      expect(output).toContain(keyWorks ? 'Ready! 4 providers active.' : 'Ready! 3 providers active.');
+      expect(output.endsWith('Other harnesses (Claude Code, Codex, OpenCode): https://grunt.run/harnesses\n')).toBe(true);
       expect(output).not.toMatch(/disclosure|personally|confirm|goal|approval|dashboard/i);
       // Raw mode while the table is live, and the terminal is restored afterwards.
       expect(setRawMode.mock.calls).toEqual([[true], [false]]);

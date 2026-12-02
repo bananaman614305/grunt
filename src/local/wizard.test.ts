@@ -750,11 +750,15 @@ it('recovers cleanly from a child SIGSEGV at Trusty Squire connect, restores raw
   expect(resumeBackground).toHaveBeenCalledOnce();
 
   const lines = log.mock.calls.map(call => String(call[0]));
-  expect(lines).toContain('… Connecting Trusty Squire for background signups…');
-  expect(lines.some(line => line.startsWith('✗ Trusty Squire: native addon crashed (SIGSEGV)') && line.includes('npx --yes usegrunt@latest setup'))).toBe(true);
-  expect(lines).toContain('1 ready; 2 more will sign up automatically in the background (check progress: usegrunt status or usegrunt ui)');
-  expect(lines).toContain(`Start using Grunt now on your favorite harness: ${HARNESS_GUIDE_URL}`);
-  expect(lines.at(-1)).toBe('Ready');
+  expect(lines).toContain('… Connecting Trusty Squire for background signups');
+  expect(lines).toContain('! Trusty Squire native addon crashed (SIGSEGV / Node ABI mismatch)');
+  expect(lines).toContain('  Reset cache and reconnect:');
+  expect(lines).toContain('  rm -rf ~/.npm/_npx ~/.config/grunt/squire-runtime && npx usegrunt setup');
+  expect(lines).toContain('Ready! 1 provider active now (background signups paused until Squire connects).');
+  expect(lines).toContain('Start using Grunt now on your favorite harness:');
+  expect(lines).toContain('→ Pi on grunt: pi --provider grunt --model grunt');
+  expect(lines).toContain(`Other harnesses (Claude Code, Codex, OpenCode): ${HARNESS_GUIDE_URL}`);
+  expect(lines).toContain('Watch background progress: usegrunt status · usegrunt ui');
   // Sanity check exported error type
   expect(new SquireNativeCrashError('SIGSEGV', undefined).signal).toBe('SIGSEGV');
 });
@@ -808,32 +812,37 @@ it('emits <=10-word summaries for every setup step and displays providers progre
   });
 
   const logged = log.mock.calls.map(call => String(call[0]));
-  const allProgressSteps = [...new Set([...stepLines, ...logged].filter(line => line.startsWith('… ') && line.endsWith('…')))];
+  const nodeMajor = process.versions.node.split('.')[0] ?? process.versions.node;
+  const backgroundCount = allSupported.filter(id => id !== 'kilo' && id !== 'openference' && id !== optedOut).length;
+  const expectedSteps = [
+    '… Checking Node.js and local service manager',
+    `✓ Checked Node.js ${nodeMajor} and local service manager`,
+    '… Enabling anonymous daily telemetry',
+    '… Detecting installed coding harnesses',
+    '… Loading provider registry',
+    '… Checking provider data sharing settings',
+    '… Installing and starting local Grunt daemon',
+    '… Starting local Grunt daemon on port 8788',
+    '✓ Started local Grunt daemon on port 8788',
+    '… Checking anonymous Kilo access',
+    '… Testing model grunt with a live prompt',
+    '✓ Verified model grunt answers live requests',
+    '… Configuring Pi to use grunt',
+    '✓ Configured Pi to use grunt',
+    '… Connecting Trusty Squire for background signups',
+    '✓ Connected Trusty Squire for background signups',
+    '… Handing remaining providers to background service',
+    `✓ Handed ${backgroundCount} remaining providers to background service`
+  ];
 
-  // Every major setup phase emits a step summary before running.
-  for (const expected of [
-    '… Checking environment and service manager…',
-    '… Enabling anonymous usage telemetry…',
-    '… Detecting installed coding harnesses…',
-    '… Loading provider registry…',
-    '… Checking provider data sharing settings…',
-    '… Installing and starting local Grunt service…',
-    '… Waiting for local Grunt service…',
-    '… Checking anonymous Kilo access…',
-    '… Testing model grunt…',
-    '… Configuring Pi to use grunt…',
-    '… Connecting Trusty Squire for background signups…',
-    '… Handing remaining providers to background service…'
-  ]) {
-    expect(allProgressSteps).toContain(expected);
-  }
-
-  // Every emitted step description stays at most 10 words (both with and without leading symbol).
-  for (const line of allProgressSteps) {
-    const wordsWithoutPrefix = line.replace(/^…\s+/, '').trim().split(/\s+/);
-    const totalTokens = line.trim().split(/\s+/);
-    expect(wordsWithoutPrefix.length, line).toBeLessThanOrEqual(10);
-    expect(totalTokens.length, line).toBeLessThanOrEqual(10);
+  const allEmitted = [...new Set([...stepLines, ...logged])];
+  for (const expected of expectedSteps) {
+    expect(allEmitted).toContain(expected);
+    // Every step summary stays at most 10 words (both with and without leading symbol).
+    const wordsWithoutPrefix = expected.replace(/^[…✓]\s+/, '').trim().split(/\s+/);
+    const totalTokens = expected.trim().split(/\s+/);
+    expect(wordsWithoutPrefix.length, expected).toBeLessThanOrEqual(10);
+    expect(totalTokens.length, expected).toBeLessThanOrEqual(10);
   }
 
   // Progressive display: only kilo (which ran) plus explicitly refused/opted-out entries appear; zero waiting dump.
@@ -843,10 +852,10 @@ it('emits <=10-word summaries for every setup step and displays providers progre
   expect([...tableRows.values()].some(status => status === 'waiting' || status === 'background')).toBe(false);
   expect(tableRows.size).toBe(3);
 
-  // Completion output reports exact background count and links to grunt.run/harnesses.
-  const backgroundCount = allSupported.filter(id => id !== 'kilo' && id !== 'openference' && id !== optedOut).length;
-  expect(logged).toContain(`1 ready; ${backgroundCount} more will sign up automatically in the background (check progress: usegrunt status or usegrunt ui)`);
+  // Completion output matches approved mock: pluralized ready line, launch line, harnesses URL, and status/ui note.
+  expect(logged).toContain(`Ready! 1 provider active; ${backgroundCount} more sign up in background.`);
+  expect(logged).toContain('Start using Grunt now on your favorite harness:');
   expect(logged).toContain('→ Pi on grunt: pi --provider grunt --model grunt');
-  expect(logged).toContain(`Start using Grunt now on your favorite harness: ${HARNESS_GUIDE_URL}`);
-  expect(logged.at(-1)).toBe('Ready');
+  expect(logged).toContain(`Other harnesses (Claude Code, Codex, OpenCode): ${HARNESS_GUIDE_URL}`);
+  expect(logged).toContain('Watch background progress: usegrunt status · usegrunt ui');
 });

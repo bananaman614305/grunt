@@ -4,6 +4,7 @@ import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   SQUIRE_ABI_FILENAME,
+  SQUIRE_CRASH_RESET_COMMAND,
   SQUIRE_LATEST_URL,
   SQUIRE_PACKAGE_NAME,
   SQUIRE_RUNTIME_DIR,
@@ -623,8 +624,8 @@ writeFileSync(join(distDir, 'signup.js'), 'export const SDK_MARKER = ' + JSON.st
       .then(() => undefined, error => error);
     expect(directError).toBeInstanceOf(SquireNativeCrashError);
     expect((directError as SquireNativeCrashError).signal).toBe('SIGSEGV');
-    expect((directError as SquireNativeCrashError).reason).toContain('SIGSEGV');
-    expect((directError as SquireNativeCrashError).reason).toContain('npx --yes usegrunt@latest setup');
+    expect((directError as SquireNativeCrashError).reason).toContain('SIGSEGV / Node ABI mismatch');
+    expect((directError as SquireNativeCrashError).reason).toContain(SQUIRE_CRASH_RESET_COMMAND);
 
     // When a managed copy segfaults in its probe, loadEmbeddedSignupSdk falls back to the healthy packaged copy.
     const fetcher = vi.fn<typeof fetch>(async () =>

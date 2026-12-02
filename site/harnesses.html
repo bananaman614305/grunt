@@ -43,7 +43,8 @@ h1 .hl{color:var(--gold)}
 
 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
 .card{background:var(--bg2);border:4px solid var(--line);padding:18px;display:flex;flex-direction:column;gap:12px}
-.card.wide{grid-column:1/-1;border-color:var(--gold)}
+.card.featured{border-color:var(--gold)}
+.card.wide{grid-column:1/-1;border-color:var(--line)}
 .card-hd{display:flex;justify-content:space-between;align-items:baseline;gap:12px;border-bottom:2px dashed var(--line);padding-bottom:8px}
 .card-hd h2{font-size:18px;color:var(--ink)}
 .card-hd span{font-size:11px;color:var(--gold);text-transform:uppercase;letter-spacing:.1em}
@@ -85,8 +86,8 @@ footer .strip{display:flex;gap:4px}
 
 <main>
   <div class="eyebrow">▌ connect your coding harness</div>
-  <h1>Point your favorite harness at <span class="hl">grunt</span>.</h1>
-  <p class="lede">Once <code>npx usegrunt setup</code> has one working provider, Grunt is ready on localhost while remaining providers sign up in the background. Use your configured harness right away or point any OpenAI- or Anthropic-compatible client at model <code>grunt</code>.</p>
+  <h1>Point your coding harness at <span class="hl">Grunt</span>.</h1>
+  <p class="lede">Grunt exposes OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages locally on port <code>8788</code>. No paid API key required — start using Grunt right away while remaining providers sign up in the background.</p>
 
   <div class="quick">
     <div class="chip">OpenAI endpoint: <b>http://127.0.0.1:8788/v1</b></div>
@@ -95,9 +96,9 @@ footer .strip{display:flex;gap:4px}
   </div>
 
   <div class="grid">
-    <article class="card" id="pi">
-      <div class="card-hd"><h2>Pi</h2><span>OpenAI completions</span></div>
-      <p>Launch Pi on Grunt after setup, or add Grunt to <code>~/.pi/agent/models.json</code>:</p>
+    <article class="card featured" id="pi">
+      <div class="card-hd"><h2>Pi</h2><span>Auto-configured</span></div>
+      <p>Configured automatically when you select Pi in setup, or add Grunt to <code>~/.pi/agent/models.json</code>:</p>
       <div class="cmd"><i>$</i><code>pi --provider grunt --model grunt</code><button type="button" class="copy" data-cmd="pi --provider grunt --model grunt">COPY</button></div>
 <pre>{
   <span class="k">"providers"</span>: {
@@ -153,7 +154,7 @@ claude --model grunt</pre>
 
     <article class="card wide" id="generic">
       <div class="card-hd"><h2>Any OpenAI- or Anthropic-compatible harness</h2><span>Generic local API</span></div>
-      <p>Point any editor, CLI, or agent SDK at Grunt's local server (replace <code>8788</code> if you chose a custom <code>GRUNT_PORT</code>):</p>
+      <p>Works with Cursor, Aider, Cline, and any OpenAI- or Anthropic-compatible tool (replace <code>8788</code> if you chose a custom <code>GRUNT_PORT</code>):</p>
       <div class="split">
 <pre><span class="c"># OpenAI-compatible (Chat Completions / Responses)</span>
 <span class="k">OPENAI_BASE_URL</span>=<span class="v">http://127.0.0.1:8788/v1</span>

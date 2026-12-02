@@ -40,12 +40,14 @@ const POSIX_SIGNAL_CODES: Record<number, string> = {
 };
 const WINDOWS_CRASH_CODES = new Set([3221225477, -1073741819, 3221225495, -1073741801, 3221226505, -1073740791]);
 
+export const SQUIRE_CRASH_RESET_COMMAND = 'rm -rf ~/.npm/_npx ~/.config/grunt/squire-runtime && npx usegrunt setup';
+
 export class SquireNativeCrashError extends SetupRefusal {
   readonly signal: string | undefined;
   readonly exitCode: number | undefined;
   constructor(signal: string | undefined, exitCode: number | undefined, nodeVersion = process.version) {
     const detail = signal ?? (exitCode !== undefined ? `exit ${exitCode}` : 'native crash');
-    const reason = `native addon crashed (${detail}) on Node ${nodeVersion}; rerun: npx --yes usegrunt@latest setup`;
+    const reason = `native addon crashed (${detail} / Node ABI mismatch on Node ${nodeVersion}); reset cache and reconnect: ${SQUIRE_CRASH_RESET_COMMAND}`;
     super(reason, `Trusty Squire ${reason}`);
     this.name = 'SquireNativeCrashError';
     this.signal = signal;

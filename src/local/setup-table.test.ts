@@ -123,7 +123,7 @@ it('keeps one table in place through a full setup run with interleaved output', 
   });
   const text = screen.text();
   const at = (pattern: RegExp) => text.findIndex(line => pattern.test(line));
-  const steps = [/^… Checking environment and service manager…$/, /^✓ harness: pi$/, /^✓ data sharing: on for nous\. Off: GRUNT_SETUP/, /^✓ local service: running on port \d+$/,
+  const steps = [/^… Checking Node\.js and local service manager$/, /^✓ harness: pi$/, /^✓ data sharing: on for nous\. Off: GRUNT_SETUP/, /^✓ Started local Grunt daemon on port \d+$/,
     /^✓ model: grunt \(kilo anonymous\)$/];
   const positions = steps.map(at);
   expect(positions.every(position => position >= 0)).toBe(true);
@@ -149,13 +149,14 @@ it('keeps one table in place through a full setup run with interleaved output', 
   // Setup ends once grunt answers; nous continues in the background.
   expect(text.some(line => /nous: debug/.test(line))).toBe(false);
   const after = text.slice(header + 4).join('');
-  expect(after).toContain('… Connecting Trusty Squire for background signups…');
-  expect(after).toContain('✓ Trusty Squire: already set up and signed in, skipped');
-  expect(after).toContain('… Handing remaining providers to background service…');
-  expect(after).toMatch(/3 ready; 1 more will sign up automatically in the ?background \(check progress: usegrunt status or usegrunt ui\)/);
+  expect(after).toContain('… Connecting Trusty Squire for background signups');
+  expect(after).toContain('✓ Connected Trusty Squire for background signups');
+  expect(after).toContain('… Handing remaining providers to background service');
+  expect(after).toContain('✓ Handed 1 remaining provider to background service');
+  expect(after).toMatch(/Ready! 3 providers active; 1 more sign up in ?background\./);
   expect(after).toContain('→ Pi on grunt: pi --provider grunt --model grunt');
   expect(after).toContain('https://grunt.run/harnesses');
-  expect(text.at(-1)).toBe('Ready');
+  expect(after).toContain('Watch background progress: usegrunt status · usegrunt ui');
 });
 
 it('holds a line written between two redraws instead of leaving a second header', () => {
