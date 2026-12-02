@@ -1,6 +1,6 @@
 import { observeTerminal } from './terminal.js';
 
-type Output = Pick<NodeJS.WriteStream, 'write' | 'isTTY'> & { columns?: number };
+type Output = Pick<NodeJS.WriteStream, 'write' | 'isTTY'> & { columns?: number; rows?: number };
 type Input = Pick<NodeJS.ReadStream, 'isTTY' | 'setRawMode' | 'resume' | 'pause' | 'on' | 'off'>;
 type Stream = Pick<NodeJS.WriteStream, 'write'>;
 type Write = NodeJS.WriteStream['write'];
@@ -30,7 +30,8 @@ export class SetupTable {
   private started = false;
   private live: boolean;
   private status = '';
-  private waits = new Set<{ label: string; started: number }>();
+  private background = 0;
+  private waits = new Set<{ label: string | (() => string); started: number }>();
   private ticker: NodeJS.Timeout | undefined;
   private held: string[] = [];
   private hooks: { stream: Stream; write: Write }[] = [];
@@ -56,8 +57,10 @@ export class SetupTable {
     if (this.output.isTTY) { if (!this.done && !this.paused) this.draw(); }
     else if (status !== 'connecting' && !status.startsWith('waiting')) this.printRow(kind, name, status);
   }
-  has(kind: 'tool' | 'source', name: string) {
-    return this.rows.has(`${kind}:${name}`);
+  setBackground(sources: readonly string[]) {
+    for (const id of sources) this.rows.delete(`source:${id}`);
+    this.background = sources.length;
+    if (this.output.isTTY && this.tableVisible()) this.redraw();
   }
   rowsWith(prefix: string) {
     return [...this.rows.values()].filter(row => row.status.startsWith(prefix)).map(row => row.name);
@@ -94,9 +97,9 @@ export class SetupTable {
   }
   // Keep one elapsed-time line, including before the table starts and after it
   // finishes. A nested wait describes the work currently blocking its caller.
-  async wait<T>(label: string, task: () => Promise<T>, announceInLogs = false): Promise<T> {
+  async wait<T>(label: string | (() => string), task: () => Promise<T>, announceInLogs = false): Promise<T> {
     if (!this.output.isTTY) {
-      if (announceInLogs) this.step(`… ${label}`);
+      if (announceInLogs) this.step(`… ${typeof label === 'function' ? label() : label}`);
       return task();
     }
     const wait = { label, started: performance.now() };
@@ -187,18 +190,20 @@ export class SetupTable {
     this.stopTicker();
     if (!this.output.isTTY) { this.done = true; return; }
     const showTable = this.tableVisible();
+    const columns = this.width();
+    let visibleRows: string[] = [];
     if (showTable) {
       this.status = '';
+      const layout = this.layout(columns);
+      if (!layout.compact) visibleRows = layout.lines.slice(1);
       this.redraw();
+      if (this.drawn.length) this.write('\n');
     } else this.erase();
     this.done = true;
     this.drawn = [];
     this.stopWatching();
-    if (!showTable) return;
-    const columns = this.width();
-    const lines = this.lines(columns, true);
     for (const [index, row] of [...this.rows.values()].entries()) {
-      if ([...lines[index + 1]!].length > Math.max(1, columns - 1)) {
+      if ([...(visibleRows[index] ?? '')].length > Math.max(1, columns - 1)) {
         this.write(`${row.name}: ${row.status}\n`);
       }
     }
@@ -233,39 +238,58 @@ export class SetupTable {
     const columns = this.output.columns;
     return columns && columns > 0 ? columns : 80;
   }
-  private lines(columns: number, showTable = this.tableVisible()) {
+  private rowLines(columns: number) {
     const rows = [...this.rows.values()];
+    if (!rows.length) return [];
     // Leave the last column empty: some terminals wrap when it is written.
     const width = Math.max(1, columns - 1);
-    const current = [...this.waits].at(-1);
-    const text = current ? `… ${Math.floor((performance.now() - current.started) / 1000)}s ${current.label}` : this.status;
-    const status = text ? [text] : [];
-    if (!showTable) return status;
     if (columns >= 80) {
-      return ['type    name                  status', ...rows.map(row => this.line(row.kind, row.name, row.status)), ...status];
+      return ['type    name                  status', ...rows.map(row => this.line(row.kind, row.name, row.status))];
     }
     // Narrow terminals (phones) drop the type column and shorten the name.
     const nameWidth = Math.min(Math.max(4, ...rows.map(row => row.name.length)), Math.max(4, Math.floor(width / 3)));
-    return [`${'name'.padEnd(nameWidth)} status`, ...rows.map(row => `${fit(row.name, nameWidth).padEnd(nameWidth)} ${row.status}`), ...status];
+    return [`${'name'.padEnd(nameWidth)} status`, ...rows.map(row => `${fit(row.name, nameWidth).padEnd(nameWidth)} ${row.status}`)];
   }
-  // Rows of the last frame at the current width, in case the terminal was
-  // narrowed since then.
-  private height(columns: number) {
-    return this.drawn.reduce((total, line) => total + Math.max(1, Math.ceil([...line].length / columns)), 0);
+  private height() {
+    const rows = this.output.rows;
+    return rows && rows > 0 ? rows : 24;
+  }
+  private layout(columns: number) {
+    const current = [...this.waits].at(-1);
+    const label = typeof current?.label === 'function' ? current.label() : current?.label;
+    const status = current ? `… ${Math.floor((performance.now() - current.started) / 1000)}s ${label}` : this.status;
+    const footer = status ? [status] : [];
+    if (!this.tableVisible()) return { lines: footer, compact: false };
+    const background = this.background ? `${this.background} more continue in the background` : '';
+    const lines = [...this.rowLines(columns), ...(background ? [background] : []), ...footer];
+    if (lines.length <= this.height()) return { lines, compact: false };
+    const all = [...this.rows.values()];
+    const ready = all.filter(row => row.status.startsWith('✓')).length;
+    const pending = all.filter(row => row.status === 'connecting' || row.status.startsWith('waiting')).length;
+    const attention = all.length - ready - pending;
+    const summary = [ready ? `${ready} ready` : '', pending ? `${pending} in progress` : '',
+      attention ? `${attention} need attention` : ''].filter(Boolean).join(' · ');
+    return { lines: [summary, background, status].filter(Boolean).slice(-this.height()), compact: true };
+  }
+  // The cursor stays on the last row. Bound movement to the visible screen
+  // even if a resize reflowed or scrolled the previous frame.
+  private rewind(columns: number) {
+    if (!this.drawn.length) return '';
+    const rowsAbove = this.drawn.slice(0, -1).reduce((total, line) => total + Math.max(1, Math.ceil([...line].length / columns)), 0);
+    const up = Math.min(rowsAbove, this.height() - 1);
+    return `${up ? `\x1b[${up}A` : ''}\r`;
   }
   private erase() {
-    const height = this.height(this.width());
-    if (height) this.write(`\x1b[${height}A\r\x1b[J`);
+    if (this.drawn.length) this.write(`${this.rewind(this.width())}\x1b[J`);
     this.drawn = [];
   }
   private draw() {
     const columns = this.width();
-    const lines = this.lines(columns).map(line => fit(line, Math.max(1, columns - 1)));
-    const height = this.height(columns);
-    let frame = height ? `\x1b[${height}A\r` : '';
-    frame += lines.map(line => `\x1b[2K${line}\n`).join('');
+    const lines = this.layout(columns).lines.map(line => fit(line, Math.max(1, columns - 1)));
+    let frame = this.rewind(columns);
+    frame += lines.map(line => `\x1b[2K${line}`).join('\r\n');
     // Clear anything left below a shorter frame.
-    frame += '\x1b[J';
+    frame += '\x1b[J\r';
     this.write(frame);
     this.drawn = lines;
   }

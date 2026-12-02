@@ -35,7 +35,6 @@ import { registerWindowsService, removeWindowsService, startWindowsService, stop
 import { SQUIRE_CRASH_RESET_COMMAND, SquireNativeCrashError, saveSquireClientPath } from './squire-client-path.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
 import {
-  SQUIRE_CONNECT_COMMAND,
   missingBinaryMessage,
   nodeVersionError,
   privateDirFixCommand,
@@ -66,15 +65,34 @@ export async function command(binary: string, args: string[], interactive = fals
 }
 function logEmbeddedSignInOpen(info: SignupCeremonyOpenInfo, notify = console.log) {
   if (info.browserLocation.kind === 'virtual') {
-    notify(`… sign in with Google in the Trusty Squire browser: ${info.browserLocation.url}`);
+    notify('… sign in with Google in the Trusty Squire browser');
+    notify(info.browserLocation.url);
   } else if (info.browserLocation.kind === 'host_screen') {
     notify("… sign in with Google in the opened Trusty Squire browser window to continue setup");
   }
+  notify(`Trusty Squire sign-in code: ${info.setupCode}`);
+}
+function squireSignInRequired(error: unknown) {
+  return error instanceof Error
+    && /\b(?:not signed in|logged out|sign-in required|unauthorized|401|(?:expired|stale) session|session (?:has )?expired|session is stale)\b/i.test(error.message);
+}
+function squireSignInFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : '';
+  if (/needs human verification/i.test(message)) return 'Google sign-in needs you to complete it in an interactive setup';
+  if (/unshowable|noVNC|display|opened no sign-in/i.test(message)) return 'the sign-in browser could not be shown';
+  if (/sign-in ended|sign-in expired/i.test(message)) return 'the sign-in window closed before Google sign-in finished';
+  if (/cancelled/i.test(message)) return 'Google sign-in was cancelled';
+  if (/timed out|timeout/i.test(message)) return 'Google sign-in timed out';
+  if (squireSignInRequired(error)) return 'the sign-in session was rejected';
+  if (/\b(?:fetch failed|network|ECONNREFUSED|ENOTFOUND|broker unavailable)\b/i.test(message)) return 'the browser service could not be reached';
+  const reason = setupFailureReason(error);
+  return reason === 'Squire unavailable' || reason === 'setup failed' ? 'Google sign-in could not be started' : reason;
 }
 export async function connectSquire(options: {
   squire?: BrowserSquire;
   signal?: AbortSignal;
   directory?: string;
+  reauthenticate?: boolean;
   onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
   embeddedRuntime?: EmbeddedSignupRuntime;
   squireOptions?: SquireResolutionOptions;
@@ -88,7 +106,8 @@ export async function connectSquire(options: {
     ...(options.squireOptions ? { squireOptions: options.squireOptions } : {})
   });
   try {
-    await squire.connect();
+    if (options.reauthenticate) await squire.connect(true);
+    else await squire.connect();
     options.signal?.throwIfAborted();
     return squire.connectState;
   } finally {
@@ -637,16 +656,25 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     const effectiveAddIds = supportedAddIds(loadedRegistry);
     if (!effectiveAddIds.includes(add)) throw new Error(`Choose a supported provider: ${effectiveAddIds.join(', ')}. Run: usegrunt add <provider>`);
   }
-  const squire = actions.createSquire?.(info => logEmbeddedSignInOpen(info, line => table.notice(line)));
+  let signInOpened = false;
+  const onSignInOpen = (info: SignupCeremonyOpenInfo) => {
+    signInOpened = true;
+    logEmbeddedSignInOpen(info, line => table.notice(line));
+  };
+  const squire = actions.createSquire?.(onSignInOpen);
   let session: Awaited<ReturnType<typeof beginSetupSession>> | undefined;
   let connection: Promise<unknown> | undefined;
   let closing: Promise<void> | undefined;
   const closeSquire = () => closing ??= (async () => { await squire?.close(); })();
   const abortSetup = () => { void closeSquire().catch(() => {}); };
-  const connectState = () => connection ??= actions.connectSquire({ ...(squire ? { squire } : {}), ...(session ? { signal: session.signal } : {}) });
+  const connectState = (reauthenticate = false) => connection ??= actions.connectSquire({
+    ...(squire ? { squire } : { onSignInOpen }), ...(session ? { signal: session.signal } : {}),
+    ...(reauthenticate ? { reauthenticate: true } : {})
+  });
+  const squireWait = (name: string) => () => signInOpened ? 'Waiting for Google sign-in' : name;
   const connect = async (stepSummary = 'Connecting Trusty Squire for provider signups') => {
     if (connection) await connection;
-    else await table.wait(stepSummary, connectState, true);
+    else await table.wait(squireWait(stepSummary), connectState, true);
   };
   // The setup table prints only the classified outcome for each provider.
   const notify = (_line: string) => {};
@@ -988,8 +1016,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     if (harnessReady && harness) configured.set(harness.id, harness);
     // Sources setup did not reach, or left for a retry, continue in the daemon's route pass.
     const background = [...new Set([...ids.filter(id => !settled.has(id)), ...table.rowsWith('waiting (retry)')])];
-    // Update only rows that were already displayed; untouched providers stay off-screen.
-    for (const id of background) if (table.has('source', id)) table.set('source', id, 'background');
+    table.setBackground(background);
     // Finish the table and restore terminal mode before configuring harnesses or connecting Squire.
     table.finish();
     // Setup ended before a route drove signups: point the chosen coding tool at grunt now.
@@ -1008,7 +1035,15 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     let squireNativeCrashed = false;
     if (revised && (connection || background.length)) {
       try {
-        await table.wait('Connecting Trusty Squire for background signups', connectState, true);
+        await table.wait(squireWait('Connecting Trusty Squire for background signups'), async () => {
+          try { await connectState(); }
+          catch (error) {
+            session!.signal.throwIfAborted();
+            if (signInOpened || gruntEnv('SETUP_NO_HUMAN') === '1' || !squireSignInRequired(error)) throw error;
+            connection = undefined;
+            await connectState(true);
+          }
+        }, true);
         console.log('✓ Connected Trusty Squire for background signups');
       } catch (error) {
         session.signal.throwIfAborted();
@@ -1023,7 +1058,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           console.log('  Reset cache and reconnect:');
           console.log(`  ${SQUIRE_CRASH_RESET_COMMAND}`);
         } else {
-          console.log(`✗ Trusty Squire: ${setupFailureReason(error)} (run: ${SQUIRE_CONNECT_COMMAND})`);
+          console.log(`✗ Trusty Squire sign-in failed: ${squireSignInFailure(error)}`);
         }
       }
     }

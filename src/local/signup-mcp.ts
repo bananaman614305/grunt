@@ -20,6 +20,7 @@ import type {
   SignupResult,
   SignupRunRuntime,
   SignupSession,
+  connectSignupProfile as connectSignupProfileFn,
   createSignupSession as createSignupSessionFn,
   ensureSignupSession as ensureSignupSessionFn,
   runSignup as runSignupFn
@@ -151,6 +152,7 @@ export function isSignupConfigError(error: unknown): boolean {
 
 export interface EmbeddedSignupRuntime {
   ensureSession?: typeof ensureSignupSessionFn;
+  connectSession?: typeof connectSignupProfileFn;
   createSignupSession?: typeof createSignupSessionFn;
   runSignup?: typeof runSignupFn;
   connectRuntime?: SignupConnectRuntime;
@@ -282,7 +284,9 @@ process.on('message', async msg => {
           installInitiate: blockInteractiveLogin
         }
       : undefined;
-    const result = await sdk.ensureSignupSession(
+    const connect = msg.reauthenticate ? sdk.connectSignupProfile : sdk.ensureSignupSession;
+    if (typeof connect !== 'function') throw new Error(msg.kitTooOldMessage);
+    const result = await connect(
       {
         sessionPath: msg.sessionPath,
         agentIdentity: 'grunt',
@@ -328,6 +332,7 @@ async function runIsolatedEnsureSignupSession(input: {
   signupEntry: string;
   sessionPath: string;
   nonInteractive: boolean;
+  reauthenticate: boolean;
   rejectAbiMismatch: boolean;
   signal?: AbortSignal;
   onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
@@ -463,6 +468,7 @@ async function runIsolatedEnsureSignupSession(input: {
         signupEntry: input.signupEntry,
         sessionPath: input.sessionPath,
         nonInteractive: input.nonInteractive,
+        reauthenticate: input.reauthenticate,
         rejectAbiMismatch: input.rejectAbiMismatch,
         kitTooOldMessage: SQUIRE_KIT_TOO_OLD
       });
@@ -490,6 +496,7 @@ export async function ensureEmbeddedSignupSession(
     signal?: AbortSignal;
     noHuman?: boolean;
     background?: boolean;
+    reauthenticate?: boolean;
     onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
     squireOptions?: SquireResolutionOptions;
   } = {},
@@ -504,8 +511,10 @@ export async function ensureEmbeddedSignupSession(
   // Without a person, an existing session (Grunt's or the profile's account)
   // is reused and a new sign-in stops before it starts.
   const nonInteractive = options.noHuman === true || options.background === true;
+  const reauthenticate = options.reauthenticate === true && !nonInteractive;
+  const runtimeConnect = reauthenticate ? runtime.connectSession : runtime.ensureSession;
 
-  if (!runtime.ensureSession && !runtime.connectRuntime) {
+  if (!runtimeConnect && !runtime.connectRuntime) {
     const resolutionOptions: SquireResolutionOptions | undefined =
       options.squireOptions || options.signal
         ? { ...options.squireOptions, ...(options.signal ? { signal: options.signal } : {}) }
@@ -516,6 +525,7 @@ export async function ensureEmbeddedSignupSession(
         signupEntry: candidate.signupEntry,
         sessionPath,
         nonInteractive,
+        reauthenticate,
         rejectAbiMismatch: candidate.source === 'managed',
         ...(options.signal ? { signal: options.signal } : {}),
         ...(options.onSignInOpen ? { onSignInOpen: options.onSignInOpen } : {}),
@@ -547,7 +557,7 @@ export async function ensureEmbeddedSignupSession(
     }
   }
 
-  const sdk = runtime.ensureSession
+  const sdk = runtimeConnect
     ? undefined
     : await loadEmbeddedSignupSdk(
         directory,
@@ -568,8 +578,8 @@ export async function ensureEmbeddedSignupSession(
       }
     : runtime.connectRuntime;
 
-  const ensure = runtime.ensureSession ?? sdk!.ensureSignupSession;
-  const result = await ensure(
+  const connect = runtimeConnect ?? (reauthenticate ? sdk!.connectSignupProfile : sdk!.ensureSignupSession);
+  const result = await connect(
     {
       sessionPath,
       agentIdentity: 'grunt',

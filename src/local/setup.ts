@@ -822,16 +822,17 @@ export class BrowserSquire implements SetupSquire {
     controller.abort(new Error('Provider signup cancelled'));
     await this.finishSession(provider);
   }
-  connect(): Promise<void> {
-    return this.connection ??= this.connectOnce().catch(error => { this.connection = undefined; throw error; });
+  connect(reauthenticate = false): Promise<void> {
+    return this.connection ??= this.connectOnce(reauthenticate).catch(error => { this.connection = undefined; throw error; });
   }
-  private async connectOnce() {
+  private async connectOnce(reauthenticate: boolean) {
     try {
       const connected = await ensureEmbeddedSignupSession(
         {
           directory: this.directory,
           signal: this.signal,
           noHuman: gruntEnv('SETUP_NO_HUMAN') === '1',
+          reauthenticate,
           ...(this.options.background !== undefined ? { background: this.options.background } : {}),
           ...(this.options.onSignInOpen ? { onSignInOpen: this.options.onSignInOpen } : {}),
           ...(this.options.squireOptions ? { squireOptions: this.options.squireOptions } : {})

@@ -32,13 +32,18 @@ class Screen {
   lines: string[][] = [[]];
   row = 0;
   col = 0;
+  private top = 0;
   isTTY = true as const;
-  constructor(public columns: number) {}
-  private cell() { while (this.lines.length <= this.row) this.lines.push([]); return this.lines[this.row]!; }
+  constructor(public columns: number, public rows = 40) {}
+  private cell() {
+    this.top = Math.max(this.top, this.row - this.rows + 1);
+    while (this.lines.length <= this.row) this.lines.push([]);
+    return this.lines[this.row]!;
+  }
   write(data: string) {
     const pattern = /\x1b\[(\d*)([AJK])|\r|\n|[^\x1b\r\n]/gu;
     for (const [token, count, command] of data.matchAll(pattern)) {
-      if (command === 'A') { this.row = Math.max(0, this.row - Number(count || 1)); }
+      if (command === 'A') { this.row = Math.max(this.top, this.row - Number(count || 1)); }
       else if (command === 'K') this.cell().splice(0);
       else if (command === 'J') { this.cell().splice(this.col); this.lines.splice(this.row + 1); }
       else if (token === '\r') this.col = 0;
@@ -80,6 +85,24 @@ it.each([40, 50, 60, 80])('keeps each row on one line with no stale characters a
   for (const [index, [name, status]] of Object.entries(final).entries()) {
     expect(text[index + 1]).toMatch(new RegExp(`^(tool|source)?\\s*${name}\\s+${status.replace(/[()]/g, '\\$&')}`));
   }
+});
+
+it.each([1, 4, 12, 40])('summarizes overflowing provider rows without scrolling the live table (%i rows)', height => {
+  const screen = new Screen(54, height);
+  const table = new SetupTable(screen);
+  table.set('source', 'kilo', '✓ ready');
+  table.set('source', 'pollinations', 'skipped (browser needs confirmation)');
+  const background = Array.from({ length: 44 }, (_, i) => `provider-${i}`);
+  for (const id of background) table.set('source', id, 'connecting');
+  expect(screen.text()).toEqual(['1 ready · 44 in progress · 1 need attention']);
+  table.setBackground(background);
+  table.finish();
+  expect(screen.text()).toEqual(height === 1 ? ['44 more continue in the background'] : [
+    'name         status',
+    'kilo         ✓ ready',
+    'pollinations skipped (browser needs confirmation)',
+    '44 more continue in the background'
+  ]);
 });
 
 it('shows Pi installation and keeps one table in place through setup', async () => {
@@ -198,7 +221,8 @@ it('shows Pi installation and keeps one table in place through setup', async () 
   for (const id of ['pollinations', 'zro']) expect(text.filter(line => line === `grunt setup: ${id}: debug`)).toHaveLength(1);
   // Setup ends once grunt answers; nous continues in the background.
   expect(text.some(line => /nous: debug/.test(line))).toBe(false);
-  const after = text.slice(header + 4).join('');
+  expect(text[header + 4]).toBe('1 more continue in the background');
+  const after = text.slice(header + 5).join('');
   expect(output).toContain('… 0s Connecting Trusty Squire for background');
   expect(after).toContain('✓ Connected Trusty Squire for background signups');
   expect(output).toContain('… 0s Handing remaining providers to background');

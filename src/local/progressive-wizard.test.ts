@@ -3,9 +3,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { select } from '@clack/prompts';
-import { chooseSetupHarness, wizard } from './wizard.js';
+import { chooseSetupHarness, connectSquire, wizard } from './wizard.js';
 import { bundledRegistry } from '../registry.js';
 import type { setupFallbacks } from './fallback-setup.js';
+import type { EmbeddedSignupRuntime } from './signup-mcp.js';
 
 vi.mock('@clack/prompts', () => ({
   select: vi.fn(async () => 'jev'),
@@ -405,8 +406,41 @@ it('keeps a ready route when Squire bootstrap fails before the background handof
   await expect(wizard(undefined, { ...stub, chooseHarness: async () => undefined })).resolves.toBeUndefined();
   expect(stub.connectSquire).toHaveBeenCalledOnce();
   expect(stub.resumeBackground).toHaveBeenCalledOnce();
-  expect(log.mock.calls.map(call => call[0])).toContain('✗ Trusty Squire: Squire unavailable (run: npx @trusty-squire/mcp connect)');
+  expect(log.mock.calls.map(call => call[0])).toContain('✗ Trusty Squire sign-in failed: the browser service could not be reached');
   expect(log.mock.calls.map(call => call[0])).toContain('Ready! 1 provider active; 1 more sign up in background.');
+});
+
+it('opens Google sign-in from the wizard after a saved Squire session is rejected', async () => {
+  vi.stubEnv('GRUNT_SETUP_NO_HUMAN', undefined);
+  const stub = actions(['kilo', 'zro']);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const write = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  const { HARNESSES } = await import('./harnesses.js');
+  const { BrowserSquire } = await import('./setup.js');
+  const ensureSession = vi.fn<NonNullable<EmbeddedSignupRuntime['ensureSession']>>()
+    .mockRejectedValueOnce(new Error('Saved Squire session expired (HTTP 401)'));
+  const connectSession = vi.fn<NonNullable<EmbeddedSignupRuntime['connectSession']>>()
+    .mockImplementationOnce(async options => {
+      await options.onSignInOpen?.({
+        confirmUrl: 'https://example.invalid/confirm',
+        setupCode: 'DEMO-2345',
+        browserLocation: { kind: 'virtual', url: 'https://example.invalid/browser' }
+      });
+      return {
+        status: 'connected',
+        session: { apiBaseUrl: 'https://example.invalid', accountId: 'fixture',
+          agentSessionToken: 'fixture_session', machineToken: 'fixture_machine', savedAt: new Date().toISOString() },
+        providers: ['google'],
+        browserLocation: { kind: 'virtual', url: 'https://example.invalid/browser' }
+      };
+    });
+  await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], connectSquire,
+    createSquire: onSignInOpen => new BrowserSquire({ directory, onSignInOpen, embeddedRuntime: { ensureSession, connectSession } }) });
+  expect(ensureSession).toHaveBeenCalledOnce();
+  expect(connectSession).toHaveBeenCalledOnce();
+  expect(write.mock.calls.map(([value]) => String(value)).join('')).toContain('Trusty Squire sign-in code: DEMO-2345');
+  expect(log.mock.calls.map(call => call[0])).toContain('✓ Connected Trusty Squire for background signups');
+  expect(stub.resumeBackground).toHaveBeenCalledOnce();
 });
 
 it('says why the anonymous Kilo model cannot drive signups', async () => {
@@ -751,6 +785,7 @@ it('checks anonymous OpenCode before any signup, so its row shows the state its 
   const { HARNESSES } = await import('./harnesses.js');
   const { BrowserSquire } = await import('./setup.js');
   const { SetupTable } = await import('./setup-table.js');
+  const background = vi.spyOn(SetupTable.prototype, 'setBackground');
   const rows = new Map<string, string>();
   const set = SetupTable.prototype.set;
   vi.spyOn(SetupTable.prototype, 'set').mockImplementation(function (this: InstanceType<typeof SetupTable>, kind, name, status) {
@@ -775,8 +810,8 @@ it('checks anonymous OpenCode before any signup, so its row shows the state its 
   await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire,
     probeOperator: vi.fn(async () => false), signupHarness: () => async () => {} });
   expect(stub.setupFallbacks.mock.calls.map(call => call[0].adapters)).toEqual([['opencode']]);
-  // Anonymous Kilo was attempted and handed off to background; untouched beatapi stays off-screen but is counted in background handoff.
-  expect(Object.fromEntries(rows)).toEqual({ kilo: 'background', opencode: '✓ ready' });
+  expect(Object.fromEntries(rows)).toEqual({ kilo: 'waiting', opencode: '✓ ready' });
+  expect(background).toHaveBeenCalledExactlyOnceWith(['kilo', 'beatapi']);
   expect(log.mock.calls.map(call => String(call[0]))).toContain(
     'Ready! 1 provider active; 2 more sign up in background.'
   );
