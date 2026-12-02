@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -53,6 +54,8 @@ export interface DemandPressureEvent {
   source: Source;
   activeRequests: number;
 }
+// Identifies each distinct client request across primary and hedged provider attempts.
+const activeRequestScope = new AsyncLocalStorage<symbol>();
 export class Sources {
   private router: StickyRouter | undefined;
   // Registry-aware retirement and back-off state for a fixed source chain (no routed pool).
@@ -60,7 +63,7 @@ export class Sources {
   private observation: SourceStatus;
   private metadata = new MetadataFlights();
   private checking = new Set<string>();
-  private activeAttempts = 0;
+  private activeRequestAttempts = new Map<symbol, number>();
   private activeBySource = new Map<string, number>();
   private maintenance: (() => Record<string, MaintenanceEntry>) | undefined;
   private diagnostics: DiagnosticsStore | undefined;
@@ -111,7 +114,8 @@ export class Sources {
   private attempt = async (source: Source, request: ModelRequest, signal: AbortSignal): Promise<Completion> => {
     if (this.retired(source.id)) throw new SourceError('not_installed', `${source.id} routing is retired`);
     const timed: Source = { id: source.id, supportsFunctionTools: toolCapable(source), available: () => source.available(), complete: (r, s, output) => this.firstOutput(source, r, s, output) };
-    this.activeAttempts++;
+    const requestKey = activeRequestScope.getStore() ?? Symbol('attempt');
+    this.activeRequestAttempts.set(requestKey, (this.activeRequestAttempts.get(requestKey) ?? 0) + 1);
     this.activeBySource.set(source.id, (this.activeBySource.get(source.id) ?? 0) + 1);
     this.notifyDemand('dispatch', source);
     try {
@@ -127,7 +131,9 @@ export class Sources {
       }
       throw error;
     } finally {
-      this.activeAttempts = Math.max(0, this.activeAttempts - 1);
+      const remaining = (this.activeRequestAttempts.get(requestKey) ?? 1) - 1;
+      if (remaining > 0) this.activeRequestAttempts.set(requestKey, remaining);
+      else this.activeRequestAttempts.delete(requestKey);
       const left = (this.activeBySource.get(source.id) ?? 1) - 1;
       if (left > 0) this.activeBySource.set(source.id, left);
       else this.activeBySource.delete(source.id);
@@ -442,7 +448,7 @@ export class Sources {
   setDemandPressure(onDemand: (event: DemandPressureEvent) => void) { this.onDemand = onDemand; }
   private onDemand: ((event: DemandPressureEvent) => void) | undefined;
   private notifyDemand(reason: DemandPressureEvent['reason'], source: Source) {
-    try { this.onDemand?.({ reason, source, activeRequests: this.activeAttempts }); } catch { /* Demand checks must never affect routing. */ }
+    try { this.onDemand?.({ reason, source, activeRequests: this.activeRequestAttempts.size }); } catch { /* Demand checks must never affect routing. */ }
   }
   private maintenanceRecovery?: (id: string, at: number) => void;
   setMaintenanceRecovery(schedule: (id: string, at: number) => void) {
@@ -453,7 +459,7 @@ export class Sources {
     const parent = currentDiagnosticContext();
     const actor = parent?.actor ? { actor: parent.actor } : {};
     const context: DiagnosticContext = { ...actor, requestId: parent?.requestId ?? randomUUID(), kind: this.verifying.has(request.model) ? 'setup' : parent?.kind ?? 'user', ...(this.diagnostics ? { sink: this.diagnostics } : {}) };
-    const run = () => withDiagnosticContext(context, async () => {
+    const run = () => activeRequestScope.run(Symbol('request'), () => withDiagnosticContext(context, async () => {
       const skipped = new Map<string, string>();
       const started = Date.now(), startedMono = performance.now(), base = { version: 1 as const, requestId: context.requestId, kind: context.kind };
       if (!parent?.requestRecorded) {
@@ -498,7 +504,7 @@ export class Sources {
         }
         throw error;
       }
-    });
+    }));
     return onStreamText ? withStreamTextObserver(onStreamText, run) : run();
   }
   private async route(request: ModelRequest, signal: AbortSignal, skipped: Map<string, string>): Promise<Completion> {

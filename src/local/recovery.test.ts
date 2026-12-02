@@ -381,6 +381,59 @@ describe('Sources recovery trigger', () => {
     }
   });
 
+  it('counts a hedged request as one in-flight request so two ready routes do not trigger saturation signup', async () => {
+    const dir = await directory();
+    let releasePrimary!: () => void;
+    let releaseBackup!: () => void;
+    let backupStarted!: () => void;
+    const primaryGate = new Promise<void>(resolve => { releasePrimary = resolve; });
+    const backupGate = new Promise<void>(resolve => { releaseBackup = resolve; });
+    const backupRunning = new Promise<void>(resolve => { backupStarted = resolve; });
+    const routeA: Source = {
+      id: 'zro', supportsFunctionTools: true, inferenceOnly: true, available: async () => true,
+      complete: async (_req, signal) => {
+        await new Promise<void>(resolve => {
+          signal.addEventListener('abort', () => resolve(), { once: true });
+          void primaryGate.then(resolve);
+        });
+        signal.throwIfAborted();
+        return { text: 'a' };
+      }
+    };
+    const routeB: Source = {
+      id: 'runcrate', supportsFunctionTools: true, inferenceOnly: true, available: async () => true,
+      complete: async () => { backupStarted(); await backupGate; return { text: 'b' }; }
+    };
+    const registry = { ...bundledRegistry, adapters: ['zro', 'runcrate'].map(id => ({ ...bundledRegistry.adapters.find(entry => entry.id === id)!, weight: 0.5 })) };
+    const sources = new Sources([routeA, routeB], { registry: () => registry, random: () => 0, hedgeAfterMs: 10 });
+    const setup = vi.fn(async () => ({ unavailable: [] }));
+    const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['livekit'], open: async () => 2, notify: () => {}, setup });
+    const dispatches: { id: string; activeRequests: number }[] = [];
+    sources.setDemandPressure(({ reason, source, activeRequests }) => {
+      if (reason !== 'dispatch') return;
+      dispatches.push({ id: source.id, activeRequests });
+      if (activeRequests >= 2) void recovery.demandCheck();
+    });
+    try {
+      await sources.models();
+      const pending = sources.complete({ ...request, sessionId: 'hedged-1' }, AbortSignal.timeout(2000));
+      await backupRunning;
+      // Both primary and hedged backup are simultaneously active for the same client request.
+      expect(dispatches).toEqual([
+        { id: 'zro', activeRequests: 1 },
+        { id: 'runcrate', activeRequests: 1 }
+      ]);
+      releaseBackup();
+      await expect(pending).resolves.toEqual({ text: 'b' });
+      expect(setup).not.toHaveBeenCalled();
+    } finally {
+      releasePrimary?.();
+      releaseBackup?.();
+      await recovery.close();
+      await sources.close();
+    }
+  });
+
   it('does not start recovery for a refusal or a timeout', async () => {
     const recover = vi.fn();
     for (const code of ['refused', 'timeout'] as const) {
@@ -554,6 +607,69 @@ describe('confirmed exhaustion and demand checks', () => {
       releaseFirst?.();
       await recovery.close();
     }
+  });
+
+  it('preserves exhausted() arriving while awaiting a deferred open() that returns the reserve target', async () => {
+    const dir = await directory();
+    let resolveOpen!: (value: number) => void;
+    let openCalled!: () => void;
+    const openStarted = new Promise<void>(resolve => { openCalled = resolve; });
+    let firstOpen = true;
+    const open = vi.fn(async () => {
+      if (firstOpen) {
+        firstOpen = false;
+        openCalled();
+        return await new Promise<number>(resolve => { resolveOpen = resolve; });
+      }
+      return RESERVE_GREAT_ROUTES;
+    });
+    const setup = vi.fn(async () => ({ unavailable: [] }));
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate'],
+      open,
+      notify: () => {},
+      setup
+    });
+    try {
+      recovery.trigger();
+      await openStarted;
+      // Exhaustion arrives mid-await while open() is still pending, then open() returns the reserve target.
+      recovery.exhausted();
+      resolveOpen(RESERVE_GREAT_ROUTES);
+      await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
+      await finished(dir);
+      expect(adapters(setup)).toEqual(['zro']);
+    } finally {
+      resolveOpen?.(RESERVE_GREAT_ROUTES);
+      await recovery.close();
+    }
+  });
+
+  it('preserves exhausted() arriving during pass teardown after a reserve pass broke on the target', async () => {
+    const dir = await directory();
+    let firedDuringTeardown = false;
+    const setup = vi.fn(async () => ({ unavailable: [] }));
+    const recovery = new SourceRecovery({
+      directory: dir,
+      candidates: async () => ['zro', 'runcrate'],
+      open: async () => {
+        if (!firedDuringTeardown) {
+          firedDuringTeardown = true;
+          // Fires right after the reserve pass breaks out of the loop and enters session.close() teardown.
+          queueMicrotask(() => recovery.exhausted());
+        }
+        return RESERVE_GREAT_ROUTES;
+      },
+      notify: () => {},
+      setup
+    });
+    try {
+      recovery.trigger();
+      await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
+      await finished(dir);
+      expect(adapters(setup)).toEqual(['zro']);
+    } finally { await recovery.close(); }
   });
 
   it('debounces repeated demandCheck calls when no eligible candidates remain until registry sync', async () => {

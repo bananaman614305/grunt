@@ -78,7 +78,8 @@ export class SourceRecovery {
   private running: Promise<void> | undefined;
   private checkingDemand = false;
   private demandEmptyUntil = 0;
-  private activeExhausted = false;
+  private exhaustionEpoch = 0;
+  private handledExhaustionEpoch = 0;
   private openedSinceExhaustion = 0;
   private readonly abort = new AbortController();
   private failed = new Set<string>();
@@ -89,6 +90,9 @@ export class SourceRecovery {
       ? this.options.maxOpenRoutes : RESERVE_GREAT_ROUTES;
   }
   private now(): number { return (this.options.now ?? Date.now)(); }
+  private hasUnhandledExhaustion(): boolean {
+    return this.exhaustionEpoch > this.handledExhaustionEpoch;
+  }
   trigger(options?: { exhausted?: boolean }): void {
     this.start(options?.exhausted ? 'exhausted' : 'reserve');
   }
@@ -132,16 +136,20 @@ export class SourceRecovery {
   }
   private start(mode: RecoveryMode): void {
     if (mode === 'exhausted') {
-      this.activeExhausted = true;
+      this.exhaustionEpoch++;
       this.openedSinceExhaustion = 0;
     }
     if (this.running || this.abort.signal.aborted) return;
+    this.launch(mode);
+  }
+  private launch(mode: RecoveryMode): void {
     this.running = this.recover(mode).catch(error => {
       console.error(`grunt recovery stopped: ${error instanceof Error ? error.message : 'unknown error'}`);
     }).finally(() => {
       this.running = undefined;
-      this.activeExhausted = false;
-      this.openedSinceExhaustion = 0;
+      if (this.hasUnhandledExhaustion() && !this.abort.signal.aborted) {
+        this.launch('exhausted');
+      }
     });
   }
   private async eligible(skipFailedSinceSync: boolean): Promise<string[]> {
@@ -159,8 +167,12 @@ export class SourceRecovery {
   }
   private async recover(mode: RecoveryMode): Promise<void> {
     const notify = this.options.notify ?? console.error;
+    const passEpoch = mode === 'exhausted' ? this.exhaustionEpoch : 0;
     const session = await beginSetupSession(this.options.directory, []).catch(() => undefined);
-    if (!session) return;
+    if (!session) {
+      if (passEpoch > this.handledExhaustionEpoch) this.handledExhaustionEpoch = passEpoch;
+      return;
+    }
     const signal = AbortSignal.any([this.abort.signal, session.signal]);
     try {
       signal.throwIfAborted();
@@ -170,10 +182,23 @@ export class SourceRecovery {
       const ordered = [...eligible.filter(id => !this.failed.has(id)), ...[...this.failed].filter(id => eligible.includes(id))];
       const reserveTarget = this.reserveTarget();
       let attempts = 0;
+      let stoppedEarly = false;
+      const needsExhaustionOpen = () => this.hasUnhandledExhaustion() && this.openedSinceExhaustion === 0;
       for (const id of ordered) {
-        if (signal.aborted) break;
-        const exhausted = mode === 'exhausted' || this.activeExhausted;
-        if ((!exhausted || this.openedSinceExhaustion > 0) && (attempts >= reserveTarget || await this.options.open() >= reserveTarget)) break;
+        if (signal.aborted) { stoppedEarly = true; break; }
+        if (!needsExhaustionOpen()) {
+          if (attempts >= reserveTarget) {
+            stoppedEarly = true;
+            break;
+          }
+          const openCount = await this.options.open();
+          if (signal.aborted) { stoppedEarly = true; break; }
+          // Re-check exhaustion after awaiting open() so an exhausted() arriving during the await is preserved.
+          if (openCount >= reserveTarget && !needsExhaustionOpen()) {
+            stoppedEarly = true;
+            break;
+          }
+        }
         // Re-checked per signup: the first route that opens drives the rest.
         const agent = await this.options.driver?.();
         signal.throwIfAborted();
@@ -204,10 +229,17 @@ export class SourceRecovery {
           this.failedSinceSync.add(id);
         } else if (!signal.aborted) {
           this.openedSinceExhaustion++;
+          if (this.hasUnhandledExhaustion()) this.handledExhaustionEpoch = this.exhaustionEpoch;
         }
         // A durable, fixed-text outcome per opening (setupFailureReason never copies upstream text).
         if (!signal.aborted) notify(`grunt routes: ${id} ${failure === undefined ? 'opened' : `not opened (${failure})`}`);
       }
-    } finally { await session.close(); }
+      if (!stoppedEarly && passEpoch > this.handledExhaustionEpoch) {
+        this.handledExhaustionEpoch = passEpoch;
+      }
+    } finally {
+      if (signal.aborted) this.handledExhaustionEpoch = this.exhaustionEpoch;
+      await session.close();
+    }
   }
 }
