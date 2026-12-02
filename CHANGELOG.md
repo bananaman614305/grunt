@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## 0.10.41 — 2026-12-02
+
+- The managed Pi extension also resumes a stopped turn after Grunt's 429 quota response (every adapter skipped or refused), not only 402 pool exhaustion, and ignores routes that refused the stopped turn's prompt size or tools when waiting for recovery (#350, `d87de22`).
+- Promote verified Opper and Z.ai registry candidates to adapters (#345); deploy grunt.run through Cloudflare Pages (#349).
+
 ## 0.10.40 — 2026-12-02
 
 - Setup wizard: the first prompt explains which coding agent will use Grunt and what the browser helper does with no agent selected; slow steps show what Grunt is waiting on with an elapsed time updated in place; the provider table stays within the terminal height and collapses deferred providers into one count; when Squire's broker is not running, setup installs it with the same service installer `connect` uses and continues to Google sign-in (#343, `812def7`).
