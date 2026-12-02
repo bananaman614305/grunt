@@ -248,7 +248,7 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'inferbase', 'kyrune', 'tokenrouter'
+    'inferbase', 'kyrune', 'tokenrouter', 'opper', 'axforge', 'zai'
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter']) {

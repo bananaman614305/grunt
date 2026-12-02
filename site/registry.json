@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-02T02:17:57.246Z",
+  "published": "2026-12-02T15:34:02.269Z",
   "adapters": [
     {
       "id": "opencode",
@@ -381,6 +381,30 @@
       "docs": "https://www.tokenrouter.com/models/deepseek/deepseek-v4.1-flash-1017-free/",
       "hints": "On https://www.tokenrouter.com/ press 'Sign Up' in the nav to open the 'Create an Account' dialog. Type the Squire email in 'Email' and press 'Send Code'; read the inbox now for the TokenRouter code and type it in 'Verification Code'. Type a new password in 'Password', tick 'Click to verify you're a human', tick 'Accept Conditions of Use' and 'Accept Terms of Use and Privacy Policy', then press 'Sign Up'. Then open /console, find API key management, create a key named grunt and copy it so it is stored, then finish. Use only model deepseek/deepseek-v4.1-flash-1017-free. Never top up, use 'Top up 8, get 2 free', or add a card (payments go through Stripe).",
       "notes": "Free DeepSeek V4.1 Flash 1017 route ($0). Signup deferred with human verification not cleared. Cap passed, then Squire returned no_challenge while the Send Code slider remained open."
+    },
+    {
+      "id": "opper",
+      "signup": "https://opper.ai/sign-up/free",
+      "hints": "On https://opper.ai/sign-up/free create an account (no card is required for signup; an API key is issued immediately). Catalog free routes work without a card. For the launch-week free route, add a card first (pay-as-you-go, no minimum) because that route is classified as premium, then open https://platform.opper.ai/settings/api-keys, create a key named grunt, copy it so it is stored, and finish. Use the OpenAI-compatible base URL https://api.opper.ai/v3/compat. Never buy credits beyond adding the card required for that route.",
+      "name": "Opper",
+      "docs": "https://docs.opper.ai",
+      "notes": "Launch-week free API route is 100% off from 2026-11-30T00:00:00Z through 2026-12-07T00:00:00Z (Dec 6, 7 PM ET). Account signup needs no card and issues an API key; that free route is billed as premium, so a card must be added first (pay-as-you-go, no minimum). Rate limits unpublished. Research only; no account created."
+    },
+    {
+      "id": "axforge",
+      "signup": "https://console.axforge.ai",
+      "hints": "On https://console.axforge.ai create an account and complete the card check (nothing is charged). Then open https://console.axforge.ai/keys, create a key named grunt, copy it so it is stored, and finish. Use the OpenAI-compatible base URL https://api.axforge.ai/v1 (POST /v1/chat/completions). Stay on the included 3M free serverless tokens every 30 days. Never open Billing to top up or buy a paid plan.",
+      "name": "AxForge",
+      "docs": "https://axforge.ai/pricing",
+      "notes": "Every new account includes 3M free serverless tokens every 30 days. Console signup plus a card check (nothing charged). OpenAI-compatible API at https://api.axforge.ai/v1. Hosted in Stockholm / Malaga; the site says nothing sent is kept or trained on. No end date stated. Research only; no account created."
+    },
+    {
+      "id": "zai",
+      "signup": "https://z.ai/model-api",
+      "hints": "On https://z.ai/model-api register or log in. Then open https://z.ai/manage-apikey/apikey-list, create a Standard API key named grunt, copy it so it is stored, and finish. Use only the routes listed as Free on the official pricing page. OpenAI-compatible base URL https://api.z.ai/api/paas/v4/. Do not open Billing to top up, and do not subscribe to a paid plan.",
+      "name": "Z.ai",
+      "docs": "https://docs.z.ai/guides/overview/pricing",
+      "notes": "Official pricing lists several text and vision routes at Free with no published end date, quota, or credit cap. No card mentioned for those free routes. OpenAI-compatible endpoint https://api.z.ai/api/paas/v4/chat/completions. Create a Standard API key. Research only; no account created."
     }
   ],
   "retired": [
