@@ -8,7 +8,7 @@ import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-ty
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
-import { localRequestRefusal } from './routing-history.js';
+import { localRequestRefusal, toolHold } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -26,7 +26,9 @@ import {
   RequestError,
   SourceError,
   answeredBy,
+  bridgedTools,
   canReplay,
+  effectiveReasoningEffort,
   estimatedMinInputTokens,
   estimatedRequestBytes,
   extractCachedInputTokens,
@@ -295,8 +297,26 @@ export class Sources {
     const privateRequest: ModelRequest = { model: 'grunt', cwd: '', messages: [], tools: [], stream: false };
     for (const row of snapshot.sources) {
       const source = this.sources.find(candidate => candidate.id === row.id);
-      if (source) row.supportsFunctionTools = toolCapable(source);
+      if (source) {
+        row.supportsFunctionTools = toolCapable(source);
+        if (source.maxInputTokens !== undefined) row.maxInputTokens = source.maxInputTokens;
+        if (source.maxRequestBytes !== undefined) row.maxRequestBytes = source.maxRequestBytes;
+      }
       if (source?.acceptsRequest) row.acceptsPrivateContext = source.acceptsRequest(privateRequest);
+      const fit = this.routing?.registry().adapters.find(candidate => candidate.id === row.id)?.fit ?? router?.adapterFit(row.id);
+      const activeToolHoldUntil = toolHold(this.observation.routingBackoff(row.id))?.until ?? 0;
+      if (activeToolHoldUntil > snapshot.updatedAt && Number.isFinite(activeToolHoldUntil) && row.retryAt === undefined) {
+        row.toolRetryAt = activeToolHoldUntil;
+      }
+      row.toolRoutable = Boolean(
+        source
+        && row.routable === true
+        && row.supportsFunctionTools === true
+        && !bridgedTools(source)
+        && fit !== 'poor'
+        && row.acceptsPrivateContext !== false
+        && activeToolHoldUntil <= snapshot.updatedAt
+      );
       const policy = providerQuotaPolicy(row.id);
       if (policy) row.quotaPolicy = policy;
       const refillAt = scheduledQuotaRefill(row.id, snapshot.updatedAt);
@@ -527,6 +547,8 @@ export class Sources {
     if (request.model === 'grunt' || !this.sources.some(source => source.id === request.model)) {
       const unsupported = unsupportedToolTypes(request);
       if (unsupported.length) throw new RequestError(`Unsupported tool type${unsupported.length > 1 ? 's' : ''}: ${unsupported.join(', ')}. Grunt accepts function tools only; remove the hosted tool from the client (for Codex, set web_search = "disabled").`);
+      const throttled = effectiveReasoningEffort(request, true);
+      if (throttled !== undefined && throttled !== request.reasoningEffort) request = { ...request, reasoningEffort: throttled };
     }
     if (this.disabledModels.has(request.model)) {
       this.observeRoute(request.model, 'disabled', true);
@@ -584,7 +606,11 @@ export class Sources {
       signal.throwIfAborted();
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
-      const blocked = toolsRequired && !toolCapable(source) ? 'tools_unsupported' : this.pending.has(source.id) ? 'pending_setup'
+      const fit = this.routing?.registry().adapters.find(item => item.id === source.id)?.fit ?? router?.adapterFit(source.id);
+      const blocked = toolsRequired && !toolCapable(source) ? 'tools_unsupported'
+        : toolsRequired && bridgedTools(source) ? 'native_tools_preferred'
+        : toolsRequired && fit === 'poor' ? 'quality_tier_preferred'
+        : this.pending.has(source.id) ? 'pending_setup'
         : this.retired(source.id) ? 'retired' : this.registeredRouter?.trialBusy(source.id) ? 'trial_in_progress'
         : imageUnsupported && !textRequest ? 'input_unsupported'
         : this.chainRouter && this.chainRouter.registered(source.id) && !this.dispatchEligible(source.id)

@@ -359,3 +359,93 @@ it('decodes historical assistant reasoning_content and normalized reasoning requ
   expect(decode({ model: 'grunt', messages: [{ role: 'user', content: 'a' }], reasoning: { effort: 'low' } }, 'chat', '/tmp').reasoningEffort).toBe('low');
   expect(decode({ model: 'grunt', messages: [{ role: 'user', content: 'a' }], reasoning_effort: 'invalid-level' }, 'chat', '/tmp').reasoningEffort).toBeUndefined();
 });
+
+it('throttles reasoningEffort to low on deep automatic tool-continuation turns while preserving initial turns, explicit routes, and none', async () => {
+  const fnTools = [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }];
+  const deepToolMessages = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'start' },
+    { role: 'assistant', content: '', tool_calls: [{ id: '1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: '1', content: 'ok' },
+    { role: 'assistant', content: '', tool_calls: [{ id: '2', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: '2', content: 'ok' },
+    { role: 'assistant', content: '', tool_calls: [{ id: '3', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: '3', content: 'ok' },
+    { role: 'assistant', content: '', tool_calls: [{ id: '4', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: '4', content: 'ok' }
+  ];
+  // Deep tool continuation on automatic grunt defaults/throttles to low.
+  expect(decode({ model: 'grunt', tools: fnTools, messages: deepToolMessages }, 'chat', '/tmp').reasoningEffort).toBe('low');
+  expect(decode({ model: 'grunt', tools: fnTools, messages: deepToolMessages, reasoning_effort: 'high' }, 'chat', '/tmp').reasoningEffort).toBe('low');
+  // Trailing system message still sees the trailing non-system tool turn.
+  expect(decode({ model: 'grunt', tools: fnTools, messages: [...deepToolMessages, { role: 'system', content: 'reminder' }], reasoning_effort: 'high' }, 'chat', '/tmp').reasoningEffort).toBe('low');
+  // Explicit 'none' stays 'none'.
+  expect(decode({ model: 'grunt', tools: fnTools, messages: deepToolMessages, reasoning_effort: 'none' }, 'chat', '/tmp').reasoningEffort).toBe('none');
+  // Initial/short turns (<= 8 messages) keep full requested effort.
+  expect(decode({ model: 'grunt', tools: fnTools, messages: deepToolMessages.slice(0, 8), reasoning_effort: 'high' }, 'chat', '/tmp').reasoningEffort).toBe('high');
+  // Trailing user turn keeps full reasoning for planning.
+  expect(decode({ model: 'grunt', tools: fnTools, messages: [...deepToolMessages, { role: 'user', content: 'plan next step' }], reasoning_effort: 'high' }, 'chat', '/tmp').reasoningEffort).toBe('high');
+  // Explicit model selection is untouched.
+  expect(decode({ model: 'zro', tools: fnTools, messages: deepToolMessages, reasoning_effort: 'high' }, 'chat', '/tmp').reasoningEffort).toBe('high');
+
+  // Verify both FreeApi and DeclarativeApi forward throttled reasoning effort on deep tool continuations.
+  const { FreeApi } = await import('./free-api.js');
+  const sentFree: Record<string, unknown>[] = [];
+  const free = new FreeApi('zro', {
+    loadGrant: async () => ({ base_url: 'https://zro.test', token: 'tok' }),
+    reasoning: { param: 'reasoning_effort' },
+    fetcher: async (_url, init) => {
+      sentFree.push(JSON.parse(String(init?.body)));
+      return Response.json({ choices: [{ message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2 } });
+    },
+    allowStream: false
+  });
+  try {
+    await free.complete(decode({ model: 'grunt', tools: fnTools, messages: deepToolMessages, reasoning_effort: 'high' }, 'chat', '/tmp'), AbortSignal.timeout(1000));
+    expect(sentFree[0]?.reasoning_effort).toBe('low');
+  } finally {
+    await free.close();
+  }
+
+  const { DeclarativeApi } = await import('./declarative-api.js');
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { declarativeDataSharingPolicy, recordDataSharingConsent } = await import('./data-sharing.js');
+  const { writeDeclarativeProviderGrant } = await import('./provider-grant.js');
+  const { bundledRegistry } = await import('../registry.js');
+  const tempDir = await mkdtemp(join(tmpdir(), 'grunt-reasoning-decl-'));
+  try {
+    const adapter = bundledRegistry.adapters.find(item => item.id === 'exaone')!;
+    const reasoningAdapter = {
+      ...adapter,
+      declarative: {
+        ...(adapter as { declarative: Record<string, unknown> }).declarative,
+        reasoning: { param: 'reasoning_effort' as const }
+      }
+    };
+    await recordDataSharingConsent(tempDir, ['exaone'], [declarativeDataSharingPolicy(reasoningAdapter as never)]);
+    await writeDeclarativeProviderGrant('exaone', { base_url: 'https://api.exaone.ai', token: 'tok' }, tempDir);
+    const sentDecl: Record<string, unknown>[] = [];
+    const decl = new DeclarativeApi('exaone', {
+      directory: tempDir,
+      registry: () => ({ ...bundledRegistry, adapters: [reasoningAdapter as typeof adapter] }),
+      fetcher: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/models')) return Response.json({ data: [{ id: adapter.model, pricing: { prompt: '0', completion: '0' }, context_length: 131072 }] });
+        sentDecl.push(JSON.parse(String(init?.body)));
+        return new Response(`data: ${JSON.stringify({ model: adapter.model, choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\ndata: [DONE]\n\n`, {
+          headers: { 'Content-Type': 'text/event-stream' }
+        });
+      }
+    });
+    try {
+      await decl.complete(decode({ model: 'grunt', tools: fnTools, messages: deepToolMessages, reasoning_effort: 'high' }, 'chat', '/tmp'), AbortSignal.timeout(1000));
+      expect(sentDecl[0]?.reasoning_effort).toBe('low');
+    } finally {
+      await decl.close();
+    }
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});

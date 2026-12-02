@@ -8,7 +8,7 @@ import { serve } from '@hono/node-server';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { HARNESSES, PI_MAX_OUTPUT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
+import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -16,7 +16,7 @@ import { PoolExhaustedError, SourceError } from './source-contract.js';
 import type { PoolSnapshot } from './source-status.js';
 
 let dir: string;
-afterEach(async () => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); if (dir) await rm(dir, { recursive: true, force: true }); });
+afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); if (dir) await rm(dir, { recursive: true, force: true }); });
 const backups = async (directory: string) => (await readdir(directory)).filter(name => name.includes('.grunt-backup-'));
 const managedPi = (port = 19878, contextWindow = 65536) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
   models: [{ id: 'grunt', name: 'grunt', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: 4096 }] });
@@ -29,22 +29,46 @@ async function piFixture(provider = managedPi()) {
   return { path, env, saved };
 }
 
-it('Pi: uses an efficient working window without changing global compaction settings', async () => {
-  expect(PI_WORKING_CONTEXT_TOKENS).toBe(128000);
+it('Pi: uses a 36K working window and safely merges scoped compaction and default retry settings', async () => {
+  expect(PI_WORKING_CONTEXT_TOKENS).toBe(36864);
+  expect(PI_MIN_WORKING_CONTEXT_TOKENS).toBe(32768);
   expect(PI_MAX_OUTPUT_TOKENS).toBe(16384);
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-default-'));
   vi.stubEnv('PI_CODING_AGENT_DIR', dir);
-  const env = { PI_CODING_AGENT_DIR: dir }, settings = '{"defaultProvider":"other","compaction":{"keepRecentTokens":12000}}';
-  await writeFile(join(dir, 'settings.json'), settings, { mode: 0o600 });
+  const env = { PI_CODING_AGENT_DIR: dir };
+  const initialSettings = {
+    defaultProvider: 'other',
+    compaction: { keepRecentTokens: 20000, modelOverrides: { 'anthropic/claude': { reserveTokens: 8192, keepRecentTokens: 16000 } } }
+  };
+  await writeFile(join(dir, 'settings.json'), JSON.stringify(initialSettings), { mode: 0o600 });
   await configurePi(19878, { env });
   const written = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384, compat: PI_MODEL_COMPAT });
+  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 36864, maxTokens: 16384, compat: PI_MODEL_COMPAT });
   const extension = await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8');
   expect(extension).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect(extension).toContain("pi.on('tool_call'");
   expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
-  expect(await readFile(join(dir, 'settings.json'), 'utf8')).toBe(settings);
+  const mergedSettings = JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'));
+  expect(mergedSettings).toEqual({
+    defaultProvider: 'other',
+    compaction: {
+      keepRecentTokens: 20000,
+      modelOverrides: {
+        'anthropic/claude': { reserveTokens: 8192, keepRecentTokens: 16000 },
+        'grunt/grunt': PI_COMPACTION_MODEL_OVERRIDE
+      }
+    },
+    retry: PI_DEFAULT_RETRY_SETTINGS
+  });
+  expect((await stat(join(dir, 'settings.json'))).mode & 0o777).toBe(0o600);
   expect((await stat(join(dir, 'models.json'))).mode & 0o777).toBe(0o600);
+  expect(await configurePi(19878, { env })).toEqual({ changed: false });
+
+  // Custom operator retry settings are preserved untouched.
+  const customRetry = { ...mergedSettings, retry: { enabled: true, maxRetries: 1 } };
+  await writeFile(join(dir, 'settings.json'), JSON.stringify(customRetry, null, 2) + '\n', { mode: 0o600 });
+  expect(await configurePi(19878, { env })).toEqual({ changed: false });
+  expect(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).retry).toEqual({ enabled: true, maxRetries: 1 });
 });
 
 it('Pi managed extension defaults only bash calls without an explicit timeout', async () => {
@@ -72,14 +96,15 @@ it.each([
   '402: {"type":"pool_exhausted","code":"globally_exhausted"}',
   '429: {"type":"server_error","code":"quota"}'
 ])('Pi queues one follow-up after a route becomes available for %s', async errorMessage => {
+  vi.useFakeTimers();
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-follow-up-'));
   const path = join(dir, 'grunt-session.mjs');
   await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
-  const mod = await import(pathToFileURL(path).href) as { default: (pi: Record<string, unknown>) => void };
+  const mod = await import(`${pathToFileURL(path).href}?q=${Math.random()}`) as { default: (pi: Record<string, unknown>) => void };
   const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
   const sendUserMessage = vi.fn();
   mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
-  const routable = () => Response.json({ sources: [{ routable: true }] });
+  const routable = () => Response.json({ sources: [{ id: 'zro', routable: true, toolRoutable: true }] });
   const fetcher = vi.fn(async () => routable());
   vi.stubGlobal('fetch', fetcher);
   const end = handlers.get('agent_end')!;
@@ -96,9 +121,108 @@ it.each([
   const resumed = end({ messages: [exhausted] }, ctx);
   expect(sendUserMessage).not.toHaveBeenCalled();
   status.resolve(routable());
+  await vi.advanceTimersByTimeAsync(4999);
+  expect(sendUserMessage).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
   await resumed;
   expect(fetcher).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:8788/v1/status', expect.any(Object));
   expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
+});
+
+it('Pi grunt-session enforces toolRoutable, maxInputTokens, toolRetryAt, exponential floor backoff (5s, 15s, 45s), cap at 3, and resets on progress', async () => {
+  vi.useFakeTimers({ now: 1_000_000 });
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-backoff-'));
+  const path = join(dir, 'grunt-session.mjs');
+  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(`${pathToFileURL(path).href}?b=${Math.random()}`) as { default: (pi: Record<string, unknown>) => void };
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const sendUserMessage = vi.fn();
+  mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => unknown) => handlers.set(event, handler) });
+
+  const end = handlers.get('agent_end')! as (event: unknown, ctx: unknown) => Promise<void>;
+  const toolCall = handlers.get('tool_call')! as (event: unknown) => void;
+  const sessionStart = handlers.get('session_start')! as (event: unknown, ctx: unknown) => void;
+  const exhausted = { role: 'assistant', provider: 'grunt', stopReason: 'error', errorMessage: '402: {"type":"pool_exhausted","code":"globally_exhausted"}' };
+  const ctx = {
+    model: { provider: 'grunt', baseUrl: 'http://127.0.0.1:8788/v1' },
+    signal: new AbortController().signal,
+    hasPendingMessages: () => false,
+    getContextUsage: () => ({ tokens: 32000 })
+  };
+
+  // 1) waitForGruntRoute skips toolRoutable:false (poor/bridged/toolHold) and size-incompatible sources, waking at toolRetryAt.
+  let poll = 0;
+  const fetcher = vi.fn(async () => {
+    poll += 1;
+    if (poll === 1) {
+      return Response.json({
+        sources: [
+          { id: 'orcarouter', routable: true, toolRoutable: false, maxInputTokens: 28000 },
+          { id: 'small-route', routable: true, toolRoutable: true, maxInputTokens: 20000 },
+          { id: 'zro', routable: true, toolRoutable: false, toolRetryAt: Date.now() + 2000, maxInputTokens: 128000 }
+        ]
+      });
+    }
+    return Response.json({
+      sources: [{ id: 'zro', routable: true, toolRoutable: true, maxInputTokens: 128000 }]
+    });
+  });
+  vi.stubGlobal('fetch', fetcher);
+
+  const nudge1 = end({ messages: [exhausted] }, ctx);
+  await vi.advanceTimersByTimeAsync(1999);
+  expect(poll).toBe(1);
+  expect(sendUserMessage).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1); // t=2000: wakes at toolRetryAt, sees zro toolRoutable:true
+  expect(poll).toBe(2);
+  expect(sendUserMessage).not.toHaveBeenCalled(); // floor delay for nudge 1 is 5000ms (3000ms remaining)
+  await vi.advanceTimersByTimeAsync(2999);
+  expect(sendUserMessage).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await nudge1;
+  expect(sendUserMessage).toHaveBeenCalledTimes(1);
+
+  // 2) Nudge 2 waits 15s minimum floor delay.
+  const nudge2 = end({ messages: [exhausted] }, ctx);
+  await vi.advanceTimersByTimeAsync(14_999);
+  expect(sendUserMessage).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1);
+  await nudge2;
+  expect(sendUserMessage).toHaveBeenCalledTimes(2);
+
+  // 3) Nudge 3 waits 45s minimum floor delay.
+  const nudge3 = end({ messages: [exhausted] }, ctx);
+  await vi.advanceTimersByTimeAsync(44_999);
+  expect(sendUserMessage).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(1);
+  await nudge3;
+  expect(sendUserMessage).toHaveBeenCalledTimes(3);
+
+  // 4) 4th consecutive unproductive error stops nudging without even polling /status.
+  const callsBeforeStop = fetcher.mock.calls.length;
+  await end({ messages: [exhausted] }, ctx);
+  expect(fetcher.mock.calls.length).toBe(callsBeforeStop);
+  expect(sendUserMessage).toHaveBeenCalledTimes(3);
+
+  // 5) Reset on tool_call allows nudging again with 5s floor.
+  toolCall({ toolName: 'read', input: {} });
+  const afterTool = end({ messages: [exhausted] }, ctx);
+  await vi.advanceTimersByTimeAsync(5000);
+  await afterTool;
+  expect(sendUserMessage).toHaveBeenCalledTimes(4);
+
+  // 6) Reset on successful agent_end (non-gruntRouteError) and session_start.
+  await end({ messages: [{ role: 'assistant', provider: 'grunt', stopReason: 'stop' }] }, ctx);
+  const afterSuccess = end({ messages: [exhausted] }, ctx);
+  await vi.advanceTimersByTimeAsync(5000);
+  await afterSuccess;
+  expect(sendUserMessage).toHaveBeenCalledTimes(5);
+
+  sessionStart({}, ctx);
+  const afterStart = end({ messages: [exhausted] }, ctx);
+  await vi.advanceTimersByTimeAsync(5000);
+  await afterStart;
+  expect(sendUserMessage).toHaveBeenCalledTimes(6);
 });
 
 it.each([
@@ -219,7 +343,11 @@ it('Pi migration updates the managed legacy working window and output budget and
   expect(first.contextChanged).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result).toEqual({ ...f.saved, providers: { ...f.saved.providers, grunt: { ...f.saved.providers.grunt,
-    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 128000, maxTokens: 16384, compat: PI_MODEL_COMPAT }] } } });
+    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 36864, maxTokens: 16384, compat: PI_MODEL_COMPAT }] } } });
+  expect(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))).toEqual({
+    compaction: { modelOverrides: { 'grunt/grunt': PI_COMPACTION_MODEL_OVERRIDE } },
+    retry: PI_DEFAULT_RETRY_SETTINGS
+  });
   expect(await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8')).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect(first.changed && first.backup && JSON.parse(await readFile(first.backup, 'utf8'))).toEqual(f.saved);
   expect(first.changed && first.backup && (await stat(first.backup)).mode & 0o777).toBe(0o600);
@@ -228,29 +356,30 @@ it('Pi migration updates the managed legacy working window and output budget and
 });
 
 it.each([
-  [128000, 4096],
-  [200000, 4096],
-  [128000, 65536],
-  [200000, 65536]
-] as const)('Pi migration lowers legacy managed output budget %s to 16384 while keeping working window %s', async (contextWindow, legacyMaxTokens) => {
+  [65536, 4096, 36864, true],
+  [128000, 4096, 36864, true],
+  [200000, 4096, 200000, false],
+  [128000, 65536, 36864, true],
+  [200000, 65536, 200000, false]
+] as const)('Pi migration updates legacy context %s / output %s -> %s / 16384', async (contextWindow, legacyMaxTokens, expectedWindow, expectedContextChanged) => {
   const provider = managedPi(19878, contextWindow);
   provider.models[0]!.maxTokens = legacyMaxTokens;
   const f = await piFixture(provider);
   const migrated = await migrateManagedPiWorkingContext(19878, f.env);
-  expect(migrated).toMatchObject({ changed: true, contextChanged: false });
+  expect(migrated).toMatchObject({ changed: true, contextChanged: expectedContextChanged });
   const written = JSON.parse(await readFile(f.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow, maxTokens: 16384 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: expectedWindow, maxTokens: 16384 });
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
 });
 
-it('Pi setup migrates managed 65536 maxTokens to 16384 without raising contextWindow or clobbering custom maxTokens', async () => {
+it('Pi setup migrates managed 65536 maxTokens and legacy 128000 window without clobbering custom maxTokens', async () => {
   const legacy65k = managedPi(19878, 128000);
   legacy65k.models[0]!.maxTokens = 65536;
   (legacy65k.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
   const f = await piFixture(legacy65k);
   expect((await configurePi(19878, { env: f.env })).changed).toBe(true);
   expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({
-    input: ['text'], contextWindow: 128000, maxTokens: 16384, compat: PI_MODEL_COMPAT
+    input: ['text'], contextWindow: 36864, maxTokens: 16384, compat: PI_MODEL_COMPAT
   });
   expect(await configurePi(19878, { env: f.env })).toEqual({ changed: false });
 
@@ -273,8 +402,8 @@ it('Pi setup and migration migrate managed input modalities from text+image to t
   await mkdir(join(dir, 'extensions'), { recursive: true, mode: 0o700 });
   await writeFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
   const migrated = await migrateManagedPiWorkingContext(19878, f.env);
-  expect(migrated).toMatchObject({ changed: true, contextChanged: false });
-  expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0].input).toEqual(['text']);
+  expect(migrated).toMatchObject({ changed: true, contextChanged: true });
+  expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 36864 });
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
 
   // configurePi upgrades managed legacy 65536 context and input: ['text', 'image'] cleanly and stays idempotent.
@@ -283,7 +412,7 @@ it('Pi setup and migration migrate managed input modalities from text+image to t
   legacy64k.models[0]!.input = ['text', 'image'];
   const f2 = await piFixture(legacy64k);
   expect((await configurePi(19878, { env: f2.env })).changed).toBe(true);
-  expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 128000 });
+  expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 36864 });
   expect(await configurePi(19878, { env: f2.env })).toEqual({ changed: false });
 
   // User-customized input modalities are preserved untouched.
@@ -331,6 +460,10 @@ it('Pi migration can explicitly change an authorized owner window while preservi
   const f = await piFixture(provider);
   await mkdir(join(dir, 'extensions'), { recursive: true, mode: 0o700 });
   await writeFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  await writeFile(join(dir, 'settings.json'), JSON.stringify({
+    compaction: { modelOverrides: { 'grunt/grunt': PI_COMPACTION_MODEL_OVERRIDE } },
+    retry: PI_DEFAULT_RETRY_SETTINGS
+  }, null, 2) + '\n', { mode: 0o600 });
   expect(await migrateManagedPiWorkingContext(8792, f.env, { fromContextWindows: [200000] })).toEqual({ changed: false });
   expect(await migrateManagedPiWorkingContext(8793, f.env)).toEqual({ changed: false });
   expect((await migrateManagedPiWorkingContext(8793, f.env, { workingContextTokens: 65536, fromContextWindows: [200000] })).changed).toBe(true);
@@ -376,6 +509,20 @@ it('Pi refuses symlinked configuration files and parent directories', async () =
   await writeFile(target, original, { mode: 0o600 }); await rm(f.path); await symlink(target, f.path);
   await expect(migrateManagedPiWorkingContext(19878, f.env)).rejects.toThrow('Cannot safely update');
   expect(await readFile(target, 'utf8')).toBe(original);
+  // Also refuses symlinked or malformed settings.json without modifying models.json or leaking contents.
+  await rm(f.path); await writeFile(f.path, original, { mode: 0o600 });
+  const settingsPath = join(dir, 'settings.json');
+  await symlink(target, settingsPath);
+  await expect(configurePi(19878, { env: f.env })).rejects.toThrow('Cannot safely update Pi settings config');
+  expect(await readFile(f.path, 'utf8')).toBe(original);
+  await rm(settingsPath);
+  await writeFile(settingsPath, '{"secret":"synthetic-settings-secret",', { mode: 0o600 });
+  const badSettings = await configurePi(19878, { env: f.env }).catch(error => error);
+  expect(badSettings).toBeInstanceOf(Error);
+  expect(badSettings.message).toContain('Cannot safely update Pi settings config');
+  expect(badSettings.message).not.toContain('synthetic-settings-secret');
+  expect(await readFile(f.path, 'utf8')).toBe(original);
+  await rm(settingsPath);
   const actual = join(dir, 'actual'), linked = join(dir, 'linked');
   await mkdir(join(actual, 'nested'), { recursive: true, mode: 0o700 });
   await writeFile(join(actual, 'nested', 'models.json'), original, { mode: 0o600 }); await symlink(actual, linked, 'dir');
@@ -391,13 +538,13 @@ it('Pi refuses symlinked configuration files and parent directories', async () =
   finally { await chmod(dir, 0o700); }
 });
 
-it.each(['', 'nonsense', '1', '65535', '200001', '1.5'])('Pi validates the explicit working window (%s) before writing', async value => {
+it.each(['', 'nonsense', '1', '32767', '200001', '1.5'])('Pi validates the explicit working window (%s) before writing', async value => {
   const f = await piFixture(), original = await readFile(f.path, 'utf8');
-  await expect(configurePi(19878, { env: { ...f.env, GRUNT_WORKING_CONTEXT_TOKENS: value } })).rejects.toThrow('GRUNT_WORKING_CONTEXT_TOKENS');
+  await expect(configurePi(19878, { env: { ...f.env, GRUNT_WORKING_CONTEXT_TOKENS: value } })).rejects.toThrow('GRUNT_WORKING_CONTEXT_TOKENS must be an integer from 32768 to 200000');
   expect(await readFile(f.path, 'utf8')).toBe(original);
 });
 
-it.each(['65536', '100000'])('Pi honors an explicit supported working window (%s) without changing unrelated providers', async value => {
+it.each(['32768', '65536', '100000'])('Pi honors an explicit supported working window (%s) without changing unrelated providers', async value => {
   const f = await piFixture(managedPi(19878, 128000));
   await configurePi(19878, { env: { ...f.env, GRUNT_WORKING_CONTEXT_TOKENS: value } });
   const result = JSON.parse(await readFile(f.path, 'utf8'));
@@ -929,7 +1076,7 @@ it('Pi reads a PNG using Grunt models.json without sending any image part to Gru
 }, 30_000);
 
 it('Pi setup and migration upgrade older managed grunt-session extensions to the look-enabled version', async () => {
-  const existing = managedPi(19878, 128000);
+  const existing = managedPi(19878, 36864);
   existing.models[0]!.maxTokens = PI_MAX_OUTPUT_TOKENS;
   (existing.models[0] as Record<string, unknown>).compat = { ...PI_MODEL_COMPAT };
   const f = await piFixture(existing);

@@ -82,7 +82,7 @@ it('bridges only validated caller function tools and never returns native reason
     expect(sent.prompt.split('\n').slice(0, -1).join('\n')).not.toMatch(/\bPi\b/); expect(sent.prompt).toContain('is available to you now'); expect(f.source.jsonToolBridge).toBe(true);
   } finally { await f.source.close(); }
 });
-it('fails over after the first malformed tool response', async () => {
+it('rejects a malformed tool response on explicit selection without repairing, while automatic tool pools skip the bridged route', async () => {
   const f = await fixture('repair');
   const backup = { id: 'backup', supportsFunctionTools: true, available: async () => true,
     complete: vi.fn(async () => ({ text: 'backup reply' })) };
@@ -92,6 +92,8 @@ it('fails over after the first malformed tool response', async () => {
     await expect(pool.complete({ ...request(), model: 'grunt', tools, maxTokens: 60 }, AbortSignal.timeout(5000)))
       .resolves.toEqual({ text: 'backup reply' });
     expect(backup.complete).toHaveBeenCalledOnce();
+    await expect(pool.complete({ ...request(), model: f.source.id, tools, maxTokens: 60 }, AbortSignal.timeout(5000)))
+      .rejects.toMatchObject({ code: 'upstream' });
     const sent = JSON.parse(await readFile(f.snapshot, 'utf8'));
     expect(sent.outputCap).toBe('60');
     expect(sent.prompt).not.toContain('only repair attempt');

@@ -388,22 +388,63 @@ it('lists exact free models with Particle, then Reflection Beam, then catalog or
   expect(await verifyKiloAccess({ fetcher: async () => Response.json({ data: [model('nvidia/nemotron-3.5-lightning:free')] }) })).toEqual(['nvidia/nemotron-3.5-lightning:free']);
 });
 const LFM = 'liquid/lfm-3-1.7b:free';
-const toolRotation = () => [model(LFM), model('nvidia/nemotron-3.5-lightning:free'), model(KILO_BEAM), model()];
+const FLINT = 'recursive/flint-v1.0:free';
+const ERNIE = 'baidu/ernie-5.5-flash:free';
+const ERNIE_PREVIEW = 'baidu/ernie-5.5-flash-preview:free';
+const QUARANTINED_KILO_MODELS = [LFM, KILO_BEAM, FLINT, ERNIE, ERNIE_PREVIEW] as const;
+const toolRotation = () => [model(LFM), model(FLINT), model(ERNIE), model(ERNIE_PREVIEW), model('nvidia/nemotron-3.5-lightning:free'), model(KILO_BEAM), model()];
 it('keeps excluded models out of the rotation for tool requests only, with evidence recorded', async () => {
-  expect([...KILO_NOT_FOR_TOOL_WORK]).toEqual([LFM, KILO_BEAM]);
+  expect([...KILO_NOT_FOR_TOOL_WORK]).toEqual([...QUARANTINED_KILO_MODELS]);
   const sent = async (tools: unknown[]) => {
     const f = fixture({ catalogRows: toolRotation(), infer: () => new Response('limited', { status: 429, headers: { 'retry-after': '60' } }) });
     await expect(f.source.complete({ ...request(), tools: tools as ModelRequest['tools'] }, new AbortController().signal)).rejects.toMatchObject({ code: 'quota' });
     return f.posts().map(([, init]) => sentModel(init));
   };
-  // Every model limited: a tool request skips both excluded models, while a text request keeps the full rotation.
+  // Every model limited: a tool request skips all quarantined models, while a text request keeps the full rotation.
   expect(await sent([tool])).toEqual([KILO_PARTICLE, 'nvidia/nemotron-3.5-lightning:free']);
-  expect(await sent([])).toEqual([KILO_PARTICLE, KILO_BEAM, LFM, 'nvidia/nemotron-3.5-lightning:free']);
+  expect(await sent([])).toEqual([KILO_PARTICLE, KILO_BEAM, LFM, FLINT, ERNIE, ERNIE_PREVIEW, 'nvidia/nemotron-3.5-lightning:free']);
 });
-it.each([LFM, KILO_BEAM])('falls back to the whole rotation for a tool request when only excluded model %s remains', async excluded => {
+it.each(QUARANTINED_KILO_MODELS)('refuses a tool request cleanly when only excluded model %s remains', async excluded => {
   const f = fixture({ catalogRows: [model(excluded)], infer: init => Response.json(result({ model: sentModel(init) })) });
-  await expect(f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).resolves.toMatchObject({ servedModel: excluded });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([excluded]);
+  await expect(f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
+  expect(f.posts()).toHaveLength(0);
+});
+it('forwards reasoning effort on Kilo models supporting reasoning and throttles deep tool-continuation turns to low unless none', async () => {
+  const reasoningModel = { ...model(KILO_PARTICLE), supported_parameters: ['tools', 'max_tokens', 'reasoning'] };
+  const plainModel = { ...model('nvidia/nemotron-3.5-lightning:free'), supported_parameters: ['tools', 'max_tokens'] };
+  const f = fixture({ catalogRows: [reasoningModel], infer: init => Response.json(result({ model: sentModel(init) })) });
+  // Initial turn keeps explicit high reasoning effort.
+  await f.source.complete({ ...request(), model: 'grunt', tools: [tool], reasoningEffort: 'high' }, new AbortController().signal);
+  expect(JSON.parse(String(f.posts().at(-1)![1]?.body)).reasoning).toEqual({ effort: 'high' });
+
+  // Explicit 'none' forwards { enabled: false }.
+  await f.source.complete({ ...request(), model: 'grunt', tools: [tool], reasoningEffort: 'none' }, new AbortController().signal);
+  expect(JSON.parse(String(f.posts().at(-1)![1]?.body)).reasoning).toEqual({ enabled: false });
+
+  // Deep tool continuation (> 8 messages ending in role 'tool') throttles automatic grunt turns to low unless none.
+  const deepMessages: ModelRequest['messages'] = [
+    { role: 'system', content: 'sys' },
+    { role: 'user', content: 'task' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c1', content: 'r1' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c2', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c2', content: 'r2' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c3', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c3', content: 'r3' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'c4', type: 'function', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: 'c4', content: 'r4' }
+  ];
+  await f.source.complete({ ...request(), model: 'grunt', messages: deepMessages, tools: [tool], reasoningEffort: 'high' }, new AbortController().signal);
+  expect(JSON.parse(String(f.posts().at(-1)![1]?.body)).reasoning).toEqual({ effort: 'low' });
+  await f.source.complete({ ...request(), model: 'grunt', messages: deepMessages, tools: [tool] }, new AbortController().signal);
+  expect(JSON.parse(String(f.posts().at(-1)![1]?.body)).reasoning).toEqual({ effort: 'low' });
+  await f.source.complete({ ...request(), model: 'grunt', messages: deepMessages, tools: [tool], reasoningEffort: 'none' }, new AbortController().signal);
+  expect(JSON.parse(String(f.posts().at(-1)![1]?.body)).reasoning).toEqual({ enabled: false });
+
+  // Models without 'reasoning' in supported_parameters omit reasoning on the wire.
+  const plain = fixture({ catalogRows: [plainModel], infer: init => Response.json(result({ model: sentModel(init) })) });
+  await plain.source.complete({ ...request(), model: 'grunt', messages: deepMessages, tools: [tool], reasoningEffort: 'high' }, new AbortController().signal);
+  expect(JSON.parse(String(plain.posts().at(-1)![1]?.body))).not.toHaveProperty('reasoning');
 });
 it.each([LFM, KILO_BEAM])('does not change listed free models or availability, and never selects %s as the remembered first choice for tools', async excluded => {
   const rows = toolRotation(), fetcher = async () => Response.json({ data: rows });

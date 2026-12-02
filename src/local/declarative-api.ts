@@ -50,7 +50,7 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { SourceError, clampMaxTokens, completionEnding, estimatedMinInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
+import { SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedMinInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
@@ -1049,7 +1049,7 @@ export class DeclarativeApi implements Source {
       stream: Boolean(config.stream),
       ...(config.stream ? { stream_options: { include_usage: true } } : {}),
       max_tokens: maxTokens,
-      ...upstreamReasoningParams(config.reasoning, request.reasoningEffort)
+      ...upstreamReasoningParams(config.reasoning, effectiveReasoningEffort(request))
     });
     if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`, 'request_size');
     if (allowance && config.dailyQuota?.boundedRequest) {

@@ -44,10 +44,14 @@ export interface SourceSnapshot {
   // whether its cached admission probe is still fresh enough to skip a new check.
   checkedAgoSeconds?: number;
   routable?: boolean;
+  toolRoutable?: boolean;
   acceptsPrivateContext?: boolean;
   probeFresh?: boolean;
   retryAt?: number;
+  toolRetryAt?: number;
   supportsFunctionTools?: boolean;
+  maxInputTokens?: number;
+  maxRequestBytes?: number;
   quotaWindow?: QuotaWindow;
   quotaObserved?: ObservedQuota;
   quotaPolicy?: NonNullable<ReturnType<typeof providerQuotaPolicy>>;
@@ -629,7 +633,8 @@ export class SourceStatus {
       const cooldown = options.cooldown?.(id);
       // A recent plain reply can make the source ready for text while its tools still need verification.
       const hold = this.routingBackoff(id);
-      if (toolHold(hold) && !row.errorCode) row.errorCode = 'upstream';
+      const activeToolHold = toolHold(hold);
+      if (activeToolHold && !row.errorCode) row.errorCode = 'upstream';
       if (options.disabled.has(id) || options.listed && !options.listed(id)) row.state = 'disabled';
       else if (options.pending.has(id)) row.state = options.verifying.has(id) ? 'verifying' : 'connecting';
       else if (entry.active) row.state = 'answering';
@@ -641,6 +646,9 @@ export class SourceStatus {
       else if (cooldown !== undefined && (entry.state === 'limited' || entry.state === 'error')) row.state = 'available';
       else if (entry.retryAt !== undefined && entry.retryAt > now) row.retryAt = entry.retryAt;
       else if (entry.retryAt !== undefined && entry.state === 'limited') row.state = 'available';
+      if (activeToolHold && activeToolHold.until > now && Number.isFinite(activeToolHold.until) && row.retryAt === undefined) {
+        row.toolRetryAt = activeToolHold.until;
+      }
       if (row.state !== 'disabled' && options.retired?.(id)) row.state = 'unavailable';
       if (entry.needsHumanVerification && (row.state === 'unknown' || row.state === 'unavailable')) row.state = 'approval';
       if (row.state === 'available' || row.state === 'ready' || row.state === 'answering') {

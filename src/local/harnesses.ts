@@ -43,10 +43,13 @@ async function readJson(path: string, what: string) {
   }
 }
 
-export const PI_WORKING_CONTEXT_TOKENS = 128000;
-const PI_MIN_WORKING_CONTEXT_TOKENS = 65536;
-// Coding-sized output budget so multi-turn Pi sessions keep headroom on 128k routes
-// instead of hitting context_length_exceeded from reserving 65536 output tokens.
+export const PI_WORKING_CONTEXT_TOKENS = 36864;
+export const PI_MIN_WORKING_CONTEXT_TOKENS = 32768;
+export const PI_COMPACTION_MODEL_OVERRIDE = { reserveTokens: 6144, keepRecentTokens: 12000 } as const;
+export const PI_DEFAULT_RETRY_SETTINGS = { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } } as const;
+const LEGACY_PI_WORKING_CONTEXT_TOKENS = [65536, 128000] as const;
+// Coding-sized output budget so multi-turn Pi sessions keep headroom instead of
+// hitting context_length_exceeded from reserving 65536 output tokens.
 export const PI_MAX_OUTPUT_TOKENS = 16384;
 const LEGACY_PI_MAX_OUTPUT_TOKENS = [4096, 65536] as const;
 const PI_MODEL_INPUT = ['text'] as const;
@@ -57,7 +60,6 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import { resolve } from 'node:path';
-import { setTimeout as sleep } from 'node:timers/promises';
 
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
@@ -73,6 +75,23 @@ const MAX_SNIPPET_CHARS = 400;
 const DEFAULT_SEARCH_RESULTS = 5;
 const DEFAULT_FETCH_CHARS = 6000;
 const GRUNT_TOOLS = ['look', 'web_search', 'web_fetch'];
+const RESUME_BACKOFF_BASE_MS = 5000;
+const MAX_CONSECUTIVE_RESUME_NUDGES = 3;
+
+function sleepMs(ms, signal) {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 function textResult(text) {
   return { content: [{ type: 'text', text }] };
@@ -442,7 +461,37 @@ function gruntRouteError(message) {
   }
 }
 
-async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes) {
+function estimateMinPromptTokens(messages) {
+  if (!Array.isArray(messages)) return 0;
+  let chars = 0;
+  for (const message of messages) {
+    if (!message || typeof message !== 'object') continue;
+    if (typeof message.content === 'string') chars += message.content.length;
+    else if (Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (!part || typeof part !== 'object') continue;
+        if (typeof part.text === 'string') chars += part.text.length;
+        if (typeof part.arguments === 'string') chars += part.arguments.length;
+        else if (part.arguments && typeof part.arguments === 'object') {
+          try { chars += JSON.stringify(part.arguments).length; } catch { /* ignore non-serializable */ }
+        }
+      }
+    }
+  }
+  return Math.floor(chars / 6);
+}
+
+function isSizeIncompatible(source, minPromptTokens) {
+  return Number.isFinite(source?.maxInputTokens) && Number.isFinite(minPromptTokens) && source.maxInputTokens < minPromptTokens;
+}
+
+function isToolRoutableSource(source, minPromptTokens) {
+  if (!source || typeof source !== 'object' || isSizeIncompatible(source, minPromptTokens)) return false;
+  if (source.toolRoutable !== undefined) return source.toolRoutable === true;
+  return source.routable === true && source.supportsFunctionTools !== false && source.acceptsPrivateContext !== false;
+}
+
+async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromptTokens) {
   const refused = new Set(Array.isArray(requestRefusedRoutes) ? requestRefusedRoutes : []);
   while (!signal.aborted) {
     let sources = [];
@@ -456,57 +505,26 @@ async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes) {
       } else await response.body?.cancel();
     } catch { /* The daemon may be restarting while the pool recovers. */ }
 
-    if (sources.some(source => source?.routable === true
-      && source.supportsFunctionTools !== false && source.acceptsPrivateContext !== false)) return true;
+    if (sources.some(source => isToolRoutableSource(source, minPromptTokens))) return true;
     const now = Date.now();
-    const retryAt = Math.min(...sources.map(source => source?.retryAt)
+    const retryAt = Math.min(...sources
+      .filter(source => !isSizeIncompatible(source, minPromptTokens))
+      .flatMap(source => [source?.retryAt, source?.toolRetryAt])
       .filter(time => Number.isFinite(time) && time > now));
     // Node timers cannot represent waits above this limit. Split long waits without polling.
     const nextCheck = Number.isFinite(retryAt) ? retryAt : now + 30000;
     while (!signal.aborted && Date.now() < nextCheck) {
-      await sleep(Math.min(nextCheck - Date.now(), 2147483647), undefined, { signal }).catch(() => {});
+      await sleepMs(Math.min(nextCheck - Date.now(), 2147483647), signal);
     }
   }
   return false;
 }
 
 export default function gruntSessionExtension(pi) {
-  pi.on('tool_call', (event) => {
-    if (event.toolName === 'bash' && event.input.timeout === undefined) {
-      event.input.timeout = 120;
-    }
-  });
-
-  pi.on('before_provider_headers', (event, ctx) => {
-    if (ctx.model?.provider !== 'grunt') return;
-    const sessionId = ctx.sessionManager?.getSessionId?.();
-    if (typeof sessionId === 'string' && sessionId.trim()) {
-      event.headers['X-Grunt-Session-Id'] = sessionId.trim();
-    }
-  });
-
-  pi.on('agent_end', async (event, ctx) => {
-    const last = event.messages.at(-1);
-    if (last?.role !== 'assistant' || last.provider !== 'grunt' || last.stopReason !== 'error') return;
-    const error = gruntRouteError(last.errorMessage);
-    if (!error) return;
-    const baseUrl = resolveGruntBaseUrl(ctx);
-    const signal = ctx.signal;
-    if (!baseUrl || !signal || typeof pi.sendUserMessage !== 'function') return;
-    // Keep the run active until the follow-up is queued. Pi drains it before settling,
-    // including sessions whose caller would exit as soon as an exhausted run settles.
-    if (!await waitForGruntRoute(baseUrl, signal, error.request_refused_routes) || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl
-      || ctx.hasPendingMessages()) return;
-    // Deliver the follow-up before the next request, including when Pi retries
-    // the failed request automatically based on the provider's error text.
-    pi.sendUserMessage('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
-  });
-
-  if (typeof pi.registerTool !== 'function') return;
-
+  let consecutiveResumeNudges = 0;
   const hiddenTools = new Set();
   const syncGruntTools = (model) => {
-    if (typeof pi.getActiveTools !== 'function' || typeof pi.setActiveTools !== 'function') return;
+    if (typeof pi.registerTool !== 'function' || typeof pi.getActiveTools !== 'function' || typeof pi.setActiveTools !== 'function') return;
     const active = pi.getActiveTools();
     const isGrunt = model?.provider === 'grunt';
     if (!isGrunt) {
@@ -523,7 +541,61 @@ export default function gruntSessionExtension(pi) {
       }
     }
   };
-  pi.on('session_start', (_event, ctx) => syncGruntTools(ctx?.model));
+
+  pi.on('session_start', (_event, ctx) => {
+    consecutiveResumeNudges = 0;
+    syncGruntTools(ctx?.model);
+  });
+
+  pi.on('tool_call', (event) => {
+    consecutiveResumeNudges = 0;
+    if (event.toolName === 'bash' && event.input.timeout === undefined) {
+      event.input.timeout = 120;
+    }
+  });
+
+  pi.on('before_provider_headers', (event, ctx) => {
+    if (ctx.model?.provider !== 'grunt') return;
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    if (typeof sessionId === 'string' && sessionId.trim()) {
+      event.headers['X-Grunt-Session-Id'] = sessionId.trim();
+    }
+  });
+
+  pi.on('agent_end', async (event, ctx) => {
+    const last = event.messages.at(-1);
+    const error = last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error'
+      ? gruntRouteError(last.errorMessage) : null;
+    if (!error) {
+      consecutiveResumeNudges = 0;
+      return;
+    }
+    if (consecutiveResumeNudges >= MAX_CONSECUTIVE_RESUME_NUDGES) return;
+    const baseUrl = resolveGruntBaseUrl(ctx);
+    const signal = ctx.signal;
+    if (!baseUrl || !signal || typeof pi.sendUserMessage !== 'function') return;
+    const startedAt = Date.now();
+    const contextTokens = typeof ctx?.getContextUsage === 'function' ? ctx.getContextUsage()?.tokens : undefined;
+    const minPromptTokens = typeof contextTokens === 'number' && Number.isFinite(contextTokens) && contextTokens > 0
+      ? contextTokens : estimateMinPromptTokens(event.messages);
+    // Keep the run active until the follow-up is queued. Pi drains it before settling,
+    // including sessions whose caller would exit as soon as an exhausted run settles.
+    if (!await waitForGruntRoute(baseUrl, signal, error.request_refused_routes, minPromptTokens) || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl
+      || ctx.hasPendingMessages()) return;
+    const nextNudge = consecutiveResumeNudges + 1;
+    const floorMs = RESUME_BACKOFF_BASE_MS * (3 ** (nextNudge - 1));
+    const remainingMs = floorMs - (Date.now() - startedAt);
+    if (remainingMs > 0) await sleepMs(remainingMs, signal);
+    if (signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl || ctx.hasPendingMessages()
+      || consecutiveResumeNudges >= MAX_CONSECUTIVE_RESUME_NUDGES) return;
+    consecutiveResumeNudges += 1;
+    // Deliver the follow-up before the next request, including when Pi retries
+    // the failed request automatically based on the provider's error text.
+    pi.sendUserMessage('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
+  });
+
+  if (typeof pi.registerTool !== 'function') return;
+
   pi.on('model_select', (event) => syncGruntTools(event?.model));
 
   pi.registerTool({
@@ -742,13 +814,14 @@ const piProvider = (port: number, contextWindow = PI_WORKING_CONTEXT_TOKENS) => 
 interface PiContextOptions { workingContextTokens?: number; fromContextWindows?: readonly number[] }
 interface PiConfigureOptions extends PiContextOptions { env?: NodeJS.ProcessEnv }
 const piFailure = (reason: string) => new SetupRefusal(reason, `Cannot safely update Pi models config: ${reason}. Repair it, then run: npx usegrunt setup`);
+const piSettingsFailure = (reason: string) => new SetupRefusal(reason, `Cannot safely update Pi settings config: ${reason}. Repair it, then run: npx usegrunt setup`);
 // Group write is the umask 002 default (Ubuntu's per-user groups); write by every user is not.
 const privatePiMode = (mode: number) => process.platform === 'win32' || (mode & 0o002) === 0;
 function piContext(env: NodeJS.ProcessEnv, explicit?: number) {
   const setting = explicit ?? (env.GRUNT_WORKING_CONTEXT_TOKENS === undefined ? PI_WORKING_CONTEXT_TOKENS
     : /^\d+$/.test(env.GRUNT_WORKING_CONTEXT_TOKENS) ? Number(env.GRUNT_WORKING_CONTEXT_TOKENS) : NaN);
   if (!Number.isSafeInteger(setting) || setting < PI_MIN_WORKING_CONTEXT_TOKENS || setting > 200000) {
-    throw new Error('GRUNT_WORKING_CONTEXT_TOKENS must be an integer from 65536 to 200000');
+    throw new Error(`GRUNT_WORKING_CONTEXT_TOKENS must be an integer from ${PI_MIN_WORKING_CONTEXT_TOKENS} to 200000`);
   }
   return setting;
 }
@@ -892,6 +965,76 @@ function piModels(provider: Record<string, unknown>) {
   if (!Array.isArray(provider.models) || provider.models.some(model => !model || typeof model !== 'object' || Array.isArray(model))) throw piFailure('Pi grunt provider has invalid models');
   return provider.models as Record<string, unknown>[];
 }
+async function readPiSettings(directory: string) {
+  const path = join(directory, 'settings.json');
+  if (!await piDirectory(directory, false)) return { directory, path, saved: {} as Record<string, unknown>, text: undefined as string | undefined };
+  let file;
+  try {
+    if ((await lstat(path)).isSymbolicLink()) throw piSettingsFailure('Pi settings.json is a symbolic link');
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await file.stat();
+    if (!info.isFile()) throw piSettingsFailure('Pi settings.json is not a file');
+    if (process.getuid && info.uid !== process.getuid()) throw piSettingsFailure('Pi settings.json is owned by another user');
+    if (!privatePiMode(info.mode)) throw piSettingsFailure('Pi settings.json is writable by every user');
+    if (info.size > 2 * 1024 * 1024) throw piSettingsFailure('Pi settings.json is larger than 2 MiB');
+    const text = await file.readFile('utf8');
+    return { directory, path, saved: objectOrEmpty(JSON.parse(text), 'Pi settings config'), text };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { directory, path, saved: {} as Record<string, unknown>, text: undefined as string | undefined };
+    if (error instanceof SetupRefusal) throw error;
+    throw piSettingsFailure(error instanceof SyntaxError ? 'Pi settings.json is not valid JSON' : 'Pi settings.json is unreadable or not a JSON object');
+  } finally { await file?.close(); }
+}
+async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings>>): Promise<Change> {
+  const rawCompaction = current.saved.compaction;
+  if (rawCompaction !== undefined && (!rawCompaction || typeof rawCompaction !== 'object' || Array.isArray(rawCompaction))) {
+    throw piSettingsFailure('Pi settings.json has invalid compaction config');
+  }
+  const compaction = (rawCompaction ?? {}) as Record<string, unknown>;
+  const rawOverrides = compaction.modelOverrides;
+  if (rawOverrides !== undefined && (!rawOverrides || typeof rawOverrides !== 'object' || Array.isArray(rawOverrides))) {
+    throw piSettingsFailure('Pi settings.json has invalid compaction modelOverrides');
+  }
+  const modelOverrides = (rawOverrides ?? {}) as Record<string, unknown>;
+  const existingOverride = modelOverrides['grunt/grunt'];
+  const overrideMatches = Boolean(
+    existingOverride && typeof existingOverride === 'object' && !Array.isArray(existingOverride)
+    && (existingOverride as Record<string, unknown>).reserveTokens === PI_COMPACTION_MODEL_OVERRIDE.reserveTokens
+    && (existingOverride as Record<string, unknown>).keepRecentTokens === PI_COMPACTION_MODEL_OVERRIDE.keepRecentTokens
+    && Object.keys(existingOverride as Record<string, unknown>).length === 2
+  );
+  if (overrideMatches && current.saved.retry !== undefined) return { changed: false };
+  const updated: Record<string, unknown> = {
+    ...current.saved,
+    compaction: {
+      ...compaction,
+      modelOverrides: {
+        ...modelOverrides,
+        'grunt/grunt': { ...PI_COMPACTION_MODEL_OVERRIDE }
+      }
+    },
+    ...(current.saved.retry === undefined ? { retry: { ...PI_DEFAULT_RETRY_SETTINGS, provider: { ...PI_DEFAULT_RETRY_SETTINGS.provider } } } : {})
+  };
+  const text = JSON.stringify(updated, null, 2) + '\n';
+  if (current.text === text) return { changed: false };
+  await piDirectory(current.directory, true);
+  const before = await readPiSettings(current.directory);
+  if (before.text !== current.text) throw new SetupRefusal('Pi settings config changed during setup', 'Pi settings config changed during setup; retry without overwriting it');
+  const suffix = `${process.pid}-${randomInt(100000, 1000000)}`;
+  const temporary = `${current.path}.${suffix}.tmp`;
+  let backup: string | undefined;
+  try {
+    if (current.text !== undefined) {
+      backup = `${current.path}.grunt-backup-${new Date().toISOString().replace(/[:.]/g, '-')}-${suffix}`;
+      await writeFile(backup, current.text, { mode: 0o600, flag: 'wx' });
+    }
+    await writeFile(temporary, text, { mode: 0o600, flag: 'wx' });
+    const latest = await readPiSettings(current.directory);
+    if (latest.text !== current.text) throw new SetupRefusal('Pi settings config changed during setup', 'Pi settings config changed during setup; retry without overwriting it');
+    await rename(temporary, current.path);
+    return { changed: true, backup };
+  } finally { await rm(temporary, { force: true }); }
+}
 export async function configurePi(port = 8788, options: PiConfigureOptions = {}): Promise<Change> {
   const env = options.env ?? process.env, current = await readPiConfig(env), providers = objectOrEmpty(current.saved.providers, 'Pi models config');
   const previous = providers.grunt;
@@ -902,19 +1045,22 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
     throw new SetupRefusal('Pi has an unmanaged grunt model', 'An unmanaged Grunt Pi model already exists; preserve it under another provider name before running Grunt setup');
   }
   const explicit = options.workingContextTokens !== undefined || env.GRUNT_WORKING_CONTEXT_TOKENS !== undefined;
+  const from = options.fromContextWindows ?? LEGACY_PI_WORKING_CONTEXT_TOKENS;
   const contextWindow = piContext(env, options.workingContextTokens), generated = piProvider(port, contextWindow);
+  const currentSettings = await readPiSettings(current.directory);
   const merged = models.map(model => {
     if (model.id !== 'grunt') return model;
     const managed = managedPiModel(model);
     return { ...model, ...(managed ? { reasoning: true, input: [...PI_MODEL_INPUT], maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(model.compat) } : {}),
-      ...(explicit || managed && model.contextWindow === 65536 ? { contextWindow } : {}) };
+      ...(explicit || managed && typeof model.contextWindow === 'number' && from.includes(model.contextWindow) ? { contextWindow } : {}) };
   });
   if (!primary.length) merged.push(generated.models[0]!);
   const configChange = await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...generated, models: merged } } });
+  const settingsChange = await writePiSettings(currentSettings);
   const extensionChange = await writePiSessionExtension(current.directory);
-  return combine(configChange, extensionChange);
+  return combine(configChange, settingsChange, extensionChange);
 }
-/** Update the output budget, input modalities, reasoning capability, session pinning hooks, and legacy context of an existing managed profile on this daemon's endpoint. */
+/** Update the output budget, input modalities, reasoning capability, compaction/retry defaults, session pinning hooks, and legacy context of an existing managed profile on this daemon's endpoint. */
 export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.ProcessEnv = process.env, options: PiContextOptions = {}): Promise<Change & { contextChanged?: boolean }> {
   const target = piContext(env, options.workingContextTokens), current = await readPiConfig(env);
   if (current.text === undefined) return { changed: false };
@@ -922,16 +1068,18 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
   if (!localPiProvider(provider, port)) return { changed: false };
   const selected = provider as Record<string, unknown>, models = piModels(selected), primary = models.filter(model => model.id === 'grunt');
   if (primary.length !== 1) return { changed: false };
-  const model = primary[0]!, from = options.fromContextWindows ?? [65536];
+  const model = primary[0]!, from = options.fromContextWindows ?? LEGACY_PI_WORKING_CONTEXT_TOKENS;
   if (!managedPiModel(model)) return { changed: false };
+  const currentSettings = await readPiSettings(current.directory);
   const contextWindow = typeof model.contextWindow === 'number' && from.includes(model.contextWindow) ? target : model.contextWindow;
   const configNeedsUpdate = model.reasoning !== true || model.maxTokens !== PI_MAX_OUTPUT_TOKENS || model.contextWindow !== contextWindow || !hasCurrentPiModelInput(model.input) || !hasCurrentPiCompat(model.compat);
   const configChange: Change = configNeedsUpdate
     ? await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...selected,
       models: models.map(item => item === model ? { ...item, reasoning: true, input: [...PI_MODEL_INPUT], contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(item.compat) } : item) } } })
     : { changed: false };
+  const settingsChange = await writePiSettings(currentSettings);
   const extensionChange = await writePiSessionExtension(current.directory);
-  const combined = combine(configChange, extensionChange);
+  const combined = combine(configChange, settingsChange, extensionChange);
   return combined.changed ? { ...combined, contextChanged: contextWindow !== model.contextWindow } : { changed: false };
 }
 // Codex layers $CODEX_HOME/<name>.config.toml over config.toml for `codex --profile <name>`,

@@ -6,7 +6,7 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { housekeeping, taskTurns, userText } from './harness.js';
-import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, endingOf, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
+import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
 import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
 import type { Sources } from './source.js';
 import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, ReasoningEffort, Tool, ToolCall } from './source-contract.js';
@@ -311,9 +311,9 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
   const cwd = namedCwd ?? fallback ?? scratchCwd(sessionId ? `session:${sessionId}` : (userMessages[0] ?? ''));
   if (!isAbsolute(cwd)) throw new Error('Working directory must be an absolute path');
   const tokens = body.max_tokens ?? body.max_output_tokens ?? body.max_completion_tokens;
-  const reasoningEffort = decodeReasoningEffort(original);
-  const imageInput = !options.omitImages && messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'));
   const model = String(body.model ?? 'grunt');
+  const reasoningEffort = effectiveReasoningEffort({ model, messages, tools, reasoningEffort: decodeReasoningEffort(original) });
+  const imageInput = !options.omitImages && messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'));
   const choice = object(body.tool_choice);
   const anyFunction = (body.tool_choice === 'required' || api === 'messages' && choice.type === 'any')
     && tools.length > 0 && tools.every(tool => tool.type === 'function');

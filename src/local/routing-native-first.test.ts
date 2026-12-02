@@ -2,7 +2,7 @@ import { DeclarativeApi } from './declarative-api.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { StickyRouter } from './routing.js';
-import { SourceError } from './source.js';
+import { PoolExhaustedError, SourceError } from './source.js';
 import { ConsentSource } from './consent-source.js';
 import { Kilo } from './kilo.js';
 import { MistralVibe } from './mistral-vibe.js';
@@ -59,29 +59,28 @@ it('still draws a bridged source for a text-only request, with the unchanged wei
   expect(picked).toEqual(['mistral-vibe']);
 });
 
-it('serves from a bridged source when no native source is eligible', async () => {
+it('sleeps with PoolExhaustedError instead of drawing a bridged source when no native source is eligible', async () => {
   const picked: string[] = [];
   const bridged = [source('mistral-vibe', true), source('perch', true), source('kilo')];
   const router = pool(bridged, async item => { picked.push(item.id); return answer(item); }, { disabled: new Set(['kilo']), random: () => 0.9 });
-  await expect(router.complete(ask('bridged only'), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'perch' });
-  expect(picked).toEqual(['perch']);
+  await expect(router.complete(ask('bridged only'), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(PoolExhaustedError);
+  expect(picked).toEqual([]);
 });
 
-it('serves from a bridged-only pool', async () => {
+it('rejects automatic tool draws with PoolExhaustedError on a bridged-only pool', async () => {
   const router = pool([source('mistral-vibe', true), source('perch', true)], answer);
-  await expect(router.complete(ask('all bridged'), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'mistral-vibe' });
+  await expect(router.complete(ask('all bridged'), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(PoolExhaustedError);
 });
 
-it('falls back to another native source, then to a bridged one only when every native source has failed', async () => {
+it('fails over across native sources and returns PoolExhaustedError rather than falling back to bridged sources', async () => {
   const picked: string[] = [];
   const router = pool(mixed(), async item => {
     picked.push(item.id);
     if (['kilo', 'livekit', 'runcrate'].includes(item.id)) throw new SourceError('upstream', 'overloaded', 30);
     return answer(item);
   });
-  await expect(router.complete(ask('fallback'), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'mistral-vibe' });
-  expect(picked.slice(0, 3).sort()).toEqual(['kilo', 'livekit', 'runcrate']);
-  expect(picked.slice(3)).toEqual(['mistral-vibe']);
+  await expect(router.complete(ask('fallback'), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(PoolExhaustedError);
+  expect(picked.sort()).toEqual(['kilo', 'livekit', 'runcrate']);
 });
 
 it('does not take a bridged source while a native fallback is eligible', async () => {
@@ -91,27 +90,20 @@ it('does not take a bridged source while a native fallback is eligible', async (
   expect(picked).toEqual(['kilo', 'livekit']);
 });
 
-it('lets a task bound to a bridged source keep it, and leaves it only when it fails', async () => {
+it('switches a session pinned to a bridged source on a text turn onto a native source once tools are attached', async () => {
   const picked: string[] = [];
-  const disabled = new Set(['kilo', 'livekit', 'runcrate']);
-  let failBridged = false;
   const router = pool(mixed(), async item => {
     picked.push(item.id);
-    if (item.id === 'mistral-vibe' && failBridged) throw new SourceError('upstream', 'down', 30);
     return answer(item);
-  }, { disabled });
-  const request = ask('bound session');
-  await router.complete(request, AbortSignal.timeout(2000));
+  });
+  const first = text('bound session', { sessionId: 'bridged-to-native' });
+  await expect(router.complete(first, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'mistral-vibe' });
   expect(picked).toEqual(['mistral-vibe']);
-  // Native sources become eligible mid-session. The task is bound, so it stays.
-  disabled.clear();
-  const next = { ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function' as const, function: { name: 'read', arguments: '{}' } }] }, { role: 'tool', content: 'ok', tool_call_id: 'c1' }] };
-  await router.complete(next, AbortSignal.timeout(2000));
-  expect(picked).toEqual(['mistral-vibe', 'mistral-vibe']);
-  // A failure releases the binding: the fallback draws native first.
-  failBridged = true;
+  // Attaching function tools leaves the bridged source cleanly for a native route.
+  const next = ask('now use tools', { sessionId: 'bridged-to-native' });
   const result = await router.complete(next, AbortSignal.timeout(2000));
   expect(['kilo', 'livekit', 'runcrate']).toContain(result.text);
+  expect(picked).toEqual(['mistral-vibe', result.text]);
 });
 
 it('does not apply to an explicit source selection', async () => {
@@ -121,11 +113,11 @@ it('does not apply to an explicit source selection', async () => {
   expect(picked).toEqual(['mistral-vibe']);
 });
 
-it('does not change which sources are eligible: a benched native source is skipped, and a quota-limited pool uses the bridged one', async () => {
+it('returns PoolExhaustedError when the native source is unavailable instead of using a bridged route', async () => {
   const items = [source('mistral-vibe', true), source('kilo')];
   vi.mocked(items[1]!.available).mockResolvedValue(false);
   const router = pool(items, answer);
-  await expect(router.complete(ask('native unavailable'), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'mistral-vibe' });
+  await expect(router.complete(ask('native unavailable'), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(PoolExhaustedError);
 });
 
 it('waits for a native availability check instead of drawing a bridged source on a cold cache', async () => {

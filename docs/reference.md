@@ -575,11 +575,12 @@ A timeout or any other failure does not move on. The initial order is Particle,
 then Reflection Beam, then the rest in catalog order. Router aliases
 such as `kilo-auto/free` and `openrouter/free` are never used. For a request
 with function tools the rotation leaves out models with evidence against agentic
-tool work: today only `liquid/lfm-3-1.7b:free`, a 1.73B-parameter model with an
-8192-token output cap whose own model card advises against agentic coding. The
-other nine free models stay, and text-only requests and the model list used for
-availability checks are unchanged. If a tool request would have no model left the
-whole rotation is used (`KILO_NOT_FOR_TOOL_WORK` in `src/local/kilo.ts`). The model that
+tool work (`KILO_NOT_FOR_TOOL_WORK` in `src/local/kilo.ts`:
+`liquid/lfm-3-1.7b:free`, `reflection/beam-free`, `recursive/flint-v1.0:free`,
+`baidu/ernie-5.5-flash:free`, and `baidu/ernie-5.5-flash-preview:free`).
+Text-only requests and the model list used for availability checks are
+unchanged. If a tool request leaves no credible model in the rotation, Kilo
+refuses cleanly instead of falling back to excluded models. The model that
 answered last is tried first on the next request. When every listed model fails
 this way, Kilo reports quota with the earliest reported refill only if every model
 returned 429; otherwise it reports the last non-quota failure. The pool moves to
@@ -1155,9 +1156,9 @@ Add this provider to `~/.pi/agent/models.json` (tested with pi 0.99.1):
       "api": "openai-completions",
       "apiKey": "local",
       "models": [{
-        "id": "grunt", "name": "grunt", "reasoning": false, "input": ["text"],
+        "id": "grunt", "name": "grunt", "reasoning": true, "input": ["text"],
         "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-        "contextWindow": 65536, "maxTokens": 65536
+        "contextWindow": 36864, "maxTokens": 16384
       }]
     }
   }
@@ -1168,13 +1169,17 @@ Run `pi --provider grunt --model grunt`. Pi stays supported as a single-agent
 harness: it has no native subagents and Grunt no longer adds workers, so it runs
 one session at a time (see [parallel work](#parallel-work)). See [pi's model configuration](https://pi.dev/docs/latest/models-configuration).
 
-The managed Pi profile uses a 65,536-token working context to compact conversation
-history earlier and reduce repeated input. This local setting does not reduce a
-provider's native context capacity or change the provider qualification floor.
-Setup and update refresh the output budget on Grunt-managed profiles. Update
-matches the daemon's loopback endpoint. The working-context migration still
-targets the former 128,000 setting and preserves user-adjusted contexts. For an explicit managed setup/update,
-`GRUNT_WORKING_CONTEXT_TOKENS` accepts integers from 65,536 to 200,000.
+The managed Pi profile uses a 36,864-token working context and scoped
+`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 6144, keepRecentTokens: 12000 }`)
+plus default zero-retry settings (`retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } }`
+when no operator `retry` block exists) to compact conversation history earlier
+and reduce repeated input. This local setting does not reduce a provider's
+native context capacity or change the provider qualification floor. Setup and
+update refresh the output budget and scoped settings on Grunt-managed profiles.
+Update matches the daemon's loopback endpoint. The working-context migration
+targets the former 65,536 and 128,000 settings and preserves user-adjusted
+contexts. For an explicit managed setup/update, `GRUNT_WORKING_CONTEXT_TOKENS`
+accepts integers from 32,768 to 200,000.
 
 ### Claude Code
 
