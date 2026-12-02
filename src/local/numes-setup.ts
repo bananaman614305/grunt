@@ -6,6 +6,7 @@ import { writePrivateFileAtomic } from './private-file.js';
 
 import { firstWorkingGrant, listSquireApiKeyCredentials, resolveSquireGrant } from './provider-grant.js';
 import type { SquireSetupClient } from './setup-squire.js';
+import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 
 type Squire = SquireSetupClient;
 
@@ -14,7 +15,7 @@ export async function setupNumes(options: {
 }) {
   const { directory, squire, signal, notify } = options;
   const id = 'numes';
-  if (!(await readDataSharingConsent(directory, [id])).includes(id)) throw new Error('Numes requires its current data-sharing approval');
+  if (!(await readDataSharingConsent(directory, [id])).includes(id)) throw new Error('Numes requires its current data-sharing approval. Run: usegrunt add numes');
   signal?.throwIfAborted();
   if (await new Numes({ directory }).available()) {
     notify('Numes: verified free access reused');
@@ -32,13 +33,13 @@ export async function setupNumes(options: {
   });
   let matches = await select();
   if (!matches.length) {
-    if (!squire.signup) throw new Error('Numes setup requires a browser-capable Trusty Squire');
+    if (!squire.signup) throw new Error(`Numes setup requires a browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
     signal?.throwIfAborted();
     await squire.signup(id, 'https://numes.ai/dashboard',
       `Reuse this user's Numes account with the Google identity already connected to Squire, or create one ordinary free account if none exists. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. No duplicate account, payment method, top-up, or paid plan. Reuse or create one dedicated Grunt Free USD inference key with a numeric 0 spending limit and no reset. Verify the saved spending cap is exactly zero and keep it there. Capture the key directly into Squire under service numes, label Grunt Free, auth_shape bearer and api_hosts ["api.numes.ai"]. Never show, return or fetch the key.`);
     matches = await select();
   }
-  if (!matches.length) throw new Error('Numes needs one unambiguous free-route vault credential');
+  if (!matches.length) throw new Error('Numes needs one unambiguous free-route vault credential. Run: usegrunt add numes');
   signal?.throwIfAborted();
   const grant = await firstWorkingGrant(
     matches.map(item => item.reference),
@@ -51,7 +52,7 @@ export async function setupNumes(options: {
     grant => new Numes({ directory, loadGrant: async () => grant }).available(),
     signal
   );
-  if (!grant) throw new Error('Numes free routes are unavailable');
+  if (!grant) throw new Error('Numes free routes are unavailable. Run: usegrunt add numes');
   signal?.throwIfAborted();
 
   if (grant.storedInVault) {

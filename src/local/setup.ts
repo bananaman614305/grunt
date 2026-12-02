@@ -70,6 +70,7 @@ import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './s
 import { SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { GEMINI_STORE, setupGemini } from './gemini.js';
+import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 
 import type { ProvisionInput, SetupSquire, SquireCredential as Credential, SquireCredentialExportResult, SquireDiagnostic, SquireRun as Run } from './setup-squire.js';
 export type { ProvisionInput, SetupSquire, SquireCredentialExportResult } from './setup-squire.js';
@@ -878,12 +879,12 @@ export class BrowserSquire implements SetupSquire {
         }
       ).catch(error => {
         if (connectionCheck || isSignupConfigError(error)) throw error;
-        throw new Error(`Squire ${name} is unavailable; resume setup after reconnecting Squire`);
+        throw new Error(`Squire ${name} is unavailable; resume setup after reconnecting Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
       });
       if (result.isError) {
         const reason = connectionCheck ? (result.content as { type: string; text?: string }[])
           .filter(part => part.type === 'text').map(part => part.text ?? '').join(' ') : '';
-        throw new Error(reason || `Squire ${name} failed; inspect Squire for the required action`);
+        throw new Error(reason || `Squire ${name} failed; inspect Squire for the required action. Run: ${SQUIRE_CONNECT_COMMAND}`);
       }
       if (result.structuredContent) return object(result.structuredContent);
       for (const part of result.content as { type: string; text?: string }[]) {
@@ -971,7 +972,7 @@ export class BrowserSquire implements SetupSquire {
     });
     if (exported.status === 'approval_pending') {
       if (options.waitForApproval === false) {
-        throw new Error(`Squire passkey approval required to export ${provider} key`);
+        throw new Error(`Squire passkey approval required to export ${provider} key. Run: usegrunt vault export ${provider}`);
       }
       await options.onApproval?.({ approvalId: exported.approval_id, approvalUrl: exported.approval_url });
       const deadline = Date.now() + (options.timeoutMs ?? 120000);
@@ -1023,7 +1024,7 @@ export class BrowserSquire implements SetupSquire {
         if (result.run.state !== 'running') throw new SetupFailure(this.failures.get(service) ?? result.reason ?? 'browser could not continue');
       }
       await this.runs.timeout(service, url);
-      throw new Error(`${service}: signup timed out; rerun setup to resume`);
+      throw new Error(`${service}: signup timed out; rerun setup to resume. Run: usegrunt add ${service}`);
     } finally { this.signupFacts.delete(service); await this.finishSession(service); }
   }
   async captureGeminiKey(url: string, goal: string) {
@@ -1491,13 +1492,13 @@ export async function bootstrapKilo(squire: SetupSquire, directory: string, noti
 
 export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; dataSharingApproved?: readonly string[]; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean } = {}) {
   const retired = providers.find(provider => disabledAdapters.has(provider));
-  if (retired) throw new Error(`${retired} routing is disabled`);
+  if (retired) throw new Error(`${retired} routing is disabled. Run: usegrunt status`);
   const location = options.directory ?? configRoot();
   const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
   const ended = providers.find(id => isRegistryRetired(currentRegistry, id));
-  if (ended) throw new Error(`${ended}: free offer is retired`);
+  if (ended) throw new Error(`${ended}: free offer is retired. Run: usegrunt status`);
   const unsupported = providers.find(id => !isSupportedRuntimeAdapter(id, currentRegistry));
-  if (unsupported) throw new Error('Choose a supported Grunt provider');
+  if (unsupported) throw new Error('Choose a supported Grunt provider. Run: usegrunt --help');
   // A provider that refused this account gets no new signup until the person
   // clears the refusal with `usegrunt add <provider> --force`.
   const refused: string[] = [];
@@ -1538,7 +1539,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
           directory: location, notify,
           signup: async goal => {
             const capture = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'captureGeminiKey'>>).captureGeminiKey;
-            if (!capture) throw new Error(`${provider} requires browser-capable Trusty Squire`);
+            if (!capture) throw new Error(`${provider} requires browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
             await ensureConnected();
             return capture.call(squire, signupUrl, goal);
           },
@@ -1583,7 +1584,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         squire: {
           signup: async (service, url, instructions, facts) => {
             const signup = (squire as SetupSquire & Partial<Pick<BrowserSquire, 'signup'>>).signup;
-            if (!signup) throw new Error('Free-Pi requires browser-capable Trusty Squire');
+            if (!signup) throw new Error(`Free-Pi requires browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
             await ensureConnected();
             // The device code is a fact Squire types; dropping it left the field empty.
             await signup.call(squire, service, url, instructions, facts);
@@ -1618,7 +1619,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     options.signal?.throwIfAborted();
     for (const provider of ['pollinations', 'beatapi', 'perch'] as const) {
       await consume(provider, async () => {
-        if (typeof browser.signup !== 'function') throw new Error(`${provider} signup requires a browser-capable Squire client`);
+        if (typeof browser.signup !== 'function') throw new Error(`${provider} signup requires a browser-capable Squire client. Run: ${SQUIRE_CONNECT_COMMAND}`);
         await hybridSetups[provider]({
           directory: location, squire: browser, dataSharingApproved: approved, notify, ...signalOpt,
           ...(provider !== 'perch' && options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
@@ -1632,7 +1633,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     ] as const;
     for (const [provider, label, runSetup] of nativeBrowserSetups) {
       await consume(provider, async () => {
-        if (typeof browser.signup !== 'function') throw new Error(`${label} native signup requires a browser-capable Squire client`);
+        if (typeof browser.signup !== 'function') throw new Error(`${label} native signup requires a browser-capable Squire client. Run: ${SQUIRE_CONNECT_COMMAND}`);
         await runSetup({ directory: location, squire: browser, notify, ...signalOpt });
       });
     }
@@ -1670,7 +1671,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         if (result.dropped.length) throw new Error('NVIDIA setup incomplete; rerun usegrunt setup');
       } finally { await source.close(); }
     });
-    if (providers.length) throw new Error(`Setup is unavailable for ${providers.join(', ')}`);
+    if (providers.length) throw new Error(`Setup is unavailable for ${providers.join(', ')}. Run: usegrunt status`);
     return {};
   } catch (error) {
     if (error instanceof Error && !('cmd' in error)) throw error;

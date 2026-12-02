@@ -42,20 +42,28 @@ afterEach(async () => {
 });
 
 it.each([
-  { nonPoor: 2, poor: 10, limited: 0, opens: true },
-  { nonPoor: 10, poor: 0, limited: 4, opens: true },
-  { nonPoor: 10, poor: 0, limited: 0, opens: false }
-])('checks the signup cap with $nonPoor non-poor, $poor poor and $limited quota-limited routes', async ({ nonPoor, poor, limited, opens }) => {
+  { great: 2, possible: 5, poor: 5, limited: 0, lowQuota: 0, opens: true },
+  { great: 4, possible: 0, poor: 0, limited: 1, lowQuota: 0, opens: true },
+  { great: 4, possible: 0, poor: 0, limited: 0, lowQuota: 1, opens: true },
+  { great: 4, possible: 0, poor: 0, limited: 0, lowQuota: 0, opens: false },
+  { great: 4, possible: 0, poor: 0, limited: 0, lowQuota: 0, maxOpenRoutes: '5', opens: true }
+])('checks the great-fit reserve cap with $great great, $possible possible, $poor poor, $limited limited and $lowQuota low-quota routes', async ({ great, possible, poor, limited, lowQuota, maxOpenRoutes, opens }) => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-recovery-cap-')); directories.push(directory);
   const template = bundledRegistry.adapters.find(adapter => adapter.id === 'anyapi')!;
   const candidate = 'signup-candidate';
-  const adapters = Array.from({ length: nonPoor + poor + 1 }, (_, index) => ({
+  const totalExisting = great + possible + poor;
+  const adapters = Array.from({ length: totalExisting + 1 }, (_, index) => ({
     ...template,
-    id: index === nonPoor + poor ? candidate : `test-route-${index}`,
-    fit: index < nonPoor || index === nonPoor + poor ? 'great' as const : 'poor' as const
+    id: index === totalExisting ? candidate : `test-route-${index}`,
+    fit: index < great || index === totalExisting ? 'great' as const : index < great + possible ? 'possible' as const : 'poor' as const
   }));
+  const lowQuotaIds = new Set(adapters.slice(limited, limited + lowQuota).map(adapter => adapter.id));
   daemon.serve.mockReturnValue({ close: daemon.serverClose });
   vi.spyOn(DeclarativeApi.prototype, 'available').mockImplementation(async function (this: DeclarativeApi) { return this.id !== candidate; });
+  vi.spyOn(DeclarativeApi.prototype, 'quotaObserved').mockImplementation(function (this: DeclarativeApi) {
+    if (!lowQuotaIds.has(this.id)) return undefined;
+    return { unit: 'tokens', limit: 1000, remaining: 100, used: 900, observedAt: Date.now(), source: 'provider_api' };
+  });
   vi.spyOn(DeclarativeApi.prototype, 'complete').mockRejectedValue(new SourceError('quota', 'Fixture quota exhausted', 120));
   const openRoute = vi.spyOn(Sources.prototype, 'openRoute');
   vi.spyOn(Sources.prototype, 'needsSignup').mockImplementation(id => id === candidate);
@@ -63,10 +71,11 @@ it.each([
   vi.spyOn(harnesses, 'signupDriver').mockResolvedValue(undefined);
   const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockResolvedValue({ unavailable: [] });
   const trigger = vi.spyOn(SourceRecovery.prototype, 'trigger').mockImplementation(() => {});
-  vi.spyOn(SourceRecovery.prototype, 'lowRoutes').mockResolvedValue(undefined);
+  const lowRoutes = vi.spyOn(SourceRecovery.prototype, 'lowRoutes').mockResolvedValue(undefined);
+  const demandCheck = vi.spyOn(SourceRecovery.prototype, 'demandCheck').mockResolvedValue(undefined);
   const signals = ['SIGINT', 'SIGTERM'] as const;
   const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
-  const running = start({ GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18794' });
+  const running = start({ GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18794', ...(maxOpenRoutes ? { GRUNT_MAX_OPEN_ROUTES: maxOpenRoutes } : {}) });
   try {
     daemon.options!.changed!({ ...bundledRegistry, adapters });
     await vi.waitFor(() => expect(daemon.started).toHaveBeenCalledOnce(), WAIT);
@@ -82,12 +91,149 @@ it.each([
     const status = await (await fetch(new Request(`${base}/v1/status`))).json() as { sources: { id: string; state: string }[] };
     expect(status.sources.filter(source => source.state === 'limited').map(source => source.id)).toEqual(adapters.slice(0, limited).map(adapter => adapter.id));
     trigger.mockRestore();
+    lowRoutes.mockRestore();
+    demandCheck.mockRestore();
     daemon.options!.synced!();
-    await vi.waitFor(() => expect(openRoute.mock.calls.length).toBeGreaterThanOrEqual(nonPoor), WAIT);
+    await vi.waitFor(() => expect(openRoute.mock.calls.length).toBeGreaterThanOrEqual(great - lowQuota), WAIT);
     await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
     if (opens) expect(signup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ adapters: [candidate], background: true }));
     else expect(signup).not.toHaveBeenCalled();
   } finally {
+    await running.close();
+    for (const signal of signals) for (const listener of process.listeners(signal)) {
+      if (!original.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
+    }
+  }
+}, WAIT.timeout * 2);
+
+it('bypasses the reserve cap and attempt cap on confirmed pool exhaustion until a usable candidate opens', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-exhausted-bypass-')); directories.push(directory);
+  const template = bundledRegistry.adapters.find(adapter => adapter.id === 'anyapi')!;
+  const existing = Array.from({ length: 4 }, (_, index) => ({ ...template, id: `open-great-${index}`, fit: 'great' as const }));
+  const candidates = Array.from({ length: 6 }, (_, index) => ({ ...template, id: `cand-${index}`, fit: 'great' as const }));
+  const adapters = [...existing, ...candidates];
+  const candidateIds = new Set(candidates.map(adapter => adapter.id));
+  daemon.serve.mockReturnValue({ close: daemon.serverClose });
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockImplementation(async function (this: DeclarativeApi) { return !candidateIds.has(this.id); });
+  vi.spyOn(DeclarativeApi.prototype, 'complete').mockRejectedValue(new SourceError('quota', 'Fixture quota exhausted', 120));
+  vi.spyOn(Sources.prototype, 'needsSignup').mockImplementation(id => candidateIds.has(id));
+  vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
+  vi.spyOn(harnesses, 'signupDriver').mockResolvedValue(undefined);
+  const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockImplementation(async options => {
+    const id = options.adapters![0]!;
+    return id === 'cand-5' ? { unavailable: [] } : { unavailable: [id] };
+  });
+  const lowRoutes = vi.spyOn(SourceRecovery.prototype, 'lowRoutes').mockResolvedValue(undefined);
+  const demandCheck = vi.spyOn(SourceRecovery.prototype, 'demandCheck').mockResolvedValue(undefined);
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
+  const running = start({ GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18796' });
+  try {
+    daemon.options!.changed!({ ...bundledRegistry, adapters });
+    await vi.waitFor(() => expect(daemon.started).toHaveBeenCalledOnce(), WAIT);
+    // Initial sync sees 4 healthy great routes, so it does not open any candidate.
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+    expect(signup).not.toHaveBeenCalled();
+
+    const { fetch } = daemon.serve.mock.calls[0]![0] as { fetch: (request: Request) => Promise<Response> };
+    const response = await fetch(new Request('http://127.0.0.1:18796/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd: directory, messages: [{ role: 'user', content: 'Say hello' }] })
+    }));
+    expect(response.status).toBe(402);
+    // Confirmed pool exhaustion bypasses the 4-attempt cap and continues through 5 failures to open cand-5.
+    await vi.waitFor(() => expect(signup.mock.calls.map(([options]) => options.adapters![0])).toEqual(['cand-0', 'cand-1', 'cand-2', 'cand-3', 'cand-4', 'cand-5']), WAIT);
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+    lowRoutes.mockRestore();
+    demandCheck.mockRestore();
+  } finally {
+    await running.close();
+    for (const signal of signals) for (const listener of process.listeners(signal)) {
+      if (!original.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
+    }
+  }
+}, WAIT.timeout * 2);
+
+it('triggers background signups dynamically on reserve dip (4->3), concurrency saturation, and < 20% observed quota', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-dynamic-triggers-')); directories.push(directory);
+  const template = bundledRegistry.adapters.find(adapter => adapter.id === 'anyapi')!;
+  const existing = Array.from({ length: 4 }, (_, index) => ({ ...template, id: `great-${index}`, fit: 'great' as const }));
+  const candidate = { ...template, id: 'signup-candidate', fit: 'great' as const };
+  const adapters = [...existing, candidate];
+  let openIds = new Set(existing.map(adapter => adapter.id));
+  const quotas = new Map<string, { unit: 'tokens'; limit: number; remaining: number; used: number; observedAt: number; source: 'provider_header' }>();
+  let holdRequests = false;
+  const releases: (() => void)[] = [];
+  daemon.serve.mockReturnValue({ close: daemon.serverClose });
+  vi.spyOn(DeclarativeApi.prototype, 'available').mockImplementation(async function (this: DeclarativeApi) { return openIds.has(this.id); });
+  vi.spyOn(DeclarativeApi.prototype, 'quotaObserved').mockImplementation(function (this: DeclarativeApi) { return quotas.get(this.id); });
+  vi.spyOn(DeclarativeApi.prototype, 'complete').mockImplementation(async function (this: DeclarativeApi) {
+    if (holdRequests) await new Promise<void>(resolve => { releases.push(resolve); });
+    return { text: `ok from ${this.id}` };
+  });
+  vi.spyOn(Sources.prototype, 'needsSignup').mockImplementation(id => id === candidate.id);
+  vi.spyOn(DailyMaintenance.prototype, 'start').mockResolvedValue(undefined);
+  vi.spyOn(harnesses, 'signupDriver').mockResolvedValue(undefined);
+  const signup = vi.spyOn(fallbackSetup, 'setupFallbacks').mockResolvedValue({ unavailable: [] });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
+  const running = start({ GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18797' });
+  try {
+    daemon.options!.changed!({ ...bundledRegistry, adapters });
+    await vi.waitFor(() => expect(daemon.started).toHaveBeenCalledOnce(), WAIT);
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+    expect(signup).not.toHaveBeenCalled();
+    const { fetch } = daemon.serve.mock.calls[0]![0] as { fetch: (request: Request) => Promise<Response> };
+    const base = 'http://127.0.0.1:18797';
+    // 1. Pre-exhaustion < 20% quota warning on a great route proactively starts signup before hitting 429.
+    quotas.set('great-0', { unit: 'tokens', limit: 1000, remaining: 150, used: 850, observedAt: Date.now(), source: 'provider_header' });
+    const quotaResp = await fetch(new Request(`${base}/v1/chat/completions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'great-0', cwd: directory, messages: [{ role: 'user', content: 'Check quota' }] })
+    }));
+    expect(quotaResp.status).toBe(200);
+    await vi.waitFor(() => expect(signup).toHaveBeenCalledTimes(1), WAIT);
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+    quotas.clear();
+
+    // 2. Reserve dip on route drop (4 -> 3) triggers recovery immediately without waiting for < 2.
+    openIds = new Set(['great-0', 'great-1', 'great-2']);
+    vi.spyOn(DeclarativeApi.prototype, 'complete').mockRejectedValueOnce(new SourceError('quota', 'great-3 exhausted', 120));
+    const dropResp = await fetch(new Request(`${base}/v1/chat/completions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'great-3', cwd: directory, messages: [{ role: 'user', content: 'Trigger drop' }] })
+    }));
+    expect(dropResp.status).toBe(402);
+    await vi.waitFor(() => expect(signup).toHaveBeenCalledTimes(2), WAIT);
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+
+    // 3. Concurrency saturation: with 2 ready great routes (< 4), 1 in-flight request does not trigger signup,
+    // while 2 concurrent requests (activeRequests >= readyGreat) trigger signup immediately and non-blockingly.
+    openIds = new Set(['great-0', 'great-1']);
+    // Probe models so observation knows only great-0 and great-1 are available (great-2 drops to unavailable).
+    const lowSpy = vi.spyOn(SourceRecovery.prototype, 'lowRoutes').mockResolvedValue(undefined);
+    await fetch(new Request(`${base}/v1/models`));
+    lowSpy.mockRestore();
+    holdRequests = true;
+    const req1 = fetch(new Request(`${base}/v1/chat/completions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Session-Id': 'sat-1' },
+      body: JSON.stringify({ model: 'grunt', cwd: directory, messages: [{ role: 'user', content: 'First concurrent' }] })
+    }));
+    await vi.waitFor(() => expect(releases).toHaveLength(1), WAIT);
+    expect(signup).toHaveBeenCalledTimes(2);
+
+    const req2 = fetch(new Request(`${base}/v1/chat/completions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Session-Id': 'sat-2' },
+      body: JSON.stringify({ model: 'grunt', cwd: directory, messages: [{ role: 'user', content: 'Second concurrent' }] })
+    }));
+    await vi.waitFor(() => expect(releases).toHaveLength(2), WAIT);
+    await vi.waitFor(() => expect(signup).toHaveBeenCalledTimes(3), WAIT);
+    for (const release of releases.splice(0)) release();
+    expect((await req1).status).toBe(200);
+    expect((await req2).status).toBe(200);
+    await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
+  } finally {
+    for (const release of releases.splice(0)) release();
     await running.close();
     for (const signal of signals) for (const listener of process.listeners(signal)) {
       if (!original.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
@@ -109,7 +255,11 @@ it.each([
   // Synthetic health/recovery only. A failed guard cannot contact a provider,
   // create a browser session or start an account signup from these fixtures.
   const trigger = vi.spyOn(SourceRecovery.prototype, 'trigger').mockImplementation(() => {});
+  const lowRoutes = vi.spyOn(SourceRecovery.prototype, 'lowRoutes').mockResolvedValue(undefined);
+  const demandCheck = vi.spyOn(SourceRecovery.prototype, 'demandCheck').mockResolvedValue(undefined);
   const setup = vi.spyOn(Sources.prototype, 'setRecovery');
+  const routeDropped = vi.spyOn(Sources.prototype, 'setRouteDropped');
+  const demandPressure = vi.spyOn(Sources.prototype, 'setDemandPressure');
   const check = vi.spyOn(Sources.prototype, 'check').mockResolvedValue({ outcome: 'deferred', code: 'busy' });
   const unretire = vi.spyOn(Sources.prototype, 'unretire');
   const connect = vi.spyOn(BrowserSquire.prototype, 'connect').mockRejectedValue(new Error('No live browser permitted'));
@@ -122,11 +272,15 @@ it.each([
     await vi.waitFor(() => expect(check).toHaveBeenCalledOnce(), WAIT);
     expect(check).toHaveBeenCalledWith('pollinations', expect.any(AbortSignal));
     expect(trigger).toHaveBeenCalledTimes(enabled ? 1 : 0);
-    // Exercise the actual callbacks installed for both later registry syncs
-    // and foreground request failures; their shared gate must stay disabled.
+    // Exercise the actual callbacks installed for registry syncs, foreground request
+    // failures, route drops, and dynamic demand pressure; their shared gate must hold.
     daemon.options!.synced!();
-    setup.mock.calls[0]![0]();
+    setup.mock.calls[0]![0]({ exhausted: true });
     expect(trigger).toHaveBeenCalledTimes(enabled ? 3 : 0);
+    routeDropped.mock.calls[0]![0]('pollinations');
+    expect(lowRoutes).toHaveBeenCalledTimes(enabled ? 1 : 0);
+    demandPressure.mock.calls[0]![0]({ reason: 'dispatch', source: { id: 'pollinations', available: async () => true, complete: async () => ({ text: '' }) }, activeRequests: 1 });
+    expect(demandCheck).toHaveBeenCalledTimes(enabled ? 1 : 0);
     daemon.options!.changed!(bundledRegistry);
     daemon.options!.changed!({ ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString(),
       adapters: bundledRegistry.adapters.map(adapter => ({ ...adapter, fit: adapter.fit === 'great' ? 'possible' as const : 'great' as const })) });

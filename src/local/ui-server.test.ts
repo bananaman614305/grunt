@@ -13,8 +13,9 @@ import { FreePi, FREEPI_CLIENT_VERSION, FREEPI_MODEL } from './freepi.js';
 import { Pollinations, POLLINATIONS_MODEL, POLLINATIONS_ORIGIN } from './pollinations.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { collectUiSnapshot } from './ui-data.js';
+import type { UiSnapshot } from './ui-data.js';
 import { createUiApp, detectTailscaleIpv4, isHeadlessEnvironment, startUiServer, uiCommand, validateBindHost } from './ui-server.js';
-import { renderStaticSnapshotHtml, UI_CLIENT_JS, UI_CSS } from './ui-assets.js';
+import { renderStaticSnapshotHtml, renderUiHtml, UI_CLIENT_JS, UI_CSS } from './ui-assets.js';
 import { encodeQrMatrix, renderTerminalQr } from './ui-qr.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
@@ -787,5 +788,478 @@ describe('UI server security boundaries, DESIGN.md assets, and headless modes', 
     expect(staticHtml).toContain('223K');
     expect(staticHtml).not.toContain('234K');
     expect(staticHtml).toContain('incl. 11.0K rsn');
+  });
+});
+
+interface FakeNode {
+  tag: string;
+  attrs: Record<string, string>;
+  children: FakeNode[];
+  listeners: Record<string, ((ev: unknown) => void)[]>;
+  _text: string;
+  className: string;
+  readonly classList: {
+    add: (...names: string[]) => void;
+    remove: (...names: string[]) => void;
+    toggle: (name: string, force?: boolean) => boolean;
+    contains: (name: string) => boolean;
+  };
+  textContent: string;
+  setAttribute: (k: string, v: string) => void;
+  removeAttribute: (k: string) => void;
+  getAttribute: (k: string) => string | null;
+  appendChild: (child: FakeNode) => FakeNode;
+  addEventListener: (type: string, fn: (ev: unknown) => void) => void;
+  click: () => void;
+}
+
+function makeFakeNode(tag: string, initialText = ''): FakeNode {
+  const node: FakeNode = {
+    tag,
+    attrs: {},
+    children: [],
+    listeners: {},
+    _text: initialText,
+    get className() {
+      return this.attrs.class ?? '';
+    },
+    set className(v: string) {
+      this.attrs.class = v;
+    },
+    classList: {
+      add(...names: string[]) {
+        const set = new Set((node.attrs.class ?? '').split(/\s+/).filter(Boolean));
+        for (const n of names) set.add(n);
+        node.attrs.class = [...set].join(' ');
+      },
+      remove(...names: string[]) {
+        const set = new Set((node.attrs.class ?? '').split(/\s+/).filter(Boolean));
+        for (const n of names) set.delete(n);
+        node.attrs.class = [...set].join(' ');
+      },
+      toggle(name: string, force?: boolean) {
+        const set = new Set((node.attrs.class ?? '').split(/\s+/).filter(Boolean));
+        const shouldHave = force !== undefined ? force : !set.has(name);
+        if (shouldHave) set.add(name);
+        else set.delete(name);
+        node.attrs.class = [...set].join(' ');
+        return shouldHave;
+      },
+      contains(name: string) {
+        return (node.attrs.class ?? '').split(/\s+/).includes(name);
+      }
+    },
+    get textContent(): string {
+      if (this.children.length === 0) return this._text;
+      return this.children.map(c => c.textContent).join('');
+    },
+    set textContent(v: string) {
+      this.children = [];
+      this._text = String(v ?? '');
+    },
+    setAttribute(k: string, v: string) {
+      this.attrs[k] = String(v);
+    },
+    removeAttribute(k: string) {
+      delete this.attrs[k];
+    },
+    getAttribute(k: string) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k]! : null;
+    },
+    appendChild(child: FakeNode) {
+      this.children.push(child);
+      return child;
+    },
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      (this.listeners[type] ??= []).push(fn);
+    },
+    click() {
+      for (const fn of this.listeners.click ?? []) fn({});
+    }
+  };
+  return node;
+}
+
+async function renderClientDom(snapshot: UiSnapshot, nowMs = snapshot.observedAt) {
+  const html = renderUiHtml({ daemonPort: snapshot.daemonPort, bindHost: '127.0.0.1', uiPort: 8789 });
+  const byId = new Map<string, FakeNode>();
+  for (const match of html.matchAll(/<([a-z0-9-]+)[^>]*\bid="([^"]+)"/gi)) {
+    byId.set(match[2]!, makeFakeNode(match[1]!.toLowerCase()));
+  }
+  const doc = {
+    getElementById: (id: string) => byId.get(id) ?? null,
+    createElement: (tag: string) => makeFakeNode(tag.toLowerCase()),
+    createElementNS: (_ns: string, tag: string) => makeFakeNode(tag.toLowerCase()),
+    createTextNode: (text: string) => makeFakeNode('#text', text),
+    addEventListener: () => {}
+  };
+  let currentSnap = snapshot;
+  const mockFetch = async () => ({
+    status: 200,
+    ok: true,
+    json: async () => currentSnap
+  });
+  const FakeDate = class extends Date {
+    constructor(...args: unknown[]) {
+      if (args.length === 0) super(nowMs);
+      else super(args[0] as number | string);
+    }
+    static override now() {
+      return nowMs;
+    }
+  };
+  const runner = new Function('document', 'fetch', 'EventSource', 'setInterval', 'Date', UI_CLIENT_JS);
+  runner(doc, mockFetch, undefined, () => 0, FakeDate);
+  // Flush the initial fetchOnce() microtask chain.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  return {
+    el: (id: string) => {
+      const node = byId.get(id);
+      if (!node) throw new Error(`Missing element #${id}`);
+      return node;
+    },
+    setSnapshot: async (next: UiSnapshot) => {
+      currentSnap = next;
+      byId.get('refreshBtn')!.click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  };
+}
+
+describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit rate, and smart chart selection', () => {
+  it('reconciles mixed limited + error cooldowns when routes are ready and switches to Pool resumes in when globally exhausted', async () => {
+    const now = Date.UTC(2026, 11, 2, 0, 28, 32);
+    const resetAt = now + (38 * 60 + 28) * 1000; // 01:07 UTC
+    const snap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      now: () => now,
+      fetcher: mockDaemonFetcher(now, {
+        status: {
+          version: 1,
+          updatedAt: now,
+          activeRequests: 0,
+          poolState: 'idle',
+          pool: {
+            state: 'idle',
+            detail: '2 routes ready; 2 routes exhausted; earliest reset in 39m.',
+            earliestResetAt: resetAt,
+            exhaustedCount: 2,
+            readyCount: 2,
+            unconfiguredCount: 0,
+            errorCount: 1
+          },
+          sources: [
+            { id: 'kilo', state: 'ready', active: 0, routable: true },
+            { id: 'runcrate', state: 'ready', active: 0, routable: true },
+            { id: 'livekit', state: 'limited', active: 0, routable: false, retryAt: resetAt, errorCode: 'quota' },
+            { id: 'opencode', state: 'limited', active: 0, routable: false, retryAt: now + 7200_000, errorCode: 'quota' },
+            { id: 'freepi', state: 'error', active: 0, routable: false, retryAt: now + 52 * 60_000, errorCode: 'upstream' }
+          ]
+        },
+        observe: {
+          version: 1, observedAt: now,
+          daemon: { version: '0.10.37', uptimeMs: 120000, readiness: 'ready', config: { host: '127.0.0.1', port: 8788 } },
+          diagnostics: { historyAvailable: true, health: { enabled: true, available: true, queued: 0, droppedEvents: 0 }, losses: null },
+          inFlight: [], completed: [], routes: []
+        }
+      })
+    });
+
+    // Additive snapshot fields reconcile limited (2) + errored cooldown (1) = 3 cooling down.
+    expect(snap.routableCount).toBe(2);
+    expect(snap.coolingDownCount).toBe(3);
+    expect(snap.quotaLimitedCount).toBe(2);
+    expect(snap.erroredCooldownCount).toBe(1);
+    expect(snap.limitedCount).toBe(3);
+
+    const dom = await renderClientDom(snap, now);
+    expect(dom.el('sumState').textContent).toBe('Ready');
+    expect(dom.el('sumStateSub').textContent).toBe('2 routes ready now · 3 cooling down (2 limited, 1 errored).');
+    expect(dom.el('sumCooldownTitle').textContent).toBe('Cooling down');
+    expect(dom.el('sumLimited').textContent).toBe('2 ready');
+    expect(dom.el('sumLimited').children[0]?.className).toBe('ready-pill');
+    expect(dom.el('sumNext').textContent).toBe('3 routes');
+    expect(dom.el('sumNext').className).not.toContain('text-fail');
+    expect(dom.el('sumNextSub').textContent).toBe('Next back: LiveKit in 38m 28s (01:07 UTC)');
+    expect(dom.el('sumNextMeta').textContent).toBe('2 limited, 1 errored');
+
+    // Filter tabs agree on Ready (2) and Cooling down (3), and clicking Cooling down shows exactly those 3 routes.
+    const filterTexts = dom.el('filterGroup').children.map(btn => btn.textContent);
+    expect(filterTexts).toContain('Ready (2)');
+    expect(filterTexts).toContain('Cooling down (3)');
+    const coolingBtn = dom.el('filterGroup').children.find(btn => btn.textContent === 'Cooling down (3)')!;
+    coolingBtn.click();
+    expect(dom.el('routesTbody').children).toHaveLength(3);
+
+    // Static snapshot HTML matches Card 1 and Card 3.
+    const readyStatic = renderStaticSnapshotHtml(snap);
+    expect(readyStatic).toContain('2 routes ready now · 3 cooling down (2 limited, 1 errored).');
+    expect(readyStatic).toContain('Cooling down');
+    expect(readyStatic).toContain('2 ready');
+    expect(readyStatic).toContain('3 routes');
+    expect(readyStatic).toContain('Next back:');
+
+    // Zero-waiting ready pool shows "0 routes".
+    const allReadySnap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      now: () => now,
+      fetcher: mockDaemonFetcher(now, {
+        status: {
+          version: 1, updatedAt: now, activeRequests: 0, poolState: 'idle',
+          sources: [{ id: 'kilo', state: 'ready', active: 0, routable: true }]
+        },
+        observe: {
+          version: 1, observedAt: now,
+          daemon: { version: '0.10.37', uptimeMs: 120000, readiness: 'ready', config: { host: '127.0.0.1', port: 8788 } },
+          diagnostics: { historyAvailable: true, health: { enabled: true, available: true, queued: 0, droppedEvents: 0 }, losses: null },
+          inFlight: [], completed: [], routes: []
+        }
+      })
+    });
+    await dom.setSnapshot(allReadySnap);
+    expect(dom.el('sumCooldownTitle').textContent).toBe('Cooling down');
+    expect(dom.el('sumLimited').textContent).toBe('1 ready');
+    expect(dom.el('sumNext').textContent).toBe('0 routes');
+    expect(dom.el('sumNextSub').textContent).toBe('No routes waiting on cooldown');
+
+    // Globally exhausted (routableCount === 0) switches Card 3 to prominent red outage countdown.
+    const exhaustedSnap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      now: () => now,
+      fetcher: mockDaemonFetcher(now, {
+        status: {
+          version: 1, updatedAt: now, activeRequests: 0, poolState: 'globally_exhausted',
+          pool: { state: 'globally_exhausted', detail: 'All routes exhausted', earliestResetAt: resetAt, exhaustedCount: 2, readyCount: 0, unconfiguredCount: 0, errorCount: 1 },
+          sources: [
+            { id: 'livekit', state: 'limited', active: 0, routable: false, retryAt: resetAt, errorCode: 'quota' },
+            { id: 'opencode', state: 'limited', active: 0, routable: false, retryAt: now + 7200_000, errorCode: 'quota' },
+            { id: 'freepi', state: 'error', active: 0, routable: false, retryAt: now + 52 * 60_000, errorCode: 'upstream' }
+          ]
+        },
+        observe: {
+          version: 1, observedAt: now,
+          daemon: { version: '0.10.37', uptimeMs: 120000, readiness: 'ready', config: { host: '127.0.0.1', port: 8788 } },
+          diagnostics: { historyAvailable: true, health: { enabled: true, available: true, queued: 0, droppedEvents: 0 }, losses: null },
+          inFlight: [], completed: [], routes: []
+        }
+      })
+    });
+    await dom.setSnapshot(exhaustedSnap);
+    expect(dom.el('sumState').textContent).toBe('Globally exhausted');
+    expect(dom.el('sumDot').className).toBe('dot failure');
+    expect(dom.el('sumStateSub').textContent).toBe('0 routes ready · 3 cooling down (2 limited, 1 errored) · pool resumes in 38m 28s.');
+    expect(dom.el('sumCooldownTitle').textContent).toBe('Pool resumes in');
+    expect(dom.el('sumLimited').textContent).toBe('0 ready');
+    expect(dom.el('sumLimited').children[0]?.className).toBe('exhaust-pill');
+    expect(dom.el('sumNext').textContent).toBe('38m 28s');
+    expect(dom.el('sumNext').className).toContain('text-fail');
+    expect(dom.el('sumNextSub').textContent).toBe('Earliest route: LiveKit · 01:07 UTC');
+
+    const exhaustedStatic = renderStaticSnapshotHtml(exhaustedSnap);
+    expect(exhaustedStatic).toContain('Pool resumes in');
+    expect(exhaustedStatic).toContain('0 ready');
+    expect(exhaustedStatic).toContain('38m 28s');
+    expect(exhaustedStatic).toContain('Earliest route:');
+
+    // Preserves distinct semantics & tones for working, switching, transient_error, provider_exhausted, and stale/offline states.
+    await dom.setSnapshot({ ...snap, poolState: 'working', activeRequests: 2 });
+    expect(dom.el('sumState').textContent).toBe('Working');
+    expect(dom.el('sumDot').className).toBe('dot activity');
+    expect(dom.el('sumStateSub').textContent).toBe('2 active · 2 ready · 3 cooling down (2 limited, 1 errored).');
+
+    await dom.setSnapshot({ ...snap, poolState: 'switching', poolReason: 'Failover in progress across healthy providers' });
+    expect(dom.el('sumState').textContent).toBe('Switching');
+    expect(dom.el('sumDot').className).toBe('dot warning');
+    expect(dom.el('sumStateSub').textContent).toBe('Failover in progress across healthy providers');
+
+    const transientSnap = { ...snap, poolState: 'transient_error' as const, poolReason: '1 route cooling down from transient errors; 2 still routable' };
+    await dom.setSnapshot(transientSnap);
+    expect(dom.el('sumState').textContent).toBe('Transient error');
+    expect(dom.el('sumDot').className).toBe('dot warning');
+    expect(dom.el('sumStateSub').textContent).toBe('2 routes ready now · 3 cooling down (2 limited, 1 errored).');
+    const transientStatic = renderStaticSnapshotHtml(transientSnap);
+    expect(transientStatic).toContain('Transient error');
+    expect(transientStatic).toContain('2 routes ready now · 3 cooling down (2 limited, 1 errored).');
+
+    await dom.setSnapshot({ ...snap, poolState: 'provider_exhausted' });
+    expect(dom.el('sumState').textContent).toBe('Provider exhausted');
+    expect(dom.el('sumDot').className).toBe('dot warning');
+    expect(dom.el('sumStateSub').textContent).toBe('2 ready · 3 cooling down (2 limited, 1 errored).');
+
+    await dom.setSnapshot({ ...snap, daemonReachable: false, daemonError: 'ECONNREFUSED' });
+    expect(dom.el('sumState').textContent).toBe('Daemon offline');
+    expect(dom.el('sumDot').className).toBe('dot failure');
+  });
+
+  it('leads with cache hit rate pill, guards low samples (<1000 measured tokens), and smart-selects the latest substantive chart hour', async () => {
+    const now = Date.UTC(2026, 11, 2, 0, 15, 0);
+    const curHour = Math.floor(now / 3600000) * 3600000;
+    const prevHour = curHour - 3600_000;
+    const earlierHour = curHour - 2 * 3600_000;
+    const hist = Array.from({ length: 18 }, () => 0);
+
+    const snap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      now: () => now,
+      fetcher: mockDaemonFetcher(now, {
+        status: {
+          version: 1, updatedAt: now, activeRequests: 0, poolState: 'idle',
+          sources: [
+            { id: 'kilo', state: 'ready', active: 0, routable: true },
+            { id: 'runcrate', state: 'ready', active: 0, routable: true },
+            { id: 'tokenharbor', state: 'ready', active: 0, routable: true }
+          ]
+        },
+        observe: {
+          version: 1, observedAt: now,
+          daemon: { version: '0.10.37', uptimeMs: 120000, readiness: 'ready', config: { host: '127.0.0.1', port: 8788 } },
+          diagnostics: { historyAvailable: true, health: { enabled: true, available: true, queued: 0, droppedEvents: 0 }, losses: null },
+          inFlight: [], completed: [], routes: []
+        },
+        metrics: {
+          version: 1,
+          streamId: '00000000-0000-4000-8000-000000000077',
+          window: { since: now - 86400000, until: now, alignedSince: earlierHour, alignedUntil: curHour + 3600000 },
+          coverage: { startedAt: earlierHour, retainedFrom: earlierHour, deduplicationFloor: 0, droppedLateEvents: 0, overflowEvents: 0, available: true, droppedEvents: 0, persistentDroppedEvents: 0 },
+          ingestionHealth: { enabled: true, available: true, queued: 0, droppedEvents: 0 },
+          histogram: { upperBoundsMs: [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 180000, 600000, 3600000], overflowBucket: true, cumulative: false },
+          buckets: [
+            {
+              hour: earlierHour,
+              dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'tokenharbor' },
+              count: 100, durationCount: 100, durationSumMs: 100000, durationMaxMs: 2000, durationHistogram: hist,
+              inputTokens: 5_000_000, cachedInputTokens: 0, uncachedInputTokens: 0,
+              outputTokens: 50_000, reasoningTokens: 0, unknownInput: 0, unknownCachedInput: 100, unknownOutput: 0, unknownReasoning: 100
+            },
+            {
+              hour: prevHour,
+              dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'kilo' },
+              count: 34, durationCount: 34, durationSumMs: 34000, durationMaxMs: 2000, durationHistogram: hist,
+              inputTokens: 2_060_000, cachedInputTokens: 1_855_000, uncachedInputTokens: 205_000,
+              outputTokens: 72_000, reasoningTokens: 28_000, unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 0
+            },
+            {
+              hour: prevHour,
+              dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'tokenharbor' },
+              count: 10, durationCount: 10, durationSumMs: 10000, durationMaxMs: 1500, durationHistogram: hist,
+              inputTokens: 500_000, cachedInputTokens: 0, uncachedInputTokens: 0,
+              outputTokens: 10_000, reasoningTokens: 0, unknownInput: 0, unknownCachedInput: 10, unknownOutput: 0, unknownReasoning: 10
+            },
+            {
+              hour: curHour,
+              dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'runcrate' },
+              count: 4, durationCount: 4, durationSumMs: 4000, durationMaxMs: 1200, durationHistogram: hist,
+              inputTokens: 148, cachedInputTokens: 0, uncachedInputTokens: 148,
+              outputTokens: 187, reasoningTokens: 120, unknownInput: 0, unknownCachedInput: 0, unknownOutput: 0, unknownReasoning: 0
+            }
+          ],
+          limits: { retentionDays: 30, maxRows: 50000, maxSeriesPerHour: 256, maxSeenEventIds: 200000 }
+        }
+      })
+    });
+
+    const dom = await renderClientDom(snap, now);
+
+    // Card 2 leads with measured cache hit pill, exact grouped cached/measured denominator, and older/unreported note.
+    expect(dom.el('sumTokCache').children[0]?.className).toContain('hit-pill');
+    expect(dom.el('sumTokCache').children[0]?.textContent).toBe('90.0% cache hit');
+    expect(dom.el('sumTokCache').children[1]?.textContent).toBe('1,855,000 / 2,060,148 measured');
+    expect(dom.el('sumTokCacheMeta').textContent).toContain('38/148 attempts reported cache');
+    expect(dom.el('sumTokCacheMeta').textContent).toContain('5.50M older/unreported');
+
+    // Routes table shows exact grouped hit split on Kilo, Low sample on Runcrate (no 0%), and Cache unreported on TokenHarbor.
+    const routeRowTexts = dom.el('routesTbody').children.map(tr => tr.textContent);
+    expect(routeRowTexts.find(t => t.includes('Kilo'))).toContain('90% hit1,855,000 / 2,060,000 measured (34/34 att)');
+    const runcrateText = routeRowTexts.find(t => t.includes('Runcrate'))!;
+    expect(runcrateText).toContain('Low sample');
+    expect(runcrateText).toContain('0 / 148 tok measured (4/4 att)');
+    expect(runcrateText).not.toContain('0%');
+    expect(routeRowTexts.find(t => t.includes('TokenHarbor'))).toContain('Cache unreported (0/110 att)');
+
+    // Static snapshot HTML also renders exact grouped measured counts.
+    const mixedStatic = renderStaticSnapshotHtml(snap);
+    expect(mixedStatic).toContain('1,855,000 / 2,060,148 measured');
+    expect(mixedStatic).toContain('1,855,000 / 2,060,000 measured (34/34 att)');
+
+    // Chart smart-selects prevHour (index 1, substantive mixed-coverage traffic) rather than partial curHour (index 2, 148 measured tokens).
+    const bars = dom.el('chartBars').children;
+    expect(bars).toHaveLength(3);
+    expect(bars[1]?.className).toContain('selected');
+    expect(bars[2]?.className).toContain('partial');
+    expect(bars[2]?.className).not.toContain('selected');
+    expect(dom.el('chartAxis').textContent).toContain('(in progress)');
+    expect(dom.el('chartReadout').textContent).toContain('90.0% hit');
+    expect(dom.el('chartReadout').textContent).toContain('1,855,000 / 2,060,000 measured (34/44 att)');
+    expect(dom.el('chartReadout').textContent).toContain('500K older/unreported');
+
+    // Clicking the partial current UTC hour pins selection and renders Low sample instead of 0%.
+    bars[2]!.click();
+    expect(dom.el('chartBars').children[2]?.className).toContain('selected');
+    expect(dom.el('chartReadout').textContent).toContain('(in progress)');
+    expect(dom.el('chartReadout').textContent).toContain('Low sample');
+    expect(dom.el('chartReadout').textContent).toContain('0 / 148 tok measured');
+    expect(dom.el('chartReadout').textContent).not.toContain('0%');
+
+    // Switching time window clears the pinned bar and restores smart default selection.
+    const btn7d = dom.el('windowSeg').children.find(b => b.textContent === '7D')!;
+    btn7d.click();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(dom.el('chartBars').children[1]?.className).toContain('selected');
+    expect(dom.el('chartBars').children[2]?.className).not.toContain('selected');
+
+    // Fallback when cache is unreported across all buckets: skips <1K partial current hour to earlier >=1K total-token hour.
+    const unreportedSnap = await collectUiSnapshot({
+      daemonPort: 8788,
+      window: '24h',
+      now: () => now,
+      fetcher: mockDaemonFetcher(now, {
+        status: { version: 1, updatedAt: now, activeRequests: 0, poolState: 'idle', sources: [{ id: 'tokenharbor', state: 'ready', active: 0, routable: true }] },
+        observe: {
+          version: 1, observedAt: now,
+          daemon: { version: '0.10.37', uptimeMs: 120000, readiness: 'ready', config: { host: '127.0.0.1', port: 8788 } },
+          diagnostics: { historyAvailable: true, health: { enabled: true, available: true, queued: 0, droppedEvents: 0 }, losses: null },
+          inFlight: [], completed: [], routes: []
+        },
+        metrics: {
+          version: 1,
+          streamId: '00000000-0000-4000-8000-000000000078',
+          window: { since: now - 86400000, until: now, alignedSince: prevHour, alignedUntil: curHour + 3600000 },
+          coverage: { startedAt: prevHour, retainedFrom: prevHour, deduplicationFloor: 0, droppedLateEvents: 0, overflowEvents: 0, available: true, droppedEvents: 0, persistentDroppedEvents: 0 },
+          ingestionHealth: { enabled: true, available: true, queued: 0, droppedEvents: 0 },
+          histogram: { upperBoundsMs: [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 180000, 600000, 3600000], overflowBucket: true, cumulative: false },
+          buckets: [
+            {
+              hour: prevHour,
+              dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'tokenharbor' },
+              count: 5, durationCount: 5, durationSumMs: 5000, durationMaxMs: 1000, durationHistogram: hist,
+              inputTokens: 25_000, cachedInputTokens: 0, uncachedInputTokens: 0,
+              outputTokens: 5_000, reasoningTokens: 0, unknownInput: 0, unknownCachedInput: 5, unknownOutput: 0, unknownReasoning: 5
+            },
+            {
+              hour: curHour,
+              dimensions: { type: 'attempt.finish', kind: 'user', outcome: 'passed', source: 'tokenharbor' },
+              count: 1, durationCount: 1, durationSumMs: 500, durationMaxMs: 500, durationHistogram: hist,
+              inputTokens: 120, cachedInputTokens: 0, uncachedInputTokens: 0,
+              outputTokens: 80, reasoningTokens: 0, unknownInput: 0, unknownCachedInput: 1, unknownOutput: 0, unknownReasoning: 1
+            }
+          ],
+          limits: { retentionDays: 30, maxRows: 50000, maxSeriesPerHour: 256, maxSeenEventIds: 200000 }
+        }
+      })
+    });
+    const domUnrep = await renderClientDom(unreportedSnap, now);
+    expect(domUnrep.el('chartBars').children[0]?.className).toContain('selected');
+    expect(domUnrep.el('chartBars').children[1]?.className).toContain('partial');
+
+    // Brand-new install with only 1 tiny partial hour never crashes and selects index 0.
+    const singleTinySnap = { ...unreportedSnap, history: [unreportedSnap.history[1]!] };
+    const domSingle = await renderClientDom(singleTinySnap, now);
+    expect(domSingle.el('chartBars').children).toHaveLength(1);
+    expect(domSingle.el('chartBars').children[0]?.className).toContain('selected');
+    expect(domSingle.el('chartBars').children[0]?.className).toContain('partial');
   });
 });

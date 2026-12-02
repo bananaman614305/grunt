@@ -28,6 +28,7 @@ import { verifiedDeepSeekFetch } from './deepseek-response.js';
 import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
 import { ModelNotFound, modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
+import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { createActivityTimeout, readBoundedJson } from './http-transport.js';
 import {
@@ -684,7 +685,7 @@ export class DeclarativeApi implements Source {
     const grant = await this.compatibleGrant(adapter).catch(() => undefined);
     signal.throwIfAborted();
     if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
-    if (!grant) throw new SourceError('logged_out', `${this.id} access is not configured`);
+    if (!grant) throw new SourceError('logged_out', `${this.id} access is not configured. Run: usegrunt add ${this.id}`);
     this.assertActiveEntry(adapter);
     const last = this.accountAllowance;
     if (config.allowance && last?.value.exhausted && last.value.window && last.value.window.resetAt > this.now
@@ -1239,7 +1240,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   }
   const policy = declarativeDataSharingPolicy(adapter);
   if (!(await readDataSharingConsent(directory, [adapter.id], [policy])).includes(adapter.id)) {
-    throw new Error(`${adapter.id} requires current data-sharing approval`);
+    throw new Error(`${adapter.id} requires current data-sharing approval. Run: usegrunt add ${adapter.id}`);
   }
   const store = declarativeSquireStore(adapter);
   if (!store) throw new Error(`${adapter.id} has an invalid API endpoint`);
@@ -1294,8 +1295,8 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
 
   let matches = await select();
   if (!matches.length) {
-    if (options.background && !migratedAdapters.has(adapter.id)) throw new Error(`${adapter.id} has no saved free API key`);
-    if (!squire.signup) throw new Error(`${adapter.id} requires browser-capable Trusty Squire`);
+    if (options.background && !migratedAdapters.has(adapter.id)) throw new Error(`${adapter.id} has no saved free API key. Run: usegrunt add ${adapter.id}`);
+    if (!squire.signup) throw new Error(`${adapter.id} requires browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
     signal?.throwIfAborted();
     const account = store.service === adapter.id ? 'account' : `${store.service} account`;
     const key = reuseAccountKey
@@ -1309,7 +1310,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     );
     matches = await select();
   }
-  if (!matches.length) throw new Error(`${adapter.id} requires one unambiguous ${store.label} API key`);
+  if (!matches.length) throw new Error(`${adapter.id} requires one unambiguous ${store.label} API key. Run: usegrunt add ${adapter.id}`);
   signal?.throwIfAborted();
 
   const grant = await firstWorkingGrant(
@@ -1320,7 +1321,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     candidate => probeSource(async () => candidate).available(signal),
     signal
   );
-  if (!grant) throw new Error(`${adapter.id} free catalog/grant could not be verified`);
+  if (!grant) throw new Error(`${adapter.id} free catalog/grant could not be verified. Run: usegrunt add ${adapter.id}`);
   signal?.throwIfAborted();
   if (!grant.storedInVault) await writeDeclarativeProviderGrant(adapter.id, { base_url: grant.base_url, token: grant.token }, directory);
   notify(`${adapter.id}: declarative free route connected${grant.storedInVault ? ' through local Grunt vault' : ''}`);

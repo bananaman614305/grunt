@@ -102,7 +102,30 @@ it('stops before interactive embedded sign-in when GRUNT_SETUP_NO_HUMAN=1 and no
 it('checks the user service manager without looking for npm or tar', async () => {
   const run = vi.fn(async (_binary: string) => { throw new Error('missing'); });
   await expect(preflight(run)).rejects.toThrow('Sign in to a user session with a working service manager');
-  expect(run.mock.calls.map(([binary]) => binary)).toEqual([process.platform === 'darwin' ? 'launchctl' : 'systemctl']);
+  await expect(preflight(run)).rejects.toThrow(process.platform === 'darwin' ? 'launchctl print' : 'systemctl --user status');
+  expect(run.mock.calls.map(([binary]) => binary)).toEqual([
+    process.platform === 'darwin' ? 'launchctl' : 'systemctl',
+    process.platform === 'darwin' ? 'launchctl' : 'systemctl'
+  ]);
+});
+it.each([
+  { platform: 'linux' as const, bins: ['apt-get'], version: '20.19.0', expected: 'sudo apt-get install -y nodejs' },
+  { platform: 'linux' as const, bins: ['nvm'], version: '22.12.0', expected: 'nvm install 22 && nvm use 22' },
+  { platform: 'darwin' as const, bins: ['brew'], version: '25.1.0', expected: 'brew install node@22' },
+  { platform: 'win32' as const, bins: ['winget'], version: '18.20.0', expected: 'winget install --id OpenJS.NodeJS.LTS -e' }
+])('reports detected Node.js version and exact install command on unsupported Node ($platform $version)', async ({ platform, bins, version, expected }) => {
+  const original = process.versions.node;
+  Object.defineProperty(process.versions, 'node', { value: version, configurable: true });
+  try {
+    const err = await preflight(vi.fn(), { platform, hasCommand: name => bins.includes(name) }).then(() => undefined, e => e as Error);
+    expect(err).toBeInstanceOf(Error);
+    expect(err!.message).toContain(`Node.js v${version}`);
+    expect(err!.message).toContain('Install an up-to-date Node.js 22 or 24 LTS');
+    expect(err!.message).toContain(expected);
+    expect(err!.message).toContain('npx usegrunt setup');
+  } finally {
+    Object.defineProperty(process.versions, 'node', { value: original, configurable: true });
+  }
 });
 it('allows service onboarding before a coding harness such as Pi is installed', async () => {
   const run = vi.fn(async (binary: string) => { if (binary === 'pi') throw new Error('missing'); });
@@ -275,7 +298,7 @@ it('names a unit override whose GRUNT_SOURCES lacks an adapter and leaves it unc
     : `${other} ${dropIn}\n`);
   const lines: string[] = [], unavailable: string[] = [];
   await checkServiceSources(unavailable, line => lines.push(line), ['freebuff', 'opencode'], () => serviceSources(run));
-  expect(lines).toEqual([`freebuff: FAIL — ${dropIn} sets GRUNT_SOURCES=codex,opencode,kilo, which lacks freebuff. Setup does not edit it; add freebuff there or remove that setting.`]);
+  expect(lines).toEqual([`freebuff: FAIL — ${dropIn} sets GRUNT_SOURCES=codex,opencode,kilo, which lacks freebuff. Setup does not edit it; add freebuff there or remove that setting, then run: systemctl --user daemon-reload && systemctl --user restart grunt.service`]);
   expect(unavailable).toEqual(['freebuff']);
   expect(await readFile(dropIn, 'utf8')).toBe(content);
   expect(run.mock.calls.map(c => c[0])).toEqual([['show', 'grunt.service', '-p', 'Environment', '--value'], ['show', 'grunt.service', '-p', 'DropInPaths', '--value']]);
@@ -295,7 +318,7 @@ it('uses the primary Grunt source setting and names its overriding file', async 
     ? 'GRUNT_SOURCES=kilo "OTHER=GRUNT_SOURCES=misleading"\n' : dropIn);
   const lines: string[] = [];
   await checkServiceSources([], line => lines.push(line), ['opencode'], () => serviceSources(run));
-  expect(lines).toEqual([`opencode: FAIL — ${dropIn} sets GRUNT_SOURCES=kilo, which lacks opencode. Setup does not edit it; add opencode there or remove that setting.`]);
+  expect(lines).toEqual([`opencode: FAIL — ${dropIn} sets GRUNT_SOURCES=kilo, which lacks opencode. Setup does not edit it; add opencode there or remove that setting, then run: systemctl --user daemon-reload && systemctl --user restart grunt.service`]);
   expect(run.mock.calls.every(([args]) => args.includes('grunt.service'))).toBe(true);
   expect(await readFile(dropIn, 'utf8')).toBe(content);
 });

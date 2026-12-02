@@ -125,6 +125,9 @@ export interface UiSnapshot {
   activeRequests: number;
   routableCount: number;
   limitedCount: number;
+  coolingDownCount: number;
+  quotaLimitedCount: number;
+  erroredCooldownCount: number;
   earliestResetAt: number | null;
   earliestResetRoute: string | null;
   totals: UiTokenCounts & { requests: number; requestsPassed: number; requestsFailed: number; requestsCancelled: number; failovers: number; medianLatencyMs: number | null };
@@ -175,7 +178,7 @@ function medianFromHistogram(histogram: readonly number[]): number | null {
 
 function actionCommandFor(source: SourceSnapshot): string | null {
   if (source.state === 'approval') return `usegrunt add ${source.id}`;
-  if (source.errorCode === 'logged_out') return `usegrunt add ${source.id}`;
+  if (source.errorCode === 'logged_out' || source.errorCode === 'not_installed') return `usegrunt add ${source.id}`;
   if (source.state === 'unavailable' && source.errorCode !== 'refused') return `usegrunt add ${source.id}`;
   return null;
 }
@@ -281,15 +284,18 @@ export async function collectUiSnapshot(options: {
       window: options.window,
       daemonPort: options.daemonPort,
       daemonReachable: false,
-      daemonError: error instanceof Error ? error.message : 'Local Grunt daemon unreachable',
+      daemonError: error instanceof Error ? error.message : 'Local Grunt daemon unreachable. Run usegrunt setup if the daemon is stopped.',
       daemonVersion: null,
       daemonUptimeMs: null,
       daemonReadiness: null,
       poolState: 'idle',
-      poolReason: `Local Grunt daemon unreachable on 127.0.0.1:${options.daemonPort}`,
+      poolReason: `Local Grunt daemon unreachable on 127.0.0.1:${options.daemonPort}. Run usegrunt setup if the daemon is stopped.`,
       activeRequests: 0,
       routableCount: 0,
       limitedCount: 0,
+      coolingDownCount: 0,
+      quotaLimitedCount: 0,
+      erroredCooldownCount: 0,
       earliestResetAt: null,
       earliestResetRoute: null,
       totals: { ...emptyTokens(), requests: 0, requestsPassed: 0, requestsFailed: 0, requestsCancelled: 0, failovers: 0, medianLatencyMs: null },
@@ -577,6 +583,10 @@ export async function collectUiSnapshot(options: {
     .filter(r => r.retryAt !== null && r.retryAt > now)
     .sort((a, b) => a.retryAt! - b.retryAt!);
 
+  const quotaLimitedCount = routes.filter(r => r.state === 'limited').length;
+  const erroredCooldownCount = routes.filter(r => r.state !== 'limited' && r.retryAt !== null && r.retryAt > now).length;
+  const coolingDownCount = quotaLimitedCount + erroredCooldownCount;
+
   const history = [...hourMap.values()].sort((a, b) => a.hour - b.hour);
 
   return {
@@ -593,7 +603,10 @@ export async function collectUiSnapshot(options: {
     poolReason: reason,
     activeRequests: parsedStatus.activeRequests,
     routableCount: routes.filter(r => r.routable).length,
-    limitedCount: routes.filter(r => r.state === 'limited' || (r.retryAt !== null && r.retryAt > now)).length,
+    limitedCount: coolingDownCount,
+    coolingDownCount,
+    quotaLimitedCount,
+    erroredCooldownCount,
     earliestResetAt: waiting[0]?.retryAt ?? null,
     earliestResetRoute: waiting[0]?.name ?? null,
     totals,

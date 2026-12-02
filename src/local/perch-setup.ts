@@ -8,6 +8,7 @@ import type { PerchProcesses } from './perch-process.js';
 import { DATA_SHARING_POLICIES, readDataSharingConsent } from './data-sharing.js';
 import { removeGroupWrite } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
+import { npmInstallCommand, privateDirFixCommand, tarInstallCommand } from './dependency-hints.js';
 
 export interface PerchSignup {
   signup(service: string, url: string, goal: string): Promise<void>;
@@ -73,10 +74,10 @@ export async function installPerch(directory: string, options: PerchInstallOptio
     await writeFile(archive, bytes, { mode: 0o600, flag: 'wx' });
     const env = Perch.perchEnvironment(directory);
     const extracted = await run('tar', ['-xzf', archive, '-C', temporary], { cwd: temporary, env, signal, timeoutMs: 30000, maxOutputBytes: 65536 });
-    if (extracted.code !== 0) throw new Error('Perch official package extraction failed');
+    if (extracted.code !== 0) throw new Error(`Perch official package extraction failed. Ensure tar is installed (${tarInstallCommand()}), then run: usegrunt add perch`);
     const packagePath = join(temporary, 'package');
     const metadata = await lstat(packagePath);
-    if (!metadata.isDirectory() || metadata.isSymbolicLink() || metadata.uid !== process.getuid?.()) throw new Error('Perch package directory is unsafe');
+    if (!metadata.isDirectory() || metadata.isSymbolicLink() || metadata.uid !== process.getuid?.()) throw new Error(`Perch package directory is unsafe. Run: ${privateDirFixCommand(packagePath)} && usegrunt add perch`);
     await removeGroupWrite(packagePath);
     await verifyPerchCoreFiles(packagePath, Perch.PERCH_CORE_SHA256, signal);
     const userNpmrc = join(temporary, 'user.npmrc'), globalNpmrc = join(temporary, 'global.npmrc');
@@ -87,7 +88,7 @@ export async function installPerch(directory: string, options: PerchInstallOptio
       '--registry=https://registry.npmjs.org', '--userconfig', userNpmrc, '--globalconfig', globalNpmrc], {
       cwd: temporary, env: npmEnv, signal, timeoutMs: 300000, maxOutputBytes: 65536
     });
-    if (dependencies.code !== 0) throw new Error('Perch private dependency installation failed');
+    if (dependencies.code !== 0) throw new Error(`Perch private dependency installation failed. Ensure npm is installed (${npmInstallCommand()}), then run: usegrunt add perch`);
     await removeGroupWrite(packagePath);
     await verifyPerchCoreFiles(packagePath, Perch.PERCH_CORE_SHA256, signal);
     await chmod(packagePath, 0o700);
@@ -175,7 +176,7 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
 /** Foreground verifies normal Starter activation; background only reuses verified native state. */
 export async function setupPerch(options: PerchSetupOptions): Promise<void> {
   const approved = [...new Set([...(options.dataSharingApproved ?? []), ...await readDataSharingConsent(options.directory, DATA_SHARING_POLICIES.map(policy => policy.provider))])];
-  if (!approved.includes('perch')) throw new Error('Perch data sharing requires the grouped setup approval');
+  if (!approved.includes('perch')) throw new Error('Perch data sharing requires the grouped setup approval. Run: usegrunt add perch');
   const deadline = new AbortController(), signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
   const timer = setTimeout(() => deadline.abort(), 600000);
   const paths = Perch.perchPaths(options.directory);

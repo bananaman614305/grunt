@@ -1,8 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { providerQuotaPolicy, scheduledQuotaRefill } from './quota-policy.js';
+import { isQuotaLow, providerQuotaPolicy, scheduledQuotaRefill } from './quota-policy.js';
 import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
@@ -48,6 +49,13 @@ import type { StreamTextObserver } from './attempt-context.js';
 
 export * from './source-contract.js';
 export * from './attempt-context.js';
+export interface DemandPressureEvent {
+  reason: 'dispatch' | 'low_quota';
+  source: Source;
+  activeRequests: number;
+}
+// Identifies each distinct client request across primary and hedged provider attempts.
+const activeRequestScope = new AsyncLocalStorage<symbol>();
 export class Sources {
   private router: StickyRouter | undefined;
   // Registry-aware retirement and back-off state for a fixed source chain (no routed pool).
@@ -55,6 +63,8 @@ export class Sources {
   private observation: SourceStatus;
   private metadata = new MetadataFlights();
   private checking = new Set<string>();
+  private activeRequestAttempts = new Map<symbol, number>();
+  private activeBySource = new Map<string, number>();
   private maintenance: (() => Record<string, MaintenanceEntry>) | undefined;
   private diagnostics: DiagnosticsStore | undefined;
   // Adapters whose background setup has not finished yet.
@@ -68,6 +78,10 @@ export class Sources {
     if ((!sources.length && !disabledModels.size) || new Set(sources.map(s => s.id)).size !== sources.length) throw new Error('Configure distinct grunt sources');
     this.observation = new SourceStatus(sources.map(source => source.id), routing?.now, {
       open: id => this.dispatchEligible(id), dropped: id => this.dropped?.(id),
+    });
+    this.observation.observePositiveAvailability(id => {
+      const source = this.sources.find(candidate => candidate.id === id);
+      if (source && isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
     });
     if (routing) this.router = this.createRouter(routing);
   }
@@ -100,6 +114,10 @@ export class Sources {
   private attempt = async (source: Source, request: ModelRequest, signal: AbortSignal): Promise<Completion> => {
     if (this.retired(source.id)) throw new SourceError('not_installed', `${source.id} routing is retired`);
     const timed: Source = { id: source.id, supportsFunctionTools: toolCapable(source), available: () => source.available(), complete: (r, s, output) => this.firstOutput(source, r, s, output) };
+    const requestKey = activeRequestScope.getStore() ?? Symbol('attempt');
+    this.activeRequestAttempts.set(requestKey, (this.activeRequestAttempts.get(requestKey) ?? 0) + 1);
+    this.activeBySource.set(source.id, (this.activeBySource.get(source.id) ?? 0) + 1);
+    this.notifyDemand('dispatch', source);
     try {
       const result = await this.observation.complete(timed, request, signal);
       signal.throwIfAborted();
@@ -112,6 +130,14 @@ export class Sources {
         try { source.failed?.(error); } catch { /* Diagnostics must never affect routing. */ }
       }
       throw error;
+    } finally {
+      const remaining = (this.activeRequestAttempts.get(requestKey) ?? 1) - 1;
+      if (remaining > 0) this.activeRequestAttempts.set(requestKey, remaining);
+      else this.activeRequestAttempts.delete(requestKey);
+      const left = (this.activeBySource.get(source.id) ?? 1) - 1;
+      if (left > 0) this.activeBySource.set(source.id, left);
+      else this.activeBySource.delete(source.id);
+      if (isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
     }
   };
   private idleTimeout(source: Source) {
@@ -186,6 +212,12 @@ export class Sources {
     return this.metadata.run(source.id, signal => this.observation.available(source, false, undefined, signal), undefined, source.availabilityTimeoutMs);
   }
   openRoute(id: string) { return this.observation.observedAvailable(id) !== false && this.dispatchEligible(id); }
+  // True only when a route has positive observed availability (or is actively serving) and is dispatch-eligible.
+  readyRoute(id: string) {
+    const available = this.observation.observedAvailable(id);
+    return (available === true || (available === undefined && (this.observation.isBusy(id) || (this.activeBySource.get(id) ?? 0) > 0)))
+      && this.dispatchEligible(id);
+  }
   needsSignup(id: string) {
     if (this.sources.find(source => source.id === id)?.accountRefused?.()) return false;
     if (!this.observation.needsSignup(id)) return false;
@@ -332,6 +364,7 @@ export class Sources {
         if (newer) return newer;
         if (!available) throw new SourceError('not_installed', `${id} read-only metadata is unavailable`);
         this.observation.metadata(id, guard);
+        if (isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
         return { outcome: 'passed', evidence: 'metadata' };
       }
       cwd = await mkdtemp(join(tmpdir(), 'grunt-maintenance-'));
@@ -406,11 +439,17 @@ export class Sources {
     return ['grunt', ...available.filter((id): id is string => id !== null)];
   }
   // When no source can answer, start background recovery so the next request has one.
-  setRecovery(recover: () => void) { this.recover = recover; }
-  private recover: (() => void) | undefined;
+  setRecovery(recover: (options?: { exhausted?: boolean }) => void) { this.recover = recover; }
+  private recover: ((options?: { exhausted?: boolean }) => void) | undefined;
   // A route left the open set, including an observed availability loss.
   setRouteDropped(dropped: (id: string) => void) { this.dropped = dropped; }
   private dropped: ((id: string) => void) | undefined;
+  // Lightweight hot-path signal on dispatch concurrency or < 20% observed quota.
+  setDemandPressure(onDemand: (event: DemandPressureEvent) => void) { this.onDemand = onDemand; }
+  private onDemand: ((event: DemandPressureEvent) => void) | undefined;
+  private notifyDemand(reason: DemandPressureEvent['reason'], source: Source) {
+    try { this.onDemand?.({ reason, source, activeRequests: this.activeRequestAttempts.size }); } catch { /* Demand checks must never affect routing. */ }
+  }
   private maintenanceRecovery?: (id: string, at: number) => void;
   setMaintenanceRecovery(schedule: (id: string, at: number) => void) {
     this.maintenanceRecovery = schedule;
@@ -420,7 +459,7 @@ export class Sources {
     const parent = currentDiagnosticContext();
     const actor = parent?.actor ? { actor: parent.actor } : {};
     const context: DiagnosticContext = { ...actor, requestId: parent?.requestId ?? randomUUID(), kind: this.verifying.has(request.model) ? 'setup' : parent?.kind ?? 'user', ...(this.diagnostics ? { sink: this.diagnostics } : {}) };
-    const run = () => withDiagnosticContext(context, async () => {
+    const run = () => activeRequestScope.run(Symbol('request'), () => withDiagnosticContext(context, async () => {
       const skipped = new Map<string, string>();
       const started = Date.now(), startedMono = performance.now(), base = { version: 1 as const, requestId: context.requestId, kind: context.kind };
       if (!parent?.requestRecorded) {
@@ -442,7 +481,10 @@ export class Sources {
         if (parent?.requestRecorded) parent.errorCode = signal.aborted ? 'cancelled' : error instanceof SourceError ? error.code : 'upstream';
         if (!parent?.requestRecorded) this.diagnostics?.record({ ...base, id: randomUUID(), at: Date.now(), type: 'request.finish', outcome: signal.aborted ? 'cancelled' : 'failed', durationMs: Math.max(0, performance.now() - startedMono),
           errorCode: signal.aborted ? 'cancelled' : error instanceof SourceError ? error.code : 'upstream' });
-        if (error instanceof SourceError && (error.code === 'quota' || error.code === 'not_installed' || error.code === 'logged_out')) this.recover?.();
+        if (error instanceof SourceError && (error.code === 'quota' || error.code === 'not_installed' || error.code === 'logged_out')) {
+          const automatic = request.model === 'grunt' || !this.sources.some(source => source.id === request.model);
+          this.recover?.({ exhausted: automatic });
+        }
         if (error instanceof SourceError && !(error instanceof RequestError) && skipped.size
           && !error.message.includes(NO_TOOL_SOURCE)
           && ['quota', 'not_installed', 'logged_out', 'refused'].includes(error.code)) {
@@ -462,7 +504,7 @@ export class Sources {
         }
         throw error;
       }
-    });
+    }));
     return onStreamText ? withStreamTextObserver(onStreamText, run) : run();
   }
   private async route(request: ModelRequest, signal: AbortSignal, skipped: Map<string, string>): Promise<Completion> {

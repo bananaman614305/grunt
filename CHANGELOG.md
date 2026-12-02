@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## 0.10.38 — 2026-12-01
+
+- Record provider qualification results across `registry/adapters.json` and all four published feeds: retire `alysis-code`, update `inferbase` and `tokenrouter` notes for deferred human verification during signup, and update `kyrune` notes for its pinned tool-probe outcome (#339, `bcf6015`).
+- Show exact, platform-aware copy-pasteable install and recovery commands (`src/local/dependency-hints.ts`) across missing dependencies (Node.js 22/24 LTS, npm, Python 3.12+, `uv`, `git`, `tmux`, harnesses, and verified Trusty Squire `connect` commands) and CLI, setup, service-manager, permission, vault, observe, update, and UI error states on Linux, macOS, and Windows (#337, `753b2e3`).
+- Clarify the local web dashboard (`usegrunt ui` live SSE UI and static HTML snapshot export): separate ready routes from quota-limited and error-cooldown routes across summary cards (`coolingDownCount`, `quotaLimitedCount`, `erroredCooldownCount`) and `Ready`/`Cooling down` filter tabs, surface measured cache hit rate first with a low-sample guard (`CACHE_LOW_SAMPLE_TOKENS = 1000`) and unreported-volume breakdown, and default the hourly chart to the most recent substantive hour instead of a sparse in-progress UTC hour (#335, `d83a558`).
+- Exclude last-resort (`fit: "poor"`) routes from the background recovery signup open-route cap (`countsTowardRecovery`) so weak fallback routes do not block Grunt from opening ordinary coding routes (#336, `0652319`).
+- Retire `goedel` in the canonical `registry/adapters.json` (adding it to `retired`, preserving active experimental tier weights for `fikra`, and syncing all four published feeds) (#334, `ac625f1`).
+- Default Pi `bash` tool calls to a two-minute (`120s`) timeout in Grunt's managed Pi extension (`grunt-session.js`) when no explicit `timeout` is provided (#333, `a036109`).
+
 ## 0.10.37 — 2026-12-01
 
 - Preserve upstream `reasoning_content` across streaming and buffered adapters, `/v1/chat/completions`, and `/v1/responses` usage (`reasoning_tokens`), keeping reasoning deltas uncommitted before answer text/tool calls so failed or hedged attempts never leak into fallback replies, and gate outgoing reasoning request parameters and historical `reasoning_content` strictly behind explicit per-adapter opt-in (`declarative.reasoning`) (#331, `823968e`).

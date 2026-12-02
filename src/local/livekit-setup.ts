@@ -7,6 +7,7 @@ import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { LIVEKIT_CLI_VERSION, livekitPaths, livekitEnvironment, parseLiveKitProjects, readLiveKitFreeBuildReceipt, writeLiveKitFreeBuildReceipt } from './livekit.js';
+import { privateDirFixCommand, privateFileFixCommand, tarInstallCommand, withRunHint } from './dependency-hints.js';
 
 const exec = promisify(execFile);
 // Official v2.19.4 checksums.txt, pinned with the release rather than fetched as
@@ -22,19 +23,25 @@ const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
 async function privateDirectory(path: string) {
   await mkdir(path, { recursive: true, mode: 0o700 });
   const stat = await lstat(path);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) throw new Error('LiveKit setup requires a private directory owned by this user with mode 0700');
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) throw new Error(`LiveKit setup requires a private directory owned by this user with mode 0700. Run: ${privateDirFixCommand(path)} && usegrunt add livekit`);
 }
 async function nativeConfig(directory: string, missing = false) {
   await privateDirectory(directory);
   try {
     const stat = await lstat(join(directory, 'cli-config.yaml'));
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600 || (!missing && stat.size === 0)) throw new Error('Unsafe LiveKit native CLI config; it must be owned by this user with mode 0600');
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o600 || (!missing && stat.size === 0)) throw new Error(`Unsafe LiveKit native CLI config; it must be owned by this user with mode 0600. Run: ${privateFileFixCommand(join(directory, 'cli-config.yaml'))} && usegrunt add livekit`);
   } catch (error) { if (!missing || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
 }
 async function command(binary: string, args: string[], cwd: string, signal?: AbortSignal) {
   try {
     return (await exec(binary, args, { cwd, env: livekitEnvironment(), signal, timeout: 30000, maxBuffer: 262144 })).stdout;
-  } catch { signal?.throwIfAborted(); throw new Error('LiveKit native CLI command failed; rerun usegrunt setup'); }
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (binary === 'tar' && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(withRunHint('LiveKit installation requires tar.', tarInstallCommand(), 'usegrunt add livekit'));
+    }
+    throw new Error('LiveKit native CLI command failed; rerun usegrunt setup');
+  }
 }
 export async function installLiveKit(directory: string, options: { signal?: AbortSignal; fetcher?: typeof fetch; platform?: string; arch?: string } = {}) {
   const platform = options.platform ?? process.platform;

@@ -13,6 +13,7 @@ import { completionEnding, preventReplay, replayTimeout, SourceError, requestRef
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcessOptions, PerchProcesses } from './perch-process.js';
+import { privateDirFixCommand } from './dependency-hints.js';
 export { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings } from './perch-process.js';
 export type { PerchACP, PerchProcessOptions, PerchProcesses } from './perch-process.js';
 
@@ -76,7 +77,7 @@ function receipt(value: unknown): PerchFreePlanReceipt {
 }
 function installation(value: unknown): PerchInstallReceipt {
   const r = object(value);
-  if (r.version !== 1 || r.packageVersion !== PERCH_VERSION || r.tarballSha256 !== PERCH_TARBALL_SHA256 || r.npmIntegrity !== PERCH_NPM_INTEGRITY) throw new SourceError('not_installed', 'Perch pinned installation receipt is missing');
+  if (r.version !== 1 || r.packageVersion !== PERCH_VERSION || r.tarballSha256 !== PERCH_TARBALL_SHA256 || r.npmIntegrity !== PERCH_NPM_INTEGRITY) throw new SourceError('not_installed', 'Perch pinned installation receipt is missing. Run: usegrunt add perch');
   return { version: 1, packageVersion: PERCH_VERSION, tarballSha256: PERCH_TARBALL_SHA256, npmIntegrity: PERCH_NPM_INTEGRITY };
 }
 export async function perchPrivateDirectory(path: string, create = false) {
@@ -116,7 +117,7 @@ export async function verifyPerchCore(directory: string, signal = AbortSignal.ti
   const p = perchPaths(directory);
   for (const path of [p.home, p.binRoot, p.versionHome]) await perchPrivateDirectory(path);
   const pkg = await lstat(p.package);
-  if (!pkg.isDirectory() || pkg.isSymbolicLink() || !hasOwnerMode(pkg, 0, 0o022)) throw new SourceError('not_installed', 'Perch package directory is unsafe');
+  if (!pkg.isDirectory() || pkg.isSymbolicLink() || !hasOwnerMode(pkg, 0, 0o022)) throw new SourceError('not_installed', `Perch package directory is unsafe. Run: ${privateDirFixCommand(p.package)} && usegrunt add perch`);
   await verifyPerchCoreFiles(p.package, PERCH_CORE_SHA256, signal);
   await access(p.binary, constants.X_OK);
 }
@@ -276,7 +277,7 @@ export class Perch implements Source {
   private async track<T>(task: Promise<T>) { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
   private async ready(signal: AbortSignal) {
     signal.throwIfAborted();
-    if (!['linux', 'darwin'].includes(process.platform)) throw new SourceError('not_installed', 'Perch requires the vetted Linux or macOS CLI');
+    if (!['linux', 'darwin'].includes(process.platform)) throw new SourceError('not_installed', 'Perch requires the vetted Linux or macOS CLI. Inspect other routes with: usegrunt status');
     if (!(await readDataSharingConsent(this.directory, ['perch'])).includes('perch')) throw new SourceError('refused', 'Perch data sharing is not approved; rerun usegrunt setup');
     await verifyPerchInstallation(this.directory, signal);
     try { await assertPerchPrivateAuth(this.directory); }

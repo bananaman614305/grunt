@@ -286,7 +286,7 @@ export async function statusCommand(args: string[], options: StatusCommandOption
   }
   portText ??= String(await installedPort(env));
   const port = parsePort(portText);
-  if (json && watch) throw new Error('Use --json for one snapshot or --watch for the terminal dashboard');
+  if (json && watch) throw new Error('Use --json for one snapshot or --watch for the terminal dashboard. Run: usegrunt status --watch');
   if (watch && output.isTTY && input.isTTY && env.TERM !== 'dumb') {
     await startDashboard({ ...options, env, input, output, port, interactive: true }).done;
     return;

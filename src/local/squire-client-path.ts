@@ -7,6 +7,13 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { hasOwnerMode, openPrivateFile, removeGroupWrite } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
+import {
+  SQUIRE_CONNECT_COMMAND,
+  npmInstallCommand,
+  privateDirFixCommand,
+  privateFileFixCommand,
+  withRunHint
+} from './dependency-hints.js';
 
 const execute = promisify(execFile);
 
@@ -29,7 +36,11 @@ const MAX_MANIFEST_BYTES = 256 * 1024;
 const MAX_STATE_BYTES = 32 * 1024;
 const MAX_ABI_BYTES = 4 * 1024;
 const MAX_RETAINED_VERSIONS = 2;
-const MISSING_SQUIRE_MESSAGE = 'Connect Trusty Squire separately, then rerun usegrunt setup';
+const MISSING_SQUIRE_MESSAGE = withRunHint(
+  'Connect Trusty Squire separately, then rerun usegrunt setup.',
+  SQUIRE_CONNECT_COMMAND,
+  'npx usegrunt setup'
+);
 
 const POSIX_SIGNAL_CODES: Record<number, string> = {
   132: 'SIGILL',
@@ -350,7 +361,7 @@ export async function resolveNpmCommand(
     return { binary: execPath, args: [npmCli, ...npmArgs] };
   }
   if (platform === 'win32') {
-    throw new Error('Could not locate npm-cli.js for Node on Windows');
+    throw new Error(withRunHint('Could not locate npm-cli.js for Node on Windows.', npmInstallCommand({ platform: 'win32' }), 'npx usegrunt setup'));
   }
   return { binary: 'npm', args: [...npmArgs] };
 }
@@ -366,21 +377,21 @@ export function sanitizeSquireEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 async function assertOwnedPrivateDir(dirPath: string): Promise<void> {
   const info = await lstat(dirPath);
   if (!info.isDirectory() || info.isSymbolicLink() || !hasOwnerMode(info, 0o700)) {
-    throw new Error('Managed Squire runtime directory is unsafe');
+    throw new Error(`Managed Squire runtime directory is unsafe. Run: ${privateDirFixCommand(dirPath)}`);
   }
 }
 
 async function assertOwnedNonWritableDir(dirPath: string): Promise<void> {
   const info = await lstat(dirPath);
   if (!info.isDirectory() || info.isSymbolicLink() || !hasOwnerMode(info, 0o000, 0o022)) {
-    throw new Error('Managed Squire package directory is unsafe');
+    throw new Error(`Managed Squire package directory is unsafe. Run: ${privateDirFixCommand(dirPath)}`);
   }
 }
 
 async function assertOwnedNonWritableFile(filePath: string): Promise<void> {
   const info = await lstat(filePath);
   if (!info.isFile() || info.isSymbolicLink() || !hasOwnerMode(info, 0o000, 0o022)) {
-    throw new Error('Managed Squire package file is unsafe');
+    throw new Error(`Managed Squire package file is unsafe. Run: ${privateFileFixCommand(filePath)}`);
   }
 }
 

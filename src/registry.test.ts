@@ -248,8 +248,9 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'inferbase', 'kyrune', 'tokenrouter', 'alysis-code'
+    'inferbase', 'kyrune', 'tokenrouter'
   ]);
+  expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter']) {
     const promoted = bundledRegistry.adapters.find(adapter => adapter.id === id);
     expect(isDeclarativeAdapter(promoted)).toBe(true);

@@ -34,6 +34,18 @@ import { select, isCancel } from '@clack/prompts';
 import { registerWindowsService, removeWindowsService, startWindowsService, stopWindowsService, taskScheduler, windowsService, writeWindowsLauncher } from './windows-service.js';
 import { SQUIRE_CRASH_RESET_COMMAND, SquireNativeCrashError, saveSquireClientPath } from './squire-client-path.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
+import {
+  SQUIRE_CONNECT_COMMAND,
+  missingBinaryMessage,
+  nodeVersionError,
+  privateDirFixCommand,
+  privateFileFixCommand,
+  serviceManagerCheckCommand,
+  serviceStatusCommand,
+  windowsTaskEnableCommand,
+  withRunHint
+} from './dependency-hints.js';
+import type { DependencyEnv } from './dependency-hints.js';
 
 export const configDir = (env = process.env) => configRoot(env);
 export async function command(binary: string, args: string[], interactive = false, signal?: AbortSignal, env?: NodeJS.ProcessEnv) {
@@ -41,8 +53,14 @@ export async function command(binary: string, args: string[], interactive = fals
   const run = () => new Promise<void>((resolve, reject) => {
     signal?.throwIfAborted();
     const child = spawn(binary, args, { stdio: interactive ? 'inherit' : 'ignore', ...(signal ? { signal } : {}), ...(env ? { env } : {}) });
-    child.once('error', () => reject(new Error(`Could not run ${binary}`)));
-    child.once('exit', code => code === 0 ? resolve() : reject(new Error(`${binary} failed; inspect its service status before retrying`)));
+    child.once('error', () => reject(new Error(missingBinaryMessage(binary, `Could not run ${binary}`))));
+    child.once('exit', code => {
+      if (code === 0) { resolve(); return; }
+      const retryHint = binary === 'npm' && args[0] === 'install'
+        ? `npm ${args.join(' ')}`
+        : serviceStatusCommand();
+      reject(new Error(`${binary} failed; inspect its service status before retrying. Run: ${retryHint}`));
+    });
   });
   await (interactive ? withTerminal(run) : run());
 }
@@ -77,15 +95,22 @@ export async function connectSquire(options: {
     if (!options.squire) await squire.close();
   }
 }
-export async function preflight(run = command) {
+export async function preflight(run = command, depEnv?: DependencyEnv) {
   const [major = 0, minor = 0] = process.versions.node.split('.').map(Number);
-  if (major < 22 || major >= 25 || (major === 22 && minor < 13)) throw new Error('Install an up-to-date Node.js 22 or 24 LTS, then run npx usegrunt setup.');
-  if (!['linux', 'darwin', 'win32'].includes(process.platform)) throw new Error('Run setup on Linux with systemd, macOS with launchd, or Windows with Task Scheduler.');
+  if (major < 22 || major >= 25 || (major === 22 && minor < 13)) throw new Error(nodeVersionError(process.versions.node, depEnv));
+  const platform = depEnv?.platform ?? process.platform;
+  if (!['linux', 'darwin', 'win32'].includes(platform)) throw new Error('Run setup on Linux with systemd, macOS with launchd, or Windows with Task Scheduler. Run: npx usegrunt setup');
   try {
-    if (process.platform === 'linux') await run('systemctl', ['--user', 'show-environment']);
-    else if (process.platform === 'darwin') await run('launchctl', ['print', `gui/${process.getuid!()}`]);
+    if (platform === 'linux') await run('systemctl', ['--user', 'show-environment']);
+    else if (platform === 'darwin') await run('launchctl', ['print', `gui/${process.getuid!()}`]);
     else await run(taskScheduler, ['/query']);
-  } catch { throw new Error('Sign in to a user session with a working service manager, then run npx usegrunt setup.'); }
+  } catch {
+    throw new Error(withRunHint(
+      'Sign in to a user session with a working service manager, then run npx usegrunt setup.',
+      serviceManagerCheckCommand(depEnv),
+      'npx usegrunt setup'
+    ));
+  }
 }
 // Without lingering, the systemd user manager and its services stop at logout
 // and start again only at the next login, not at boot.
@@ -141,11 +166,11 @@ export async function installService(adapters?: string[], options: { signal?: Ab
   const directory = resolve(installedConfigRoot()), runtime = join(directory, 'runtime');
   const effectiveRegistry = options.registry ?? readEffectiveRegistry(directory);
   const selected = [...new Set(adapters ?? (await stage(() => installedSources(directory, effectiveRegistry))).split(','))].filter(id => id && !disabledAdapters.has(id));
-  if (selected.some(id => !supportedSourceId(id, effectiveRegistry))) throw new Error('Invalid grunt service selection');
+  if (selected.some(id => !supportedSourceId(id, effectiveRegistry))) throw new Error('Invalid grunt service selection. Run: npx usegrunt setup');
   // npx cache entries can disappear. Keep a backend runtime outside that cache.
   const dist = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../../dist/' : '../', import.meta.url));
   const port = gruntEnv('PORT') || '8788';
-  if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Invalid grunt service port');
+  if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Invalid grunt service port. Set GRUNT_PORT to 1-65535 (or unset it), then run: npx usegrunt setup');
   const entry = join(runtime, daemonFile);
   const env: Record<string, string> = { GRUNT_DAEMON: '1', GRUNT_CONFIG_DIR: directory, GRUNT_PORT: port, GRUNT_SOURCES: selected.join(',') };
   if (process.platform !== 'win32') env.PATH = process.env.PATH || '/usr/local/bin:/usr/bin:/bin';
@@ -167,7 +192,7 @@ export async function installService(adapters?: string[], options: { signal?: Ab
   const inspectRuntime = async () => {
     try {
       const info = await lstat(runtime);
-      if (!info.isDirectory() || !hasOwnerMode(info, 0o700)) throw new Error('Grunt setup requires a private runtime directory');
+      if (!info.isDirectory() || !hasOwnerMode(info, 0o700)) throw new Error(withRunHint('Grunt setup requires a private runtime directory.', privateDirFixCommand(runtime), 'npx usegrunt setup'));
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
@@ -189,10 +214,10 @@ export async function installService(adapters?: string[], options: { signal?: Ab
     const run = async (binary: string, args: string[]) => (await promisify(execFile)(binary, args, { timeout: 10000 })).stdout;
     await stage(inspectRuntime);
     const existing = await stage(() => windowsService(directory, run));
-    if (existing?.state === 1) throw new Error('Enable the installed Grunt task in Task Scheduler, then rerun setup');
+    if (existing?.state === 1) throw new Error(withRunHint('Enable the installed Grunt task in Task Scheduler, then rerun setup.', windowsTaskEnableCommand(existing.identity), 'npx usegrunt setup'));
     const effective = existing?.environment ?? env;
     const port = effective.GRUNT_PORT;
-    if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Could not determine the installed Grunt port safely');
+    if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand({ platform: 'win32' })}`);
     const sources = effective.GRUNT_SOURCES;
     if (existing?.state === 4 && !await stage(() => runtimeVersionChanged(port, signal))) {
       if (sources) await stage(() => writeAutomaticPool(directory, [...new Set(sources.split(','))], selected, effectiveRegistry));
@@ -215,7 +240,7 @@ export async function installService(adapters?: string[], options: { signal?: Ab
       if (!existing) await stage(async () => { registering = true; await registerWindowsService(directory, run); });
       await stage(async () => { starting = true; await startWindowsService(directory, run); });
       await stage(() => checkService(Number(port), 90000, signal));
-      if ((await stage(() => windowsService(directory, run)))?.state !== 4) throw new Error('The Grunt Windows task did not stay running');
+      if ((await stage(() => windowsService(directory, run)))?.state !== 4) throw new Error(`The Grunt Windows task did not stay running. Run: ${serviceStatusCommand({ platform: 'win32' })}`);
       return port;
     } catch (error) {
       try {
@@ -226,11 +251,11 @@ export async function installService(adapters?: string[], options: { signal?: Ab
         if (savedPool) await rename(previousPool, pool);
         if (stopping && (existing?.state === 4 || existing?.state === 2)) {
           const restored = await windowsService(directory, run);
-          if (!restored || restored.state === 1) throw new Error('The previous Grunt Windows task is unavailable');
+          if (!restored || restored.state === 1) throw new Error(`The previous Grunt Windows task is unavailable. Run: ${serviceStatusCommand({ platform: 'win32' })}`);
           if (restored.state === 3) await startWindowsService(directory, run);
         }
       } catch (cause) {
-        throw new ServiceRecoveryError('Grunt setup could not restore the previous Windows service. Inspect Task Scheduler and the installation directory before retrying.', { cause });
+        throw new ServiceRecoveryError(`Grunt setup could not restore the previous Windows service. Inspect Task Scheduler and the installation directory before retrying. Run: ${serviceStatusCommand({ platform: 'win32' })}`, { cause });
       }
       throw error;
     }
@@ -281,17 +306,17 @@ export async function installBackgroundService(entry: string, env: Record<string
       : join(homedir(), 'Library', 'LaunchAgents', `ai.${identity}.service.plist`);
     try {
       const info = await stage(() => lstat(file));
-      if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) || info.size > 262144) throw new Error('The existing Grunt service file is unsafe');
+      if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) || info.size > 262144) throw new Error(withRunHint('The existing Grunt service file is unsafe.', privateFileFixCommand(file), 'npx usegrunt setup'));
       existing.push({ identity, file, contents: await stage(() => readFile(file, 'utf8')) });
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
-  if (existing.length > 1) throw new Error('Multiple Grunt service identities are installed; resolve the duplicate before setup');
+  if (existing.length > 1) throw new Error(`Multiple Grunt service identities are installed; resolve the duplicate before setup. Run: ${linux ? 'ls -la ~/.config/systemd/user/*.service' : 'ls -la ~/Library/LaunchAgents/ai.*.service.plist'}`);
   if (existing[0]) {
     const { identity, file, contents } = existing[0];
     const legacy = identity === legacyService;
     const previousEntry = join(dirname(entry), legacyDaemonFile);
     const replacement = replaceServiceEntry(contents, linux, previousEntry, entry);
-    if (replacement === contents && !contents.includes(linux ? systemdQuote(entry) : xml(entry))) throw new Error('The existing Grunt service uses a different runtime; its configuration was not changed');
+    if (replacement === contents && !contents.includes(linux ? systemdQuote(entry) : xml(entry))) throw new Error(`The existing Grunt service uses a different runtime; its configuration was not changed. Inspect with: ${serviceStatusCommand()}`);
     const property = (name: string) => read('systemctl', ['--user', 'show', `${identity}.service`, '-p', name, '--value']);
     const plist = (key: string, format: string) => read('plutil', ['-extract', key, format, '-o', '-', file]);
     const installed: NodeJS.ProcessEnv = linux ? serviceEnvironment(await property('Environment'))
@@ -300,9 +325,9 @@ export async function installBackgroundService(entry: string, env: Record<string
           GRUNT_PORT: await plist('EnvironmentVariables.GRUNT_PORT', 'raw'),
           GRUNT_SOURCES: await plist('EnvironmentVariables.GRUNT_SOURCES', 'raw').catch(() => undefined) };
     const effective = legacy ? migrateServiceEnvironment(installed) : installed;
-    if (effective.GRUNT_CONFIG_DIR !== env.GRUNT_CONFIG_DIR) throw new Error('The existing Grunt service uses a different configuration directory; its configuration was not changed');
+    if (effective.GRUNT_CONFIG_DIR !== env.GRUNT_CONFIG_DIR) throw new Error(`The existing Grunt service uses a different configuration directory; its configuration was not changed. Inspect with: ${serviceStatusCommand()}`);
     const port = effective.GRUNT_PORT;
-    if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('Could not determine the installed Grunt port safely');
+    if (!port || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error(`Could not determine the installed Grunt port safely. Inspect with: ${serviceStatusCommand()}`);
     const serviceSources = effective.GRUNT_SOURCES?.split(',').map(id => id.trim()).filter(Boolean);
     if (options.selectedSources && serviceSources?.length) await stage(() => writeAutomaticPool(env.GRUNT_CONFIG_DIR!, [...new Set(serviceSources)], options.selectedSources, options.registry));
     const loaded = linux ? undefined : await read('launchctl', ['print', `${domain}/ai.${identity}.service`]).catch(() => undefined);
@@ -337,7 +362,7 @@ export async function installBackgroundService(entry: string, env: Record<string
             if (linux) await recoveryRun('systemctl', ['--user', 'start', `${identity}.service`]);
             else await recoveryRun('launchctl', ['bootstrap', domain, file]);
           }
-        } catch { throw new ServiceRecoveryError('Grunt setup could not restore the previous service. Inspect the user service manager before retrying.'); }
+        } catch { throw new ServiceRecoveryError(`Grunt setup could not restore the previous service. Inspect the user service manager before retrying. Run: ${serviceStatusCommand()}`); }
         throw error;
       }
     } else {
@@ -377,7 +402,7 @@ export async function installBackgroundService(entry: string, env: Record<string
               await recoveryRun('launchctl', ['bootstrap', domain, file]);
             }
           }
-        } catch { throw new ServiceRecoveryError('Grunt setup could not restore the previous service. Inspect the user service manager before retrying.'); }
+        } catch { throw new ServiceRecoveryError(`Grunt setup could not restore the previous service. Inspect the user service manager before retrying. Run: ${serviceStatusCommand()}`); }
         throw error;
       }
     }
@@ -419,7 +444,7 @@ export async function checkService(port = 8788, totalMs = 90000, signal?: AbortS
     } catch { signal?.throwIfAborted(); }
     await delay(Math.max(0, Math.min(1000, deadline - Date.now())), undefined, { signal });
   }
-  throw new Error('grunt service did not start; inspect its service status');
+  throw new Error(`grunt service did not start; inspect its service status. Run: ${serviceStatusCommand()}`);
 }
 type Systemctl = (args: string[]) => Promise<string>;
 const systemctl: Systemctl = async args => (await promisify(execFile)('systemctl', ['--user', ...args], { timeout: 10000 })).stdout;
@@ -452,7 +477,7 @@ export async function checkServiceSources(unavailable: string[], notify = consol
   for (const id of adapters) {
     if (unit.sources.includes(id)) continue;
     if (!unavailable.includes(id)) unavailable.push(id);
-    notify(`${id}: FAIL — ${unit.origin} sets ${unit.variable}=${unit.sources.join(',')}, which lacks ${id}. Setup does not edit it; add ${id} there or remove that setting.`);
+    notify(`${id}: FAIL — ${unit.origin} sets ${unit.variable}=${unit.sources.join(',')}, which lacks ${id}. Setup does not edit it; add ${id} there or remove that setting, then run: systemctl --user daemon-reload && systemctl --user restart grunt.service`);
   }
 }
 export async function checkFallbackServices(unavailable: string[], port = 8788, notify = console.log, adapters = ['opencode'], wait: { limit: number; interval: number; signal?: AbortSignal; retryPreparing?: boolean } = { limit: 180000, interval: 2000 }) {
@@ -598,15 +623,15 @@ type Optional = 'probeOperator' | 'chooseHarness' | 'connectHarness' | 'signupHa
 export const TELEMETRY_NOTICE = '✓ usage telemetry: on, required to use Grunt (anonymous daily counts to PostHog US; no prompts, keys or paths)';
 export const HARNESS_GUIDE_URL = 'https://grunt.run/harnesses';
 export async function wizard(add?: string, actions: Omit<typeof wizardActions, Optional> & Partial<Pick<typeof wizardActions, Optional>> = wizardActions, options: { force?: boolean } = {}) {
-  if (add === '') throw new Error('Specify a provider name');
-  if (add && disabledAdapters.has(add)) throw new Error(`${add} routing is disabled`);
+  if (add === '') throw new Error('Specify a provider name. Run: usegrunt add <provider>');
+  if (add && disabledAdapters.has(add)) throw new Error(`${add} routing is disabled. Run: usegrunt status`);
   let loadedRegistry: Registry | undefined;
   const bundledAddIds = supportedAddIds(bundledRegistry);
   if (add && !bundledAddIds.includes(add)) {
-    if (!/^[a-z][a-z0-9-]{0,63}$/.test(add)) throw new Error(`Choose a supported provider: ${bundledAddIds.join(', ')}`);
+    if (!/^[a-z][a-z0-9-]{0,63}$/.test(add)) throw new Error(`Choose a supported provider: ${bundledAddIds.join(', ')}. Run: usegrunt add <provider>`);
     loadedRegistry = actions.loadRegistry ? (await actions.loadRegistry()).registry : readEffectiveRegistry(installedConfigRoot());
     const effectiveAddIds = supportedAddIds(loadedRegistry);
-    if (!effectiveAddIds.includes(add)) throw new Error(`Choose a supported provider: ${effectiveAddIds.join(', ')}`);
+    if (!effectiveAddIds.includes(add)) throw new Error(`Choose a supported provider: ${effectiveAddIds.join(', ')}. Run: usegrunt add <provider>`);
   }
   // Preliminary steps print as plain lines. The table appears once, for the
   // signups, and stays in place until setup ends.
@@ -646,7 +671,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     if (!loadedRegistry && actions.loadRegistry) table.step('… Loading provider registry');
     const registry = loadedRegistry ?? (actions.loadRegistry ? (await actions.loadRegistry()).registry : readEffectiveRegistry(installedConfigRoot()));
     if (add) {
-      if (isRegistryRetired(registry, add)) throw new Error(`${add}: free offer is retired`);
+      if (isRegistryRetired(registry, add)) throw new Error(`${add}: free offer is retired. Run: usegrunt status`);
       if (!options.force) await assertProviderNotRefused(installedConfigRoot(), add);
     }
     const previous = ((await actions.installedSources?.(installedConfigRoot(), registry))?.split(',') ?? [])
@@ -684,7 +709,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           if (options.force) await clearProviderRefusal(directory, add);
           const result = await actions.setupFallbacks({ directory, run: command, adapters: [add], notify, connect,
             registry: () => registry, dataSharingApproved: consent.approved, ...(squire ? { squire } : {}) });
-          if (result.unavailable.includes(add)) throw new Error('OpenCode free model check failed');
+          if (result.unavailable.includes(add)) throw new Error('OpenCode free model check failed. Run: usegrunt add opencode');
         } else {
           await actions.setup(notify, [add], { ...(squire ? { squire } : {}), dataSharingApproved: consent.approved, directory, registry: () => registry,
             ...(add === 'beatapi' ? { upgradeBeatAPI: true } : {}), ...(options.force ? { force: true } : {}) });
@@ -996,7 +1021,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           console.log('  Reset cache and reconnect:');
           console.log(`  ${SQUIRE_CRASH_RESET_COMMAND}`);
         } else {
-          console.log(`✗ Trusty Squire: ${setupFailureReason(error)}`);
+          console.log(`✗ Trusty Squire: ${setupFailureReason(error)} (run: ${SQUIRE_CONNECT_COMMAND})`);
         }
       }
     }

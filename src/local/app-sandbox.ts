@@ -14,6 +14,15 @@ import { hasOwnerMode, openPrivateFile, writePrivateFileAtomic } from './private
 import { shellQuote } from './process-utils.js';
 import { readEffectiveRegistry } from './registry.js';
 import { SourceError } from './source-contract.js';
+import {
+  bwrapInstallCommand,
+  missingBinaryMessage,
+  npmInstallCommand,
+  privateDirFixCommand,
+  tarInstallCommand,
+  uvInstallCommand,
+  withRunHint
+} from './dependency-hints.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -85,7 +94,7 @@ async function ensurePrivateDir(path: string): Promise<void> {
   await mkdir(path, { recursive: true, mode: 0o700 });
   const st = await lstat(path);
   if (!st.isDirectory() || st.isSymbolicLink() || !hasOwnerMode(st, 0, 0o077)) {
-    throw new SourceError('not_installed', `Unsafe private app directory: ${path}`);
+    throw new SourceError('not_installed', `Unsafe private app directory: ${path}. Run: ${privateDirFixCommand(path)}`);
   }
 }
 
@@ -120,7 +129,7 @@ export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<strin
       }
       const st = await lstat(current);
       if (!st.isDirectory() || st.isSymbolicLink() || !hasOwnerMode(st, 0, 0o077)) {
-        throw new SourceError('not_installed', `Unsafe private app directory: ${current}`);
+        throw new SourceError('not_installed', `Unsafe private app directory: ${current}. Run: ${privateDirFixCommand(current)}`);
       }
     }
     const target = join(current, segments.at(-1)!);
@@ -330,10 +339,10 @@ export async function requireSandboxBackend(): Promise<SandboxBackend> {
     throw new SourceError(
       'not_installed',
       process.platform === 'linux'
-        ? 'Sandboxed app providers require bubblewrap (bwrap). Install bwrap and retry.'
+        ? withRunHint('Sandboxed app providers require bubblewrap (bwrap). Install bwrap and retry.', bwrapInstallCommand(), 'npx usegrunt setup')
         : process.platform === 'darwin'
-          ? 'Sandboxed app providers require macOS sandbox-exec.'
-          : 'Sandboxed app providers are not supported on this platform yet.'
+          ? 'Sandboxed app providers require macOS sandbox-exec. Run: xcode-select --install'
+          : 'Sandboxed app providers are not supported on this platform yet. Use other free routes with: usegrunt status'
     );
   }
   return backend;
@@ -770,7 +779,7 @@ export async function runSandboxedCommand(
 
     child.stdout?.on('data', chunk => consume(chunk as Buffer, 'stdout'));
     child.stderr?.on('data', chunk => consume(chunk as Buffer, 'stderr'));
-    child.once('error', () => fail(new SourceError('not_installed', 'Sandboxed app command could not start')));
+    child.once('error', () => fail(new SourceError('not_installed', missingBinaryMessage(options.backend?.binary ?? (process.platform === 'darwin' ? 'sandbox-exec' : 'bwrap'), 'Sandboxed app command could not start'))));
     child.once('close', code => {
       clearTimeout(timer);
       options.signal.removeEventListener('abort', abort);
@@ -831,7 +840,15 @@ async function fetchPublicHttpsBytes(urlString: string, signal: AbortSignal, fet
 
 /** Validate tar.gz entries before extraction: reject traversal, absolute paths, links, special files, and oversized archives. */
 export async function validateTarGzArchive(archivePath: string, signal: AbortSignal): Promise<void> {
-  const { stdout } = await execFileAsync('tar', ['-tvzf', archivePath], { signal, maxBuffer: 8 * 1024 * 1024 });
+  let stdout: string;
+  try {
+    ({ stdout } = await execFileAsync('tar', ['-tvzf', archivePath], { signal, maxBuffer: 8 * 1024 * 1024 }));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new SourceError('not_installed', withRunHint('Extracting app archives requires tar.', tarInstallCommand(), 'npx usegrunt setup'));
+    }
+    throw error;
+  }
   const lines = stdout.split('\n').filter(Boolean);
   if (lines.length > MAX_ARCHIVE_ENTRIES) throw new SourceError('refused', 'Archive contains too many entries');
   let totalBytes = 0;
@@ -931,7 +948,7 @@ export async function installDeclarativeApp(
 
       let binaryRelPath: string;
       if (installer.type === 'npm') {
-        if (!effectiveNpmCli || !runtime.hostNpmCliPath) throw new SourceError('not_installed', `${id} requires npm alongside Node.js`);
+        if (!effectiveNpmCli || !runtime.hostNpmCliPath) throw new SourceError('not_installed', withRunHint(`${id} requires npm alongside Node.js.`, npmInstallCommand(), `usegrunt add ${id}`));
         // Put thin launchers for the exact mounted npm/npx ahead of system PATH so
         // lifecycle scripts (e.g. postinstall) invoke the same npm version as the installer.
         const npmLauncherDir = join(stagingRoot, 'npm-bin');
@@ -977,7 +994,7 @@ export async function installDeclarativeApp(
         }, {
           signal: options.signal, timeoutMs: 300000, maxOutputBytes: 4 * 1024 * 1024, backend
         });
-        if (res.code !== 0) throw new SourceError('not_installed', `${id} npm installation failed`);
+        if (res.code !== 0) throw new SourceError('not_installed', `${id} npm installation failed. Check npm connectivity, then run: usegrunt add ${id}`);
         binaryRelPath = join('node_modules', '.bin', installer.bin);
       } else if (installer.type === 'uv') {
         const spec: SandboxMountSpec = {
@@ -986,7 +1003,7 @@ export async function installDeclarativeApp(
           workDir: stagingWork,
           extraRuntimeMounts: installMounts
         };
-        if (!effectiveUvBin) throw new SourceError('not_installed', `${id} requires uv to be installed on PATH`);
+        if (!effectiveUvBin) throw new SourceError('not_installed', withRunHint(`${id} requires uv to be installed on PATH.`, uvInstallCommand(), `usegrunt add ${id}`));
         const pkgSpec = installer.version ? `${installer.package}==${installer.version}` : installer.package;
         const res = await runSandboxedCommand(effectiveUvBin, ['tool', 'install', '--no-config', '--force', pkgSpec], {
           ...spec,
@@ -999,7 +1016,7 @@ export async function installDeclarativeApp(
         }, {
           signal: options.signal, timeoutMs: 300000, maxOutputBytes: 4 * 1024 * 1024, backend
         });
-        if (res.code !== 0) throw new SourceError('not_installed', `${id} uv installation failed`);
+        if (res.code !== 0) throw new SourceError('not_installed', `${id} uv installation failed. Verify uv with uv --version, then run: usegrunt add ${id}`);
         binaryRelPath = join('bin', installer.bin);
       } else {
         const spec: SandboxMountSpec = {
@@ -1010,8 +1027,8 @@ export async function installDeclarativeApp(
         };
         const platform = currentPlatform();
         const url = platform ? installer.urls[platform] : undefined;
-        if (!url) throw new SourceError('not_installed', `${id} has no archive for platform ${platform ?? process.platform}`);
-        if (installer.format === 'zip') throw new SourceError('not_installed', `${id} zip archive format is not supported in Phase 1`);
+        if (!url) throw new SourceError('not_installed', `${id} has no archive for platform ${platform ?? process.platform}. Use another free route with: usegrunt status`);
+        if (installer.format === 'zip') throw new SourceError('not_installed', `${id} zip archive format is not supported in Phase 1. Use another free route with: usegrunt status`);
         const bytes = await fetchPublicHttpsBytes(url, options.signal, options.fetcher);
         const archivePath = join(stagingWork, 'release.tar.gz');
         await writeFile(archivePath, bytes, { mode: 0o600, flag: 'wx' });
@@ -1019,7 +1036,7 @@ export async function installDeclarativeApp(
         const res = await runSandboxedCommand('tar', ['--no-same-owner', '--no-same-permissions', '-xzf', join(visible.work, 'release.tar.gz'), '-C', visible.pkg], spec, {
           signal: options.signal, timeoutMs: 60000, maxOutputBytes: 1024 * 1024, backend
         });
-        if (res.code !== 0) throw new SourceError('not_installed', `${id} archive extraction failed`);
+        if (res.code !== 0) throw new SourceError('not_installed', `${id} archive extraction failed. Ensure tar is installed (${tarInstallCommand()}), then run: usegrunt add ${id}`);
         binaryRelPath = installer.bin;
       }
 
@@ -1091,7 +1108,7 @@ export async function appsCommand(args: string[], directory = configRoot()): Pro
       console.log(`Removed ${installed.length} sandboxed app(s): ${installed.map(a => a.id).join(', ')}`);
       return;
     }
-    if (!ID_PATTERN.test(target)) throw new Error(`Invalid app id: ${target}`);
+    if (!ID_PATTERN.test(target)) throw new Error(`Invalid app id: ${target}. Run: usegrunt apps list`);
     const adapter = adapterFor(target);
     const removed = await cleanAppSandbox(target, directory, adapter ? { adapter } : undefined);
     console.log(removed ? `Removed sandboxed app ${target}.` : `Sandboxed app ${target} is not installed.`);
