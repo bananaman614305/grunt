@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.42 — 2026-12-02
+
+- Enforce a native function-tool coding floor for automatic tool requests, tighten managed Pi to a 36K context with no client retries and earlier compaction, bound auto-resume nudges, and fix the millionseek catalog check (#352, `8481bbe`).
+
 ## 0.10.41 — 2026-12-02
 
 - The managed Pi extension also resumes a stopped turn after Grunt's 429 quota response (every adapter skipped or refused), not only 402 pool exhaustion, and ignores routes that refused the stopped turn's prompt size or tools when waiting for recovery (#350, `d87de22`).
