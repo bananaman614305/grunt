@@ -16,6 +16,7 @@ import { readEffectiveRegistry } from './registry.js';
 import { SourceError } from './source-contract.js';
 import {
   bwrapInstallCommand,
+  formatInstallGuidance,
   missingBinaryMessage,
   npmInstallCommand,
   privateDirFixCommand,
@@ -339,7 +340,12 @@ export async function requireSandboxBackend(): Promise<SandboxBackend> {
     throw new SourceError(
       'not_installed',
       process.platform === 'linux'
-        ? withRunHint('Sandboxed app providers require bubblewrap (bwrap). Install bwrap and retry.', bwrapInstallCommand(), 'npx usegrunt setup')
+        ? formatInstallGuidance(
+          'Sandboxed app providers require bubblewrap (bwrap). Install bwrap and retry.',
+          bwrapInstallCommand(),
+          { packageName: 'bubblewrap', verifyCommand: 'bwrap --version' },
+          'npx usegrunt setup'
+        )
         : process.platform === 'darwin'
           ? 'Sandboxed app providers require macOS sandbox-exec. Run: xcode-select --install'
           : 'Sandboxed app providers are not supported on this platform yet. Use other free routes with: usegrunt status'
@@ -845,7 +851,12 @@ export async function validateTarGzArchive(archivePath: string, signal: AbortSig
     ({ stdout } = await execFileAsync('tar', ['-tvzf', archivePath], { signal, maxBuffer: 8 * 1024 * 1024 }));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new SourceError('not_installed', withRunHint('Extracting app archives requires tar.', tarInstallCommand(), 'npx usegrunt setup'));
+      throw new SourceError('not_installed', formatInstallGuidance(
+        'Extracting app archives requires tar.',
+        tarInstallCommand(),
+        { packageName: 'tar', verifyCommand: 'tar --version' },
+        'npx usegrunt setup'
+      ));
     }
     throw error;
   }
@@ -1036,7 +1047,12 @@ export async function installDeclarativeApp(
         const res = await runSandboxedCommand('tar', ['--no-same-owner', '--no-same-permissions', '-xzf', join(visible.work, 'release.tar.gz'), '-C', visible.pkg], spec, {
           signal: options.signal, timeoutMs: 60000, maxOutputBytes: 1024 * 1024, backend
         });
-        if (res.code !== 0) throw new SourceError('not_installed', `${id} archive extraction failed. Ensure tar is installed (${tarInstallCommand()}), then run: usegrunt add ${id}`);
+        if (res.code !== 0) {
+          const tarCmd = tarInstallCommand();
+          throw new SourceError('not_installed', tarCmd
+            ? `${id} archive extraction failed. Ensure tar is installed (${tarCmd}), then run: usegrunt add ${id}`
+            : `${id} archive extraction failed. Ensure the tar package is installed (verify with: tar --version), then run: usegrunt add ${id}`);
+        }
         binaryRelPath = installer.bin;
       }
 

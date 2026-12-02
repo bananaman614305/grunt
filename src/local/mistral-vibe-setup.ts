@@ -9,7 +9,7 @@ import {
   MISTRAL_VIBE_VERSION, mistralVibeEnvironment, mistralVibePaths,
   readMistralVibeFreePlanReceipt, writeMistralVibeFreePlanReceipt
 } from './mistral-vibe.js';
-import { privateFileFixCommand, pythonInstallCommand, uvInstallCommand } from './dependency-hints.js';
+import { mistralVibeRuntimeMessage, privateFileFixCommand } from './dependency-hints.js';
 
 export interface MistralVibeSignup {
   signup(service: string, url: string, instructions: string): Promise<void>;
@@ -159,18 +159,12 @@ export async function installMistralVibe(directory: string, signal?: AbortSignal
       UV_CACHE_DIR: join(paths.home, 'cache'), UV_PYTHON_INSTALL_DIR: join(paths.home, 'python')
     }, signal, paths.work);
   } else {
-    const missingRuntimeMessage = () => [
-      'Mistral Vibe needs uv or Python 3.12+. Install either, then rerun usegrunt setup.',
-      `Run: ${uvInstallCommand()}`,
-      `Or install Python 3.12+: ${pythonInstallCommand()}`,
-      'Then run: npx usegrunt setup'
-    ].join('\n');
     let python: string;
     try { python = await executable('python3'); }
-    catch { throw new Error(missingRuntimeMessage()); }
+    catch { throw new Error(mistralVibeRuntimeMessage()); }
     const version = await command(python, ['-I', '-c', 'import sys; print("%d.%d" % sys.version_info[:2])'], env, signal, paths.work);
     const [major, minor] = version.trim().split('.').map(Number);
-    if (major !== 3 || !minor || minor < 12) throw new Error(missingRuntimeMessage());
+    if (major !== 3 || !minor || minor < 12) throw new Error(mistralVibeRuntimeMessage());
     const environment = dirname(dirname(paths.python));
     await command(python, ['-I', '-m', 'venv', environment], env, signal, paths.work);
     await command(paths.python, ['-I', '-m', 'pip', '--isolated', '--disable-pip-version-check', 'install', `mistral-vibe==${MISTRAL_VIBE_VERSION}`], env, signal, paths.work);

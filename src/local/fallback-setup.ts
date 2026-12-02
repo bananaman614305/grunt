@@ -13,7 +13,7 @@ import { DATA_SHARING_POLICIES, readDataSharingConsent, registryDataSharingPolic
 import type { Source } from './source-contract.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { setupFailureReason } from './setup-failure.js';
-import { SQUIRE_CONNECT_COMMAND, pythonInstallCommand, uvAndGitInstallCommand, uvInstallCommand } from './dependency-hints.js';
+import { SQUIRE_CONNECT_COMMAND, gitInstallCommand, python312InstallCommand, uvInstallCommand } from './dependency-hints.js';
 
 export type Signup = Pick<BrowserSquire, 'signup' | 'credentials'>;
 interface FallbackProviderSpec {
@@ -80,7 +80,12 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
   'mistral-vibe': {
     connect: 'always', passApproved: true,
     success: 'Mistral Vibe: native free GLM 5.3 Flash access connected through Squire',
-    failure: () => `Mistral Vibe native free setup incomplete. Install uv (${uvInstallCommand()}) or Python 3.12+ (${pythonInstallCommand()}) if missing, then rerun usegrunt setup; other routes remain available.`
+    failure: () => {
+      const py312 = python312InstallCommand();
+      return py312
+        ? `Mistral Vibe native free setup incomplete. Install uv (${uvInstallCommand()}) or Python 3.12+ (${py312}) if missing, then rerun usegrunt setup; other routes remain available.`
+        : `Mistral Vibe native free setup incomplete. Install uv (${uvInstallCommand()}) if missing, then rerun usegrunt setup; other routes remain available.`;
+    }
   },
   livekit: {
     connect: 'always',
@@ -104,7 +109,13 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
   },
   nous: {
     connect: 'pass', passBackground: true, passApproved: true, preferDirectFailureReason: true,
-    failure: () => `Nous setup needs Hermes device approval or an official Hermes installation. If uv or Git is missing, run: ${uvAndGitInstallCommand()}, then run usegrunt add nous; other free routes continue.`
+    failure: () => {
+      const gitCmd = gitInstallCommand();
+      const installHint = gitCmd
+        ? `If uv or Git is missing, run: ${gitCmd} && ${uvInstallCommand()}`
+        : `If uv is missing, run: ${uvInstallCommand()} (and install git with your system package manager)`;
+      return `Nous setup needs Hermes device approval or an official Hermes installation. ${installHint}, then run usegrunt add nous; other free routes continue.`;
+    }
   },
   nvidia: {
     connect: 'always', requireRuns: true,

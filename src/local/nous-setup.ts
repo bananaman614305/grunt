@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { gruntEnv } from '../brand.js';
 import { executable } from './multiplexer.js';
 import { checkNousProfile, nousHermesPaths } from './nous.js';
-import { privateDirFixCommand, uvAndGitInstallCommand, withRunHint } from './dependency-hints.js';
+import { privateDirFixCommand, uvAndGitInstallGuidance, withRunHint } from './dependency-hints.js';
 
 const hermesRevision = 'd2184961137dce23c92dc587040ce652be6dcb61';
 const exec = promisify(execFile);
@@ -59,10 +59,9 @@ async function ensureHermes(directory: string, signal: AbortSignal) {
       ...(gitResult.status === 'rejected' ? ['git' as const] : []),
       ...(uvResult.status === 'rejected' ? ['uv' as const] : [])
     ];
-    throw new Error(withRunHint(
+    throw new Error(uvAndGitInstallGuidance(
       'Install uv and Git, or install the official Hermes Agent, then rerun usegrunt setup.',
-      uvAndGitInstallCommand(missing),
-      'npx usegrunt setup'
+      missing
     ));
   }
   const git = gitResult.value;

@@ -74,7 +74,12 @@ export async function installPerch(directory: string, options: PerchInstallOptio
     await writeFile(archive, bytes, { mode: 0o600, flag: 'wx' });
     const env = Perch.perchEnvironment(directory);
     const extracted = await run('tar', ['-xzf', archive, '-C', temporary], { cwd: temporary, env, signal, timeoutMs: 30000, maxOutputBytes: 65536 });
-    if (extracted.code !== 0) throw new Error(`Perch official package extraction failed. Ensure tar is installed (${tarInstallCommand()}), then run: usegrunt add perch`);
+    if (extracted.code !== 0) {
+      const tarCmd = tarInstallCommand();
+      throw new Error(tarCmd
+        ? `Perch official package extraction failed. Ensure tar is installed (${tarCmd}), then run: usegrunt add perch`
+        : 'Perch official package extraction failed. Ensure the tar package is installed (verify with: tar --version), then run: usegrunt add perch');
+    }
     const packagePath = join(temporary, 'package');
     const metadata = await lstat(packagePath);
     if (!metadata.isDirectory() || metadata.isSymbolicLink() || metadata.uid !== process.getuid?.()) throw new Error(`Perch package directory is unsafe. Run: ${privateDirFixCommand(packagePath)} && usegrunt add perch`);

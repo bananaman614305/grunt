@@ -7,7 +7,7 @@ import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { LIVEKIT_CLI_VERSION, livekitPaths, livekitEnvironment, parseLiveKitProjects, readLiveKitFreeBuildReceipt, writeLiveKitFreeBuildReceipt } from './livekit.js';
-import { privateDirFixCommand, privateFileFixCommand, tarInstallCommand } from './dependency-hints.js';
+import { formatInstallGuidance, privateDirFixCommand, privateFileFixCommand, tarInstallCommand } from './dependency-hints.js';
 
 const exec = promisify(execFile);
 // Official v2.19.4 checksums.txt, pinned with the release rather than fetched as
@@ -38,7 +38,12 @@ async function command(binary: string, args: string[], cwd: string, signal?: Abo
   } catch (error) {
     signal?.throwIfAborted();
     if (binary === 'tar' && (error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error(`LiveKit installation requires tar. Run: ${tarInstallCommand()}`);
+      throw new Error(formatInstallGuidance(
+        'LiveKit installation requires tar.',
+        tarInstallCommand(),
+        { packageName: 'tar', verifyCommand: 'tar --version' },
+        'usegrunt add livekit'
+      ));
     }
     throw new Error('LiveKit native CLI command failed; rerun usegrunt setup');
   }
