@@ -95,13 +95,22 @@ describe('dependency-hints', () => {
       expect(nodeInstallCommand({ platform: 'win32', hasCommand: has('scoop') }))
         .toBe('scoop install nodejs-lts');
 
-      const expectedX64 = `$v=(Invoke-RestMethod https://nodejs.org/dist/index.json | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1).version; $f="node-$v-x64.msi"; Invoke-WebRequest "https://nodejs.org/dist/$v/$f" -OutFile "$env:TEMP\\$f"; Start-Process msiexec.exe -Wait -ArgumentList '/i',"$env:TEMP\\$f"`;
+      const expectedX64 = `$v=(Invoke-RestMethod https://nodejs.org/dist/index.json | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1).version; $f="node-$v-x64.msi"; Invoke-WebRequest "https://nodejs.org/dist/$v/$f" -OutFile "$env:TEMP\\$f"; Start-Process msiexec.exe -Wait -ArgumentList "/i \`"$env:TEMP\\$f\`""`;
       const fallbackX64 = nodeInstallCommand({ platform: 'win32', arch: 'x64', hasCommand: has() });
       expect(fallbackX64).toBe(expectedX64);
       expect(fallbackX64).not.toMatch(/^powershell\b/i);
       expect(fallbackX64).not.toContain('winget');
 
-      const expectedArm64 = `$v=(Invoke-RestMethod https://nodejs.org/dist/index.json | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1).version; $f="node-$v-arm64.msi"; Invoke-WebRequest "https://nodejs.org/dist/$v/$f" -OutFile "$env:TEMP\\$f"; Start-Process msiexec.exe -Wait -ArgumentList '/i',"$env:TEMP\\$f"`;
+      // Verify Start-Process -ArgumentList preserves literal double quotes when %TEMP% contains spaces.
+      const argListMatch = /-ArgumentList "((?:`"|[^"])*)"$/.exec(fallbackX64);
+      expect(argListMatch).not.toBeNull();
+      const expandedArgList = argListMatch![1]!
+        .replaceAll('`"', '"')
+        .replaceAll('$env:TEMP', 'C:\\Users\\Jane Doe\\AppData\\Local\\Temp')
+        .replaceAll('$f', 'node-v22.23.5-x64.msi');
+      expect(expandedArgList).toBe('/i "C:\\Users\\Jane Doe\\AppData\\Local\\Temp\\node-v22.23.5-x64.msi"');
+
+      const expectedArm64 = `$v=(Invoke-RestMethod https://nodejs.org/dist/index.json | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1).version; $f="node-$v-arm64.msi"; Invoke-WebRequest "https://nodejs.org/dist/$v/$f" -OutFile "$env:TEMP\\$f"; Start-Process msiexec.exe -Wait -ArgumentList "/i \`"$env:TEMP\\$f\`""`;
       expect(nodeInstallCommand({ platform: 'win32', arch: 'arm64', hasCommand: has() })).toBe(expectedArm64);
     });
   });
@@ -177,7 +186,9 @@ describe('dependency-hints', () => {
 
     expect(tmuxInstallCommand({ platform: 'linux', hasCommand: has('apt-get') })).toBe('sudo apt-get update && sudo apt-get install -y tmux');
     expect(tmuxInstallCommand({ platform: 'darwin', hasCommand: has('brew') })).toBe('brew install tmux');
-    expect(tmuxInstallCommand({ platform: 'darwin', hasCommand: has() })).toContain('Homebrew/install/HEAD/install.sh');
+    const macNoBrewTmux = tmuxInstallCommand({ platform: 'darwin', hasCommand: has() });
+    expect(macNoBrewTmux).toBe('/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" && eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null || /usr/local/bin/brew shellenv)" && brew install tmux');
+    expect(macNoBrewTmux).toContain('eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null || /usr/local/bin/brew shellenv)" && brew install tmux');
 
     expect(scriptUtilInstallCommand({ platform: 'linux', hasCommand: has('apt-get') })).toBe('sudo apt-get update && sudo apt-get install -y bsdutils');
     expect(scriptUtilInstallCommand({ platform: 'linux', hasCommand: has('dnf') })).toBe('sudo dnf install -y util-linux');

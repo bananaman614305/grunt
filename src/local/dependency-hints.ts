@@ -137,7 +137,7 @@ export function withRunHint(message: string, command: string, followUp?: string)
  */
 function windowsNodeOfficialInstallerCommand(arch: string): string {
   const msiArch = arch === 'arm64' ? 'arm64' : 'x64';
-  return `$v=(Invoke-RestMethod https://nodejs.org/dist/index.json | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1).version; $f="node-$v-${msiArch}.msi"; Invoke-WebRequest "https://nodejs.org/dist/$v/$f" -OutFile "$env:TEMP\\$f"; Start-Process msiexec.exe -Wait -ArgumentList '/i',"$env:TEMP\\$f"`;
+  return `$v=(Invoke-RestMethod https://nodejs.org/dist/index.json | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1).version; $f="node-$v-${msiArch}.msi"; Invoke-WebRequest "https://nodejs.org/dist/$v/$f" -OutFile "$env:TEMP\\$f"; Start-Process msiexec.exe -Wait -ArgumentList "/i \`"$env:TEMP\\$f\`""`;
 }
 
 export function nodeInstallCommand(depEnv?: DependencyEnv): string {
@@ -282,7 +282,7 @@ export function tmuxInstallCommand(depEnv?: DependencyEnv): string {
   if (platform === 'win32') return 'wsl --install';
   if (platform === 'darwin') {
     if (hasCommand('brew')) return 'brew install tmux';
-    return '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" && brew install tmux';
+    return '/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)" && eval "$(/opt/homebrew/bin/brew shellenv 2>/dev/null || /usr/local/bin/brew shellenv)" && brew install tmux';
   }
   return linuxPackageInstallCommand(
     { debian: 'tmux', rpm: 'tmux', arch: 'tmux', alpine: 'tmux', suse: 'tmux', nix: 'tmux', generic: 'tmux' },
