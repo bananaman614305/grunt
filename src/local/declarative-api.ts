@@ -875,6 +875,9 @@ export class DeclarativeApi implements Source {
         if (config.catalog && !matchesMetadata(config.catalog, row, headers, this.now)) return false;
         if (quota?.from === 'modelsHeaders') {
           const { quota_multiplier: _multiplier, ...priceFields } = row;
+          if (typeof row.price_label === 'string' && /^\d+(?:\.\d+)?x\s+price$/i.test(row.price_label.trim())) {
+            delete priceFields.price_label;
+          }
           return !hasNonZeroMonetaryField(priceFields);
         }
         return (config.zeroPriceCheck === 'none' && id === adapter.model && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row))
