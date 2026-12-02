@@ -428,6 +428,19 @@ function resolveGruntBaseUrl(ctx) {
   }
 }
 
+function isGruntRouteUnavailable(message) {
+  const prefix = /^(402|429)[: ]/.exec(message ?? '');
+  if (!prefix) return false;
+  try {
+    const body = JSON.parse(message.slice(prefix[0].length));
+    const error = body?.error ?? body;
+    return prefix[1] === '402' ? error?.type === 'pool_exhausted'
+      : error?.type === 'server_error' && error.code === 'quota';
+  } catch {
+    return false;
+  }
+}
+
 async function waitForGruntRoute(baseUrl, signal) {
   while (!signal.aborted) {
     let sources = [];
@@ -473,7 +486,7 @@ export default function gruntSessionExtension(pi) {
   pi.on('agent_end', async (event, ctx) => {
     const last = event.messages.at(-1);
     if (last?.role !== 'assistant' || last.provider !== 'grunt' || last.stopReason !== 'error'
-      || !/^402(?:[: ]).*"type"\\s*:\\s*"pool_exhausted"/s.test(last.errorMessage ?? '')) return;
+      || !isGruntRouteUnavailable(last.errorMessage)) return;
     const baseUrl = resolveGruntBaseUrl(ctx);
     const signal = ctx.signal;
     if (!baseUrl || !signal || typeof pi.sendUserMessage !== 'function') return;
