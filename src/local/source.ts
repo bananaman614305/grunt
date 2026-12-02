@@ -43,7 +43,7 @@ import {
   unsupportedToolTypes,
   withObservedEnding
 } from './source-contract.js';
-import type { Completion, ModelRequest, Source, Tool, ToolCall } from './source-contract.js';
+import type { Completion, ModelRequest, RouteSkip, Source, Tool, ToolCall } from './source-contract.js';
 import { withStreamTextObserver } from './attempt-context.js';
 import type { StreamTextObserver } from './attempt-context.js';
 
@@ -469,7 +469,7 @@ export class Sources {
     const actor = parent?.actor ? { actor: parent.actor } : {};
     const context: DiagnosticContext = { ...actor, requestId: parent?.requestId ?? randomUUID(), kind: this.verifying.has(request.model) ? 'setup' : parent?.kind ?? 'user', ...(this.diagnostics ? { sink: this.diagnostics } : {}) };
     const run = () => activeRequestScope.run(Symbol('request'), () => withDiagnosticContext(context, async () => {
-      const skipped = new Map<string, string>();
+      const skipped = new Map<string, RouteSkip>();
       const started = Date.now(), startedMono = performance.now(), base = { version: 1 as const, requestId: context.requestId, kind: context.kind };
       if (!parent?.requestRecorded) {
         this.diagnostics?.record({ ...base, id: randomUUID(), at: started, type: 'request.start' });
@@ -495,18 +495,22 @@ export class Sources {
           this.recover?.({ exhausted: automatic });
         }
         if (error instanceof SourceError && !(error instanceof RequestError) && skipped.size
-          && !error.message.includes(NO_TOOL_SOURCE)
           && ['quota', 'not_installed', 'logged_out', 'refused'].includes(error.code)) {
-          const details = [...skipped].map(([id, reason]) => `${id} (${reason})`).join(', ');
-          const reported = error instanceof PoolExhaustedError
-            ? new PoolExhaustedError(`${error.message} Routes skipped: ${details}.`, {
+          const poolExhausted = error instanceof PoolExhaustedError;
+          const details = error.message.includes(NO_TOOL_SOURCE) ? '' : [...skipped].map(([id, skip]) => `${id} (${skip.detail})`).join(', ');
+          const requestRefusedRoutes = [...skipped].filter(([, skip]) => skip.refusedRequest).map(([id]) => id);
+          if (!details && !(poolExhausted && requestRefusedRoutes.length)) throw error;
+          const message = details ? `${error.message}${poolExhausted ? '' : '.'} Routes skipped: ${details}.` : error.message;
+          const reported = poolExhausted
+            ? new PoolExhaustedError(message, {
               terminal: error.terminal,
+              requestRefusedRoutes,
               ...(error.retryAfter === undefined ? {} : { retryAfter: error.retryAfter }),
               code: error.code,
               ...(error.output === undefined ? {} : { output: error.output }),
               ...(error.diagnostics === undefined ? {} : { diagnostics: error.diagnostics })
             })
-            : new SourceError(error.code, `${error.message}. Routes skipped: ${details}.`, error.retryAfter, error.output, error.diagnostics);
+            : new SourceError(error.code, message, error.retryAfter, error.output, error.diagnostics);
           if (error.replay !== undefined) reported.replay = error.replay;
           if (error.failureCause !== undefined) reported.failureCause = error.failureCause;
           throw reported;
@@ -516,7 +520,7 @@ export class Sources {
     }));
     return onStreamText ? withStreamTextObserver(onStreamText, run) : run();
   }
-  private async route(request: ModelRequest, signal: AbortSignal, skipped: Map<string, string>): Promise<Completion> {
+  private async route(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>): Promise<Completion> {
     signal.throwIfAborted();
     // Automatic selection translates function tools only. Naming a source keeps
     // that source's own behavior (OpenCode and Codex run their own tools).
@@ -560,7 +564,7 @@ export class Sources {
     return this.chain(request, signal, skipped);
   }
   // The fixed chain: first success in source order, or the named source alone.
-  private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, string>, pool: Source[] = this.sources, routedFailure?: SourceError): Promise<Completion> {
+  private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>, pool: Source[] = this.sources, routedFailure?: SourceError): Promise<Completion> {
     await this.observation.refreshRoutingHistory();
     signal.throwIfAborted();
     const known = this.sources.some(s => s.id === request.model);
@@ -590,21 +594,21 @@ export class Sources {
         this.observeRoute(source.id, blocked, true);
         const code = blocked === 'retired' || blocked === 'cooldown' ? this.registeredRouter?.cooldown(source.id)?.code : undefined;
         const detail = this.observation.routeSkip(source.id, blocked, code);
-        if (detail) skipped.set(source.id, detail);
+        if (detail) skipped.set(source.id, { detail });
         continue;
       }
       const payload = imageUnsupported && textRequest ? textRequest : request;
       if (source.acceptsRequest && !source.acceptsRequest(payload)) {
         this.observeRoute(source.id, 'context_not_approved', true);
         if (!automatic) throw new SourceError('refused', `${source.id} requires approved request context`);
-        skipped.set(source.id, 'request context needs approval');
+        skipped.set(source.id, { detail: 'request context needs approval' });
         continue;
       }
       if (source.maxRequestBytes !== undefined && estimatedRequestBytes(payload) > source.maxRequestBytes
         || automatic && source.maxInputTokens !== undefined && estimatedMinInputTokens(payload) > source.maxInputTokens) {
         this.observeRoute(source.id, 'request_too_large', true);
         if (!automatic) throw new RequestError(`${source.id} request exceeds its context or size limit`);
-        skipped.set(source.id, 'prompt exceeds route context or size limit');
+        skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });
         continue;
       }
       this.observeRoute(source.id, !automatic ? 'explicit' : attempted || pool !== this.sources ? 'fallback' : undefined);
@@ -620,9 +624,10 @@ export class Sources {
           throw error;
         }
         const failure = error instanceof SourceError ? error : new SourceError('upstream', `Source ${source.id} failed`);
-        skipped.set(source.id, localRequestRefusal(failure)
-          ? (failure.diagnostics?.failureReason === 'request_size' ? 'prompt exceeds route context or size limit' : 'rejected the tool definitions or tool history')
-          : this.observation.routeFailure(source.id, failure.code) ?? 'request failed');
+        skipped.set(source.id, localRequestRefusal(failure) ? {
+          detail: failure.diagnostics?.failureReason === 'request_size' ? 'prompt exceeds route context or size limit' : 'rejected the tool definitions or tool history',
+          refusedRequest: true
+        } : { detail: this.observation.routeFailure(source.id, failure.code) ?? 'request failed' });
         await this.chainRouter?.recordFailure(source.id, failure, false, admittedAt);
         signal.throwIfAborted();
         console.error(`grunt source: ${source.id} failed (${failure.code}) for model ${this.safeModel(request.model)}`);

@@ -428,7 +428,22 @@ function resolveGruntBaseUrl(ctx) {
   }
 }
 
-async function waitForGruntRoute(baseUrl, signal) {
+function gruntRouteError(message) {
+  const prefix = /^(402|429)[: ]/.exec(message ?? '');
+  if (!prefix) return null;
+  try {
+    const body = JSON.parse(message.slice(prefix[0].length));
+    const error = body?.error ?? body;
+    const unavailable = prefix[1] === '402' ? error?.type === 'pool_exhausted'
+      : error?.type === 'server_error' && error.code === 'quota';
+    return unavailable ? error : null;
+  } catch {
+    return null;
+  }
+}
+
+async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes) {
+  const refused = new Set(Array.isArray(requestRefusedRoutes) ? requestRefusedRoutes : []);
   while (!signal.aborted) {
     let sources = [];
     try {
@@ -437,7 +452,7 @@ async function waitForGruntRoute(baseUrl, signal) {
       });
       if (response.ok) {
         const status = await response.json();
-        if (Array.isArray(status?.sources)) sources = status.sources;
+        if (Array.isArray(status?.sources)) sources = status.sources.filter(source => !refused.has(source?.id));
       } else await response.body?.cancel();
     } catch { /* The daemon may be restarting while the pool recovers. */ }
 
@@ -472,14 +487,15 @@ export default function gruntSessionExtension(pi) {
 
   pi.on('agent_end', async (event, ctx) => {
     const last = event.messages.at(-1);
-    if (last?.role !== 'assistant' || last.provider !== 'grunt' || last.stopReason !== 'error'
-      || !/^402(?:[: ]).*"type"\\s*:\\s*"pool_exhausted"/s.test(last.errorMessage ?? '')) return;
+    if (last?.role !== 'assistant' || last.provider !== 'grunt' || last.stopReason !== 'error') return;
+    const error = gruntRouteError(last.errorMessage);
+    if (!error) return;
     const baseUrl = resolveGruntBaseUrl(ctx);
     const signal = ctx.signal;
     if (!baseUrl || !signal || typeof pi.sendUserMessage !== 'function') return;
     // Keep the run active until the follow-up is queued. Pi drains it before settling,
     // including sessions whose caller would exit as soon as an exhausted run settles.
-    if (!await waitForGruntRoute(baseUrl, signal) || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl
+    if (!await waitForGruntRoute(baseUrl, signal, error.request_refused_routes) || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl
       || ctx.hasPendingMessages()) return;
     // Deliver the follow-up before the next request, including when Pi retries
     // the failed request automatically based on the provider's error text.
