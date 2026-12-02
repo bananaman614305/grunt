@@ -58,7 +58,8 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   ]);
   const experimental = bundledRegistry.adapters.filter(a => a.tier === 'experimental');
   expect(experimental.length).toBeGreaterThanOrEqual(established.length - 5);
-  for (const adapter of experimental) expect(adapter.weight).toBeCloseTo(0.2 / experimental.length, 12);
+  const publishedExperimental = publishedRegistry(bundledRegistry).adapters.filter(adapter => adapter.tier === 'experimental');
+  for (const adapter of publishedExperimental) expect(adapter.weight).toBeCloseTo(0.2 / publishedExperimental.length, 12);
   expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(0.8);
   expect(bundledRegistry.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(0.2);
   expect(() => validateRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(a => a.id === 'tokenharbor' ? { ...a, weight: 0.3 } : a) })).toThrow();
