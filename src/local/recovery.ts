@@ -5,9 +5,10 @@ import { setupFallbacks } from './fallback-setup.js';
 import { approveDataSharing, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
 import { setupFailureReason } from './setup-failure.js';
 import { toolCapable } from './source-contract.js';
+import { isLastResortAdapter } from '../registry.js';
 import type { ModelRequest, Source } from './source-contract.js';
 import type { SignupAgent } from './signup-mcp.js';
-import type { Registry } from '../registry.js';
+import type { Adapter, Registry } from '../registry.js';
 
 const exec = promisify(execFile);
 const RUN_TIMEOUT_MS = 10 * 60000;
@@ -16,10 +17,9 @@ export const MAX_OPEN_ROUTES = 10;
 // Below this many open routes, a route leaving the open set starts a pass at once.
 export const LOW_OPEN_ROUTES = 2;
 
-// A route counts toward the open coding-route target only when it supports
-// client-owned function tools and accepts ordinary (non-public) requests.
-export function codingCapableRoute(source: Source, cwd: string): boolean {
-  if (!toolCapable(source)) return false;
+// The open-route target is for ordinary coding routes with client-owned tools.
+export function countsTowardRecovery(source: Source, cwd: string, adapter: Adapter | undefined): boolean {
+  if (!adapter || isLastResortAdapter(adapter) || !toolCapable(source)) return false;
   if (!source.acceptsRequest) return true;
   const sample: ModelRequest = {
     model: 'grunt',
@@ -35,7 +35,7 @@ export interface RecoveryOptions {
   directory: string;
   // Routes worth opening that are not open now, best first.
   candidates: () => Promise<readonly string[]>;
-  // How many coding-capable routes are open (available and not retired).
+  // How many non-poor coding routes are open (available and not retired).
   open: () => Promise<number>;
   // Optional override for MAX_OPEN_ROUTES.
   maxOpenRoutes?: number;
