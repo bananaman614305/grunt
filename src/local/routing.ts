@@ -261,7 +261,8 @@ export class StickyRouter {
     transient = true,
     pendingWait?: number,
     counts: { limited: number; unconfigured: number; errored: number } = { limited: 0, unconfigured: 0, errored: 0 },
-    sizeRefused = 0
+    sizeRefused = 0,
+    requestRefusedRoutes: readonly string[] = []
   ) {
     const now = this.now();
     const next = Math.min(...retryTimes);
@@ -275,6 +276,7 @@ export class StickyRouter {
       : shortPending
         ? Math.min(seconds ?? pendingWait, pendingWait, TRANSIENT_RETRY_WINDOW_SECONDS)
         : undefined;
+    const refusedRoutesOption = requestRefusedRoutes.length ? { requestRefusedRoutes } : {};
     // Sources that refused the request's own shape never contacted a provider and are not rate limited. Say
     // so, and when nothing is merely waiting (cooling, limited, busy, pending, failed this call), answer as an
     // invalid request rather than a quota wait. Any transient source keeps the retryable error.
@@ -285,6 +287,7 @@ export class StickyRouter {
         ? new RequestError(`${detail}, and no other tool-capable adapter is available; this request cannot be served as sent`)
         : new PoolExhaustedError(`${detail}; the other tool-capable adapters are cooling down or limited; retry after the reset`, {
           terminal: !shortTransient,
+          ...refusedRoutesOption,
           ...(retryAfter === undefined ? {} : { retryAfter })
         });
     }
@@ -295,6 +298,7 @@ export class StickyRouter {
         ? new RequestError(`${detail}, and no other eligible adapter is available; shorten the prompt or continue in a new conversation`)
         : new PoolExhaustedError(`${detail}; the other eligible adapters are cooling down or limited; retry after the reset`, {
           terminal: !shortTransient,
+          ...refusedRoutesOption,
           ...(retryAfter === undefined ? {} : { retryAfter })
         });
     }
@@ -309,6 +313,7 @@ export class StickyRouter {
         : `Grunt pool globally exhausted: No eligible adapter can serve right now${summary}. Run usegrunt status or usegrunt setup.`;
       return new PoolExhaustedError(message, {
         terminal: true,
+        ...refusedRoutesOption,
         ...(seconds === undefined ? {} : { retryAfter: seconds })
       });
     }
@@ -316,6 +321,7 @@ export class StickyRouter {
       toolsRequired ? NO_TOOL_SOURCE : 'No eligible adapter is available; finish setup or retry after quota resets',
       {
         terminal: false,
+        ...refusedRoutesOption,
         ...(transientRetryAfter === undefined ? {} : { retryAfter: transientRetryAfter })
       }
     );
@@ -651,9 +657,10 @@ export class StickyRouter {
             && (!toolsRequired || toolCapable(source) && !bridgedTools(source) && this.adapterFit(source.id) !== 'poor')
             && this.imageListed(source.id));
           const toolRefusedCount = [...refused].filter(id => !sizeRefused.has(id)).length;
+          const requestRefusedRoutes = [...new Set([...refused, ...sizeRefused])];
           const failure = imageRefused ? new RequestError('This request needs an image, but no source on this route accepts image input; remove the image or continue in text')
             : imageRefusal && !transient ? new SourceError('refused', imageRefusal.message, undefined, undefined, imageRefusal.diagnostics)
-            : this.exhausted(toolsRequired, retryTimes, toolRefusedCount, transient, pendingWait, counts, sizeRefused.size);
+            : this.exhausted(toolsRequired, retryTimes, toolRefusedCount, transient, pendingWait, counts, sizeRefused.size, requestRefusedRoutes);
           // Keep the task reserved until its fallback has settled.
           if (!explicit && fallback) return await fallback(failure, signal);
           throw failure;

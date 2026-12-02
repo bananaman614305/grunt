@@ -6,7 +6,7 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { housekeeping, taskTurns, userText } from './harness.js';
-import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
+import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, effectiveReasoningEffort, endingOf, estimatedRequestBytes, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
 import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
 import type { Sources } from './source.js';
 import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, ReasoningEffort, Tool, ToolCall } from './source-contract.js';
@@ -625,7 +625,14 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         const type = invalid ? 'invalid_request_error' : exhausted ? 'pool_exhausted' : api === 'messages' ? 'api_error' : 'server_error';
         const code = exhausted ? 'globally_exhausted' : err.code;
         const requestRefusedRoutes = api === 'chat' && err instanceof PoolExhaustedError ? err.requestRefusedRoutes : [];
-        const error = { type, code, message: err.message, ...(requestRefusedRoutes.length ? { request_refused_routes: requestRefusedRoutes } : {}) };
+        const requestBytes = api === 'chat' && err instanceof PoolExhaustedError ? estimatedRequestBytes(request) : undefined;
+        const error = {
+          type,
+          code,
+          message: err.message,
+          ...(requestRefusedRoutes.length ? { request_refused_routes: requestRefusedRoutes } : {}),
+          ...(requestBytes !== undefined ? { request_bytes: requestBytes } : {})
+        };
         return { err, exhausted, body: { ...(api === 'messages' ? { type: 'error' } : {}), error } };
       };
       try {

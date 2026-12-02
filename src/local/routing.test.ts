@@ -1025,3 +1025,35 @@ it('forbids fit: poor and bridged routes on automatic tool calls (including unro
     await switchSources.close();
   }
 });
+
+it('carries preflight maxRequestBytes size-rejected route IDs on PoolExhaustedError when tool schemas exceed the byte cap', async () => {
+  const byteCapped: Source = { ...source('kilo'), supportsFunctionTools: true, maxInputTokens: 128000, maxRequestBytes: 1024 };
+  const cooling: Source = { ...source('zro'), supportsFunctionTools: true, maxInputTokens: 128000, maxRequestBytes: 1_048_576 };
+  vi.mocked(cooling.complete).mockRejectedValue(new SourceError('quota', 'zro quota exhausted', 60));
+  const router = new StickyRouter([byteCapped, cooling], {
+    registry: () => ({
+      ...bundledRegistry,
+      adapters: ['kilo', 'zro'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+    }),
+    random: () => 0
+  });
+  const bigTool = {
+    type: 'function' as const,
+    function: {
+      name: 'inspect_workspace_state',
+      description: 'Inspect project files. ' + 'schema detail '.repeat(85),
+      parameters: { type: 'object', properties: { path: { type: 'string', description: 'Relative workspace path' } }, required: ['path'] }
+    }
+  };
+  try {
+    const err = await router.complete(
+      { ...request, messages: [{ role: 'user', content: 'hi' }], tools: [bigTool] },
+      AbortSignal.timeout(1000)
+    ).catch(e => e);
+    expect(err).toBeInstanceOf(PoolExhaustedError);
+    expect((err as PoolExhaustedError).requestRefusedRoutes).toEqual(['kilo']);
+    expect(byteCapped.complete).not.toHaveBeenCalled();
+  } finally {
+    await router.close();
+  }
+});

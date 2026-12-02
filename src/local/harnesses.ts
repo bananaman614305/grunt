@@ -461,8 +461,25 @@ function gruntRouteError(message) {
   }
 }
 
-function estimatePromptBounds(messages) {
-  if (!Array.isArray(messages)) return { minTokens: 0, minBytes: 0 };
+function activeToolDefinitions(pi) {
+  if (typeof pi?.getAllTools !== 'function') return [];
+  const all = pi.getAllTools();
+  if (!Array.isArray(all) || !all.length) return [];
+  const activeNames = typeof pi.getActiveTools === 'function' ? pi.getActiveTools() : null;
+  const activeSet = Array.isArray(activeNames) ? new Set(activeNames) : null;
+  return all
+    .filter(tool => tool && typeof tool === 'object' && typeof tool.name === 'string' && (!activeSet || activeSet.has(tool.name)))
+    .map(tool => ({
+      type: 'function',
+      function: {
+        name: tool.name,
+        ...(typeof tool.description === 'string' ? { description: tool.description } : {}),
+        ...(tool.parameters !== undefined ? { parameters: tool.parameters } : {})
+      }
+    }));
+}
+
+function estimatePromptBounds(messages, tools = []) {
   let chars = 0;
   let bytes = 0;
   const addText = (value) => {
@@ -470,25 +487,32 @@ function estimatePromptBounds(messages) {
     chars += value.length;
     bytes += Buffer.byteLength(value, 'utf8');
   };
-  for (const message of messages) {
-    if (!message || typeof message !== 'object') continue;
-    if (typeof message.content === 'string') addText(message.content);
-    else if (Array.isArray(message.content)) {
-      for (const part of message.content) {
-        if (!part || typeof part !== 'object') continue;
-        addText(part.text);
-        if (typeof part.arguments === 'string') addText(part.arguments);
-        else if (part.arguments && typeof part.arguments === 'object') {
-          try { addText(JSON.stringify(part.arguments)); } catch { /* ignore non-serializable */ }
+  if (Array.isArray(messages)) {
+    for (const message of messages) {
+      if (!message || typeof message !== 'object') continue;
+      if (typeof message.content === 'string') addText(message.content);
+      else if (Array.isArray(message.content)) {
+        for (const part of message.content) {
+          if (!part || typeof part !== 'object') continue;
+          addText(part.text);
+          if (typeof part.arguments === 'string') addText(part.arguments);
+          else if (part.arguments && typeof part.arguments === 'object') {
+            try { addText(JSON.stringify(part.arguments)); } catch { /* ignore non-serializable */ }
+          }
+        }
+      }
+      if (Array.isArray(message.tool_calls)) {
+        for (const call of message.tool_calls) {
+          addText(call?.function?.name);
+          addText(call?.function?.arguments);
         }
       }
     }
-    if (Array.isArray(message.tool_calls)) {
-      for (const call of message.tool_calls) {
-        addText(call?.function?.name);
-        addText(call?.function?.arguments);
-      }
-    }
+  }
+  if (Array.isArray(tools) && tools.length) {
+    try {
+      bytes += Buffer.byteLength(JSON.stringify(tools), 'utf8');
+    } catch { /* ignore non-serializable tool schemas */ }
   }
   return { minTokens: Math.floor(chars / 6), minBytes: bytes };
 }
@@ -598,11 +622,13 @@ export default function gruntSessionExtension(pi) {
     const nextNudge = consecutiveResumeNudges + 1;
     const floorMs = RESUME_BACKOFF_BASE_MS * (3 ** (nextNudge - 1));
     const minResumeAt = Date.now() + floorMs;
-    const bounds = estimatePromptBounds(event.messages);
+    const bounds = estimatePromptBounds(event.messages, activeToolDefinitions(pi));
     const contextTokens = typeof ctx?.getContextUsage === 'function' ? ctx.getContextUsage()?.tokens : undefined;
     const minPromptTokens = typeof contextTokens === 'number' && Number.isFinite(contextTokens) && contextTokens > 0
       ? contextTokens : bounds.minTokens;
-    const minPromptBytes = bounds.minBytes;
+    const reportedBytes = typeof error.request_bytes === 'number' && Number.isFinite(error.request_bytes) && error.request_bytes > 0
+      ? error.request_bytes : 0;
+    const minPromptBytes = Math.max(bounds.minBytes, reportedBytes);
     // Keep the run active until the follow-up is queued, and require a fresh
     // eligible route observation after the backoff floor elapses before nudging.
     if (!await waitForGruntRoute(baseUrl, signal, error.request_refused_routes, minPromptTokens, minPromptBytes, minResumeAt)

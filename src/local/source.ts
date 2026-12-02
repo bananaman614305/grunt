@@ -514,11 +514,15 @@ export class Sources {
           const automatic = request.model === 'grunt' || !this.sources.some(source => source.id === request.model);
           this.recover?.({ exhausted: automatic });
         }
-        if (error instanceof SourceError && !(error instanceof RequestError) && skipped.size
+        if (error instanceof SourceError && !(error instanceof RequestError)
+          && (skipped.size || error instanceof PoolExhaustedError && error.requestRefusedRoutes.length)
           && ['quota', 'not_installed', 'logged_out', 'refused'].includes(error.code)) {
           const poolExhausted = error instanceof PoolExhaustedError;
-          const details = error.message.includes(NO_TOOL_SOURCE) ? '' : [...skipped].map(([id, skip]) => `${id} (${skip.detail})`).join(', ');
-          const requestRefusedRoutes = [...skipped].filter(([, skip]) => skip.refusedRequest).map(([id]) => id);
+          const details = error.message.includes(NO_TOOL_SOURCE) || !skipped.size ? '' : [...skipped].map(([id, skip]) => `${id} (${skip.detail})`).join(', ');
+          const requestRefusedRoutes = [...new Set([
+            ...(poolExhausted ? error.requestRefusedRoutes : []),
+            ...[...skipped].filter(([, skip]) => skip.refusedRequest).map(([id]) => id)
+          ])];
           if (!details && !(poolExhausted && requestRefusedRoutes.length)) throw error;
           const message = details ? `${error.message}${poolExhausted ? '' : '.'} Routes skipped: ${details}.` : error.message;
           const reported = poolExhausted
@@ -673,6 +677,8 @@ export class Sources {
     }
     const finalError = quota ?? last;
     if (finalError instanceof PoolExhaustedError || finalError instanceof RequestError || finalError.replay === 'unsafe') throw finalError;
+    const routedRefused = routedFailure instanceof PoolExhaustedError ? routedFailure.requestRefusedRoutes : [];
+    const refusedRoutesOption = routedRefused.length ? { requestRefusedRoutes: routedRefused } : {};
     if (finalError.code === 'quota') {
       const short = finalError.retryAfter !== undefined && Number.isFinite(finalError.retryAfter) && finalError.retryAfter <= TRANSIENT_RETRY_WINDOW_SECONDS;
       const reset = finalError.retryAfter !== undefined && Number.isFinite(finalError.retryAfter) ? ` (earliest reset in ${formatResetCountdown(finalError.retryAfter)})` : '';
@@ -681,6 +687,7 @@ export class Sources {
         : `Grunt pool globally exhausted: ${finalError.message}${reset}. Run usegrunt status or usegrunt setup.`;
       throw new PoolExhaustedError(message, {
         terminal: !short,
+        ...refusedRoutesOption,
         ...(finalError.retryAfter === undefined ? {} : { retryAfter: finalError.retryAfter }),
         code: 'quota',
         ...(finalError.output === undefined ? {} : { output: finalError.output }),
@@ -693,6 +700,7 @@ export class Sources {
       const message = finalError.message === NO_TOOL_SOURCE ? summary : `${summary} Run usegrunt status or usegrunt setup.`;
       throw new PoolExhaustedError(message, {
         terminal: true,
+        ...refusedRoutesOption,
         code: finalError.code,
         ...(finalError.diagnostics === undefined ? {} : { diagnostics: finalError.diagnostics })
       });

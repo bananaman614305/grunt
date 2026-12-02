@@ -286,6 +286,179 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, maxRequestBytes, too
   expect(sendUserMessage).toHaveBeenCalledTimes(8);
 });
 
+it('Pi resume filter rejects a byte-capped route when tool schemas push the wire request over maxRequestBytes', async () => {
+  vi.useFakeTimers({ now: 2_000_000 });
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tool-schema-bytes-'));
+  const bigSchemaTool = {
+    name: 'inspect_workspace_state',
+    description: 'Inspect project files. ' + 'schema detail '.repeat(82),
+    parameters: {
+      type: 'object',
+      properties: { path: { type: 'string', description: 'Relative workspace path to inspect.' } },
+      required: ['path']
+    }
+  };
+  const wireTool = {
+    type: 'function' as const,
+    function: {
+      name: bigSchemaTool.name,
+      description: bigSchemaTool.description,
+      parameters: bigSchemaTool.parameters
+    }
+  };
+  const requestPayload = {
+    model: 'grunt',
+    messages: [{ role: 'user' as const, content: 'hi' }],
+    tools: [wireTool]
+  };
+  const exactBytes = Buffer.byteLength(JSON.stringify({ messages: requestPayload.messages, tools: requestPayload.tools }), 'utf8');
+  expect(exactBytes).toBeGreaterThan(1024);
+  expect(exactBytes).toBeLessThan(2048);
+
+  // 1) Verify Grunt's chat error carries both request_refused_routes (for the preflight-rejected route)
+  // and request_bytes (including tool schemas) when a larger native route is in cooldown.
+  const byteCapped: Source = {
+    id: 'kilo',
+    supportsFunctionTools: true,
+    maxInputTokens: 128000,
+    maxRequestBytes: 1024,
+    available: async () => true,
+    complete: vi.fn(async () => ({ text: 'undersized' }))
+  };
+  let zroFailed = false;
+  const cooling: Source = {
+    id: 'zro',
+    supportsFunctionTools: true,
+    maxInputTokens: 128000,
+    maxRequestBytes: 1_048_576,
+    available: async () => !zroFailed,
+    complete: vi.fn(async () => {
+      zroFailed = true;
+      throw new SourceError('quota', 'zro quota limited', 60);
+    })
+  };
+  const registry = {
+    ...bundledRegistry,
+    adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id))
+  };
+  const pool = new Sources([byteCapped, cooling], { registry: () => registry, random: () => 0 });
+  const app = createLocalApp(pool, { cwd: dir, port: 19878 });
+  let errorBody: { error: { type: string; code: string; message: string; request_refused_routes?: string[]; request_bytes?: number } };
+  let httpStatus: number;
+  try {
+    await pool.available(byteCapped);
+    await pool.available(cooling);
+    const response = await app.request('http://127.0.0.1:19878/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Host: '127.0.0.1:19878' },
+      body: JSON.stringify(requestPayload)
+    });
+    httpStatus = response.status;
+    expect([402, 429]).toContain(httpStatus);
+    errorBody = await response.json() as typeof errorBody;
+    expect(errorBody.error.request_refused_routes).toEqual(['kilo']);
+    expect(errorBody.error.request_bytes).toBe(exactBytes);
+    expect(byteCapped.complete).not.toHaveBeenCalled();
+  } finally {
+    await pool.close();
+  }
+
+  const extPath = join(dir, 'grunt-session.mjs');
+  await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(`${pathToFileURL(extPath).href}?s=${Math.random()}`) as { default: (pi: Record<string, unknown>) => void };
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  const sendUserMessage = vi.fn();
+  mod.default({
+    sendUserMessage,
+    getAllTools: () => [bigSchemaTool],
+    getActiveTools: () => [bigSchemaTool.name],
+    on: (event: string, handler: (...args: unknown[]) => unknown) => handlers.set(event, handler)
+  });
+
+  const end = handlers.get('agent_end')! as (event: unknown, ctx: unknown) => Promise<void>;
+  const sessionStart = handlers.get('session_start')! as (event: unknown, ctx: unknown) => void;
+  const ctx = {
+    model: { provider: 'grunt', baseUrl: 'http://127.0.0.1:19878/v1' },
+    signal: new AbortController().signal,
+    hasPendingMessages: () => false,
+    getContextUsage: () => ({ tokens: 400 })
+  };
+
+  // 2) With the exact Grunt error payload, Pi skips both the router-refused route ('kilo')
+  // and any other byte-capped route ('byte-capped-2') until 'zro' recovers.
+  let poll = 0;
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    poll += 1;
+    if (poll === 1) {
+      return Response.json({
+        sources: [
+          { id: 'kilo', routable: true, toolRoutable: true, maxInputTokens: 128000, maxRequestBytes: 1024 },
+          { id: 'byte-capped-2', routable: true, toolRoutable: true, maxInputTokens: 128000, maxRequestBytes: 1024 },
+          { id: 'zro', routable: false, toolRoutable: false, retryAt: Date.now() + 8000, maxInputTokens: 128000, maxRequestBytes: 1_048_576 }
+        ]
+      });
+    }
+    return Response.json({
+      sources: [
+        { id: 'kilo', routable: true, toolRoutable: true, maxInputTokens: 128000, maxRequestBytes: 1024 },
+        { id: 'zro', routable: true, toolRoutable: true, maxInputTokens: 128000, maxRequestBytes: 1_048_576 }
+      ]
+    });
+  }));
+
+  const exactErrorMsg = {
+    role: 'assistant',
+    provider: 'grunt',
+    stopReason: 'error',
+    errorMessage: `${httpStatus}: ${JSON.stringify(errorBody.error)}`
+  };
+  const resumeFromRouterError = end({ messages: [{ role: 'user', content: 'hi' }, exactErrorMsg] }, ctx);
+  await vi.advanceTimersByTimeAsync(7999);
+  expect(poll).toBe(1);
+  expect(sendUserMessage).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await resumeFromRouterError;
+  expect(poll).toBe(2);
+  expect(sendUserMessage).toHaveBeenCalledTimes(1);
+
+  // 3) Even without request_refused_routes or request_bytes in the error payload, active tool schemas
+  // from pi.getAllTools() still push the Pi byte estimate past 1,024 bytes and skip the capped route.
+  sessionStart({}, ctx);
+  let schemaOnlyPoll = 0;
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    schemaOnlyPoll += 1;
+    if (schemaOnlyPoll === 1) {
+      return Response.json({
+        sources: [
+          { id: 'byte-capped', routable: true, toolRoutable: true, maxInputTokens: 128000, maxRequestBytes: 1024 },
+          { id: 'zro', routable: false, toolRoutable: false, retryAt: Date.now() + 8000, maxInputTokens: 128000, maxRequestBytes: 1_048_576 }
+        ]
+      });
+    }
+    return Response.json({
+      sources: [
+        { id: 'byte-capped', routable: true, toolRoutable: true, maxInputTokens: 128000, maxRequestBytes: 1024 },
+        { id: 'zro', routable: true, toolRoutable: true, maxInputTokens: 128000, maxRequestBytes: 1_048_576 }
+      ]
+    });
+  }));
+
+  const bareErrorMsg = {
+    role: 'assistant',
+    provider: 'grunt',
+    stopReason: 'error',
+    errorMessage: '402: {"type":"pool_exhausted","code":"globally_exhausted"}'
+  };
+  const resumeFromToolSchema = end({ messages: [{ role: 'user', content: 'hi' }, bareErrorMsg] }, ctx);
+  await vi.advanceTimersByTimeAsync(7999);
+  expect(schemaOnlyPoll).toBe(1);
+  expect(sendUserMessage).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1);
+  await resumeFromToolSchema;
+  expect(schemaOnlyPoll).toBe(2);
+  expect(sendUserMessage).toHaveBeenCalledTimes(2);
+});
+
 it.each([
   { status: 402, terminal: true, sizeLimited: false },
   { status: 429, terminal: false, sizeLimited: false },
