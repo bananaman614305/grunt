@@ -1,0 +1,259 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
+import { watch } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { SourceError, messageText, requestRefusal } from './source-contract.js';
+import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
+import { canonicalJson, compileToolSchemas } from './tool-schema.js';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+const mismatch = () => requestRefusal('Tool results do not match the paused CLI turn');
+interface CopilotMcpConfig {
+  mcpServers: { grunt: { type: 'http'; url: string; headers: { Authorization: string }; tools: string[] } };
+}
+
+type Launch = (config: CopilotMcpConfig, signal: AbortSignal) => Promise<Completion>;
+
+// Keep the bearer in a private per-request file. Removing the app from another
+// process unlinks this file and cancels the same sandbox process group.
+export async function withCopilotMcpConfig<T>(directory: string, visible: string, config: CopilotMcpConfig, signal: AbortSignal,
+  run: (args: string[], signal: AbortSignal) => Promise<T>) {
+  const removed = new AbortController();
+  const cancel = () => removed.abort(new SourceError('cancelled', 'MCP configuration removed'));
+  const file = join(directory, 'mcp.json');
+  await writeFile(file, JSON.stringify(config), { mode: 0o600, flag: 'wx' });
+  const watcher = watch(file, cancel);
+  watcher.once('error', cancel);
+  try {
+    const tools = config.mcpServers.grunt.tools.map(name => 'grunt-' + name);
+    return await run(['--additional-mcp-config=@' + join(visible, 'mcp.json'), '--allow-tool=grunt', '--available-tools', ...tools], AbortSignal.any([signal, removed.signal]));
+  } finally { watcher.close(); }
+}
+
+function callerMessages(request: ModelRequest) {
+  const last = request.messages.at(-1);
+  if (request.handoffPrompt !== undefined && last?.role === 'user' && last.content === request.handoffPrompt) {
+    return request.messages.slice(0, -1);
+  }
+  return request.messages;
+}
+
+function comparableCall(call: ToolCall) {
+  const args = call.function?.arguments;
+  let normalized = args;
+  try { normalized = canonicalJson(JSON.parse(args)); } catch { /* Keep malformed historical arguments verbatim. */ }
+  return [call.id, call.type, call.function?.name, normalized];
+}
+
+function mcpInputSchema(schema: Record<string, unknown>) {
+  const input = { ...schema, type: 'object' as const };
+  if (!schema.properties) return input;
+  // The SDK requires each top-level property schema to be an object.
+  const properties = Object.fromEntries(Object.entries(schema.properties).map(([name, property]) => {
+    if (property === true) return [name, {}];
+    if (property === false) return [name, { not: {} }];
+    return [name, property];
+  }));
+  return { ...input, properties };
+}
+
+const historyKey = (messages: ModelRequest['messages']) => createHash('sha256')
+  .update(canonicalJson(messages.map(m => [m.role, m.content, m.tool_call_id, m.tool_calls?.map(comparableCall)]))).digest('hex');
+const conversationKey = (r: ModelRequest) => JSON.stringify([r.cwd, r.sessionId, r.model]);
+
+class Session {
+  readonly lifetime = new AbortController();
+  readonly key: string;
+  readonly scope: string;
+  history: string;
+  private readonly pending = new Map<string, ReturnType<typeof deferred<string>>>();
+  private queued: ToolCall[] = [];
+  issued: ToolCall[] = [];
+  private turn = deferred<Completion>();
+  private readonly terminal = deferred<Completion>();
+  private batch: NodeJS.Timeout | undefined;
+  private idle?: NodeJS.Timeout;
+  private listener?: ReturnType<typeof createServer>;
+  private readonly validators;
+  private readonly names = new Map<string, string>();
+  private readonly tools;
+
+  constructor(request: ModelRequest, private timeout: number) {
+    this.key = conversationKey(request);
+    this.scope = canonicalJson(request.tools);
+    this.history = historyKey(callerMessages(request));
+    const normalized = request.tools.map(tool => {
+      const fn = tool.function as { name: string; description?: string; parameters?: Record<string, unknown> };
+      const schema = fn?.parameters === undefined ? {} : fn.parameters;
+      if (tool.type !== 'function' || !fn || typeof fn.name !== 'string' || !schema || typeof schema !== 'object' || Array.isArray(schema)
+        || schema.type !== undefined && schema.type !== 'object' && !(Array.isArray(schema.type) && schema.type.includes('object'))) {
+        throw requestRefusal('MCP tool inputs require an object schema', 'request_tool_schema');
+      }
+      return { type: 'function', function: { ...fn, parameters: schema } };
+    });
+    this.validators = compileToolSchemas(normalized, 'Invalid MCP tool schema');
+    if (this.validators.size !== request.tools.length) throw requestRefusal('Duplicate MCP tool name');
+    this.tools = normalized.map(({ function: fn }, index) => {
+      // Copilot prepends "grunt-" before sending the name to the model (64 characters total).
+      const name = /^[\w-]{1,58}$/.test(fn.name) && !/^(?:grunt_alias_|grunt-|mcp__grunt__)/.test(fn.name)
+        ? fn.name : `grunt_alias_${index}`;
+      this.names.set(name, fn.name);
+      return { name, description: fn.description, inputSchema: mcpInputSchema(fn.parameters) };
+    });
+    void this.terminal.promise.catch(() => {});
+  }
+
+  private resetIdle() {
+    clearTimeout(this.idle);
+    this.idle = setTimeout(() => this.close(new SourceError('timeout', 'Paused MCP tool session expired')), this.timeout);
+  }
+
+  async start(launch: Launch) {
+    const token = randomBytes(32).toString('hex');
+    const listener = this.listener = createServer(async (req, res) => {
+      if (req.url !== '/mcp' || req.headers.authorization !== `Bearer ${token}`) {
+        res.writeHead(404).end();
+        return;
+      }
+      const server = new Server({ name: 'grunt', version: '1' }, { capabilities: { tools: {} } });
+      server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: this.tools }));
+      server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+        const name = this.names.get(params.name.replace(/^(?:mcp__grunt__|grunt-)/, ''));
+        const args = params.arguments ?? {};
+        if (!name || !this.validators.get(name)?.(args) || this.pending.size >= 16) throw new Error('Invalid MCP tool call');
+        this.lifetime.signal.throwIfAborted();
+        const id = 'call_' + randomUUID();
+        const result = deferred<string>();
+        this.pending.set(id, result);
+        this.queued.push({ type: 'function', id, function: { name, arguments: JSON.stringify(args) } });
+        this.schedule();
+        return { content: [{ type: 'text', text: await result.promise }] };
+      });
+      try {
+        const transport = new StreamableHTTPServerTransport({ enableJsonResponse: true });
+        await server.connect(transport);
+        res.once('close', () => { void server.close(); });
+        await transport.handleRequest(req, res);
+      } catch { if (!res.headersSent) res.writeHead(500).end(); }
+    });
+    const listening = once(listener, 'listening', { signal: this.lifetime.signal });
+    listener.listen({ port: 0, host: '127.0.0.1', signal: this.lifetime.signal });
+    await listening;
+    this.lifetime.signal.throwIfAborted();
+    const addr = listener.address();
+    if (!addr || typeof addr === 'string') throw new Error('MCP listener unavailable');
+    const config: CopilotMcpConfig = { mcpServers: { grunt: {
+      type: 'http', url: `http://127.0.0.1:${addr.port}/mcp`,
+      headers: { Authorization: `Bearer ${token}` }, tools: [...this.names.keys()]
+    } } };
+    const result = await launch(config, this.lifetime.signal);
+    this.terminal.resolve(result);
+  }
+
+  private schedule() {
+    if (!this.queued.length || this.issued.length || this.batch) return;
+    this.batch = setTimeout(() => {
+      this.batch = undefined;
+      this.issued = this.queued.splice(0);
+      this.turn.resolve({ text: '', calls: structuredClone(this.issued), finishReason: 'tool_calls', free: true });
+      this.resetIdle();
+    }, 10);
+  }
+
+  wait(signal: AbortSignal) {
+    const abort = () => this.close(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    return Promise.race([this.terminal.promise, this.turn.promise]).finally(() => signal.removeEventListener('abort', abort));
+  }
+
+  resume(request: ModelRequest, messages: ModelRequest['messages'], assistantIndex: number) {
+    const assistant = messages[assistantIndex];
+    const results = messages.slice(assistantIndex + 1);
+    const ids = new Set(results.map(r => r.tool_call_id));
+    if (this.history !== historyKey(messages.slice(0, assistantIndex)) || assistant?.role !== 'assistant' || assistant.content !== ''
+      || !isDeepStrictEqual(this.issued.map(comparableCall), assistant.tool_calls?.map(comparableCall)) || !this.issued.length || ids.size !== results.length || ids.size !== this.issued.length
+      || !this.issued.every(c => ids.has(c.id)) || (request.tools.length && canonicalJson(request.tools) !== this.scope)) {
+      this.close(mismatch());
+      throw mismatch();
+    }
+    this.history = historyKey(messages);
+    this.turn = deferred<Completion>();
+    this.issued = [];
+    clearTimeout(this.idle);
+    for (const result of results) {
+      this.pending.get(result.tool_call_id!)!.resolve(messageText(result.content));
+      this.pending.delete(result.tool_call_id!);
+    }
+    this.schedule();
+  }
+
+  close(error: unknown) {
+    this.terminal.reject(error);
+    this.lifetime.abort(error);
+    clearTimeout(this.batch);
+    clearTimeout(this.idle);
+    this.listener?.close();
+    this.listener?.closeAllConnections();
+    for (const call of this.pending.values()) call.reject(error);
+    this.pending.clear();
+  }
+}
+
+export class McpToolProxy {
+  private sessions = new Map<Session, Promise<void>>();
+
+  resume(request: ModelRequest, signal: AbortSignal): Promise<Completion> | undefined {
+    const key = conversationKey(request);
+    const messages = callerMessages(request);
+    const last = messages.findLastIndex(m => m.role !== 'tool');
+    const results = messages.slice(last + 1);
+    const candidates = [...this.sessions.keys()].filter(s => s.key === key);
+    const ids = new Set([...results.map(m => m.tool_call_id), ...(messages[last]?.tool_calls ?? []).map(c => c.id)]);
+    const session = candidates.find(s => s.issued.some(c => ids.has(c.id)));
+    if (session) {
+      session.resume(request, messages, last);
+      return session.wait(signal);
+    }
+    if (request.sessionId) {
+      for (const stale of candidates) if (stale.issued.length) stale.close(mismatch());
+    }
+    if (results.length) {
+      // Stateless harnesses can rewind and replace both the assistant and result
+      // IDs. Retire only a uniquely identifiable paused history.
+      if (!request.sessionId && last >= 0) {
+        const history = historyKey(messages.slice(0, last));
+        const stale = candidates.filter(s => s.issued.length && s.history === history);
+        if (stale.length === 1) stale[0]!.close(mismatch());
+      }
+      throw mismatch();
+    }
+  }
+
+  start(request: ModelRequest, signal: AbortSignal, timeout: number, launch: Launch) {
+    const session = new Session(request, timeout);
+    const done = session.start(launch).catch(error => session.close(error)).finally(() => {
+      session.close(new SourceError('cancelled', 'MCP session ended'));
+      this.sessions.delete(session);
+    });
+    this.sessions.set(session, done);
+    return session.wait(signal);
+  }
+
+  async close() {
+    for (const session of this.sessions.keys()) session.close(new SourceError('cancelled', 'MCP session stopped'));
+    await Promise.all(this.sessions.values());
+  }
+}

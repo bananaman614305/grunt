@@ -789,7 +789,7 @@ export async function runSandboxedCommand(
   spec: SandboxMountSpec,
   options: {
     signal: AbortSignal;
-    timeoutMs: number;
+    timeoutMs?: number;
     maxOutputBytes?: number;
     stdin?: string;
     onLine?: (line: string, stream: 'stdout' | 'stderr') => void;
@@ -839,7 +839,8 @@ export async function runSandboxedCommand(
     };
     const fail = (err: unknown) => { failure ??= err; kill(); };
     const abort = () => fail(options.signal.reason);
-    const timer = setTimeout(() => fail(new SourceError('timeout', 'Sandboxed app command timed out')), options.timeoutMs);
+    const timer = options.timeoutMs === undefined ? undefined
+      : setTimeout(() => fail(new SourceError('timeout', 'Sandboxed app command timed out')), options.timeoutMs);
     options.signal.addEventListener('abort', abort, { once: true });
 
     const consume = (chunk: Buffer, stream: 'stdout' | 'stderr') => {

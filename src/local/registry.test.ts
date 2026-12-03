@@ -58,6 +58,22 @@ it('picks up a newer canonical publication on the next sync after a stale respon
   expect(sync.current).toEqual(publishedRegistry(fresh));
 });
 
+it('upgrades the previous default URL cache at the same publication time', async () => {
+  const path = await directory();
+  const previous = JSON.parse(await readFile(new URL('../../registry/adapters.json', import.meta.url), 'utf8'));
+  const published = new Date(Date.parse(bundledRegistry.published) + 1000).toISOString();
+  const oldFeed = publishedRegistry({ ...previous, published });
+  expect(oldFeed.adapters.find(a => a.id === 'copilot')?.declarativeApp).not.toHaveProperty('mcpToolProxy');
+  await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: oldFeed, etag: '"old"', feed: 'canonical' }));
+  const latest = { ...bundledRegistry, published };
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json(latest));
+  const sync = new RegistrySync({ directory: path, fetcher });
+  await sync.load();
+  await sync.sync();
+  expect(fetcher).toHaveBeenCalledWith(REGISTRY_URL, expect.objectContaining({ headers: {} }));
+  expect(sync.current.adapters.find(a => a.id === 'copilot')?.declarativeApp?.mcpToolProxy).toBe('copilot-http');
+});
+
 it('retains the last good newer pool, private cache and ETag after a stale response', async () => {
   const path = await directory(), cache = join(path, 'registry.json'), fresh = published(2000), changed = vi.fn();
   const saved = JSON.stringify({ registry: fresh, etag: '"last-good"', feed: 5 });

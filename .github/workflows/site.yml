@@ -2,7 +2,7 @@ name: site
 on:
   push:
     branches: [main]
-    paths: ["site/**", "registry/adapters.json", "registry/v5-apps.json", "src/registry.ts", ".github/workflows/site.yml"]
+    paths: ["site/**", "registry/adapters.json", "registry/mcp-tool-proxies.json", "registry/v5-apps.json", "src/registry.ts", ".github/workflows/site.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -41,7 +41,7 @@ jobs:
           pnpm exec tsx src/registry.ts dist/site/v3/registry.json
           pnpm exec tsx src/registry.ts registry/adapters.json --publish dist/site/v4/registry.json
           pnpm exec tsx src/registry.ts dist/site/v4/registry.json
-          pnpm exec tsx src/registry.ts registry/adapters.json --publish-v5 registry/v5-apps.json dist/site/v5/registry.json
+          pnpm exec tsx src/registry.ts registry/adapters.json --publish-v5 dist/site/v5/registry.json
           pnpm exec tsx src/registry.ts dist/site/v5/registry.json
           echo '/v4/signals.json https://signals.grunt.run/v4/signals.json 302' > dist/site/_redirects
       - name: Check staged site

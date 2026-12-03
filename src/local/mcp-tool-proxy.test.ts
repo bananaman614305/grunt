@@ -1,0 +1,156 @@
+import { describe, it, expect, afterEach } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { McpToolProxy } from './mcp-tool-proxy.js';
+import type { ModelRequest } from './source-contract.js';
+
+const signal = new AbortController().signal;
+const request: ModelRequest = {
+  cwd: '/', model: 'local', stream: false, sessionId: 'demo',
+  messages: [{ role: 'user', content: 'Read both files' }],
+  tools: ['read.file', 'read_file'].map(name => ({ type: 'function', function: { name, parameters: { type: 'object' } } }))
+};
+
+function client(config: object) {
+  const { url, headers } = (config as { mcpServers: { grunt: { url: string; headers: object } } }).mcpServers.grunt;
+  return async (method: string, params: object) => {
+    const response = await fetch(url, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+    const { error, result } = await response.json();
+    if (error) throw new Error(error.message);
+    return result;
+  };
+}
+
+describe('blocking MCP calls', () => {
+  const proxy = new McpToolProxy();
+  afterEach(() => proxy.close());
+
+  it('lists caller schemas, batches parallel calls and resolves out-of-order results by ID', async () => {
+    const first = await proxy.start(request, signal, 2000, async config => {
+      const rpc = client(config);
+      const { tools } = await rpc('tools/list', {});
+      const replies = await Promise.all(tools.map(({ name }: { name: string }) => rpc('tools/call', { name: 'mcp__grunt__' + name, arguments: {} })));
+      return { text: replies.map(reply => reply.content[0].text).join(',') };
+    });
+    expect(first.calls?.map(call => call.function.name).sort()).toEqual(['read.file', 'read_file']);
+    const results = first.calls!.map(call => ({ role: 'tool', content: call.function.name, tool_call_id: call.id })).reverse();
+    expect(await proxy.resume({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: first.calls }, ...results] }, signal))
+      .toEqual({ text: 'read.file,read_file' });
+  });
+
+  it('discovers omitted, empty, and implicit object schemas through the MCP SDK', async () => {
+    const tools = [{ name: 'none' }, { name: 'empty', parameters: {} },
+      { name: 'nullable', parameters: { type: ['object', 'null'] } },
+      { name: 'path', parameters: { properties: { path: true, forbidden: false }, required: ['path'] } }]
+      .map(fn => ({ type: 'function', function: fn }));
+    await proxy.start({ ...request, tools }, signal, 2000, async config => {
+      const sdk = new Client({ name: 'discovery-test', version: '1' });
+      const { url, headers } = config.mcpServers.grunt;
+      try {
+        await sdk.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers } }));
+        const menu = await sdk.listTools();
+        expect(menu.tools.map(tool => tool.inputSchema)).toEqual([
+          { type: 'object' }, { type: 'object' }, { type: 'object' },
+          { type: 'object', properties: { path: {}, forbidden: { not: {} } }, required: ['path'] }
+        ]);
+        await expect(client(config)('tools/call', { name: 'path', arguments: { path: 1, forbidden: null } })).rejects.toThrow(/Invalid MCP tool call/);
+      } finally { await sdk.close(); }
+      return { text: 'done' };
+    });
+  });
+
+  it('rejects scalar tool inputs before launching the CLI', () => {
+    const tools = [{ type: 'function', function: { name: 'scalar', parameters: { type: 'string' } } }];
+    expect(() => proxy.start({ ...request, tools }, signal, 1000, async () => { throw Error('unexpected launch'); }))
+      .toThrow(/object schema/);
+  });
+
+  it.each(['history', 'arguments'])('rejects rewritten %s even with the original call ID', async change => {
+    let lifetime!: AbortSignal;
+    const first = await proxy.start(request, signal, 2000, async (config, runSignal) => {
+      lifetime = runSignal;
+      await client(config)('tools/call', { name: 'read_file' });
+      return { text: 'unreachable' };
+    });
+    const calls = first.calls!;
+    const history = structuredClone(request.messages);
+    if (change === 'history') history[0]!.content = 'Different request';
+    else calls[0]!.function.arguments = '{"path":"other"}';
+    expect(() => proxy.resume({ ...request, messages: [...history,
+      { role: 'assistant', content: '', tool_calls: calls },
+      { role: 'tool', content: 'wrong', tool_call_id: calls[0]!.id }] }, signal)).toThrow(/match/);
+    expect(lifetime.aborted).toBe(true);
+  });
+
+  it.each([false, true])('checks reserialized call history across a router handoff (historical value changed: %s)', async changed => {
+    const routed = { ...request, handoffPrompt: 'router context',
+      messages: [...request.messages, { role: 'user', content: 'router context' }] };
+    const first = await proxy.start(routed, signal, 2000, async config => {
+      const rpc = client(config);
+      for (const step of [1, 2]) await rpc('tools/call', { name: 'read_file', arguments: { path: 'a', step } });
+      return { text: 'done' };
+    });
+    const messages = [...request.messages];
+    function append(calls: NonNullable<typeof first.calls>, step: number) {
+      const call = calls[0]!;
+      call.function.arguments = `{ "step": ${step}, "path": "a" }`;
+      messages.push({ role: 'assistant', content: '', tool_calls: calls }, { role: 'tool', content: 'ok', tool_call_id: call.id });
+    }
+    append(first.calls!, 1);
+    const second = await proxy.resume({ ...request, messages }, signal);
+    first.calls![0]!.function.arguments = JSON.stringify({ path: changed ? 'other' : 'a', step: 1 });
+    append(second!.calls!, 2);
+    const resume = () => proxy.resume({ ...routed, messages: [...messages, routed.messages.at(-1)!] }, signal);
+    if (changed) expect(resume).toThrow(/match/);
+    else expect((await resume())?.text).toBe('done');
+  });
+
+  it('requires the session bearer and refuses an invalid call before emitting it', async () => {
+    const tools = [{ type: 'function', function: { name: 'read', parameters: {
+      type: 'object', properties: { path: { type: 'string' } }, required: ['path']
+    } } }];
+    const final = await proxy.start({ ...request, tools }, signal, 1000, async config => {
+      const unauthorized = await fetch(config.mcpServers.grunt.url, { method: 'POST' });
+      expect(unauthorized.status).toBe(404);
+      await expect(client(config)('tools/call', { name: 'read', arguments: { path: 42 } })).rejects.toThrow(/Invalid MCP tool call/);
+      return { text: 'done' };
+    });
+    expect(final.text).toBe('done');
+  });
+
+  it('reaps the listener when aborted before CLI startup', async () => {
+    await expect(proxy.start(request, AbortSignal.abort(new Error('cancelled')), 100,
+      async () => { throw new Error('unexpected launch'); })).rejects.toThrow('cancelled');
+    await proxy.close();
+  });
+
+  it('reaps a rewound anonymous turn when both call IDs were replaced', async () => {
+    const { sessionId: _sessionId, ...anonymous } = request;
+    let lifetime!: AbortSignal;
+    const first = await proxy.start(anonymous, signal, 2000, async (config, runSignal) => {
+      lifetime = runSignal;
+      await client(config)('tools/call', { name: 'read_file' });
+      return { text: 'unreachable' };
+    });
+    const replaced = { ...first.calls![0]!, id: 'other' };
+    expect(() => proxy.resume({ ...anonymous, messages: [...anonymous.messages,
+      { role: 'assistant', content: '', tool_calls: [replaced] },
+      { role: 'tool', content: 'wrong', tool_call_id: replaced.id }] }, signal)).toThrow(/match/);
+    expect(lifetime.aborted).toBe(true);
+  });
+
+  it.each(['rewind', 'idle', 'shutdown'])('closes a paused CLI on %s', async reason => {
+    let lifetime!: AbortSignal;
+    await proxy.start(request, signal, 100, async (config, runSignal) => {
+      lifetime = runSignal;
+      await client(config)('tools/call', { name: 'read_file' });
+      return { text: 'unexpected' };
+    });
+    if (reason === 'idle') await new Promise<void>(resolve => lifetime.addEventListener('abort', () => resolve(), { once: true }));
+    if (reason === 'rewind') expect(() => proxy.resume({ ...request, messages: [{ role: 'tool', content: 'bad', tool_call_id: 'unknown' }] }, signal)).toThrow(/match/);
+    if (reason === 'shutdown') await proxy.close();
+    expect(lifetime.aborted).toBe(true);
+    expect(await proxy.start(request, signal, 100, async () => ({ text: 'new turn' }))).toEqual({ text: 'new turn' });
+  });
+});

@@ -40,6 +40,7 @@ import { declarativeAppDataSharingPolicy, readDataSharingConsent } from './data-
 import { LocalHttpApp } from './declarative-app-http.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { userTurns } from './harness.js';
+import { McpToolProxy, withCopilotMcpConfig } from './mcp-tool-proxy.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { openSandboxPane } from './multiplexer.js';
 import { SetupRefusal } from './setup-failure.js';
@@ -303,6 +304,7 @@ export interface DeclarativeAppOptions {
 export class DeclarativeApp implements Source {
   readonly metadataOnlyMaintenance = true;
   private readonly shutdown = new AbortController();
+  private readonly proxy = new McpToolProxy();
   private readonly sessions = new Map<string, string>();
   private readonly busySessions = new Set<string>();
   private readonly pending = new Set<Promise<unknown>>();
@@ -329,7 +331,7 @@ export class DeclarativeApp implements Source {
 
   get jsonToolBridge(): boolean {
     const config = this.entry()?.declarativeApp;
-    return config?.execution === 'inference' && config.transport.type !== 'local-http';
+    return config?.execution === 'inference' && config.transport.type !== 'local-http' && !config.mcpToolProxy;
   }
 
   get reportsOutput(): boolean {
@@ -412,6 +414,11 @@ export class DeclarativeApp implements Source {
     }
     const { adapter, binaryRelPath } = await this.ready(signal);
 
+    const native = adapter.declarativeApp.mcpToolProxy;
+    if (native) {
+      const resumed = this.proxy.resume(request, signal);
+      if (resumed) return resumed;
+    }
     // Prepare prompt (with JsonToolBridge in inference mode when tools/tool-history exist)
     let bridge: JsonToolBridge | undefined;
     let prompt = '';
@@ -419,7 +426,7 @@ export class DeclarativeApp implements Source {
     let priorSession: string | undefined;
     if (execution === 'inference' && transportType !== 'local-http') {
       const needsBridge = request.tools.length > 0 || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length));
-      if (needsBridge) {
+      if (needsBridge && !native) {
         try {
           bridge = new JsonToolBridge(request, request.expectedFunctionCall);
           compileToolSchemas(request.tools, `${this.id} rejected a function tool schema`);
@@ -450,6 +457,7 @@ export class DeclarativeApp implements Source {
     const paths = await prepareAppDirectories(this.id, this.directory);
     await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
     const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
+    let proxyOwnsDirectory = false;
     let dispatched = false;
     let retained = false;
     try {
@@ -486,16 +494,33 @@ export class DeclarativeApp implements Source {
         const baseArgs = substituteArgTemplate(transport.args, vars);
         const resume = priorSession && transport.resumeArgs ? substituteArgTemplate(transport.resumeArgs, vars) : [];
         const finalArgs = [...baseArgs, ...resume];
+        const run = async (args: string[], runSignal: AbortSignal) => {
+          const res = await runSandboxedCommand(binInSandbox, args, spec, {
+            signal: runSignal,
+            // Native sessions have a fresh request deadline on each turn and an idle deadline between turns.
+            ...(native && request.tools.length ? {} : { timeoutMs }),
+            maxOutputBytes: 8 * 1024 * 1024,
+            ...(transport.promptInput === 'stdin' ? { stdin: prompt } : {}),
+            backend
+          });
+          if (res.code !== 0) throw classifyCliError(this.id, res.stdout + '\n' + res.stderr, transport.errors);
+          return extractOneshotReply(res.stdout, transport.output);
+        };
         dispatched = true;
-        const res = await runSandboxedCommand(binInSandbox, finalArgs, spec, {
-          signal,
-          timeoutMs,
-          maxOutputBytes: 8 * 1024 * 1024,
-          ...(transport.promptInput === 'stdin' ? { stdin: prompt } : {}),
-          backend
-        });
-        if (res.code !== 0) throw classifyCliError(this.id, res.stdout + '\n' + res.stderr, transport.errors);
-        const extracted = extractOneshotReply(res.stdout, transport.output);
+        if (native && request.tools.length) {
+          return await this.proxy.start(request, signal, timeoutMs, async (config, lifetime) => {
+            proxyOwnsDirectory = true;
+            try {
+              return await withCopilotMcpConfig(reqDir, visible.work, config, lifetime, async (extraArgs, runSignal) => {
+                const { text } = await run([...finalArgs, ...extraArgs], runSignal);
+                return { text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) };
+              });
+            } finally {
+              await rm(reqDir, { recursive: true, force: true }).catch(() => {});
+            }
+          });
+        }
+        const extracted = await run(finalArgs, signal);
         rawText = extracted.text;
         newSessionId = extracted.sessionId;
       } else if (adapter.declarativeApp.transport.type === 'local-http') {
@@ -601,12 +626,13 @@ export class DeclarativeApp implements Source {
       throw new SourceError('upstream', `${this.id} request failed`);
     } finally {
       if (priorSession) this.busySessions.delete(priorSession);
-      if (!retained) await rm(reqDir, { recursive: true, force: true }).catch(() => {});
+      if (!retained && !proxyOwnsDirectory) await rm(reqDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
   async close(): Promise<void> {
     this.shutdown.abort();
+    await this.proxy.close();
     await Promise.allSettled([...this.pending]);
     await this.http.close();
   }

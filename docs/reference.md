@@ -1337,6 +1337,15 @@ git repository, only task text and output are sent. If the next adapter is
 Gödel Machines, it receives the approved request payload without generated
 handoff context.
 
+The package and versioned feed add tool proxy settings from `registry/mcp-tool-proxies.json`.
+The raw registry at the previous default URL keeps its earlier adapter schema.
+Copilot's sandboxed inference adapter uses `declarativeApp.mcpToolProxy: "copilot-http"`.
+For a request with function tools, Grunt advertises the caller's schemas over an authenticated
+loopback MCP endpoint and restricts Copilot's tool menu to those functions. Grunt returns
+native tool calls to the harness, which applies its own permissions and executes them.
+Send the results with their original call IDs to resume the waiting CLI. Concurrent calls
+can share one assistant turn. Idle expiry, app cleanup, and daemon shutdown close the session.
+
 The canonical registry is maintained in `registry/adapters.json`. The npm
 package bundles it at `dist/registry/adapters.json` after removing ended offers
 and rescaling the rest of their tier. The registry declares the input modalities
