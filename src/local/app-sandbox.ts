@@ -381,6 +381,7 @@ export interface SandboxMountSpec {
   extraRuntimeMounts?: RuntimeMount[];
   env?: Record<string, string>;
   privateTerminal?: boolean;
+  localHttp?: { bridgeDir?: string };
 }
 
 function escapeSeatbelt(value: string): string {
@@ -403,6 +404,10 @@ export function buildMacOsSandboxProfile(spec: SandboxMountSpec, hostHome = home
   ];
   if (spec.homeDir && spec.mode !== 'install') {
     lines.push(`(allow file-read* file-write* (subpath "${escapeSeatbelt(resolve(spec.homeDir))}"))`);
+  }
+  if (spec.localHttp) {
+    lines.push('(deny network-bind (local ip))', '(allow network-bind (local ip "localhost:*"))',
+      '(deny network-inbound (local ip))', '(allow network-inbound (local ip "localhost:*"))');
   }
   if (spec.openerDir) {
     lines.push(`(allow file-read* (subpath "${escapeSeatbelt(resolve(spec.openerDir))}"))`);
@@ -540,6 +545,7 @@ export async function buildBwrapInvocation(
 ): Promise<{ args: string[]; env: NodeJS.ProcessEnv; cwd: string }> {
   const bwrapArgs: string[] = [
     '--die-with-parent',
+    ...(spec.localHttp ? ['--unshare-user', '--unshare-net', '--disable-userns'] : []),
     // A private tmux pane already supplies an isolated controlling terminal.
     ...(spec.privateTerminal ? [] : ['--new-session']),
     '--unshare-pid',
@@ -550,6 +556,7 @@ export async function buildBwrapInvocation(
     '--tmpfs', '/tmp',
     '--tmpfs', '/sandbox'
   ];
+  if (spec.localHttp?.bridgeDir) bwrapArgs.push('--ro-bind', spec.localHttp.bridgeDir, '/sandbox/http-bridge');
 
   for (const sysDir of ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/lib32']) {
     if (existsSync(sysDir)) bwrapArgs.push('--ro-bind', sysDir, sysDir);

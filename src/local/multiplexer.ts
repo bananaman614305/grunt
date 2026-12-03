@@ -73,7 +73,30 @@ export async function openSandboxPane(
     env, timeout: 2000, maxBuffer: 256 * 1024, ...(activeSignal ? { signal: activeSignal } : {})
   });
   let closing: Promise<void> | undefined;
+  let panePid: number | undefined;
+  const pane = 'turn:0.0';
+  const readPanePid = async () => {
+    const { stdout } = await run(['display-message', '-p', '-t', pane, '#{pane_pid}']);
+    const pid = Number(stdout.trim());
+    return Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid ? pid : undefined;
+  };
   const close = () => closing ??= (async () => {
+    const group = panePid ?? await readPanePid().catch(() => undefined);
+    if (group) {
+      killProcessGroup(group);
+      // tmux owns the lead process and can reap it while the server is alive.
+      // Descendants may briefly be zombies after a group kill.
+      const deadline = performance.now() + 2000;
+      while (performance.now() < deadline) {
+        try { process.kill(-group, 0); } catch { break; }
+        const { stdout } = await exec('/bin/ps', ['-axo', 'pgid=,stat='], { timeout: 500, maxBuffer: 256 * 1024 }).catch(() => ({ stdout: '' }));
+        if (!stdout.split('\n').some(line => {
+          const [id, state] = line.trim().split(/\s+/);
+          return Number(id) === group && state && !state.startsWith('Z');
+        })) break;
+        await delay(25);
+      }
+    }
     await run(['kill-server']).catch(() => {});
     if (server.exitCode === null && server.signalCode === null) killProcessGroup(server.pid, 'SIGTERM');
     await exited;
@@ -84,7 +107,6 @@ export async function openSandboxPane(
     try { return await run(args, active); }
     catch (error) { active.throwIfAborted(); throw error; }
   };
-  const pane = 'turn:0.0';
   try {
     while (!(await runActive(['show-options', '-s', 'exit-empty']).then(() => true, () => false))) {
       if (server.exitCode !== null || server.signalCode !== null || !server.pid) throw new SourceError('upstream', 'Private tmux server exited during startup');
@@ -100,22 +122,33 @@ export async function openSandboxPane(
     control.on('error', error => limit.abort(error));
     control.stdin.on('error', () => {});
     control.once('exit', () => limit.abort(new SourceError('upstream', 'Private terminal control session exited')));
-    let bytes = 0, activity = performance.now(), tail = '', pasteReady = false;
+    let bytes = 0, activity = performance.now(), tail = '', lines = '', output = '', submitted = false, pasteReady = false;
     control.stdout.setEncoding('utf8').on('data', (chunk: string) => {
       bytes += Buffer.byteLength(chunk);
       if (bytes > 1024 * 1024) {
         limit.abort(new SourceError('upstream', 'Declarative terminal output exceeded limit'));
         return;
       }
-      if (chunk.trim()) activity = performance.now();
-      tail = (tail + chunk).slice(-4096);
-      const enabled = tail.lastIndexOf('\\033[?2004h');
-      const disabled = tail.lastIndexOf('\\033[?2004l');
-      if (enabled !== disabled) pasteReady = enabled > disabled;
+      lines += chunk;
+      let boundary: number;
+      while ((boundary = lines.indexOf('\n')) >= 0) {
+        const line = lines.slice(0, boundary);
+        lines = lines.slice(boundary + 1);
+        const frame = /^%output %\d+ (.*)$/.exec(line);
+        if (!frame) continue;
+        activity = performance.now();
+        const decoded = frame[1]!.replace(/\\([0-7]{3})/g, (_all, octal: string) => String.fromCharCode(parseInt(octal, 8)));
+        tail = (tail + decoded).slice(-4096);
+        const enabled = tail.lastIndexOf('\x1b[?2004h');
+        const disabled = tail.lastIndexOf('\x1b[?2004l');
+        if (enabled !== disabled) pasteReady = enabled > disabled;
+        if (submitted) output = (output + decoded).slice(-65536);
+      }
     });
     while (!(await runActive(['has-session', '-t', 'turn']).then(() => true, () => false))) {
       await delay(25, undefined, { signal: active });
     }
+    panePid = await readPanePid();
     // The control client's input closes if Grunt dies. Let tmux then close its pane.
     await runActive(['set-option', '-s', 'exit-unattached', 'on']);
     control.stdin.write('refresh-client -C 180x50\n');
@@ -125,8 +158,9 @@ export async function openSandboxPane(
         return stdout.trimEnd();
       },
       async state() {
-        const { stdout } = await runActive(['display-message', '-p', '-t', pane, '#{pane_dead}']);
-        return { exited: stdout.trim() === '1', pasteReady, activity };
+        const { stdout } = await runActive(['display-message', '-p', '-t', pane, '#{pane_dead}:#{pane_dead_status}']);
+        const [dead, status] = stdout.trim().split(':');
+        return { exited: dead === '1', succeeded: dead === '1' && status === '0', pasteReady, activity, output };
       },
       async submit(prompt: string) {
         active.throwIfAborted();
@@ -134,6 +168,7 @@ export async function openSandboxPane(
         load.child.stdin?.on('error', () => {});
         load.child.stdin?.end(prompt);
         await load;
+        submitted = true;
         await runActive(['paste-buffer', '-d', '-p', '-r', '-b', 'prompt', '-t', pane]);
         await runActive(['send-keys', '-t', pane, 'Enter']);
       },

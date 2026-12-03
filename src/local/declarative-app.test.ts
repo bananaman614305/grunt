@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process';
+import { createServer } from 'node:net';
+import type { Socket } from 'node:net';
 import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +13,7 @@ import type { SandboxBackend } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
 import { loopbackHttpOrigin } from './declarative-app-http.js';
+import { openSandboxPane } from './multiplexer.js';
 import { canReplay, Sources } from './source.js';
 
 const tempDirs: string[] = [];
@@ -35,6 +38,7 @@ async function packCliTarGz(name: string, script: string): Promise<Buffer> {
 
 const bwrap = await detectSandboxBackend();
 const realBwrap = bwrap?.kind === 'bwrap' ? bwrap : undefined;
+const realSeatbelt = bwrap?.kind === 'sandbox-exec' ? bwrap : undefined;
 let hasTmux = false;
 try { execFileSync('tmux', ['-V']); hasTmux = true; } catch { /* No tmux on this host. */ }
 
@@ -48,7 +52,8 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
     declarativeApp: {
       execution: 'inference', installer: {
         type: 'archive', urls: {
-          'linux-x64': 'https://example.com/fixture.tar.gz', 'linux-arm64': 'https://example.com/fixture.tar.gz'
+          'linux-x64': 'https://example.com/fixture.tar.gz', 'linux-arm64': 'https://example.com/fixture.tar.gz',
+          'darwin-x64': 'https://example.com/fixture.tar.gz', 'darwin-arm64': 'https://example.com/fixture.tar.gz'
         }, bin: binary
       }, auth: { type: 'none' }, transport, timeoutMs,
       disclosure: 'Offline transport fixture', policyVersion: '2026-12-03', policyUrl: 'https://example.com/privacy'
@@ -84,6 +89,29 @@ const server = createServer(async (req, res) => {
   const prompt = body.messages.at(-1).content;
   if (prompt === 'hang') return;
   if (prompt === 'crash') process.exit(1);
+  if (prompt === 'invalid status') {
+    res.socket.end('HTTP/1.1 700 Invalid\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n');
+    return;
+  }
+  if (prompt === 'open a wildcard port') {
+    const extra = createServer((req, res) => res.end('sandbox only'));
+    await new Promise(resolve => extra.listen(0, '0.0.0.0', resolve));
+    writeFileSync(process.env.HOME + '/fixture-extra', String(extra.address().port));
+  }
+  if (prompt === 'test egress') {
+    const request = require('node:http').request(process.env.HTTP_PROXY, {
+      method: 'CONNECT', path: '127.0.0.1:443'
+    });
+    await new Promise((resolve, reject) => {
+      request.on('connect', (response, socket) => {
+        socket.destroy();
+        if (response.statusCode === 403) resolve();
+        else reject(new Error('The proxy allowed a private address'));
+      });
+      request.on('error', reject);
+      request.end();
+    });
+  }
   if (prompt === 'redirect') { res.writeHead(307, {Location: '/never'}).end(); return; }
   turn++;
   if (body.stream) {
@@ -103,7 +131,8 @@ const server = createServer(async (req, res) => {
 server.listen(Number(port), host, () => {
   const origin = 'http://127.0.0.1:' + server.address().port;
   writeFileSync(process.env.HOME + '/fixture-origin', origin);
-  console.log('Listening at ' + origin);
+  if (host === '0.0.0.0') setTimeout(() => console.log('Listening at ' + origin), 600);
+  else console.log('Listening at ' + origin);
 });
 `;
 const localHttp = {
@@ -141,7 +170,7 @@ it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, 
     expect(sse).toContain('lookup');
     expect(sse).toContain('data: [DONE]');
     expect((await complete('third')).text).toBe(first.replace(':1:first', ':3:third'));
-    await down(await origin());
+    await expect.poll(() => readdir(paths.tmp)).toEqual([]);
     expect((await complete('after idle')).text).toMatch(/:1:after idle$/);
 
     const beforeCrash = await origin();
@@ -163,8 +192,43 @@ it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, 
 it.skipIf(!realBwrap)('rejects a wildcard listener even when the sandbox app announces a loopback address', async () => {
   const { source, complete, paths } = await setupTransport({ ...localHttp, args: ['0', '0.0.0.0'] }, httpFixture, realBwrap!);
   try {
-    await expect(complete('never sent')).rejects.toMatchObject({ code: 'refused' });
+    const refused = complete('never sent').catch(error => error);
+    const file = join(paths.home, 'fixture-origin');
+    await expect.poll(() => readFile(file, 'utf8').catch(() => '')).toMatch(/^http:/);
+    await expect(fetch((await readFile(file, 'utf8')) + '/health', { signal: AbortSignal.timeout(300) })).rejects.toThrow();
+    expect(await refused).toMatchObject({ code: 'refused' });
     expect(await readdir(paths.tmp)).toEqual([]);
+  } finally { await source.close(); }
+});
+
+it.skipIf(!realBwrap)('contains other wildcard listeners opened during a warm turn and rejects further dispatch', async () => {
+  const { source, complete, paths } = await setupTransport({ ...localHttp, idleTimeoutMs: 30000 }, httpFixture, realBwrap!);
+  try {
+    await expect(complete('initial turn')).resolves.toMatchObject({ text: expect.stringContaining(':1:initial turn') });
+    await expect(complete('open a wildcard port')).resolves.toMatchObject({ text: expect.stringContaining(':2:open a wildcard port') });
+    const port = await readFile(join(paths.home, 'fixture-extra'), 'utf8');
+    await expect(fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(300) })).rejects.toThrow();
+    await expect(complete('must be refused')).rejects.toMatchObject({ code: 'refused' });
+    await expect(complete('new isolated process')).resolves.toMatchObject({ text: expect.stringContaining(':1:new isolated process') });
+    await expect(complete('test egress')).resolves.toMatchObject({ text: expect.stringContaining(':2:test egress') });
+  } finally { await source.close(); }
+});
+
+it.skipIf(!realBwrap)('keeps Grunt responsive after an invalid HTTP status and starts a fresh server', async () => {
+  const { source, complete, chat } = await setupTransport(localHttp, httpFixture, realBwrap!);
+  try {
+    await expect(complete('invalid status')).rejects.toMatchObject({ code: 'upstream', message: expect.stringContaining('invalid status') });
+    const response = await chat('recovered');
+    expect(response.status).toBe(200);
+    expect((await response.json()).choices[0].message.content).toMatch(/:1:recovered$/);
+  } finally { await source.close(); }
+});
+
+it.skipIf(!realSeatbelt)('denies wildcard API binds under Seatbelt before the socket opens', async () => {
+  const { source, complete, paths } = await setupTransport({ ...localHttp, args: ['0', '0.0.0.0'] }, httpFixture, realSeatbelt!);
+  try {
+    await expect(complete('never sent')).rejects.toMatchObject({ code: 'upstream' });
+    await expect(readFile(join(paths.home, 'fixture-origin'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   } finally { await source.close(); }
 });
 
@@ -211,6 +275,11 @@ process.stdin.on('data', part => {
   if (!match) return;
   if (match[1] === 'hung') return;
   if (match[1] === 'limited') { process.stdout.write('\\nNo free hours\\n> '); return; }
+  if (match[1] === 'paused reply') {
+    process.stdout.write('\\n> paused reply\\nANSWER: quota is');
+    setTimeout(() => process.stdout.write(' tracked per account\\n> '), 450);
+    return;
+  }
   process.stdout.write('\\n\\x1b[32mANSWER: ' + match[1] + '\\x1b[0m\\n> ');
 });
 `;
@@ -224,11 +293,42 @@ process.stdin.on('data', part => {
     const body = await response.json();
     expect(response.status, JSON.stringify(body)).toBe(200);
     expect(body.choices[0].message.content).toBe('screen answer');
+    const resumed = await chat('paused reply');
+    expect(resumed.status).toBe(200);
+    expect((await resumed.json()).choices[0].message.content).toBe('quota is tracked per account');
     await expect(complete('limited')).rejects.toMatchObject({ code: 'quota' });
     await expect(complete('hung')).rejects.toMatchObject({ code: 'timeout' });
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
 }, 10000);
+
+it.skipIf(!hasTmux || process.platform === 'win32')('terminates the pane process group even when a child ignores terminal hangup', async () => {
+  const directory = await makeTemp('grunt-pane-group-');
+  const probe = createServer(socket => socket.resume());
+  let connection: Socket | undefined;
+  const state = new AbortController();
+  try {
+    await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
+    const { port } = probe.address() as { port: number };
+    const connect = new Promise<Socket>(resolve => probe.once('connection', resolve));
+    const child = `process.on('SIGHUP', () => {}); require('node:net').connect(${port}, '127.0.0.1');`;
+    const pane = await openSandboxPane({
+      binary: process.execPath, cwd: directory, env: { PATH: process.env.PATH, TERM: 'xterm-256color' },
+      // A host process group here models the Seatbelt path without requiring macOS.
+      args: ['-e', `require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(child)}], { stdio: 'inherit' }); setInterval(() => {}, 1000);`]
+    }, state.signal);
+    try {
+      const childSocket = connection = await connect;
+      const stopped = new Promise<void>(resolve => childSocket.once('close', () => resolve()));
+      state.abort();
+      await pane.close();
+      await stopped;
+    } finally { await pane.close(); }
+  } finally {
+    connection?.destroy();
+    probe.close();
+  }
+});
 
 it.skipIf(process.platform === 'win32')('refuses reads through a symlinked app output file or parent directory', async () => {
   const home = await makeTemp('grunt-output-home-');

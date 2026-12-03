@@ -2,7 +2,7 @@ name: site
 on:
   push:
     branches: [main]
-    paths: ["site/**", "registry/adapters.json", "src/registry.ts", ".github/workflows/site.yml"]
+    paths: ["site/**", "registry/adapters.json", "registry/v5-apps.json", "src/registry.ts", ".github/workflows/site.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,7 +27,7 @@ jobs:
         run: |
           pnpm exec tsx src/registry.ts registry/adapters.json
           rm -rf dist/site
-          mkdir -p dist/site/v1 dist/site/v2 dist/site/v3 dist/site/v4 dist/site/harnesses
+          mkdir -p dist/site/v1 dist/site/v2 dist/site/v3 dist/site/v4 dist/site/v5 dist/site/harnesses
           cp site/index.html site/harnesses.html site/404.html site/grunt.svg site/favicon.svg site/og.png site/CNAME dist/site/
           cp site/harnesses.html dist/site/harnesses/index.html
           touch dist/site/.nojekyll
@@ -41,6 +41,8 @@ jobs:
           pnpm exec tsx src/registry.ts dist/site/v3/registry.json
           pnpm exec tsx src/registry.ts registry/adapters.json --publish dist/site/v4/registry.json
           pnpm exec tsx src/registry.ts dist/site/v4/registry.json
+          pnpm exec tsx src/registry.ts registry/adapters.json --publish-v5 registry/v5-apps.json dist/site/v5/registry.json
+          pnpm exec tsx src/registry.ts dist/site/v5/registry.json
       - name: Check staged site
         run: |
           test -f dist/site/index.html
@@ -58,6 +60,7 @@ jobs:
           test -f dist/site/v2/registry.json
           test -f dist/site/v3/registry.json
           test -f dist/site/v4/registry.json
+          test -f dist/site/v5/registry.json
           cmp -s dist/site/registry.json dist/site/v1/registry
       - name: Deploy to Cloudflare Pages
         if: github.ref == 'refs/heads/main'

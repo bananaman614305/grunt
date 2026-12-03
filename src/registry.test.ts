@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, adapterFit, bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isLastResortAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, resolveRegistryMigrations, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, adapterFit, bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isLastResortAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
 import type { Adapter } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
@@ -156,7 +156,7 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
     readFile(new URL('../site/v3/registry.json', import.meta.url)),
     readFile(new URL('../site/v4/registry.json', import.meta.url)),
   ]);
-  const source = JSON.parse(adaptersBytes.toString('utf8'));
+  const source = validateLegacyRegistry(JSON.parse(adaptersBytes.toString('utf8')));
   const publishedV1 = publishedV1Registry(source);
   const publishedV2 = publishedV2Registry(source);
   const publishedV3 = publishedV3Registry(source);
@@ -172,6 +172,7 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
   expect(publishedV4.adapters.some(adapter => adapter.id === 'copilot' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
   for (const feed of [publishedV1, publishedV2, publishedV3, publishedV4]) {
+    expect(feed.adapters.some(adapter => adapter.id === 'opper')).toBe(false);
     const beam = feed.adapters.find(adapter => adapter.id === 'reflection-beam');
     expect(beam?.fit).toBe('poor');
     expect(isLastResortAdapter(beam!)).toBe(true);
@@ -576,7 +577,7 @@ const sampleTransport = (transport: unknown, id = 'sample-cli', weight = 0.05) =
   ...validDeclarativeApp, id, weight, declarativeApp: { ...validDeclarativeApp.declarativeApp, transport }
 });
 
-it('publishes the new app transports only in v4 and skips future transports during validation', () => {
+it('publishes the new app transports only in v5 and skips future transports during validation', () => {
   const stable = { ...bundledRegistry.adapters[0]!, weight: 0.8 };
   const regular = { ...validDeclarativeApp, id: 'sample-oneshot', weight: 0.05 };
   const http = sampleTransport(httpTransport, 'sample-http');
@@ -584,8 +585,13 @@ it('publishes the new app transports only in v4 and skips future transports duri
   const future = sampleTransport({ type: 'future-tui', addedOption: true }, 'future-tui');
   const registry = validateRegistry({ ...bundledRegistry, adapters: [stable, regular, http, tui, future] });
   expect(registry.adapters.map(adapter => adapter.id)).toEqual([stable.id, regular.id, http.id, tui.id]);
-  expect(validateRegistry(publishedV4Registry(registry)).adapters.map(adapter => adapter.id)).toEqual([stable.id, regular.id, http.id, tui.id]);
-  for (const feed of [publishedV2Registry, publishedV3Registry]) {
+  const base = validateLegacyRegistry({ ...bundledRegistry, adapters: [stable, { ...regular, weight: 0.2 }] });
+  const v5 = publishedV5Registry(base, { published: base.published, adapters: [http, tui] });
+  expect(validateRegistry(v5).adapters.map(adapter => adapter.id)).toEqual([stable.id, regular.id, http.id, tui.id]);
+  expect(Date.parse(v5.published)).toBeGreaterThan(Date.parse(base.published));
+  expect(() => validateLegacyRegistry(v5)).toThrow('registry/v5-apps.json');
+  expect(() => validateLegacyRegistry({ ...base, adapters: [future] })).toThrow('registry/v5-apps.json');
+  for (const feed of [publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
     const legacy = validateRegistry(feed(registry));
     expect(legacy.adapters.map(adapter => adapter.id)).toEqual([stable.id, regular.id]);
     expect(legacy.adapters.at(-1)?.weight).toBeCloseTo(0.2);

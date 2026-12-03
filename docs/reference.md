@@ -1375,6 +1375,8 @@ models, signup URLs and hints, required `expires` cutoffs, zero-price
 verification settings, and versioned data-sharing disclosures, so running
 daemons hot-add and route new ephemeral free API promos on the next sync
 without a code release (see [router](router.md#3-slow-loop-hot-add-and-scout-mapping)).
+The static compatibility projections omit API adapters that require the newer
+catalog or vault-host fields, including Opper.
 `validateRegistry` checks the entire document. Stable weights total (0.8) and
 experimental weights total (0.2) when both tiers are present. Clients with
 transport-aware validation skip entries with future `declarative:app`
@@ -1391,9 +1393,10 @@ scraping and desktop IDE scraping are outside Grunt's adapter boundary.
 `declarative:app` entries declare how to install, authenticate, and run an app
 in its own sandbox. They carry versioned data-sharing disclosures and use an
 isolated app home. The runtime supports `oneshot-exec`, `acp`, `local-http`,
-and `pty-tui`. The last two require a daemon with transport support and appear
-in the canonical registry and v4 projection. The v1, v2, and v3 projections
-omit them.
+and `pty-tui`. Add the last two to `registry/v5-apps.json` and advance its
+`published` timestamp when changing those entries. The site merges that file
+with the base registry to produce `/v5/registry.json`. Released clients continue
+to use the raw base registry or the v1 through v4 projections.
 
 - **`local-http`** runs a CLI that exposes OpenAI-compatible chat completions.
   Configure `args` to bind the server to `127.0.0.1` or `::1`. Grunt can
@@ -1401,7 +1404,11 @@ omit them.
   `portPattern` to capture the origin or port from a complete stdout line when
   the server reports its address. A port capture implies `127.0.0.1`; an IPv6
   origin must use `http://[::1]:<port>`. Grunt checks that the sandboxed app
-  owns the listener. Set `apiPath` for chat completions and optionally
+  owns the listener. Linux places the app in a private network namespace and
+  bridges requests over Unix sockets. Linux apps that contact a remote service
+  must honor the standard HTTP(S) proxy environment variables. Grunt supplies
+  a proxy for public HTTP and HTTPS endpoints. macOS uses Seatbelt rules for
+  loopback binding and inbound traffic. Set `apiPath` for chat completions and optionally
   `healthPath` for readiness. Inference entries can pass native function tools
   through JSON or SSE. The server starts within `startupTimeoutMs` and stays
   warm between turns up to `idleTimeoutMs`. Request timeouts, process exits,
@@ -1409,8 +1416,8 @@ omit them.
 - **`pty-tui`** runs a terminal app in a private tmux pane for each turn. It
   requires `tmux` on the host and a CLI that enables bracketed paste. The
   optional `readyPattern` and `promptPattern` match the visible screen before
-  submission. For screen output, `promptPattern` also confirms the prompt is
-  available again. Grunt pastes the text and presses Enter, then waits
+  submission. Screen output requires the prompt to be printed again after
+  submission, or the CLI to exit successfully. Grunt pastes the text and presses Enter, then waits
   `settleMs` for output to settle. `persisted-json` reads a changed JSON file
   at `output.path` relative to the sandbox home and extracts a string with
   `output.textPath`. Use numeric segments or `last` to select array entries.
@@ -1421,8 +1428,8 @@ omit them.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
-If-None-Match. It reads the canonical registry from
-`https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json`.
+If-None-Match. Transport-aware daemons fetch
+`https://grunt.run/v5/registry.json`.
 An explicit `GRUNT_REGISTRY_URL` overrides this URL. It writes the
 valid registry and ETag atomically in a private `registry.json` in its existing
 config directory. A fetch or cache failure keeps the last good list, falling back

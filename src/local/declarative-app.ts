@@ -104,6 +104,7 @@ async function runTui(
   };
   let unregister: (() => void) | undefined;
   let screen = '';
+  let diagnostics = '';
   const ready = transport.readyPattern && new RegExp(transport.readyPattern);
   const promptPattern = transport.promptPattern && new RegExp(transport.promptPattern, 'm');
   const settle = transport.settleMs ?? 700;
@@ -116,6 +117,7 @@ async function runTui(
     const startup = performance.now();
     while (true) {
       screen = stripAnsi(await pane.screen());
+      diagnostics = screen;
       const state = await pane.state();
       if (state.exited) throw terminalError(screen);
       if (state.pasteReady && (!ready || ready.test(screen)) && (!promptPattern || promptPattern.test(screen))) break;
@@ -139,6 +141,9 @@ async function runTui(
       }
       const state = await pane.state();
       const idle = performance.now() - Math.max(lastChange, state.activity);
+      diagnostics = stripAnsi(state.output);
+      const lastOutputLine = diagnostics.split('\n').findLast(line => line.trim()) ?? '';
+      const freshPrompt = Boolean(promptPattern && promptPattern.test(lastOutputLine) && promptPattern.test(screen));
       if (idle >= settle || state.exited) {
         if (out.type === 'persisted-json' && file !== undefined && file !== initialOutput) {
           try {
@@ -146,27 +151,27 @@ async function runTui(
             if (typeof value === 'string' && value.trim()) return value;
           } catch { /* A CLI can be between writes. Wait for a complete reply. */ }
         }
-        if (out.type === 'screen-idle' && screen !== baseline && (!promptPattern || promptPattern.test(screen))) {
+        if (out.type === 'screen-idle' && screen !== baseline && (freshPrompt || state.succeeded)) {
           const response = screen.split('\n');
           const before = baseline.split('\n');
           let first = 0;
           while (first < before.length && before[first] === response[first]) first++;
           const changed = response.slice(first).join('\n');
           const sample = promptPattern && !textPattern ? changed.replace(promptPattern, '') : changed;
-          const classified = terminalError(sample);
-          if (classified.code !== 'upstream') throw classified;
           const match = textPattern?.exec(sample);
           const text = (textPattern ? match?.[1] ?? match?.[0] : sample)?.trim();
           if (text) return text;
+          const classified = terminalError(diagnostics);
+          if (classified.code !== 'upstream') throw classified;
         }
       }
-      if (state.exited) throw terminalError(screen);
+      if (state.exited) throw terminalError(diagnostics.replace(textPattern ?? /$^/, ''));
       if (idle > 30000) throw new SourceError('timeout', `${id} terminal stopped producing output`);
       await delay(50, undefined, { signal: active });
     }
   } catch (error) {
     if (signal.aborted || error instanceof SourceError && error.code === 'timeout') {
-      const classified = terminalError(screen);
+      const classified = terminalError(textPattern ? diagnostics.replace(textPattern, '') : diagnostics);
       if (classified.code !== 'upstream') throw classified;
     }
     throw error;
@@ -222,7 +227,7 @@ function classifyCliError(id: string, combined: string, patterns?: DeclarativeAp
   if (patterns?.loggedOut && new RegExp(patterns.loggedOut, 'i').test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
   if (patterns?.refused && new RegExp(patterns.refused, 'i').test(sample)) return new SourceError('refused', `${id} refused the request`);
   if (/quota|rate.?limit|usage.?limit|too many requests|credits?.*exhaust/i.test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
-  if (/not logged in|logged out|sign.?in|unauthorized|authentication required|login required|401/i.test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
+  if (/not logged in|logged out|sign.?in|unauthorized|authentication required|login required|\b401\b/i.test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
   return new SourceError('upstream', `${id} CLI request failed`);
 }
 
@@ -439,7 +444,7 @@ export class DeclarativeApp implements Source {
     try {
       const backend = this.options.backend ?? await requireSandboxBackend();
       const visible = sandboxPathsFor(backend, paths.pkg, reqDir);
-      const { mounts } = await collectHostRuntimeMounts({ needsUv: adapter.declarativeApp.installer.type === 'uv' });
+      const { mounts, nodeBin } = await collectHostRuntimeMounts({ needsUv: adapter.declarativeApp.installer.type === 'uv' });
       const spec: SandboxMountSpec = {
         mode: 'run',
         pkgDir: paths.pkg,
@@ -490,7 +495,7 @@ export class DeclarativeApp implements Source {
         if (execution === 'delegated') delete httpRequest.expectedFunctionCall;
         return await this.http.complete({
           id: this.id, key: JSON.stringify([adapter.declarativeApp, binaryRelPath, adapter.model]), program: binInSandbox,
-          paths, spec, backend, request: httpRequest, transport, model: adapter.model ?? request.model, signal,
+          paths, spec, backend, sandboxNode: nodeBin, request: httpRequest, transport, model: adapter.model ?? request.model, signal,
           dispatch: () => { dispatched = true; },
           retainWorkspace: () => { retained = true; },
           classify: sample => classifyCliError(this.id, sample, transport.errors)

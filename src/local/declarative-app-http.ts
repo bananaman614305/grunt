@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { readFile, readdir, readlink, rm } from 'node:fs/promises';
 import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
+import type { Socket } from 'node:net';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -9,6 +10,7 @@ import { safeApiPath } from '../registry.js';
 import type { DeclarativeAppTransport } from '../registry.js';
 import { registerAppTransport, spawnSandboxed } from './app-sandbox.js';
 import type { AppSandboxPaths, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
+import { openLinuxHttpNetwork, sandboxHttpBootstrap } from './app-http-network.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import { readBoundedJson } from './http-transport.js';
 import { killProcessGroup, stripAnsi } from './process-utils.js';
@@ -47,21 +49,26 @@ async function descendants(pid: number): Promise<number[]> {
 async function checkListener(origin: string, pid: number): Promise<boolean> {
   const [, port] = /:([0-9]+)$/.exec(origin)!;
   if (process.platform === 'linux') {
+    const ownNet = await readlink('/proc/self/ns/net');
+    const children = await descendants(pid);
+    const namespaces = await Promise.all(children.map(child => readlink(`/proc/${child}/ns/net`).catch(() => undefined)));
+    const isolated = children[namespaces.findIndex(namespace => namespace && namespace !== ownNet)];
+    if (!isolated) return false;
     const portHex = Number(port).toString(16).toUpperCase().padStart(4, '0');
-    const tables = await Promise.all(['/proc/net/tcp', '/proc/net/tcp6'].map(path => readFile(path, 'utf8').catch(error => {
+    const tables = await Promise.all(['tcp', 'tcp6'].map(table => readFile(`/proc/${isolated}/net/${table}`, 'utf8').catch(error => {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
       throw error;
     })));
     const listeners = tables.join('\n').split('\n').map(line => line.trim().split(/\s+/))
-      .filter(row => row[3] === '0A' && row[1]?.endsWith(`:${portHex}`));
+      .filter(row => row[3] === '0A');
     if (!listeners.length) return false;
     const addresses = ['0100007F', '00000000000000000000000001000000'];
     if (listeners.some(row => !addresses.includes(row[1]!.split(':')[0]!))) {
       throw new SourceError('refused', 'Declarative HTTP app must bind its API to loopback');
     }
     const expected = addresses[origin.includes('[::1]') ? 1 : 0];
-    const inodes = new Set(listeners.filter(row => row[1]!.startsWith(`${expected}:`)).map(row => `socket:[${row[9]}]`));
-    for (const child of await descendants(pid)) {
+    const inodes = new Set(listeners.filter(row => row[1] === `${expected}:${portHex}`).map(row => `socket:[${row[9]}]`));
+    for (const child of children) {
       const directory = `/proc/${child}/fd`;
       const fds = await readdir(directory).catch(() => []);
       const links = await Promise.all(fds.map(fd => readlink(`${directory}/${fd}`).catch(() => '')));
@@ -93,28 +100,44 @@ async function checkListener(origin: string, pid: number): Promise<boolean> {
 
 // Use a direct socket to the literal address. This never follows redirects or
 // inherits a proxy setting and never adds host-side API credentials.
-function localRequest(origin: string, path: string, signal: AbortSignal, body?: string): Promise<Response> {
+function localRequest(origin: string, path: string, signal: AbortSignal, socket?: Socket, body?: string): Promise<Response> {
   if (!loopbackHttpOrigin(origin) || !safeApiPath(path)) throw new SourceError('refused', 'Invalid declarative HTTP endpoint');
   return new Promise((resolve, reject) => {
     const req = httpRequest(origin + path, {
-      signal, agent: false,
+      signal, ...(socket ? { createConnection: () => socket } : { agent: false }),
       method: body === undefined ? 'GET' : 'POST',
       ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } })
     }, incoming => {
-      const status = incoming.statusCode ?? 500;
-      const headers = new Headers();
-      for (const [name, value] of Object.entries(incoming.headers)) if (typeof value === 'string') headers.set(name, value);
-      const empty = status === 204 || status === 205 || status === 304;
-      if (empty) incoming.resume();
-      resolve(new Response(empty ? null : Readable.toWeb(incoming) as ReadableStream<Uint8Array>, { status, headers }));
+      try {
+        const status = incoming.statusCode;
+        if (status === undefined || status < 200 || status > 599) {
+          throw new SourceError('upstream', 'Declarative HTTP app returned an invalid status');
+        }
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(incoming.headers)) if (typeof value === 'string') headers.set(name, value);
+        const empty = status === 204 || status === 205 || status === 304;
+        if (empty) incoming.resume();
+        resolve(new Response(empty ? null : Readable.toWeb(incoming) as ReadableStream<Uint8Array>, { status, headers }));
+      } catch (error) {
+        incoming.destroy();
+        reject(error);
+      }
+    });
+    req.on('upgrade', (_response, upgraded) => {
+      upgraded.destroy();
+      reject(new SourceError('upstream', 'Declarative HTTP app returned an unexpected protocol upgrade'));
     });
     req.on('error', reject);
+    if (socket) req.on('socket', () => socket.resume());
     req.end(body);
   });
 }
 
 export class LocalHttpApp {
-  private server?: { key: string; pid: number; origin: string | undefined; stop(): Promise<void>; log(): string; stopped: AbortSignal };
+  private server?: {
+    key: string; pid: number; origin: string | undefined; stop(): Promise<void>; log(): string; stopped: AbortSignal;
+    request(origin: string, path: string, signal: AbortSignal, body?: string): Promise<Response>;
+  };
   private idle?: NodeJS.Timeout;
 
   async close() {
@@ -124,7 +147,7 @@ export class LocalHttpApp {
 
   async complete(options: {
     id: string; key: string; program: string; transport: Transport; paths: AppSandboxPaths; spec: SandboxMountSpec;
-    backend: SandboxBackend; request: ModelRequest; model: string; signal: AbortSignal;
+    backend: SandboxBackend; sandboxNode: string; request: ModelRequest; model: string; signal: AbortSignal;
     dispatch(): void; retainWorkspace(): void; classify(text: string): SourceError;
   }) {
     const { id, transport, request, signal } = options;
@@ -149,7 +172,7 @@ export class LocalHttpApp {
         } : {})
       });
       options.dispatch();
-      const response = await localRequest(origin, transport.apiPath, active, body);
+      const response = await server.request(origin, transport.apiPath, active, body);
       let result;
       if (!response.ok) {
         const payload = await readBoundedJson(response, active, MAX_BYTES).catch(() => ({}));
@@ -184,7 +207,7 @@ export class LocalHttpApp {
     }
   }
 
-  private async start({ key, program, transport, paths, spec, backend, signal, classify, retainWorkspace }: Parameters<LocalHttpApp['complete']>[0]) {
+  private async start({ key, program, transport, paths, spec, backend, sandboxNode, signal, classify, retainWorkspace }: Parameters<LocalHttpApp['complete']>[0]) {
     const startSignal = AbortSignal.any([signal, AbortSignal.timeout(transport.startupTimeoutMs ?? 15000)]);
     const urlPattern = transport.urlPattern && new RegExp(transport.urlPattern);
     const portPattern = transport.portPattern && new RegExp(transport.portPattern);
@@ -192,8 +215,19 @@ export class LocalHttpApp {
     const port = usesPort ? await allocatePort() : undefined;
     startSignal.throwIfAborted();
     const workDir = spec.workDir;
-    const child = await spawnSandboxed(program, transport.args.map(arg => arg.replaceAll('{{port}}', String(port ?? ''))),
-      spec, { backend, stdio: ['ignore', 'pipe', 'pipe'] });
+    const network = backend.kind === 'bwrap' ? await openLinuxHttpNetwork() : undefined;
+    const args = transport.args.map(arg => arg.replaceAll('{{port}}', String(port ?? '')));
+    let child;
+    try {
+      child = await spawnSandboxed(network ? sandboxNode : program,
+        network ? ['--eval', sandboxHttpBootstrap, '--', program, ...args] : args,
+        { ...spec, localHttp: network ? { bridgeDir: network.directory } : {} },
+        { backend, stdio: [network ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      await network?.close();
+      throw error;
+    }
+    child.stdin?.on('error', () => {});
     retainWorkspace();
     const stopped = new AbortController();
     let output = '', stdout = '';
@@ -202,11 +236,17 @@ export class LocalHttpApp {
     let closing: Promise<void> | undefined;
     const server = {
       key, pid: child.pid ?? 0, origin: undefined as string | undefined, stopped: stopped.signal, log: () => output,
+      async request(origin: string, path: string, active: AbortSignal, body?: string) {
+        const socket = await network?.socket(child, origin, active);
+        try { return await localRequest(origin, path, active, socket, body); }
+        catch (error) { socket?.destroy(); throw error; }
+      },
       stop: () => closing ??= (async () => {
         stopped.abort(classify(output));
         unregister?.();
         killProcessGroup(child.pid);
         await closed;
+        await network?.close();
         await rm(workDir, { recursive: true, force: true }).catch(() => {});
         if (this.server === server) delete this.server;
       })()
@@ -236,7 +276,7 @@ export class LocalHttpApp {
             throw new SourceError('refused', 'Declarative HTTP app announced an invalid loopback endpoint');
           }
           if (await checkListener(origin, server.pid)) {
-            if (!transport.healthPath || await this.healthy(origin, transport.healthPath, active)) {
+            if (!transport.healthPath || await this.healthy(server.request, origin, transport.healthPath, active)) {
               active.throwIfAborted();
               server.origin = origin;
               return server;
@@ -256,9 +296,9 @@ export class LocalHttpApp {
     }
   }
 
-  private async healthy(origin: string, path: string, signal: AbortSignal): Promise<boolean> {
+  private async healthy(request: NonNullable<LocalHttpApp['server']>['request'], origin: string, path: string, signal: AbortSignal): Promise<boolean> {
     try {
-      const response = await localRequest(origin, path, AbortSignal.any([signal, AbortSignal.timeout(500)]));
+      const response = await request(origin, path, AbortSignal.any([signal, AbortSignal.timeout(500)]));
       await response.body?.cancel();
       return response.ok;
     } catch { return false; }

@@ -8,8 +8,9 @@ import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
-// The canonical registry carries capabilities that the older Pages projections omit.
-export const REGISTRY_URL = 'https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json';
+// Only transport-aware clients fetch this projection. Released clients keep
+// using the strict raw registry or one of the earlier Pages projections.
+export const REGISTRY_URL = 'https://grunt.run/v5/registry.json';
 // Synchronous read of the private cached registry when newer than the bundle,
 // so synced adapters are recognized before they ship in a release bundle.
 export function readEffectiveRegistry(directory: string): Registry {
@@ -71,7 +72,8 @@ export class RegistrySync {
       if (this.accepts(registry)) {
         this.current = registry;
         this.legacyFeed = this.options.url || saved.feed === 'canonical' ? undefined : saved.feed === 4 ? 4 : saved.feed === 3 ? 3 : saved.feed === 2 ? 2 : 1;
-        this.etag = this.legacyFeed === undefined && typeof saved.etag === 'string' ? saved.etag : undefined;
+        if (saved.feed === 5) this.legacyFeed = undefined;
+        this.etag = (this.options.url || saved.feed === 5) && typeof saved.etag === 'string' ? saved.etag : undefined;
       }
     } catch { /* A missing or damaged cache uses the packaged registry. */ }
     this.options.changed?.(this.current);
@@ -91,7 +93,7 @@ export class RegistrySync {
         const registry = this.options.url ? source : publishedRegistry(source);
         if (!this.accepts(registry, true)) throw new Error('Registry unavailable');
         const etag = response.headers.get('ETag') ?? undefined;
-        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: 'canonical' }));
+        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: this.options.url ? 'canonical' : 5 }));
         this.current = registry; this.etag = etag; this.legacyFeed = undefined;
         this.options.changed?.(registry);
       } else if (response.status !== 304) {

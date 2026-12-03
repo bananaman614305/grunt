@@ -63,6 +63,7 @@ describe("grunt.run landing page", () => {
     expect(siteWorkflow).toContain("dist/site/v3/registry.json");
     expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json --publish dist/site/v4/registry.json");
     expect(siteWorkflow).toContain("dist/site/v4/registry.json");
+    expect(siteWorkflow).toContain("src/registry.ts registry/adapters.json --publish-v5 registry/v5-apps.json dist/site/v5/registry.json");
     expect(siteWorkflow).toContain("dist/site/.nojekyll");
     expect(siteWorkflow).toContain("site/CNAME");
     expect(siteWorkflow).toContain("site/favicon.svg");

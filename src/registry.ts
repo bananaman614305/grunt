@@ -1124,17 +1124,56 @@ function legacyModalities(registry: Registry, supportedImages = legacyImageAdapt
   return { ...registry, adapters: registry.adapters.map(adapter => supportedImages.has(adapter.id) || !adapter.modalities.includes('image')
     ? adapter : { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') }) };
 }
+const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapter)
+  && ['local-http', 'pty-tui'].includes(adapter.declarativeApp.transport.type);
+
+// The raw file is still fetched by released clients with a strict schema.
+export function validateLegacyRegistry(value: unknown): Registry {
+  const registry = validateRegistry(value);
+  if (registry.adapters.length !== (value as Registry).adapters.length || registry.adapters.some(requiresV5Transport)) {
+    throw new Error('Add new app transports to registry/v5-apps.json');
+  }
+  return registry;
+}
+
+export function publishedV5Registry(base: Registry, value: unknown, now = Date.now()): Registry {
+  const overlay = record(value);
+  if (!overlay || !Array.isArray(overlay.adapters) || Object.keys(overlay).some(key => !['published', 'adapters'].includes(key))) {
+    throw new Error('Invalid v5 app registry');
+  }
+  const entries: unknown[] = overlay.adapters;
+  if (!entries.length && overlay.published === undefined) return publishedRegistry(base, now);
+  if (typeof overlay.published !== 'string' || !PUBLISHED_PATTERN.test(overlay.published)
+    || !Number.isFinite(Date.parse(overlay.published))
+    || entries.some(entry => adapterErrors(entry).length || !requiresV5Transport(entry as Adapter))) {
+    throw new Error('Invalid v5 app registry');
+  }
+  const adapters = [...base.adapters, ...entries as Adapter[]].map(adapter => ({ ...adapter }));
+  for (const tier of ['stable', 'experimental'] as const) {
+    const group = adapters.filter(adapter => adapter.tier === tier);
+    const original = group.reduce((sum, adapter) => sum + adapter.weight, 0);
+    for (const adapter of group) adapter.weight *= TIER_TOTALS[tier] / original;
+  }
+  // An older client may have cached the same base publication. Give the
+  // extended feed a newer timestamp so it can replace that strict subset.
+  const result = { ...base, adapters, published: new Date(Math.max(Date.parse(base.published), Date.parse(overlay.published)) + 1).toISOString() };
+  return publishedRegistry(validateRegistry(result), now);
+}
+
 // v4 clients require their original installer and modality declarations.
 export function publishedV4Registry(registry: Registry, now = Date.now()): Registry {
-  return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now), adapter => !postV4Adapters.has(adapter.id)), v4ImageAdapters));
+  return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
+    adapter => !postV4Adapters.has(adapter.id) && !requiresV5Transport(adapter)), v4ImageAdapters));
 }
 function legacyFeed(registry: Registry): Registry {
   const { declarativeMigrations: _migrations, openAiMigrations: _openAiMigrations, nativeBrowserAuth: _nativeBrowserAuth, ...legacy } = registry;
-  return legacy;
+  // The released static-feed clients reject these fields. Keep the adapter's
+  // catalog and credential checks intact in the feeds that support them.
+  return projectPublishedRegistry(legacy, adapter => !isDeclarativeAdapter(adapter)
+    || adapter.declarative.catalog === undefined && adapter.declarative.vaultHosts === undefined);
 }
 const requiresV4DeclarativeApp = (adapter: Adapter) =>
-  isDeclarativeAppAdapter(adapter) && (adapter.declarativeApp.seedFiles !== undefined
-    || adapter.declarativeApp.transport.type === 'local-http' || adapter.declarativeApp.transport.type === 'pty-tui');
+  isDeclarativeAppAdapter(adapter) && (adapter.declarativeApp.seedFiles !== undefined || requiresV5Transport(adapter));
 function stripV4DeclarativeAppFields(registry: Registry): Registry {
   return {
     ...registry,
@@ -1202,7 +1241,16 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
 }
 
 if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const registry = validateRegistry(JSON.parse(readFileSync(process.argv[2] ?? 'registry/adapters.json', 'utf8')));
+  const input = process.argv[2] ?? 'registry/adapters.json';
+  const data: unknown = JSON.parse(readFileSync(input, 'utf8'));
+  const registry = input === 'registry/adapters.json' ? validateLegacyRegistry(data) : validateRegistry(data);
+  const publishV5 = process.argv.indexOf('--publish-v5');
+  if (publishV5 > 0) {
+    const [apps, output] = process.argv.slice(publishV5 + 1);
+    if (!apps || !output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v5 <app-input> <output>');
+    const extended = publishedV5Registry(validateLegacyRegistry(data), JSON.parse(readFileSync(apps, 'utf8')));
+    writeFileSync(output, `${JSON.stringify(extended, null, 2)}\n`);
+  }
   // `tsx src/registry.ts <input> --publish <output>` writes the v4 compatibility feed.
   // `tsx src/registry.ts <input> --publish-v3 <output>` omits v4 declarativeApp fields (seedFiles, logoutArgs) for 0.10.26.
   // `tsx src/registry.ts <input> --publish-v2 <output>` also restricts image/cloudflare to what 0.10.22 to 0.10.25 accept.
