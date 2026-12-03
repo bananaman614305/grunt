@@ -177,10 +177,9 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 
 - **Score.** Each success or failure updates the route's reliability, latency
   and failure cost in `SourceStatus`, and this persists in routing history.
-  Within the winning quality tier, the weighted draw uses
-  `registry weight × routingWeight`: the static adapter weight from the git
-  registry times the route's local observations. The daemon reads no remote
-  score, and speed never overrides quality tier.
+  Within the winning quality tier, the draw combines the catalog weight,
+  fresh fleet health and workload-specific local reliability and latency.
+  The distribution and fleet fallback are described in §4.
 - **Idle first.** A first draw and a fallback (the bound source failed or is
   benched) prefer routes with no active request within the winning quality tier
   and use a busy route only when no idle route in that tier is eligible. Both
@@ -409,28 +408,44 @@ Every event uses the same `distinct_id`: the SHA-256 hash of
 in the config directory. The raw id never leaves the machine. Events set
 `$process_person_profile: false` (no person profiles), `$geoip_disable: true`
 (no location lookup) and a deterministic `$insert_id` and `uuid` per install,
-event and UTC day, so a later send of the same day replaces the earlier one.
+event and UTC time bucket. Retries retain the same identity.
 
 | Event | When | Properties |
 |---|---|---|
 | `daemon_heartbeat` | After every registry sync | `version`, `os`, `arch`, `open_routes`, `enabled_sources` |
-| `route_daily_summary` | After every registry sync, one per listed route with activity today or unacknowledged activity yesterday | `version`, `route`, `ok`, `failed`, `quota`, `auth`, `latency_ms`, `signup_ok`, `signup_failed`, `retired` |
+| `route_bucket_summary` | Every 15 minutes for completed active UTC slots on listed routes | `version`, `route`, `ok`, `failed`, `quota`, `auth`, `latency_ms`, `ok_tool`, `tool_fault`, `transient_fail`, `auth_or_refused`, `ttft_p50_ms`, `failure_cost_ms`, `signup_ok`, `signup_failed`, `retired` |
 | `setup_completed` | Queued by `usegrunt setup` when it finishes; the daemon sends it once setup releases its session, or on the next sync | `version`, `os`, `arch`, `sources_configured` |
 
-Route counts: successful replies (`ok`), upstream/timeout/refused failures
-(`failed`), quota failures (`quota`), logged-out/not-installed failures
-(`auth`), background signup outcomes (`signup_ok`, `signup_failed`), the
-smoothed success latency rounded to 100 ms, and whether the route is retired.
-Only routes the current registry lists are sent. Yesterday's totals are dropped
-after PostHog accepts them. Counters live in memory, so a restart loses part of
-a day. Nothing else is sent: no prompts, responses, tool data, keys, grants,
+Each active bucket includes reply and signup counts, mean failure cost, smoothed
+completion latency and approximate median first-output latency (power-of-two
+millisecond bins). Unacknowledged buckets remain in memory for up to a day.
+Restarting the daemon loses unsent buckets. Nothing else is sent: no prompts, responses, tool data, keys, grants,
 emails, provider error text, request ids, model names, paths or hosts.
 
 Sends never block routing, registry sync or daemon startup, and setup makes no
 telemetry request, so it never waits on the network. Each request has a
 10-second timeout and refuses redirects. A scheduled workflow (`.github/workflows/npm-stats.yml`)
-adds the daily `usegrunt` npm download count as `npm_daily_downloads`. The
-routing weight stays local (§2); the daemon reads nothing back.
+adds the daily `usegrunt` npm download count as `npm_daily_downloads`. Pages rebuilds the static fleet overlay every 15 minutes. Set the repository
+Actions secret `POSTHOG_READ_KEY` to a US PostHog personal key restricted to
+project 440416 with `query:read`. Without it the builder emits neutral routes.
+For offline verification, pass a JSON array of aggregate query rows as the
+second argument to `node scripts/build-signals.mjs OUTPUT [FIXTURE]`.
+
+The fast window covers one hour and uses a seven-day prior with eight
+pseudo-observations. Demotion needs failures from three installs in that
+class. Quota only starts a local cooldown. Tool faults affect tool requests,
+and a signup stop affects background acquisition. New eligible draws mix
+power-law weights (exponent 2.5) with 8% canary traffic. Three local green
+responses can recover a route before the next overlay. The daemon revalidates
+the overlay by ETag every 15 minutes and uses local history alone after a
+fetch failure or when the publication is more than two hours old. When using a
+custom registry, set `GRUNT_SIGNALS_URL` to its matching overlay to enable fleet
+weighting.
+
+Daily scouting reads public model catalogs and caches consecutive daily probe
+observations in Actions. A draft PR carries the evidence for newly free models,
+probation, or retirement. Protected and unavailable catalogs remain inconclusive.
+A disappeared model must previously have been observed in the catalog.
 
 ## Operator fixes in this change
 

@@ -52,8 +52,9 @@ function expectAllowlisted(event: TelemetryEvent, keys: readonly string[]) {
 
 it('sends a heartbeat and listed route totals in one US PostHog batch with only allowlisted fields', async () => {
   const { received, env } = await posthog();
-  const sent = telemetry(await directory(), env);
-  sent.record('kilo', 'ok', 1240);
+  const clock = { at: now };
+  const sent = telemetry(await directory(), env, clock);
+  sent.record('kilo', 'ok', 1240, true, 125);
   sent.record('kilo', 'quota');
   sent.record('kilo', 'logged_out');
   sent.record('kilo', 'upstream');
@@ -61,6 +62,7 @@ it('sends a heartbeat and listed route totals in one US PostHog batch with only 
   sent.signup('kilo', true);
   sent.signup('zro', false);
   sent.record('PRIVATE-unlisted-route', 'ok', 10);
+  clock.at += 15 * 60000;
   await sent.exchange();
   expect(received).toHaveLength(1);
   expect(received[0]!.path).toBe('/batch/');
@@ -71,23 +73,32 @@ it('sends a heartbeat and listed route totals in one US PostHog batch with only 
     version: '1.2.3', os: process.platform, arch: process.arch, open_routes: 2, enabled_sources: 5, $insert_id: `hb:${DISTINCT}:2026-11-27` } });
   expect(routes.map(route => route.properties.route)).toEqual(['kilo', 'zro']);
   for (const route of routes) expectAllowlisted(route, ROUTE_SUMMARY_KEYS);
-  expect(routes[0]!.properties).toEqual({ version: '1.2.3', route: 'kilo', ok: 1, failed: 1, quota: 1, auth: 1, latency_ms: 1200, signup_ok: 1, signup_failed: 0,
-    retired: false, $insert_id: `route:${DISTINCT}:2026-11-27:kilo`, $process_person_profile: false, $geoip_disable: true });
+  expect(routes[0]!.properties).toEqual({ version: '1.2.3', route: 'kilo', ok: 1, failed: 1, quota: 1, auth: 1, latency_ms: 1200, ok_tool: 1, tool_fault: 0, transient_fail: 1, auth_or_refused: 1, failure_cost_ms: 0, ttft_p50_ms: 128, signup_ok: 1, signup_failed: 0,
+    retired: false, $insert_id: `route:${DISTINCT}:2026-11-27T15:00:kilo`, $process_person_profile: false, $geoip_disable: true });
   expect(routes[1]!.properties).toMatchObject({ route: 'zro', signup_failed: 1, retired: true });
 });
 
-it('keeps insert ids and uuids stable within a day so later totals replace earlier ones', async () => {
-  const { received, env } = await posthog();
-  const clock = { at: now };
+it('uploads each completed active slot once and keeps retries identical', async () => {
+  let status = 503;
+  const { received, env } = await posthog((_req, res) => res.writeHead(status).end());
+  const clock = { at: now + 14 * 60000 };
   const sent = telemetry(await directory(), env, clock);
   sent.record('kilo', 'ok', 100);
-  await sent.exchange();
-  sent.record('kilo', 'ok', 100);
-  clock.at += 60 * 60 * 1000;
-  await sent.exchange();
-  const [first, second] = received.map(request => request.body.batch);
-  expect(second!.map(event => [event.uuid, event.properties.$insert_id, event.timestamp])).toEqual(first!.map(event => [event.uuid, event.properties.$insert_id, event.timestamp]));
-  expect(second![1]!.properties.ok).toBe(2);
+  await sent.exchange(false);
+  expect(received).toHaveLength(0);
+  clock.at += 60000;
+  sent.record('kilo', 'timeout', 1500);
+  await sent.exchange(false);
+  status = 200;
+  await sent.exchange(false);
+  expect(received[0]!.body.batch).toEqual(received[1]!.body.batch);
+  clock.at += 15 * 60000;
+  await sent.exchange(false);
+  expect(received[2]!.body.batch).toHaveLength(1);
+  expect(received[2]!.body.batch[0]).toMatchObject({ timestamp: '2026-11-27T15:15:00.000Z',
+    properties: { ok: 0, transient_fail: 1, failure_cost_ms: 1500 } });
+  await sent.exchange(false);
+  expect(received).toHaveLength(3);
 });
 
 it('sends yesterday final totals and clears them only after a 2xx response', async () => {
@@ -99,9 +110,9 @@ it('sends yesterday final totals and clears them only after a 2xx response', asy
   clock.at = now;
   await sent.exchange();
   const ids = (index: number) => received[index]!.body.batch.map(event => String(event.properties.$insert_id));
-  expect(ids(0)).toEqual([`hb:${DISTINCT}:2026-11-27`, `route:${DISTINCT}:2026-11-26:kilo`]);
+  expect(ids(0)).toEqual([`hb:${DISTINCT}:2026-11-27`, `route:${DISTINCT}:2026-11-26T15:00:kilo`]);
   await sent.exchange();
-  expect(ids(1)).toContain(`route:${DISTINCT}:2026-11-26:kilo`);
+  expect(ids(1)).toContain(`route:${DISTINCT}:2026-11-26T15:00:kilo`);
   status = 200;
   await sent.exchange();
   await sent.exchange();
@@ -180,12 +191,14 @@ it('swallows unreachable hosts and refuses redirects', async () => {
   let followed = false;
   const target = await posthog(() => { followed = true; });
   const redirect = await posthog((_request, response) => { response.writeHead(307, { Location: `${target.env.GRUNT_POSTHOG_HOST}/batch/` }).end(); });
-  const sent = telemetry(dir, redirect.env, { at: now - 24 * 60 * 60 * 1000 });
+  const clock = { at: now - 24 * 60 * 60 * 1000 };
+  const sent = telemetry(dir, redirect.env, clock);
   sent.record('kilo', 'ok', 100);
+  clock.at += 15 * 60000;
   await sent.exchange();
   await sent.exchange();
   expect(followed).toBe(false);
-  expect(redirect.received[1]!.body.batch.map(event => String(event.properties.$insert_id))).toContain(`route:${DISTINCT}:2026-11-26:kilo`);
+  expect(redirect.received[1]!.body.batch.map(event => String(event.properties.$insert_id))).toContain(`route:${DISTINCT}:2026-11-26T15:00:kilo`);
 });
 
 it('keeps a newer setup event queued when an overlapping exchange fails after an earlier one succeeds', async () => {

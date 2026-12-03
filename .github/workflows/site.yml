@@ -2,7 +2,9 @@ name: site
 on:
   push:
     branches: [main]
-    paths: ["site/**", "registry/adapters.json", "src/registry.ts", ".github/workflows/site.yml"]
+    paths: ["site/**", "scripts/build-signals.mjs", "registry/adapters.json", "src/registry.ts", ".github/workflows/site.yml"]
+  schedule:
+    - cron: "*/15 * * * *"
   workflow_dispatch:
 permissions:
   contents: read
@@ -41,6 +43,10 @@ jobs:
           pnpm exec tsx src/registry.ts dist/site/v3/registry.json
           pnpm exec tsx src/registry.ts registry/adapters.json --publish dist/site/v4/registry.json
           pnpm exec tsx src/registry.ts dist/site/v4/registry.json
+      - name: Stage fleet signals
+        env:
+          POSTHOG_READ_KEY: ${{ secrets.POSTHOG_READ_KEY }}
+        run: node scripts/build-signals.mjs dist/site/v4/signals.json
       - name: Check staged site
         run: |
           test -f dist/site/index.html

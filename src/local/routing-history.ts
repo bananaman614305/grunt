@@ -47,10 +47,11 @@ export function nextRoutingPerformance(previous: RoutingPerformance | undefined,
   const old = previous && at - previous.at <= ROUTING_HISTORY_TTL_MS ? previous : undefined;
   const observedAt = Math.max(at, old?.at ?? at);
   const duration = Math.max(250, Math.min(30 * 60 * 1000, Number.isFinite(durationMs) ? durationMs : 10000));
+  const alpha = success ? .6 : .2;
   return { samples: Math.min(1000, (old?.samples ?? 0) + 1),
-    reliability: old ? old.reliability * .8 + Number(success) * .2 : Number(success),
+    reliability: old ? old.reliability * (1 - alpha) + Number(success) * alpha : Number(success),
     latencyMs: success ? old ? old.latencyMs * .7 + duration * .3 : duration : old?.latencyMs ?? 10000,
-    failureCostMs: old ? old.failureCostMs * .8 + (success ? 0 : duration) * .2 : success ? 0 : duration,
+    failureCostMs: old ? old.failureCostMs * (1 - alpha) + (success ? 0 : duration * alpha) : success ? 0 : duration,
     at: observedAt, ...(success ? { lastSuccessAt: Math.max(at, old?.lastSuccessAt ?? 0) } : old?.lastSuccessAt !== undefined ? { lastSuccessAt: old.lastSuccessAt } : {}) };
 }
 // A request-shape refusal never reached the provider: the request or Grunt is at fault, not the route.
