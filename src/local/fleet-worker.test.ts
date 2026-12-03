@@ -24,6 +24,14 @@ it('caps each installation, requires a quorum, checkpoints and serves a conditio
       expect(response.status).toBe(204);
       if (id !== 'c') expect((await (await collector.fetch(new Request(url))).json()).routes).toEqual({});
     }
+    // A third active install that reports success cannot supply failure quorum.
+    for (const id of ['a', 'b', 'c']) {
+      await send(new Request(new URL('/v4/ping', url), { method: 'POST', body: JSON.stringify({ installHash: id.repeat(64),
+        outcomes: Array.from({ length: 100 }, () => ({ route: 'zro', ok: id === 'c', tools: true })) }) }));
+    }
+    expect((await (await collector.fetch(new Request(url))).json()).routes.zro).toMatchObject({
+      fleetMultiplier: 1, toolMultiplier: 1, prior: { beta: 1, toolBeta: 1 }
+    });
     expect(alarm).toBeGreaterThan(Date.now());
     await collector.alarm();
     collector = start(); await initialized!;

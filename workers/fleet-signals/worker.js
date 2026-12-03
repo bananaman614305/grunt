@@ -38,7 +38,7 @@ export class FleetSignalsDO {
   async fetch(request) {
     if (request.method === 'GET') return this.snapshot();
     const batch = await readBatch(request);
-    if (!/^[a-f0-9]{64}$/.test(batch?.installHash ?? '') || !Array.isArray(batch.outcomes) || batch.outcomes.length > 128)
+    if (typeof batch?.installHash !== 'string' || !/^[a-f0-9]{64}$/.test(batch.installHash) || !Array.isArray(batch.outcomes) || batch.outcomes.length > 128)
       return new Response('Invalid batch', { status: 400 });
     const now = Date.now();
     for (const event of batch.outcomes) {
@@ -98,19 +98,23 @@ export class FleetSignalsDO {
     for (const [route, installs] of this.routes) {
       const active = Object.values(installs).filter(stat => now - stat.at < windowMs);
       if (active.length < 3) continue;
-      let alpha = 1, beta = 1, toolAlpha = 1, toolBeta = 1;
+      const generalQuorum = active.filter(s => s.losses > 0).length >= 3;
+      const toolQuorum = active.filter(s => s.toolLosses > 0).length >= 3;
+      let alpha = 1, beta = 1, toolAlpha = 1, toolBeta = 1, transientFail = 0, toolFault = 0;
       const ttft = [], tps = [];
       for (const s of active) {
         const decay = 2 ** (-(now - s.at) / (25 * 60_000));
-        alpha += decay * s.wins; beta += decay * s.losses;
-        toolAlpha += decay * s.toolWins; toolBeta += decay * s.toolLosses;
+        alpha += decay * s.wins;
+        toolAlpha += decay * s.toolWins;
+        if (generalQuorum) { beta += decay * s.losses; transientFail += s.losses; }
+        if (toolQuorum) { toolBeta += decay * s.toolLosses; toolFault += s.toolLosses; }
         for (const [latency, throughput] of s.speeds) {
           ttft.push({ value: latency, weight: decay });
           tps.push({ value: throughput, weight: decay });
         }
       }
       const distinctInstalls = active.length;
-      routes[route] = { fast: { distinctInstalls }, fleetMultiplier: Math.min(1, 2 * alpha / (alpha + beta)),
+      routes[route] = { fast: { distinctInstalls, transientFail, toolFault }, fleetMultiplier: Math.min(1, 2 * alpha / (alpha + beta)),
         toolMultiplier: Math.min(1, 2 * toolAlpha / (toolAlpha + toolBeta)), signupWeight: 1,
         prior: { alpha, beta, toolAlpha, toolBeta, distinctInstalls,
           ttftP50Ms: median(ttft, 1000), tpsP50: median(tps, 20) } };
