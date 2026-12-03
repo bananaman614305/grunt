@@ -2,7 +2,8 @@ import { expect, it } from 'vitest';
 import { FleetSignals, drawRoute } from './signals.js';
 import { nextRoutingPerformance } from './routing-history.js';
 import { buildSignals } from '../../scripts/build-signals.mjs';
-import { classify } from '../../scripts/registry-drift-check.mjs';
+import { bundledRegistry } from '../registry.js';
+import { classify, endpoint, frontierOffer } from '../../scripts/registry-drift-check.mjs';
 
 const now = new Date('2026-12-03T12:00:00Z');
 function overlay(values: Record<string, number>) {
@@ -71,9 +72,73 @@ it('distinguishes a catalog outage from confirmed disappearance, sustained failu
     const next = classify(adapter, { status: 'failed', http: 503 }, state, { transientInstalls: 3, ok: 0 }, '2026-12-0' + day);
     expect(Boolean(next.report.retirement)).toBe(day === 7);
     if (day < 7) expect(Boolean(next.report.probation)).toBe(day >= 2);
+    expect(next.report.evidence).toHaveLength(day);
+    expect(next.report.evidence[0]).toMatchObject({ date: '2026-12-01', status: 'failed', http: 503, fleet: { transientInstalls: 3, ok: 0 } });
     state = next.state;
   }
   const catalog = { status: 'ok', models: ['free'], free: ['free'] };
-  expect(classify(adapter, catalog, { models: ['known'] }, {}, '2026-12-03').report).toMatchObject({ missing: ['known'], promotions: ['free'], retirement: 'previously listed models disappeared' });
+  expect(classify(adapter, catalog, { models: ['known'], catalogDate: '2026-12-02' }, {}, '2026-12-03').report).toMatchObject({ missing: ['known'], promotions: ['free'], retirement: 'previously listed models disappeared' });
   expect(classify({ ...adapter, expires: '2026-12-02' }, { status: 'unavailable' }, {}, {}, '2026-12-03').report.retirement).toBe('expired offer');
+});
+
+it('resolves live, poor and candidate catalogs from API metadata and leaves unsupported adapters unprobed', () => {
+  const rows = [...bundledRegistry.adapters, ...(bundledRegistry.candidates ?? [])];
+  for (const [id, url] of Object.entries({
+    kilo: 'https://ai-gateway.kilo.ai/api/v1/models', orcarouter: 'https://api.orcarouter.ai/v1/models',
+    kyrune: 'https://kyrune.com/api/v1/models', axforge: 'https://api.axforge.ai/v1/models', copilot: undefined
+  })) {
+    const adapter = rows.find(row => row.id === id);
+    expect(adapter).toBeDefined();
+    expect(endpoint(bundledRegistry, adapter)).toBe(url);
+  }
+});
+it('requires explicit zero price and generation capability for a frontier promotion', () => {
+  const offer = { id: 'deepseek/deepseek-v4.1-flash-free', endpoint_capabilities: ['chat_completions'], pricing: { prompt: '0', completion: '0' } };
+  expect(frontierOffer(offer)).toBe(true);
+  expect(frontierOffer({ ...offer, endpoint_capabilities: [] })).toBe(false);
+  for (const id of ['Qwen3Guard-Gen-8B', 'Qwen3Guard-Stream-8B', 'gpt-5-moderation', 'deepseek-v4-classifier', 'qwen3-0.6b']) {
+    expect(frontierOffer({ ...offer, id })).toBe(false);
+  }
+});
+it('keeps recovery independent for transport and tool faults', async () => {
+  let clock = +now;
+  const values = { installs: 4, transientInstalls: 4, transientFail: 30, transientBucket: 1, toolInstalls: 4, toolFault: 20, toolBucket: 1 };
+  const signals = new FleetSignals('https://example.invalid', async () => Response.json({ ...overlay(values), generatedAt: new Date(clock).toISOString() }), () => clock);
+  await signals.refresh();
+  for (let i = 0; i < 3; i++) signals.observe('kilo', true, true);
+  clock += 900000;
+  await signals.refresh();
+  expect(signals.weight('kilo', true)).toBe(1);
+  values.toolBucket++;
+  await signals.refresh();
+  expect(signals.weight('kilo', false)).toBe(1);
+  expect(signals.weight('kilo', true)).toBeLessThan(1);
+  for (let i = 0; i < 3; i++) signals.observe('kilo', true, true);
+  values.transientBucket++;
+  await signals.refresh();
+  expect(signals.weight('kilo', true)).toBe(signals.weight('kilo', false));
+  expect(signals.weight('kilo', false)).toBeLessThan(1);
+});
+
+it('revalidates the public R2 object and expires its original timestamp after publication stops', async () => {
+  const object = 'https://signals.grunt.run/v4/signals.json';
+  let clock = +now, reads = 0;
+  const signals = new FleetSignals(undefined, async (url, init) => {
+    if (url === 'https://grunt.run/v4/signals.json') return Response.redirect(object, 302);
+    expect(url).toBe(object);
+    if (reads++ > 0) {
+      expect(new Headers(init?.headers).get('if-none-match')).toBe('"last-good"');
+      return new Response(null, { status: 304 });
+    }
+    return Response.json(overlay({ installs: 3, transientInstalls: 3, transientFail: 30 }), { headers: { ETag: '"last-good"' } });
+  }, () => clock);
+  await signals.refresh();
+  expect(signals.weight('kilo', false)).toBeLessThan(.1);
+  clock += 900000;
+  await signals.refresh();
+  expect(signals.weight('kilo', false)).toBeLessThan(.1);
+  clock += 7200000;
+  await signals.refresh();
+  expect(signals.weight('kilo', false)).toBe(1);
+  expect(reads).toBe(3);
 });

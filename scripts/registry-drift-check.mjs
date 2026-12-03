@@ -10,54 +10,68 @@ const publicModels = {
   'mistral-vibe': 'https://api.mistral.ai/v1/models', livekit: 'https://agent-gateway.livekit.cloud/v1/models',
   pollinations: 'https://gen.pollinations.ai/v1/models', beatapi: 'https://api.beatapi.io/v1/models',
   nous: 'https://inference-api.nousresearch.com/v1/models', numes: 'https://api.numes.ai/api/v1/models',
-  freepi: 'https://api.freepi.ai/v1/models', gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/models'
+  inferbase: 'https://api.inferbase.ai/v1/models', tokenrouter: 'https://api.tokenrouter.com/v1/models',
+  kyrune: 'https://kyrune.com/api/v1/models', axforge: 'https://api.axforge.ai/v1/models',
+  zro: 'https://zro.moonmath.ai/v1/models', tokenharbor: 'https://tokenharbor.ai/v1/models',
+  zai: 'https://api.z.ai/api/paas/v4/models'
 };
-function endpoint(registry, adapter) {
+export function endpoint(registry, adapter) {
   const api = adapter.declarative ?? registry.openAiMigrations?.[adapter.id] ?? registry.declarativeMigrations?.[adapter.id];
-  if (api?.baseUrl) {
-    const path = api.modelsEndpoint ?? (/\/chat\/completions$/.test(api.apiPath) ? api.apiPath.replace(/\/chat\/completions$/, '/models') : '/v1/models');
-    if (path.includes('{')) return;
-    return new URL(path, api.baseUrl).href;
-  }
-  if (publicModels[adapter.id]) return publicModels[adapter.id];
-  // A documented site can expose a public catalog even before a candidate has a driver.
-  if (adapter.docs || adapter.signup) return new URL('/v1/models', adapter.docs ?? adapter.signup).href;
+  const path = api?.modelsEndpoint ?? api?.compatibleApi?.catalogAvailabilityPath;
+  if (api?.baseUrl && path && !path.includes('{')) return new URL(path, api.baseUrl).href;
+  return publicModels[adapter.id];
+}
+export function frontierOffer(row) {
+  const name = row.id.split('/').at(-1);
+  // Only versioned frontier families with explicit generation capabilities qualify.
+  const family = /^(?:deepseek[-_.]v[4-9]|claude[-_.](?:opus|sonnet)|gpt-[5-9]|gemini-[3-9]|qwen-?[3-9](?:[.][0-9]+)?-(?:max|next|(?:coder-)?(?:235|397|480)b)|kimi-k[2-9]|glm-[5-9]|hy[3-9])(?:[.:-]|$)/i;
+  if (!family.test(name) || /guard|moderat|classifi|embed|rerank|reward|safety|tts|image-gen|transcrib/i.test([row.id, row.name, row.type, row.task].join(' '))) return false;
+  const chat = Array.isArray(row.endpoint_capabilities) && row.endpoint_capabilities.includes('chat_completions') || row.capabilities?.tool_calling === true
+    || ['text-generation', 'conversational'].includes(row.pipeline_tag)
+    || Array.isArray(row.architecture?.output_modalities) && row.architecture.output_modalities.includes('text')
+      && Array.isArray(row.supported_parameters) && row.supported_parameters.includes('tools');
+  return Boolean(chat && isCatalogOfferZeroPrice(row, undefined, Date.now(), true));
 }
 async function probe(url) {
-  if (!url) return { status: 'no public catalog' };
+  if (!url) return { status: 'unsupported catalog' };
   try {
     const signal = AbortSignal.timeout(8000);
     const response = await publicFetch(url, { redirect: 'error', signal, headers: { Accept: 'application/json' } });
     if (!response.ok) {
       await response.body?.cancel();
-      return { status: response.status >= 500 ? 'failed' : 'unavailable', http: response.status };
+      return { status: response.status >= 500 ? 'failed' : [401, 403].includes(response.status) ? 'auth-gated' : response.status === 404 ? 'unsupported catalog' : 'unavailable', http: response.status };
     }
     let body;
     try { body = await readBoundedJson(response, signal, 2 * 1024 * 1024); } catch { return { status: 'incomplete catalog' }; }
     if (!Array.isArray(body.data) || !body.data.every(m => typeof m?.id === 'string') || body.has_more || body.next || body.next_page_token) return { status: 'incomplete catalog' };
     const expired = body.data.filter(m => m.expiration_date && Date.parse(m.expiration_date) <= Date.now()).map(m => m.id);
     const models = body.data.map(m => m.id);
-    const free = body.data.filter(m => isCatalogOfferZeroPrice(m, undefined, Date.now(), true)
-      && /deepseek|claude|gpt-|gemini|qwen|kimi|glm-|hy[0-9]|mistral/i.test(m.id)).map(m => m.id);
-    return { status: 'ok', models, free, expired };
+    const free = body.data.filter(frontierOffer).map(m => m.id);
+    return { status: 'ok', http: response.status, models, free, expired };
   } catch (error) { return { status: error.code === 'refused' ? 'unavailable' : 'failed' }; }
 }
 
 export function classify(adapter, probe, previous, fast, date) {
   const yesterday = new Date(Date.parse(date) - DAY).toISOString().slice(0, 10);
-  const prior = previous?.date === date ? previous.prior ?? {} : previous?.date === yesterday ? previous : {};
+  // Older cache entries held streak totals without their dated observations.
+  const dated = previous?.evidence?.length ? previous : undefined;
+  const prior = dated?.date === date ? dated.prior ?? {} : dated?.date === yesterday ? dated : {};
   const failures = probe.status === 'failed' ? (prior.failures ?? 0) + 1 : 0;
   const deadDays = failures && fast?.transientInstalls >= 3 && !fast.ok ? (prior.deadDays ?? 0) + 1 : 0;
   const toolDays = fast?.toolFaultInstalls >= 3 && fast.toolFault > fast.okTool ? (prior.toolDays ?? 0) + 1 : 0;
   const expected = adapter.models ?? (adapter.model ? [adapter.model] : []);
-  const missing = probe.status === 'ok' ? expected.filter(id => previous?.models?.includes(id) && !probe.models.includes(id)) : [];
+  const missing = probe.status === 'ok' && previous?.catalogDate ? expected.filter(id => previous?.models?.includes(id) && !probe.models.includes(id)) : [];
   const promotions = (probe.free ?? []).filter(id => !expected.includes(id) && !previous?.free?.includes(id));
   const expired = adapter.expires && date > adapter.expires || expected.length && expected.every(id => probe.expired?.includes(id));
   const retirement = expired ? 'expired offer' : missing.length === expected.length && missing.length ? 'previously listed models disappeared'
     : deadDays >= 7 ? 'consecutive daily probe and fleet failures' : undefined;
-  const probation = !retirement && (toolDays >= 3 || failures >= 2) ? 'repeated tool faults or catalog failures' : undefined;
-  return { state: { date, prior: { failures: prior.failures, deadDays: prior.deadDays, toolDays: prior.toolDays }, failures, deadDays, toolDays, models: probe.models ?? previous?.models, free: probe.free ?? previous?.free },
-    report: { route: adapter.id, status: probe.status, http: probe.http, failures, deadDays, toolDays, promotions, missing, retirement, probation } };
+  const probation = retirement ? undefined : toolDays >= 3 ? 'consecutive days of tool faults at fleet quorum'
+    : failures >= 2 ? 'consecutive daily catalog failures' : undefined;
+  const evidence = [...(previous?.evidence ?? []).filter(day => day.date < date && Date.parse(date) - Date.parse(day.date) < 14 * DAY),
+    { date, endpoint: probe.endpoint, status: probe.status, http: probe.http, fleet: fast ?? null,
+      expected, present: expected.filter(id => probe.models?.includes(id)), expires: adapter.expires, expiredModels: probe.expired }];
+  return { state: { date, evidence, catalogDate: probe.status === 'ok' ? date : previous?.catalogDate, prior: { failures: prior.failures, deadDays: prior.deadDays, toolDays: prior.toolDays }, failures, deadDays, toolDays, models: probe.models ?? previous?.models, free: probe.free ?? previous?.free },
+    report: { route: adapter.id, status: probe.status, http: probe.http, failures, deadDays, toolDays, promotions, missing, previousCatalogDate: previous?.catalogDate, retirement, probation, evidence } };
 }
 
 export async function scan(registry, history, overlay, date, get = probe) {
@@ -72,7 +86,7 @@ export async function scan(registry, history, overlay, date, get = probe) {
       continue;
     }
     const result = await get(url, adapter);
-    const { state: next, report } = classify(adapter, result, history[adapter.id], overlay.routes?.[adapter.id]?.fast, date);
+    const { state: next, report } = classify(adapter, { ...result, endpoint: url }, history[adapter.id], overlay.routes?.[adapter.id]?.fast, date);
     state[adapter.id] = next;
     reports.push({ ...report, endpoint: url });
   }

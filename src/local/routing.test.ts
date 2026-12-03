@@ -1,3 +1,4 @@
+import { FleetSignals } from './signals.js';
 import { idleEvents } from './fixtures/opencode-events.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -1075,4 +1076,42 @@ it('carries preflight maxRequestBytes size-rejected route IDs on PoolExhaustedEr
   } finally {
     await router.close();
   }
+});
+
+it('keeps a route recovered after cooldown when the fleet republishes the same outage', async () => {
+  let clock = Date.now(), draw = 0, sequence = 0;
+  const fast = { distinctInstalls: 3, transientFail: 20, transientBucket: 10, toolFault: 3, toolBucket: 5 };
+  const signals = new FleetSignals('https://example.invalid', async () => Response.json({
+    generatedAt: new Date(clock).toISOString(), routes: { kilo: { fast, fleetMultiplier: .01, toolMultiplier: .1, signupWeight: 1 } }
+  }), () => clock);
+  const primary = source('kilo'), peer = source('opencode');
+  const pool = new Sources([primary, peer], { registry: () => launchRegistry, now: () => clock, random: () => draw,
+    fleetWeight: (id, tools) => signals.weight(id, tools) });
+  pool.setFeedback((id, outcome, _ms, tool) => signals.observe(id, outcome === 'ok', tool === true));
+  const ask = () => pool.complete({ ...request, sessionId: 'fleet-' + sequence++ }, AbortSignal.timeout(2000));
+  try {
+    vi.mocked(primary.complete).mockRejectedValueOnce(new SourceError('upstream', 'busy', 60, undefined, { httpStatus: 503 }));
+    await expect(ask()).resolves.toMatchObject({ text: 'opencode done' });
+    expect(primary.complete).toHaveBeenCalledTimes(1);
+    await signals.refresh();
+    await expect(ask()).resolves.toMatchObject({ text: 'opencode done' });
+    expect(primary.complete).toHaveBeenCalledTimes(1);
+    clock += 61000;
+    // The first interval includes the suppressed route’s canary share.
+    for (let i = 0; i < 3; i++) {
+      await expect(ask()).resolves.toMatchObject({ text: 'kilo done' });
+    }
+    expect(signals.weight('kilo', false)).toBe(1);
+    clock += 15 * 60000;
+    await signals.refresh();
+    expect(signals.weight('kilo', false)).toBe(1);
+    draw = .2;
+    await expect(ask()).resolves.toMatchObject({ text: 'kilo done' });
+    fast.toolBucket++;
+    await signals.refresh();
+    expect(signals.weight('kilo', false)).toBe(1);
+    fast.transientBucket++;
+    await signals.refresh();
+    expect(signals.weight('kilo', false)).toBe(.01);
+  } finally { await pool.close(); }
 });

@@ -9,6 +9,8 @@ function fleetQuery(daily) {
   const count = field => `sum(${value(field)})`;
   const fast = Object.entries(fields).map(([alias, field]) => `sumIf(${value(field)}, ${recent}) AS ${alias}`);
   return `SELECT properties.route AS route, ${fast.join(', ')},
+    maxIf(toUnixTimestamp(timestamp), ${value('transient_fail')} > 0) AS transientBucket,
+    maxIf(toUnixTimestamp(timestamp), ${value('tool_fault')} > 0) AS toolBucket,
     uniqExactIf(distinct_id, ${recent}) AS installs,
     uniqExactIf(distinct_id, ${recent} AND ${value('transient_fail')} > 0) AS transientInstalls,
     uniqExactIf(distinct_id, ${recent} AND ${value('tool_fault')} > 0) AS toolInstalls,
@@ -30,7 +32,8 @@ export function buildSignals(rows, listed, now = new Date()) {
     const n = key => Math.max(0, Number(row[key]) || 0);
     const fast = Object.fromEntries(Object.keys(fields).map(key => [key, n(key)]));
     Object.assign(fast, { distinctInstalls: n('installs'), ttftP50Ms: n('fastLatency'), failureCostMs: n('cost'),
-      toolFaultInstalls: n('toolInstalls'), transientInstalls: n('transientInstalls') });
+      transientBucket: n('transientBucket'), toolBucket: n('toolBucket'),
+      toolFaultInstalls: n('toolInstalls'), transientInstalls: n('transientInstalls'), signupInstalls: n('signupInstalls') });
     const rate = (ok, failed) => (ok + 1) / (ok + failed + 1);
     const slow7d = { okRate: rate(n('weekOk'), n('weekFail')), toolOkRate: rate(n('weekToolOk'), n('weekToolFault')),
       ttftP50Ms: n('weekLatency'), distinctInstalls: n('weekInstalls') };

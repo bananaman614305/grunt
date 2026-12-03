@@ -425,7 +425,18 @@ emails, provider error text, request ids, model names, paths or hosts.
 Sends never block routing, registry sync or daemon startup, and setup makes no
 telemetry request, so it never waits on the network. Each request has a
 10-second timeout and refuses redirects. A scheduled workflow (`.github/workflows/npm-stats.yml`)
-adds the daily `usegrunt` npm download count as `npm_daily_downloads`. Pages rebuilds the static fleet overlay every 15 minutes. Set the repository
+adds the daily `usegrunt` npm download count as `npm_daily_downloads`. The signals workflow replaces one R2 Standard object every 15 minutes after a successful query.
+The Pages release publishes a redirect at `/v4/signals.json`. Query failures
+leave the previous object and its original expiry intact. Site and registry releases
+run independently. Scheduled writes use no Pages deployments (2,880 R2 writes per
+30 days versus 1 million included monthly Class A operations on Standard).
+Pages Free includes 500 monthly builds. See [Pages limits](https://developers.cloudflare.com/pages/platform/limits/)
+and [R2 pricing](https://developers.cloudflare.com/r2/pricing/).
+
+For production, bind the public custom domain `signals.grunt.run` to a dedicated
+Standard bucket, set repository variable `SIGNALS_R2_BUCKET` to its name, and
+scope secret `SIGNALS_R2_TOKEN` to edit objects in that bucket. The workflow uses the
+existing Cloudflare account ID. Set the repository
 Actions secret `POSTHOG_READ_KEY` to a US PostHog personal key restricted to
 project 440416 with `query:read`. Without it the builder emits neutral routes.
 For offline verification, pass a JSON array of aggregate query rows as the
@@ -436,7 +447,9 @@ pseudo-observations. Demotion needs failures from three installs in that
 class. Quota only starts a local cooldown. Tool faults affect tool requests,
 and a signup stop affects background acquisition. New eligible draws mix
 power-law weights (exponent 2.5) with 10% canary traffic. Three local green
-responses can recover a route before the next overlay. The daemon revalidates
+responses recover a route locally. Republishing the same failure evidence
+preserves recovery. A new failure bucket or increased failure count resets
+recovery for that route and fault class. The daemon revalidates
 the overlay by ETag every 15 minutes and uses local history alone after a
 fetch failure or when the publication is more than two hours old. When using a
 custom registry, set `GRUNT_SIGNALS_URL` to its matching overlay to enable fleet
@@ -444,7 +457,15 @@ weighting.
 
 Daily scouting reads public model catalogs and caches consecutive daily probe
 observations in Actions. A draft PR carries the evidence for newly free models,
-probation, or retirement. Protected and unavailable catalogs remain inconclusive.
+probation, or retirement, including dated probe results, fleet fault counts,
+and distinct-install counts for each observed day (up to 14 days). A missing
+fleet sample is recorded as null. Protected and unsupported catalogs remain
+inconclusive. Candidate endpoint mappings follow the provider API documentation
+([Kyrune](https://kyrune.com/docs), [AxForge](https://axforge.ai/docs/glossary/),
+[Inferbase](https://inferbase.ai/docs/getting-started/quickstart), and
+[TokenRouter](https://www.tokenrouter.com/docs/openclaw-setup/)).
+Promotion requires zero pricing plus a supported frontier family and an explicit
+generation capability in the catalog metadata.
 A disappeared model must previously have been observed in the catalog.
 
 ## Operator fixes in this change

@@ -54,7 +54,7 @@ export function start(env = process.env) {
     ...(runtimeVersion ? { version: runtimeVersion } : {}) });
   sources.setFeedback((id, outcome, elapsed, tool, ttft) => {
     telemetry.record(id, outcome, elapsed, tool, ttft);
-    if (outcome !== 'quota' && outcome !== 'cancelled') signals.observe(id, outcome === 'ok', tool === true);
+    if (outcome === 'ok' || outcome === 'upstream' || outcome === 'timeout') signals.observe(id, outcome === 'ok', tool === true);
   });
 
   // The route the background pass is signing up shows as connecting in status.
