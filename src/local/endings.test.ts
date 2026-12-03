@@ -5,8 +5,10 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DiagnosticsStore, sanitizeDiagnosticEvent, withDiagnosticContext } from './diagnostics.js';
 import { SourceStatus } from './source-status.js';
-import { SourceError, completionEnding, endingOf, guardToolCalls, withEnding } from './source.js';
+import { SourceError, Sources, completionEnding, endingOf, guardToolCalls, withEnding } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
+import { createLocalApp } from './api.js';
+import { bundledRegistry } from '../registry.js';
 
 const HOUR = 3_600_000;
 const directories: string[] = [], stores: DiagnosticsStore[] = [];
@@ -56,9 +58,69 @@ it('rejects a tool-call ending with no call as an invalid sample, and leaves tex
   for (const finish of ['stop', 'content_filter', 'other', 'length']) { const reply = ended(finish); expect(guardToolCalls(reply, {})).toBe(reply); }
   const unknown: Completion = { text: 'No ending reported' }; expect(guardToolCalls(unknown, {})).toBe(unknown);
   const withCall = withEnding({ text: '', calls: [call] }, completionEnding('tool_calls', {}, true)); expect(guardToolCalls(withCall, {})).toBe(withCall);
-  // At its output budget the reply was cut off, not malformed.
+  // At its output budget the reply was cut off, not malformed (under tool_choice: auto).
   const cut = guardToolCalls(ended('tool_calls'), { maxTokens: 9 });
   expect(cut).toMatchObject({ text: 'I will call it now', finishReason: 'length' }); expect(endingOf(cut)?.finish).toBe('length');
+  // Under required or named tool_choice, even non-empty length-truncated replies without a valid required call are rejected.
+  const requiredReq = { maxTokens: 9, tools: [{ type: 'function' as const, function: { name: 'read', parameters: { type: 'object' } } }], expectedFunctionCall: { name: 'read' } };
+  expect(() => guardToolCalls({ text: 'Partial text cut at budget', finishReason: 'length' }, requiredReq))
+    .toThrow(expect.objectContaining({ code: 'upstream', diagnostics: { failureReason: 'response_tools', httpStatus: 200 } }));
+  expect(() => guardToolCalls({ text: 'Partial text', finishReason: 'length', calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{"broken":' } }] }, requiredReq))
+    .toThrow(expect.objectContaining({ code: 'upstream', diagnostics: { failureReason: 'response_tools', httpStatus: 200 } }));
+});
+
+it('rejects non-empty length-truncated replies without a required tool call over HTTP on both auto failover and explicit selection while preserving tool_choice auto text', async () => {
+  const readTool = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object' } } };
+  const adapters = ['zro', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
+  const makePool = () => {
+    const truncated: Source = {
+      id: 'zro', supportsFunctionTools: true, inferenceOnly: true, available: async () => true,
+      complete: vi.fn(async () => ({ text: 'Partial non-empty prose cut off at limit', finishReason: 'length' as const }))
+    };
+    const healthy: Source = {
+      id: 'numes', supportsFunctionTools: true, inferenceOnly: true, available: async () => true,
+      complete: vi.fn(async () => ({ text: '', calls: [{ id: 'c_read', type: 'function', function: { name: 'read', arguments: '{}' } }] }))
+    };
+    const pool = new Sources([truncated, healthy], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+    return { pool, app: createLocalApp(pool), truncated, healthy };
+  };
+
+  // 1. Automatic routing fails over to healthy peer; truncated source is not left ready.
+  const auto = makePool();
+  try {
+    const res = await auto.app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd: '/tmp', messages: [{ role: 'user', content: 'read file' }], tools: [readTool], tool_choice: { type: 'function', function: { name: 'read' } } })
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('X-Grunt-Source')).toBe('numes');
+    expect(auto.healthy.complete).toHaveBeenCalledOnce();
+    expect(auto.pool.status().sources.find(s => s.id === 'zro')).toMatchObject({ state: 'error', toolRoutable: false });
+  } finally { await auto.pool.close(); }
+
+  // 2. Explicit selection rejects with provider error instead of HTTP 200.
+  const explicit = makePool();
+  try {
+    const res = await explicit.app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'zro', cwd: '/tmp', messages: [{ role: 'user', content: 'read file' }], tools: [readTool], tool_choice: 'required' })
+    });
+    expect(res.status).toBe(429);
+    expect(explicit.pool.status().sources.find(s => s.id === 'zro')).toMatchObject({ state: 'error', toolRoutable: false });
+    expect(explicit.healthy.complete).not.toHaveBeenCalled();
+  } finally { await explicit.pool.close(); }
+
+  // 3. tool_choice: auto still accepts normal text completion.
+  const autoText = makePool();
+  vi.mocked(autoText.truncated.complete).mockResolvedValueOnce({ text: 'Normal text reply.' });
+  try {
+    const res = await autoText.app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'zro', cwd: '/tmp', messages: [{ role: 'user', content: 'answer' }], tools: [readTool], tool_choice: 'auto' })
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json() as { choices: [{ message: { content: string } }] }).choices[0].message.content).toBe('Normal text reply.');
+  } finally { await autoText.pool.close(); }
 });
 it('reaches the pool as a failed attempt that is not a provider outage', async () => {
   const journal = await DiagnosticsStore.open({ directory: await dir() }); stores.push(journal);

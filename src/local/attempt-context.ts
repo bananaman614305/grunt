@@ -24,10 +24,20 @@ export function withStreamTextObserver<T>(observer: StreamTextObserver, work: ()
   return streamObserverStorage.run(observer, work);
 }
 
-export function withStreamTextGate<T>(allow: () => boolean, work: () => T): T {
+export function withStreamTextGate<T>(
+  gate: (() => boolean) | { allow: () => boolean; commit: () => boolean },
+  work: () => T
+): T {
   const current = streamObserverStorage.getStore();
   if (!current) return work();
-  return streamObserverStorage.run((id, text, kind) => allow() ? (kind === undefined ? current(id, text) : current(id, text, kind)) : false, work);
+  const allow = typeof gate === 'function' ? gate : gate.allow;
+  const commit = typeof gate === 'function' ? gate : gate.commit;
+  return streamObserverStorage.run((id, text, kind) => {
+    if (!allow()) return false;
+    const accepted = kind === undefined ? current(id, text) : current(id, text, kind);
+    if (accepted === false) return false;
+    return commit();
+  }, work);
 }
 
 export function emitStreamText(text: string): boolean {

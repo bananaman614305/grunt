@@ -654,10 +654,22 @@ it('recognizes bundled declarative:app adapters as registered and listed routes'
 it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAILOVER-402)', async () => {
   let now = Date.now();
   vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const probeSettled: Promise<boolean>[] = [];
+  const flushProbes = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    while (probeSettled.length) {
+      await Promise.all(probeSettled.splice(0));
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  };
   const asyncToolSource = (id: string): Source => ({
     id,
     supportsFunctionTools: true,
-    available: vi.fn(() => new Promise<boolean>(resolve => setTimeout(() => resolve(true), 10))),
+    available: vi.fn(() => {
+      const probe = new Promise<boolean>(resolve => setTimeout(() => resolve(true), 10));
+      probeSettled.push(probe);
+      return probe;
+    }),
     complete: vi.fn(async () => ({ text: `${id} done` }))
   });
   const first = asyncToolSource('tokenharbor');
@@ -672,11 +684,16 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
   };
   const router = new StickyRouter([first, second, third], {
     registry: () => threeRouteRegistry,
-    random: () => 0
+    random: () => 0,
+    // This test simulates two arbitrarily long mocked-clock timeouts (108s total) to verify
+    // per-draw coldProbeEnds reset on the third failover attempt.
+    failedAttemptBudgetMs: Infinity
   });
   try {
     // Warm up the first route so Attempt 1 starts with cached availability.
     await expect(router.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'tokenharbor done' });
+    // Let sibling warm-up probes settle under the initial clock before advancing mocked time.
+    await flushProbes();
 
     // Attempt 1 times out past AVAILABILITY_POSITIVE_MS; Failover 1 initializes coldProbeEnds and picks runcrate.
     vi.mocked(first.complete).mockImplementationOnce(async () => {
@@ -685,6 +702,8 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
     });
     // Attempt 2 also times out past AVAILABILITY_POSITIVE_MS and well past Failover 1's coldProbeEnds.
     vi.mocked(second.complete).mockImplementationOnce(async () => {
+      // Let Failover 1's sibling probe settle under the pre-timeout clock so Attempt 2 expires its cache.
+      await flushProbes();
       now += AVAILABILITY_POSITIVE_MS + COLD_POOL_PROBE_BUDGET_MS + 26_000;
       throw replayTimeout('Reasoning-only deadline elapsed', true);
     });

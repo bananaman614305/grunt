@@ -221,6 +221,8 @@ it('waits for a slower higher-ranked probe to join the fallback draw after the f
     now: () => clock,
     // Draw from the weighted list so exaone wins initially, and kilo wins fallback whenever it joins the draw.
     random: () => 0.5,
+    // Simulates a 65s mocked-clock jump to expire the 30s fallback availability cache and verify cold settle.
+    failedAttemptBudgetMs: Infinity,
     attempt: async source => {
       picked.push(source.id);
       if (source.id === 'exaone' && failExaone) {

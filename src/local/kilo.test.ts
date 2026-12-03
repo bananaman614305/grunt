@@ -13,6 +13,7 @@ import { buildRecoveryAudit } from '../recovery-audit.js';
 import { createLocalApp } from './api.js';
 import { Sources, endingOf, guardToolCalls } from './source.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
+import { bundledRegistry } from '../registry.js';
 let directory: string;
 const sources: Kilo[] = [];
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-kilo-')); await recordDataSharingConsent(directory, ['kilo']); });
@@ -50,14 +51,15 @@ it.each([true, false])('scores only choices conveyed in the Kilo POST (model sup
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ ...request(), tools, tool_choice: choice })
       });
-      expect(response.status).toBe(200);
+      const expectedOk = choice === 'auto' || supported && typeof choice === 'object' && choice.function.name === 'nonce';
+      expect(response.status).toBe(expectedOk ? 200 : 503);
       const wire = JSON.parse(String(f.posts().at(-1)?.[1]?.body));
       expect(wire.tool_choice).toEqual(supported && choice !== 'auto' ? choice : undefined);
     }
     const events = (await store.list()).events;
     const audit = buildRecoveryAudit(events, { since: 0, until: Date.now() + 1 }, undefined, undefined, [{ id: 'kilo', tier: 'stable' }]);
     expect(audit.toolTiers.adapters[0]).toMatchObject({ attempts: 4, expectedCalls: supported ? 3 : 0,
-      toolCallPassRate: supported ? 1 / 3 : null, passRate: 1 });
+      toolCallPassRate: supported ? 1 / 3 : null, passRate: supported ? 0.5 : 0.25 });
   } finally { await pool.close(); await store.close(); }
 });
 
@@ -684,4 +686,118 @@ it('accepts trailing empty-string content on a post-finish usage SSE chunk while
   });
   await expect(bad.source.complete({ ...request(), messages: [imageMessage()], imageInput: true }, new AbortController().signal))
     .rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'response_content' } });
+});
+
+it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefers tool_choice models, and fails over', async () => {
+  // 1. HTTP 200 JSON error envelope rotates away from a failing model and classifies cleanly (not completion_model).
+  const errFixture = fixture({
+    catalogRows: [model(KILO_PARTICLE), model('nvidia/nemotron-3.5-lightning:free')],
+    infer: init => {
+      const m = sentModel(init);
+      if (m === KILO_PARTICLE) return Response.json({ error: { message: 'upstream provider error', code: 502 } });
+      return Response.json(result({ model: m, choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [call] } }] }));
+    }
+  });
+  await expect(errFixture.source.complete({ ...request(), model: 'grunt', tools: [tool] }, AbortSignal.timeout(3000)))
+    .resolves.toMatchObject({ servedModel: 'nvidia/nemotron-3.5-lightning:free', calls: [call] });
+  expect(errFixture.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, 'nvidia/nemotron-3.5-lightning:free']);
+
+  // 2. When expectedFunctionCall is set, Kilo prioritizes tool_choice-capable models ahead of non-tool_choice models (like flint-v1.1).
+  const flintNoChoice = model('recursive/flint-v1.1:free');
+  const particleWithChoice = { ...model(KILO_PARTICLE), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] };
+  const choiceFixture = fixture({
+    catalogRows: [flintNoChoice, particleWithChoice],
+    infer: init => Response.json(result({ model: sentModel(init), choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [call] } }] }))
+  });
+  await expect(choiceFixture.source.complete({ ...request(), model: 'grunt', tools: [tool], expectedFunctionCall: {} }, AbortSignal.timeout(3000)))
+    .resolves.toMatchObject({ servedModel: KILO_PARTICLE, calls: [call] });
+  expect(sentModel(choiceFixture.posts()[0]![1])).toBe(KILO_PARTICLE);
+
+  // 3. Public HTTP request-path coverage: both automatic routing failover AND explicit provider error
+  //    enforce required/named tool_choice (including non-empty length-truncated replies without a valid call)
+  //    while preserving tool_choice: auto text completions.
+  for (const [label, kiloReply] of [
+    ['plain text zero-tool stop', () => Response.json(result({ choices: [{ finish_reason: 'stop', message: { content: 'I will not call any tool.' } }] }))],
+    ['non-empty length-truncated text without call', () => Response.json(result({ choices: [{ finish_reason: 'length', message: { content: 'Partial prose cut off at budget...' } }] }))],
+    ['non-empty length-truncated malformed tool call', () => Response.json(result({ choices: [{ finish_reason: 'length', message: { content: 'Partial prose', tool_calls: [{ id: 'bad', type: 'function', function: { name: 'nonce', arguments: '{"nonce":' } }] } }] }))]
+  ] as const) {
+    const lyingKilo = fixture({
+      catalog: { ...model(KILO_PARTICLE), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] },
+      infer: kiloReply
+    });
+    const backup: Source = {
+      id: 'numes',
+      supportsFunctionTools: true,
+      inferenceOnly: true,
+      available: async () => true,
+      complete: vi.fn(async () => ({ text: '', calls: [call] }))
+    };
+    const adapters = ['kilo', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
+    const pool = new Sources([lyingKilo.source, backup], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+    const app = createLocalApp(pool);
+    try {
+      // Explicit provider selection rejects unfulfilled required/named tool calls (never HTTP 200 or ready).
+      const explicitRes = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'kilo', cwd: '/tmp', messages: [{ role: 'user', content: label }], tools: [tool], tool_choice: { type: 'function', function: { name: 'nonce' } } })
+      });
+      expect(explicitRes.status, label).toBe(429);
+      expect(pool.status().sources.find(s => s.id === 'kilo')?.state, label).toBe('error');
+      expect(pool.status().sources.find(s => s.id === 'kilo')?.toolRoutable, label).toBe(false);
+    } finally {
+      await pool.close();
+    }
+
+    // Automatic routing fails over cleanly to healthy backup when primary returns unfulfilled/truncated required call.
+    const autoKilo = fixture({
+      catalog: { ...model(KILO_PARTICLE), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] },
+      infer: kiloReply
+    });
+    const autoBackup: Source = {
+      id: 'numes',
+      supportsFunctionTools: true,
+      inferenceOnly: true,
+      available: async () => true,
+      complete: vi.fn(async () => ({ text: '', calls: [call] }))
+    };
+    const autoPool = new Sources([autoKilo.source, autoBackup], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+    const autoApp = createLocalApp(autoPool);
+    try {
+      const autoRes = await autoApp.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'grunt', cwd: '/tmp', messages: [{ role: 'user', content: label }], tools: [tool], tool_choice: 'required' })
+      });
+      expect(autoRes.status, label).toBe(200);
+      expect(autoRes.headers.get('X-Grunt-Source'), label).toBe('numes');
+      expect((await autoRes.json() as { choices: [{ message: { tool_calls: ToolCall[] } }] }).choices[0].message.tool_calls).toEqual([call]);
+      expect(autoBackup.complete).toHaveBeenCalledOnce();
+      expect(autoPool.status().sources.find(s => s.id === 'kilo')?.toolRoutable, label).toBe(false);
+    } finally {
+      await autoPool.close();
+    }
+  }
+
+  // 4. tool_choice: auto plain-text completions remain HTTP 200 on both explicit and automatic HTTP requests.
+  const autoTextKilo = fixture({
+    catalog: { ...model(KILO_PARTICLE), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] },
+    infer: () => Response.json(result({ choices: [{ finish_reason: 'stop', message: { content: 'Done with plain text.' } }] }))
+  });
+  const textAdapters = ['kilo'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 1 }));
+  const textPool = new Sources([autoTextKilo.source], { registry: () => ({ ...bundledRegistry, adapters: textAdapters }) });
+  const textApp = createLocalApp(textPool);
+  try {
+    for (const modelName of ['grunt', 'kilo'] as const) {
+      const res = await textApp.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: modelName, cwd: '/tmp', messages: [{ role: 'user', content: 'just reply' }], tools: [tool], tool_choice: 'auto' })
+      });
+      expect(res.status, modelName).toBe(200);
+      expect((await res.json() as { choices: [{ message: { content: string } }] }).choices[0].message.content).toBe('Done with plain text.');
+    }
+  } finally {
+    await textPool.close();
+  }
 });

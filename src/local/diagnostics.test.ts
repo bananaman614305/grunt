@@ -559,7 +559,7 @@ it('excludes an adapter that receives a required choice but does not convey it',
         model: 'kilo', cwd: '/tmp', messages: [{ role: 'user', content: 'work' }],
         tools: [{ type: 'function', function: { name: 'read', parameters: {} } }], tool_choice: 'required'
       }) });
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(503);
     const trace = await value.trace(response.headers.get('x-grunt-request-id')!);
     const finish = trace.events.find(e => e.type === 'attempt.finish');
     expect(finish?.codingToolTurn).toBe(true);
