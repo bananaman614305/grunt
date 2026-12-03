@@ -8,6 +8,7 @@ import { vetArchive } from "./local/update.js";
 it("tracks only the local app, packaged skill, proof adapters, static site, registry, configuration and five workflows", () => {
   const paths = execFileSync("git", ["ls-files"], { encoding: "utf8" }).trim().split("\n");
   const files = new Set([".gitignore", "CLAUDE.md", "README.md", "VISION.md", "CHANGELOG.md", "package.json", "pnpm-lock.yaml", "tsconfig.json", "eslint.config.js", "vitest.config.ts", "docs/reference.md", "docs/efficiency.md", "docs/router.md", "docs/antseed-vikey-provisioning.md", "docs/providers/freepi.md", "PRODUCT.md", "DESIGN.md", "registry/adapters.json", "proof/freebuff-json-bridge.md", "proof/vetted-onboarding.mjs", "proof/free-api-route.mjs", "proof/nvidia-route.mjs", "proof/opencode-model-pool.mjs"]);
+  files.add("registry/v5-apps.json");
   files.add("scripts/build.mjs");
   files.add("scripts/smoke-daemon.mjs");
   files.add("scripts/recovery-audit.mjs");
@@ -19,6 +20,7 @@ it("tracks only the local app, packaged skill, proof adapters, static site, regi
   expect(paths.some((path) => path === "src/server.ts" || path.startsWith("src/admin/") || path.startsWith("site/admin/"))).toBe(false);
   expect(paths).toContain("src/local/main.ts");
   expect(paths).toContain("registry/adapters.json");
+  expect(paths).toContain("registry/v5-apps.json");
   expect(paths).toContain("site/registry.json");
   expect(paths).toContain("skills/grunt-status/SKILL.md");
 });
