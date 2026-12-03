@@ -242,7 +242,8 @@ export type DeclarativeAppTransport =
       promptPattern?: string;
       settleMs?: number;
       submit?: 'bracketed-paste';
-      output: { type: 'persisted-json'; path: string; textPath: string } | { type: 'screen-idle'; textPattern?: string };
+      output: { type: 'persisted-json'; path: string; textPath: string }
+        | { type: 'screen-idle'; textPattern: string; completion?: 'prompt' | 'exit' };
       errors?: DeclarativeAppErrorPatterns;
     };
 
@@ -882,8 +883,14 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
       if (typeof out.textPath !== 'string' || !SAFE_DOT_PATH_PATTERN.test(out.textPath)) push('transport.output.textPath', 'must be a safe dot path');
       for (const key of Object.keys(out)) if (!['type', 'path', 'textPath'].includes(key)) push(`transport.output.${key}`, 'unknown output field');
     } else if (out?.type === 'screen-idle') {
-      if (out.textPattern !== undefined && !safeRegexPattern(out.textPattern)) push('transport.output.textPattern', 'must be a safe regular expression');
-      for (const key of Object.keys(out)) if (!['type', 'textPattern'].includes(key)) push(`transport.output.${key}`, 'unknown output field');
+      if (!safeRegexPattern(out.textPattern)) push('transport.output.textPattern', 'must identify the reply with a safe regular expression');
+      if (out.completion !== undefined && out.completion !== 'prompt' && out.completion !== 'exit') {
+        push('transport.output.completion', 'must be prompt or exit');
+      }
+      if (out.completion !== 'exit' && transport.promptPattern === undefined) {
+        push('transport.promptPattern', 'required for screen-idle prompt completion');
+      }
+      for (const key of Object.keys(out)) if (!['type', 'textPattern', 'completion'].includes(key)) push(`transport.output.${key}`, 'unknown output field');
     } else {
       push('transport.output', 'must specify persisted-json or screen-idle');
     }

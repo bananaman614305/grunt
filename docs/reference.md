@@ -1415,16 +1415,21 @@ to use the raw base registry or the v1 through v4 projections.
   daemon shutdown, and `usegrunt apps clean` tear down the server.
 - **`pty-tui`** runs a terminal app in a private tmux pane for each turn. It
   requires `tmux` on the host and a CLI that enables bracketed paste. The
-  optional `readyPattern` and `promptPattern` match the visible screen before
-  submission. Screen output requires the prompt to be printed again after
-  submission, or the CLI to exit successfully. Grunt pastes the text and presses Enter, then waits
+  optional `readyPattern` and `promptPattern` can check the visible screen
+  before submission. Grunt pastes the text and presses Enter, then waits
   `settleMs` for output to settle. `persisted-json` reads a changed JSON file
   at `output.path` relative to the sandbox home and extracts a string with
   `output.textPath`. Use numeric segments or `last` to select array entries.
-  `screen-idle` extracts changed screen text. Its optional `textPattern`
-  can capture just the answer. Both modes bound output size and wait time.
-  Either transport can declare `errors.quota`, `errors.loggedOut`, and
-  `errors.refused` to recognize CLI-specific failures.
+  `screen-idle` requires `output.textPattern` to identify the reply in the
+  changed screen text. Match the app's reply format so a quota or sign-in
+  dialog cannot match it. Keywords inside a matched reply are reply text.
+  By default, screen extraction requires `promptPattern` to identify the idle
+  prompt on a line before submission. Grunt waits for that same line to be
+  printed again, ignoring trailing whitespace, or for the CLI to exit
+  successfully. For apps that finish by exiting, set `output.completion` to
+  `exit` and omit `promptPattern` if there is no prompt to match. Both output
+  modes bound output size and wait time. Either transport can declare
+  `errors.quota`, `errors.loggedOut`, and `errors.refused` for CLI diagnostics.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with

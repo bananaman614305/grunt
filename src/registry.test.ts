@@ -577,6 +577,18 @@ const sampleTransport = (transport: unknown, id = 'sample-cli', weight = 0.05) =
   ...validDeclarativeApp, id, weight, declarativeApp: { ...validDeclarativeApp.declarativeApp, transport }
 });
 
+it('requires an identifiable screen reply and a prompt or explicit exit signal', () => {
+  const { promptPattern: _prompt, ...withoutPrompt } = tuiTransport;
+  const screen = { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' };
+  expect(adapterErrors(sampleTransport({ ...tuiTransport, output: { type: 'screen-idle' } })))
+    .toContainEqual(expect.objectContaining({ field: 'declarativeApp.transport.output.textPattern' }));
+  expect(adapterErrors(sampleTransport({ ...withoutPrompt, output: screen })))
+    .toContainEqual(expect.objectContaining({ field: 'declarativeApp.transport.promptPattern' }));
+  expect(adapterErrors(sampleTransport({ ...tuiTransport, output: { ...screen, completion: 'idle' } })))
+    .toContainEqual(expect.objectContaining({ field: 'declarativeApp.transport.output.completion' }));
+  expect(adapterErrors(sampleTransport({ ...withoutPrompt, output: { ...screen, completion: 'exit' } }))).toEqual([]);
+});
+
 it('publishes the new app transports only in v5 and skips future transports during validation', () => {
   const stable = { ...bundledRegistry.adapters[0]!, weight: 0.8 };
   const regular = { ...validDeclarativeApp, id: 'sample-oneshot', weight: 0.05 };

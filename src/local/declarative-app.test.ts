@@ -275,9 +275,10 @@ process.stdin.on('data', part => {
   if (!match) return;
   if (match[1] === 'hung') return;
   if (match[1] === 'limited') { process.stdout.write('\\nNo free hours\\n> '); return; }
+  if (match[1] === 'sign in') { process.stdout.write('\\nSession expired\\n> '); return; }
   if (match[1] === 'paused reply') {
-    process.stdout.write('\\n> paused reply\\nANSWER: quota is');
-    setTimeout(() => process.stdout.write(' tracked per account\\n> '), 450);
+    process.stdout.write('\\nANSWER: quota is\\n> paused reply');
+    setTimeout(() => process.stdout.write('\\x1b[1A\\r\\x1b[2KANSWER: quota is tracked per account\\n\\r\\x1b[2K> '), 450);
     return;
   }
   process.stdout.write('\\n\\x1b[32mANSWER: ' + match[1] + '\\x1b[0m\\n> ');
@@ -286,7 +287,7 @@ process.stdin.on('data', part => {
   const { source, chat, complete, paths } = await setupTransport({
     type: 'pty-tui', args: [], readyPattern: 'READY', promptPattern: '^>', settleMs: 100,
     submit: 'bracketed-paste', output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' },
-    errors: { quota: 'No free hours' }
+    errors: { quota: 'No free hours|quota', loggedOut: 'Session expired' }
   }, fixture, realBwrap!, 1300);
   try {
     const response = await chat('screen answer');
@@ -297,10 +298,34 @@ process.stdin.on('data', part => {
     expect(resumed.status).toBe(200);
     expect((await resumed.json()).choices[0].message.content).toBe('quota is tracked per account');
     await expect(complete('limited')).rejects.toMatchObject({ code: 'quota' });
+    await expect(complete('sign in')).rejects.toMatchObject({ code: 'logged_out' });
     await expect(complete('hung')).rejects.toMatchObject({ code: 'timeout' });
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
 }, 10000);
+
+it.skipIf(!realBwrap || !hasTmux)('reads a screen reply on clean exit when the CLI has no ready prompt', async () => {
+  const fixture = `#!/usr/bin/env node
+process.stdin.setRawMode(true);
+process.stdout.write('\\x1b[?2004hREADY\\n');
+let input = '';
+process.stdin.on('data', part => {
+  input += part;
+  if (!/\\x1b\\[201~\\r/.test(input)) return;
+  process.stdout.write('\\nANSWER: exit reply\\n', () => process.exit(0));
+});
+`;
+  const { source, chat } = await setupTransport({
+    type: 'pty-tui', args: [], readyPattern: 'READY',
+    output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$', completion: 'exit' }
+  }, fixture, realBwrap!);
+  try {
+    const response = await chat('finish the turn');
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(200);
+    expect(body.choices[0].message.content).toBe('exit reply');
+  } finally { await source.close(); }
+});
 
 it.skipIf(!hasTmux || process.platform === 'win32')('terminates the pane process group even when a child ignores terminal hangup', async () => {
   const directory = await makeTemp('grunt-pane-group-');

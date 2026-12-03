@@ -109,18 +109,26 @@ async function runTui(
   const promptPattern = transport.promptPattern && new RegExp(transport.promptPattern, 'm');
   const settle = transport.settleMs ?? 700;
   const out = transport.output;
-  const textPattern = out.type === 'screen-idle' && out.textPattern ? new RegExp(out.textPattern, 'm') : undefined;
+  const textPattern = out.type === 'screen-idle' ? new RegExp(out.textPattern, 'm') : undefined;
+  const replySpans = textPattern && new RegExp(textPattern.source, 'gm');
+  const needsPrompt = out.type === 'screen-idle' && out.completion !== 'exit';
   const readOutput = () => out.type === 'persisted-json' ? readAppHomeOutput(paths.home, out.path, 1024 * 1024) : undefined;
-  const terminalError = (sample: string) => classifyCliError(id, sample, transport.errors);
+  const terminalError = (sample: string) => classifyCliError(id, replySpans ? sample.replace(replySpans, '') : sample, transport.errors);
   try {
     unregister = registerAppTransport(paths, stop);
     const startup = performance.now();
+    let idlePrompt: string | undefined;
     while (true) {
       screen = stripAnsi(await pane.screen());
       diagnostics = screen;
       const state = await pane.state();
       if (state.exited) throw terminalError(screen);
-      if (state.pasteReady && (!ready || ready.test(screen)) && (!promptPattern || promptPattern.test(screen))) break;
+      const promptLine = promptPattern ? screen.split('\n').findLast(line => line.trim() && promptPattern.test(line)) : undefined;
+      const promptReady = needsPrompt ? promptLine !== undefined : !promptPattern || promptPattern.test(screen);
+      if (state.pasteReady && (!ready || ready.test(screen)) && promptReady) {
+        idlePrompt = needsPrompt ? promptLine?.trimEnd() : undefined;
+        break;
+      }
       if (performance.now() - startup > 30000) throw new SourceError('timeout', `${id} terminal did not become ready`);
       await delay(50, undefined, { signal: active });
     }
@@ -143,7 +151,11 @@ async function runTui(
       const idle = performance.now() - Math.max(lastChange, state.activity);
       diagnostics = stripAnsi(state.output);
       const lastOutputLine = diagnostics.split('\n').findLast(line => line.trim()) ?? '';
-      const freshPrompt = Boolean(promptPattern && promptPattern.test(lastOutputLine) && promptPattern.test(screen));
+      // A prompt regex can match the echoed input. Require the same idle line
+      // observed before submission, freshly printed and visible again.
+      const freshPrompt = idlePrompt !== undefined && lastOutputLine.trimEnd() === idlePrompt
+        && screen.split('\n').some(line => line.trimEnd() === idlePrompt);
+      const completed = state.exited ? state.succeeded : freshPrompt;
       if (idle >= settle || state.exited) {
         if (out.type === 'persisted-json' && file !== undefined && file !== initialOutput) {
           try {
@@ -151,27 +163,26 @@ async function runTui(
             if (typeof value === 'string' && value.trim()) return value;
           } catch { /* A CLI can be between writes. Wait for a complete reply. */ }
         }
-        if (out.type === 'screen-idle' && screen !== baseline && (freshPrompt || state.succeeded)) {
+        if (textPattern && screen !== baseline && completed) {
           const response = screen.split('\n');
           const before = baseline.split('\n');
           let first = 0;
           while (first < before.length && before[first] === response[first]) first++;
           const changed = response.slice(first).join('\n');
-          const sample = promptPattern && !textPattern ? changed.replace(promptPattern, '') : changed;
-          const match = textPattern?.exec(sample);
-          const text = (textPattern ? match?.[1] ?? match?.[0] : sample)?.trim();
+          const match = textPattern.exec(changed);
+          const text = (match?.[1] ?? match?.[0])?.trim();
           if (text) return text;
           const classified = terminalError(diagnostics);
           if (classified.code !== 'upstream') throw classified;
         }
       }
-      if (state.exited) throw terminalError(diagnostics.replace(textPattern ?? /$^/, ''));
+      if (state.exited) throw terminalError(diagnostics);
       if (idle > 30000) throw new SourceError('timeout', `${id} terminal stopped producing output`);
       await delay(50, undefined, { signal: active });
     }
   } catch (error) {
     if (signal.aborted || error instanceof SourceError && error.code === 'timeout') {
-      const classified = terminalError(textPattern ? diagnostics.replace(textPattern, '') : diagnostics);
+      const classified = terminalError(diagnostics);
       if (classified.code !== 'upstream') throw classified;
     }
     throw error;

@@ -168,8 +168,8 @@ export async function openSandboxPane(
         load.child.stdin?.on('error', () => {});
         load.child.stdin?.end(prompt);
         await load;
-        submitted = true;
         await runActive(['paste-buffer', '-d', '-p', '-r', '-b', 'prompt', '-t', pane]);
+        submitted = true;
         await runActive(['send-keys', '-t', pane, 'Enter']);
       },
       close
