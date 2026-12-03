@@ -12,7 +12,10 @@ const empty = { start, end, heartbeats: [], routes: [] };
 it('deduplicates counters before summing by route and counts each heartbeat install once', () => {
   const db = new DatabaseSync(':memory:');
   try {
-    db.function('fromUnixTimestamp', n => n);
+    db.function('toDateTime', (date, zone) => {
+      expect(zone).toBe('UTC');
+      return Date.parse(String(date).replace(' ', 'T') + 'Z') / 1000;
+    });
     db.function('toFloat', n => n);
     const counters = ['ok', 'failed', 'quota', 'auth', 'signup_ok', 'signup_failed', 'ok_tool', 'tool_fault', 'transient_fail'];
     db.exec('CREATE TABLE events(event, timestamp, distinct_id, "$insert_id", version, route, ' + counters.join(',') + ')');

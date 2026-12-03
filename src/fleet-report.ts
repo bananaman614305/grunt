@@ -23,8 +23,8 @@ function utcWindow(day: string) {
 
 const versionColumn = (day: string) => 'version_' + day.replaceAll('-', '_');
 export function fleetQueries(day: string) {
-  const { start, end } = utcWindow(day);
-  const window = `timestamp >= fromUnixTimestamp(${Date.parse(start) / 1000}) AND timestamp < fromUnixTimestamp(${Date.parse(end) / 1000})`;
+  const { end } = utcWindow(day);
+  const window = `timestamp >= toDateTime('${day} 00:00:00', 'UTC') AND timestamp < toDateTime('${end.slice(0, 10)} 00:00:00', 'UTC')`;
   const version = versionColumn(day);
   const payload = (query: string) => ({ query: { kind: 'HogQLQuery', query } });
   // A heartbeat is one install-day. Select one observed version per install even on upgrade days.
