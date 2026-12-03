@@ -8,7 +8,7 @@ import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-ty
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
-import { localRequestRefusal, toolHold } from './routing-history.js';
+import { currentRoutingWorkload, localRequestRefusal, toolHold, withRoutingWorkload } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -26,7 +26,6 @@ import {
   RequestError,
   SourceError,
   answeredBy,
-  bridgedTools,
   canReplay,
   effectiveReasoningEffort,
   estimatedMinInputTokens,
@@ -41,6 +40,7 @@ import {
   replayTimeout,
   stripReasoningHistory,
   toolCapable,
+  toolRouteBlockReason,
   truncatedCompletion,
   unsupportedToolTypes,
   withObservedEnding
@@ -305,7 +305,6 @@ export class Sources {
         if (source.maxRequestBytes !== undefined) row.maxRequestBytes = source.maxRequestBytes;
       }
       if (source?.acceptsRequest) row.acceptsPrivateContext = source.acceptsRequest(privateRequest);
-      const fit = this.routing?.registry().adapters.find(candidate => candidate.id === row.id)?.fit ?? router?.adapterFit(row.id);
       const activeToolHoldUntil = toolHold(this.observation.routingBackoff(row.id))?.until ?? 0;
       if (activeToolHoldUntil > snapshot.updatedAt && Number.isFinite(activeToolHoldUntil) && row.retryAt === undefined) {
         row.toolRetryAt = activeToolHoldUntil;
@@ -313,9 +312,7 @@ export class Sources {
       row.toolRoutable = Boolean(
         source
         && row.routable === true
-        && row.supportsFunctionTools === true
-        && !bridgedTools(source)
-        && fit !== 'poor'
+        && !toolRouteBlockReason(source, router?.adapter(row.id))
         && row.acceptsPrivateContext !== false
         && activeToolHoldUntil <= snapshot.updatedAt
       );
@@ -582,14 +579,15 @@ export class Sources {
       answeredBy.set(completion, source.id);
       return completion;
     }
+    const chain = () => withRoutingWorkload(currentRoutingWorkload(request), () => this.chain(request, signal, skipped));
     if (this.router) {
       const unrouted = this.sources.filter(source => this.unrouted(source.id));
       if (!unrouted.length) return this.router.complete(request, signal, undefined, skipped);
       // Naming an unrouted source selects it alone, as in the fixed chain.
-      if (unrouted.some(source => source.id === request.model)) return this.chain(request, signal, skipped);
+      if (unrouted.some(source => source.id === request.model)) return chain();
       return this.router.complete(request, signal, (reason, signal) => this.chain(request, signal, skipped, unrouted, reason), skipped);
     }
-    return this.chain(request, signal, skipped);
+    return chain();
   }
   // The fixed chain: first success in source order, or the named source alone.
   private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>, pool: Source[] = this.sources, routedFailure?: SourceError): Promise<Completion> {
@@ -612,15 +610,12 @@ export class Sources {
       signal.throwIfAborted();
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
-      const fit = this.routing?.registry().adapters.find(item => item.id === source.id)?.fit ?? router?.adapterFit(source.id);
-      const blocked = toolsRequired && !toolCapable(source) ? 'tools_unsupported'
-        : toolsRequired && bridgedTools(source) ? 'native_tools_preferred'
-        : toolsRequired && fit === 'poor' ? 'quality_tier_preferred'
-        : this.pending.has(source.id) ? 'pending_setup'
+      const toolBlock = toolsRequired ? toolRouteBlockReason(source, router?.adapter(source.id)) : undefined;
+      const blocked = toolBlock ?? (this.pending.has(source.id) ? 'pending_setup'
         : this.retired(source.id) ? 'retired' : this.registeredRouter?.trialBusy(source.id) ? 'trial_in_progress'
         : imageUnsupported && !textRequest ? 'input_unsupported'
         : this.chainRouter && this.chainRouter.registered(source.id) && !this.dispatchEligible(source.id)
-          ? !this.chainRouter.listed(source.id) ? 'not_listed' : this.disabledModels.has(source.id) ? 'disabled' : 'cooldown' : undefined;
+          ? !this.chainRouter.listed(source.id) ? 'not_listed' : this.disabledModels.has(source.id) ? 'disabled' : 'cooldown' : undefined);
       if (blocked) {
         if (blocked === 'input_unsupported') imageBlocked = true;
         this.observeRoute(source.id, blocked, true);

@@ -958,7 +958,7 @@ it('fails over when a tool-capable route emits a tool-forbidding refusal and rec
   }
 });
 
-it('forbids fit: poor and bridged routes on automatic tool calls (including unrouted chains and text-to-tool transitions) while preserving explicit and text-only paths', async () => {
+it('forbids fit: poor and unqualified bridged routes on automatic tool calls while preserving explicit and text-only paths', async () => {
   const primary: Source = { ...source('zro'), supportsFunctionTools: true };
   const poorCapped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxInputTokens: 10 };
   const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
@@ -1043,6 +1043,56 @@ it('forbids fit: poor and bridged routes on automatic tool calls (including unro
   } finally {
     await switchSources.close();
   }
+});
+
+it.each([undefined, false])('reports when a bridged CLI requires qualification (toolQualified=%s)', async toolQualified => {
+  const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
+  const adapter = { ...bundledRegistry.adapters.find(a => a.id === bridged.id)!, fit: 'possible' as const, toolQualified };
+  const observe = vi.fn();
+  const router = new StickyRouter([bridged], { registry: () => ({ ...bundledRegistry, adapters: [adapter] }), observe });
+  await expect(router.complete({ ...request, tools: piTools }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(PoolExhaustedError);
+  expect(observe).toHaveBeenCalledWith(bridged.id, 'tool_qualification_required', true);
+  expect(bridged.complete).not.toHaveBeenCalled();
+});
+
+it.each(['great', 'possible'] as const)('draws a qualified CLI by fit and respects tool-only quarantine (%s)', async cliFit => {
+  const native: Source = { ...source('kilo'), supportsFunctionTools: true };
+  const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
+  const adapters = [
+    { ...bundledRegistry.adapters.find(a => a.id === bridged.id)!, fit: cliFit, toolQualified: true },
+    { ...bundledRegistry.adapters.find(a => a.id === native.id)!, fit: 'possible' as const }
+  ];
+  const pool = new Sources([bridged, native], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, now: () => 10_000 });
+  const tools = { ...request, tools: piTools };
+  const complete = (sessionId: string) => pool.complete({ ...tools, sessionId }, AbortSignal.timeout(1000));
+  try {
+    await Promise.all([pool.available(native), pool.available(bridged)]);
+    if (cliFit === 'possible') {
+      await expect(complete('native-open')).resolves.toEqual({ text: 'kilo done' });
+      vi.mocked(native.complete).mockRejectedValueOnce(new SourceError('quota', 'daily limit', 3600));
+    }
+    await expect(complete('cli-draw')).resolves.toEqual({ text: 'copilot done' });
+
+    vi.mocked(bridged.complete).mockRejectedValueOnce(new SourceError('upstream', 'bad tool call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
+    if (cliFit === 'great') {
+      await expect(complete('cli-draw')).resolves.toEqual({ text: 'kilo done' });
+      await expect(complete('fresh-tool')).resolves.toEqual({ text: 'kilo done' });
+    } else {
+      await expect(complete('cli-draw')).rejects.toBeInstanceOf(PoolExhaustedError);
+    }
+    expect(bridged.complete).toHaveBeenCalledTimes(2);
+    await expect(pool.complete({ ...request, sessionId: 'fresh-text' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'copilot done' });
+  } finally { await pool.close(); }
+});
+
+it('admits a qualified inference CLI in the fixed chain', async () => {
+  const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
+  const adapter = { ...bundledRegistry.adapters.find(a => a.id === bridged.id)!, fit: 'possible' as const, toolQualified: true };
+  const pool = new Sources([bridged]);
+  pool.setChainRegistry(() => ({ ...bundledRegistry, adapters: [adapter] }));
+  try {
+    await expect(pool.complete({ ...request, tools: piTools }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'copilot done' });
+  } finally { await pool.close(); }
 });
 
 it('carries preflight maxRequestBytes size-rejected route IDs on PoolExhaustedError when tool schemas exceed the byte cap', async () => {

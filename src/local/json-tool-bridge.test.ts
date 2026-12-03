@@ -46,6 +46,24 @@ it('accepts and strips optional short thought or plan deliberation fields on cal
   expect(finalWithPlan).not.toHaveProperty('plan');
 });
 
+it('prompts for required and named calls and reports violations as tool faults', () => {
+  const required = new JsonToolBridge(request, {});
+  expect(required.prompt()).toContain('requires a calls envelope with at least one listed function');
+  expect(() => required.parse(JSON.stringify({ version: 1, type: 'final', text: 'Done.' })))
+    .toThrow(expect.objectContaining({ diagnostics: { httpStatus: 200, failureReason: 'response_tools' } }));
+  expect(required.parse(JSON.stringify(envelope)).calls).toHaveLength(1);
+
+  const named = new JsonToolBridge({
+    ...request,
+    tools: [...request.tools, { type: 'function', function: { name: 'other', parameters: { type: 'object' } } }]
+  }, { name: 'read' });
+  expect(named.prompt()).toContain('using only the function named "read"');
+  const wrong = { ...envelope, calls: [{ name: 'other', arguments: {} }] };
+  expect(() => named.parse(JSON.stringify(wrong)))
+    .toThrow(expect.objectContaining({ diagnostics: { httpStatus: 200, failureReason: 'response_tools' } }));
+  expect(named.parse(JSON.stringify(envelope)).calls).toHaveLength(1);
+});
+
 it.each([
   'Grunt: I can’t implement or verify Milestone 2 because this request forbids tool calls and command execution.',
   "I cannot complete this task because this request forbids tool calls and command execution.",

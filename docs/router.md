@@ -116,10 +116,9 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
    `cloudflare` `gemma-4-26b`, `kenari` and `aperture-ai` `ernie-5.5-flash`,
    `anyapi` `nemotron-3.5-lightning`, and unmeasured non-DeepSeek routes like
    `exaone`, `inferall`, `orcarouter`, `omi`, and `copilot`) are forbidden on
-   automatic function-tool coding draws: when all `great` and `possible` native
-   function-tool routes are cooling, quota-limited, or unavailable, automatic
-   tool requests fail cleanly with `PoolExhaustedError` instead of degrading
-   onto `fit: "poor"` or JSON-bridged CLI routes. On plain text-only requests
+   automatic function-tool coding draws. When every eligible `great` or
+   `possible` tool route is cooling, quota-limited, or unavailable, automatic
+   tool requests fail cleanly with `PoolExhaustedError`. On plain text-only requests
    (`!needsFunctionTools`), `fit: "poor"` remains a strict last-resort tier:
    they never enter the draw while any primary-quality route is eligible or
    probing within `COLD_PROBE_SETTLE_MS` (350 ms), and they only answer when
@@ -202,25 +201,30 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 - **Stalled inference.** An unbound automatic inference request (first draw or
   failover) that stays silent for `HEDGE_AFTER_MS` (20 seconds) may race one
   idle backup with fresh positive availability in the same or higher quality
-  tier and the same tool draw tier. Both routes retain their dispatch and
+  tier that passes the request's tool qualification gate. Both routes retain their dispatch and
   consent guards. The first valid stream text or completion binds the session.
   Grunt cancels the other attempt without counting a failure. Named sources,
   already-pinned continuations, and agents that may perform local work keep a
   single attempt.
-- **Native tool sources only on automatic tool calls.** For a request with
-  function tools that names no source, automatic routing (`StickyRouter` and
-  `Sources.chain`) draws only from eligible `fit: "great"` and `fit: "possible"`
-  sources that call tools through the provider's own interface, skipping
-  `fit: "poor"` routes and JSON-bridged CLI wrappers (`mistral-vibe`, `perch`,
-  `pollinations`, `copilot`, `opencode`; marked with `jsonToolBridge`). When no
-  eligible native `great`/`possible` tool route can serve the request, the
-  router returns `PoolExhaustedError` cleanly so harnesses can wait and resume
-  on real coding capacity rather than degrading the session. A session
-  previously pinned to a `fit: "poor"` or bridged source on a text-only turn
-  switches away cleanly with handoff when function tools are attached.
-  Text-only requests and explicit `model: "<id>"` source selections are
-  unaffected. The switch is the `NATIVE_TOOL_SOURCES_FIRST` constant in
-  `src/local/routing.ts`.
+- **Coding tool eligibility.** `toolRoutable` reflects function-tool support, coding fit and live availability. A `great` or `possible` route with native tool support may qualify by default. A JSON bridge earns `toolQualified: true` by passing the coding probe.
+- **Supported adapters.** APIs and qualifying `declarative:app` CLIs are supported under this policy. It applies to `oneshot-exec`, `acp`, `local-http` and `pty-tui` when their transports are implemented.
+- **Scope.** Browser-web-chat and desktop-IDE scraping are outside the adapter policy.
+
+  On fresh weighted tool draws and failover, Grunt prefers healthy native tools
+  within the winning fit tier. A qualified CLI can carry a healthy pinned
+  session or serve when no healthy native peer is open. Live tool faults
+  quarantine either kind of route on tool turns. A session pinned on an
+  ineligible route during a text turn switches with a handoff when tools are
+  attached. The qualification gate applies to automatic tool turns.
+
+  Run the probe with `node scripts/qualify-tool-route.mjs --base-url https://provider.example/v1 --model <model-id>`,
+  or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured
+  Grunt route. Set `QUALIFY_TOOL_API_KEY` for an endpoint that requires a bearer
+  key. The probe checks required and named tool choice, schema-valid arguments,
+  and correlated tool-result continuation across five tool-call turns and two
+  final replies. Every turn must stream its first content, reasoning or tool
+  delta in under ten seconds. Use the report for the exact model and adapter
+  that were tested.
 - **Images.** A request with an image in the newest user message or a tool
   result that the assistant has yet to act on requires an adapter that supports
   image input. If none can handle the request's tools and modality, the router

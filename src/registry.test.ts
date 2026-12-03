@@ -187,6 +187,23 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
   }
 });
 
+it('keeps boolean tool qualification in the current feed and strips it from compatibility feeds', () => {
+  const adapters = bundledRegistry.adapters.map(adapter => adapter.id === 'copilot' || adapter.id === 'zro'
+    ? { ...adapter, toolQualified: adapter.id === 'copilot' }
+    : adapter);
+  const registry = { ...bundledRegistry, adapters };
+  const current = publishedRegistry(validateRegistry(registry));
+  expect(current.adapters.find(adapter => adapter.id === 'copilot')?.toolQualified).toBe(true);
+  expect(current.adapters.find(adapter => adapter.id === 'zro')?.toolQualified).toBe(false);
+  expect(adapterErrors({ ...adapters.find(adapter => adapter.id === 'copilot'), toolQualified: 'true' }))
+    .toContainEqual(expect.objectContaining({ field: 'toolQualified' }));
+  for (const publish of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
+    const feed = validateRegistry(publish(registry));
+    expect(feed.adapters.find(adapter => adapter.id === 'zro')).toBeDefined();
+    expect(feed.adapters.every(adapter => !Object.hasOwn(adapter, 'toolQualified'))).toBe(true);
+  }
+});
+
 it('runs migrated providers with the same model and tier from canonical and legacy feeds', () => {
   const ids = ['kenari', 'aperture-ai', 'openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor', 'cloudflare', 'reflection-beam'];
   const previousFeed = publishedV4Registry(bundledRegistry, Date.parse('2026-11-29'));
