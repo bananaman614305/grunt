@@ -17,7 +17,7 @@ import { isDeclarativeAppBackedOff } from './declarative-app.js';
 import { readProviderRefusal } from './provider-refusal.js';
 import { DATA_SHARING_OPT_OUT, readDataSharingConsent, refreshDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
 import { RegistrySync } from './registry.js';
-import { PostHogTelemetry } from './telemetry.js';
+import { PostHogTelemetry, anonymousId, postHogKey } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createSourceMaintenance } from './runtime-maintenance.js';
 import { RESERVE_GREAT_ROUTES, SourceRecovery, countsTowardRecovery, isGreatCodingRoute, isQuotaLow } from './recovery.js';
@@ -38,11 +38,12 @@ export function start(env = process.env) {
   const startedAt = Date.now();
   let registry = structuredClone(bundledRegistry);
   let anonymousKilo = false;
-  const signals = new FleetSignals(env.GRUNT_SIGNALS_URL);
+  const directory = configDir(env);
+  const signals = new FleetSignals(env.GRUNT_SIGNALS_URL, fetch, Date.now,
+    postHogKey(env) && !env.GRUNT_REGISTRY_URL ? () => anonymousId(directory) : undefined);
   // A custom registry can define its own route IDs and fleet overlay.
   const refreshSignals = () => env.GRUNT_REGISTRY_URL && !env.GRUNT_SIGNALS_URL ? Promise.resolve() : signals.refresh();
-  const sources = configure(env, () => registry, () => anonymousKilo, (id, tools) => signals.weight(id, tools));
-  const directory = configDir(env);
+  const sources = configure(env, () => registry, () => anonymousKilo, id => signals.prior(id));
   let diagnostics: DiagnosticsStore | undefined;
   const runtimeVersion = installedRuntimeVersion();
   const diagnosticReady = DiagnosticsStore.open({ directory, ...(runtimeVersion ? { runtimeVersion } : {}) }).then(store => { diagnostics = store; sources.setDiagnostics(store); });
@@ -52,9 +53,9 @@ export function start(env = process.env) {
     listed: () => registry.adapters.map(adapter => adapter.id), retired: id => sources.retired(id),
     stats: () => ({ openRoutes: sources.sources.filter(source => routable(source.id) && sources.openRoute(source.id)).length, enabledSources: sources.sources.length }),
     ...(runtimeVersion ? { version: runtimeVersion } : {}) });
-  sources.setFeedback((id, outcome, elapsed, tool, ttft) => {
+  sources.setFeedback((id, outcome, elapsed, tool, ttft, tps, toolWorkload, anomaly) => {
     telemetry.record(id, outcome, elapsed, tool, ttft);
-    if (outcome === 'ok' || outcome === 'upstream' || outcome === 'timeout') signals.observe(id, outcome === 'ok', tool === true);
+    if (registry.adapters.some(route => route.id === id)) signals.enqueue(id, outcome, !!toolWorkload, ttft, tps, anomaly);
   });
 
   // The route the background pass is signing up shows as connecting in status.
@@ -196,7 +197,11 @@ export function start(env = process.env) {
     exchange: () => telemetry.exchange(),
     synced: () => { if (acquireAccounts) recovery.synced(); }, notify: console.error
   });
-  const fleetTimer = setInterval(() => { void refreshSignals(); void telemetry.exchange(false); }, SIGNAL_INTERVAL);
+  const pingTimer = setInterval(() => { void signals.flush(); }, 15_000);
+  pingTimer.unref();
+  const telemetryTimer = setInterval(() => { void telemetry.exchange(false); }, 15 * 60_000);
+  telemetryTimer.unref();
+  const fleetTimer = setInterval(() => { void refreshSignals(); }, SIGNAL_INTERVAL);
   fleetTimer.unref();
   const maintenance = createSourceMaintenance(sources, {
     directory, registry: () => registry, refreshSession: () => refreshSession(true), notify: console.error
@@ -245,7 +250,7 @@ export function start(env = process.env) {
     return app.fetch(request);
   }, hostname: HOST, port }, () => console.error(`grunt model API: http://${HOST}:${port}/v1`));
   let closing = false;
-  const close = async () => { if (closing) return; closing = true; clearInterval(fleetTimer); await Promise.all([maintenance.close(), sync.close(), recovery.close()]); await sources.close(); await routingHistory.close(); await diagnosticReady; await diagnostics?.close(); server.close(); };
+  const close = async () => { if (closing) return; closing = true; clearInterval(fleetTimer); clearInterval(pingTimer); clearInterval(telemetryTimer); await Promise.all([maintenance.close(), sync.close(), recovery.close()]); await sources.close(); await routingHistory.close(); await diagnosticReady; await diagnostics?.close(); server.close(); };
   process.once('SIGINT', close); process.once('SIGTERM', close);
   return { server, close };
 }

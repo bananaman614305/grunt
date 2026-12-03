@@ -447,18 +447,24 @@ project 440416 with `query:read`. Without it the builder emits neutral routes.
 For offline verification, pass a JSON array of aggregate query rows as the
 second argument to `node scripts/build-signals.mjs OUTPUT [FIXTURE]`.
 
-The fast window covers one hour and uses a seven-day prior with eight
-pseudo-observations. Demotion needs failures from three installs in that
-class. Quota only starts a local cooldown. Tool faults affect tool requests,
-and a signup stop affects background acquisition. New eligible draws mix
-power-law weights (exponent 2.5) with 10% canary traffic. Three local green
-responses recover a route locally. Republishing the same failure evidence
-preserves recovery. A new failure bucket or increased failure count resets
-recovery for that route and fault class. The daemon revalidates
-the overlay by ETag every 15 minutes and uses local history alone after a
-fetch failure or when the publication is more than two hours old. When using a
-custom registry, set `GRUNT_SIGNALS_URL` to its matching overlay to enable fleet
-weighting.
+Personal quota starts a local cooldown and contributes no reliability evidence.
+Two consecutive malformed or empty tool replies, or repeated zero-tool anomalies,
+quarantine a route for automatic tool turns. A synthetic maintenance request must
+return the expected function call before the route reopens.
+
+Eligible routes compete within the existing fit, idle and session rules. Discounted
+Thompson sampling estimates each route's chance of winning on reliability, time
+to first output and generation throughput for the current workload. Local evidence
+halves every (25) minutes. Catalog weights and tool-tier shares supply the initial
+preference. The daemon revalidates signals by ETag every minute. Three distinct
+daily install hashes are required for a fleet prior, capped at three observations.
+
+When telemetry is enabled, the daemon batches listed route IDs, outcome and tool
+flags, and numeric speed measurements every (15) seconds. The install hash rotates
+daily. Prompts, hostnames, account identifiers and response bodies stay local.
+The collector caps each hash's contribution and checkpoints aggregate state every
+minute. Edge snapshots cache for (30) seconds. Fetch failures and stale publications
+leave routing on local evidence. Custom registries can set GRUNT_SIGNALS_URL.
 
 Daily scouting reads public model catalogs and caches consecutive daily probe
 observations in Actions. A draft PR carries the evidence for newly free models,

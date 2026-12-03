@@ -27,13 +27,14 @@ it.each(routingWorkloads)('does not borrow unrelated completed-call cost for a c
   expect(f.status.routingWeight('kilo', workload.startsWith('background'), workload)).toBe(1);
 });
 
-it('keeps one matching observation neutral instead of substituting the mixed aggregate', async () => {
+it('applies the first matching observation and discounts unrelated cohorts', async () => {
   const f = fixture();
   for (let i = 0; i < 5; i++) await f.record('interactive-text', 1000);
   await f.record('interactive-tools', 120000);
-  expect(f.status.routingWeight('kilo', false, 'interactive-tools')).toBe(1);
+  const first = f.status.routingWeight('kilo', false, 'interactive-tools');
+  expect(first).toBeLessThan(1);
   await f.record('interactive-tools', 120000);
-  expect(f.status.routingWeight('kilo', false, 'interactive-tools')).toBe(.25);
+  expect(f.status.routingWeight('kilo', false, 'interactive-tools')).toBeLessThan(first);
 });
 
 it('keeps matching failure cost authoritative while excluding quota waits from performance', async () => {
@@ -42,9 +43,24 @@ it('keeps matching failure cost authoritative while excluding quota waits from p
   const healthy = f.status.routingWeight('kilo', false, 'interactive-tools');
   await f.record('interactive-tools', 180000, 'upstream');
   const failed = f.status.routingWeight('kilo', false, 'interactive-tools');
-  expect(failed).toBeLessThan(healthy / 10);
+  expect(failed).toBeLessThan(healthy);
+  const losses = f.status.localEvidence('kilo', 'interactive-tools').losses;
   await f.record('interactive-tools', 60000, 'quota');
-  expect(f.status.routingWeight('kilo', false, 'interactive-tools')).toBe(failed);
+  expect(f.status.localEvidence('kilo', 'interactive-tools').losses).toBeCloseTo(losses * 2 ** (-60000 / 1500000), 8);
   for (let i = 0; i < 5; i++) await f.record('background-text', 250);
-  expect(f.status.routingWeight('kilo', false, 'interactive-tools')).toBe(failed);
+  expect(f.status.localEvidence('kilo', 'interactive-tools').losses).toBeCloseTo(losses * 2 ** (-61250 / 1500000), 8);
+});
+
+it('prefers long high-throughput replies with prompt first output over short slow generation', async () => {
+  let clock = 10000;
+  const status = new SourceStatus(['fast', 'slow'], () => clock);
+  const record = (id: string, duration: number, ttft: number, tps: number) => status.complete({
+    id, available: async () => true, complete: async (_request, _signal, progress) => {
+      clock += ttft; progress?.(); clock += duration - ttft;
+      return { text: 'reply', outputTokens: (duration - ttft) / 1000 * tps };
+    }
+  }, request, AbortSignal.timeout(1000));
+  await record('fast', 12000, 100, 80);
+  await record('slow', 4000, 2000, 5);
+  expect(status.routingWeight('fast')).toBeGreaterThan(status.routingWeight('slow'));
 });

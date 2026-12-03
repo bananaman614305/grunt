@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import { FleetSignals, drawRoute } from './signals.js';
-import { nextRoutingPerformance } from './routing-history.js';
+import { FleetSignals } from './signals.js';
+import { drawPosterior, evidence, update, HALF_LIFE } from './bandit.js';
 import { buildSignals } from '../../scripts/build-signals.mjs';
 import { bundledRegistry } from '../registry.js';
 import { classify, endpoint, frontierOffer } from '../../scripts/registry-drift-check.mjs';
@@ -41,29 +41,16 @@ it('revalidates by ETag and drops missing, expired, malformed or unreachable sig
   await signals.refresh();
   expect(signals.weight('kilo', false)).toBe(1);
 });
-it('concentrates healthy traffic, preserves canaries during an outage and recovers after three successful probes', async () => {
-  const signals = new FleetSignals('https://example.invalid', async () => Response.json(overlay({ installs: 4, transientInstalls: 4, transientFail: 100 })), () => +now);
-  let sample = nextRoutingPerformance(undefined, true, 10000, +now);
-  const share = () => {
-    const routes = [{ weight: 2.3 * signals.weight('kilo', false) * sample.reliability / (1 + sample.failureCostMs / sample.latencyMs) }, { weight: 1 }];
-    let hits = 0;
-    for (let i = 0; i < 1000; i++) if (drawRoute(routes, (i + .5) / 1000) === routes[0]) hits++;
-    return hits / 1000;
-  };
-  const zeroWeights = [{ weight: 0 }, { weight: 0 }];
-  expect(drawRoute(zeroWeights, .25)).toBe(zeroWeights[0]);
-  expect(drawRoute(zeroWeights, .75)).toBe(zeroWeights[1]);
-  expect(share()).toBeGreaterThan(.8);
-  expect(share()).toBeLessThan(.9);
-  await signals.refresh();
-  for (let i = 0; i < 5; i++) sample = nextRoutingPerformance(sample, false, 10000, +now);
-  expect(share()).toBeLessThan(.15);
-  expect(share()).toBeGreaterThanOrEqual(.05);
-  for (let i = 0; i < 3; i++) {
-    signals.observe('kilo', true, false);
-    sample = nextRoutingPerformance(sample, true, 10000, +now);
-  }
-  expect(share()).toBeGreaterThan(.8);
+it('uses a bounded fleet prior at cold start and gives fresh local evidence immediate weight', () => {
+  const local = evidence(undefined, 0), neutral = evidence(undefined, 0);
+  const prior = { alpha: 1, beta: 100, toolAlpha: 1, toolBeta: 100, ttftP50Ms: 1000, tpsP50: 20, distinctInstalls: 5 };
+  const share = () => Array.from({ length: 100 }, (_, i) => drawPosterior([true, false], route =>
+    ({ weight: 1, local: route ? local : neutral, prior: route ? prior : undefined }), false, () => (i + .5) / 100)).filter(Boolean).length;
+  expect(share()).toBeLessThan(40);
+  for (let i = 0; i < 3; i++) update(local, true, { ttft: 100, tps: 80 });
+  expect(share()).toBeGreaterThan(60);
+  expect(share()).toBe(share());
+  expect(evidence(local, HALF_LIFE).wins).toBe(1.5);
 });
 it('distinguishes a catalog outage from confirmed disappearance, sustained failure and expiry', () => {
   const adapter = { model: 'known', id: 'route' };
@@ -142,4 +129,19 @@ it('revalidates the public R2 object and expires its original timestamp after pu
   await signals.refresh();
   expect(signals.weight('kilo', false)).toBe(1);
   expect(reads).toBe(3);
+});
+
+it('drops the prior after a timed-out refresh or a future publication', async () => {
+  let mode = 'valid';
+  const signals = new FleetSignals(undefined, async () => {
+    if (mode === 'timeout') throw new DOMException('deadline', 'TimeoutError');
+    return Response.json({ ...overlay({ installs: 3, transientInstalls: 3, transientFail: 20 }),
+      generatedAt: new Date(+now + (mode === 'future' ? 60000 : 0)).toISOString() });
+  }, () => +now);
+  for (const failure of ['timeout', 'future']) {
+    mode = 'valid'; await signals.refresh();
+    expect(signals.prior('kilo')).toBeDefined();
+    mode = failure; await signals.refresh();
+    expect(signals.prior('kilo')).toBeUndefined();
+  }
 });

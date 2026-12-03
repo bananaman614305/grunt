@@ -1,4 +1,4 @@
-import { drawRoute } from './signals.js';
+import { drawPosterior, type Prior } from './bandit.js';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -55,7 +55,7 @@ const compareRouteQuality = (a: Candidate, b: Candidate) =>
 const backupUnavailable = Symbol('backup eligibility changed');
 const recoveryBudgetFailures = new WeakSet<SourceError>();
 
-export interface RoutingOptions { fleetWeight?: (id: string, tools: boolean) => number; hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
+export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; fleetWeight?: (id: string, tools: boolean) => number; hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; original: string; output: string; checkpoint?: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
@@ -216,12 +216,16 @@ export class StickyRouter {
       const hasUpstreamHint = upstreamRetryHint(failure);
       // A reply that arrived but held an invalid function call is a bad
       // sample, not an outage; bench the source only briefly.
-      const badSample = failure.code === 'upstream' && status === 200 && failure.diagnostics?.failureReason === 'response_tools';
+      const emptyToolReply = failure.code === 'upstream' && status === 200 && failure.diagnostics?.failureReason === 'response_empty'
+        && (toolProbe || activeRoutingWorkload()?.endsWith('-tools'));
+      const holdFailure = emptyToolReply ? new SourceError('upstream', failure.message, retry, undefined,
+        { ...failure.diagnostics, failureReason: 'response_tools' }) : failure;
+      const badSample = holdFailure.code === 'upstream' && status === 200 && holdFailure.diagnostics?.failureReason === 'response_tools';
       const policy = hasUpstreamHint || badSample || !slowUpstreamFailure(failure) ? undefined : this.sources.find(source => source.id === id)?.slowUpstream ?? DEFAULT_SLOW_UPSTREAM;
       const seconds = hasUpstreamHint ? Math.min(MAX_UPSTREAM_RETRY_SECONDS, Math.max(1, retry ?? 1))
         : badSample ? BAD_SAMPLE_COOLDOWN_SECONDS : policy ? this.slowUpstreamSeconds(id, policy, admittedAt) : DEFAULT_FAILURE_COOLDOWN_SECONDS;
       // The policy already scales its own delay across consecutive slow failures of any kind.
-      await this.observation.failureBackoff(id, failure, seconds, !hasUpstreamHint && !policy, toolProbe, admittedAt);
+      await this.observation.failureBackoff(id, holdFailure, seconds, !hasUpstreamHint && !policy, toolProbe, admittedAt);
     }
     this.scheduleRecovery(id);
     if (!wasBenched && this.benched(id)) try { this.options.dropped?.(id); } catch { /* Signup triggers cannot change routing. */ }
@@ -549,7 +553,7 @@ export class StickyRouter {
       const adapter = this.adapter(id);
       if (!adapter || !this.registered(id)) return 'not_listed';
       if (!adapter.modalities.includes('text') || imageRequired && !adapter.modalities.includes('image')) return 'input_unsupported';
-      const toolBlock = toolsRequired ? toolRouteBlockReason(source, adapter) : undefined;
+      const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, adapter) : undefined;
       if (toolBlock) return toolBlock;
       if (scoutRetired(adapter, this.now()) || this.retired(id)) return 'retired';
       if (this.trialBusy(id)) return 'trial_in_progress';
@@ -591,7 +595,7 @@ export class StickyRouter {
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
             continue;
           }
-          const toolBlock = toolsRequired ? toolRouteBlockReason(source, adapter) : undefined;
+          const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, adapter) : undefined;
           if (toolBlock) { skip(source.id, toolBlock); continue; }
           if (source.acceptsRequest && !source.acceptsRequest(requestFor(source.id))) {
             skip(source.id, 'context_not_approved');
@@ -646,7 +650,7 @@ export class StickyRouter {
           const candidate: Candidate = {
             source,
             adapter,
-            weight: adapter.weight * (this.options.fleetWeight?.(source.id, toolsRequired) ?? 1) * observation.routingWeight(source.id, false, workload),
+            weight: adapter.weight * (this.options.fleetWeight?.(source.id, toolsRequired) ?? 1),
             effectiveFitRank: this.effectiveFitRank(source.id, adapter.fit, workload)
           };
           if (source.id === task.source || available === true) {
@@ -806,18 +810,15 @@ export class StickyRouter {
         // quota/unavailability, idle expiry, or a new session ID.
         const bound = selected !== undefined && selected.source.id === task.source;
         if (!selected) {
-          const random = (this.options.random ?? Math.random)();
-          if (toolsRequired) {
-            const totals = { stable: 0, experimental: 0 }, counts = { stable: 0, experimental: 0 };
-            for (const { adapter } of ready) {
-              totals[adapter.tier] += adapter.weight ** 2.5;
-              counts[adapter.tier]++;
-            }
-            const availableShare = (counts.stable ? TIER_TOTALS.stable : 0) + (counts.experimental ? TIER_TOTALS.experimental : 0);
-            // Concentrate within each eligible tier while retaining its catalog share as the prior.
-            selected = drawRoute(ready, random, ({ adapter }) => TIER_TOTALS[adapter.tier] / totals[adapter.tier],
-              ({ adapter }) => TIER_TOTALS[adapter.tier] / availableShare / counts[adapter.tier]);
-          } else selected = drawRoute(ready, random);
+          const random = this.options.random ?? Math.random;
+          const totals = { stable: 0, experimental: 0 };
+          for (const route of ready) totals[route.adapter.tier] += route.weight;
+          selected = drawPosterior(ready, route => {
+            const tier = route.adapter.tier;
+            return { weight: toolsRequired ? route.weight * TIER_TOTALS[tier] / (totals[tier] || 1) : route.weight,
+              local: observation.localEvidence(route.source.id, workload), prior: this.options.fleetPrior?.(route.source.id) };
+          }, toolsRequired, random);
+
         }
         for (const candidate of ready) if (candidate !== selected) skip(candidate.source.id, bound ? 'sticky_binding' : 'weighted_draw');
         // Claim the source now, in the same tick as the draw: handoff below awaits, and concurrent tasks must

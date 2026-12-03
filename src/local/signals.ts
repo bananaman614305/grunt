@@ -1,12 +1,15 @@
+import { createHash } from 'node:crypto';
+import type { ErrorCode } from './source-contract.js';
+import type { Prior } from './bandit.js';
 import { readBoundedJson } from './http-transport.js';
 
 const PUBLIC_URL = 'https://grunt.run/v4/signals.json';
 const OBJECT_URL = 'https://signals.grunt.run/v4/signals.json';
 const MAX_AGE = 2 * 60 * 60000;
-export const SIGNAL_INTERVAL = 15 * 60000;
+export const SIGNAL_INTERVAL = 60000;
 
 interface FastEvidence { distinctInstalls: number; transientFail?: number; transientBucket?: number; toolFault?: number; toolBucket?: number }
-interface RouteSignal { fast: FastEvidence; fleetMultiplier: number; toolMultiplier: number; signupWeight: number }
+interface RouteSignal { prior?: Prior; fast: FastEvidence; fleetMultiplier: number; toolMultiplier: number; signupWeight: number }
 const multiplier = (n: unknown): n is number => typeof n === 'number' && n >= 0 && n <= 1;
 
 export class FleetSignals {
@@ -22,7 +25,37 @@ export class FleetSignals {
   }
   private generated = -Infinity;
   private etag: string | undefined;
-  constructor(private url = PUBLIC_URL, private fetcher = fetch, private now = Date.now) {}
+  constructor(private url = OBJECT_URL, private fetcher = fetch, private now = Date.now,
+    private install?: () => Promise<string>) {}
+  private pending: { route: string; ok: boolean; tools: boolean; ttft?: number; tps?: number }[] = [];
+  enqueue(route: string, outcome: 'ok' | ErrorCode, tools: boolean, ttft?: number, tps?: number, anomaly = false) {
+    if (outcome !== 'ok' && outcome !== 'upstream' && outcome !== 'timeout') return;
+    const ok = outcome === 'ok' && !anomaly;
+    if (!this.install || this.pending.length >= 128) return;
+    this.pending.push({ route, ok, tools, ...(ttft !== undefined && tps !== undefined ? { ttft, tps } : {}) });
+  }
+  async flush() {
+    if (!this.install || !this.pending.length) return;
+    const outcomes = this.pending.splice(0);
+    try {
+      const day = new Date(this.now()).toISOString().slice(0, 10);
+      const installHash = createHash('sha256').update('grunt-fleet:' + day + ':' + await this.install()).digest('hex');
+      const response = await this.fetcher(new URL('/v4/ping', this.url), { method: 'POST', redirect: 'error',
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ installHash, outcomes }), signal: AbortSignal.timeout(5000) });
+      await response.body?.cancel();
+    } catch { /* Drop missed windows without delaying local requests. */ }
+  }
+  prior(id: string): Prior | undefined {
+    const route = this.route(id);
+    if (!route) return;
+    const p = route.prior;
+    if (p && Number.isInteger(p.distinctInstalls) && p.distinctInstalls >= 3 &&
+      [p.alpha, p.beta, p.toolAlpha, p.toolBeta, p.ttftP50Ms, p.tpsP50].every(n => Number.isFinite(n) && n > 0 && n < 1e9)) return p;
+    if (p) return;
+    return { alpha: 1 + route.fleetMultiplier, beta: 2 - route.fleetMultiplier,
+      toolAlpha: 1 + route.toolMultiplier * route.fleetMultiplier, toolBeta: 2 - route.toolMultiplier * route.fleetMultiplier,
+      distinctInstalls: route.fast.distinctInstalls, ttftP50Ms: 1000, tpsP50: 20 };
+  }
   private route(id: string) {
     if (this.now() - this.generated <= MAX_AGE) return this.routes.get(id);
   }
@@ -70,16 +103,4 @@ export class FleetSignals {
       this.etag = response.headers.get('etag') ?? undefined;
     } catch { this.generated = -Infinity; this.etag = undefined; }
   }
-}
-
-export function drawRoute<T extends { weight: number }>(ready: T[], random: number, scale: (route: T) => number = () => 1, canary: (route: T) => number = () => 1 / ready.length): T {
-  const weights = ready.map(route => route.weight ** 2.5 * scale(route));
-  const total = weights.reduce((a, b) => a + b, 0);
-  let remainder = random;
-  for (const [i, weight] of weights.entries()) {
-    const exploration = canary(ready[i]!);
-    remainder -= total > 0 ? .90 * weight / total + .10 * exploration : exploration;
-    if (remainder < 0) return ready[i]!;
-  }
-  return ready.at(-1)!;
 }

@@ -786,3 +786,46 @@ it('preserves quota across a tool failure and both kinds of verification on relo
   expect(next.cooldown('kilo')).toEqual({ until: reset, code: 'quota' });
   expect((await history.snapshot(now)).backoff[0]?.value.tool).toBeUndefined();
 });
+
+it('restores a tool quarantine after mixed bad completions and requires verified tool recovery', async () => {
+  let now = 10_000;
+  const history = await open(await directory());
+  const one = { ...source('kilo'), supportsFunctionTools: true };
+  const toolRequest = { ...request, tools: [{ type: 'function' as const, function: { name: 'read', parameters: {} } }] };
+  const observed = new SourceStatus(['kilo'], () => ++now);
+  await observed.setRoutingHistory(history);
+  one.complete.mockResolvedValueOnce({ text: '' });
+  await expect(observed.complete(one, toolRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ diagnostics: { failureReason: 'response_empty' } });
+  expect(observed.hasToolAnomaly('kilo')).toBe(false);
+  one.complete.mockResolvedValueOnce({ text: '', calls: [{ id: 'bad', type: 'function', function: { name: 'read', arguments: '{' } }] });
+  await expect(observed.complete(one, toolRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ diagnostics: { failureReason: 'response_tools' } });
+  const restarted = new SourceStatus(['kilo'], () => ++now);
+  await restarted.setRoutingHistory(history);
+  const pool = router([one], restarted, () => ++now);
+  await expect(pool.complete(toolRequest, AbortSignal.timeout(1000))).rejects.toThrow();
+  expect(one.complete).toHaveBeenCalledTimes(2);
+  await expect(pool.complete(request, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'PRIVATE_ANSWER' });
+  pool.verified('kilo', false);
+  expect(restarted.hasToolAnomaly('kilo')).toBe(true);
+  pool.verified('kilo', true);
+  await expect(pool.complete(toolRequest, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'PRIVATE_ANSWER' });
+});
+
+it('hydrates legacy reliability without inferring speed and isolates repeated personal quotas', async () => {
+  const now = 50_000, path = await directory(), history = await open(path);
+  const { createClient } = await import('@libsql/client');
+  const client = createClient({ url: pathToFileURL(join(path, 'routing-history.db')).href });
+  try {
+    await client.execute({ sql: 'INSERT INTO routing_performance VALUES (?,?,?,?)', args: ['kilo', 'interactive-text',
+      JSON.stringify({ samples: 4, reliability: .75, latencyMs: 500, failureCostMs: 250, at: now }), now] });
+  } finally { client.close(); }
+  const status = new SourceStatus(['kilo'], () => now);
+  await status.setRoutingHistory(history);
+  const before = status.localEvidence('kilo', 'interactive-text');
+  expect(before).toMatchObject({ wins: 2.25, losses: .75, speedCount: 0 });
+  const one = source('kilo');
+  one.complete.mockRejectedValue(new SourceError('quota', 'personal quota', 60));
+  for (let i = 0; i < 3; i++) await expect(status.complete(one, request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota' });
+  expect(status.localEvidence('kilo', 'interactive-text')).toEqual(before);
+  expect((await history.snapshot(now)).performance[0]?.value.bandit).toEqual(before);
+});

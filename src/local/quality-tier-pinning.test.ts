@@ -55,9 +55,9 @@ it('never draws weak/fast last-resort models (fit: poor) while any slower primar
   const observation = new SourceStatus([primary.id, weakFast.id, weakCf.id], () => now);
   // Seed latency history: weak routes are >100x faster (max 4x routingWeight) and primary is slow (0.25x).
   for (let i = 0; i < 5; i++) {
-    await observation.complete(primary, ask(`seed-p-${i}`), AbortSignal.timeout(1000));
-    await observation.complete(weakFast, ask(`seed-g-${i}`), AbortSignal.timeout(1000));
-    await observation.complete(weakCf, ask(`seed-c-${i}`), AbortSignal.timeout(1000));
+    await observation.complete(primary, ask(`seed-p-${i}`, { publicContext: true }), AbortSignal.timeout(1000));
+    await observation.complete(weakFast, ask(`seed-g-${i}`, { publicContext: true }), AbortSignal.timeout(1000));
+    await observation.complete(weakCf, ask(`seed-c-${i}`, { publicContext: true }), AbortSignal.timeout(1000));
   }
   expect(observation.routingWeight(weakFast.id, false, 'interactive-tools')).toBeGreaterThan(observation.routingWeight(primary.id, false, 'interactive-tools') * 10);
   primary.complete.mockClear();
@@ -381,13 +381,16 @@ it('keeps legitimate tool_choice auto text finishes passing while flagging susta
   routers.push(router);
 
   // Normal text-only replies when tools are merely offered (no expectedFunctionCall) must NEVER fail over falsely.
-  for (let i = 0; i < ZERO_TOOL_ANOMALY_THRESHOLD; i++) {
+  for (let i = 0; i < ZERO_TOOL_ANOMALY_THRESHOLD + 1; i++) {
     const reply = await router.complete(ask(`auto turn ${i}`), AbortSignal.timeout(2000));
     expect(reply.text).toBe('Plain text final answer.');
   }
   expect(observation.hasToolAnomaly('kilo')).toBe(true);
   expect(router.needsToolProbe('kilo')).toBe(true);
-  // Once a real tool call arrives (or a tool probe verifies), the anomaly clears.
+  await expect(router.complete(ask('quarantined'), AbortSignal.timeout(2000))).rejects.toThrow();
+  router.verified('kilo', false);
+  expect(observation.hasToolAnomaly('kilo')).toBe(true);
+  router.verified('kilo', true);
   silent.complete.mockResolvedValueOnce({ text: '', calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] });
   const toolReply = await router.complete(ask('real tool turn'), AbortSignal.timeout(2000));
   expect(toolReply.calls).toHaveLength(1);
