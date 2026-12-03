@@ -296,6 +296,16 @@ it('rejects expired account verification before inference', async () => {
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'logged_out' }); expect(fetcher).not.toHaveBeenCalled();
 });
 
+it('configures tighter first-output cutoff, slowUpstream escalation, and HTTP 200 error envelope detection', async () => {
+  const f = fixture(completion({ error: { message: 'upstream failed', code: 502 } } as Record<string, unknown>));
+  expect(f.source.firstOutputMs).toBe(25000);
+  expect(f.source.slowUpstream).toEqual({ baseSeconds: 180, maxSeconds: 7200 });
+  await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'upstream',
+    diagnostics: { httpStatus: 200, failureReason: 'response_body' }
+  });
+});
+
 it.skipIf(process.platform === 'win32')('rejects FIFO grants promptly so availability, cancellation and shutdown cannot block', async () => {
   execFileSync('mkfifo', ['-m', '600', beatapiGrantPath(directory)]);
   await expect(readBeatAPIGrant(directory)).rejects.toMatchObject({ code: 'logged_out' });

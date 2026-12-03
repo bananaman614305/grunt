@@ -5,7 +5,7 @@ import { setupFallbacks } from './fallback-setup.js';
 import { approveDataSharing, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
 import { setupFailureReason } from './setup-failure.js';
 import { toolCapable } from './source-contract.js';
-import type { ModelRequest, Source } from './source-contract.js';
+import type { ErrorCode, ModelRequest, ProviderFailureCause, Source } from './source-contract.js';
 import { LOW_QUOTA_RATIO, isQuotaLow } from './quota-policy.js';
 import type { SignupAgent } from './signup-mcp.js';
 import type { Adapter, Registry } from '../registry.js';
@@ -37,9 +37,24 @@ export function isGreatCodingRoute(source: Source, cwd: string, adapter: Adapter
   return source.acceptsRequest(sample);
 }
 
+export interface RecoveryRouteState {
+  failureCause?: ProviderFailureCause | undefined;
+  errorCode?: ErrorCode | undefined;
+  routable?: boolean | undefined;
+}
+
 // The warm reserve target counts only great-fit ordinary coding routes that are not
-// already exhausted or near-depleted (< 20% remaining) in their observed quota window.
-export function countsTowardRecovery(source: Source, cwd: string, adapter: Adapter | undefined): boolean {
+// banned/refused, auth-invalid, retired, or already exhausted/near-depleted (< 20% remaining).
+export function countsTowardRecovery(
+  source: Source,
+  cwd: string,
+  adapter: Adapter | undefined,
+  state?: RecoveryRouteState
+): boolean {
+  if (source.accountRefused?.()) return false;
+  if (state?.routable === false) return false;
+  if (state?.failureCause === 'banned' || state?.failureCause === 'auth_invalid' || state?.failureCause === 'offer_ended') return false;
+  if (state?.errorCode === 'logged_out' || state?.errorCode === 'not_installed' || state?.errorCode === 'refused') return false;
   return isGreatCodingRoute(source, cwd, adapter) && !isQuotaLow(source.quotaObserved?.());
 }
 
@@ -51,6 +66,7 @@ export interface RecoveryOptions {
   open: () => Promise<number>;
   // Optional override for RESERVE_GREAT_ROUTES / MAX_OPEN_ROUTES.
   maxOpenRoutes?: number;
+  signupWeight?: (id: string) => number;
   eligible?: (id: string) => boolean;
   // Signup driver selection follows docs/router.md.
   driver?: () => Promise<SignupAgent | undefined>;
@@ -154,7 +170,7 @@ export class SourceRecovery {
     });
   }
   private async eligible(skipFailedSinceSync: boolean): Promise<string[]> {
-    const candidates = [...await this.options.candidates()].filter(id => !skipFailedSinceSync || !this.failedSinceSync.has(id));
+    const candidates = [...await this.options.candidates()].filter(id => this.options.signupWeight?.(id) !== 0 && (!skipFailedSinceSync || !this.failedSinceSync.has(id)));
     const extraPolicies = this.options.registry ? registryDataSharingPolicies(this.options.registry()) : [];
     const sharing = candidates.filter(id => requiresDataSharing(id, extraPolicies));
     const { approved: consent } = await approveDataSharing({ directory: this.options.directory, providers: sharing,
@@ -205,7 +221,7 @@ export class SourceRecovery {
         // Re-checked per signup: the first route that opens drives the rest.
         const agent = await this.options.driver?.();
         signal.throwIfAborted();
-        if (this.options.eligible && !this.options.eligible(id)) continue;
+        if (this.options.signupWeight?.(id) === 0 || this.options.eligible && !this.options.eligible(id)) continue;
         attempts++;
         notify(`grunt routes: opening ${id}${agent ? ' with the fallback operator' : ''}`);
         this.options.opening?.(id);

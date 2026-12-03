@@ -834,6 +834,67 @@ it('counts only healthy, unexhausted great-fit coding routes and excludes possib
   expect(countsTowardRecovery(withQuota({ unit: 'tokens', limit: 0, remaining: 0, observedAt: Date.now(), source: 'provider_api' }), dir, listed('darus'))).toBe(true);
   expect(isQuotaLow({ unit: 'credits', remaining: 0, observedAt: Date.now(), source: 'provider_api' })).toBe(true);
   expect(isQuotaLow({ unit: 'credits', remaining: 1, observedAt: Date.now(), source: 'provider_api' })).toBe(false);
+  // Banned/refused or auth-invalid great routes drop out of countsTowardRecovery immediately.
+  const bannedSource: Source = { id: 'darus', supportsFunctionTools: true, accountRefused: () => true, available: async () => false, complete: async () => ({ text: 'ok' }) };
+  expect(countsTowardRecovery(bannedSource, dir, listed('darus'))).toBe(false);
+  const healthyGreat: Source = { id: 'millionseek', supportsFunctionTools: true, available: async () => true, complete: async () => ({ text: 'ok' }) };
+  expect(countsTowardRecovery(healthyGreat, dir, listed('millionseek'))).toBe(true);
+  expect(countsTowardRecovery(healthyGreat, dir, listed('millionseek'), { failureCause: 'auth_invalid', errorCode: 'logged_out' })).toBe(false);
+  expect(countsTowardRecovery(healthyGreat, dir, listed('millionseek'), { failureCause: 'banned', errorCode: 'refused' })).toBe(false);
+});
+
+it.each(['banned', 'auth_invalid'] as const)('drops a great route and immediately triggers reserve recovery on %s rot', async mode => {
+  const dir = await directory();
+  let refused = false;
+  const rottingId = mode === 'banned' ? 'darus' : 'millionseek';
+  const rotting: Source = {
+    id: rottingId,
+    supportsFunctionTools: true,
+    accountRefused: () => refused,
+    available: async () => !refused,
+    complete: async () => {
+      if (mode === 'banned') {
+        // Simulates synchronous ban refusal inside complete() before SourceStatus.failed runs.
+        refused = true;
+        const err = new SourceError('refused', 'account banned', undefined, undefined, { httpStatus: 403 });
+        err.failureCause = 'banned';
+        throw err;
+      }
+      const err = new SourceError('logged_out', 'HTTP 401 unauthorized', undefined, undefined, { httpStatus: 401 });
+      err.failureCause = 'auth_invalid';
+      throw err;
+    }
+  };
+  const backup: Source = { id: 'zro', supportsFunctionTools: true, available: async () => true, complete: async () => ({ text: 'backup ok' }) };
+  const adapters = [rottingId, 'zro'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 0.5 }));
+  const sources = new Sources([rotting, backup], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+  const setup = vi.fn(async () => ({ unavailable: [] }));
+  const adapterFor = (id: string) => adapters.find(a => a.id === id);
+  const recovery = new SourceRecovery({
+    directory: dir,
+    candidates: async () => ['livekit'],
+    open: async () => sources.sources.filter(s =>
+      sources.openRoute(s.id)
+      && countsTowardRecovery(s, dir, adapterFor(s.id), { failureCause: sources.failureCause(s.id), errorCode: sources.errorCode(s.id) })
+    ).length,
+    notify: () => {},
+    setup
+  });
+  const dropped = vi.fn(() => { void recovery.lowRoutes(); });
+  sources.setRouteDropped(dropped);
+  try {
+    await sources.models();
+    expect(countsTowardRecovery(rotting, dir, adapterFor(rottingId), { failureCause: sources.failureCause(rottingId), errorCode: sources.errorCode(rottingId) })).toBe(true);
+    const req = { model: 'grunt', cwd: dir, messages: [{ role: 'user' as const, content: 'hi' }], tools: [], stream: false };
+    expect(await sources.complete(req, AbortSignal.timeout(2000))).toEqual({ text: 'backup ok' });
+    expect(dropped).toHaveBeenCalledWith(rottingId);
+    expect(countsTowardRecovery(rotting, dir, adapterFor(rottingId), { failureCause: sources.failureCause(rottingId), errorCode: sources.errorCode(rottingId) })).toBe(false);
+    await vi.waitFor(() => expect(setup).toHaveBeenCalledOnce());
+    expect((setup.mock.calls[0] as unknown as [{ adapters: string[] }])[0].adapters).toEqual(['livekit']);
+  } finally {
+    await recovery.close();
+    await sources.close();
+  }
 });
 
 it('records one fixed-text outcome line per opening', async () => {

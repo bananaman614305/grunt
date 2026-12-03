@@ -43,6 +43,7 @@ jobs:
           pnpm exec tsx src/registry.ts dist/site/v4/registry.json
           pnpm exec tsx src/registry.ts registry/adapters.json --publish-v5 registry/v5-apps.json dist/site/v5/registry.json
           pnpm exec tsx src/registry.ts dist/site/v5/registry.json
+          echo '/v4/signals.json https://signals.grunt.run/v4/signals.json 302' > dist/site/_redirects
       - name: Check staged site
         run: |
           test -f dist/site/index.html

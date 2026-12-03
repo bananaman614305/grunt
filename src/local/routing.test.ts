@@ -1,3 +1,4 @@
+import { FleetSignals } from './signals.js';
 import { idleEvents } from './fixtures/opencode-events.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -654,10 +655,22 @@ it('recognizes bundled declarative:app adapters as registered and listed routes'
 it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAILOVER-402)', async () => {
   let now = Date.now();
   vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const probeSettled: Promise<boolean>[] = [];
+  const flushProbes = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    while (probeSettled.length) {
+      await Promise.all(probeSettled.splice(0));
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  };
   const asyncToolSource = (id: string): Source => ({
     id,
     supportsFunctionTools: true,
-    available: vi.fn(() => new Promise<boolean>(resolve => setTimeout(() => resolve(true), 10))),
+    available: vi.fn(() => {
+      const probe = new Promise<boolean>(resolve => setTimeout(() => resolve(true), 10));
+      probeSettled.push(probe);
+      return probe;
+    }),
     complete: vi.fn(async () => ({ text: `${id} done` }))
   });
   const first = asyncToolSource('tokenharbor');
@@ -672,11 +685,16 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
   };
   const router = new StickyRouter([first, second, third], {
     registry: () => threeRouteRegistry,
-    random: () => 0
+    random: () => 0,
+    // This test simulates two arbitrarily long mocked-clock timeouts (108s total) to verify
+    // per-draw coldProbeEnds reset on the third failover attempt.
+    failedAttemptBudgetMs: Infinity
   });
   try {
     // Warm up the first route so Attempt 1 starts with cached availability.
     await expect(router.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'tokenharbor done' });
+    // Let sibling warm-up probes settle under the initial clock before advancing mocked time.
+    await flushProbes();
 
     // Attempt 1 times out past AVAILABILITY_POSITIVE_MS; Failover 1 initializes coldProbeEnds and picks runcrate.
     vi.mocked(first.complete).mockImplementationOnce(async () => {
@@ -685,6 +703,8 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
     });
     // Attempt 2 also times out past AVAILABILITY_POSITIVE_MS and well past Failover 1's coldProbeEnds.
     vi.mocked(second.complete).mockImplementationOnce(async () => {
+      // Let Failover 1's sibling probe settle under the pre-timeout clock so Attempt 2 expires its cache.
+      await flushProbes();
       now += AVAILABILITY_POSITIVE_MS + COLD_POOL_PROBE_BUDGET_MS + 26_000;
       throw replayTimeout('Reasoning-only deadline elapsed', true);
     });
@@ -1056,4 +1076,42 @@ it('carries preflight maxRequestBytes size-rejected route IDs on PoolExhaustedEr
   } finally {
     await router.close();
   }
+});
+
+it('keeps a route recovered after cooldown when the fleet republishes the same outage', async () => {
+  let clock = Date.now(), draw = 0, sequence = 0;
+  const fast = { distinctInstalls: 3, transientFail: 20, transientBucket: 10, toolFault: 3, toolBucket: 5 };
+  const signals = new FleetSignals('https://example.invalid', async () => Response.json({
+    generatedAt: new Date(clock).toISOString(), routes: { kilo: { fast, fleetMultiplier: .01, toolMultiplier: .1, signupWeight: 1 } }
+  }), () => clock);
+  const primary = source('kilo'), peer = source('opencode');
+  const pool = new Sources([primary, peer], { registry: () => launchRegistry, now: () => clock, random: () => draw,
+    fleetWeight: (id, tools) => signals.weight(id, tools) });
+  pool.setFeedback((id, outcome, _ms, tool) => signals.observe(id, outcome === 'ok', tool === true));
+  const ask = () => pool.complete({ ...request, sessionId: 'fleet-' + sequence++ }, AbortSignal.timeout(2000));
+  try {
+    vi.mocked(primary.complete).mockRejectedValueOnce(new SourceError('upstream', 'busy', 60, undefined, { httpStatus: 503 }));
+    await expect(ask()).resolves.toMatchObject({ text: 'opencode done' });
+    expect(primary.complete).toHaveBeenCalledTimes(1);
+    await signals.refresh();
+    await expect(ask()).resolves.toMatchObject({ text: 'opencode done' });
+    expect(primary.complete).toHaveBeenCalledTimes(1);
+    clock += 61000;
+    // The first interval includes the suppressed route’s canary share.
+    for (let i = 0; i < 3; i++) {
+      await expect(ask()).resolves.toMatchObject({ text: 'kilo done' });
+    }
+    expect(signals.weight('kilo', false)).toBe(1);
+    clock += 15 * 60000;
+    await signals.refresh();
+    expect(signals.weight('kilo', false)).toBe(1);
+    draw = .2;
+    await expect(ask()).resolves.toMatchObject({ text: 'kilo done' });
+    fast.toolBucket++;
+    await signals.refresh();
+    expect(signals.weight('kilo', false)).toBe(1);
+    fast.transientBucket++;
+    await signals.refresh();
+    expect(signals.weight('kilo', false)).toBe(.01);
+  } finally { await pool.close(); }
 });
