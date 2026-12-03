@@ -8,11 +8,11 @@ import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-ty
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
-import { localRequestRefusal, toolHold } from './routing-history.js';
+import { currentRoutingWorkload, localRequestRefusal, toolHold, withRoutingWorkload } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
-import { StickyRouter } from './routing.js';
+import { fitRank, StickyRouter } from './routing.js';
 import type { RoutingOptions } from './routing.js';
 import { SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
@@ -41,6 +41,7 @@ import {
   replayTimeout,
   stripReasoningHistory,
   toolCapable,
+  toolRouteBlockReason,
   truncatedCompletion,
   unsupportedToolTypes,
   withObservedEnding
@@ -305,7 +306,6 @@ export class Sources {
         if (source.maxRequestBytes !== undefined) row.maxRequestBytes = source.maxRequestBytes;
       }
       if (source?.acceptsRequest) row.acceptsPrivateContext = source.acceptsRequest(privateRequest);
-      const fit = this.routing?.registry().adapters.find(candidate => candidate.id === row.id)?.fit ?? router?.adapterFit(row.id);
       const activeToolHoldUntil = toolHold(this.observation.routingBackoff(row.id))?.until ?? 0;
       if (activeToolHoldUntil > snapshot.updatedAt && Number.isFinite(activeToolHoldUntil) && row.retryAt === undefined) {
         row.toolRetryAt = activeToolHoldUntil;
@@ -313,9 +313,7 @@ export class Sources {
       row.toolRoutable = Boolean(
         source
         && row.routable === true
-        && row.supportsFunctionTools === true
-        && !bridgedTools(source)
-        && fit !== 'poor'
+        && !toolRouteBlockReason(source, router?.adapter(row.id))
         && row.acceptsPrivateContext !== false
         && activeToolHoldUntil <= snapshot.updatedAt
       );
@@ -582,16 +580,17 @@ export class Sources {
       answeredBy.set(completion, source.id);
       return completion;
     }
+    const chain = () => withRoutingWorkload(currentRoutingWorkload(request), () => this.chain(request, signal, skipped));
     if (this.router) {
       const unrouted = this.sources.filter(source => this.unrouted(source.id));
       if (!unrouted.length) return this.router.complete(request, signal, undefined, skipped);
       // Naming an unrouted source selects it alone, as in the fixed chain.
-      if (unrouted.some(source => source.id === request.model)) return this.chain(request, signal, skipped);
+      if (unrouted.some(source => source.id === request.model)) return chain();
       return this.router.complete(request, signal, (reason, signal) => this.chain(request, signal, skipped, unrouted, reason), skipped);
     }
-    return this.chain(request, signal, skipped);
+    return chain();
   }
-  // The fixed chain: first success in source order, or the named source alone.
+  // The fixed chain follows source order, with a native tie-break on automatic tool turns.
   private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>, pool: Source[] = this.sources, routedFailure?: SourceError): Promise<Completion> {
     await this.observation.refreshRoutingHistory();
     signal.throwIfAborted();
@@ -601,26 +600,41 @@ export class Sources {
     const toolsRequired = automatic && needsFunctionTools(request);
     const router = this.registeredRouter;
     const textRequest = router ? textOnlyImageHistory(request) : request;
-    const candidates = automatic ? pool : pool.filter(s => s.id === request.model);
+    const candidates = toolsRequired ? [...pool] : automatic ? pool : pool.filter(s => s.id === request.model);
+    const workload = currentRoutingWorkload(request);
+    const nativePeerAfter = (source: Source, index: number) => {
+      if (!toolsRequired || !router || !bridgedTools(source)) return -1;
+      const fit = fitRank(router.adapter(source.id)?.fit);
+      for (let position = index + 1; position < candidates.length; position++) {
+        const peer = candidates[position]!;
+        const adapter = router.adapter(peer.id);
+        const peerFit = fitRank(adapter?.fit);
+        if (peerFit > fit || toolRouteBlockReason(peer, adapter) || router.trialBusy(peer.id)) continue;
+        const payload = textRequest !== request && !router.supportsInput(peer.id, true) ? textRequest : request;
+        if (!payload || !this.dispatchEligible(peer.id, payload)) continue;
+        // Keep an eligible higher-fit route ahead of any peer later in the chain.
+        if (peerFit < fit) break;
+        if (!bridgedTools(peer) && this.readyRoute(peer.id) && this.observation.routeHealth(peer.id, workload).state === 'healthy') return position;
+      }
+      return -1;
+    };
     let last = routedFailure ?? new SourceError('not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
     // A routed pool may report quota for general exhaustion without a retry
     // hint. A concrete hint or an actual quota failure can guide the client.
     let quota = routedFailure?.code === 'quota' && routedFailure.retryAfter !== undefined ? routedFailure : undefined;
     let attempted = false;
     let imageBlocked = false;
-    for (const source of candidates) {
+    for (let index = 0; index < candidates.length; index++) {
       signal.throwIfAborted();
+      const source = candidates[index]!;
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
-      const fit = this.routing?.registry().adapters.find(item => item.id === source.id)?.fit ?? router?.adapterFit(source.id);
-      const blocked = toolsRequired && !toolCapable(source) ? 'tools_unsupported'
-        : toolsRequired && bridgedTools(source) ? 'native_tools_preferred'
-        : toolsRequired && fit === 'poor' ? 'quality_tier_preferred'
-        : this.pending.has(source.id) ? 'pending_setup'
+      const toolBlock = toolsRequired ? toolRouteBlockReason(source, router?.adapter(source.id)) : undefined;
+      const blocked = toolBlock ?? (this.pending.has(source.id) ? 'pending_setup'
         : this.retired(source.id) ? 'retired' : this.registeredRouter?.trialBusy(source.id) ? 'trial_in_progress'
         : imageUnsupported && !textRequest ? 'input_unsupported'
         : this.chainRouter && this.chainRouter.registered(source.id) && !this.dispatchEligible(source.id)
-          ? !this.chainRouter.listed(source.id) ? 'not_listed' : this.disabledModels.has(source.id) ? 'disabled' : 'cooldown' : undefined;
+          ? !this.chainRouter.listed(source.id) ? 'not_listed' : this.disabledModels.has(source.id) ? 'disabled' : 'cooldown' : undefined);
       if (blocked) {
         if (blocked === 'input_unsupported') imageBlocked = true;
         this.observeRoute(source.id, blocked, true);
@@ -641,6 +655,13 @@ export class Sources {
         this.observeRoute(source.id, 'request_too_large', true);
         if (!automatic) throw new RequestError(`${source.id} request exceeds its context or size limit`);
         skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });
+        continue;
+      }
+      const preferred = nativePeerAfter(source, index);
+      if (preferred !== -1) {
+        const [peer] = candidates.splice(preferred, 1);
+        candidates.splice(index, 0, peer!);
+        index--;
         continue;
       }
       this.observeRoute(source.id, !automatic ? 'explicit' : attempted || pool !== this.sources ? 'fallback' : undefined);

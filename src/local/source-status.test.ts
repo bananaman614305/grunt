@@ -270,27 +270,30 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
   };
   const poor: Source = { ...fake('orcarouter'), supportsFunctionTools: true, maxInputTokens: 28000 };
   const bridged: Source = { ...fake('mistral-vibe'), supportsFunctionTools: true, jsonToolBridge: true };
+  const qualified: Source = { ...fake('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
   const publicOnly: Source = { ...fake('freepi'), supportsFunctionTools: true, acceptsRequest: req => req.publicContext === true };
   const noTools: Source = { ...fake('opencode'), supportsFunctionTools: false };
-  const adapters = ['zro', 'orcarouter', 'mistral-vibe', 'freepi', 'opencode'].map(id => bundledRegistry.adapters.find(a => a.id === id)!);
-  const sources = new Sources([zro, poor, bridged, publicOnly, noTools], {
+  const adapters = ['zro', 'orcarouter', 'mistral-vibe', 'copilot', 'freepi', 'opencode'].map(id => {
+    const adapter = bundledRegistry.adapters.find(a => a.id === id)!;
+    return id === qualified.id ? { ...adapter, fit: 'possible' as const, toolQualified: true } : adapter;
+  });
+  const routes = [zro, poor, bridged, qualified, publicOnly, noTools];
+  const sources = new Sources(routes, {
     registry: () => ({ ...bundledRegistry, adapters }),
     now: () => now
   });
   const app = createLocalApp(sources);
   try {
-    for (const s of [zro, poor, bridged, publicOnly, noTools]) await sources.available(s);
+    for (const s of routes) await sources.available(s);
     const initial = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as { pool: Record<string, unknown>; sources: Record<string, unknown>[] };
     const byId = (rows: Record<string, unknown>[], id: string) => rows.find(row => row.id === id);
 
-    // Honest pool readiness: 5 routes are ready overall, but only 1 (zro) is coding/tool-ready;
-    // the other 4 (poor, bridged, public-only, no-tools) are clearly distinguished as non-tool fallback.
     expect(initial.pool).toMatchObject({
-      readyCount: 5,
-      toolReadyCount: 1,
-      detail: '5 routes ready (1 coding/tool-ready, 4 non-tool fallback).'
+      readyCount: 6,
+      toolReadyCount: 2,
+      detail: '6 routes ready (2 coding/tool-ready, 4 non-tool fallback).'
     });
-    expect(parseStatus(initial).pool).toMatchObject({ readyCount: 5, toolReadyCount: 1 });
+    expect(parseStatus(initial).pool).toMatchObject({ readyCount: 6, toolReadyCount: 2 });
 
     expect(byId(initial.sources, 'zro')).toMatchObject({
       routable: true, toolRoutable: true, supportsFunctionTools: true, maxInputTokens: 128000, maxRequestBytes: 512000
@@ -300,6 +303,9 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
     });
     expect(byId(initial.sources, 'mistral-vibe')).toMatchObject({
       routable: true, toolRoutable: false, supportsFunctionTools: true
+    });
+    expect(byId(initial.sources, 'copilot')).toMatchObject({
+      routable: true, toolRoutable: true, supportsFunctionTools: true
     });
     expect(byId(initial.sources, 'freepi')).toMatchObject({
       routable: true, toolRoutable: false, acceptsPrivateContext: false
@@ -313,6 +319,7 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
     vi.mocked(zro.complete).mockRejectedValueOnce(new SourceError('upstream', 'bad tool call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
     await expect(sources.complete({
       ...request,
+      model: 'zro',
       tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }]
     }, AbortSignal.timeout(1000))).rejects.toThrow();
 
