@@ -273,6 +273,8 @@ export interface Adapter {
   models?: string[];
   // Registry-level capability/quality tier (docs/router.md): 'great' > 'possible' (default) > 'poor' (last-resort).
   fit?: 'great' | 'possible' | 'poor';
+  // Set after the adapter passes the coding tool-call qualification probe.
+  toolQualified?: boolean;
   status?: 'active' | 'expiring' | 'inactive';
   expires?: string;
   // Optional page-by-page notes for the free signup: the controls to press and
@@ -342,7 +344,7 @@ export function isLastResortAdapter(adapter: Pick<Adapter, 'fit'>): boolean {
   return adapter.fit === 'poor';
 }
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
-export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'fit', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
+export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'fit', 'toolQualified', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
 export const DECLARATIVE_FIELDS = [
   'baseUrl', 'apiPath', 'modelsEndpoint', 'zeroPriceCheck', 'stream', 'disclosure', 'policyVersion', 'policyUrl', 'name',
   'minContextLength', 'account', 'catalog', 'dailyQuotaError', 'publicContextOnly', 'directKeyPrefix',
@@ -551,6 +553,7 @@ export const ADAPTER_RULES = {
   model: `must be a non-blank string; required (at most ${MODEL_MAX} characters) for a declarative adapter; a single-model shipped adapter keeps its shipped model`,
   models: `only opencode may list models: 1 to ${MODELS_MAX} distinct non-blank strings, without model`,
   fit: `must be one of ${FITS.join(', ')}`,
+  toolQualified: 'must be a boolean based on the coding tool-call qualification probe',
   status: `must be one of ${STATUSES.join(', ')}`,
   expires: 'must be a YYYY-MM-DD day; required for a declarative adapter',
   hints: `must be non-blank text of at most ${HINTS_MAX} characters; required for a declarative adapter`,
@@ -964,6 +967,7 @@ export function adapterErrors(value: unknown): RegistryError[] {
   check(a.models === undefined || a.id === 'opencode' && a.model === undefined && Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
     && a.models.every(nonBlank) && new Set(a.models).size === a.models.length, 'models');
   check(a.fit === undefined || FITS.includes(a.fit as never), 'fit');
+  check(a.toolQualified === undefined || typeof a.toolQualified === 'boolean', 'toolQualified');
   check(a.status === undefined || STATUSES.includes(a.status as never), 'status');
   check(a.hints === undefined || hintsValid(a.hints), 'hints');
   check(a.expires === undefined || dayValid(a.expires), 'expires');
@@ -1176,8 +1180,9 @@ function legacyFeed(registry: Registry): Registry {
   const { declarativeMigrations: _migrations, openAiMigrations: _openAiMigrations, nativeBrowserAuth: _nativeBrowserAuth, ...legacy } = registry;
   // The released static-feed clients reject these fields. Keep the adapter's
   // catalog and credential checks intact in the feeds that support them.
-  return projectPublishedRegistry(legacy, adapter => !isDeclarativeAdapter(adapter)
+  const compatible = projectPublishedRegistry(legacy, adapter => !isDeclarativeAdapter(adapter)
     || adapter.declarative.catalog === undefined && adapter.declarative.vaultHosts === undefined);
+  return { ...compatible, adapters: compatible.adapters.map(({ toolQualified: _toolQualified, ...adapter }) => adapter) };
 }
 const requiresV4DeclarativeApp = (adapter: Adapter) =>
   isDeclarativeAppAdapter(adapter) && (adapter.declarativeApp.seedFiles !== undefined || requiresV5Transport(adapter));
