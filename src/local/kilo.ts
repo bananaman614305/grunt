@@ -431,6 +431,7 @@ export class Kilo implements Source {
       const ended = endingOf(reply);
       const finish = ended?.providerFinish ?? ended?.finish;
       if (reply.finishReason === 'length') {
+        if (request.expectedFunctionCall) throw fail('upstream', 'Kilo stopped at the output limit without a required tool call', 'response_tools');
         if (request.model !== this.id && !reply.text.trim()) throw unusable('Kilo stopped at the output limit without usable output', 'length');
         return truncatedCompletion(reply.text, streamUsage, finish ?? 'length', { servedModel: model, free: true, ...(reply.reasoning ? { reasoning: reply.reasoning } : {}) });
       }
@@ -438,7 +439,7 @@ export class Kilo implements Source {
       if (!calls.length && (finish === 'tool_calls' || finish === 'function_call')) {
         throw fail('upstream', 'Kilo ended in a tool call but returned none', 'response_tools');
       }
-      if (request.model !== this.id && constrained && request.expectedFunctionCall) {
+      if (request.expectedFunctionCall) {
         if (!calls.length || request.expectedFunctionCall.name && !calls.some(call => call.function.name === request.expectedFunctionCall!.name)) {
           throw fail('upstream', 'Kilo ignored required tool choice', 'response_tools');
         }
@@ -467,6 +468,7 @@ export class Kilo implements Source {
     const text = typeof message.content === 'string' ? message.content : '';
     const reasoning = extractReasoningText(message);
     if (lengthLimited(choice.finish_reason)) {
+      if (request.expectedFunctionCall) throw fail('upstream', 'Kilo stopped at the output limit without a required tool call', 'response_tools');
       if (request.model !== this.id && !text.trim()) throw unusable('Kilo stopped at the output limit without usable output', 'length');
       return truncatedCompletion(text, usage, choice.finish_reason, { servedModel: model, free: true, ...(reasoning ? { reasoning } : {}) });
     }
@@ -476,7 +478,7 @@ export class Kilo implements Source {
     if (!calls.length && (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call' || message.function_call !== undefined && message.function_call !== null)) {
       throw fail('upstream', 'Kilo ended in a tool call but returned none', 'response_tools');
     }
-    if (request.model !== this.id && constrained && request.expectedFunctionCall) {
+    if (request.expectedFunctionCall) {
       if (!calls.length || request.expectedFunctionCall.name && !calls.some(call => call.function.name === request.expectedFunctionCall!.name)) {
         throw fail('upstream', 'Kilo ignored required tool choice', 'response_tools');
       }

@@ -691,8 +691,7 @@ export class SourceStatus {
       const routingProgress = routingOutputProgress();
       const progress = routingProgress ? () => { routingProgress(); output?.(); } : output;
       const reply = progress ? await source.complete(request, signal, progress) : await source.complete(request, signal);
-      const enforceExpectedToolCall = Boolean(request.expectedFunctionCall && request.model !== source.id);
-      const result = guardToolCalls(reply, request, { enforceExpectedToolCall });
+      const result = guardToolCalls(reply, request);
       if (result.finishReason !== 'length' && !result.calls?.length && !result.text.trim()) {
         throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, { failureReason: 'response_empty', httpStatus: 200 });
       }

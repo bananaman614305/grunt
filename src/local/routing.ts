@@ -56,6 +56,7 @@ const DEGRADED_FIT_RANK = 1.5;
 const compareRouteQuality = (a: Candidate, b: Candidate) =>
   a.effectiveFitRank - b.effectiveFitRank || fitRank(a.adapter.fit) - fitRank(b.adapter.fit) || b.weight - a.weight;
 const backupUnavailable = Symbol('backup eligibility changed');
+const recoveryBudgetFailures = new WeakSet<SourceError>();
 
 export interface RoutingOptions { hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
@@ -348,8 +349,10 @@ export class StickyRouter {
   }
   private raceAttempts(primary: Source, signal: AbortSignal, backup: () => Source | undefined,
     run: (source: Source, signal: AbortSignal, markAdmitted: () => void) => Promise<Completion>, bind: (source: Source) => void,
-    releasePrimary: () => void, fail: (source: Source, failure: SourceError, admittedAt: number) => Promise<void>, hedge: boolean) {
-    if (!hedge) {
+    releasePrimary: () => void, fail: (source: Source, failure: SourceError, admittedAt: number) => Promise<void>, hedge: boolean,
+    budget?: { remainingMs: number; totalMs: number; attemptedCount: () => number }) {
+    const activeBudget = budget && Number.isFinite(budget.remainingMs) && budget.remainingMs > 0 ? budget : undefined;
+    if (!hedge && !activeBudget) {
       let admittedAt = this.now();
       return run(primary, signal, () => { admittedAt = this.now(); }).catch(async error => {
         signal.throwIfAborted();
@@ -359,44 +362,53 @@ export class StickyRouter {
       });
     }
     return new Promise<Completion>((resolve, reject) => {
-      const active = new Map<Source, { controller: AbortController; release: () => void }>();
+      const active = new Map<Source, { controller: AbortController; release: () => void; admittedAt: number }>();
       let winner: Source | undefined;
       let replayBarrier: SourceError | undefined;
       let done = false;
-      const stop = (source: Source) => {
+      let budgetExpired = false;
+      let hedgeTimer: NodeJS.Timeout | undefined;
+      let budgetTimer: NodeJS.Timeout | undefined;
+      const stop = (source: Source, reason?: unknown) => {
         const attempt = active.get(source);
         active.delete(source);
-        attempt?.controller.abort(signal.aborted ? signal.reason : new SourceError('cancelled', 'Another route answered'));
+        attempt?.controller.abort(reason ?? (signal.aborted ? signal.reason : new SourceError('cancelled', 'Another route answered')));
         attempt?.release();
       };
       const finish = () => {
         done = true;
-        clearTimeout(timer);
+        clearTimeout(hedgeTimer);
+        clearTimeout(budgetTimer);
         signal.removeEventListener('abort', abort);
         for (const source of active.keys()) stop(source);
       };
       const abort = () => { finish(); reject(signal.reason); };
       const launch = async (source: Source, release: () => void) => {
         const controller = new AbortController();
-        let admittedAt = this.now();
-        active.set(source, { controller, release });
+        const entry = { controller, release, admittedAt: this.now() };
+        active.set(source, entry);
         const commit = () => {
-          if (done || controller.signal.aborted || !active.has(source)) return false;
+          if (done || budgetExpired || controller.signal.aborted || !active.has(source)) return false;
           if (!winner) {
             winner = source;
-            clearTimeout(timer);
+            clearTimeout(hedgeTimer);
+            clearTimeout(budgetTimer);
             bind(source);
             for (const other of active.keys()) if (other !== source) stop(other);
           }
           return winner === source;
         };
+        const progress = () => {
+          clearTimeout(hedgeTimer);
+          clearTimeout(budgetTimer);
+        };
         try {
-          const result = await withRoutingAttemptProgress({ commit, progress: () => clearTimeout(timer) }, () => withStreamTextGate(commit, () => run(source, controller.signal, () => { admittedAt = this.now(); })));
+          const result = await withRoutingAttemptProgress({ commit, progress }, () => withStreamTextGate(commit, () => run(source, controller.signal, () => { entry.admittedAt = this.now(); })));
           if (commit()) { active.delete(source); resolve(result); finish(); }
         } catch (error) {
-          if (done || controller.signal.aborted) return;
+          if (done || budgetExpired || controller.signal.aborted) return;
           const failure = error === backupUnavailable ? new SourceError('cancelled', 'Backup eligibility changed') : error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
-          clearTimeout(timer);
+          clearTimeout(hedgeTimer);
           active.delete(source);
           release();
           // An already dispatched sibling can finish. Keep an unsafe error to
@@ -404,18 +416,47 @@ export class StickyRouter {
           if (error !== backupUnavailable && !canReplay(failure)) replayBarrier ??= failure;
           const terminal = !!winner || !active.size;
           if (terminal) finish();
-          try { await fail(source, failure, admittedAt); }
+          try { await fail(source, failure, entry.admittedAt); }
           catch (storageError) { finish(); reject(storageError); return; }
           if (terminal) reject(replayBarrier ?? failure);
         } finally { release(); }
       };
       signal.addEventListener('abort', abort, { once: true });
-      const timer = setTimeout(() => {
-        try {
-          const source = backup();
-          if (source) void launch(source, this.reserve(source.id));
-        } catch { /* An unavailable backup leaves the primary running. */ }
-      }, this.options.hedgeAfterMs ?? HEDGE_AFTER_MS);
+      if (hedge) {
+        hedgeTimer = setTimeout(() => {
+          try {
+            const source = backup();
+            if (source) void launch(source, this.reserve(source.id));
+          } catch { /* An unavailable backup leaves the primary running. */ }
+        }, this.options.hedgeAfterMs ?? HEDGE_AFTER_MS);
+      }
+      if (activeBudget) {
+        budgetTimer = setTimeout(() => {
+          if (done || winner) return;
+          budgetExpired = true;
+          done = true;
+          clearTimeout(hedgeTimer);
+          clearTimeout(budgetTimer);
+          signal.removeEventListener('abort', abort);
+          const count = Math.max(1, activeBudget.attemptedCount());
+          const budgetError = new SourceError(
+            'timeout',
+            `Failed-attempt recovery budget (${Math.max(1, Math.round(activeBudget.totalMs / 1000))}s) exhausted after ${count} route${count === 1 ? '' : 's'}`,
+            undefined,
+            undefined,
+            { failureReason: 'deadline' }
+          );
+          budgetError.replay = 'safe';
+          recoveryBudgetFailures.add(budgetError);
+          const stalled = [...active.entries()];
+          for (const [src] of stalled) stop(src, budgetError);
+          void Promise.allSettled(stalled.map(([src, entry]) => {
+            const sourceTimeout = new SourceError('timeout', `${src.id} exceeded remaining recovery budget`, undefined, undefined, { failureReason: 'deadline' });
+            sourceTimeout.replay = 'safe';
+            return fail(src, sourceTimeout, entry.admittedAt);
+          })).finally(() => reject(replayBarrier ?? budgetError));
+        }, activeBudget.remainingMs);
+      }
       void launch(primary, releasePrimary);
     });
   }
@@ -866,8 +907,11 @@ export class StickyRouter {
             } else skipped.set(source.id, { detail: observation.routeFailure(source.id, failure.code) ?? 'request failed' });
             await this.recordFailure(source.id, failure, false, admittedAt);
           };
+          const liveBudget = !explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0
+            ? { remainingMs: Math.max(1, failedAttemptBudgetMs - failedAttemptMs), totalMs: failedAttemptBudgetMs, attemptedCount: () => attempted.size }
+            : undefined;
           const result = await this.raceAttempts(primary, signal, backup, run, source => { task.source = source.id; },
-            unreserve, fail, !explicit && !bound && !hedged && safeToRace(primary));
+            unreserve, fail, !explicit && !bound && !hedged && safeToRace(primary), liveBudget);
           signal.throwIfAborted();
           task.output = Buffer.from(result.text).subarray(-4096).toString('utf8'); task.switched = false;
           answeredBy.set(result, task.source!);
@@ -876,11 +920,11 @@ export class StickyRouter {
           const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
           if (failure.output) task.output = failure.output;
           signal.throwIfAborted();
+          if (recoveryBudgetFailures.has(failure)) throw failure;
           if (!canReplay(failure)) throw failure;
           const elapsed = Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
           failedAttemptMs += elapsed;
-          if (!explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0
-            && (attempted.size >= 2 && failedAttemptMs >= failedAttemptBudgetMs || failedAttemptMs >= failedAttemptBudgetMs * 2)) {
+          if (!explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0 && failedAttemptMs >= failedAttemptBudgetMs) {
             const budgetError = new SourceError(
               'timeout',
               `Failed-attempt recovery budget (${Math.max(1, Math.round(failedAttemptBudgetMs / 1000))}s) exhausted after ${attempted.size} route${attempted.size === 1 ? '' : 's'}`,

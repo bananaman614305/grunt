@@ -663,8 +663,9 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               const replyId = currentStreamReplyId();
               preamble = (preambleReply === replyId ? preamble : '') + delta;
               preambleReply = replyId;
-              // Short preambles are included in the validated completion if this attempt wins.
-              if (Buffer.byteLength(preamble) <= 256) return false;
+              // Required/named tool turns stay buffered until completion validates the tool call;
+              // ordinary auto tool turns buffer short preambles (<= 256 bytes) before committing.
+              if (request.expectedFunctionCall !== undefined || Buffer.byteLength(preamble) <= 256) return false;
               delta = preamble;
               preamble = '';
             }

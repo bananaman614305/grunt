@@ -448,10 +448,10 @@ export function guardToolCalls(
   request: Pick<ModelRequest, 'maxTokens'> & Partial<Pick<ModelRequest, 'tools' | 'expectedFunctionCall' | 'model'>>,
   options?: { enforceExpectedToolCall?: boolean }
 ): Completion {
-  const enforceExpected = options?.enforceExpectedToolCall === true && request.expectedFunctionCall !== undefined;
+  const enforceExpected = options?.enforceExpectedToolCall !== false && request.expectedFunctionCall !== undefined;
   const expected = request.expectedFunctionCall;
   if (!result.calls?.length) {
-    if (enforceExpected && (result.finishReason !== 'length' || !result.text.trim())) {
+    if (enforceExpected) {
       throw new SourceError('upstream', 'Source ignored required tool choice and returned no tool call', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
     }
     // A reply that says it ended in a tool call but carries none cannot be executed, and the client would treat the
@@ -488,7 +488,7 @@ export function guardToolCalls(
   const budget = request.maxTokens;
   if (result.finishReason === 'length' || budget !== undefined && result.outputTokens !== undefined && result.outputTokens >= budget) {
     const { calls: _dropped, ...kept } = result;
-    if (enforceExpected && !kept.text.trim()) {
+    if (enforceExpected) {
       throw new SourceError('upstream', 'Source returned a truncated malformed tool call for required tool choice', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
     }
     return withEnding({ ...kept, finishReason: 'length' }, { ...endingOf(result), finish: 'length', toolCalls: false });
