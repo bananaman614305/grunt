@@ -125,7 +125,10 @@ export function start(env = process.env) {
       return ids;
     },
     open: async () => {
-      const countable = sources.sources.filter(source => countsTowardRecovery(source, directory, adapterFor(source.id)));
+      const countable = sources.sources.filter(source => countsTowardRecovery(source, directory, adapterFor(source.id), {
+        failureCause: sources.failureCause(source.id),
+        errorCode: sources.errorCode(source.id)
+      }));
       return (await Promise.all(countable.map(async source => await live(source) && !isQuotaLow(source.quotaObserved?.())))).filter(Boolean).length;
     },
     // Driver candidates follow docs/router.md: a coding harness on model grunt,
@@ -165,7 +168,10 @@ export function start(env = process.env) {
     const readyGreat = sources.sources.filter(candidate =>
       routable(candidate.id)
       && sources.readyRoute(candidate.id)
-      && countsTowardRecovery(candidate, directory, adapterFor(candidate.id))
+      && countsTowardRecovery(candidate, directory, adapterFor(candidate.id), {
+        failureCause: sources.failureCause(candidate.id),
+        errorCode: sources.errorCode(candidate.id)
+      })
     ).length;
     if (activeRequests >= readyGreat && readyGreat < maxOpenRoutes) {
       void recovery.demandCheck();
