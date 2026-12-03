@@ -1,3 +1,4 @@
+import { evidence, update, validEvidence, type Evidence, type Speed } from './bandit.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { constants } from 'node:fs';
@@ -21,6 +22,7 @@ export const routingWorkloads = ['interactive-text', 'interactive-tools', 'backg
 export type RoutingWorkload = typeof routingWorkloads[number];
 export type RoutingProfile = RoutingWorkload | 'all';
 export interface RoutingPerformance {
+  bandit?: Evidence;
   samples: number;
   reliability: number;
   latencyMs: number;
@@ -33,9 +35,14 @@ export interface RoutingPerformance {
 export type RoutingFailureKind = 'deadline' | 'tool_fault' | 'other';
 interface Hold { streak: number; at: number; until: number; trials?: number }
 export interface RoutingBackoff extends Hold { code: ErrorCode; signature: string; quotaUntil?: number; tool?: Hold }
-export interface RoutingHistorySnapshot { performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
+export interface RoutingHistorySnapshot { gates?: { source: string; strikes: number }[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
 const workloads = new AsyncLocalStorage<RoutingWorkload>();
 export const activeRoutingWorkload = () => workloads.getStore();
+export function badToolReply(error: SourceError) {
+  const reason = error.diagnostics?.failureReason;
+  return error.code === 'upstream' && error.diagnostics?.httpStatus === 200 &&
+    (reason === 'response_tools' || reason === 'response_empty' || reason === 'response_content');
+}
 export const toolFailureSignature = (signature?: string) => signature?.split(':')[2] === 'response_tools';
 export const withRoutingWorkload = <T>(workload: RoutingWorkload, run: () => T) => workloads.run(workload, run);
 export function routingWorkload(request: ModelRequest, background = false): RoutingWorkload {
@@ -55,7 +62,7 @@ export function nextRoutingPerformance(
   success: boolean,
   durationMs: number,
   at: number,
-  failureKind?: RoutingFailureKind
+  failureKind?: RoutingFailureKind, speed?: Speed
 ): RoutingPerformance {
   // Completions can queue behind a sibling captured a few milliseconds later.
   if (previous && previous.at - at > 5000) return success
@@ -72,7 +79,7 @@ export function nextRoutingPerformance(
   const nextToolFaultRate = old?.toolFaultRate !== undefined || isToolFault
     ? (old ? (old.toolFaultRate ?? 0) * .8 + Number(isToolFault) * .2 : Number(isToolFault))
     : undefined;
-  return { samples: Math.min(1000, (old?.samples ?? 0) + 1),
+  return { bandit: update(evidence(old?.bandit, observedAt - (old?.at ?? observedAt)), success, speed), samples: Math.min(1000, (old?.samples ?? 0) + 1),
     reliability: old ? old.reliability * (1 - alpha) + Number(success) * alpha : Number(success),
     latencyMs: success ? old ? old.latencyMs * .7 + duration * .3 : duration : old?.latencyMs ?? 10000,
     failureCostMs: old ? old.failureCostMs * (1 - alpha) + (success ? 0 : duration * alpha) : success ? 0 : duration,
@@ -230,6 +237,11 @@ function performanceValue(raw: unknown): RoutingPerformance | undefined {
     || value.deadlineRate !== undefined && (typeof value.deadlineRate !== 'number' || !Number.isFinite(value.deadlineRate) || value.deadlineRate < 0 || value.deadlineRate > 1)
     || value.toolFaultRate !== undefined && (typeof value.toolFaultRate !== 'number' || !Number.isFinite(value.toolFaultRate) || value.toolFaultRate < 0 || value.toolFaultRate > 1)) return;
   return {
+    bandit: validEvidence(value.bandit) ? value.bandit : {
+      wins: Math.min(3, Number(value.samples)) * value.reliability,
+      losses: Math.min(3, Number(value.samples)) * (1 - value.reliability),
+      speedCount: 0, logTtft: 0, logTps: 0
+    },
     samples: Number(value.samples),
     reliability: value.reliability as number,
     latencyMs: value.latencyMs as number,
@@ -307,6 +319,7 @@ export class RoutingHistory {
         "DELETE FROM routing_backoff WHERE source='kilo' AND json_valid(value) AND json_extract(value,'$.code')='quota' AND (SELECT user_version FROM pragma_user_version)<2",
         'PRAGMA user_version=2'
       ], 'write');
+      await client.execute('CREATE TABLE IF NOT EXISTS routing_tool_gate (source TEXT PRIMARY KEY, strikes INTEGER NOT NULL)');
       return new RoutingHistory(client, path);
     } catch (error) { client.close(); throw error; }
   }
@@ -355,10 +368,23 @@ export class RoutingHistory {
       finally { tx.close(); }
     }
   }
+  toolOutcome(source: string, bad: boolean): Promise<number> {
+    return this.run(() => this.transaction(async tx => {
+      const result = await tx.execute({ sql: `INSERT INTO routing_tool_gate VALUES (?,?) ON CONFLICT(source) DO UPDATE SET strikes =
+        CASE WHEN strikes >= 2 THEN 2 WHEN excluded.strikes = 1 THEN strikes + 1 ELSE 0 END RETURNING strikes`, args: [source, Number(bad)] });
+      return Number(result.rows[0]!.strikes);
+    }));
+  }
+  clearToolGate(source: string) {
+    return this.run(() => this.client.execute({ sql: 'UPDATE routing_tool_gate SET strikes=0 WHERE source=?', args: [source] }));
+  }
   snapshot(now = Date.now()): Promise<RoutingHistorySnapshot> {
     return this.run(async () => {
       const cutoff = now - ROUTING_HISTORY_TTL_MS;
       const result: RoutingHistorySnapshot = { performance: [], backoff: [] };
+      for (const row of (await this.client.execute('SELECT source,strikes FROM routing_tool_gate LIMIT 500')).rows) {
+        if (typeof row.source === 'string' && identifier.test(row.source)) (result.gates ??= []).push({ source: row.source, strikes: Number(row.strikes) });
+      }
       for (const row of (await this.client.execute({ sql: 'SELECT source,profile,value FROM routing_performance WHERE at>=? AND at<=? ORDER BY at DESC LIMIT 500', args: [cutoff, now] })).rows) {
         if (typeof row.source !== 'string' || !identifier.test(row.source) || typeof row.profile !== 'string' || !profiles.has(row.profile)) continue;
         let value; try { value = performanceValue(JSON.parse(String(row.value))); } catch { continue; }
@@ -376,14 +402,14 @@ export class RoutingHistory {
       return result;
     });
   }
-  record(source: string, profile: RoutingWorkload, success: boolean, durationMs: number, now: number, failureKind?: RoutingFailureKind): Promise<RoutingHistorySnapshot['performance']> {
+  record(source: string, profile: RoutingWorkload, success: boolean, durationMs: number, now: number, failureKind?: RoutingFailureKind, speed?: Speed): Promise<RoutingHistorySnapshot['performance']> {
     if (!identifier.test(source) || !(routingWorkloads as readonly string[]).includes(profile) || !validTime(now)) return Promise.reject(unsafe());
     return this.run(() => this.transaction(async tx => {
       const result: RoutingHistorySnapshot['performance'] = [];
       for (const key of ['all', profile] as const) {
         const row = (await tx.execute({ sql: 'SELECT value FROM routing_performance WHERE source=? AND profile=?', args: [source, key] })).rows[0];
         let old; try { old = performanceValue(JSON.parse(String(row?.value))); } catch { /* Corrupt observations are not routing authority. */ }
-        const value = nextRoutingPerformance(old, success, durationMs, now, failureKind);
+        const value = nextRoutingPerformance(old, success, durationMs, now, failureKind, speed);
         await tx.execute({ sql: 'INSERT INTO routing_performance(source,profile,value,at) VALUES (?,?,?,?) ON CONFLICT(source,profile) DO UPDATE SET value=excluded.value,at=excluded.at', args: [source, key, JSON.stringify(value), value.at] });
         result.push({ source, profile: key, value });
       }
@@ -448,6 +474,7 @@ export class RoutingHistory {
         if (!perf) continue;
         const lifted: RoutingPerformance = {
           ...perf,
+          bandit: evidence(perf.bandit, at - perf.at),
           reliability: Math.max(perf.reliability, 0.55),
           at: Math.max(perf.at, at),
           lastSuccessAt: Math.max(perf.lastSuccessAt ?? 0, at),

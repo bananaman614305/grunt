@@ -240,10 +240,24 @@ it('does not let a late maintenance success erase a newer failed availability ob
   expect(sources.status().sources[0]).toMatchObject({ state: 'unavailable', active: 0 });
 });
 
-it('checks Free-Pi metadata without creating a session trace', async () => {
-  const source = fake('freepi');
-  const sources = new Sources([source]);
+it('checks Free-Pi metadata while healthy and verifies a tool call to recover from quarantine', async () => {
+  let now = Date.now();
+  const source = { ...fake('freepi'), supportsFunctionTools: true };
+  const sources = new Sources([source], { registry: () => bundledRegistry, now: () => now });
   expect(await sources.check('freepi', signal())).toMatchObject({ outcome: 'passed', evidence: 'metadata' });
   expect(source.healthCheck).toHaveBeenCalledOnce();
   expect(source.complete).not.toHaveBeenCalled();
+  const input = { ...request('freepi'), tools: [{ type: 'function' as const, function: { name: 'read', parameters: {} } }] };
+  try {
+    for (let i = 0; i < 2; i++) {
+      vi.mocked(source.complete).mockRejectedValueOnce(new SourceError('upstream', 'bad call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
+      await expect(sources.complete(input, signal())).rejects.toThrow();
+      now += 120000;
+    }
+    expect(sources.status().sources[0]?.toolQuarantined).toBe(true);
+    vi.mocked(source.complete).mockResolvedValueOnce({ text: '', calls: [{ id: 'probe', type: 'function', function: { name: 'check_access', arguments: '{}' } }] });
+    expect(await sources.check('freepi', signal())).toMatchObject({ outcome: 'passed', evidence: 'reply' });
+    expect(vi.mocked(source.complete).mock.lastCall?.[0].tools[0]?.function.name).toBe('check_access');
+    expect(sources.status().sources[0]?.toolRoutable).toBe(true);
+  } finally { await sources.close(); }
 });

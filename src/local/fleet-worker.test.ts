@@ -1,0 +1,69 @@
+import { expect, it, vi } from 'vitest';
+import worker, { FleetSignalsDO } from '../../workers/fleet-signals/worker.js';
+import { FleetSignals } from './signals.js';
+
+it('caps each installation, requires a quorum, checkpoints and serves a conditional cached snapshot', async () => {
+  const rows = new Map();
+  let alarm: number | null = null;
+  let initialized: Promise<void>;
+  const storage = { list: async () => new Map(rows), put: async (key: string, value: unknown) => rows.set(key, structuredClone(value)),
+    getAlarm: async () => alarm, setAlarm: async (at: number) => { alarm = at; } };
+  const start = () => new FleetSignalsDO({ storage, blockConcurrencyWhile: (fn: () => Promise<void>) => { initialized = fn(); } });
+  let collector = start();
+  await initialized!;
+  const url = 'https://signals.grunt.run/v4/signals.json';
+  const cache = new Map<string, Response>();
+  vi.stubGlobal('caches', { default: { match: async (key: Request) => cache.get(key.url)?.clone(),
+    put: async (key: Request, response: Response) => cache.set(key.url, response) } });
+  const env = { FLEET: { get: () => collector, idFromName: () => 'fleet' } };
+  const send = (request: Request) => worker.fetch(request, env, { waitUntil: () => {} });
+  try {
+    for (const id of ['a', 'b', 'c']) {
+      const response = await send(new Request(new URL('/v4/ping', url), { method: 'POST', body: JSON.stringify({
+        installHash: id.repeat(64), outcomes: Array.from({ length: 100 }, () => ({ route: 'kilo', ok: false, tools: true })) }) }));
+      expect(response.status).toBe(204);
+      if (id !== 'c') expect((await (await collector.fetch(new Request(url))).json()).routes).toEqual({});
+    }
+    // A third active install that reports success cannot supply failure quorum.
+    for (const id of ['a', 'b', 'c']) {
+      await send(new Request(new URL('/v4/ping', url), { method: 'POST', body: JSON.stringify({ installHash: id.repeat(64),
+        outcomes: Array.from({ length: 100 }, () => ({ route: 'zro', ok: id === 'c', tools: true })) }) }));
+    }
+    expect((await (await collector.fetch(new Request(url))).json()).routes.zro).toMatchObject({
+      fleetMultiplier: 1, toolMultiplier: 1, prior: { beta: 1, toolBeta: 1 }
+    });
+    expect(alarm).toBeGreaterThan(Date.now());
+    await collector.alarm();
+    collector = start(); await initialized!;
+    const snapshot = await send(new Request(url));
+    const prior = (await snapshot.json()).routes.kilo.prior;
+    expect(prior.distinctInstalls).toBe(3);
+    expect(prior.beta).toBeGreaterThan(24);
+    expect(prior.beta).toBeLessThanOrEqual(25);
+    expect(prior.toolBeta).toBe(prior.beta);
+    expect(snapshot.headers.get('cache-control')).toContain('max-age=30');
+    expect((await send(new Request(url, { headers: { 'if-none-match': snapshot.headers.get('etag')! } }))).status).toBe(304);
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it('rotates the daily hash, drains failed batches, and leaves opt-out silent', async () => {
+  const batches: { installHash: string; outcomes: unknown[] }[] = [];
+  const fetcher = async (_url: RequestInfo | URL, init?: RequestInit) => {
+    batches.push(JSON.parse(String(init?.body)));
+    throw new Error('offline');
+  };
+  let now = Date.UTC(2026, 11, 1);
+  const sender = new FleetSignals(undefined, fetcher, () => now, async () => 'private install seed');
+  for (let day = 0; day < 2; day++) {
+    sender.enqueue('kilo', 'quota', true);
+    sender.enqueue('kilo', 'ok', true, 100, 20);
+    await sender.flush(); await sender.flush();
+    now += 86400_000;
+  }
+  const silent = new FleetSignals(undefined, fetcher);
+  silent.enqueue('kilo', 'upstream', false); await silent.flush();
+  expect(batches).toHaveLength(2);
+  expect(batches[0]!.installHash).toMatch(/^[a-f0-9]{64}$/);
+  expect(batches[0]!.installHash).not.toBe(batches[1]!.installHash);
+  expect(batches[0]!.outcomes).toEqual([{ route: 'kilo', ok: true, tools: true, ttft: 100, tps: 20 }]);
+});

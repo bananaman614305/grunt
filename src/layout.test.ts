@@ -21,7 +21,7 @@ it("tracks only the local app, packaged skill, proof adapters, static site, regi
   files.add("skills/grunt-status/SKILL.md");
   for (const path of ["docs/efficiency-round3-results.md", "docs/efficiency-empirical-results.md", "docs/passive-efficiency.md", "scripts/metadata-benchmark.ts", "scripts/routing-replay-benchmark.ts", "scripts/passive-efficiency-collector.py", "scripts/test_passive_efficiency_collector.py"]) files.add(path);
   expect(paths.length).toBeGreaterThan(15);
-  for (const path of paths) expect(files.has(path) || path.startsWith("src/") || path.startsWith("site/") || /^registry\/scouting\/\d{4}-\d{2}-\d{2}\.json$/.test(path) || [".github/workflows/check.yml", ".github/workflows/ci.yml", ".github/workflows/npm-stats.yml", ".github/workflows/publish.yml", ".github/workflows/site.yml", ".github/workflows/registry-drift.yml", ".github/workflows/signals.yml"].includes(path), path).toBe(true);
+  for (const path of paths) expect(files.has(path) || path.startsWith("workers/fleet-signals/") || path.startsWith("src/") || path.startsWith("site/") || /^registry\/scouting\/\d{4}-\d{2}-\d{2}\.json$/.test(path) || [".github/workflows/check.yml", ".github/workflows/ci.yml", ".github/workflows/npm-stats.yml", ".github/workflows/publish.yml", ".github/workflows/site.yml", ".github/workflows/registry-drift.yml", ".github/workflows/signals.yml"].includes(path), path).toBe(true);
   expect(paths.some((path) => path === "src/server.ts" || path.startsWith("src/admin/") || path.startsWith("site/admin/"))).toBe(false);
   expect(paths).toContain("src/local/main.ts");
   expect(paths).toContain("registry/adapters.json");

@@ -54,7 +54,7 @@ async function fixture(options: { samples?: number; slowMs?: number; fastMs?: nu
   routers.push(router);
   for (const source of [slow, fast]) {
     for (let i = 0; i < (options.samples ?? 5); i++) {
-      await observation.complete(source, request, new AbortController().signal);
+      await observation.complete(source, { ...request, publicContext: true }, new AbortController().signal);
     }
   }
   slow.complete.mockClear();

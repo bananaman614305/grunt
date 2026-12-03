@@ -243,7 +243,7 @@ export class Sources {
   dispatchEligible(id: string, request?: ModelRequest) {
     const router = this.registeredRouter;
     const source = this.sources.find(source => source.id === id);
-    return source !== undefined && (!request || !source.acceptsRequest || source.acceptsRequest(request))
+    return source !== undefined && !(request && needsFunctionTools(request) && this.observation.hasToolAnomaly(id)) && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
       && (!request || request.model === id || source.maxInputTokens === undefined || estimatedMinInputTokens(request) <= source.maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
@@ -312,7 +312,7 @@ export class Sources {
       }
       row.toolRoutable = Boolean(
         source
-        && row.routable === true
+        && !row.toolQuarantined && row.routable === true
         && !toolRouteBlockReason(source, router?.adapter(row.id))
         && row.acceptsPrivateContext !== false
         && activeToolHoldUntil <= snapshot.updatedAt
@@ -356,7 +356,7 @@ export class Sources {
       const deadline = this.registeredRouter?.nextRecoveryAt(id);
       const retryAt = deadline ?? state.retryAt;
       if (retryAt !== undefined && retryAt > now()) return { outcome: 'deferred', code: state.errorCode ?? 'quota', retryAt };
-      if (deadline === undefined && state.state === 'ready' && !state.errorCode && state.lastSuccessAt !== undefined && state.lastSuccessAt > now() - 24 * 60 * 60 * 1000) {
+      if (!state.toolQuarantined && deadline === undefined && state.state === 'ready' && !state.errorCode && state.lastSuccessAt !== undefined && state.lastSuccessAt > now() - 24 * 60 * 60 * 1000) {
         return { outcome: 'passed', evidence: 'reply', lastSuccessAt: state.lastSuccessAt };
       }
     };
@@ -384,9 +384,11 @@ export class Sources {
     };
     const signal = AbortSignal.any([caller, AbortSignal.timeout(MAINTENANCE_CHECK_TIMEOUT)]);
     try {
-      if (source.metadataOnlyMaintenance || id === 'freepi') {
+      const metadataOnly = source.metadataOnlyMaintenance || id === 'freepi';
+      probeTools = this.registeredRouter?.needsToolProbe(id) === true && (!metadataOnly || this.observation.hasToolAnomaly(id));
+      if (metadataOnly && !probeTools) {
         guard = this.observation.guard(id);
-        // Metadata-only sources must not send synthetic prompts during idle checks.
+        // Routine idle checks use metadata. A quarantined tool route must prove recovery.
         const available = await (source.healthCheck?.(signal) ?? source.available(signal));
         signal.throwIfAborted();
         const newer = newerEvidence();
@@ -403,7 +405,6 @@ export class Sources {
       const changed = eligible();
       this.checking.add(id);
       if (changed) return changed;
-      probeTools = this.registeredRouter?.needsToolProbe(id) === true;
       if (probeTools && !toolCapable(source)) return { outcome: 'deferred', code: 'upstream' };
       const name = 'check_access';
       const tools: Tool[] = probeTools ? [{ type: 'function', function: { name, parameters: { type: 'object', properties: {}, additionalProperties: false } } }] : [];
@@ -629,7 +630,7 @@ export class Sources {
       const source = candidates[index]!;
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
-      const toolBlock = toolsRequired ? toolRouteBlockReason(source, router?.adapter(source.id)) : undefined;
+      const toolBlock = toolsRequired ? this.observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, router?.adapter(source.id)) : undefined;
       const blocked = toolBlock ?? (this.pending.has(source.id) ? 'pending_setup'
         : this.retired(source.id) ? 'retired' : this.registeredRouter?.trialBusy(source.id) ? 'trial_in_progress'
         : imageUnsupported && !textRequest ? 'input_unsupported'

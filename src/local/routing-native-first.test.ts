@@ -48,8 +48,8 @@ it('keeps relative native weights within each tool tier', async () => {
     await router.complete(ask(`weights ${random}`), AbortSignal.timeout(2000));
     return picked[0];
   };
-  // Kilo gets the stable share. Concentration favors LiveKit inside the experimental share, with a canary for BeatAPI.
-  expect(await picks(0.1)).toBe('kilo'); expect(await picks(0.94)).toBe('livekit'); expect(await picks(0.96)).toBe('livekit'); expect(await picks(0.99)).toBe('beatapi');
+  // Kilo gets the stable share. Cold experimental routes split their share in catalog weight order.
+  expect(await picks(0.1)).toBe('kilo'); expect(await picks(0.94)).toBe('livekit'); expect(await picks(0.96)).toBe('beatapi'); expect(await picks(0.99)).toBe('beatapi');
 });
 
 it('still draws a bridged source for a text-only request, with the unchanged weighted draw', async () => {
