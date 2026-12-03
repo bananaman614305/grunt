@@ -207,6 +207,8 @@ export interface DeclarativeAppErrorPatterns {
   refused?: string;
 }
 
+const declarativeAppTransportTypes = new Set(['oneshot-exec', 'acp', 'local-http', 'pty-tui']);
+
 export type DeclarativeAppTransport =
   | {
       type: 'oneshot-exec';
@@ -221,6 +223,27 @@ export type DeclarativeAppTransport =
       args: string[];
       modelOption?: string;
       mode?: string;
+    }
+  | {
+      type: 'local-http';
+      args: string[];
+      urlPattern?: string;
+      portPattern?: string;
+      apiPath: string;
+      healthPath?: string;
+      startupTimeoutMs?: number;
+      idleTimeoutMs?: number;
+      errors?: DeclarativeAppErrorPatterns;
+    }
+  | {
+      type: 'pty-tui';
+      args: string[];
+      readyPattern?: string;
+      promptPattern?: string;
+      settleMs?: number;
+      submit?: 'bracketed-paste';
+      output: { type: 'persisted-json'; path: string; textPath: string } | { type: 'screen-idle'; textPattern?: string };
+      errors?: DeclarativeAppErrorPatterns;
     };
 
 export interface DeclarativeAppConfig {
@@ -454,6 +477,10 @@ export function safeRegexPattern(value: unknown): value is string {
 function safeArgList(value: unknown, maxItems = 32, maxLength = 256): value is string[] {
   return Array.isArray(value) && value.length <= maxItems
     && value.every(item => typeof item === 'string' && item.length <= maxLength && !CONTROL_CHARS.test(item));
+}
+
+function safeAppTransportArgs(value: unknown): value is string[] {
+  return safeArgList(value) && value.every(arg => !/[;&|$`<>]/.test(arg));
 }
 
 function safeBinPath(value: unknown): value is string {
@@ -816,23 +843,60 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
       if (out.eventTypeField !== undefined && (typeof out.eventTypeField !== 'string' || !SAFE_DOT_PATH_PATTERN.test(out.eventTypeField))) push('transport.output.eventTypeField', 'must be a safe dot path');
       if (out.eventTypeValue !== undefined && (!nonBlank(out.eventTypeValue) || out.eventTypeValue.length > 64 || CONTROL_CHARS.test(out.eventTypeValue))) push('transport.output.eventTypeValue', 'must be a short non-blank string');
     }
-    if (transport.errors !== undefined) {
-      const errs = record(transport.errors);
-      if (!errs) push('transport.errors', 'must be an object');
-      else {
-        for (const [k, v] of Object.entries(errs)) {
-          if (!['quota', 'loggedOut', 'refused'].includes(k)) push(`transport.errors.${k}`, 'unknown error class');
-          else if (!safeRegexPattern(v)) push(`transport.errors.${k}`, 'must be a safe regular expression');
-        }
-      }
-    }
   } else if (transport.type === 'acp') {
     for (const key of Object.keys(transport)) if (!['type', 'args', 'modelOption', 'mode'].includes(key)) push(`transport.${key}`, 'unknown transport field');
     if (!safeArgList(transport.args, 32)) push('transport.args', 'must be a list of safe CLI arguments');
     if (transport.modelOption !== undefined && (!nonBlank(transport.modelOption) || transport.modelOption.length > 128 || CONTROL_CHARS.test(transport.modelOption))) push('transport.modelOption', 'must be a non-blank string');
     if (transport.mode !== undefined && (!nonBlank(transport.mode) || transport.mode.length > 64 || CONTROL_CHARS.test(transport.mode))) push('transport.mode', 'must be a non-blank string');
+  } else if (transport.type === 'local-http') {
+    for (const key of Object.keys(transport)) if (!['type', 'args', 'urlPattern', 'portPattern', 'apiPath', 'healthPath', 'startupTimeoutMs', 'idleTimeoutMs', 'errors'].includes(key)) push(`transport.${key}`, 'unknown transport field');
+    if (!safeAppTransportArgs(transport.args)) push('transport.args', 'must be a list of safe CLI arguments');
+    if (!transport.urlPattern && !transport.portPattern && !(Array.isArray(transport.args) && transport.args.some(arg => typeof arg === 'string' && arg.includes('{{port}}')))) {
+      push('transport', 'must locate the server via a startup pattern or {{port}}');
+    }
+    for (const key of ['urlPattern', 'portPattern'] as const) {
+      if (transport[key] !== undefined && !safeRegexPattern(transport[key])) push(`transport.${key}`, 'must be a safe regular expression');
+    }
+    for (const key of ['apiPath', 'healthPath'] as const) {
+      if ((key === 'apiPath' || transport[key] !== undefined) && !safeApiPath(transport[key])) push(`transport.${key}`, 'must be a safe absolute HTTP path');
+    }
+    for (const key of ['startupTimeoutMs', 'idleTimeoutMs'] as const) {
+      const value = transport[key];
+      if (value !== undefined && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 100 || value > 600000)) {
+        push(`transport.${key}`, 'must be an integer between 100 and 600000');
+      }
+    }
+  } else if (transport.type === 'pty-tui') {
+    for (const key of Object.keys(transport)) if (!['type', 'args', 'readyPattern', 'promptPattern', 'settleMs', 'submit', 'output', 'errors'].includes(key)) push(`transport.${key}`, 'unknown transport field');
+    if (!safeAppTransportArgs(transport.args)) push('transport.args', 'must be a list of safe CLI arguments');
+    for (const key of ['readyPattern', 'promptPattern'] as const) {
+      if (transport[key] !== undefined && !safeRegexPattern(transport[key])) push(`transport.${key}`, 'must be a safe regular expression');
+    }
+    if (transport.submit !== undefined && transport.submit !== 'bracketed-paste') push('transport.submit', 'must be bracketed-paste');
+    if (transport.settleMs !== undefined && (typeof transport.settleMs !== 'number' || !Number.isSafeInteger(transport.settleMs) || transport.settleMs < 50 || transport.settleMs > 30000)) {
+      push('transport.settleMs', 'must be an integer between 50 and 30000');
+    }
+    const out = record(transport.output);
+    if (out?.type === 'persisted-json') {
+      if (!safeRelFilePath(out.path)) push('transport.output.path', 'must be a safe relative path inside app home');
+      if (typeof out.textPath !== 'string' || !SAFE_DOT_PATH_PATTERN.test(out.textPath)) push('transport.output.textPath', 'must be a safe dot path');
+      for (const key of Object.keys(out)) if (!['type', 'path', 'textPath'].includes(key)) push(`transport.output.${key}`, 'unknown output field');
+    } else if (out?.type === 'screen-idle') {
+      if (out.textPattern !== undefined && !safeRegexPattern(out.textPattern)) push('transport.output.textPattern', 'must be a safe regular expression');
+      for (const key of Object.keys(out)) if (!['type', 'textPattern'].includes(key)) push(`transport.output.${key}`, 'unknown output field');
+    } else {
+      push('transport.output', 'must specify persisted-json or screen-idle');
+    }
   } else {
-    push('transport.type', 'must be oneshot-exec or acp');
+    push('transport.type', 'unknown declarative app transport');
+  }
+  if (transport?.type !== 'acp' && transport?.errors !== undefined) {
+    const errs = record(transport.errors);
+    if (!errs) push('transport.errors', 'must be an object');
+    else for (const [key, pattern] of Object.entries(errs)) {
+      if (!['quota', 'loggedOut', 'refused'].includes(key)) push(`transport.errors.${key}`, 'unknown error class');
+      else if (!safeRegexPattern(pattern)) push(`transport.errors.${key}`, 'must be a safe regular expression');
+    }
   }
   // Validate seedFiles (non-secret initial config files written into sandbox home if absent)
   if (d.seedFiles !== undefined) {
@@ -958,12 +1022,22 @@ export function validateRegistry(value: unknown): Registry {
     || !Array.isArray(registry.adapters) || registry.adapters.length > ADAPTERS_MAX
     || (!registry.adapters.length && !Array.isArray(registry.retired))) return fail();
   const ids = new Set<string>();
+  const skipped = new Set<string>();
   const weights = { stable: 0, experimental: 0 };
   for (const item of registry.adapters as unknown[]) {
-    if (adapterErrors(item).length) return fail();
+    const entry = record(item);
+    const config = record(entry?.declarativeApp);
+    const transport = record(config?.transport);
+    const future = entry?.install === DECLARATIVE_APP_INSTALL && typeof transport?.type === 'string'
+      && ID_PATTERN.test(transport.type) && !declarativeAppTransportTypes.has(transport.type);
+    // Check the rest of the entry with an inert known transport. Unknown entries
+    // cannot reach setup, routing, or a sandbox, but still count towards feed weights.
+    const checked = future ? { ...entry, declarativeApp: { ...config, transport: { type: 'acp', args: [] } } } : item;
+    if (adapterErrors(checked).length) return fail();
     const a = item as Adapter;
     if (ids.has(a.id)) return fail();
     ids.add(a.id);
+    if (future) skipped.add(a.id);
     weights[a.tier] += a.weight;
   }
   for (const [field, allowed] of [['declarativeMigrations', originalMigrations], ['openAiMigrations', currentMigrations]] as const) {
@@ -1008,7 +1082,11 @@ export function validateRegistry(value: unknown): Registry {
       ids.add(candidate.id);
     }
   }
-  return structuredClone(value) as Registry;
+  const result = value as Registry;
+  if (!skipped.size) return structuredClone(result);
+  const projected = projectPublishedRegistry(result, adapter => !skipped.has(adapter.id));
+  if (!projected.adapters.length) projected.retired ??= [];
+  return projected;
 }
 // An adapter whose offer has ended (its `expires` day is over, UTC) is left out
 // of the published registry and the packaged copy, so clients never see it.
@@ -1055,7 +1133,8 @@ function legacyFeed(registry: Registry): Registry {
   return legacy;
 }
 const requiresV4DeclarativeApp = (adapter: Adapter) =>
-  isDeclarativeAppAdapter(adapter) && adapter.declarativeApp.seedFiles !== undefined;
+  isDeclarativeAppAdapter(adapter) && (adapter.declarativeApp.seedFiles !== undefined
+    || adapter.declarativeApp.transport.type === 'local-http' || adapter.declarativeApp.transport.type === 'pty-tui');
 function stripV4DeclarativeAppFields(registry: Registry): Registry {
   return {
     ...registry,

@@ -19,7 +19,7 @@ process.stdin.on('data', chunk => {
   const prompt = input.slice(input.indexOf('\x1b[200~') + 6, end).replaceAll('\r', '\n');
   input = '';
   if (prompt.includes('NEVER_COMPLETE')) return;
-  const dir = path.join(testEnv('HOME'), '.config/manicode/projects', path.basename(cwd), 'chats', chatId);
+  const dir = path.join(testEnv('HOME') ?? process.env.HOME, '.config/manicode/projects', path.basename(cwd), 'chats', chatId);
   fs.mkdirSync(dir, { recursive: true });
   if (prompt.startsWith('STARTUP_')) {
     const code = prompt === 'STARTUP_LOGIN' ? 'logged_out' : 'quota';

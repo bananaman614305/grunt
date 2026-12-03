@@ -1376,10 +1376,48 @@ verification settings, and versioned data-sharing disclosures, so running
 daemons hot-add and route new ephemeral free API promos on the next sync
 without a code release (see [router](router.md#3-slow-loop-hot-add-and-scout-mapping)).
 `validateRegistry` checks the entire document. Stable weights total (0.8) and
-experimental weights total (0.2) when both tiers are present. Unknown adapter
+experimental weights total (0.2) when both tiers are present. Clients with
+transport-aware validation skip entries with future `declarative:app`
+transport types and redistribute their tier weights. Unknown adapter
 identifiers are ignored locally and cannot install new code.
 `registry/adapters.json` is the list bundled with each release, and daemons send
 [usage telemetry](router.md#4-usage-telemetry) directly to US PostHog.
+
+### Sandboxed CLI transports
+
+Grunt supports APIs and qualifying CLI and terminal UI apps. Browser web chat
+scraping and desktop IDE scraping are outside Grunt's adapter boundary.
+
+`declarative:app` entries declare how to install, authenticate, and run an app
+in its own sandbox. They carry versioned data-sharing disclosures and use an
+isolated app home. The runtime supports `oneshot-exec`, `acp`, `local-http`,
+and `pty-tui`. The last two require a daemon with transport support and appear
+in the canonical registry and v4 projection. The v1, v2, and v3 projections
+omit them.
+
+- **`local-http`** runs a CLI that exposes OpenAI-compatible chat completions.
+  Configure `args` to bind the server to `127.0.0.1` or `::1`. Grunt can
+  substitute a free IPv4 loopback port via `{{port}}`. Use `urlPattern` or
+  `portPattern` to capture the origin or port from a complete stdout line when
+  the server reports its address. A port capture implies `127.0.0.1`; an IPv6
+  origin must use `http://[::1]:<port>`. Grunt checks that the sandboxed app
+  owns the listener. Set `apiPath` for chat completions and optionally
+  `healthPath` for readiness. Inference entries can pass native function tools
+  through JSON or SSE. The server starts within `startupTimeoutMs` and stays
+  warm between turns up to `idleTimeoutMs`. Request timeouts, process exits,
+  daemon shutdown, and `usegrunt apps clean` tear down the server.
+- **`pty-tui`** runs a terminal app in a private tmux pane for each turn. It
+  requires `tmux` on the host and a CLI that enables bracketed paste. The
+  optional `readyPattern` and `promptPattern` match the visible screen before
+  submission. For screen output, `promptPattern` also confirms the prompt is
+  available again. Grunt pastes the text and presses Enter, then waits
+  `settleMs` for output to settle. `persisted-json` reads a changed JSON file
+  at `output.path` relative to the sandbox home and extracts a string with
+  `output.textPath`. Use numeric segments or `last` to select array entries.
+  `screen-idle` extracts changed screen text. Its optional `textPattern`
+  can capture just the answer. Both modes bound output size and wait time.
+  Either transport can declare `errors.quota`, `errors.loggedOut`, and
+  `errors.refused` to recognize CLI-specific failures.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with

@@ -1,8 +1,9 @@
 import { spawn, execFile } from 'node:child_process';
 import type { ChildProcess, StdioOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, existsSync, openSync } from 'node:fs';
-import { access, chmod, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { closeSync, constants, existsSync, openSync, watch } from 'node:fs';
+import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
@@ -59,6 +60,20 @@ export interface DeclarativeAppState {
 }
 
 const appLocks = new Map<string, Promise<void>>();
+const activeAppTransports = new Map<string, () => Promise<void>>();
+
+// A separate usegrunt apps clean process removes the host-owned state file.
+// Watch that file as well as handling cleanup directly within the daemon.
+export function registerAppTransport(paths: AppSandboxPaths, stop: () => Promise<void>): () => void {
+  const onRemove = () => { void stop().catch(() => {}); };
+  const watcher = watch(paths.stateFile, { persistent: false }, onRemove);
+  watcher.on('error', onRemove);
+  activeAppTransports.set(paths.stateFile, stop);
+  return () => {
+    watcher.close();
+    if (activeAppTransports.get(paths.stateFile) === stop) activeAppTransports.delete(paths.stateFile);
+  };
+}
 
 /** Serialize install, active use, and cleanup per app id. */
 export async function withAppLock<T>(key: string, work: () => Promise<T>): Promise<T> {
@@ -220,6 +235,7 @@ export async function cleanAppSandbox(
   return withAppLock(`${resolve(directory)}:${id}`, async () => {
     const paths = appSandboxPaths(id, directory);
     const existed = existsSync(paths.root) || existsSync(paths.stateFile);
+    await activeAppTransports.get(paths.stateFile)?.();
     const adapter = options?.adapter;
     const auth = adapter?.declarativeApp.auth;
     if (adapter && auth && auth.type !== 'none' && auth.logoutArgs?.length && existsSync(paths.pkg) && existsSync(paths.home)) {
@@ -255,8 +271,8 @@ export async function cleanAppSandbox(
         }
       }
     }
-    await removeTree(paths.root);
     await rm(paths.stateFile, { force: true });
+    await removeTree(paths.root);
     return existed;
   });
 }
@@ -364,6 +380,7 @@ export interface SandboxMountSpec {
   openerPipePath?: string;
   extraRuntimeMounts?: RuntimeMount[];
   env?: Record<string, string>;
+  privateTerminal?: boolean;
 }
 
 function escapeSeatbelt(value: string): string {
@@ -523,7 +540,8 @@ export async function buildBwrapInvocation(
 ): Promise<{ args: string[]; env: NodeJS.ProcessEnv; cwd: string }> {
   const bwrapArgs: string[] = [
     '--die-with-parent',
-    '--new-session',
+    // A private tmux pane already supplies an isolated controlling terminal.
+    ...(spec.privateTerminal ? [] : ['--new-session']),
     '--unshare-pid',
     '--unshare-ipc',
     '--unshare-uts',
@@ -591,17 +609,15 @@ export async function buildBwrapInvocation(
   return { args: bwrapArgs, env, cwd: resolve(spec.workDir) };
 }
 
-export async function spawnSandboxed(
+export async function sandboxInvocation(
   program: string,
   args: string[],
   spec: SandboxMountSpec,
-  options: { stdio?: StdioOptions; backend?: SandboxBackend } = {}
-): Promise<ChildProcess> {
-  const backend = options.backend ?? await requireSandboxBackend();
-  const stdio: StdioOptions = options.stdio ?? ['pipe', 'pipe', 'pipe'];
+  backend: SandboxBackend
+) {
   if (backend.kind === 'bwrap') {
     const built = await buildBwrapInvocation(program, args, spec);
-    return spawn(backend.binary, built.args, { cwd: built.cwd, env: built.env, stdio, detached: true });
+    return { binary: backend.binary, ...built };
   }
   // macOS sandbox-exec
   const profile = buildMacOsSandboxProfile(spec);
@@ -628,7 +644,65 @@ export async function spawnSandboxed(
     pathEntries,
     resolve(spec.workDir)
   );
-  return spawn(backend.binary, ['-p', profile, program, ...args], { cwd: resolve(spec.workDir), env, stdio, detached: true });
+  return { binary: backend.binary, args: ['-p', profile, program, ...args], cwd: resolve(spec.workDir), env };
+}
+
+export async function spawnSandboxed(
+  program: string,
+  args: string[],
+  spec: SandboxMountSpec,
+  options: { stdio?: StdioOptions; backend?: SandboxBackend } = {}
+): Promise<ChildProcess> {
+  const built = await sandboxInvocation(program, args, spec, options.backend ?? await requireSandboxBackend());
+  return spawn(built.binary, built.args, {
+    cwd: built.cwd, env: built.env, stdio: options.stdio ?? ['pipe', 'pipe', 'pipe'], detached: true, shell: false
+  });
+}
+
+export async function readAppHomeOutput(home: string, path: string, maxBytes: number): Promise<string | undefined> {
+  const unsafe = () => new SourceError('upstream', 'Unsafe declarative app output path');
+  if (!safeRelFilePath(path)) throw unsafe();
+  const parts = path.split('/');
+  const parents: FileHandle[] = [];
+  let file: FileHandle | undefined;
+  try {
+    const root = join(await realpath(dirname(home)), basename(home));
+    if (await realpath(root) !== root) throw unsafe();
+    let dir = root;
+    if (process.platform === 'linux') {
+      // Pin each directory and disallow symlinks during the actual open, even
+      // if the CLI renames a directory while the daemon is reading its output.
+      for (const part of [root, ...parts.slice(0, -1)]) {
+        const parent: FileHandle = await open(parents.length ? join(dir, part) : part, constants.O_DIRECTORY | constants.O_NOFOLLOW);
+        parents.push(parent);
+        dir = `/proc/self/fd/${parent.fd}`;
+      }
+    } else {
+      dir = join(root, ...parts.slice(0, -1));
+      if (await realpath(dir) !== dir) throw unsafe();
+    }
+    file = await open(join(dir, parts.at(-1)!), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = await file.stat();
+    if (!stat.isFile()) throw unsafe();
+    if (process.platform !== 'linux') {
+      const target = join(dir, parts.at(-1)!);
+      const checked = await lstat(target);
+      if (await realpath(target) !== target || checked.ino !== stat.ino || checked.dev !== stat.dev) throw unsafe();
+    }
+    const overflow = () => new SourceError('upstream', 'Declarative app output exceeded limit');
+    if (stat.size > maxBytes) throw overflow();
+    const buffer = Buffer.alloc(stat.size);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    return buffer.toString('utf8', 0, bytesRead);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return undefined;
+    if (code === 'ELOOP' || code === 'ENOTDIR') throw unsafe();
+    throw error;
+  } finally {
+    await file?.close();
+    await Promise.all(parents.map(parent => parent.close()));
+  }
 }
 
 export interface OpenerPipe {

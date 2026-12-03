@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { configRoot } from '../brand.js';
 import {
   DAY_PATTERN,
@@ -11,7 +12,7 @@ import {
   safePublicHttpsOrigin,
   safePublicHttpsUrl
 } from '../registry.js';
-import type { Adapter, DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppErrorPatterns, DeclarativeAppOneshotOutput, Registry } from '../registry.js';
+import type { Adapter, DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppErrorPatterns, DeclarativeAppOneshotOutput, DeclarativeAppTransport, Registry } from '../registry.js';
 import { openAcpClient } from './acp-client.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import {
@@ -21,21 +22,26 @@ import {
   installDeclarativeApp,
   installerFingerprint,
   prepareAppDirectories,
+  readAppHomeOutput,
   readAppState,
+  registerAppTransport,
   requireSandboxBackend,
   resolveInstalledBinary,
   runSandboxedCommand,
+  sandboxInvocation,
   sandboxPathsFor,
   seedAppHomeFiles,
   spawnSandboxed,
   withAppLock,
   writeAppState
 } from './app-sandbox.js';
-import type { DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
+import type { AppSandboxPaths, DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
+import { LocalHttpApp } from './declarative-app-http.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { userTurns } from './harness.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
+import { openSandboxPane } from './multiplexer.js';
 import { SetupRefusal } from './setup-failure.js';
 import { SourceError, completionEnding, messageText, preventReplay, replayTimeout, requestRefusal, stripReasoningHistory, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
@@ -63,13 +69,111 @@ export async function isDeclarativeAppBackedOff(id: string, directory = configRo
   return state?.signupBackoffUntil !== undefined && state.signupBackoffUntil > now;
 }
 
-function getByDotPath(root: unknown, path: string): unknown {
+function getByDotPath(root: unknown, path: string, allowArrays = false): unknown {
   let cur: unknown = root;
   for (const segment of path.split('.')) {
-    if (!cur || typeof cur !== 'object' || Array.isArray(cur)) return undefined;
-    cur = (cur as Record<string, unknown>)[segment];
+    if (!cur || typeof cur !== 'object') return undefined;
+    if (Array.isArray(cur)) {
+      if (!allowArrays) return undefined;
+      if (segment === 'last') { cur = cur.at(-1); continue; }
+      if (!/^\d+$/.test(segment)) return undefined;
+    }
+    cur = Object.hasOwn(cur, segment) ? (cur as Record<string, unknown>)[segment] : undefined;
   }
   return cur;
+}
+
+async function runTui(
+  id: string, program: string, transport: Extract<DeclarativeAppTransport, { type: 'pty-tui' }>,
+  paths: AppSandboxPaths, spec: SandboxMountSpec, backend: SandboxBackend,
+  prompt: string, signal: AbortSignal, dispatch: () => void
+): Promise<string> {
+  // A terminal would interpret embedded control characters as keystrokes.
+  const pasted = [...prompt.replaceAll('\r\n', '\n').replaceAll('\r', '\n')]
+    .filter(char => char === '\n' || char === '\t' || !/[\u0000-\u001f\u007f-\u009f]/u.test(char))
+    .join('');
+  const command = await sandboxInvocation(program, transport.args, {
+    ...spec, privateTerminal: true, env: { ...spec.env, TERM: 'xterm-256color' }
+  }, backend);
+  const stopped = new AbortController();
+  const active = AbortSignal.any([signal, stopped.signal]);
+  const pane = await openSandboxPane(command, active);
+  const stop = async () => {
+    stopped.abort(new SourceError('cancelled', `${id} sandbox was removed`));
+    await pane.close();
+  };
+  let unregister: (() => void) | undefined;
+  let screen = '';
+  const ready = transport.readyPattern && new RegExp(transport.readyPattern);
+  const promptPattern = transport.promptPattern && new RegExp(transport.promptPattern, 'm');
+  const settle = transport.settleMs ?? 700;
+  const out = transport.output;
+  const textPattern = out.type === 'screen-idle' && out.textPattern ? new RegExp(out.textPattern, 'm') : undefined;
+  const readOutput = () => out.type === 'persisted-json' ? readAppHomeOutput(paths.home, out.path, 1024 * 1024) : undefined;
+  const terminalError = (sample: string) => classifyCliError(id, sample, transport.errors);
+  try {
+    unregister = registerAppTransport(paths, stop);
+    const startup = performance.now();
+    while (true) {
+      screen = stripAnsi(await pane.screen());
+      const state = await pane.state();
+      if (state.exited) throw terminalError(screen);
+      if (state.pasteReady && (!ready || ready.test(screen)) && (!promptPattern || promptPattern.test(screen))) break;
+      if (performance.now() - startup > 30000) throw new SourceError('timeout', `${id} terminal did not become ready`);
+      await delay(50, undefined, { signal: active });
+    }
+    const baseline = screen;
+    const initialOutput = await readOutput();
+    active.throwIfAborted();
+    dispatch();
+    await pane.submit(pasted);
+    let previousFile = initialOutput;
+    let lastChange = performance.now();
+    while (true) {
+      const current = stripAnsi(await pane.screen());
+      const file = await readOutput();
+      if (current !== screen || file !== previousFile) {
+        screen = current;
+        previousFile = file;
+        lastChange = performance.now();
+      }
+      const state = await pane.state();
+      const idle = performance.now() - Math.max(lastChange, state.activity);
+      if (idle >= settle || state.exited) {
+        if (out.type === 'persisted-json' && file !== undefined && file !== initialOutput) {
+          try {
+            const value = getByDotPath(JSON.parse(file), out.textPath, true);
+            if (typeof value === 'string' && value.trim()) return value;
+          } catch { /* A CLI can be between writes. Wait for a complete reply. */ }
+        }
+        if (out.type === 'screen-idle' && screen !== baseline && (!promptPattern || promptPattern.test(screen))) {
+          const response = screen.split('\n');
+          const before = baseline.split('\n');
+          let first = 0;
+          while (first < before.length && before[first] === response[first]) first++;
+          const changed = response.slice(first).join('\n');
+          const sample = promptPattern && !textPattern ? changed.replace(promptPattern, '') : changed;
+          const classified = terminalError(sample);
+          if (classified.code !== 'upstream') throw classified;
+          const match = textPattern?.exec(sample);
+          const text = (textPattern ? match?.[1] ?? match?.[0] : sample)?.trim();
+          if (text) return text;
+        }
+      }
+      if (state.exited) throw terminalError(screen);
+      if (idle > 30000) throw new SourceError('timeout', `${id} terminal stopped producing output`);
+      await delay(50, undefined, { signal: active });
+    }
+  } catch (error) {
+    if (signal.aborted || error instanceof SourceError && error.code === 'timeout') {
+      const classified = terminalError(screen);
+      if (classified.code !== 'upstream') throw classified;
+    }
+    throw error;
+  } finally {
+    unregister?.();
+    await pane.close();
+  }
 }
 
 function extractOneshotReply(stdout: string, output: DeclarativeAppOneshotOutput): { text: string; sessionId?: string } {
@@ -186,6 +290,7 @@ export class DeclarativeApp implements Source {
   private readonly sessions = new Map<string, string>();
   private readonly busySessions = new Set<string>();
   private readonly pending = new Set<Promise<unknown>>();
+  private readonly http = new LocalHttpApp();
 
   constructor(readonly id: string, private options: DeclarativeAppOptions = {}) {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) || disabledAdapters.has(id)) {
@@ -207,7 +312,12 @@ export class DeclarativeApp implements Source {
   }
 
   get jsonToolBridge(): boolean {
-    return this.entry()?.declarativeApp.execution === 'inference';
+    const config = this.entry()?.declarativeApp;
+    return config?.execution === 'inference' && config.transport.type !== 'local-http';
+  }
+
+  get reportsOutput(): boolean {
+    return this.entry()?.declarativeApp.transport.type === 'local-http';
   }
 
   get inferenceOnly(): boolean {
@@ -262,7 +372,7 @@ export class DeclarativeApp implements Source {
     finally { this.pending.delete(task); }
   }
 
-  private async completeOnce(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
+  private async completeOnce(request: ModelRequest, caller: AbortSignal, locked = false, deadline?: AbortSignal): Promise<Completion> {
     const initial = this.entry();
     if (!initial || declarativeAppRetired(initial, this.now)) {
       throw new SourceError('refused', `${this.id} declarative app is retired or unlisted`);
@@ -274,15 +384,24 @@ export class DeclarativeApp implements Source {
     }
 
     const timeoutMs = initial.declarativeApp.timeoutMs ?? 180000;
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(timeoutMs)]);
+    const signal = deadline ?? AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(timeoutMs)]);
+    const transportType = initial.declarativeApp.transport.type;
+    if (!locked && (transportType === 'local-http' || transportType === 'pty-tui')) {
+      return withAppLock(`${resolve(this.directory)}:${this.id}`, () => this.completeOnce(request, caller, true, signal));
+    }
+    if (signal.aborted) {
+      caller.throwIfAborted();
+      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} stopped during shutdown`);
+      throw replayTimeout(`${this.id} request timed out`, true);
+    }
     const { adapter, binaryRelPath } = await this.ready(signal);
 
     // Prepare prompt (with JsonToolBridge in inference mode when tools/tool-history exist)
     let bridge: JsonToolBridge | undefined;
-    let prompt: string;
+    let prompt = '';
     let sessionKey: string | undefined;
     let priorSession: string | undefined;
-    if (execution === 'inference') {
+    if (execution === 'inference' && transportType !== 'local-http') {
       const needsBridge = request.tools.length > 0 || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length));
       if (needsBridge) {
         try {
@@ -297,7 +416,7 @@ export class DeclarativeApp implements Source {
           ? messageText(request.messages[0].content)
           : `Continue this conversation and answer the latest user request:\n${JSON.stringify(stripReasoningHistory(request.messages))}`);
       }
-    } else {
+    } else if (execution === 'delegated') {
       const turns = userTurns(request);
       const latest = request.handoffPrompt ?? turns.at(-1);
       if (!latest?.trim()) throw new SourceError('upstream', `No user text in request for ${this.id}`);
@@ -310,12 +429,13 @@ export class DeclarativeApp implements Source {
         this.busySessions.add(candidate);
       }
     }
-    if (!prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);
+    if (transportType !== 'local-http' && !prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);
 
     const paths = await prepareAppDirectories(this.id, this.directory);
     await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
     const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
     let dispatched = false;
+    let retained = false;
     try {
       const backend = this.options.backend ?? await requireSandboxBackend();
       const visible = sandboxPathsFor(backend, paths.pkg, reqDir);
@@ -362,6 +482,22 @@ export class DeclarativeApp implements Source {
         const extracted = extractOneshotReply(res.stdout, transport.output);
         rawText = extracted.text;
         newSessionId = extracted.sessionId;
+      } else if (adapter.declarativeApp.transport.type === 'local-http') {
+        const transport = adapter.declarativeApp.transport;
+        const httpRequest = execution === 'delegated'
+          ? { ...request, messages: [{ role: 'user' as const, content: prompt }], tools: [] }
+          : request;
+        if (execution === 'delegated') delete httpRequest.expectedFunctionCall;
+        return await this.http.complete({
+          id: this.id, key: JSON.stringify([adapter.declarativeApp, binaryRelPath, adapter.model]), program: binInSandbox,
+          paths, spec, backend, request: httpRequest, transport, model: adapter.model ?? request.model, signal,
+          dispatch: () => { dispatched = true; },
+          retainWorkspace: () => { retained = true; },
+          classify: sample => classifyCliError(this.id, sample, transport.errors)
+        });
+      } else if (adapter.declarativeApp.transport.type === 'pty-tui') {
+        rawText = await runTui(this.id, binInSandbox, adapter.declarativeApp.transport, paths, spec, backend,
+          prompt, signal, () => { dispatched = true; });
       } else {
         // ACP over stdio inside sandbox
         const transport = adapter.declarativeApp.transport;
@@ -440,19 +576,22 @@ export class DeclarativeApp implements Source {
     } catch (error) {
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} stopped during shutdown`);
-      if (signal.aborted) throw replayTimeout(`${this.id} request timed out`, !dispatched);
+      if (signal.aborted && !(transportType === 'pty-tui' && error instanceof SourceError && ['quota', 'logged_out', 'refused'].includes(error.code))) {
+        throw replayTimeout(`${this.id} request timed out`, !dispatched);
+      }
       if (execution === 'delegated' && dispatched) throw preventReplay(error, `${this.id} failed after dispatch`);
       if (error instanceof SourceError) throw error;
       throw new SourceError('upstream', `${this.id} request failed`);
     } finally {
       if (priorSession) this.busySessions.delete(priorSession);
-      await rm(reqDir, { recursive: true, force: true }).catch(() => {});
+      if (!retained) await rm(reqDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
   async close(): Promise<void> {
     this.shutdown.abort();
     await Promise.allSettled([...this.pending]);
+    await this.http.close();
   }
 }
 

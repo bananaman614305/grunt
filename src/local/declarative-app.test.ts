@@ -1,13 +1,16 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DECLARATIVE_APP_INSTALL, bundledRegistry, isDeclarativeAppAdapter } from '../registry.js';
-import type { DeclarativeAppAdapter } from '../registry.js';
-import { cleanAppSandbox, detectSandboxBackend } from './app-sandbox.js';
+import type { DeclarativeAppAdapter, DeclarativeAppTransport } from '../registry.js';
+import { createLocalApp } from './api.js';
+import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
+import type { SandboxBackend } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
+import { loopbackHttpOrigin } from './declarative-app-http.js';
 import { canReplay, Sources } from './source.js';
 
 const tempDirs: string[] = [];
@@ -29,6 +32,215 @@ async function packCliTarGz(name: string, script: string): Promise<Buffer> {
   execFileSync('tar', ['-czf', out, '-C', src, name]);
   return readFile(out);
 }
+
+const bwrap = await detectSandboxBackend();
+const realBwrap = bwrap?.kind === 'bwrap' ? bwrap : undefined;
+let hasTmux = false;
+try { execFileSync('tmux', ['-V']); hasTmux = true; } catch { /* No tmux on this host. */ }
+
+async function setupTransport(transport: DeclarativeAppTransport, script: string, backend: SandboxBackend, timeoutMs = 5000) {
+  const directory = await makeTemp('grunt-declarative-transport-');
+  const binary = 'fixture';
+  const id = 'phase-two-fixture';
+  const adapter: DeclarativeAppAdapter = {
+    id, kind: 'model', tier: 'experimental', weight: 0.2, modalities: ['text'], model: 'fixture-model',
+    install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference', installer: {
+        type: 'archive', urls: {
+          'linux-x64': 'https://example.com/fixture.tar.gz', 'linux-arm64': 'https://example.com/fixture.tar.gz'
+        }, bin: binary
+      }, auth: { type: 'none' }, transport, timeoutMs,
+      disclosure: 'Offline transport fixture', policyVersion: '2026-12-03', policyUrl: 'https://example.com/privacy'
+    }
+  };
+  const archive = await packCliTarGz(binary, script);
+  await recordDataSharingConsent(directory, [id], [declarativeAppDataSharingPolicy(adapter)]);
+  await setupDeclarativeApp(adapter, { directory, backend, notify() {}, background: false, fetcher: async () => new Response(archive) });
+  const source = new DeclarativeApp(id, { directory, adapter: () => adapter, backend });
+  const app = createLocalApp(new Sources([source]), { cwd: directory });
+  const chat = (content: string, options: Record<string, unknown> = {}) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: id, messages: [{ role: 'user', content }], ...options })
+  });
+  const complete = (content: string) => source.complete({
+    model: id, messages: [{ role: 'user', content }], cwd: directory, tools: [], stream: false
+  }, AbortSignal.timeout(10000));
+  return { source, chat, complete, directory, paths: appSandboxPaths(id, directory), adapter };
+}
+
+const httpFixture = `#!/usr/bin/env node
+const { createServer } = require('node:http');
+const { writeFileSync } = require('node:fs');
+const { randomUUID } = require('node:crypto');
+const [port, host] = process.argv.slice(2);
+const id = randomUUID();
+let turn = 0;
+const server = createServer(async (req, res) => {
+  if (req.url === '/health') { res.writeHead(204).end(); return; }
+  let raw = '';
+  for await (const part of req) raw += part;
+  const body = JSON.parse(raw);
+  const prompt = body.messages.at(-1).content;
+  if (prompt === 'hang') return;
+  if (prompt === 'crash') process.exit(1);
+  if (prompt === 'redirect') { res.writeHead(307, {Location: '/never'}).end(); return; }
+  turn++;
+  if (body.stream) {
+    const name = body.tools[0].function.name;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    for (const [delta, finish_reason] of [
+      [{tool_calls:[{index:0,id:'call_fixture',type:'function',function:{name,arguments:'{"query":'}}]}, null],
+      [{tool_calls:[{index:0,function:{arguments:'"fixture"}'}}]}, null],
+      [{}, 'tool_calls']
+    ]) res.write('data: '+JSON.stringify({model:body.model,choices:[{index:0,delta,finish_reason}]})+'\\n\\n');
+    res.end('data: [DONE]\\n\\n');
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify({model:body.model,choices:[{message:{content:id + ':' + turn + ':' + prompt},finish_reason:'stop'}]}));
+});
+server.listen(Number(port), host, () => {
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  writeFileSync(process.env.HOME + '/fixture-origin', origin);
+  console.log('Listening at ' + origin);
+});
+`;
+const localHttp = {
+  type: 'local-http', args: ['{{port}}', '127.0.0.1'], apiPath: '/v1/chat/completions', healthPath: '/health',
+  urlPattern: 'Listening at (http://[^\\s]+)', startupTimeoutMs: 2000, idleTimeoutMs: 700
+} satisfies DeclarativeAppTransport;
+
+it.each([
+  'http://0.0.0.0:8080', 'http://192.168.1.1:8080', 'http://localhost:8080', 'http://127.0.0.2:8080',
+  'https://127.0.0.1:8080', 'http://[::]:8080', 'http://127.0.0.1:65536',
+  'http://user@127.0.0.1:8080', 'http://127.0.0.1:8080/path', 'http://127.0.0.1'
+])('refuses a non-loopback HTTP origin: %s', origin => {
+  expect(loopbackHttpOrigin(origin)).toBeUndefined();
+});
+
+it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, reuses the HTTP app, and tears it down', async () => {
+  const { source, chat, complete, paths, directory, adapter } = await setupTransport(localHttp, httpFixture, realBwrap!, 1700);
+  const origin = () => readFile(join(paths.home, 'fixture-origin'), 'utf8');
+  async function down(address: string) {
+    await expect.poll(async () => fetch(address + '/health', { signal: AbortSignal.timeout(200) }).then(() => true, () => false)).toBe(false);
+  }
+  try {
+    const response = await chat('first');
+    expect(response.status).toBe(200);
+    const first = (await response.json()).choices[0].message.content as string;
+    expect(first).toMatch(/:1:first$/);
+    const streamed = await chat('native tool', {
+      stream: true, tools: [{ type: 'function', function: { name: 'lookup', parameters: {
+        type: 'object', required: ['query'], properties: { query: { type: 'string' } }
+      } } }]
+    });
+    expect(streamed.status).toBe(200);
+    const sse = await streamed.text();
+    expect(sse).toContain('call_fixture');
+    expect(sse).toContain('lookup');
+    expect(sse).toContain('data: [DONE]');
+    expect((await complete('third')).text).toBe(first.replace(':1:first', ':3:third'));
+    await down(await origin());
+    expect((await complete('after idle')).text).toMatch(/:1:after idle$/);
+
+    const beforeCrash = await origin();
+    await expect(complete('crash')).rejects.toMatchObject({ code: 'upstream' });
+    await down(beforeCrash);
+    expect((await complete('after crash')).text).toMatch(/:1:after crash$/);
+    const beforeHang = await origin();
+    await expect(complete('hang')).rejects.toMatchObject({ code: 'timeout' });
+    await down(beforeHang);
+    expect((await complete('after timeout')).text).toMatch(/:1:after timeout$/);
+
+    const beforeClean = await origin();
+    await cleanAppSandbox(adapter.id, directory, { adapter });
+    await down(beforeClean);
+    await expect(complete('after clean')).rejects.toMatchObject({ code: 'not_installed' });
+  } finally { await source.close(); }
+}, 20000);
+
+it.skipIf(!realBwrap)('rejects a wildcard listener even when the sandbox app announces a loopback address', async () => {
+  const { source, complete, paths } = await setupTransport({ ...localHttp, args: ['0', '0.0.0.0'] }, httpFixture, realBwrap!);
+  try {
+    await expect(complete('never sent')).rejects.toMatchObject({ code: 'refused' });
+    expect(await readdir(paths.tmp)).toEqual([]);
+  } finally { await source.close(); }
+});
+
+it.skipIf(!realBwrap)('stops the warm HTTP listener at source shutdown', async () => {
+  const { urlPattern: _pattern, ...fixedPort } = localHttp;
+  const { source, complete, paths } = await setupTransport({ ...fixedPort, portPattern: 'Listening at http://127[.]0[.]0[.]1:([0-9]+)' }, httpFixture, realBwrap!);
+  try {
+    await expect(complete('before shutdown')).resolves.toMatchObject({ text: expect.stringContaining('before shutdown') });
+    const origin = await readFile(join(paths.home, 'fixture-origin'), 'utf8');
+    await source.close();
+    await expect(fetch(origin + '/health', { signal: AbortSignal.timeout(500) })).rejects.toThrow();
+    expect(await readdir(paths.tmp)).toEqual([]);
+  } finally { await source.close(); }
+});
+
+it.skipIf(!realBwrap || !hasTmux)('answers a multiline Grunt request using the sandboxed offline persisted JSON TUI', async () => {
+  const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
+  const { source, chat, paths } = await setupTransport({
+    type: 'pty-tui', args: ['--cwd', 'fixture-work', '--continue', 'fixture-chat'], settleMs: 100,
+    output: {
+      type: 'persisted-json', path: '.config/manicode/projects/fixture-work/chats/fixture-chat/chat-messages.json',
+      textPath: 'last.blocks.0.content'
+    }
+  }, fixture, realBwrap!);
+  try {
+    const response = await chat('first line\nsecond line');
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(200);
+    expect(body.choices[0].message.content).toBe('first line\nsecond line');
+    const next = await chat('follow-up');
+    expect((await next.json()).choices[0].message.content).toBe('follow-up');
+    expect(await readdir(paths.tmp)).toEqual([]);
+  } finally { await source.close(); }
+});
+
+it.skipIf(!realBwrap || !hasTmux)('reads the settled screen, classifies terminal errors, and cleans up a hung TUI', async () => {
+  const fixture = `#!/usr/bin/env node
+process.stdin.setRawMode(true);
+process.stdout.write('\\x1b[?2004hREADY\\n> ');
+let input = '';
+process.stdin.on('data', part => {
+  input += part;
+  const match = /\\x1b\\[200~([\\s\\S]*)\\x1b\\[201~\\r/.exec(input);
+  if (!match) return;
+  if (match[1] === 'hung') return;
+  if (match[1] === 'limited') { process.stdout.write('\\nNo free hours\\n> '); return; }
+  process.stdout.write('\\n\\x1b[32mANSWER: ' + match[1] + '\\x1b[0m\\n> ');
+});
+`;
+  const { source, chat, complete, paths } = await setupTransport({
+    type: 'pty-tui', args: [], readyPattern: 'READY', promptPattern: '^>', settleMs: 100,
+    submit: 'bracketed-paste', output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' },
+    errors: { quota: 'No free hours' }
+  }, fixture, realBwrap!, 1300);
+  try {
+    const response = await chat('screen answer');
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(200);
+    expect(body.choices[0].message.content).toBe('screen answer');
+    await expect(complete('limited')).rejects.toMatchObject({ code: 'quota' });
+    await expect(complete('hung')).rejects.toMatchObject({ code: 'timeout' });
+    expect(await readdir(paths.tmp)).toEqual([]);
+  } finally { await source.close(); }
+}, 10000);
+
+it.skipIf(process.platform === 'win32')('refuses reads through a symlinked app output file or parent directory', async () => {
+  const home = await makeTemp('grunt-output-home-');
+  const outside = await makeTemp('grunt-output-outside-');
+  await writeFile(join(outside, 'result.json'), '{}');
+  await symlink(join(outside, 'result.json'), join(home, 'file.json'));
+  await symlink(outside, join(home, 'linked'));
+  for (const path of ['file.json', 'linked/result.json', '../result.json', join(outside, 'result.json')]) {
+    await expect(readAppHomeOutput(home, path, 4096)).rejects.toThrow('Unsafe declarative app output path');
+  }
+  await expect(readAppHomeOutput(join(home, 'linked'), 'result.json', 4096)).rejects.toThrow('Unsafe declarative app output path');
+});
 
 describe('DeclarativeApp end-to-end inside real bwrap', () => {
   it('supports browser-url auth (via xdg-open), single-login reuse, delegated oneshot-exec continuation, replay safety, and quiet maintenance', async () => {

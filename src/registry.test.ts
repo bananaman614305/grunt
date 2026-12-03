@@ -564,6 +564,51 @@ it('accepts valid declarative:app entries (oneshot-exec and acp) and forward-com
   expect(sync.enabled.map(adapter => adapter.id)).toEqual(['opencode', 'sample-cli']);
 });
 
+const httpTransport = {
+  type: 'local-http', args: ['serve', '--host', '127.0.0.1', '--port', '{{port}}'],
+  apiPath: '/v1/chat/completions', healthPath: '/health', startupTimeoutMs: 1000
+} as const;
+const tuiTransport = {
+  type: 'pty-tui', args: [], readyPattern: 'Ready', promptPattern: '^> ',
+  output: { type: 'persisted-json', path: '.config/sample/reply.json', textPath: 'reply.text' }
+} as const;
+const sampleTransport = (transport: unknown, id = 'sample-cli', weight = 0.05) => ({
+  ...validDeclarativeApp, id, weight, declarativeApp: { ...validDeclarativeApp.declarativeApp, transport }
+});
+
+it('publishes the new app transports only in v4 and skips future transports during validation', () => {
+  const stable = { ...bundledRegistry.adapters[0]!, weight: 0.8 };
+  const regular = { ...validDeclarativeApp, id: 'sample-oneshot', weight: 0.05 };
+  const http = sampleTransport(httpTransport, 'sample-http');
+  const tui = sampleTransport(tuiTransport, 'sample-tui');
+  const future = sampleTransport({ type: 'future-tui', addedOption: true }, 'future-tui');
+  const registry = validateRegistry({ ...bundledRegistry, adapters: [stable, regular, http, tui, future] });
+  expect(registry.adapters.map(adapter => adapter.id)).toEqual([stable.id, regular.id, http.id, tui.id]);
+  expect(validateRegistry(publishedV4Registry(registry)).adapters.map(adapter => adapter.id)).toEqual([stable.id, regular.id, http.id, tui.id]);
+  for (const feed of [publishedV2Registry, publishedV3Registry]) {
+    const legacy = validateRegistry(feed(registry));
+    expect(legacy.adapters.map(adapter => adapter.id)).toEqual([stable.id, regular.id]);
+    expect(legacy.adapters.at(-1)?.weight).toBeCloseTo(0.2);
+  }
+  expect(validateRegistry(publishedV1Registry(registry)).adapters.map(adapter => adapter.id)).toEqual([stable.id]);
+  expect(validateRegistry(validateRegistry({ ...bundledRegistry, adapters: [future] })).adapters).toEqual([]);
+});
+
+it.each([
+  { ...httpTransport, apiPath: '//other.example/chat' },
+  { ...httpTransport, healthPath: '/health/../admin' },
+  { ...httpTransport, args: ['serve; touch injected'] },
+  { ...httpTransport, idleTimeoutMs: 0 },
+  { ...httpTransport, urlPattern: '(a+)+' },
+  { ...tuiTransport, output: { ...tuiTransport.output, path: '../escape.json' } },
+  { ...tuiTransport, output: { ...tuiTransport.output, path: '/outside.json' } },
+  { ...tuiTransport, submit: ['shell-command'] },
+  { ...tuiTransport, settleMs: 30001 },
+  { ...tuiTransport, errors: { quota: '(a+)+' } }
+])('rejects unsafe config for $type', transport => {
+  expect(() => validateRegistry({ ...bundledRegistry, adapters: [sampleTransport(transport)] })).toThrow('Invalid adapter registry');
+});
+
 it.each([
   ['delegated with kind model', { kind: 'model', declarativeApp: { ...validDeclarativeApp.declarativeApp!, execution: 'delegated' } }],
   ['inference with kind agent', { kind: 'agent' }],
