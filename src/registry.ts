@@ -224,6 +224,7 @@ export type DeclarativeAppTransport =
     };
 
 export interface DeclarativeAppConfig {
+  mcpToolProxy?: 'copilot-http';
   execution: DeclarativeAppExecution;
   installer: DeclarativeAppInstaller;
   auth: DeclarativeAppAuth;
@@ -326,7 +327,7 @@ export const DECLARATIVE_FIELDS = [
   'streamFallback', 'relaxedStreamFinish', 'strictJsonFinish', 'timeoutMs', 'dailyQuota', 'preflightCacheMs', 'streamTiming',
   'maxRequestBytes', 'verifyToolSchema', 'verifyTokenUsage', 'rejectResponseHeaders', 'implicitConsent', 'compatibleApi', 'freeOfferGate', 'anonymousGateway', 'reasoning'
 ] as const;
-export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
+export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'mcpToolProxy', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes'] as const;
 export const TIER_TOTALS = { stable: 0.8, experimental: 0.2 } as const;
 export const installers: Readonly<Record<string, string>> = { freebuff: 'npm:freebuff', opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm', cloudflare: 'builtin:cloudflare', gemini: 'builtin:gemini' };
@@ -719,6 +720,9 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
   if (!DECLARATIVE_APP_EXECUTIONS.includes(d.execution as never)) {
     push('execution', `must be one of ${DECLARATIVE_APP_EXECUTIONS.join(', ')}`);
   }
+  if (d.mcpToolProxy !== undefined && (d.mcpToolProxy !== 'copilot-http' || d.execution !== 'inference' || record(d.transport)?.type !== 'oneshot-exec')) {
+    push('mcpToolProxy', 'requires copilot-http on an inference oneshot-exec adapter');
+  }
   // Validate installer
   const inst = record(d.installer);
   if (!inst) {
@@ -1052,6 +1056,9 @@ export function publishedV4Registry(registry: Registry, now = Date.now()): Regis
 }
 function legacyFeed(registry: Registry): Registry {
   const { declarativeMigrations: _migrations, openAiMigrations: _openAiMigrations, nativeBrowserAuth: _nativeBrowserAuth, ...legacy } = registry;
+  for (const adapter of legacy.adapters) {
+    if (adapter.declarativeApp) delete adapter.declarativeApp.mcpToolProxy;
+  }
   return legacy;
 }
 const requiresV4DeclarativeApp = (adapter: Adapter) =>

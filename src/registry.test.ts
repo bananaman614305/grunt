@@ -673,3 +673,15 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
   expect(written.adapters.map(adapter => adapter.id)).not.toContain('zro');
   expect(written.adapters.map(adapter => adapter.id)).toContain('tokenharbor');
 });
+
+it('keeps native MCP opt-in on inference oneshot adapters and strips it from legacy feeds', () => {
+  const app = { ...validDeclarativeApp.declarativeApp!, mcpToolProxy: 'copilot-http' as const };
+  const adapter = { ...validDeclarativeApp, declarativeApp: app };
+  expect(adapterErrors(adapter)).toEqual([]);
+  expect(adapterErrors({ ...adapter, declarativeApp: { ...app, mcpToolProxy: true } })).not.toEqual([]);
+  const registry = { ...bundledRegistry, adapters: [adapter] };
+  for (const project of [publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
+    expect(project(registry).adapters[0]?.declarativeApp).toEqual(validDeclarativeApp.declarativeApp);
+  }
+  expect(publishedV1Registry(registry).adapters).toEqual([]);
+});

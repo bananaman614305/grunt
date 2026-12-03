@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-02T16:12:18.000Z",
+  "published": "2026-12-03T18:42:00.000Z",
   "adapters": [
     {
       "id": "opencode",
@@ -360,6 +360,7 @@
       "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On github.com/login/device type the code from user_code into the verification boxes, press 'Continue', then press 'Authorize github'. If the page says Copilot Free is not enabled, open github.com/settings/copilot/features and press 'Start using Copilot Free', then finish. Never buy Copilot Pro, Pro+, Enterprise, or add a payment method.",
       "declarativeApp": {
         "execution": "inference",
+        "mcpToolProxy": "copilot-http",
         "installer": {
           "type": "npm",
           "package": "@github/copilot",
