@@ -66,6 +66,7 @@ export interface RecoveryOptions {
   open: () => Promise<number>;
   // Optional override for RESERVE_GREAT_ROUTES / MAX_OPEN_ROUTES.
   maxOpenRoutes?: number;
+  signupWeight?: (id: string) => number;
   eligible?: (id: string) => boolean;
   // Signup driver selection follows docs/router.md.
   driver?: () => Promise<SignupAgent | undefined>;
@@ -169,7 +170,7 @@ export class SourceRecovery {
     });
   }
   private async eligible(skipFailedSinceSync: boolean): Promise<string[]> {
-    const candidates = [...await this.options.candidates()].filter(id => !skipFailedSinceSync || !this.failedSinceSync.has(id));
+    const candidates = [...await this.options.candidates()].filter(id => this.options.signupWeight?.(id) !== 0 && (!skipFailedSinceSync || !this.failedSinceSync.has(id)));
     const extraPolicies = this.options.registry ? registryDataSharingPolicies(this.options.registry()) : [];
     const sharing = candidates.filter(id => requiresDataSharing(id, extraPolicies));
     const { approved: consent } = await approveDataSharing({ directory: this.options.directory, providers: sharing,
@@ -220,7 +221,7 @@ export class SourceRecovery {
         // Re-checked per signup: the first route that opens drives the rest.
         const agent = await this.options.driver?.();
         signal.throwIfAborted();
-        if (this.options.eligible && !this.options.eligible(id)) continue;
+        if (this.options.signupWeight?.(id) === 0 || this.options.eligible && !this.options.eligible(id)) continue;
         attempts++;
         notify(`grunt routes: opening ${id}${agent ? ' with the fallback operator' : ''}`);
         this.options.opening?.(id);

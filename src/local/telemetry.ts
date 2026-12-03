@@ -13,17 +13,19 @@ export const POSTHOG_HOST = 'https://us.i.posthog.com';
 // send events; it cannot read data.
 export const DEFAULT_POSTHOG_KEY = 'phc_rukwLrDhnHff9WjyCz8X68vRzrHexoUd9aRFRPnAvRgN';
 export const HEARTBEAT_KEYS = ['version', 'os', 'arch', 'open_routes', 'enabled_sources'] as const;
-export const ROUTE_SUMMARY_KEYS = ['version', 'route', 'ok', 'failed', 'quota', 'auth', 'latency_ms', 'signup_ok', 'signup_failed', 'retired'] as const;
+export const ROUTE_SUMMARY_KEYS = ['version', 'route', 'ok', 'failed', 'quota', 'auth', 'latency_ms', 'ok_tool', 'tool_fault', 'transient_fail', 'auth_or_refused', 'ttft_p50_ms', 'failure_cost_ms', 'signup_ok', 'signup_failed', 'retired'] as const;
 export const SETUP_KEYS = ['version', 'os', 'arch', 'sources_configured'] as const;
 // PostHog control properties: deduplication, no person profiles, no GeoIP lookup.
 export const SYSTEM_KEYS = ['$insert_id', '$process_person_profile', '$geoip_disable'] as const;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const SLOT_MS = 15 * 60000;
+const slot = (at: number) => new Date(Math.floor(at / SLOT_MS) * SLOT_MS).toISOString().slice(0, 16);
 const TIMEOUT_MS = 10000;
 
 type Env = Record<string, string | undefined>;
 type Properties = Record<string, string | number | boolean>;
 export interface TelemetryEvent { event: string; distinct_id: string; uuid: string; timestamp: string; properties: Properties }
-interface Counts { ok: number; failed: number; quota: number; auth: number; latencyMs?: number; signupOk: number; signupFailed: number }
+interface Counts { okTool: number; toolFault: number; transient: number; failureMs: number; ttft: number[]; ok: number; failed: number; quota: number; auth: number; latencyMs?: number; signupOk: number; signupFailed: number }
 
 // A build-time key (POSTHOG_PROJECT_KEY) replaces the built-in one.
 export const bundledPostHogKey = () => typeof GRUNT_POSTHOG_KEY === 'string' ? GRUNT_POSTHOG_KEY : POSTHOG_KEY;
@@ -48,13 +50,19 @@ export async function anonymousId(directory: string) {
   return createHash('sha256').update('grunt-posthog-v1:' + install).digest('hex');
 }
 
-// PostHog merges events that share uuid, timestamp, event and distinct_id, so a
-// day's later totals replace its earlier ones.
+// Stable identity lets PostHog deduplicate a batch retried after a lost acknowledgement.
 function event(name: string, distinctId: string, insertId: string, day: string, properties: Properties): TelemetryEvent {
   const hex = createHash('sha256').update(insertId).digest('hex');
   const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${(8 | parseInt(hex[16]!, 16) & 3).toString(16)}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-  return { event: name, distinct_id: distinctId, uuid, timestamp: `${day}T00:00:00.000Z`,
+  return { event: name, distinct_id: distinctId, uuid, timestamp: day.length === 10 ? `${day}T00:00:00.000Z` : `${day}:00.000Z`,
     properties: { ...properties, $insert_id: insertId, $process_person_profile: false, $geoip_disable: true } };
+}
+
+function histogramMedian(bins: number[]) {
+  let remaining = Math.ceil(bins.reduce((sum, count) => sum + count, 0) / 2);
+  if (!remaining) return 0;
+  const bin = bins.findIndex(count => (remaining -= count) <= 0);
+  return 2 ** bin;
 }
 
 interface SendOptions { env?: Env; fetcher?: typeof fetch }
@@ -85,7 +93,7 @@ export interface TelemetryOptions {
   now?: () => number;
 }
 export class PostHogTelemetry {
-  private days = new Map<string, Map<string, Counts>>();
+  private buckets = new Map<string, Map<string, Counts>>();
   // One exchange at a time, so a send never claims or deletes another send's queued setup event.
   private exchanging: Promise<void> = Promise.resolve();
   constructor(private options: TelemetryOptions) {}
@@ -93,23 +101,30 @@ export class PostHogTelemetry {
   private now() { return (this.options.now ?? Date.now)(); }
   private get version() { return this.options.version ?? 'unknown'; }
   private counts(id: string) {
-    const day = utcDay(this.now());
-    let routes = this.days.get(day);
-    if (!routes) this.days.set(day, routes = new Map());
+    const day = slot(this.now());
+    let routes = this.buckets.get(day);
+    if (!routes) this.buckets.set(day, routes = new Map());
     let counts = routes.get(id);
-    if (!counts) routes.set(id, counts = { ok: 0, failed: 0, quota: 0, auth: 0, signupOk: 0, signupFailed: 0 });
+    if (!counts) routes.set(id, counts = { okTool: 0, toolFault: 0, transient: 0, failureMs: 0, ttft: Array<number>(32).fill(0), ok: 0, failed: 0, quota: 0, auth: 0, signupOk: 0, signupFailed: 0 });
     return counts;
   }
   // One routed reply. Cancellation is not provider health.
-  record(id: string, outcome: 'ok' | ErrorCode, latencyMs = 0) {
+  record(id: string, outcome: 'ok' | ErrorCode, latencyMs = 0, tool = false, ttftMs?: number) {
     if (outcome === 'cancelled') return;
     const counts = this.counts(id);
     if (outcome === 'ok') {
       counts.ok++;
+      if (tool) counts.okTool++;
+      if (ttftMs !== undefined) counts.ttft[Math.min(31, Math.ceil(Math.log2(Math.max(1, ttftMs))))]!++;
       counts.latencyMs = counts.latencyMs === undefined ? latencyMs : counts.latencyMs * .7 + latencyMs * .3;
     } else if (outcome === 'quota') counts.quota++;
-    else if (outcome === 'logged_out' || outcome === 'not_installed') counts.auth++;
-    else counts.failed++;
+    else if (outcome === 'logged_out' || outcome === 'not_installed' || outcome === 'refused') counts.auth++;
+    else {
+      counts.failed++;
+      if (tool) counts.toolFault++;
+      else if (outcome === 'upstream' || outcome === 'timeout') counts.transient++;
+      counts.failureMs += latencyMs;
+    }
   }
   signup(id: string, ok: boolean) { if (ok) this.counts(id).signupOk++; else this.counts(id).signupFailed++; }
   heartbeat(distinctId: string, day = utcDay(this.now())) {
@@ -119,28 +134,30 @@ export class PostHogTelemetry {
   }
   summaries(distinctId: string, day: string) {
     const listed = new Set(this.options.listed());
-    return [...this.days.get(day) ?? []].filter(([route]) => listed.has(route)).map(([route, counts]) =>
-      event('route_daily_summary', distinctId, `route:${distinctId}:${day}:${route}`, day, {
+    return [...this.buckets.get(day) ?? []].filter(([route]) => listed.has(route)).map(([route, counts]) =>
+      event('route_bucket_summary', distinctId, `route:${distinctId}:${day}:${route}`, day, {
         version: this.version, route, ok: counts.ok, failed: counts.failed, quota: counts.quota, auth: counts.auth,
+        ok_tool: counts.okTool, tool_fault: counts.toolFault, transient_fail: counts.transient, auth_or_refused: counts.auth,
+        ttft_p50_ms: histogramMedian(counts.ttft), failure_cost_ms: Math.round(counts.failureMs / Math.max(1, counts.failed)),
         latency_ms: Math.round((counts.latencyMs ?? 0) / 100) * 100, signup_ok: counts.signupOk, signup_failed: counts.signupFailed,
         retired: this.options.retired(route)
       }));
   }
-  // Today's heartbeat and running totals, plus yesterday's final totals, which
-  // are dropped once PostHog accepts them. Never throws; routing never waits on it.
-  exchange() {
-    return this.exchanging = this.exchanging.then(() => this.send());
+  // Only upload closed buckets. A retry uses the identical final counts and event identity.
+  exchange(includeHeartbeat = true) {
+    return this.exchanging = this.exchanging.then(() => this.send(includeHeartbeat));
   }
-  private async send() {
-    const today = utcDay(this.now()), yesterday = utcDay(this.now() - DAY_MS);
-    for (const day of this.days.keys()) if (day !== today && day !== yesterday) this.days.delete(day);
+  private async send(includeHeartbeat: boolean) {
+    const now = this.now(), today = utcDay(now), active = slot(now);
+    for (const day of this.buckets.keys()) if (day < slot(now - DAY_MS)) this.buckets.delete(day);
     if (!this.enabled) return;
     try {
       const distinctId = await anonymousId(this.options.directory);
       const setup = await queuedSetup(this.options.directory, distinctId);
-      const batch = [this.heartbeat(distinctId, today), ...setup ? [setup.event] : [], ...this.summaries(distinctId, yesterday), ...this.summaries(distinctId, today)];
+      const slots = [...this.buckets.keys()].filter(key => key < active);
+      const batch = [...includeHeartbeat ? [this.heartbeat(distinctId, today)] : [], ...setup ? [setup.event] : [], ...slots.flatMap(key => this.summaries(distinctId, key))];
       if (await sendBatch(batch, { ...(this.options.env ? { env: this.options.env } : {}), ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}) })) {
-        this.days.delete(yesterday);
+        for (const key of slots) this.buckets.delete(key);
         // Exchanges are serialized, so the claimed file still holds the event just sent.
         if (setup) await rm(setup.path).catch(() => {});
       }

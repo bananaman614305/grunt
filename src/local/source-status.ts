@@ -137,7 +137,7 @@ export class SourceStatus {
   }
   private backoffs = new Map<string, RoutingBackoff>();
   private availabilityObservers = new Set<(id: string, at: number) => void>();
-  private feedback: ((id: string, outcome: 'ok' | ErrorCode, latencyMs?: number) => void) | undefined;
+  private feedback: ((id: string, outcome: 'ok' | ErrorCode, latencyMs?: number, tool?: boolean, ttftMs?: number) => void) | undefined;
   private activeSwitches = 0;
   private switchingFrom: string | undefined;
   private switchingTo: string | undefined;
@@ -170,9 +170,9 @@ export class SourceStatus {
     return () => this.availabilityObservers.delete(observer);
   }
   // Counts each settled reply for the registry's route feedback.
-  setFeedback(feedback: (id: string, outcome: 'ok' | ErrorCode, latencyMs?: number) => void) { this.feedback = feedback; }
-  private report(id: string, outcome: 'ok' | ErrorCode, latencyMs?: number) {
-    try { this.feedback?.(id, outcome, latencyMs); } catch { /* Feedback must never affect routing. */ }
+  setFeedback(feedback: (id: string, outcome: 'ok' | ErrorCode, latencyMs?: number, tool?: boolean, ttftMs?: number) => void) { this.feedback = feedback; }
+  private report(id: string, outcome: 'ok' | ErrorCode, latencyMs?: number, tool?: boolean, ttftMs?: number) {
+    try { this.feedback?.(id, outcome, latencyMs, tool, ttftMs); } catch { /* Feedback must never affect routing. */ }
   }
   constructor(ids: readonly string[], private now: () => number = Date.now, private routes?: { open: (id: string) => boolean; dropped: (id: string) => void }) {
     for (const id of ids) this.observations.set(id, { state: 'unknown', active: 0, revision: 0 });
@@ -689,8 +689,9 @@ export class SourceStatus {
     const wasOpenBefore = this.routeOpen(source.id);
     try {
       const routingProgress = routingOutputProgress();
-      const progress = routingProgress ? () => { routingProgress(); output?.(); } : output;
-      const reply = progress ? await source.complete(request, signal, progress) : await source.complete(request, signal);
+      let firstOutput: number | undefined;
+      const progress = () => { firstOutput ??= this.now(); routingProgress?.(); output?.(); };
+      const reply = await source.complete(request, signal, progress);
       const result = guardToolCalls(reply, request);
       if (result.finishReason !== 'length' && !result.calls?.length && !result.text.trim()) {
         throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, { failureReason: 'response_empty', httpStatus: 200 });
@@ -717,7 +718,7 @@ export class SourceStatus {
           }
         }
         if (guard) guard.acceptedRevision = entry.revision;
-        this.report(source.id, 'ok', this.now() - started);
+        this.report(source.id, 'ok', this.now() - started, !!result.calls?.length, (firstOutput ?? this.now()) - started);
         await this.performance(source.id, true, this.now() - started, request);
       }
       return result;
@@ -735,7 +736,7 @@ export class SourceStatus {
             : 'other';
         this.failed(source.id, code, typeof retry === 'number' ? retry : undefined, classifySourceError(error), status, wasOpenBefore);
         if (guard) guard.acceptedRevision = entry.revision;
-        this.report(source.id, code);
+        this.report(source.id, code, this.now() - started, failureKind === 'tool_fault');
         if (code !== 'quota') await this.performance(source.id, false, this.now() - started, request, failureKind);
       }
       throw error;

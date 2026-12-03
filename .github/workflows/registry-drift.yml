@@ -1,0 +1,57 @@
+name: Daily registry drift
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+concurrency:
+  group: daily-registry-drift
+jobs:
+  scout:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .drift-history.json
+          key: drift-history-v1-${{ github.run_id }}
+          restore-keys: drift-history-v1-
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Check public catalogs and fleet evidence
+        env:
+          POSTHOG_READ_KEY: ${{ secrets.POSTHOG_READ_KEY }}
+        run: |
+          node scripts/build-signals.mjs "$RUNNER_TEMP/signals.json" --daily
+          pnpm exec tsx scripts/registry-drift-check.mjs registry/adapters.json .drift-history.json "$RUNNER_TEMP/signals.json" "$RUNNER_TEMP/findings.json"
+          pnpm exec tsx src/registry.ts registry/adapters.json
+      - name: Open draft with probe evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -f "$RUNNER_TEMP/findings.json" || exit 0
+          day=$(date -u +%F)
+          branch="scout/registry-$day"
+          if git ls-remote --exit-code origin "refs/heads/$branch"; then
+            if test -z "$(gh pr list --state all --head "$branch" --json number --jq '.[0].number // empty')"; then
+              gh pr create --draft --base main --head "$branch" --title "Review registry drift ($day)" --body "See the committed daily catalog and fleet evidence."
+            fi
+            exit 0
+          else
+            test "$?" = 2 || exit 1
+          fi
+          git switch -c "$branch"
+          mkdir -p registry/scouting
+          cp "$RUNNER_TEMP/findings.json" "registry/scouting/$day.json"
+          git add registry/adapters.json "registry/scouting/$day.json"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Record daily catalog and fleet findings"
+          git push origin "$branch"
+          gh pr create --draft --base main --head "$branch" --title "Review registry drift ($day)" --body-file "$RUNNER_TEMP/findings.json"

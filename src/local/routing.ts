@@ -1,3 +1,4 @@
+import { drawRoute } from './signals.js';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -58,7 +59,7 @@ const compareRouteQuality = (a: Candidate, b: Candidate) =>
 const backupUnavailable = Symbol('backup eligibility changed');
 const recoveryBudgetFailures = new WeakSet<SourceError>();
 
-export interface RoutingOptions { hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
+export interface RoutingOptions { fleetWeight?: (id: string, tools: boolean) => number; hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; original: string; output: string; checkpoint?: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
@@ -648,7 +649,7 @@ export class StickyRouter {
           const candidate: Candidate = {
             source,
             adapter,
-            weight: adapter.weight * observation.routingWeight(source.id, false, workload),
+            weight: adapter.weight * (this.options.fleetWeight?.(source.id, toolsRequired) ?? 1) * observation.routingWeight(source.id, false, workload),
             effectiveFitRank: this.effectiveFitRank(source.id, adapter.fit, workload)
           };
           if (source.id === task.source || available === true) {
@@ -816,18 +817,18 @@ export class StickyRouter {
         // quota/unavailability, idle expiry, or a new session ID.
         const bound = selected !== undefined && selected.source.id === task.source;
         if (!selected) {
+          const random = (this.options.random ?? Math.random)();
           if (toolsRequired) {
-            // Redistribute each tier's base share across the eligible tool routes.
-            // Local performance still scales each route's resulting share.
-            const totals = { stable: 0, experimental: 0 };
-            for (const { adapter } of ready) totals[adapter.tier] += adapter.weight;
-            for (const candidate of ready) {
-              const tier = candidate.adapter.tier;
-              candidate.weight *= TIER_TOTALS[tier] / totals[tier];
+            const totals = { stable: 0, experimental: 0 }, counts = { stable: 0, experimental: 0 };
+            for (const { adapter } of ready) {
+              totals[adapter.tier] += adapter.weight ** 2.5;
+              counts[adapter.tier]++;
             }
-          }
-          let draw = (this.options.random ?? Math.random)() * ready.reduce((total, a) => total + a.weight, 0);
-          selected = ready.find(a => (draw -= a.weight) < 0) ?? ready.at(-1)!;
+            const availableShare = (counts.stable ? TIER_TOTALS.stable : 0) + (counts.experimental ? TIER_TOTALS.experimental : 0);
+            // Concentrate within each eligible tier while retaining its catalog share as the prior.
+            selected = drawRoute(ready, random, ({ adapter }) => TIER_TOTALS[adapter.tier] / totals[adapter.tier],
+              ({ adapter }) => TIER_TOTALS[adapter.tier] / availableShare / counts[adapter.tier]);
+          } else selected = drawRoute(ready, random);
         }
         for (const candidate of ready) if (candidate !== selected) skip(candidate.source.id, bound ? 'sticky_binding' : 'weighted_draw');
         // Claim the source now, in the same tick as the draw: handoff below awaits, and concurrent tasks must
