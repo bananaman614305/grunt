@@ -176,19 +176,24 @@ it('reports meaningful reasoning, content and tool fragments, excluding heartbea
 it('falls back from an Openference stream that starts reasoning then stalls, cancelling its reader once', async () => {
   await recordDataSharingConsent(directory, ['openference']);
   const cancel = vi.fn(), normal = transport('openference');
+  const reading = Promise.withResolvers<void>();
   const fetcher = vi.fn<typeof fetch>((url, init) => String(url).endsWith('/chat/completions')
     ? Promise.resolve(new Response(new ReadableStream({ start(controller) {
       controller.enqueue(new TextEncoder().encode(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model,
         choices: [{ index: 0, delta: { reasoning_content: 'Reasoning started' }, finish_reason: null }] }], false)));
-    }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } })) : normal(url, init));
+    }, pull: () => reading.resolve(), cancel }), { headers: { 'Content-Type': 'text/event-stream' } })) : normal(url, init));
   const fallback = { id: 'fikra', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
   const sources = new Sources([source('openference', fetcher), fallback], undefined, new Set(), 50);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   try {
-    await expect(sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'fallback' });
+    const completion = sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(4000));
+    await reading.promise;
+    await vi.advanceTimersByTimeAsync(51);
+    await expect(completion).resolves.toEqual({ text: 'fallback' });
     expect(fallback.complete).toHaveBeenCalledOnce();
     expect(cancel).toHaveBeenCalledOnce();
     expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions'))).toHaveLength(1);
-  } finally { await sources.close(); }
+  } finally { vi.useRealTimers(); await sources.close(); }
 });
 
 it('retains a healthy Openference reasoning stream longer than the first-output deadline', async () => {
@@ -217,20 +222,25 @@ it('does not let transport heartbeats or role-only events postpone the first-out
   const normal = transport('openference');
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   const cancel = vi.fn(() => clearInterval(heartbeat));
+  const reading = Promise.withResolvers<void>();
   const fetcher = vi.fn<typeof fetch>((url, init) => String(url).endsWith('/chat/completions')
     ? Promise.resolve(new Response(new ReadableStream({ start(controller) {
       controller.enqueue(new TextEncoder().encode(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model,
         choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] }], false)));
       heartbeat = setInterval(() => controller.enqueue(new TextEncoder().encode(': heartbeat\n\n')), 10);
-    }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } })) : normal(url, init));
+    }, pull: () => reading.resolve(), cancel }), { headers: { 'Content-Type': 'text/event-stream' } })) : normal(url, init));
   const fallback = { id: 'fikra', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
   const sources = new Sources([source('openference', fetcher), fallback], undefined, new Set(), 50);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   try {
-    await expect(sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'fallback' });
+    const completion = sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(4000));
+    await reading.promise;
+    await vi.advanceTimersByTimeAsync(51);
+    await expect(completion).resolves.toEqual({ text: 'fallback' });
     expect(fallback.complete).toHaveBeenCalledOnce();
     expect(cancel).toHaveBeenCalledOnce();
     expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions'))).toHaveLength(1);
-  } finally { clearInterval(heartbeat); await sources.close(); }
+  } finally { clearInterval(heartbeat); vi.useRealTimers(); await sources.close(); }
 });
 const preExpiryRegistry = {
   ...bundledRegistry,
