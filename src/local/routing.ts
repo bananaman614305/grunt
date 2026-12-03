@@ -853,13 +853,20 @@ export class StickyRouter {
           const primary = selected.source;
           const primaryFitRank = selected.effectiveFitRank;
           const safeToRace = (source: Source) => source.inferenceOnly || adapters.some(a => a.id === source.id && a.kind === 'model');
+          const backupFitRank = (source: Source) => this.effectiveFitRank(source.id, this.adapter(source.id)?.fit, workload);
           const backupEligible = (source: Source) => safeToRace(source) && !this.options.unrouted?.has(source.id)
             && !dispatchBlockReason(source) && !this.awaitingProbe(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
             && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
             && !exceedsSizeLimit(source, requestFor(source.id))
-            && this.effectiveFitRank(source.id, this.adapter(source.id)?.fit, workload) <= primaryFitRank;
+            && backupFitRank(source) <= primaryFitRank;
           const backup = () => {
-            const source = this.sources.find(source => !attempted.has(source.id) && !this.busy(source.id) && backupEligible(source));
+            const ready = (source: Source) => !attempted.has(source.id) && !this.busy(source.id) && backupEligible(source);
+            let source = this.sources.find(ready);
+            if (toolsRequired && source && bridgedTools(source)) {
+              const fit = backupFitRank(source);
+              source = this.sources.find(peer => !bridgedTools(peer) && backupFitRank(peer) === fit
+                && observation.routeHealth(peer.id, workload).state === 'healthy' && ready(peer)) ?? source;
+            }
             if (source) { attempted.add(source.id); hedged = true; }
             return source;
           };

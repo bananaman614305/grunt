@@ -1085,13 +1085,60 @@ it.each(['great', 'possible'] as const)('draws a qualified CLI by fit and respec
   } finally { await pool.close(); }
 });
 
-it('admits a qualified inference CLI in the fixed chain', async () => {
+it('prefers a ready native route in the fixed chain only for automatic tool requests', async () => {
   const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
-  const adapter = { ...bundledRegistry.adapters.find(a => a.id === bridged.id)!, fit: 'possible' as const, toolQualified: true };
-  const pool = new Sources([bridged]);
-  pool.setChainRegistry(() => ({ ...bundledRegistry, adapters: [adapter] }));
+  const native: Source = { ...source('kilo'), supportsFunctionTools: true };
+  const adapters = [native, bridged].map(provider => ({
+    ...bundledRegistry.adapters.find(a => a.id === provider.id)!, fit: 'possible' as const, toolQualified: provider === bridged
+  }));
+  const pool = new Sources([bridged, native]);
+  pool.setChainRegistry(() => ({ ...bundledRegistry, adapters }));
+  const app = createLocalApp(pool);
+  const post = async (model: string, tools = piTools) => {
+    const response = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...request, model, tools })
+    });
+    expect(response.status).toBe(200);
+    return response.headers.get('x-grunt-source');
+  };
   try {
-    await expect(pool.complete({ ...request, tools: piTools }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'copilot done' });
+    await Promise.all([pool.available(native), pool.available(bridged)]);
+    await expect(post('grunt')).resolves.toBe('kilo');
+    expect(bridged.complete).not.toHaveBeenCalled();
+    await expect(post('grunt', [])).resolves.toBe('copilot');
+    await expect(post('copilot')).resolves.toBe('copilot');
+
+    vi.mocked(native.complete).mockRejectedValueOnce(new SourceError('quota', 'daily limit', 3600));
+    await expect(post('grunt')).resolves.toBe('copilot');
+    await expect(post('grunt')).resolves.toBe('copilot');
+    expect(native.complete).toHaveBeenCalledTimes(2);
+  } finally { await pool.close(); }
+});
+
+it.each([true, false])('prefers a native peer for the first stalled-request hedge only with tools (%s)', async withTools => {
+  const primary: Source = { ...source('runcrate'), supportsFunctionTools: true };
+  const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
+  const native: Source = { ...source('kilo'), supportsFunctionTools: true, inferenceOnly: true };
+  const providers = [primary, bridged, native];
+  const adapters = providers.map(provider => ({
+    ...bundledRegistry.adapters.find(a => a.id === provider.id)!, fit: 'possible' as const, toolQualified: provider === bridged
+  }));
+  const pool = new Sources(providers, { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, hedgeAfterMs: 10 });
+  const app = createLocalApp(pool);
+  vi.mocked(primary.complete).mockImplementationOnce((_input, signal) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  }));
+  try {
+    await Promise.all(providers.map(provider => pool.available(provider)));
+    const response = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...request, tools: withTools ? piTools : [] })
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-grunt-source')).toBe(withTools ? native.id : bridged.id);
+    expect(primary.complete).toHaveBeenCalledOnce();
+    expect(withTools ? bridged.complete : native.complete).not.toHaveBeenCalled();
   } finally { await pool.close(); }
 });
 

@@ -12,7 +12,7 @@ import { currentRoutingWorkload, localRequestRefusal, toolHold, withRoutingWorkl
 import { MetadataFlights } from './metadata-flight.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
-import { StickyRouter } from './routing.js';
+import { fitRank, StickyRouter } from './routing.js';
 import type { RoutingOptions } from './routing.js';
 import { SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
@@ -26,6 +26,7 @@ import {
   RequestError,
   SourceError,
   answeredBy,
+  bridgedTools,
   canReplay,
   effectiveReasoningEffort,
   estimatedMinInputTokens,
@@ -589,7 +590,7 @@ export class Sources {
     }
     return chain();
   }
-  // The fixed chain: first success in source order, or the named source alone.
+  // The fixed chain follows source order, with a native tie-break on automatic tool turns.
   private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>, pool: Source[] = this.sources, routedFailure?: SourceError): Promise<Completion> {
     await this.observation.refreshRoutingHistory();
     signal.throwIfAborted();
@@ -599,15 +600,32 @@ export class Sources {
     const toolsRequired = automatic && needsFunctionTools(request);
     const router = this.registeredRouter;
     const textRequest = router ? textOnlyImageHistory(request) : request;
-    const candidates = automatic ? pool : pool.filter(s => s.id === request.model);
+    const candidates = toolsRequired ? [...pool] : automatic ? pool : pool.filter(s => s.id === request.model);
+    const workload = currentRoutingWorkload(request);
     let last = routedFailure ?? new SourceError('not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
     // A routed pool may report quota for general exhaustion without a retry
     // hint. A concrete hint or an actual quota failure can guide the client.
     let quota = routedFailure?.code === 'quota' && routedFailure.retryAfter !== undefined ? routedFailure : undefined;
     let attempted = false;
     let imageBlocked = false;
-    for (const source of candidates) {
+    for (let index = 0; index < candidates.length; index++) {
       signal.throwIfAborted();
+      let source = candidates[index]!;
+      if (toolsRequired && router && bridgedTools(source) && !toolRouteBlockReason(source, router.adapter(source.id))) {
+        const fit = fitRank(router.adapter(source.id)?.fit);
+        const preferred = candidates.findIndex((peer, position) => {
+          if (position <= index || bridgedTools(peer)) return false;
+          const adapter = router.adapter(peer.id);
+          if (fitRank(adapter?.fit) !== fit || toolRouteBlockReason(peer, adapter) || !this.readyRoute(peer.id)
+            || router.trialBusy(peer.id) || this.observation.routeHealth(peer.id, workload).state !== 'healthy') return false;
+          const payload = textRequest !== request && !router.supportsInput(peer.id, true) ? textRequest : request;
+          return payload !== undefined && this.dispatchEligible(peer.id, payload);
+        });
+        if (preferred !== -1) {
+          source = candidates.splice(preferred, 1)[0]!;
+          candidates.splice(index, 0, source);
+        }
+      }
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const toolBlock = toolsRequired ? toolRouteBlockReason(source, router?.adapter(source.id)) : undefined;

@@ -210,9 +210,9 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 - **Supported adapters.** APIs and qualifying `declarative:app` CLIs are supported under this policy. It applies to `oneshot-exec`, `acp`, `local-http` and `pty-tui` when their transports are implemented.
 - **Scope.** Browser-web-chat and desktop-IDE scraping are outside the adapter policy.
 
-  On fresh weighted tool draws and failover, Grunt prefers healthy native tools
-  within the winning fit tier. A qualified CLI can carry a healthy pinned
-  session or serve when no healthy native peer is open. Live tool faults
+  On fresh automatic tool draws, fixed-chain selection, failover and hedges,
+  Grunt prefers healthy native tools within the same fit tier. A qualified CLI
+  can carry a healthy pinned session or serve when no healthy native peer is open. Live tool faults
   quarantine either kind of route on tool turns. A session pinned on an
   ineligible route during a text turn switches with a handoff when tools are
   attached. The qualification gate applies to automatic tool turns.
@@ -220,9 +220,10 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   Run the probe with `node scripts/qualify-tool-route.mjs --base-url https://provider.example/v1 --model <model-id>`,
   or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured
   Grunt route. Set `QUALIFY_TOOL_API_KEY` for an endpoint that requires a bearer
-  key. The probe checks required and named tool choice, schema-valid arguments,
-  and correlated tool-result continuation across five tool-call turns and two
-  final replies. Every turn must stream its first content, reasoning or tool
+  key. The probe sends identical messages and tools under `auto`, `required`,
+  and two named choices to verify that selection changes with `tool_choice`.
+  It also checks schema-valid arguments and correlated tool-result continuation
+  in a coding sequence. Every turn must stream its first content, reasoning or tool
   delta in under ten seconds. Use the report for the exact model and adapter
   that were tested.
 - **Images.** A request with an image in the newest user message or a tool
