@@ -466,6 +466,39 @@ The collector caps each hash's contribution and checkpoints aggregate state ever
 minute. Edge snapshots cache for (30) seconds. Fetch failures and stale publications
 leave routing on local evidence. Custom registries can set GRUNT_SIGNALS_URL.
 
+### Daily fleet audit
+
+Build current main with `pnpm build`. For a completed UTC calendar day, run:
+
+```sh
+node scripts/fleet-report.mjs --fetch YYYY-MM-DD fleet.json
+node scripts/recovery-audit.mjs YYYY-MM-DD 8788 > recovery.json
+node scripts/fleet-report.mjs YYYY-MM-DD fleet.json items.json report.html recovery.json
+node scripts/fleet-report.mjs YYYY-MM-DD fleet.json items.json --handoff recovery.json
+```
+
+Direct fetch reads `POSTHOG_READ_KEY`. For unattended runs, use
+`node scripts/fleet-report.mjs --queries YYYY-MM-DD`. POST each named payload
+(`heartbeats` and `routes`) to `https://us.posthog.com/api/projects/440416/query/`
+using Trusty Squire `use_credential` with the literal header
+`Authorization: Bearer ${SECRET}` and `Content-Type: application/json`. Restrict the vaulted key to
+that project, `query:read` and host `us.posthog.com`. Save the two JSON
+responses under their respective names in one fleet.json. Render accepts this
+object or the normalized fetch output. Use a dash for missing fleet or backlog
+data, and omit recovery.json for fleet-only reporting. items.json maps confirmed
+backlog handles to IDs.
+
+The UTC window runs from midnight inclusive to the next midnight exclusive.
+Heartbeats count distinct anonymous installs, with one observed runtime version
+per install (lexicographic maximum if several were received). Route totals by
+runtime and schema cover successful, failed, quota and auth outcomes, plus signup
+successes/failures. Bucket summaries also count tool successes, tool faults and
+transient failures. These fields are unavailable on legacy daily summaries.
+Each event/installation/insert-ID contributes its largest observed value per
+counter before summation. Coverage excludes hostnames, cancelled or unfinished
+attempts, installation-hours and unsent buckets lost on daemon restart. The
+optional local recovery report covers the same date in America/New_York.
+
 Daily scouting reads public model catalogs and caches consecutive daily probe
 observations in Actions. A draft PR carries the evidence for newly free models,
 probation, or retirement, including dated probe results, fleet fault counts,
