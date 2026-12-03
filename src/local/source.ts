@@ -602,6 +602,22 @@ export class Sources {
     const textRequest = router ? textOnlyImageHistory(request) : request;
     const candidates = toolsRequired ? [...pool] : automatic ? pool : pool.filter(s => s.id === request.model);
     const workload = currentRoutingWorkload(request);
+    const nativePeerAfter = (source: Source, index: number) => {
+      if (!toolsRequired || !router || !bridgedTools(source)) return -1;
+      const fit = fitRank(router.adapter(source.id)?.fit);
+      for (let position = index + 1; position < candidates.length; position++) {
+        const peer = candidates[position]!;
+        const adapter = router.adapter(peer.id);
+        const peerFit = fitRank(adapter?.fit);
+        if (peerFit > fit || toolRouteBlockReason(peer, adapter) || router.trialBusy(peer.id)) continue;
+        const payload = textRequest !== request && !router.supportsInput(peer.id, true) ? textRequest : request;
+        if (!payload || !this.dispatchEligible(peer.id, payload)) continue;
+        // Keep an eligible higher-fit route ahead of any peer later in the chain.
+        if (peerFit < fit) break;
+        if (!bridgedTools(peer) && this.readyRoute(peer.id) && this.observation.routeHealth(peer.id, workload).state === 'healthy') return position;
+      }
+      return -1;
+    };
     let last = routedFailure ?? new SourceError('not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
     // A routed pool may report quota for general exhaustion without a retry
     // hint. A concrete hint or an actual quota failure can guide the client.
@@ -610,22 +626,7 @@ export class Sources {
     let imageBlocked = false;
     for (let index = 0; index < candidates.length; index++) {
       signal.throwIfAborted();
-      let source = candidates[index]!;
-      if (toolsRequired && router && bridgedTools(source) && !toolRouteBlockReason(source, router.adapter(source.id))) {
-        const fit = fitRank(router.adapter(source.id)?.fit);
-        const preferred = candidates.findIndex((peer, position) => {
-          if (position <= index || bridgedTools(peer)) return false;
-          const adapter = router.adapter(peer.id);
-          if (fitRank(adapter?.fit) !== fit || toolRouteBlockReason(peer, adapter) || !this.readyRoute(peer.id)
-            || router.trialBusy(peer.id) || this.observation.routeHealth(peer.id, workload).state !== 'healthy') return false;
-          const payload = textRequest !== request && !router.supportsInput(peer.id, true) ? textRequest : request;
-          return payload !== undefined && this.dispatchEligible(peer.id, payload);
-        });
-        if (preferred !== -1) {
-          source = candidates.splice(preferred, 1)[0]!;
-          candidates.splice(index, 0, source);
-        }
-      }
+      const source = candidates[index]!;
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const toolBlock = toolsRequired ? toolRouteBlockReason(source, router?.adapter(source.id)) : undefined;
@@ -654,6 +655,13 @@ export class Sources {
         this.observeRoute(source.id, 'request_too_large', true);
         if (!automatic) throw new RequestError(`${source.id} request exceeds its context or size limit`);
         skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });
+        continue;
+      }
+      const preferred = nativePeerAfter(source, index);
+      if (preferred !== -1) {
+        const [peer] = candidates.splice(preferred, 1);
+        candidates.splice(index, 0, peer!);
+        index--;
         continue;
       }
       this.observeRoute(source.id, !automatic ? 'explicit' : attempted || pool !== this.sources ? 'fallback' : undefined);

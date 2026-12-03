@@ -1116,6 +1116,35 @@ it('prefers a ready native route in the fixed chain only for automatic tool requ
   } finally { await pool.close(); }
 });
 
+it.each([
+  { case: 'the bridge refuses context before a greater fit', bridgeFit: 'possible', middleFit: 'great', bridgeAccepts: false, expected: 'zro' },
+  { case: 'an eligible greater fit precedes the native peer', bridgeFit: 'possible', middleFit: 'great', bridgeAccepts: true, expected: 'copilot' },
+  { case: 'the bridge refuses context before a lower fit', bridgeFit: 'great', middleFit: 'possible', bridgeAccepts: false, expected: 'zro' }
+] as const)('preserves the fixed-chain tool order when $case', async ({ bridgeFit, middleFit, bridgeAccepts, expected }) => {
+  const bridge: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true, acceptsRequest: () => bridgeAccepts };
+  const middle: Source = { ...source('zro'), supportsFunctionTools: true };
+  const nativePeer: Source = { ...source('kilo'), supportsFunctionTools: true };
+  const providers = [bridge, middle, nativePeer];
+  const adapters = providers.map(provider => ({
+    ...bundledRegistry.adapters.find(adapter => adapter.id === provider.id)!,
+    fit: provider === middle ? middleFit : bridgeFit,
+    toolQualified: provider === bridge
+  }));
+  const pool = new Sources(providers);
+  pool.setChainRegistry(() => ({ ...bundledRegistry, adapters }));
+  try {
+    await Promise.all(providers.map(provider => pool.available(provider)));
+    const response = await createLocalApp(pool).request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...request, tools: piTools })
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-grunt-source')).toBe(expected);
+    expect(nativePeer.complete).not.toHaveBeenCalled();
+    expect(bridge.complete).toHaveBeenCalledTimes(bridgeAccepts ? 1 : 0);
+  } finally { await pool.close(); }
+});
+
 it.each([true, false])('prefers a native peer for the first stalled-request hedge only with tools (%s)', async withTools => {
   const primary: Source = { ...source('runcrate'), supportsFunctionTools: true };
   const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
