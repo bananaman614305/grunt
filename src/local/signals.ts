@@ -60,7 +60,7 @@ export function drawRoute<T extends { weight: number }>(ready: T[], random: numb
   let remainder = random;
   for (const [i, weight] of weights.entries()) {
     const exploration = canary(ready[i]!);
-    remainder -= total > 0 ? .92 * weight / total + .08 * exploration : exploration;
+    remainder -= total > 0 ? .90 * weight / total + .10 * exploration : exploration;
     if (remainder < 0) return ready[i]!;
   }
   return ready.at(-1)!;

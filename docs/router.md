@@ -435,7 +435,7 @@ The fast window covers one hour and uses a seven-day prior with eight
 pseudo-observations. Demotion needs failures from three installs in that
 class. Quota only starts a local cooldown. Tool faults affect tool requests,
 and a signup stop affects background acquisition. New eligible draws mix
-power-law weights (exponent 2.5) with 8% canary traffic. Three local green
+power-law weights (exponent 2.5) with 10% canary traffic. Three local green
 responses can recover a route before the next overlay. The daemon revalidates
 the overlay by ETag every 15 minutes and uses local history alone after a
 fetch failure or when the publication is more than two hours old. When using a

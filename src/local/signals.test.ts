@@ -57,7 +57,7 @@ it('concentrates healthy traffic, preserves canaries during an outage and recove
   await signals.refresh();
   for (let i = 0; i < 5; i++) sample = nextRoutingPerformance(sample, false, 10000, +now);
   expect(share()).toBeLessThan(.15);
-  expect(share()).toBeGreaterThan(0);
+  expect(share()).toBeGreaterThanOrEqual(.05);
   for (let i = 0; i < 3; i++) {
     signals.observe('kilo', true, false);
     sample = nextRoutingPerformance(sample, true, 10000, +now);
