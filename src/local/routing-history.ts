@@ -38,6 +38,11 @@ export interface RoutingBackoff extends Hold { code: ErrorCode; signature: strin
 export interface RoutingHistorySnapshot { gates?: { source: string; strikes: number }[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
 const workloads = new AsyncLocalStorage<RoutingWorkload>();
 export const activeRoutingWorkload = () => workloads.getStore();
+export function badToolReply(error: SourceError) {
+  const reason = error.diagnostics?.failureReason;
+  return error.code === 'upstream' && error.diagnostics?.httpStatus === 200 &&
+    (reason === 'response_tools' || reason === 'response_empty' || reason === 'response_content');
+}
 export const toolFailureSignature = (signature?: string) => signature?.split(':')[2] === 'response_tools';
 export const withRoutingWorkload = <T>(workload: RoutingWorkload, run: () => T) => workloads.run(workload, run);
 export function routingWorkload(request: ModelRequest, background = false): RoutingWorkload {

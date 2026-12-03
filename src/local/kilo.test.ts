@@ -287,6 +287,22 @@ it.each([
   // An invalid function call is sampled once more; every other failure is final.
   expect(f.posts()).toHaveLength(failureReason === 'response_tools' ? 2 : 1);
 });
+it('quarantines automatic tools after repeated empty Kilo replies and keeps text available', async () => {
+  let now = Date.now();
+  const f = fixture({ infer: init => JSON.parse(String(init?.body)).tools?.length
+    ? Response.json(result({ choices: [{ message: { content: ' ' } }] })) : Response.json(result()) });
+  const pool = new Sources([f.source], { registry: () => bundledRegistry, now: () => now });
+  try {
+    for (let i = 0; i < 2; i++) {
+      await expect(pool.complete({ ...request(), tools: [tool] }, AbortSignal.timeout(2000))).rejects.toThrow();
+      await expect(pool.complete(request(), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Hello.' });
+      now += 120000;
+    }
+    expect(pool.status().sources[0]?.toolQuarantined).toBe(true);
+    await expect(pool.complete({ ...request(), model: 'grunt', tools: [tool] }, AbortSignal.timeout(2000))).rejects.toThrow();
+    expect(f.posts()).toHaveLength(4);
+  } finally { await pool.close(); }
+});
 it.each([null, 'partial answer'])('keeps usable truncated text and falls back only for empty truncation (%s)', async text => {
   const f = fixture({ infer: () => Response.json(result({ choices: [{ finish_reason: 'length', message: { content: text, tool_calls: [call] } }] })) });
   const backup = { id: 'backup', supportsFunctionTools: true, available: async () => true,

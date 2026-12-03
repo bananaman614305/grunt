@@ -7,7 +7,7 @@ import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { routingFailureSignature, toolFailureSignature, currentRoutingWorkload, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
+import { badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
 import type { RoutingFailureKind, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './provider-error.js';
@@ -737,7 +737,8 @@ export class SourceStatus {
         }
         if (guard) guard.acceptedRevision = entry.revision;
         const tokens = result.outputTokens ?? (Buffer.byteLength(result.text) + (result.calls?.length ? Buffer.byteLength(JSON.stringify(result.calls)) : 0)) / 4;
-        const speed = duration > 0 ? { ttft, tps: tokens / Math.max(.05, (duration - ttft) / 1000) } : undefined;
+        const generationMs = firstOutput === undefined ? duration : duration - ttft;
+        const speed = duration > 0 ? { ttft, tps: tokens / Math.max(.05, generationMs / 1000) } : undefined;
         this.report(source.id, 'ok', this.now() - started, !!result.calls?.length, ttft, speed?.tps, needsFunctionTools(request), zeroToolAnomaly);
         await this.performance(source.id, !zeroToolAnomaly, duration, request, zeroToolAnomaly ? 'tool_fault' : undefined, speed);
       }
@@ -755,8 +756,7 @@ export class SourceStatus {
             ? 'tool_fault'
             : 'other';
         if (needsFunctionTools(request) && code !== 'quota') {
-          const badReply = status === 200 && error instanceof SourceError &&
-            ['response_tools', 'response_empty'].includes(error.diagnostics?.failureReason ?? '');
+          const badReply = error instanceof SourceError && badToolReply(error);
           await this.toolOutcome(source.id, badReply);
         }
         this.failed(source.id, code, typeof retry === 'number' ? retry : undefined, classifySourceError(error), status, wasOpenBefore);

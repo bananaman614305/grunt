@@ -17,7 +17,7 @@ import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { RETIRE_AFTER_FAILURES, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
+import { badToolReply, RETIRE_AFTER_FAILURES, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 import type { RoutingWorkload } from './routing-history.js';
 
 const exec = promisify(execFile);
@@ -216,7 +216,7 @@ export class StickyRouter {
       const hasUpstreamHint = upstreamRetryHint(failure);
       // A reply that arrived but held an invalid function call is a bad
       // sample, not an outage; bench the source only briefly.
-      const emptyToolReply = failure.code === 'upstream' && status === 200 && failure.diagnostics?.failureReason === 'response_empty'
+      const emptyToolReply = badToolReply(failure) && failure.diagnostics?.failureReason !== 'response_tools'
         && (toolProbe || activeRoutingWorkload()?.endsWith('-tools'));
       const holdFailure = emptyToolReply ? new SourceError('upstream', failure.message, retry, undefined,
         { ...failure.diagnostics, failureReason: 'response_tools' }) : failure;

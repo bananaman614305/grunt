@@ -384,9 +384,11 @@ export class Sources {
     };
     const signal = AbortSignal.any([caller, AbortSignal.timeout(MAINTENANCE_CHECK_TIMEOUT)]);
     try {
-      if (source.metadataOnlyMaintenance || id === 'freepi') {
+      const metadataOnly = source.metadataOnlyMaintenance || id === 'freepi';
+      probeTools = this.registeredRouter?.needsToolProbe(id) === true && (!metadataOnly || this.observation.hasToolAnomaly(id));
+      if (metadataOnly && !probeTools) {
         guard = this.observation.guard(id);
-        // Metadata-only sources must not send synthetic prompts during idle checks.
+        // Routine idle checks use metadata. A quarantined tool route must prove recovery.
         const available = await (source.healthCheck?.(signal) ?? source.available(signal));
         signal.throwIfAborted();
         const newer = newerEvidence();
@@ -403,7 +405,6 @@ export class Sources {
       const changed = eligible();
       this.checking.add(id);
       if (changed) return changed;
-      probeTools = this.registeredRouter?.needsToolProbe(id) === true;
       if (probeTools && !toolCapable(source)) return { outcome: 'deferred', code: 'upstream' };
       const name = 'check_access';
       const tools: Tool[] = probeTools ? [{ type: 'function', function: { name, parameters: { type: 'object', properties: {}, additionalProperties: false } } }] : [];

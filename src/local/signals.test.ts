@@ -136,7 +136,7 @@ it('drops the prior after a timed-out refresh or a future publication', async ()
   const signals = new FleetSignals(undefined, async () => {
     if (mode === 'timeout') throw new DOMException('deadline', 'TimeoutError');
     return Response.json({ ...overlay({ installs: 3, transientInstalls: 3, transientFail: 20 }),
-      generatedAt: new Date(+now + (mode === 'future' ? 60000 : 0)).toISOString() });
+      generatedAt: new Date(+now + (mode === 'future' ? 60000 : 100)).toISOString() });
   }, () => +now);
   for (const failure of ['timeout', 'future']) {
     mode = 'valid'; await signals.refresh();

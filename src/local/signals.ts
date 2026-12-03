@@ -5,6 +5,7 @@ import { readBoundedJson } from './http-transport.js';
 
 const PUBLIC_URL = 'https://grunt.run/v4/signals.json';
 const OBJECT_URL = 'https://signals.grunt.run/v4/signals.json';
+const MAX_CLOCK_SKEW_MS = 5000;
 const MAX_AGE = 2 * 60 * 60000;
 export const SIGNAL_INTERVAL = 60000;
 
@@ -80,7 +81,7 @@ export class FleetSignals {
       if (!response.ok) throw new Error('signals unavailable');
       const data = await readBoundedJson(response, signal, 1024 * 1024);
       const generated = typeof data.generatedAt === 'string' ? Date.parse(data.generatedAt) : NaN;
-      if (!Number.isFinite(generated) || generated > this.now() || !data.routes || typeof data.routes !== 'object' || Array.isArray(data.routes)) throw new Error('invalid overlay');
+      if (!Number.isFinite(generated) || generated > this.now() + MAX_CLOCK_SKEW_MS || !data.routes || typeof data.routes !== 'object' || Array.isArray(data.routes)) throw new Error('invalid overlay');
       const routes = new Map<string, RouteSignal>();
       for (const [id, row] of Object.entries(data.routes) as [string, RouteSignal][]) {
         if (!Number.isInteger(row.fast?.distinctInstalls) || row.fast!.distinctInstalls < 3) continue;

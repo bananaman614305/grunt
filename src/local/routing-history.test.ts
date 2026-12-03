@@ -28,7 +28,7 @@ afterEach(async () => { await Promise.all(routers.splice(0).map(r => r.close()))
 it('restores completed-call weights across restart without granting availability or readiness', async () => {
   let now = 10000; const path = await directory(), store = await open(path), status = new SourceStatus(['kilo'], () => now);
   await status.setRoutingHistory(store);
-  const one = source('kilo'); one.complete.mockImplementation(async () => { now += 2000; return { text: 'PRIVATE_ANSWER' }; });
+  const one = source('kilo'); one.complete.mockImplementation(async () => { now += 2000; return { text: 'PRIVATE_ANSWER', outputTokens: 100 }; });
   await status.complete(one, request, new AbortController().signal); await status.complete(one, request, new AbortController().signal);
   const weight = status.routingWeight('kilo'); expect(weight).toBeGreaterThan(1);
   await store.close(); stores.splice(stores.indexOf(store), 1);

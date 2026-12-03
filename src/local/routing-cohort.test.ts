@@ -13,7 +13,7 @@ function fixture() {
     const source: Source = { id: 'kilo', available: async () => true, complete: async () => {
       now += duration;
       if (code) throw new SourceError(code, 'Synthetic routing observation.');
-      return { text: 'Synthetic response.' };
+      return { text: 'Synthetic response.', outputTokens: 50 };
     } };
     await withRoutingWorkload(workload, () => status.complete(source, request, new AbortController().signal)).catch(() => {});
   };
@@ -63,4 +63,16 @@ it('prefers long high-throughput replies with prompt first output over short slo
   await record('fast', 12000, 100, 80);
   await record('slow', 4000, 2000, 5);
   expect(status.routingWeight('fast')).toBeGreaterThan(status.routingWeight('slow'));
+});
+
+it('measures buffered throughput over the full reply for both local and fleet observations', async () => {
+  let clock = 1000, reported: number | undefined;
+  const status = new SourceStatus(['kilo'], () => clock);
+  status.setFeedback((_id, _outcome, _elapsed, _tool, _ttft, tps) => { reported = tps; });
+  await status.complete({ id: 'kilo', available: async () => true, complete: async () => {
+    clock += 8000;
+    return { text: 'reply', outputTokens: 100 };
+  } }, request, AbortSignal.timeout(1000));
+  expect(reported).toBe(12.5);
+  expect(Math.exp(status.localEvidence('kilo').logTps)).toBeCloseTo(12.5);
 });
