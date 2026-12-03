@@ -439,7 +439,10 @@ const { connectBroker } = await import(new URL('bot/broker/discovery.js', ${JSON
 export function ensureSignupSession(options) {
   const started = Date.now();
   let claimed = false;
+  let savedAt;
   return ensure({ ...options, existingSession: null }, {
+    // The ceremony starts after signup preparation, even when the fixture is fast.
+    now: () => started + 1,
     readProfileAccount: async () => null,
     detectAsn: async () => null,
     issueMachineToken: async () => ({ machine_token: 'fixture_machine' }),
@@ -456,14 +459,16 @@ export function ensureSignupSession(options) {
         try { await connectBroker(${JSON.stringify(socket)}, { ceremony: true, onDemand: false }); }
         finally { Date.now = clock; }
       }
-      return request.action === 'start'
-        ? { state: 'live', browser_location: { kind: 'virtual', url: 'https://example.invalid/browser' } }
-        : { state: claimed ? 'none' : 'live' };
+      if (request.action === 'start') {
+        savedAt = request.finalize.baseSession.saved_at;
+        return { state: 'live', browser_location: { kind: 'virtual', url: 'https://example.invalid/browser' } };
+      }
+      return { state: claimed ? 'none' : 'live' };
     },
     sleep: async () => { claimed = true; },
     readAccountSession: async () => claimed ? {
       account_id: 'fixture', api_base_url: 'https://example.invalid', agent_session_token: 'fixture_session',
-      machine_token: 'fixture_machine', saved_at: new Date(started).toISOString()
+      machine_token: 'fixture_machine', saved_at: savedAt
     } : null,
     detectProviders: async () => ['google']
   });
