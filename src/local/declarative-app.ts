@@ -294,7 +294,7 @@ export class DeclarativeApp implements Source {
       const needsBridge = request.tools.length > 0 || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length));
       if (needsBridge && !native) {
         try {
-          bridge = new JsonToolBridge(request);
+          bridge = new JsonToolBridge(request, request.expectedFunctionCall);
           compileToolSchemas(request.tools, `${this.id} rejected a function tool schema`);
         } catch (err) {
           throw err instanceof SourceError ? err : requestRefusal(`${this.id} rejected unsupported tool definitions`);
@@ -459,7 +459,8 @@ export class DeclarativeApp implements Source {
           return withEnding(completion, completionEnding('stop', undefined, Boolean(completion.calls?.length)));
         } catch (error) {
           if (error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools') throw error;
-          throw new SourceError('upstream', `${this.id} returned an invalid caller tool envelope`);
+          throw new SourceError('upstream', `${this.id} returned an invalid caller tool envelope`, undefined, undefined,
+            request.tools.length ? { httpStatus: 200, failureReason: 'response_tools' } : undefined);
         }
       }
       return { text: rawText, ...(adapter.model ? { servedModel: adapter.model } : {}), free: true };

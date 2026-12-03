@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, estimatedMinInputTokens, estimatedRequestBytes, needsFunctionTools, toolCapable, NO_TOOL_SOURCE } from './source-contract.js';
+import { RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, estimatedMinInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -36,10 +36,6 @@ export function recommendedAdapters(registry: Registry, now = Date.now()) {
     .sort((a, b) => rank(a) - rank(b) || b.weight - a.weight);
 }
 
-// Automatic requests with function tools require native function-calling routes
-// with fit "great" or "possible" (forbidding fit "poor" and JSON-bridged CLI
-// wrappers). Plain text requests and explicit source selections are unaffected.
-export const NATIVE_TOOL_SOURCES_FIRST = true;
 // A first draw whose ready sources are all busy waits at most this long for the admission checks of sources that
 // may be idle (a fallback waits for them as long as they run). Probes take 0.1 to 2.5 s; each is bounded at 5 s.
 export const FIRST_DRAW_IDLE_WAIT_MS = 3000;
@@ -234,8 +230,8 @@ export class StickyRouter {
   auditAdapters() {
     return this.options.registry().adapters.map(({ id, tier, status, expires }) => ({ id, tier, status, expires }));
   }
-  adapterFit(id: string): Adapter['fit'] {
-    return this.options.registry().adapters.find(adapter => adapter.id === id)?.fit;
+  adapter(id: string): Adapter | undefined {
+    return this.options.registry().adapters.find(adapter => adapter.id === id);
   }
   registered(id: string) {
     if (knownAdapters.has(id) || this.options.localOptIns?.has(id)) return true;
@@ -548,11 +544,13 @@ export class StickyRouter {
       const detail = observation.routeSkip(source, reason, code);
       if (detail) skipped.set(source, { detail, refusedRequest: reason === 'request_too_large' || reason === 'request_refused' });
     };
-    const dispatchBlockReason = (id: string): DiagnosticEvent['reason'] => {
-      const adapter = this.options.registry().adapters.find(a => a.id === id
-        && this.registered(a.id));
-      if (!adapter) return 'not_listed';
+    const dispatchBlockReason = (source: Source): DiagnosticEvent['reason'] => {
+      const { id } = source;
+      const adapter = this.adapter(id);
+      if (!adapter || !this.registered(id)) return 'not_listed';
       if (!adapter.modalities.includes('text') || imageRequired && !adapter.modalities.includes('image')) return 'input_unsupported';
+      const toolBlock = toolsRequired ? toolRouteBlockReason(source, adapter) : undefined;
+      if (toolBlock) return toolBlock;
       if (scoutRetired(adapter, this.now()) || this.retired(id)) return 'retired';
       if (this.trialBusy(id)) return 'trial_in_progress';
       if (this.options.disabled?.has(id)) return 'disabled';
@@ -562,7 +560,7 @@ export class StickyRouter {
     // eligible backups while the current attempt is still running.
     const stopObserving = context?.sink && observeEligible ? observation.observePositiveAvailability((id, at) => {
       const source = checking.get(id);
-      if (!source || signal.aborted || attempted.has(id) || dispatchBlockReason(id)
+      if (!source || signal.aborted || attempted.has(id) || dispatchBlockReason(source)
         || (this.cooldown(id)?.until ?? 0) > at || source.acceptsRequest && !source.acceptsRequest(requestFor(id))
         || exceedsSizeLimit(source, requestFor(id))) return;
       reportEligible(id, at);
@@ -593,9 +591,8 @@ export class StickyRouter {
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
             continue;
           }
-          if (toolsRequired && !toolCapable(source)) { skip(source.id, 'tools_unsupported'); continue; }
-          if (toolsRequired && bridgedTools(source)) { skip(source.id, 'native_tools_preferred'); continue; }
-          if (toolsRequired && adapter.fit === 'poor') { skip(source.id, 'quality_tier_preferred'); continue; }
+          const toolBlock = toolsRequired ? toolRouteBlockReason(source, adapter) : undefined;
+          if (toolBlock) { skip(source.id, toolBlock); continue; }
           if (source.acceptsRequest && !source.acceptsRequest(requestFor(source.id))) {
             skip(source.id, 'context_not_approved');
             if (source.id === request.model) throw new SourceError('refused', `${source.id} requires approved request context`);
@@ -723,7 +720,7 @@ export class StickyRouter {
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
           const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model)
             && !this.options.unrouted?.has(source.id)
-            && (!toolsRequired || toolCapable(source) && !bridgedTools(source) && this.adapterFit(source.id) !== 'poor')
+            && (!toolsRequired || !toolRouteBlockReason(source, this.adapter(source.id)))
             && this.imageListed(source.id));
           const toolRefusedCount = [...refused].filter(id => !sizeRefused.has(id)).length;
           const requestRefusedRoutes = [...new Set([...refused, ...sizeRefused])];
@@ -754,19 +751,11 @@ export class StickyRouter {
         if (!boundMain && tierEligible.length < eligible.length) {
           for (const candidate of eligible) if (candidate.effectiveFitRank > bestFit) skip(candidate.source.id, 'quality_tier_preferred');
         }
-        // A task that is not bound yet (a first draw or a fallback) takes a native tool source when one is eligible, so
-        // a model that must be asked in prose to call tools is not drawn while a provider-native one could answer. A
-        // bound task keeps its source: it is mid-session, and leaving costs a handoff for no known failure.
-        const native = NATIVE_TOOL_SOURCES_FIRST && toolsRequired && !boundMain && tierEligible.some(candidate => !bridgedTools(candidate.source));
+        // On a fresh draw, prefer open native tool sources in the winning fit tier.
+        // A bound task keeps its healthy source to avoid an unnecessary handoff.
+        const native = toolsRequired && !boundMain && open.length > 0 && tierEligible.some(candidate => !bridgedTools(candidate.source));
         const draw = native ? tierEligible.filter(candidate => !bridgedTools(candidate.source)) : tierEligible;
         if (native) for (const candidate of tierEligible) if (bridgedTools(candidate.source)) skip(candidate.source.id, 'native_tools_preferred');
-        // Only bridged sources are ready, but a native one of equal or better quality tier is still being checked:
-        // wait for that check (deadline bounded) instead of drawing a bridged source on a cold cache.
-        if (NATIVE_TOOL_SOURCES_FIRST && toolsRequired && !boundMain && !native
-          && unknownCandidates.some(candidate => toolCapable(candidate.source) && !bridgedTools(candidate.source) && candidate.effectiveFitRank <= bestFit)
-          && this.availability.hasPending()) {
-          observeRequestPhase('checking_routes'); await this.availability.changed(signal); continue;
-        }
         // When a cold/fallback draw or a demoted/last-resort pin is ready while a strictly
         // higher-ranked peer probe from the same batch is still in flight, wait a short
         // bounded grace window so a fast lower-tier or lower-weight route cannot monopolize draws
@@ -854,7 +843,7 @@ export class StickyRouter {
           }
           signal.throwIfAborted();
           // Keep this check and attempt dispatch synchronous.
-          const blocked = dispatchBlockReason(selected.source.id);
+          const blocked = dispatchBlockReason(selected.source);
           if (blocked) { skip(selected.source.id, blocked); continue; }
           release = this.claimTrial(selected.source.id);
           releaseDegraded = this.claimDegradedTrial(selected.source.id, workload);
@@ -865,14 +854,20 @@ export class StickyRouter {
           const primary = selected.source;
           const primaryFitRank = selected.effectiveFitRank;
           const safeToRace = (source: Source) => source.inferenceOnly || adapters.some(a => a.id === source.id && a.kind === 'model');
+          const backupFitRank = (source: Source) => this.effectiveFitRank(source.id, this.adapter(source.id)?.fit, workload);
           const backupEligible = (source: Source) => safeToRace(source) && !this.options.unrouted?.has(source.id)
-            && !dispatchBlockReason(source.id) && !this.awaitingProbe(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
+            && !dispatchBlockReason(source) && !this.awaitingProbe(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
             && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
             && !exceedsSizeLimit(source, requestFor(source.id))
-            && adapters.some(a => a.id === source.id && this.effectiveFitRank(source.id, a.fit, workload) <= primaryFitRank && (!toolsRequired || a.fit !== 'poor'))
-            && (!toolsRequired || toolCapable(source) && !bridgedTools(source));
+            && backupFitRank(source) <= primaryFitRank;
           const backup = () => {
-            const source = this.sources.find(source => !attempted.has(source.id) && !this.busy(source.id) && backupEligible(source));
+            const ready = (source: Source) => !attempted.has(source.id) && !this.busy(source.id) && backupEligible(source);
+            let source = this.sources.find(ready);
+            if (toolsRequired && source && bridgedTools(source)) {
+              const fit = backupFitRank(source);
+              source = this.sources.find(peer => !bridgedTools(peer) && backupFitRank(peer) === fit
+                && observation.routeHealth(peer.id, workload).state === 'healthy' && ready(peer)) ?? source;
+            }
             if (source) { attempted.add(source.id); hedged = true; }
             return source;
           };
