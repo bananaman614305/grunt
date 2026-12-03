@@ -461,7 +461,8 @@ node scripts/fleet-report.mjs YYYY-MM-DD fleet.json items.json --handoff recover
 Direct fetch reads `POSTHOG_READ_KEY`. For unattended runs, use
 `node scripts/fleet-report.mjs --queries YYYY-MM-DD`. POST each named payload
 (`heartbeats` and `routes`) to `https://us.posthog.com/api/projects/440416/query/`
-using Trusty Squire `use_credential` with a vaulted Bearer key restricted to
+using Trusty Squire `use_credential` with the literal header
+`Authorization: Bearer ${SECRET}` and `Content-Type: application/json`. Restrict the vaulted key to
 that project, `query:read` and host `us.posthog.com`. Save the two JSON
 responses under their respective names in one fleet.json. Render accepts this
 object or the normalized fetch output. Use a dash for missing fleet or backlog

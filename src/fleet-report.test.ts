@@ -53,7 +53,8 @@ it('deduplicates counters before summing by route and counts each heartbeat inst
 
 it.each([true, false])('labels Eastern and UTC windows independently and explains missing coverage (HTML %s)', html => {
   const recovery = buildRecoveryAudit([], { since: Date.parse(day + 'T04:00:00Z'), until: Date.parse('2026-11-02T05:00:00Z') });
-  const render = (fleet: boolean, local: boolean) => renderAudit(day, fleet ? empty : undefined, {}, local ? recovery : undefined, html);
+  const render = (fleet: boolean, local: boolean) => renderAudit(day, fleet ? empty : undefined, { 'repair-fleet': 'task-id' }, local ? recovery : undefined, html);
+  expect(render(false, true)).toContain('repair-fleet (task-id)');
   expect(render(false, true)).toContain('local diagnostics only (America/New_York)');
   expect(render(false, true)).not.toContain('PostHog UTC window');
   expect(render(true, false)).not.toContain('America/New_York');
@@ -76,4 +77,18 @@ it('escapes report data in HTML', () => {
   expect(html).toContain('&lt;script&gt;');
   expect(html).toContain('&lt;img&gt;');
   expect(html).not.toContain('<script>');
+});
+
+it('preserves request and attempt timing evidence in local-only HTML', () => {
+  const recovery = buildRecoveryAudit([], { since: Date.parse(day + 'T04:00:00Z'), until: Date.parse('2026-11-02T05:00:00Z') });
+  recovery.slowest.push({
+    requestId: '<request>', runtimeVersion: 'fixture', elapsedMs: 7200, failedMs: 4000, recovered: true,
+    firstUsableMs: 7100, acceptedMs: 7000, attempts: [{ source: 'test', startedMs: 100, endedMs: 4100,
+      durationMs: 4000, outcome: 'failed', failure: null, failureObservedMs: 3000, replaySafeMs: 3500,
+      replayBlockedMs: null, firstEligibleMs: 0 }]
+  });
+  const html = renderAudit(day, undefined, {}, recovery, true);
+  for (const evidence of ['&lt;request&gt;', 'First usable output 7.10 s', 'accepted at 7.00 s',
+    'eligible at 0.00 s', 'dispatched at 0.10 s', 'finished at 4.10 s',
+    'Failure observed by 3.00 s', 'Known safe to replay at 3.50 s']) expect(html).toContain(evidence);
 });

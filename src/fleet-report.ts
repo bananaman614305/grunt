@@ -92,6 +92,20 @@ const windowFormatter = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Ne
 const recoveryHeadline = (a: RecoveryAudit) => `${seconds(a.failedMs)} in failed attempts before successful answers`;
 const recoveryCoverage = (a: RecoveryAudit) => `${a.recovered} recovered of ${a.passed} observed successful provider requests. Classified traces (${a.classified}), still open at day end (${a.unfinished}), cancelled (${a.cancelled}), marked incomplete (${a.truncated}). Local diagnostics from one installation, ${windowFormatter.format(a.since)} to ${windowFormatter.format(a.until)}. ${a.countsMatch ? 'Request and attempt finish counts match local metrics.' : 'Event coverage is partial or unverified.'}`;
 const traceSummary = (row: RecoveryAudit['slowest'][number]) => `${seconds(row.failedMs)} before recovery in ${seconds(row.elapsedMs)} elapsed. ${row.attempts.map(a => `${a.source} ${a.outcome}${a.failure ? ' (' + a.failure + ')' : ''} ${seconds(a.durationMs)}`).join(' → ')}.`;
+function failureTiming(attempt: RecoveryAudit['slowest'][number]['attempts'][number]) {
+  if (attempt.outcome !== 'failed') return '';
+  const replay = attempt.replayBlockedMs !== null ? 'Replay blocked at ' + seconds(attempt.replayBlockedMs)
+    : attempt.replaySafeMs !== null ? 'Known safe to replay at ' + seconds(attempt.replaySafeMs) : 'Replay safety unknown';
+  return ` Failure observed by ${seconds(attempt.failureObservedMs)}. ${replay}.`;
+}
+function traceDetails(row: RecoveryAudit['slowest'][number]) {
+  return [
+    traceSummary(row),
+    `Request ${row.requestId} · ${row.runtimeVersion ?? 'unknown runtime'}`,
+    `First usable output ${seconds(row.firstUsableMs)}. Successful attempt accepted at ${seconds(row.acceptedMs)} from request start.`,
+    ...row.attempts.map(a => `${a.source} observed eligible at ${seconds(a.firstEligibleMs)}, dispatched at ${seconds(a.startedMs)}, finished at ${seconds(a.endedMs)}.${failureTiming(a)}`)
+  ];
+}
 function beatSummary(beat: RecoveryAudit['beatapi']) {
   const { comparison } = beat;
   const rates = comparison
@@ -112,7 +126,7 @@ export function renderAudit(day: string, fleet: FleetAudit | undefined, items: u
         recovery.since % 1000 || recovery.until % 1000) throw new Error('Unexpected local recovery window');
     lines.push(fleet ? 'Local diagnostics (America/New_York)' : 'local diagnostics only (America/New_York)',
       recoveryHeadline(recovery), recoveryCoverage(recovery), 'Local runtimes: ' + recovery.versions.join(', '),
-      ...recovery.slowest.map(traceSummary), beatSummary(recovery.beatapi));
+      ...(html ? recovery.slowest.flatMap(traceDetails) : recovery.slowest.map(traceSummary)), beatSummary(recovery.beatapi));
   }
   if (fleet) {
     lines.push(`PostHog UTC window: ${window.start} to ${window.end} (exclusive)`,
@@ -123,8 +137,7 @@ export function renderAudit(day: string, fleet: FleetAudit | undefined, items: u
   } else lines.push('Fleet aggregates unavailable.');
   lines.push(coverage);
   for (const [handle, id] of Object.entries(object(items))) {
-    label(id);
-    lines.push('Backlog: ' + label(handle));
+    lines.push(`Backlog: ${label(handle)} (${label(id)})`);
   }
   return html ? '<!doctype html><html lang="en"><meta charset="utf-8"><title>Daily Grunt audit</title><h1>Daily Grunt audit</h1>' +
     lines.map(line => '<p>' + escape(line) + '</p>').join('\n') + '</html>' : lines.join('\n');
