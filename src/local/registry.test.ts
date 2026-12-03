@@ -58,9 +58,25 @@ it('picks up a newer canonical publication on the next sync after a stale respon
   expect(sync.current).toEqual(publishedRegistry(fresh));
 });
 
+it('upgrades the previous default URL cache at the same publication time', async () => {
+  const path = await directory();
+  const previous = JSON.parse(await readFile(new URL('../../registry/adapters.json', import.meta.url), 'utf8'));
+  const published = new Date(Date.parse(bundledRegistry.published) + 1000).toISOString();
+  const oldFeed = publishedRegistry({ ...previous, published });
+  expect(oldFeed.adapters.find(a => a.id === 'copilot')?.declarativeApp).not.toHaveProperty('mcpToolProxy');
+  await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: oldFeed, etag: '"old"', feed: 'canonical' }));
+  const latest = { ...bundledRegistry, published };
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json(latest));
+  const sync = new RegistrySync({ directory: path, fetcher });
+  await sync.load();
+  await sync.sync();
+  expect(fetcher).toHaveBeenCalledWith(REGISTRY_URL, expect.objectContaining({ headers: {} }));
+  expect(sync.current.adapters.find(a => a.id === 'copilot')?.declarativeApp?.mcpToolProxy).toBe('copilot-http');
+});
+
 it('retains the last good newer pool, private cache and ETag after a stale response', async () => {
   const path = await directory(), cache = join(path, 'registry.json'), fresh = published(2000), changed = vi.fn();
-  const saved = JSON.stringify({ registry: fresh, etag: '"last-good"', feed: 'canonical' });
+  const saved = JSON.stringify({ registry: fresh, etag: '"last-good"', feed: 5 });
   await writeFile(cache, saved, { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(published(1000), { headers: { ETag: '"older"' } }));
   const sync = new RegistrySync({ directory: path, fetcher, changed });
@@ -114,7 +130,7 @@ it('accepts a later revocation and persists it through an offline restart', asyn
 });
 
 it('syncs the canonical registry with ETags', async () => {
-  expect(REGISTRY_URL).toBe('https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json');
+  expect(REGISTRY_URL).toBe('https://grunt.run/v5/registry.json');
   const path = await directory(), fresh = published(1000);
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json(fresh, { headers: { ETag: '"github-raw"' } }))
@@ -140,7 +156,7 @@ it('upgrades a pre-v2 cached v1 feed cleanly to the canonical registry containin
   expect(sameTimeSync.enabled.some(adapter => adapter.id === 'omi')).toBe(false);
   await sameTimeSync.sync();
   expect(sameTimeSync.enabled.some(adapter => adapter.id === 'omi')).toBe(true);
-  expect(JSON.parse(await readFile(join(sameTimeDir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"canonical-same"', feed: 'canonical' });
+  expect(JSON.parse(await readFile(join(sameTimeDir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"canonical-same"', feed: 5 });
 
   // 2. A newer publication cached by <= 0.10.23 from /registry.json upgrades at the same timestamp.
   const canonical = {
@@ -163,7 +179,7 @@ it('upgrades a pre-v2 cached v1 feed cleanly to the canonical registry containin
   await upgraded.sync();
   expect(fetcher.mock.calls[0]![0]).toBe(REGISTRY_URL);
   expect(upgraded.enabled.some(adapter => adapter.id === 'omi')).toBe(true);
-  expect(JSON.parse(await readFile(join(upgradeDir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"canonical-future"', feed: 'canonical' });
+  expect(JSON.parse(await readFile(join(upgradeDir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"canonical-future"', feed: 5 });
 
   // After upgrading to the canonical registry, a conflicting same-timestamp payload (like v1) is rejected again.
   await upgraded.sync();
@@ -205,7 +221,7 @@ it('upgrades 0.10.24-0.10.25 v2 and 0.10.26–0.10.27 v3 and 0.10.28 v4 caches a
     served = [canonical, '"canonical-future"'];
     await sync.sync();
     expect(sync.current).toEqual(canonical);
-    expect(JSON.parse(await readFile(join(dir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"canonical-future"', feed: 'canonical' });
+    expect(JSON.parse(await readFile(join(dir, 'registry.json'), 'utf8'))).toMatchObject({ etag: '"canonical-future"', feed: 5 });
     served = [legacy, `"v${feedNum}-conflict"`];
     await sync.sync();
     expect(sync.current).toEqual(canonical);

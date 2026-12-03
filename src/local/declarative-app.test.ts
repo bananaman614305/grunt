@@ -824,3 +824,79 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     expect(await cleanAppSandbox(adapter.id, configDir, { adapter, backend })).toBe(true);
   });
 });
+
+it('drives parallel native tool turns through a live sandbox process and reaps abandoned work', async ctx => {
+  const backend = await detectSandboxBackend();
+  if (backend?.kind !== 'bwrap') return ctx.skip();
+  const directory = await makeTemp('grunt-native-mcp-');
+  const archive = await packCliTarGz('fixture', `#!/usr/bin/env node
+const fs = require('node:fs');
+const [prompt, config] = process.argv.slice(2);
+if (prompt === 'text') { console.log('final'); process.exit(0); }
+if (prompt === 'crash') { console.error('quota exhausted'); process.exit(1); }
+if (prompt !== 'read twice') throw Error('unexpected prompt wrapping');
+const { url, headers } = JSON.parse(fs.readFileSync(config.split('=@')[1])).mcpServers.grunt;
+async function rpc(method, params) {
+  const res = await fetch(url, {method: 'POST', headers: {...headers, Accept:'application/json, text/event-stream', 'Content-Type':'application/json'},
+    body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
+  return (await res.json()).result;
+}
+(async () => {
+  await rpc('initialize',{protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'fixture',version:'1'}});
+  const {tools} = await rpc('tools/list',{});
+  const menu = process.argv.slice(process.argv.indexOf('--available-tools') + 1);
+  if (JSON.stringify(menu) !== JSON.stringify(tools.map(t => 'grunt-' + t.name))) throw Error('Wrong CLI tool menu');
+  // A descendant owns the socket so an orphan stays reachable after its parent dies.
+  const child = require('node:child_process').spawn(process.execPath, ['-e',
+    "const server=require('node:http').createServer((req,res)=>res.end('alive'));server.listen(0,'127.0.0.1',()=>process.send(server.address().port))"
+  ], {stdio:['ignore','ignore','ignore','ipc']});
+  const [port] = await require('node:events').once(child, 'message');
+  const replies = await Promise.all(['a','b'].map(path => rpc('tools/call',{name:tools[0].name,arguments:{path,port}})));
+  if (replies.some(x => x.content[0].text === 'hold')) await new Promise(() => {});
+  child.kill();
+  console.log(replies.map(x => x.content[0].text).join(','));
+})().catch(() => process.exit(1));
+`);
+  const adapter: DeclarativeAppAdapter = {
+    ...bundledRegistry.adapters.find(a => a.id === 'copilot')! as DeclarativeAppAdapter, id: 'fixture-cli',
+    declarativeApp: {
+      execution: 'inference', mcpToolProxy: 'copilot-http',
+      installer: { type: 'archive', bin: 'fixture', urls: { 'linux-x64': 'https://example.org/fixture.tar.gz', 'linux-arm64': 'https://example.org/fixture.tar.gz' } },
+      auth: { type: 'none' }, transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+      disclosure: 'Fixture', policyUrl: 'https://example.org/privacy', policyVersion: '2026-11-27', timeoutMs: 3000
+    }
+  };
+  await recordDataSharingConsent(directory, [adapter.id], [declarativeAppDataSharingPolicy(adapter)]);
+  await setupDeclarativeApp(adapter, { directory, backend, squire: {}, notify() {}, background: false, fetcher: async () => new Response(archive) });
+  const source = new DeclarativeApp(adapter.id, { directory, backend, adapter: () => adapter });
+  const request = { model: 'local', cwd: '/', stream: false, sessionId: 'fixture',
+    messages: [{ role: 'user', content: 'read twice' }],
+    tools: [{ type: 'function', function: { name: 'read.file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
+  const signal = AbortSignal.timeout(20000);
+  try {
+    expect(source.jsonToolBridge).toBe(false);
+    const { calls } = await source.complete(request, signal);
+    expect(calls?.map(c => c.function.name)).toEqual(['read.file', 'read.file']);
+    const result = await source.complete({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: calls },
+      ...calls!.map(c => ({ role: 'tool', content: JSON.parse(c.function.arguments).path, tool_call_id: c.id })).reverse()] }, signal);
+    expect(result.text).toBe('a,b');
+    expect((await source.complete({ ...request, messages: [{ role: 'user', content: 'text' }] }, signal)).text).toBe('final');
+    await expect(source.complete({ ...request, messages: [{ role: 'user', content: 'crash' }] }, signal)).rejects.toThrow(/quota/);
+    await source.complete(request, signal);
+    await expect(source.complete({ ...request, messages: [{ role: 'tool', content: '', tool_call_id: 'wrong' }] }, signal)).rejects.toThrow(/match/);
+    for (const situation of ['abort', 'idle', 'clean']) {
+      const paused = await source.complete(request, signal);
+      const { port } = JSON.parse(paused.calls![0]!.function.arguments);
+      const probe = () => fetch('http://127.0.0.1:' + port, { signal: AbortSignal.timeout(500) }).then(r => r.text());
+      expect(await probe()).toBe('alive');
+      if (situation === 'abort') {
+        const interrupted = source.complete({ ...request, messages: [...request.messages,
+          { role: 'assistant', content: '', tool_calls: paused.calls },
+          ...paused.calls!.map(c => ({ role: 'tool', tool_call_id: c.id, content: 'hold' }))] }, AbortSignal.timeout(300));
+        await expect(interrupted).rejects.toThrow();
+      }
+      if (situation === 'clean') await cleanAppSandbox(adapter.id, directory);
+      await vi.waitFor(async () => { await expect(probe()).rejects.toThrow(); }, { timeout: 6000 });
+    }
+  } finally { await source.close(); }
+}, 25000);
