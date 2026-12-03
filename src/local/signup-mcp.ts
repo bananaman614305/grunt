@@ -16,10 +16,12 @@ import type {
   SignupCeremonyOpenInfo,
   SignupConnectRuntime,
   SignupDriveOptions,
+  SignupManualSummary,
   SignupObservationSummary,
   SignupResult,
   SignupRunRuntime,
   SignupSession,
+  SignupTypeInput,
   createSignupSession as createSignupSessionFn,
   ensureSignupSession as ensureSignupSessionFn,
   runSignup as runSignupFn
@@ -58,10 +60,12 @@ export type {
   SignupCeremonyOpenInfo,
   SignupConnectRuntime,
   SignupDriveOptions,
+  SignupManualSummary,
   SignupObservationSummary,
   SignupResult,
   SignupRunRuntime,
-  SignupSession
+  SignupSession,
+  SignupTypeInput
 };
 
 export const GRUNT_SIGNUP_SESSION_FILE = 'signup-session.json';
@@ -193,7 +197,10 @@ export interface ManagedEmbeddedSignupSession {
     timeoutMs?: number;
     signal?: AbortSignal;
   }): Promise<EmbeddedDriveOutcome>;
-  click(ref: string): Promise<SignupObservationSummary>;
+  click(ref: string, options?: Parameters<EmbeddedSignupSession['click']>[1]): Promise<SignupManualSummary>;
+  extract(options?: Parameters<EmbeddedSignupSession['extract']>[0]): Promise<SignupManualSummary>;
+  type(ref: string, input: SignupTypeInput): Promise<SignupManualSummary>;
+  navigate(url: string): Promise<SignupManualSummary>;
   observe(format?: 'compact' | 'full'): Promise<SignupObservationSummary>;
   close(): Promise<void>;
 }
@@ -971,8 +978,22 @@ export async function openEmbeddedSignupSession(
       }
       return formatEmbeddedDriveResult(sdk, result, capturedSecrets);
     },
-    async click(ref) {
-      const summary = await signupSession.click(ref);
+    async click(ref, clickOptions) {
+      const summary = clickOptions?.capture
+        ? await signupSession.click(ref, { capture: clickOptions.capture })
+        : await signupSession.click(ref);
+      return sdk.redactUnknownSecrets(summary, capturedSecrets);
+    },
+    async extract(extractOptions) {
+      const summary = await signupSession.extract(extractOptions);
+      return sdk.redactUnknownSecrets(summary, capturedSecrets);
+    },
+    async type(ref, input) {
+      const summary = await signupSession.type(ref, input);
+      return sdk.redactUnknownSecrets(summary, capturedSecrets);
+    },
+    async navigate(url) {
+      const summary = await signupSession.navigate(url);
       return sdk.redactUnknownSecrets(summary, capturedSecrets);
     },
     async observe(format) {
@@ -1104,7 +1125,7 @@ export const signupAgentTools = new Set(['operate_drive', 'operate_observe', 'op
 
 const browserArguments: Record<string, readonly string[]> = {
   operate_observe: ['query', 'cursor', 'role'],
-  operate_click: ['ref'],
+  operate_click: ['ref', 'capture'],
   operate_type: ['ref', 'text'],
   operate_select: ['ref', 'values'],
   operate_wait: ['milliseconds'],
