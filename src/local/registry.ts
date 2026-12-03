@@ -8,7 +8,8 @@ import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
-// The canonical registry carries capabilities that the older Pages projections omit.
+// Only transport-aware clients fetch this projection. Released clients keep
+// using the strict raw registry or one of the earlier Pages projections.
 export const REGISTRY_URL = 'https://grunt.run/v5/registry.json';
 // Synchronous read of the private cached registry when newer than the bundle,
 // so synced adapters are recognized before they ship in a release bundle.
@@ -94,7 +95,7 @@ export class RegistrySync {
         const registry = this.options.url ? source : publishedRegistry(source);
         if (!this.accepts(registry, true)) throw new Error('Registry unavailable');
         const etag = response.headers.get('ETag') ?? undefined;
-        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: 5 }));
+        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: this.options.url ? 'canonical' : 5 }));
         this.current = registry; this.etag = etag; this.legacyFeed = undefined;
         this.options.changed?.(registry);
       } else if (response.status !== 304) {

@@ -72,7 +72,7 @@
       "id": "mistral-vibe",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -85,7 +85,7 @@
       "id": "livekit",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -99,7 +99,7 @@
       "id": "pollinations",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -112,7 +112,7 @@
       "id": "beatapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -126,7 +126,7 @@
       "id": "perch",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -139,7 +139,7 @@
       "id": "kenari",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -153,7 +153,7 @@
       "id": "numes",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -165,7 +165,7 @@
       "id": "openference",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -179,7 +179,7 @@
       "id": "darus",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -193,7 +193,7 @@
       "id": "aperture-ai",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -207,7 +207,7 @@
       "id": "reflection-beam",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -219,7 +219,7 @@
       "id": "millionseek",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -233,7 +233,7 @@
       "id": "freepi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -247,7 +247,7 @@
       "id": "exaone",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -273,7 +273,7 @@
       "id": "inferall",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -299,7 +299,7 @@
       "id": "anyapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -325,7 +325,7 @@
       "id": "orcarouter",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],
@@ -348,44 +348,10 @@
       }
     },
     {
-      "id": "opper",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.010526315789473684,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:openai",
-      "signup": "https://platform.opper.ai/auth/new-user",
-      "model": "baidu:cn/ernie-5.5-flash-preview",
-      "fit": "poor",
-      "expires": "2027-02-28",
-      "hints": "Verified signup, no card. Open https://platform.opper.ai/auth/new-user (Auth0 page; Google and GitHub buttons exist, use the email field). Enter the email, click Continue; a 6-digit code arrives by email under Verify Your Identity; enter it and click Continue. Then set a password (Create a password to sign up) and click Continue; you land on the dashboard with a What's your organization called dialog, click Close for now. Open Settings > API Keys > Inference keys, click Create API key > Inference key, type the supplied key_name in the Name field (leave Project default, Type Personal, Expiration Never), click Create key. The key is shown once; click Copy key so it is stored, then I've saved it, and finish. No card, phone or captcha is asked for any of this. Verified with a new account at a $0 balance and no card: the launch-week free route and one other free route answer HTTP 200 on /chat/completions, while several other zero-priced routes return HTTP 402 plan_required asking you to add a card (pay-as-you-go), so do not assume every zero-priced route works. Free models are limited to 10 requests/min each and 50/day in total. Never open Billing & Credits, Activate, Add credits or Top up.",
-      "declarative": {
-        "baseUrl": "https://api.opper.ai",
-        "apiPath": "/v3/compat/chat/completions",
-        "modelsEndpoint": "/v3/compat/models",
-        "zeroPriceCheck": "models_catalog",
-        "stream": true,
-        "catalog": {
-          "equals": {
-            "opper.kind": "model"
-          }
-        },
-        "vaultHosts": [
-          "*.opper.ai"
-        ],
-        "disclosure": "Prompts and tool context are sent through Opper's API gateway to the upstream provider of a route that Opper lists at $0 on its free allowance (10 requests/min per model, 50/day total, no card). Opper publishes upstream data-retention flags per route in its catalog, but upstream retention and training guarantees are not independently verified.",
-        "policyVersion": "2026-12-02",
-        "policyUrl": "https://opper.ai/privacy-policy",
-        "name": "Opper"
-      }
-    },
-    {
       "id": "zai",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473684,
+      "weight": 0.011111111111111112,
       "modalities": [
         "text"
       ],

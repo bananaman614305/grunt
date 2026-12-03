@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bundledRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry } from '../registry.js';
+import { bundledRegistry, isDeclarativeAppAdapter, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { REGISTRY_URL, RegistrySync } from './registry.js';
 
@@ -140,6 +140,26 @@ it('syncs the canonical registry with ETags', async () => {
   expect(sync.current).toEqual(fresh);
   expect(fetcher.mock.calls[0]).toEqual([REGISTRY_URL, expect.objectContaining({ redirect: 'error' })]);
   expect(fetcher.mock.calls[1]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: { 'If-None-Match': '"github-raw"' }, redirect: 'error' })]);
+});
+
+it('upgrades the raw-feed cache to v5 without sending its ETag to the new endpoint', async () => {
+  const path = await directory(), raw = published(1000);
+  const template = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
+  if (!isDeclarativeAppAdapter(template)) throw new Error('Missing app template');
+  const extended = publishedV5Registry(raw, { published: raw.published, adapters: [{
+    ...template, id: 'v5-fixture',
+    declarativeApp: { ...template.declarativeApp, transport: { type: 'local-http', args: ['{{port}}'], apiPath: '/chat' } }
+  }] });
+  await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: raw, feed: 'canonical', etag: '"raw"' }), { mode: 0o600 });
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json(extended, { headers: { ETag: '"v5"' } }));
+  const sync = new RegistrySync({ directory: path, fetcher });
+  await sync.load();
+  expect(sync.current).toEqual(raw);
+  await sync.sync();
+  expect(fetcher.mock.calls[0]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
+  expect(sync.current).toEqual(extended);
+  expect(sync.enabled.some(adapter => adapter.id === 'v5-fixture')).toBe(true);
+  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 5, etag: '"v5"' });
 });
 
 it('upgrades a pre-v2 cached v1 feed cleanly to the canonical registry containing Omi and Copilot at both same and newer timestamps', async () => {

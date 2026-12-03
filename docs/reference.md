@@ -1384,15 +1384,65 @@ models, signup URLs and hints, required `expires` cutoffs, zero-price
 verification settings, and versioned data-sharing disclosures, so running
 daemons hot-add and route new ephemeral free API promos on the next sync
 without a code release (see [router](router.md#3-slow-loop-hot-add-and-scout-mapping)).
+The static compatibility projections omit API adapters that require the newer
+catalog or vault-host fields, including Opper.
 `validateRegistry` checks the entire document. Stable weights total (0.8) and
-experimental weights total (0.2) when both tiers are present. Unknown adapter
+experimental weights total (0.2) when both tiers are present. Clients with
+transport-aware validation skip entries with future `declarative:app`
+transport types and redistribute their tier weights. Unknown adapter
 identifiers are ignored locally and cannot install new code.
 `registry/adapters.json` is the list bundled with each release, and daemons send
 [usage telemetry](router.md#4-usage-telemetry) directly to US PostHog.
 
+### Sandboxed CLI transports
+
+Grunt supports APIs and qualifying CLI and terminal UI apps. Browser web chat
+scraping and desktop IDE scraping are outside Grunt's adapter boundary.
+
+`declarative:app` entries declare how to install, authenticate, and run an app
+in its own sandbox. They carry versioned data-sharing disclosures and use an
+isolated app home. The runtime supports `oneshot-exec`, `acp`, `local-http`,
+and `pty-tui`. Add the last two to `registry/v5-apps.json` and advance its
+`published` timestamp when changing those entries. The site merges that file
+with the base registry to produce `/v5/registry.json`. Released clients continue
+to use the raw base registry or the v1 through v4 projections.
+
+- **`local-http`** runs a CLI that exposes OpenAI-compatible chat completions.
+  Configure `args` to bind the server to `127.0.0.1` or `::1`. Grunt can
+  substitute a free IPv4 loopback port via `{{port}}`. Use `urlPattern` or
+  `portPattern` to capture the origin or port from a complete stdout line when
+  the server reports its address. A port capture implies `127.0.0.1`; an IPv6
+  origin must use `http://[::1]:<port>`. Grunt checks that the sandboxed app
+  owns the listener. Linux places the app in a private network namespace and
+  bridges requests over Unix sockets. Linux apps that contact a remote service
+  must honor the standard HTTP(S) proxy environment variables. Grunt supplies
+  a proxy for public HTTP and HTTPS endpoints. macOS uses Seatbelt rules for
+  loopback binding and inbound traffic. Set `apiPath` for chat completions and optionally
+  `healthPath` for readiness. Inference entries can pass native function tools
+  through JSON or SSE. The server starts within `startupTimeoutMs` and stays
+  warm between turns up to `idleTimeoutMs`. Request timeouts, process exits,
+  daemon shutdown, and `usegrunt apps clean` tear down the server.
+- **`pty-tui`** runs a terminal app in a private tmux pane for each turn. It
+  requires `tmux` on the host and a CLI that enables bracketed paste. The
+  optional `readyPattern` and `promptPattern` can check the visible screen
+  before submission. Grunt pastes the text and presses Enter, then waits
+  `settleMs` for output to settle. `persisted-json` reads a changed JSON file
+  at `output.path` relative to the sandbox home and extracts a string with
+  `output.textPath`. Use numeric segments or `last` to select array entries.
+  `screen-idle` requires `output.textPattern` to identify the reply in the
+  changed screen text. Match the app's reply format so a quota or sign-in
+  dialog cannot match it. Keywords inside a matched reply are reply text.
+  By default, screen extraction requires `promptPattern` to identify the idle
+  prompt on a line before submission. Grunt waits for that same line to be
+  printed again, ignoring trailing whitespace, or for the CLI to exit
+  successfully. For apps that finish by exiting, set `output.completion` to
+  `exit` and omit `promptPattern` if there is no prompt to match. Both output
+  modes bound output size and wait time. Either transport can declare
+  `errors.quota`, `errors.loggedOut`, and `errors.refused` for CLI diagnostics.
+
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
-If-None-Match. It reads the canonical registry from
+If-None-Match. Transport-aware daemons fetch
 `https://grunt.run/v5/registry.json`.
 An explicit `GRUNT_REGISTRY_URL` overrides this URL. It writes the
 valid registry and ETag atomically in a private `registry.json` in its existing

@@ -2,7 +2,7 @@ name: site
 on:
   push:
     branches: [main]
-    paths: ["site/**", "registry/adapters.json", "registry/mcp-tool-proxies.json", "src/registry.ts", ".github/workflows/site.yml"]
+    paths: ["site/**", "registry/adapters.json", "registry/mcp-tool-proxies.json", "registry/v5-apps.json", "src/registry.ts", ".github/workflows/site.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -61,6 +61,7 @@ jobs:
           test -f dist/site/v2/registry.json
           test -f dist/site/v3/registry.json
           test -f dist/site/v4/registry.json
+          test -f dist/site/v5/registry.json
           cmp -s dist/site/registry.json dist/site/v1/registry
       - name: Deploy to Cloudflare Pages
         if: github.ref == 'refs/heads/main'
