@@ -13,6 +13,7 @@ const publicModels = {
   inferbase: 'https://api.inferbase.ai/v1/models', tokenrouter: 'https://api.tokenrouter.com/v1/models',
   kyrune: 'https://kyrune.com/api/v1/models', axforge: 'https://api.axforge.ai/v1/models',
   zro: 'https://zro.moonmath.ai/v1/models', tokenharbor: 'https://tokenharbor.ai/v1/models',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/models',
   zai: 'https://api.z.ai/api/paas/v4/models'
 };
 export function endpoint(registry, adapter) {
@@ -39,6 +40,8 @@ async function probe(url) {
     const response = await publicFetch(url, { redirect: 'error', signal, headers: { Accept: 'application/json' } });
     if (!response.ok) {
       await response.body?.cancel();
+      // Google's documented model list requires a bearer key. Its anonymous response can be 404.
+      if (url === publicModels.gemini && response.status === 404) return { status: 'auth-gated', http: response.status };
       return { status: response.status >= 500 ? 'failed' : [401, 403].includes(response.status) ? 'auth-gated' : response.status === 404 ? 'unsupported catalog' : 'unavailable', http: response.status };
     }
     let body;

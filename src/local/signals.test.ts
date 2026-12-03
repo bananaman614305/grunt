@@ -85,6 +85,7 @@ it('resolves live, poor and candidate catalogs from API metadata and leaves unsu
   const rows = [...bundledRegistry.adapters, ...(bundledRegistry.candidates ?? [])];
   for (const [id, url] of Object.entries({
     kilo: 'https://ai-gateway.kilo.ai/api/v1/models', orcarouter: 'https://api.orcarouter.ai/v1/models',
+    gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/models',
     kyrune: 'https://kyrune.com/api/v1/models', axforge: 'https://api.axforge.ai/v1/models', copilot: undefined
   })) {
     const adapter = rows.find(row => row.id === id);
