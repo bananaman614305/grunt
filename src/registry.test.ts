@@ -674,6 +674,22 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
   expect(written.adapters.map(adapter => adapter.id)).toContain('tokenharbor');
 });
 
+it('publishes the versioned feed after Copilot is explicitly retired', async () => {
+  const registry = structuredClone(bundledRegistry);
+  registry.adapters.find(a => a.id === 'copilot')!.status = 'inactive';
+  const retired = publishedRegistry(registry);
+  const path = await directory();
+  await writeFile(join(path, 'in.json'), JSON.stringify(retired));
+  const { execFileSync } = await import('node:child_process');
+  const publish = () => execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', join(path, 'in.json'), '--publish-v5', join(path, 'out.json')], { stdio: 'pipe' });
+  publish();
+  const written = validateRegistry(JSON.parse(await readFile(join(path, 'out.json'), 'utf8')));
+  expect(written.retired).toContain('copilot');
+  expect(written.adapters.some(a => a.id === 'copilot')).toBe(false);
+  await writeFile(join(path, 'in.json'), JSON.stringify({ ...retired, retired: retired.retired!.filter(id => id !== 'copilot') }));
+  expect(publish).toThrow(/Invalid MCP proxy for copilot/);
+});
+
 it('keeps native MCP opt-in on inference oneshot adapters and strips it from legacy feeds', () => {
   const app = { ...validDeclarativeApp.declarativeApp!, mcpToolProxy: 'copilot-http' as const };
   const adapter = { ...validDeclarativeApp, declarativeApp: app };

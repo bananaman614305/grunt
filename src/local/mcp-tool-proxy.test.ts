@@ -42,7 +42,7 @@ describe('blocking MCP calls', () => {
   it('discovers omitted, empty, and implicit object schemas through the MCP SDK', async () => {
     const tools = [{ name: 'none' }, { name: 'empty', parameters: {} },
       { name: 'nullable', parameters: { type: ['object', 'null'] } },
-      { name: 'path', parameters: { properties: { path: { type: 'string' } }, required: ['path'] } }]
+      { name: 'path', parameters: { properties: { path: true, forbidden: false }, required: ['path'] } }]
       .map(fn => ({ type: 'function', function: fn }));
     await proxy.start({ ...request, tools }, signal, 2000, async config => {
       const sdk = new Client({ name: 'discovery-test', version: '1' });
@@ -50,7 +50,11 @@ describe('blocking MCP calls', () => {
       try {
         await sdk.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers } }));
         const menu = await sdk.listTools();
-        expect(menu.tools.map(tool => tool.inputSchema)).toEqual(tools.map(tool => ({ ...tool.function.parameters, type: 'object' })));
+        expect(menu.tools.map(tool => tool.inputSchema)).toEqual([
+          { type: 'object' }, { type: 'object' }, { type: 'object' },
+          { type: 'object', properties: { path: {}, forbidden: { not: {} } }, required: ['path'] }
+        ]);
+        await expect(client(config)('tools/call', { name: 'path', arguments: { path: 1, forbidden: null } })).rejects.toThrow(/Invalid MCP tool call/);
       } finally { await sdk.close(); }
       return { text: 'done' };
     });
@@ -77,6 +81,29 @@ describe('blocking MCP calls', () => {
       { role: 'assistant', content: '', tool_calls: calls },
       { role: 'tool', content: 'wrong', tool_call_id: calls[0]!.id }] }, signal)).toThrow(/match/);
     expect(lifetime.aborted).toBe(true);
+  });
+
+  it.each([false, true])('checks reserialized call history across a router handoff (historical value changed: %s)', async changed => {
+    const routed = { ...request, handoffPrompt: 'router context',
+      messages: [...request.messages, { role: 'user', content: 'router context' }] };
+    const first = await proxy.start(routed, signal, 2000, async config => {
+      const rpc = client(config);
+      for (const step of [1, 2]) await rpc('tools/call', { name: 'read_file', arguments: { path: 'a', step } });
+      return { text: 'done' };
+    });
+    const messages = [...request.messages];
+    function append(calls: NonNullable<typeof first.calls>, step: number) {
+      const call = calls[0]!;
+      call.function.arguments = `{ "step": ${step}, "path": "a" }`;
+      messages.push({ role: 'assistant', content: '', tool_calls: calls }, { role: 'tool', content: 'ok', tool_call_id: call.id });
+    }
+    append(first.calls!, 1);
+    const second = await proxy.resume({ ...request, messages }, signal);
+    first.calls![0]!.function.arguments = JSON.stringify({ path: changed ? 'other' : 'a', step: 1 });
+    append(second!.calls!, 2);
+    const resume = () => proxy.resume({ ...routed, messages: [...messages, routed.messages.at(-1)!] }, signal);
+    if (changed) expect(resume).toThrow(/match/);
+    else expect((await resume())?.text).toBe('done');
   });
 
   it('requires the session bearer and refuses an invalid call before emitting it', async () => {

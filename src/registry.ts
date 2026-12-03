@@ -1108,6 +1108,7 @@ function withMcpToolProxies(registry: Registry): Registry {
   const source = structuredClone(registry);
   for (const [id, mode] of Object.entries(proxies)) {
     const adapter = source.adapters.find(entry => entry.id === id);
+    if (!adapter && source.retired?.includes(id) && mode === 'copilot-http') continue;
     if (!isDeclarativeAppAdapter(adapter) || mode !== 'copilot-http') throw new Error(`Invalid MCP proxy for ${id}`);
     adapter.declarativeApp.mcpToolProxy = mode;
   }

@@ -10,7 +10,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { SourceError, messageText, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
-import { compileToolSchemas } from './tool-schema.js';
+import { canonicalJson, compileToolSchemas } from './tool-schema.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -42,8 +42,35 @@ export async function withCopilotMcpConfig<T>(directory: string, visible: string
   } finally { watcher.close(); }
 }
 
+function callerMessages(request: ModelRequest) {
+  const last = request.messages.at(-1);
+  if (request.handoffPrompt !== undefined && last?.role === 'user' && last.content === request.handoffPrompt) {
+    return request.messages.slice(0, -1);
+  }
+  return request.messages;
+}
+
+function comparableCall(call: ToolCall) {
+  const args = call.function?.arguments;
+  let normalized = args;
+  try { normalized = canonicalJson(JSON.parse(args)); } catch { /* Keep malformed historical arguments verbatim. */ }
+  return [call.id, call.type, call.function?.name, normalized];
+}
+
+function mcpInputSchema(schema: Record<string, unknown>) {
+  const input = { ...schema, type: 'object' as const };
+  if (!schema.properties) return input;
+  // The SDK requires each top-level property schema to be an object.
+  const properties = Object.fromEntries(Object.entries(schema.properties).map(([name, property]) => {
+    if (property === true) return [name, {}];
+    if (property === false) return [name, { not: {} }];
+    return [name, property];
+  }));
+  return { ...input, properties };
+}
+
 const historyKey = (messages: ModelRequest['messages']) => createHash('sha256')
-  .update(JSON.stringify(messages.map(m => [m.role, m.content, m.tool_call_id, m.tool_calls]))).digest('hex');
+  .update(canonicalJson(messages.map(m => [m.role, m.content, m.tool_call_id, m.tool_calls?.map(comparableCall)]))).digest('hex');
 const conversationKey = (r: ModelRequest) => JSON.stringify([r.cwd, r.sessionId, r.model]);
 
 class Session {
@@ -65,8 +92,8 @@ class Session {
 
   constructor(request: ModelRequest, private timeout: number) {
     this.key = conversationKey(request);
-    this.scope = JSON.stringify(request.tools);
-    this.history = historyKey(request.messages);
+    this.scope = canonicalJson(request.tools);
+    this.history = historyKey(callerMessages(request));
     const normalized = request.tools.map(tool => {
       const fn = tool.function as { name: string; description?: string; parameters?: Record<string, unknown> };
       const schema = fn?.parameters === undefined ? {} : fn.parameters;
@@ -83,7 +110,7 @@ class Session {
       const name = /^[\w-]{1,58}$/.test(fn.name) && !/^(?:grunt_alias_|grunt-|mcp__grunt__)/.test(fn.name)
         ? fn.name : `grunt_alias_${index}`;
       this.names.set(name, fn.name);
-      return { name, description: fn.description, inputSchema: { ...fn.parameters, type: 'object' as const } };
+      return { name, description: fn.description, inputSchema: mcpInputSchema(fn.parameters) };
     });
     void this.terminal.promise.catch(() => {});
   }
@@ -152,17 +179,17 @@ class Session {
     return Promise.race([this.terminal.promise, this.turn.promise]).finally(() => signal.removeEventListener('abort', abort));
   }
 
-  resume(request: ModelRequest, assistantIndex: number) {
-    const assistant = request.messages[assistantIndex];
-    const results = request.messages.slice(assistantIndex + 1);
+  resume(request: ModelRequest, messages: ModelRequest['messages'], assistantIndex: number) {
+    const assistant = messages[assistantIndex];
+    const results = messages.slice(assistantIndex + 1);
     const ids = new Set(results.map(r => r.tool_call_id));
-    if (this.history !== historyKey(request.messages.slice(0, assistantIndex)) || assistant?.role !== 'assistant' || assistant.content !== ''
-      || !isDeepStrictEqual(this.issued, assistant.tool_calls) || !this.issued.length || ids.size !== results.length || ids.size !== this.issued.length
-      || !this.issued.every(c => ids.has(c.id)) || (request.tools.length && JSON.stringify(request.tools) !== this.scope)) {
+    if (this.history !== historyKey(messages.slice(0, assistantIndex)) || assistant?.role !== 'assistant' || assistant.content !== ''
+      || !isDeepStrictEqual(this.issued.map(comparableCall), assistant.tool_calls?.map(comparableCall)) || !this.issued.length || ids.size !== results.length || ids.size !== this.issued.length
+      || !this.issued.every(c => ids.has(c.id)) || (request.tools.length && canonicalJson(request.tools) !== this.scope)) {
       this.close(mismatch());
       throw mismatch();
     }
-    this.history = historyKey(request.messages);
+    this.history = historyKey(messages);
     this.turn = deferred<Completion>();
     this.issued = [];
     clearTimeout(this.idle);
@@ -190,13 +217,14 @@ export class McpToolProxy {
 
   resume(request: ModelRequest, signal: AbortSignal): Promise<Completion> | undefined {
     const key = conversationKey(request);
-    const last = request.messages.findLastIndex(m => m.role !== 'tool');
-    const results = request.messages.slice(last + 1);
+    const messages = callerMessages(request);
+    const last = messages.findLastIndex(m => m.role !== 'tool');
+    const results = messages.slice(last + 1);
     const candidates = [...this.sessions.keys()].filter(s => s.key === key);
-    const ids = new Set([...results.map(m => m.tool_call_id), ...(request.messages[last]?.tool_calls ?? []).map(c => c.id)]);
+    const ids = new Set([...results.map(m => m.tool_call_id), ...(messages[last]?.tool_calls ?? []).map(c => c.id)]);
     const session = candidates.find(s => s.issued.some(c => ids.has(c.id)));
     if (session) {
-      session.resume(request, last);
+      session.resume(request, messages, last);
       return session.wait(signal);
     }
     if (request.sessionId) {
@@ -206,7 +234,7 @@ export class McpToolProxy {
       // Stateless harnesses can rewind and replace both the assistant and result
       // IDs. Retire only a uniquely identifiable paused history.
       if (!request.sessionId && last >= 0) {
-        const history = historyKey(request.messages.slice(0, last));
+        const history = historyKey(messages.slice(0, last));
         const stale = candidates.filter(s => s.issued.length && s.history === history);
         if (stale.length === 1) stale[0]!.close(mismatch());
       }

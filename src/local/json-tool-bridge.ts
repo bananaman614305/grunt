@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ToolSchemaCompiler } from './tool-schema.js';
+import { canonicalJson, ToolSchemaCompiler } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { SourceError, requestRefusal, stripReasoningHistory } from './source-contract.js';
 import type { Completion, Message, ModelRequest, ToolCall } from './source-contract.js';
@@ -73,11 +73,6 @@ const toolRefusal = () => new SourceError(
   undefined,
   { httpStatus: 200, failureReason: 'response_tools' }
 );
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']';
-  if (object(value)) return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}';
-  return JSON.stringify(value);
-}
 
 export class JsonToolBridge {
   private request: ModelRequest;
@@ -117,7 +112,7 @@ export class JsonToolBridge {
       }
     }
     if (pending.size) throw refuse();
-    this.fingerprint = createHash('sha256').update(canonical({ cwd: this.request.cwd, messages: this.request.messages, tools: this.request.tools })).digest('hex');
+    this.fingerprint = createHash('sha256').update(canonicalJson({ cwd: this.request.cwd, messages: this.request.messages, tools: this.request.tools })).digest('hex');
   }
   prompt(repair = false, nativeTools = 'native tools') {
     return [
@@ -146,13 +141,13 @@ export class JsonToolBridge {
       if (!object(call) || !exact(call, ['name', 'arguments']) || typeof call.name !== 'string' || !object(call.arguments)) throw fail();
       const validate = this.validators.get(call.name);
       if (!validate || !validate(call.arguments)) throw fail();
-      const signature = canonical(call);
+      const signature = canonicalJson(call);
       if (duplicates.has(signature)) throw fail();
       duplicates.add(signature);
       // The 'pi_' prefix is an opaque legacy id format. Harnesses echo ids back verbatim and only compare them,
       // so it stays: a new prefix would change ids for the same request across an upgrade for no benefit.
       const id = 'pi_' + createHash('sha256').update(this.fingerprint + ':' + index + ':' + signature).digest('hex').slice(0, 32);
-      return { id, type: 'function', function: { name: call.name, arguments: canonical(call.arguments) } };
+      return { id, type: 'function', function: { name: call.name, arguments: canonicalJson(call.arguments) } };
     });
     return { text: '', calls };
   }
