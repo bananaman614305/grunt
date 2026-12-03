@@ -13,6 +13,7 @@ import { buildRecoveryAudit } from '../recovery-audit.js';
 import { createLocalApp } from './api.js';
 import { Sources, endingOf, guardToolCalls } from './source.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
+import { bundledRegistry } from '../registry.js';
 let directory: string;
 const sources: Kilo[] = [];
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-kilo-')); await recordDataSharingConsent(directory, ['kilo']); });
@@ -684,4 +685,56 @@ it('accepts trailing empty-string content on a post-finish usage SSE chunk while
   });
   await expect(bad.source.complete({ ...request(), messages: [imageMessage()], imageInput: true }, new AbortController().signal))
     .rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'response_content' } });
+});
+
+it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefers tool_choice models, and fails over', async () => {
+  // 1. HTTP 200 JSON error envelope rotates away from a failing model and classifies cleanly (not completion_model).
+  const errFixture = fixture({
+    catalogRows: [model(KILO_PARTICLE), model('nvidia/nemotron-3.5-lightning:free')],
+    infer: init => {
+      const m = sentModel(init);
+      if (m === KILO_PARTICLE) return Response.json({ error: { message: 'upstream provider error', code: 502 } });
+      return Response.json(result({ model: m, choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [call] } }] }));
+    }
+  });
+  await expect(errFixture.source.complete({ ...request(), model: 'grunt', tools: [tool] }, AbortSignal.timeout(3000)))
+    .resolves.toMatchObject({ servedModel: 'nvidia/nemotron-3.5-lightning:free', calls: [call] });
+  expect(errFixture.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, 'nvidia/nemotron-3.5-lightning:free']);
+
+  // 2. When expectedFunctionCall is set, Kilo prioritizes tool_choice-capable models ahead of non-tool_choice models (like flint-v1.1).
+  const flintNoChoice = model('recursive/flint-v1.1:free');
+  const particleWithChoice = { ...model(KILO_PARTICLE), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] };
+  const choiceFixture = fixture({
+    catalogRows: [flintNoChoice, particleWithChoice],
+    infer: init => Response.json(result({ model: sentModel(init), choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [call] } }] }))
+  });
+  await expect(choiceFixture.source.complete({ ...request(), model: 'grunt', tools: [tool], expectedFunctionCall: {} }, AbortSignal.timeout(3000)))
+    .resolves.toMatchObject({ servedModel: KILO_PARTICLE, calls: [call] });
+  expect(sentModel(choiceFixture.posts()[0]![1])).toBe(KILO_PARTICLE);
+
+  // 3. On automatic routed tool-required turns (tool_choice: required or named), an HTTP 200 text-only zero-tool reply
+  //    is rejected as response_tools and triggers failover to a healthy peer.
+  const lyingKilo = fixture({
+    catalog: { ...model(KILO_PARTICLE), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] },
+    infer: () => Response.json(result({ choices: [{ finish_reason: 'stop', message: { content: 'I will not call any tool.' } }] }))
+  });
+  const backup: Source = {
+    id: 'numes',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    available: async () => true,
+    complete: vi.fn(async () => ({ text: '', calls: [call] }))
+  };
+  const adapters = ['kilo', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 0.5 }));
+  const pool = new Sources([lyingKilo.source, backup], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+  try {
+    const req: ModelRequest = { ...request(), model: 'grunt', tools: [tool], expectedFunctionCall: { name: 'nonce' } };
+    const reply = await pool.complete(req, AbortSignal.timeout(3000));
+    expect(reply.calls).toEqual([call]);
+    expect(backup.complete).toHaveBeenCalledOnce();
+    // Kilo received a tool cooldown / penalty rather than a clean pass.
+    expect(pool.status().sources.find(s => s.id === 'kilo')?.toolRoutable).toBe(false);
+  } finally {
+    await pool.close();
+  }
 });

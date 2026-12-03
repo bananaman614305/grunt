@@ -237,6 +237,8 @@ export class Sources {
     } catch { return false; }
   }
   poolState() { return this.status(false).poolState ?? 'idle'; }
+  failureCause(id: string) { return this.observation.failureCause(id); }
+  errorCode(id: string) { return this.observation.errorCode(id); }
   dispatchEligible(id: string, request?: ModelRequest) {
     const router = this.registeredRouter;
     const source = this.sources.find(source => source.id === id);
@@ -330,7 +332,7 @@ export class Sources {
       const entry = maintenance?.[row.id];
       if (entry) row.maintenance = { ...entry };
     }
-    return snapshot;
+    return this.observation.refreshPoolState(snapshot);
   }
   // Maintenance uses the configured source directly. It cannot silently pass
   // because a different provider answered, nor start provisioning or repair.

@@ -10,7 +10,7 @@ import { createLocalApp, decode } from './api.js';
 import { configurePi, onPath } from './harnesses.js';
 import { RegistrySync } from './registry.js';
 import { SESSION_IDLE_TTL_MS, StickyRouter, fitRank } from './routing.js';
-import { AVAILABILITY_NEGATIVE_MS, SourceStatus } from './source-status.js';
+import { AVAILABILITY_NEGATIVE_MS, DEGRADED_MIN_SAMPLES, DEGRADED_TRIAL_COOLDOWN_MS, SourceStatus, ZERO_TOOL_ANOMALY_THRESHOLD } from './source-status.js';
 import { PoolExhaustedError, RequestError, SourceError, Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 import { serve } from '@hono/node-server';
@@ -323,6 +323,76 @@ it('never lets latency promote a possible route over a slower great route, and n
   const result = await router.complete(ask('tier check'), AbortSignal.timeout(3000));
   expect(result.text).toBe('zro-slow-win');
   expect(possibleFast.complete).not.toHaveBeenCalled();
+});
+
+it('demotes a degraded great route behind healthy peers, unpins a degraded session, and recovers via a bounded half-open trial', async () => {
+  let now = 100_000;
+  const degradedGreat = makeSource('beatapi', { complete: async () => ({ text: 'beatapi' }) });
+  const healthyPossible = makeSource('kilo', { complete: async () => ({ text: 'kilo' }) });
+  const observation = new SourceStatus([degradedGreat.id, healthyPossible.id], () => now);
+  const router = new StickyRouter([degradedGreat, healthyPossible], {
+    observation,
+    registry: () => ({
+      ...bundledRegistry,
+      adapters: [adapterOf('beatapi', { fit: 'great', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })]
+    }),
+    random: () => 0,
+    now: () => now
+  });
+  routers.push(router);
+
+  // Turn 1 binds the session to healthy beatapi (great > possible).
+  expect((await router.complete(ask('turn 1', { sessionId: 'degrade-sess' }), AbortSignal.timeout(2000))).text).toBe('beatapi');
+  expect(observation.routeHealth('beatapi', 'interactive-tools').state).toBe('healthy');
+
+  // Seed repeated deadline timeouts on beatapi until it crosses DEGRADED_MIN_SAMPLES.
+  degradedGreat.complete.mockRejectedValue(new SourceError('timeout', 'beatapi deadline'));
+  for (let i = 0; i < DEGRADED_MIN_SAMPLES; i++) {
+    now += 1000;
+    await expect(observation.complete(degradedGreat, ask(`timeout-${i}`), AbortSignal.timeout(1000))).rejects.toThrow();
+  }
+  expect(observation.routeHealth('beatapi', 'interactive-tools')).toMatchObject({ state: 'degraded', trialDue: false });
+
+  // Clear beatapi's availability mark (simulating cooldown expiry) while its rolling health remains degraded.
+  degradedGreat.complete.mockResolvedValue({ text: 'beatapi-healed' });
+  observation.healthy('beatapi');
+  // Even though beatapi is fit: great and the session was pinned to it, healthy possible (kilo) now wins!
+  expect((await router.complete(ask('turn 2', { sessionId: 'degrade-sess' }), AbortSignal.timeout(2000))).text).toBe('kilo');
+  expect((await router.complete(ask('fresh turn'), AbortSignal.timeout(2000))).text).toBe('kilo');
+
+  // After DEGRADED_TRIAL_COOLDOWN_MS, beatapi re-enters for one bounded half-open trial and recovers to healthy on clean pass.
+  now += DEGRADED_TRIAL_COOLDOWN_MS + 1;
+  expect(observation.routeHealth('beatapi', 'interactive-tools')).toMatchObject({ state: 'degraded', trialDue: true });
+  expect((await router.complete(ask('half-open trial'), AbortSignal.timeout(2000))).text).toBe('beatapi-healed');
+  expect(observation.routeHealth('beatapi', 'interactive-tools').state).toBe('healthy');
+  // Subsequent turns stay on recovered great route beatapi.
+  expect((await router.complete(ask('post-recovery'), AbortSignal.timeout(2000))).text).toBe('beatapi-healed');
+});
+
+it('keeps legitimate tool_choice auto text finishes passing while flagging sustained zero-tool anomalies for tool probe verification', async () => {
+  const now = 50_000;
+  const silent = makeSource('kilo', { complete: async () => ({ text: 'Plain text final answer.' }) });
+  const observation = new SourceStatus([silent.id], () => now);
+  const router = new StickyRouter([silent], {
+    observation,
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('kilo', { fit: 'possible', weight: 1 })] }),
+    now: () => now
+  });
+  routers.push(router);
+
+  // Normal text-only replies when tools are merely offered (no expectedFunctionCall) must NEVER fail over falsely.
+  for (let i = 0; i < ZERO_TOOL_ANOMALY_THRESHOLD; i++) {
+    const reply = await router.complete(ask(`auto turn ${i}`), AbortSignal.timeout(2000));
+    expect(reply.text).toBe('Plain text final answer.');
+  }
+  expect(observation.hasToolAnomaly('kilo')).toBe(true);
+  expect(router.needsToolProbe('kilo')).toBe(true);
+  // Once a real tool call arrives (or a tool probe verifies), the anomaly clears.
+  silent.complete.mockResolvedValueOnce({ text: '', calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] });
+  const toolReply = await router.complete(ask('real tool turn'), AbortSignal.timeout(2000));
+  expect(toolReply.calls).toHaveLength(1);
+  expect(observation.hasToolAnomaly('kilo')).toBe(false);
+  expect(router.needsToolProbe('kilo')).toBe(false);
 });
 
 it('does not hedge a healthy already-pinned session continuation onto another provider', async () => {

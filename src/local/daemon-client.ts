@@ -266,6 +266,10 @@ export function parseStatus(value: unknown): PoolSnapshot {
       unconfiguredCount: rawPool.unconfiguredCount,
       errorCount: rawPool.errorCount
     };
+    if (rawPool.toolReadyCount !== undefined) {
+      if (!nonNegativeFinite(rawPool.toolReadyCount)) throw new Error('Invalid local status');
+      pool.toolReadyCount = rawPool.toolReadyCount;
+    }
     if (rawPool.earliestResetAt !== undefined) {
       if (!nonNegativeFinite(rawPool.earliestResetAt) || rawPool.earliestResetAt > 8640000000000000) throw new Error('Invalid local status');
       pool.earliestResetAt = rawPool.earliestResetAt;

@@ -17,6 +17,7 @@ import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
 import { RETIRE_AFTER_FAILURES, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
+import type { RoutingWorkload } from './routing-history.js';
 
 const exec = promisify(execFile);
 const DEFAULT_FAILURE_COOLDOWN_SECONDS = 15 * 60;
@@ -47,18 +48,21 @@ export const COLD_POOL_PROBE_BUDGET_MS = 6000;
 // Brief settlement grace window when a cold/fallback probe returns first while
 // higher-ranked peer probes in the same batch are still running.
 export const COLD_PROBE_SETTLE_MS = 350;
-export const HEDGE_AFTER_MS = 20000;
+export const HEDGE_AFTER_MS = 10000;
+export const MAX_FAILED_ATTEMPT_BUDGET_MS = 45000;
 export const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 export const fitRank = (fit: Adapter['fit']) => fit === 'great' ? 0 : fit === 'poor' ? 2 : 1;
-const compareRouteQuality = (a: Candidate, b: Candidate) => fitRank(a.adapter.fit) - fitRank(b.adapter.fit) || b.weight - a.weight;
+const DEGRADED_FIT_RANK = 1.5;
+const compareRouteQuality = (a: Candidate, b: Candidate) =>
+  a.effectiveFitRank - b.effectiveFitRank || fitRank(a.adapter.fit) - fitRank(b.adapter.fit) || b.weight - a.weight;
 const backupUnavailable = Symbol('backup eligibility changed');
 
-export interface RoutingOptions { hedgeAfterMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
+export interface RoutingOptions { hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; original: string; output: string; checkpoint?: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
 }
-interface Candidate { source: Source; adapter: Adapter; weight: number }
+interface Candidate { source: Source; adapter: Adapter; weight: number; effectiveFitRank: number }
 export class StickyRouter {
   private tasks = new Map<string, Task>();
   private barFailures = new Map<string, ErrorCode>();
@@ -74,6 +78,22 @@ export class StickyRouter {
   private now() { return (this.options.now ?? Date.now)(); }
   // Routes allowed their one half-open trial request right now (see claimTrial).
   private trials = new Set<string>();
+  // Degraded routes currently running their single bounded half-open recovery trial.
+  private degradedTrials = new Set<string>();
+  private effectiveFitRank(id: string, fit: Adapter['fit'], workload: RoutingWorkload): number {
+    const base = fitRank(fit);
+    if (base >= 2) return base;
+    const health = this.observation.routeHealth(id, workload);
+    if (health.state !== 'degraded') return base;
+    if (health.trialDue && !this.degradedTrials.has(id) && !this.observation.isBusy(id)) return base;
+    return DEGRADED_FIT_RANK;
+  }
+  private claimDegradedTrial(id: string, workload: RoutingWorkload): () => void {
+    const health = this.observation.routeHealth(id, workload);
+    if (health.state !== 'degraded' || !health.trialDue || this.degradedTrials.has(id)) return () => {};
+    this.degradedTrials.add(id);
+    return () => { this.degradedTrials.delete(id); };
+  }
   // Tracks when a route was first observed pending setup or running a half-open trial so the
   // transient 429 exception stays bounded to TRANSIENT_RETRY_WINDOW_SECONDS instead of spinning indefinitely.
   private pendingWorkSince = new Map<string, number>();
@@ -145,7 +165,7 @@ export class StickyRouter {
   }
   needsToolProbe(id: string) {
     const tool = toolHold(this.observation.routingBackoff(id));
-    return tool !== undefined && tool.until <= this.now();
+    return tool !== undefined && tool.until <= this.now() || this.observation.hasToolAnomaly(id);
   }
   verified(id: string, provedTools = false) {
     this.barFailures.delete(id);
@@ -476,6 +496,8 @@ export class StickyRouter {
       withDiagnosticContext(context, () => observeEligible(id, at));
     };
     let hedged = false;
+    let failedAttemptMs = 0;
+    const failedAttemptBudgetMs = this.options.failedAttemptBudgetMs ?? MAX_FAILED_ATTEMPT_BUDGET_MS;
     let yieldedMetadata = false, idleWaitEnds: number | undefined, coldProbeEnds: number | undefined, coldSettleEnds: number | undefined;
     const observation = this.observation;
     const skip = (source: string, reason: NonNullable<DiagnosticEvent['reason']>) => {
@@ -582,7 +604,12 @@ export class StickyRouter {
             continue;
           }
           const available = this.availability.peek(source.id);
-          const candidate: Candidate = { source, adapter, weight: adapter.weight * observation.routingWeight(source.id, false, workload) };
+          const candidate: Candidate = {
+            source,
+            adapter,
+            weight: adapter.weight * observation.routingWeight(source.id, false, workload),
+            effectiveFitRank: this.effectiveFitRank(source.id, adapter.fit, workload)
+          };
           if (source.id === task.source || available === true) {
             eligible.push(candidate);
             if (available === true) reportEligible(source.id, this.now());
@@ -623,8 +650,8 @@ export class StickyRouter {
           for (const source of unknown) checking.set(source.id, source);
         }
         let startedChecks = 0;
-        for (const rank of [0, 1, 2] as const) {
-          const tierUnknown = unknownCandidates.filter(candidate => fitRank(candidate.adapter.fit) === rank).map(candidate => candidate.source);
+        for (const rank of [0, 1, DEGRADED_FIT_RANK, 2] as const) {
+          const tierUnknown = unknownCandidates.filter(candidate => candidate.effectiveFitRank === rank).map(candidate => candidate.source);
           if (tierUnknown.length) startedChecks += this.availability.start(tierUnknown);
         }
         // Admit already-settled metadata before drawing (including a just-reset
@@ -673,16 +700,17 @@ export class StickyRouter {
         }
         const boundCandidate = eligible.find(candidate => candidate.source.id === task.source);
         // Quality tier is strictly enforced on fresh draws, failovers, and last-resort pins:
-        // great > possible > poor (last-resort). A healthy primary pin stays bound, whereas a
-        // last-resort (fit: "poor") pin yields as soon as any primary-quality route is eligible
-        // or probing within the cold settle window.
-        // Latency and weight only rank routes within the same quality tier and can never promote a weaker tier.
-        const bestFit = eligible.reduce((best, candidate) => Math.min(best, fitRank(candidate.adapter.fit)), Infinity);
-        const boundIsLastResort = boundCandidate !== undefined && fitRank(boundCandidate.adapter.fit) >= 2;
-        const boundMain = boundCandidate !== undefined && (!boundIsLastResort || bestFit >= 2);
-        const tierEligible = boundMain ? eligible : eligible.filter(candidate => fitRank(candidate.adapter.fit) === bestFit);
+        // healthy great (0) > healthy possible (1) > degraded primary (1.5) > poor (2).
+        // A healthy primary pin stays bound, whereas a degraded or last-resort (fit: "poor")
+        // pin yields as soon as any higher-ranked healthy route is eligible or probing within
+        // the cold settle window. Pure latency on a healthy route never changes its tier.
+        const bestFit = eligible.reduce((best, candidate) => Math.min(best, candidate.effectiveFitRank), Infinity);
+        const boundIsDemoted = boundCandidate !== undefined
+          && (fitRank(boundCandidate.adapter.fit) >= 2 || boundCandidate.effectiveFitRank > fitRank(boundCandidate.adapter.fit));
+        const boundMain = boundCandidate !== undefined && (!boundIsDemoted || bestFit >= boundCandidate.effectiveFitRank);
+        const tierEligible = boundMain ? eligible : eligible.filter(candidate => candidate.effectiveFitRank === bestFit);
         if (!boundMain && tierEligible.length < eligible.length) {
-          for (const candidate of eligible) if (fitRank(candidate.adapter.fit) > bestFit) skip(candidate.source.id, 'quality_tier_preferred');
+          for (const candidate of eligible) if (candidate.effectiveFitRank > bestFit) skip(candidate.source.id, 'quality_tier_preferred');
         }
         // A task that is not bound yet (a first draw or a fallback) takes a native tool source when one is eligible, so
         // a model that must be asked in prose to call tools is not drawn while a provider-native one could answer. A
@@ -693,22 +721,22 @@ export class StickyRouter {
         // Only bridged sources are ready, but a native one of equal or better quality tier is still being checked:
         // wait for that check (deadline bounded) instead of drawing a bridged source on a cold cache.
         if (NATIVE_TOOL_SOURCES_FIRST && toolsRequired && !boundMain && !native
-          && unknownCandidates.some(candidate => toolCapable(candidate.source) && !bridgedTools(candidate.source) && fitRank(candidate.adapter.fit) <= bestFit)
+          && unknownCandidates.some(candidate => toolCapable(candidate.source) && !bridgedTools(candidate.source) && candidate.effectiveFitRank <= bestFit)
           && this.availability.hasPending()) {
           observeRequestPhase('checking_routes'); await this.availability.changed(signal); continue;
         }
-        // When a cold/fallback draw or a last-resort pin is ready while a strictly
+        // When a cold/fallback draw or a demoted/last-resort pin is ready while a strictly
         // higher-ranked peer probe from the same batch is still in flight, wait a short
         // bounded grace window so a fast lower-tier or lower-weight route cannot monopolize draws
-        // and a last-resort pin yields to a recovering primary route.
-        if ((!boundMain || boundIsLastResort) && unknownCandidates.length && this.availability.hasPending()) {
+        // and a demoted/last-resort pin yields to a recovering primary route.
+        if ((!boundMain || boundIsDemoted) && unknownCandidates.length && this.availability.hasPending()) {
           const bestEligible = boundMain ? boundCandidate! : draw.reduce((best, cur) => compareRouteQuality(cur, best) < 0 ? cur : best);
           const betterPending = unknownCandidates.some(candidate =>
             this.availability.isPending(candidate.source.id)
             && (!open.length || !this.awaitingProbe(candidate.source.id))
             && (boundMain
-              ? fitRank(candidate.adapter.fit) < fitRank(bestEligible.adapter.fit)
-              : (fitRank(candidate.adapter.fit) < fitRank(bestEligible.adapter.fit) || !native || !bridgedTools(candidate.source))
+              ? candidate.effectiveFitRank < bestEligible.effectiveFitRank
+              : (candidate.effectiveFitRank < bestEligible.effectiveFitRank || !native || !bridgedTools(candidate.source))
                 && compareRouteQuality(candidate, bestEligible) < 0)
           );
           if (betterPending) {
@@ -733,7 +761,7 @@ export class StickyRouter {
         // A first draw waits too, but only a bounded time, and only for sources that would join the draw (same or better
         // quality tier, and native tool sources when a native tool route is already in the draw).
         const joining = unknownCandidates
-          .filter(candidate => fitRank(candidate.adapter.fit) <= bestFit && (!native || !bridgedTools(candidate.source)))
+          .filter(candidate => candidate.effectiveFitRank <= bestFit && (!native || !bridgedTools(candidate.source)))
           .map(candidate => candidate.source);
         if (!boundMain && !idle.length && joining.length && this.availability.hasPending()) {
           idleWaitEnds ??= Date.now() + (task.source === undefined ? FIRST_DRAW_IDLE_WAIT_MS : Infinity);
@@ -768,6 +796,9 @@ export class StickyRouter {
         const switched = task.switched || (!bound && task.source !== undefined);
         const endSwitch = switched ? observation.beginSwitch(previousSource, selected.source.id) : () => {};
         let release = () => {};
+        let releaseDegraded = () => {};
+        const attemptClockStart = this.now();
+        const attemptWallStart = Date.now();
         try {
           // A provider with a request scope guard may only receive the client-approved
           // payload. Handoff would append an unchecked local diff and prior output.
@@ -784,18 +815,19 @@ export class StickyRouter {
           const blocked = dispatchBlockReason(selected.source.id);
           if (blocked) { skip(selected.source.id, blocked); continue; }
           release = this.claimTrial(selected.source.id);
+          releaseDegraded = this.claimDegradedTrial(selected.source.id, workload);
           task.source = selected.source.id;
           task.switched = switched;
           attempted.add(selected.source.id);
           this.options.observe?.(selected.source.id, request.model === selected.source.id ? 'explicit' : task.switched ? 'fallback' : bound ? 'sticky' : 'weighted');
           const primary = selected.source;
-          const primaryFitRank = fitRank(selected.adapter.fit);
+          const primaryFitRank = selected.effectiveFitRank;
           const safeToRace = (source: Source) => source.inferenceOnly || adapters.some(a => a.id === source.id && a.kind === 'model');
           const backupEligible = (source: Source) => safeToRace(source) && !this.options.unrouted?.has(source.id)
             && !dispatchBlockReason(source.id) && !this.awaitingProbe(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
             && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
             && !exceedsSizeLimit(source, requestFor(source.id))
-            && adapters.some(a => a.id === source.id && fitRank(a.fit) <= primaryFitRank && (!toolsRequired || a.fit !== 'poor'))
+            && adapters.some(a => a.id === source.id && this.effectiveFitRank(source.id, a.fit, workload) <= primaryFitRank && (!toolsRequired || a.fit !== 'poor'))
             && (!toolsRequired || toolCapable(source) && !bridgedTools(source));
           const backup = () => {
             const source = this.sources.find(source => !attempted.has(source.id) && !this.busy(source.id) && backupEligible(source));
@@ -845,12 +877,26 @@ export class StickyRouter {
           if (failure.output) task.output = failure.output;
           signal.throwIfAborted();
           if (!canReplay(failure)) throw failure;
+          const elapsed = Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
+          failedAttemptMs += elapsed;
+          if (!explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0
+            && (attempted.size >= 2 && failedAttemptMs >= failedAttemptBudgetMs || failedAttemptMs >= failedAttemptBudgetMs * 2)) {
+            const budgetError = new SourceError(
+              'timeout',
+              `Failed-attempt recovery budget (${Math.max(1, Math.round(failedAttemptBudgetMs / 1000))}s) exhausted after ${attempted.size} route${attempted.size === 1 ? '' : 's'}`,
+              undefined,
+              failure.output,
+              { failureReason: 'deadline' }
+            );
+            budgetError.replay = failure.replay ?? 'safe';
+            throw budgetError;
+          }
           task.switched = true;
           yieldedMetadata = false;
           idleWaitEnds = undefined;
           coldProbeEnds = undefined;
           coldSettleEnds = undefined;
-        } finally { release(); unreserve(); endSwitch(); }
+        } finally { release(); releaseDegraded(); unreserve(); endSwitch(); }
       }
     } finally {
       stopObserving?.();

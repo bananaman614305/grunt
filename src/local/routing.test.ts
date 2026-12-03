@@ -672,7 +672,10 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
   };
   const router = new StickyRouter([first, second, third], {
     registry: () => threeRouteRegistry,
-    random: () => 0
+    random: () => 0,
+    // This test simulates two arbitrarily long mocked-clock timeouts (108s total) to verify
+    // per-draw coldProbeEnds reset on the third failover attempt.
+    failedAttemptBudgetMs: Infinity
   });
   try {
     // Warm up the first route so Attempt 1 starts with cached availability.
