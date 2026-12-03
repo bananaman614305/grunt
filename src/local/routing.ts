@@ -387,8 +387,9 @@ export class StickyRouter {
         const controller = new AbortController();
         const entry = { controller, release, admittedAt: this.now() };
         active.set(source, entry);
+        const canCommit = () => !done && !budgetExpired && !controller.signal.aborted && active.has(source) && (!winner || winner === source);
         const commit = () => {
-          if (done || budgetExpired || controller.signal.aborted || !active.has(source)) return false;
+          if (!canCommit()) return false;
           if (!winner) {
             winner = source;
             clearTimeout(hedgeTimer);
@@ -400,10 +401,9 @@ export class StickyRouter {
         };
         const progress = () => {
           clearTimeout(hedgeTimer);
-          clearTimeout(budgetTimer);
         };
         try {
-          const result = await withRoutingAttemptProgress({ commit, progress }, () => withStreamTextGate(commit, () => run(source, controller.signal, () => { entry.admittedAt = this.now(); })));
+          const result = await withRoutingAttemptProgress({ commit, progress }, () => withStreamTextGate({ allow: canCommit, commit }, () => run(source, controller.signal, () => { entry.admittedAt = this.now(); })));
           if (commit()) { active.delete(source); resolve(result); finish(); }
         } catch (error) {
           if (done || budgetExpired || controller.signal.aborted) return;

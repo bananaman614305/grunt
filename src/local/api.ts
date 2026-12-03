@@ -639,7 +639,8 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         if (request.cwdSource === 'scratch') await mkdir(request.cwd, { recursive: true });
         if (request.stream && local === undefined) {
           const bufferPreamble = needsFunctionTools(request);
-          let preamble = '', preambleReply: symbol | undefined;
+          const preambles = new Map<symbol, string>();
+          const defaultPreambleKey = Symbol('preamble');
           const queue: { kind: 'text' | 'reasoning'; text: string }[] = [];
           let wake: (() => void) | undefined;
           let startedSource: string | undefined;
@@ -660,16 +661,17 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               return true;
             }
             if (!streamStarted && bufferPreamble) {
-              const replyId = currentStreamReplyId();
-              preamble = (preambleReply === replyId ? preamble : '') + delta;
-              preambleReply = replyId;
+              const replyId = currentStreamReplyId() ?? defaultPreambleKey;
+              const preamble = (preambles.get(replyId) ?? '') + delta;
+              preambles.set(replyId, preamble);
               // Required/named tool turns stay buffered until completion validates the tool call;
               // ordinary auto tool turns buffer short preambles (<= 256 bytes) before committing.
               if (request.expectedFunctionCall !== undefined || Buffer.byteLength(preamble) <= 256) return false;
               delta = preamble;
-              preamble = '';
+              preambles.clear();
             }
             if (!streamStarted) {
+              preambles.clear();
               const bufferedReasoning = takeBufferedStreamReasoning();
               if (bufferedReasoning) queue.push({ kind: 'reasoning', text: bufferedReasoning });
             }

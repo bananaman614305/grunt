@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { DEFAULT_IDLE_MS, FIRST_OUTPUT_MS, Sources, SourceError, emitStreamText } from './source.js';
+import { DEFAULT_IDLE_MS, FIRST_OUTPUT_MS, Sources, SourceError, emitStreamReasoning, emitStreamText } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 import { HEDGE_AFTER_MS, MAX_FAILED_ATTEMPT_BUDGET_MS } from './routing.js';
+import { createLocalApp } from './api.js';
 import { bundledRegistry } from '../registry.js';
 
 // Freebuff is not in the published pool; give the router a test entry for it.
@@ -332,4 +333,106 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
   } finally {
     await streamPool.close();
   }
+});
+
+it('keeps the recovery timer armed over HTTP through progress-only and buffered-preamble stalls until a visible chunk is accepted or completion validates', async () => {
+  log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const ids = ['beatapi', 'zro'] as const;
+  const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.5 }));
+  const readTool = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } };
+
+  const runHttpCase = async (options: {
+    mode: 'silent' | 'progress-only' | 'buffered-preamble-auto' | 'buffered-preamble-required' | 'visible-accepted';
+  }) => {
+    let aborted = false;
+    const primary: Source = {
+      id: 'beatapi',
+      supportsFunctionTools: true,
+      inferenceOnly: true,
+      reportsOutput: true,
+      reportsProgress: true,
+      firstOutputMs: 800,
+      idleMs: 800,
+      available: async () => true,
+      complete: vi.fn((_req, signal, output) => new Promise<Completion>((resolve, reject) => {
+        const onAbort = () => {
+          aborted = true;
+          reject(signal.reason);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (options.mode === 'progress-only') {
+          output?.();
+          emitStreamReasoning('thinking without visible client output...');
+        } else if (options.mode === 'buffered-preamble-auto') {
+          emitStreamText('Checking file...');
+        } else if (options.mode === 'buffered-preamble-required') {
+          output?.();
+          emitStreamText('x'.repeat(300));
+        } else if (options.mode === 'visible-accepted') {
+          output?.();
+          emitStreamText('Visible streamed answer');
+          const finishTimer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve({ text: 'Visible streamed answer' });
+          }, 110);
+          signal.addEventListener('abort', () => clearTimeout(finishTimer), { once: true });
+        }
+      }))
+    };
+    const backup: Source = {
+      id: 'zro',
+      supportsFunctionTools: true,
+      inferenceOnly: true,
+      available: async () => true,
+      complete: vi.fn(async () => ({ text: 'backup' }))
+    };
+    const pool = new Sources([primary, backup], {
+      registry: () => ({ ...bundledRegistry, adapters }),
+      random: () => 0,
+      hedgeAfterMs: 10_000,
+      failedAttemptBudgetMs: 45
+    });
+    const app = createLocalApp(pool);
+    try {
+      const payload: Record<string, unknown> = {
+        model: 'grunt',
+        cwd: '/tmp',
+        stream: true,
+        messages: [{ role: 'user', content: 'run check' }]
+      };
+      if (options.mode === 'buffered-preamble-auto') {
+        payload.tools = [readTool];
+        payload.tool_choice = 'auto';
+      } else if (options.mode === 'buffered-preamble-required') {
+        payload.tools = [readTool];
+        payload.tool_choice = 'required';
+      }
+      const started = Date.now();
+      const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const text = await response.text();
+      return { status: response.status, elapsedMs: Date.now() - started, aborted, text, backupCalls: vi.mocked(backup.complete).mock.calls.length };
+    } finally {
+      await pool.close();
+    }
+  };
+
+  for (const mode of ['silent', 'progress-only', 'buffered-preamble-auto', 'buffered-preamble-required'] as const) {
+    const result = await runHttpCase({ mode });
+    expect(result.status, mode).toBe(504);
+    expect(result.aborted, mode).toBe(true);
+    expect(result.elapsedMs, mode).toBeLessThan(400);
+    expect(result.backupCalls, mode).toBe(0);
+    expect(result.text, mode).toContain('Failed-attempt recovery budget');
+  }
+
+  // Once the HTTP handler accepts a visible chunk, the recovery timer disarms so the stream finishes past the budget.
+  const accepted = await runHttpCase({ mode: 'visible-accepted' });
+  expect(accepted.status).toBe(200);
+  expect(accepted.aborted).toBe(false);
+  expect(accepted.text).toContain('Visible streamed answer');
+  expect(accepted.backupCalls).toBe(0);
 });
