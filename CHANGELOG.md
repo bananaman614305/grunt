@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.43 — 2026-12-03
+
+- Upgrade `@trusty-squire/mcp` to `^1.2.6` and wire manual signup capture (`operate_click` clipboard/DOM capture, `operate_extract`, `operate_type`, and `operate_navigate`) in embedded Trusty Squire signup sessions (#354, `0e9ffa7`).
+
 ## 0.10.42 — 2026-12-02
 
 - Enforce a native function-tool coding floor for automatic tool requests, tighten managed Pi to a 36K context with no client retries and earlier compaction, bound auto-resume nudges, and fix the millionseek catalog check (#352, `8481bbe`).
