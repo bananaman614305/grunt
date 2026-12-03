@@ -1056,10 +1056,15 @@ export function publishedV4Registry(registry: Registry, now = Date.now()): Regis
 }
 function legacyFeed(registry: Registry): Registry {
   const { declarativeMigrations: _migrations, openAiMigrations: _openAiMigrations, nativeBrowserAuth: _nativeBrowserAuth, ...legacy } = registry;
-  for (const adapter of legacy.adapters) {
-    if (adapter.declarativeApp) delete adapter.declarativeApp.mcpToolProxy;
-  }
-  return legacy;
+  return previousCanonicalRegistry(legacy);
+}
+
+export function previousCanonicalRegistry(registry: Registry): Registry {
+  return { ...registry, adapters: registry.adapters.map(adapter => {
+    if (!adapter.declarativeApp?.mcpToolProxy) return adapter;
+    const { mcpToolProxy: _proxy, ...declarativeApp } = adapter.declarativeApp;
+    return { ...adapter, declarativeApp };
+  }) };
 }
 const requiresV4DeclarativeApp = (adapter: Adapter) =>
   isDeclarativeAppAdapter(adapter) && adapter.declarativeApp.seedFiles !== undefined;
@@ -1097,8 +1102,21 @@ export function publishedV1Registry(registry: Registry, now = Date.now()): Regis
   return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
     adapter => !postLegacyAdapters.has(adapter.id) && adapter.install !== DECLARATIVE_APP_INSTALL)));
 }
+// The previous release fetches registry/adapters.json directly and rejects new adapter fields.
+function withMcpToolProxies(registry: Registry): Registry {
+  const proxies = JSON.parse(readFileSync(new URL('../registry/mcp-tool-proxies.json', import.meta.url), 'utf8'));
+  const source = structuredClone(registry);
+  for (const [id, mode] of Object.entries(proxies)) {
+    const adapter = source.adapters.find(entry => entry.id === id);
+    if (!isDeclarativeAppAdapter(adapter) || mode !== 'copilot-http') throw new Error(`Invalid MCP proxy for ${id}`);
+    adapter.declarativeApp.mcpToolProxy = mode;
+  }
+  return validateRegistry(source);
+}
 const packaged = new URL('./registry/adapters.json', import.meta.url);
-export const bundledRegistry = validateRegistry(JSON.parse(readFileSync(existsSync(packaged) ? packaged : new URL('../registry/adapters.json', import.meta.url), 'utf8')));
+const packageRegistry = existsSync(packaged);
+const loadedRegistry = validateRegistry(JSON.parse(readFileSync(packageRegistry ? packaged : new URL('../registry/adapters.json', import.meta.url), 'utf8')));
+export const bundledRegistry = packageRegistry || typeof GRUNT_DAEMON_BUNDLE !== 'undefined' ? loadedRegistry : withMcpToolProxies(loadedRegistry);
 
 export function resolveRegistryMigrations(registry: Registry): Registry {
   let changed = false;
@@ -1135,6 +1153,12 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
   // `tsx src/registry.ts <input> --publish-v3 <output>` omits v4 declarativeApp fields (seedFiles, logoutArgs) for 0.10.26.
   // `tsx src/registry.ts <input> --publish-v2 <output>` also restricts image/cloudflare to what 0.10.22 to 0.10.25 accept.
   // `tsx src/registry.ts <input> --publish-v1 <output>` also omits `declarative:app` entries for <= 0.10.21 daemons.
+  const publishV5 = process.argv.indexOf('--publish-v5');
+  if (publishV5 > 0) {
+    const output = process.argv[publishV5 + 1];
+    if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v5 <output>');
+    writeFileSync(output, `${JSON.stringify(publishedRegistry(withMcpToolProxies(registry)), null, 2)}\n`);
+  }
   const publish = process.argv.indexOf('--publish');
   if (publish > 0) {
     const output = process.argv[publish + 1];

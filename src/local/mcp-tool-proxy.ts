@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 import { watch } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -66,15 +67,23 @@ class Session {
     this.key = conversationKey(request);
     this.scope = JSON.stringify(request.tools);
     this.history = historyKey(request.messages);
-    this.validators = compileToolSchemas(request.tools, 'Invalid MCP tool schema');
+    const normalized = request.tools.map(tool => {
+      const fn = tool.function as { name: string; description?: string; parameters?: Record<string, unknown> };
+      const schema = fn?.parameters === undefined ? {} : fn.parameters;
+      if (tool.type !== 'function' || !fn || typeof fn.name !== 'string' || !schema || typeof schema !== 'object' || Array.isArray(schema)
+        || schema.type !== undefined && schema.type !== 'object' && !(Array.isArray(schema.type) && schema.type.includes('object'))) {
+        throw requestRefusal('MCP tool inputs require an object schema', 'request_tool_schema');
+      }
+      return { type: 'function', function: { ...fn, parameters: schema } };
+    });
+    this.validators = compileToolSchemas(normalized, 'Invalid MCP tool schema');
     if (this.validators.size !== request.tools.length) throw requestRefusal('Duplicate MCP tool name');
-    this.tools = request.tools.map((tool, index) => {
-      const fn = tool.function as { name: string; description?: string; parameters: { type: 'object' } };
+    this.tools = normalized.map(({ function: fn }, index) => {
       // Copilot prepends "grunt-" before sending the name to the model (64 characters total).
       const name = /^[\w-]{1,58}$/.test(fn.name) && !/^(?:grunt_alias_|grunt-|mcp__grunt__)/.test(fn.name)
         ? fn.name : `grunt_alias_${index}`;
       this.names.set(name, fn.name);
-      return { name, description: fn.description, inputSchema: fn.parameters };
+      return { name, description: fn.description, inputSchema: { ...fn.parameters, type: 'object' as const } };
     });
     void this.terminal.promise.catch(() => {});
   }
@@ -131,7 +140,7 @@ class Session {
     this.batch = setTimeout(() => {
       this.batch = undefined;
       this.issued = this.queued.splice(0);
-      this.turn.resolve({ text: '', calls: this.issued, finishReason: 'tool_calls', free: true });
+      this.turn.resolve({ text: '', calls: structuredClone(this.issued), finishReason: 'tool_calls', free: true });
       this.resetIdle();
     }, 10);
   }
@@ -143,9 +152,12 @@ class Session {
     return Promise.race([this.terminal.promise, this.turn.promise]).finally(() => signal.removeEventListener('abort', abort));
   }
 
-  resume(request: ModelRequest, results: ModelRequest['messages']) {
+  resume(request: ModelRequest, assistantIndex: number) {
+    const assistant = request.messages[assistantIndex];
+    const results = request.messages.slice(assistantIndex + 1);
     const ids = new Set(results.map(r => r.tool_call_id));
-    if (!this.issued.length || ids.size !== results.length || ids.size !== this.issued.length
+    if (this.history !== historyKey(request.messages.slice(0, assistantIndex)) || assistant?.role !== 'assistant' || assistant.content !== ''
+      || !isDeepStrictEqual(this.issued, assistant.tool_calls) || !this.issued.length || ids.size !== results.length || ids.size !== this.issued.length
       || !this.issued.every(c => ids.has(c.id)) || (request.tools.length && JSON.stringify(request.tools) !== this.scope)) {
       this.close(mismatch());
       throw mismatch();
@@ -184,7 +196,7 @@ export class McpToolProxy {
     const ids = new Set([...results.map(m => m.tool_call_id), ...(request.messages[last]?.tool_calls ?? []).map(c => c.id)]);
     const session = candidates.find(s => s.issued.some(c => ids.has(c.id)));
     if (session) {
-      session.resume(request, results);
+      session.resume(request, last);
       return session.wait(signal);
     }
     if (request.sessionId) {

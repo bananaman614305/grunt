@@ -1,4 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { ModelRequest } from './source-contract.js';
 
@@ -35,6 +37,46 @@ describe('blocking MCP calls', () => {
     const results = first.calls!.map(call => ({ role: 'tool', content: call.function.name, tool_call_id: call.id })).reverse();
     expect(await proxy.resume({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: first.calls }, ...results] }, signal))
       .toEqual({ text: 'read.file,read_file' });
+  });
+
+  it('discovers omitted, empty, and implicit object schemas through the MCP SDK', async () => {
+    const tools = [{ name: 'none' }, { name: 'empty', parameters: {} },
+      { name: 'nullable', parameters: { type: ['object', 'null'] } },
+      { name: 'path', parameters: { properties: { path: { type: 'string' } }, required: ['path'] } }]
+      .map(fn => ({ type: 'function', function: fn }));
+    await proxy.start({ ...request, tools }, signal, 2000, async config => {
+      const sdk = new Client({ name: 'discovery-test', version: '1' });
+      const { url, headers } = config.mcpServers.grunt;
+      try {
+        await sdk.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers } }));
+        const menu = await sdk.listTools();
+        expect(menu.tools.map(tool => tool.inputSchema)).toEqual(tools.map(tool => ({ ...tool.function.parameters, type: 'object' })));
+      } finally { await sdk.close(); }
+      return { text: 'done' };
+    });
+  });
+
+  it('rejects scalar tool inputs before launching the CLI', () => {
+    const tools = [{ type: 'function', function: { name: 'scalar', parameters: { type: 'string' } } }];
+    expect(() => proxy.start({ ...request, tools }, signal, 1000, async () => { throw Error('unexpected launch'); }))
+      .toThrow(/object schema/);
+  });
+
+  it.each(['history', 'arguments'])('rejects rewritten %s even with the original call ID', async change => {
+    let lifetime!: AbortSignal;
+    const first = await proxy.start(request, signal, 2000, async (config, runSignal) => {
+      lifetime = runSignal;
+      await client(config)('tools/call', { name: 'read_file' });
+      return { text: 'unreachable' };
+    });
+    const calls = first.calls!;
+    const history = structuredClone(request.messages);
+    if (change === 'history') history[0]!.content = 'Different request';
+    else calls[0]!.function.arguments = '{"path":"other"}';
+    expect(() => proxy.resume({ ...request, messages: [...history,
+      { role: 'assistant', content: '', tool_calls: calls },
+      { role: 'tool', content: 'wrong', tool_call_id: calls[0]!.id }] }, signal)).toThrow(/match/);
+    expect(lifetime.aborted).toBe(true);
   });
 
   it('requires the session bearer and refuses an invalid call before emitting it', async () => {

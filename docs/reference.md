@@ -1337,6 +1337,8 @@ git repository, only task text and output are sent. If the next adapter is
 Gödel Machines, it receives the approved request payload without generated
 handoff context.
 
+The package and versioned feed add tool proxy settings from `registry/mcp-tool-proxies.json`.
+The raw registry at the previous default URL keeps its earlier adapter schema.
 Copilot's sandboxed inference adapter uses `declarativeApp.mcpToolProxy: "copilot-http"`.
 For a request with function tools, Grunt advertises the caller's schemas over an authenticated
 loopback MCP endpoint and restricts Copilot's tool menu to those functions. Grunt returns
@@ -1391,7 +1393,7 @@ identifiers are ignored locally and cannot install new code.
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
 If-None-Match. It reads the canonical registry from
-`https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json`.
+`https://grunt.run/v5/registry.json`.
 An explicit `GRUNT_REGISTRY_URL` overrides this URL. It writes the
 valid registry and ETag atomically in a private `registry.json` in its existing
 config directory. A fetch or cache failure keeps the last good list, falling back

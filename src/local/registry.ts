@@ -2,14 +2,14 @@ import { constants, closeSync, fstatSync, lstatSync, openSync, readFileSync } fr
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { bundledRegistry, isSupportedAdapter, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, validateRegistry } from '../registry.js';
+import { bundledRegistry, isSupportedAdapter, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
 // The canonical registry carries capabilities that the older Pages projections omit.
-export const REGISTRY_URL = 'https://raw.githubusercontent.com/bananaman614305/grunt/main/registry/adapters.json';
+export const REGISTRY_URL = 'https://grunt.run/v5/registry.json';
 // Synchronous read of the private cached registry when newer than the bundle,
 // so synced adapters are recognized before they ship in a release bundle.
 export function readEffectiveRegistry(directory: string): Registry {
@@ -31,7 +31,7 @@ export class RegistrySync {
   current: Registry = structuredClone(bundledRegistry);
   private etag: string | undefined;
   // Permit one same-timestamp upgrade from an older published projection.
-  private legacyFeed: 1 | 2 | 3 | 4 | undefined;
+  private legacyFeed: 1 | 2 | 3 | 4 | 'canonical' | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
   private pending: Promise<void> | undefined;
   private controller = new AbortController();
@@ -59,7 +59,8 @@ export class RegistrySync {
     const project = this.legacyFeed === 1 ? publishedV1Registry
       : this.legacyFeed === 2 ? publishedV2Registry
       : this.legacyFeed === 3 ? publishedV3Registry
-      : this.legacyFeed === 4 ? publishedV4Registry : undefined;
+      : this.legacyFeed === 4 ? publishedV4Registry
+      : this.legacyFeed === 'canonical' ? previousCanonicalRegistry : undefined;
     return allowFeedMigration && !this.options.url && project !== undefined && isDeepStrictEqual(
       { ...project(registry), published: '' }, { ...this.current, published: '' }
     );
@@ -70,7 +71,9 @@ export class RegistrySync {
       const registry = validateRegistry(saved.registry);
       if (this.accepts(registry)) {
         this.current = registry;
-        this.legacyFeed = this.options.url || saved.feed === 'canonical' ? undefined : saved.feed === 4 ? 4 : saved.feed === 3 ? 3 : saved.feed === 2 ? 2 : 1;
+        if (this.options.url || saved.feed === 5) this.legacyFeed = undefined;
+        else if (saved.feed === 'canonical' || saved.feed === 4 || saved.feed === 3 || saved.feed === 2) this.legacyFeed = saved.feed;
+        else this.legacyFeed = 1;
         this.etag = this.legacyFeed === undefined && typeof saved.etag === 'string' ? saved.etag : undefined;
       }
     } catch { /* A missing or damaged cache uses the packaged registry. */ }
@@ -91,7 +94,7 @@ export class RegistrySync {
         const registry = this.options.url ? source : publishedRegistry(source);
         if (!this.accepts(registry, true)) throw new Error('Registry unavailable');
         const etag = response.headers.get('ETag') ?? undefined;
-        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: 'canonical' }));
+        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: 5 }));
         this.current = registry; this.etag = etag; this.legacyFeed = undefined;
         this.options.changed?.(registry);
       } else if (response.status !== 304) {
