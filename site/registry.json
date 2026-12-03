@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-02T16:12:18.002Z",
+  "published": "2026-12-03T14:03:21.002Z",
   "adapters": [
     {
       "id": "opencode",
@@ -448,6 +448,38 @@
       "name": "AxForge",
       "docs": "https://axforge.ai/pricing",
       "notes": "Verified Dec 2: account creation needs email code only (no captcha, no phone), but the console is gated: Add a card (free-token card check, nothing charged) or pay. /keys redirects to the card page, so no key without a card. Offer: 3M free serverless tokens every 30 days. Hosted in Stockholm / Malaga; no end date stated."
+    },
+    {
+      "id": "entrim",
+      "name": "Entrim",
+      "signup": "https://entrim.ai/signup",
+      "hints": "Open https://entrim.ai/signup ('Create your account'). Use 'Continue with Google' or 'Continue with GitHub' with the Squire-connected identity, or type a name, the Squire email and a new password and press 'Create account'. The signup page says 'Credit card required - No charge': stop at any card step unless a saved card is explicitly released, and never top up or buy a plan. Once in the dashboard open 'API Keys', create one key named with the supplied key_name, copy it so it is stored, then finish. OpenAI-compatible API, base URL https://api.entrim.ai/v1 (POST /v1/chat/completions, GET /v1/models). The free part is a one-time $10 credit for new users; paid usage after that is billed per token, so never enable auto top-up.",
+      "docs": "https://docs.entrim.ai/",
+      "notes": "Found 2026-12-03 (perq.sh, verified on entrim.ai pricing and signup pages). One-time $10 free credit for new users; card required at signup, no charge. EU company running its own datacenter; says no prompt or output logging and no training. No end date stated. Not signed up; research only."
+    },
+    {
+      "id": "berget",
+      "name": "Berget AI",
+      "signup": "https://berget.ai/signup",
+      "hints": "Open https://berget.ai/signup and create an account with the Squire email (or the Squire-connected identity if offered). Choose the Trial plan (EUR 0/month, EUR 5 free starting credits). Berget's quota docs say a card is required when the account is created to prevent abuse, and nothing is charged on Trial: stop at the card step unless a saved card is explicitly released. Never pick Starter, Team or Enterprise, never enable automatic top-up and never make a one-off top-up. In the console create one API key named with the supplied key_name, copy it so it is stored, then finish. OpenAI-compatible API, base URL https://api.berget.ai/v1 (POST /v1/chat/completions). Trial rate limit is 75 requests per minute shared per account.",
+      "docs": "https://docs.berget.ai/quotas",
+      "notes": "Found 2026-12-03 (perq.sh, verified on berget.ai/pricing and docs.berget.ai/quotas). Trial plan: EUR 5 one-time starting credits, 75 RPM, card required at account creation (not charged). Swedish jurisdiction, zero data retention, no training. No end date stated. Not signed up; research only."
+    },
+    {
+      "id": "edgeone-makers",
+      "name": "EdgeOne Makers Models",
+      "signup": "https://edgeone.ai/register?s_url=https://console.tencentcloud.com/edgeone/makers",
+      "hints": "Open the EdgeOne register page (Tencent Cloud international account) and sign up with the Squire email or the Squire-connected identity; it returns to the Makers console. EdgeOne says no credit card or payment method is needed for the free LLM API tier: never add a card, never buy a Pro or Commercial plan. In the Makers console open Models, then the API Key page, create one key named with the supplied key_name, copy it so it is stored, then finish. OpenAI-compatible gateway, base URL https://ai-gateway.edgeone.link/v1 (POST /v1/chat/completions, streaming supported). Use only the built-in Makers models that need no provider key; bring-your-own-key providers bill on the vendor's own account, so never add a provider key.",
+      "docs": "https://pages.edgeone.ai/document/models",
+      "notes": "Found 2026-12-03 (freetokens.custats.info lead, verified on pages.edgeone.ai/use-cases/free-llm-api and the Makers Models docs). New accounts get 500K free tokens (limited-time offer, end date not stated), shared across all projects in the account; no card. Models gateway is in beta. Not signed up; research only."
+    },
+    {
+      "id": "sensenova",
+      "name": "SenseNova Token Plan (free beta)",
+      "signup": "https://platform.sensenova.cn/console/keys",
+      "hints": "SenseTime's SenseNova platform (Chinese site). The Token Plan page lists 'Free · public beta' at CNY 0 per month; its 'start now' button goes to https://platform.sensenova.cn/console/keys. Sign in or register there, then create one API key named with the supplied key_name, copy it so it is stored, then finish. Registration requirements (phone number, real-name verification) were not checked: stop if a mainland phone number, ID verification, payment or a paid tier is required. Never choose a paid Lite or Pro tier when they launch. API usage docs: https://platform.sensenova.cn/docs.",
+      "docs": "https://www.sensenova.cn/token-plan",
+      "notes": "Found 2026-12-03 (freetokens.custats.info lead, verified on sensenova.cn/token-plan). Free public-beta Token Plan at CNY 0/month, up to 20 API keys, works with Hermes Agent and OpenClaw; no quota, rate limit or end date published; paid tiers 'coming soon'. Signup requirements unverified. Not signed up; research only."
     }
   ],
   "retired": [
