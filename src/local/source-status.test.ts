@@ -3,6 +3,7 @@ import { NO_TOOL_SOURCE, Sources, SourceError } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
+import { parseStatus } from './daemon-client.js';
 import { SourceRecovery } from './recovery.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -279,8 +280,17 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
   const app = createLocalApp(sources);
   try {
     for (const s of [zro, poor, bridged, publicOnly, noTools]) await sources.available(s);
-    const initial = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as { sources: Record<string, unknown>[] };
+    const initial = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as { pool: Record<string, unknown>; sources: Record<string, unknown>[] };
     const byId = (rows: Record<string, unknown>[], id: string) => rows.find(row => row.id === id);
+
+    // Honest pool readiness: 5 routes are ready overall, but only 1 (zro) is coding/tool-ready;
+    // the other 4 (poor, bridged, public-only, no-tools) are clearly distinguished as non-tool fallback.
+    expect(initial.pool).toMatchObject({
+      readyCount: 5,
+      toolReadyCount: 1,
+      detail: '5 routes ready (1 coding/tool-ready, 4 non-tool fallback).'
+    });
+    expect(parseStatus(initial).pool).toMatchObject({ readyCount: 5, toolReadyCount: 1 });
 
     expect(byId(initial.sources, 'zro')).toMatchObject({
       routable: true, toolRoutable: true, supportsFunctionTools: true, maxInputTokens: 128000, maxRequestBytes: 512000

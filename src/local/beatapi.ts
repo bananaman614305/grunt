@@ -226,6 +226,8 @@ function tools(request: ModelRequest) {
 export class BeatAPI implements Source {
   readonly inferenceOnly = true;
   readonly id = 'beatapi'; readonly supportsFunctionTools = true;
+  readonly firstOutputMs = 25000;
+  readonly slowUpstream = { baseSeconds: 180, maxSeconds: 7200 };
   private shutdown = new AbortController(); private pending = new Set<Promise<unknown>>(); private next = 0; private busy = false;
   private metadata = new MetadataFlights();
   private nextModel: 0 | 1 = 0;
@@ -319,6 +321,11 @@ export class BeatAPI implements Source {
       // sharing pre-inference evidence would defeat the balance-change guard.
       const body = await json(response, signal, 2 * 1024 * 1024), after = await verifyBeatAPIAccess(grant, guards);
       if (after.credit_balance !== before.credit_balance) throw new SourceError('refused', 'BeatAPI free request changed the account balance; routing stopped');
+      if (body.error !== undefined && body.error !== null) {
+        const errCode = obj(body.error).code;
+        if (errCode === 429 || errCode === '429') throw new SourceError('quota', 'BeatAPI returned an upstream rate limit error in HTTP 200 response', 60, undefined, { httpStatus: 200, failureReason: 'response_body' });
+        throw new SourceError('upstream', 'BeatAPI returned an upstream error in HTTP 200 response', undefined, undefined, { httpStatus: 200, failureReason: 'response_body' });
+      }
       if (body.model !== model) throw new SourceError('upstream', 'BeatAPI returned an unverified free model identity');
       const choice = obj(Array.isArray(body.choices) && body.choices.length === 1 ? body.choices[0] : undefined), message = obj(choice.message), usage = obj(body.usage);
       if (message.refusal) throw new SourceError('refused', 'BeatAPI refused the request');

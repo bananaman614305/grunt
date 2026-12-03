@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { DEFAULT_IDLE_MS, FIRST_OUTPUT_MS, Sources, SourceError } from './source.js';
+import { DEFAULT_IDLE_MS, FIRST_OUTPUT_MS, Sources, SourceError, emitStreamReasoning, emitStreamText } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
-import { HEDGE_AFTER_MS } from './routing.js';
+import { HEDGE_AFTER_MS, MAX_FAILED_ATTEMPT_BUDGET_MS } from './routing.js';
+import { createLocalApp } from './api.js';
 import { bundledRegistry } from '../registry.js';
 
 // Freebuff is not in the published pool; give the router a test entry for it.
@@ -159,14 +160,279 @@ it('retains the initial watchdog when a legacy adapter ignores caller cancellati
   expect(after.complete).not.toHaveBeenCalled();
 });
 
-it('uses coding-safe default first-output, idle and hedge deadlines', () => {
-  expect(FIRST_OUTPUT_MS).toBe(45000);
-  expect(DEFAULT_IDLE_MS).toBe(25000);
-  expect(HEDGE_AFTER_MS).toBe(20000);
+it('uses coding-safe default first-output, idle, hedge, and recovery-budget deadlines', () => {
+  expect(FIRST_OUTPUT_MS).toBe(25000);
+  expect(DEFAULT_IDLE_MS).toBe(22000);
+  expect(HEDGE_AFTER_MS).toBe(10000);
+  expect(MAX_FAILED_ATTEMPT_BUDGET_MS).toBe(45000);
   const progress: Source = { id: 'freebuff', reportsOutput: true, reportsProgress: true, available: async () => true, complete: async () => ({ text: 'ok' }) };
   const sources = new Sources([progress]);
   expect(sources.observationConfig()).toMatchObject({
-    defaultFirstOutputMs: 45000,
-    configuredSources: [{ id: 'freebuff', firstOutputMs: 45000, idleMs: 25000 }]
+    defaultFirstOutputMs: 25000,
+    configuredSources: [{ id: 'freebuff', firstOutputMs: 25000, idleMs: 22000 }]
   });
+});
+
+it('bounds repeated deadline failover chains to failedAttemptBudgetMs while preserving fast quota failovers and replay safety', async () => {
+  log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const ids = ['beatapi', 'zro', 'runcrate', 'kilo'] as const;
+  const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.25 }));
+  const calls: string[] = [];
+  const hang = (id: string): Source => ({
+    id,
+    inferenceOnly: true,
+    reportsOutput: true,
+    available: async () => true,
+    complete: vi.fn((_req, signal) => {
+      calls.push(id);
+      return new Promise<Completion>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    })
+  });
+  const pool = new Sources(ids.map(hang), {
+    registry: () => ({ ...bundledRegistry, adapters }),
+    random: () => 0,
+    hedgeAfterMs: 10_000,
+    failedAttemptBudgetMs: 90
+  }, new Set(), 50);
+  try {
+    const started = Date.now();
+    await expect(pool.complete(request, AbortSignal.timeout(2000))).rejects.toMatchObject({
+      code: 'timeout',
+      replay: 'safe',
+      diagnostics: { failureReason: 'deadline' }
+    });
+    // Two 50ms hangs exceed the 90ms failed-attempt budget and stop the chain before burning routes 3 and 4.
+    expect(calls).toEqual(['beatapi', 'zro']);
+    expect(Date.now() - started).toBeLessThan(600);
+  } finally {
+    await pool.close();
+  }
+
+  // Fast quota failures stay well under the time budget and still traverse every route to reach the healthy tail.
+  const quotaFail = (id: string): Source => ({
+    id,
+    inferenceOnly: true,
+    available: async () => true,
+    complete: vi.fn(async () => { throw new SourceError('quota', `${id} limited`, 60); })
+  });
+  const tail: Source = {
+    id: 'kilo',
+    inferenceOnly: true,
+    available: async () => true,
+    complete: vi.fn(async () => ({ text: 'kilo answered' }))
+  };
+  const fastPool = new Sources([quotaFail('beatapi'), quotaFail('zro'), quotaFail('runcrate'), tail], {
+    registry: () => ({ ...bundledRegistry, adapters }),
+    random: () => 0,
+    failedAttemptBudgetMs: 1000
+  });
+  try {
+    expect(await fastPool.complete(request, AbortSignal.timeout(2000))).toEqual({ text: 'kilo answered' });
+    expect(tail.complete).toHaveBeenCalledOnce();
+  } finally {
+    await fastPool.close();
+  }
+});
+
+it('enforces the recovery time ceiling live while a first or follow-up attempt hangs and retains the stream replay guard', async () => {
+  log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const ids = ['beatapi', 'zro', 'runcrate'] as const;
+  const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 1 / 3 }));
+
+  // 1. First attempt hangs with a huge per-source firstOutputMs (5000ms) while failedAttemptBudgetMs is 70ms:
+  //    aborted live at ~70ms without waiting for 5000ms or dispatching a second route.
+  let firstAborted = false;
+  const firstHang: Source = {
+    id: 'beatapi', inferenceOnly: true, reportsOutput: true, firstOutputMs: 5000, available: async () => true,
+    complete: vi.fn((_req, signal) => new Promise<Completion>((_resolve, reject) => {
+      signal.addEventListener('abort', () => { firstAborted = true; reject(signal.reason); }, { once: true });
+    }))
+  };
+  const neverCalled: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => ({ text: 'ok' })) };
+  const firstPool = new Sources([firstHang, neverCalled], {
+    registry: () => ({ ...bundledRegistry, adapters: adapters.slice(0, 2) }),
+    random: () => 0,
+    hedgeAfterMs: 10_000,
+    failedAttemptBudgetMs: 70
+  });
+  try {
+    const t0 = Date.now();
+    await expect(firstPool.complete(request, AbortSignal.timeout(2000))).rejects.toMatchObject({
+      code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' }
+    });
+    expect(Date.now() - t0).toBeLessThan(400);
+    expect(firstAborted).toBe(true);
+    expect(neverCalled.complete).not.toHaveBeenCalled();
+  } finally {
+    await firstPool.close();
+  }
+
+  // 2. Follow-up attempt hangs across remaining budget: attempt 1 burns 60ms of a 110ms budget, leaving 50ms;
+  //    attempt 2 has a 5000ms timeout and hangs -> cut off live at ~50ms remaining (never burning 5000ms or trying attempt 3).
+  let secondAborted = false;
+  const slowFail1: Source = {
+    id: 'beatapi', inferenceOnly: true, reportsOutput: true, firstOutputMs: 5000, available: async () => true,
+    complete: vi.fn(async () => {
+      await new Promise(resolve => setTimeout(resolve, 60));
+      throw new SourceError('upstream', 'slow 503', undefined, undefined, { httpStatus: 503 });
+    })
+  };
+  const hang2: Source = {
+    id: 'zro', inferenceOnly: true, reportsOutput: true, firstOutputMs: 5000, available: async () => true,
+    complete: vi.fn((_req, signal) => new Promise<Completion>((_resolve, reject) => {
+      signal.addEventListener('abort', () => { secondAborted = true; reject(signal.reason); }, { once: true });
+    }))
+  };
+  const third: Source = { id: 'runcrate', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => ({ text: 'third' })) };
+  const followPool = new Sources([slowFail1, hang2, third], {
+    registry: () => ({ ...bundledRegistry, adapters }),
+    random: () => 0,
+    hedgeAfterMs: 10_000,
+    failedAttemptBudgetMs: 110
+  });
+  try {
+    const t0 = Date.now();
+    await expect(followPool.complete(request, AbortSignal.timeout(2000))).rejects.toMatchObject({
+      code: 'timeout', replay: 'safe', diagnostics: { failureReason: 'deadline' }
+    });
+    expect(Date.now() - t0).toBeLessThan(450);
+    expect(secondAborted).toBe(true);
+    expect(third.complete).not.toHaveBeenCalled();
+  } finally {
+    await followPool.close();
+  }
+
+  // 3. Stream replay guard retained: once stream text has been emitted to the client, the pre-output budget timer is cleared
+  //    and a mid-stream failure never replays onto another provider.
+  const emitted: string[] = [];
+  const streamFail: Source = {
+    id: 'beatapi', inferenceOnly: true, reportsOutput: true, reportsProgress: true, available: async () => true,
+    complete: vi.fn(async (_req, _signal, output) => {
+      output?.();
+      emitStreamText('Visible chunk');
+      await new Promise(resolve => setTimeout(resolve, 90));
+      throw new SourceError('upstream', 'mid-stream reset');
+    })
+  };
+  const streamBackup: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => ({ text: 'must not replay' })) };
+  const streamPool = new Sources([streamFail, streamBackup], {
+    registry: () => ({ ...bundledRegistry, adapters: adapters.slice(0, 2) }),
+    random: () => 0,
+    hedgeAfterMs: 10_000,
+    failedAttemptBudgetMs: 40
+  });
+  try {
+    await expect(streamPool.complete({ ...request, stream: true }, AbortSignal.timeout(2000), (_src, text) => {
+      emitted.push(text);
+      return true;
+    })).rejects.toMatchObject({ code: 'upstream', replay: 'unsafe' });
+    expect(emitted).toEqual(['Visible chunk']);
+    expect(streamBackup.complete).not.toHaveBeenCalled();
+  } finally {
+    await streamPool.close();
+  }
+});
+
+it('keeps the recovery timer armed over HTTP through progress-only and buffered-preamble stalls until a visible chunk is accepted or completion validates', async () => {
+  log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const ids = ['beatapi', 'zro'] as const;
+  const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'great' as const, weight: 0.5 }));
+  const readTool = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } } } } };
+
+  const runHttpCase = async (options: {
+    mode: 'silent' | 'progress-only' | 'buffered-preamble-auto' | 'buffered-preamble-required' | 'visible-accepted';
+  }) => {
+    let aborted = false;
+    const primary: Source = {
+      id: 'beatapi',
+      supportsFunctionTools: true,
+      inferenceOnly: true,
+      reportsOutput: true,
+      reportsProgress: true,
+      firstOutputMs: 800,
+      idleMs: 800,
+      available: async () => true,
+      complete: vi.fn((_req, signal, output) => new Promise<Completion>((resolve, reject) => {
+        const onAbort = () => {
+          aborted = true;
+          reject(signal.reason);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        if (options.mode === 'progress-only') {
+          output?.();
+          emitStreamReasoning('thinking without visible client output...');
+        } else if (options.mode === 'buffered-preamble-auto') {
+          emitStreamText('Checking file...');
+        } else if (options.mode === 'buffered-preamble-required') {
+          output?.();
+          emitStreamText('x'.repeat(300));
+        } else if (options.mode === 'visible-accepted') {
+          output?.();
+          emitStreamText('Visible streamed answer');
+          const finishTimer = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve({ text: 'Visible streamed answer' });
+          }, 110);
+          signal.addEventListener('abort', () => clearTimeout(finishTimer), { once: true });
+        }
+      }))
+    };
+    const backup: Source = {
+      id: 'zro',
+      supportsFunctionTools: true,
+      inferenceOnly: true,
+      available: async () => true,
+      complete: vi.fn(async () => ({ text: 'backup' }))
+    };
+    const pool = new Sources([primary, backup], {
+      registry: () => ({ ...bundledRegistry, adapters }),
+      random: () => 0,
+      hedgeAfterMs: 10_000,
+      failedAttemptBudgetMs: 45
+    });
+    const app = createLocalApp(pool);
+    try {
+      const payload: Record<string, unknown> = {
+        model: 'grunt',
+        cwd: '/tmp',
+        stream: true,
+        messages: [{ role: 'user', content: 'run check' }]
+      };
+      if (options.mode === 'buffered-preamble-auto') {
+        payload.tools = [readTool];
+        payload.tool_choice = 'auto';
+      } else if (options.mode === 'buffered-preamble-required') {
+        payload.tools = [readTool];
+        payload.tool_choice = 'required';
+      }
+      const started = Date.now();
+      const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const text = await response.text();
+      return { status: response.status, elapsedMs: Date.now() - started, aborted, text, backupCalls: vi.mocked(backup.complete).mock.calls.length };
+    } finally {
+      await pool.close();
+    }
+  };
+
+  for (const mode of ['silent', 'progress-only', 'buffered-preamble-auto', 'buffered-preamble-required'] as const) {
+    const result = await runHttpCase({ mode });
+    expect(result.status, mode).toBe(504);
+    expect(result.aborted, mode).toBe(true);
+    expect(result.elapsedMs, mode).toBeLessThan(400);
+    expect(result.backupCalls, mode).toBe(0);
+    expect(result.text, mode).toContain('Failed-attempt recovery budget');
+  }
+
+  // Once the HTTP handler accepts a visible chunk, the recovery timer disarms so the stream finishes past the budget.
+  const accepted = await runHttpCase({ mode: 'visible-accepted' });
+  expect(accepted.status).toBe(200);
+  expect(accepted.aborted).toBe(false);
+  expect(accepted.text).toContain('Visible streamed answer');
+  expect(accepted.backupCalls).toBe(0);
 });

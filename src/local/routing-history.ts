@@ -20,7 +20,17 @@ export const retiredReopenDelay = (trials: number) => Math.min(MAX_RETIRED_REOPE
 export const routingWorkloads = ['interactive-text', 'interactive-tools', 'background-text', 'background-tools'] as const;
 export type RoutingWorkload = typeof routingWorkloads[number];
 export type RoutingProfile = RoutingWorkload | 'all';
-export interface RoutingPerformance { samples: number; reliability: number; latencyMs: number; failureCostMs: number; at: number; lastSuccessAt?: number }
+export interface RoutingPerformance {
+  samples: number;
+  reliability: number;
+  latencyMs: number;
+  failureCostMs: number;
+  at: number;
+  lastSuccessAt?: number;
+  deadlineRate?: number;
+  toolFaultRate?: number;
+}
+export type RoutingFailureKind = 'deadline' | 'tool_fault' | 'other';
 interface Hold { streak: number; at: number; until: number; trials?: number }
 export interface RoutingBackoff extends Hold { code: ErrorCode; signature: string; quotaUntil?: number; tool?: Hold }
 export interface RoutingHistorySnapshot { performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
@@ -40,18 +50,36 @@ const object = (value: unknown): Record<string, unknown> => value !== null && ty
 const CONTENTION_RETRY_MS = 2000;
 const unsafe = () => new Error('Routing history requires bounded private local state');
 
-export function nextRoutingPerformance(previous: RoutingPerformance | undefined, success: boolean, durationMs: number, at: number): RoutingPerformance {
+export function nextRoutingPerformance(
+  previous: RoutingPerformance | undefined,
+  success: boolean,
+  durationMs: number,
+  at: number,
+  failureKind?: RoutingFailureKind
+): RoutingPerformance {
   // Completions can queue behind a sibling captured a few milliseconds later.
   if (previous && previous.at - at > 5000) return success
     ? { ...previous, lastSuccessAt: Math.max(at, previous.lastSuccessAt ?? 0) } : previous;
   const old = previous && at - previous.at <= ROUTING_HISTORY_TTL_MS ? previous : undefined;
   const observedAt = Math.max(at, old?.at ?? at);
   const duration = Math.max(250, Math.min(30 * 60 * 1000, Number.isFinite(durationMs) ? durationMs : 10000));
+  const alpha = success ? .6 : .2;
+  const isDeadline = !success && failureKind === 'deadline';
+  const isToolFault = !success && failureKind === 'tool_fault';
+  const nextDeadlineRate = old?.deadlineRate !== undefined || isDeadline
+    ? (old ? (old.deadlineRate ?? 0) * .8 + Number(isDeadline) * .2 : Number(isDeadline))
+    : undefined;
+  const nextToolFaultRate = old?.toolFaultRate !== undefined || isToolFault
+    ? (old ? (old.toolFaultRate ?? 0) * .8 + Number(isToolFault) * .2 : Number(isToolFault))
+    : undefined;
   return { samples: Math.min(1000, (old?.samples ?? 0) + 1),
-    reliability: old ? old.reliability * .8 + Number(success) * .2 : Number(success),
+    reliability: old ? old.reliability * (1 - alpha) + Number(success) * alpha : Number(success),
     latencyMs: success ? old ? old.latencyMs * .7 + duration * .3 : duration : old?.latencyMs ?? 10000,
-    failureCostMs: old ? old.failureCostMs * .8 + (success ? 0 : duration) * .2 : success ? 0 : duration,
-    at: observedAt, ...(success ? { lastSuccessAt: Math.max(at, old?.lastSuccessAt ?? 0) } : old?.lastSuccessAt !== undefined ? { lastSuccessAt: old.lastSuccessAt } : {}) };
+    failureCostMs: old ? old.failureCostMs * (1 - alpha) + (success ? 0 : duration * alpha) : success ? 0 : duration,
+    at: observedAt,
+    ...(success ? { lastSuccessAt: Math.max(at, old?.lastSuccessAt ?? 0) } : old?.lastSuccessAt !== undefined ? { lastSuccessAt: old.lastSuccessAt } : {}),
+    ...(nextDeadlineRate !== undefined && nextDeadlineRate > 1e-6 ? { deadlineRate: nextDeadlineRate } : {}),
+    ...(nextToolFaultRate !== undefined && nextToolFaultRate > 1e-6 ? { toolFaultRate: nextToolFaultRate } : {}) };
 }
 // A request-shape refusal never reached the provider: the request or Grunt is at fault, not the route.
 export function localRequestRefusal(error: SourceError) {
@@ -198,8 +226,19 @@ function performanceValue(raw: unknown): RoutingPerformance | undefined {
   if (!Number.isSafeInteger(value.samples) || Number(value.samples) < 1 || Number(value.samples) > 1000
     || typeof value.reliability !== 'number' || !Number.isFinite(value.reliability) || value.reliability < 0 || value.reliability > 1
     || typeof value.latencyMs !== 'number' || !Number.isFinite(value.latencyMs) || value.latencyMs < 250 || value.latencyMs > 1800000
-    || typeof value.failureCostMs !== 'number' || !Number.isFinite(value.failureCostMs) || value.failureCostMs < 0 || value.failureCostMs > 1800000 || !validTime(value.at) || value.lastSuccessAt !== undefined && (!validTime(value.lastSuccessAt) || value.lastSuccessAt > value.at)) return;
-  return { samples: Number(value.samples), reliability: value.reliability as number, latencyMs: value.latencyMs as number, failureCostMs: value.failureCostMs as number, at: value.at as number, ...(value.lastSuccessAt !== undefined ? { lastSuccessAt: value.lastSuccessAt as number } : {}) };
+    || typeof value.failureCostMs !== 'number' || !Number.isFinite(value.failureCostMs) || value.failureCostMs < 0 || value.failureCostMs > 1800000 || !validTime(value.at) || value.lastSuccessAt !== undefined && (!validTime(value.lastSuccessAt) || value.lastSuccessAt > value.at)
+    || value.deadlineRate !== undefined && (typeof value.deadlineRate !== 'number' || !Number.isFinite(value.deadlineRate) || value.deadlineRate < 0 || value.deadlineRate > 1)
+    || value.toolFaultRate !== undefined && (typeof value.toolFaultRate !== 'number' || !Number.isFinite(value.toolFaultRate) || value.toolFaultRate < 0 || value.toolFaultRate > 1)) return;
+  return {
+    samples: Number(value.samples),
+    reliability: value.reliability as number,
+    latencyMs: value.latencyMs as number,
+    failureCostMs: value.failureCostMs as number,
+    at: value.at as number,
+    ...(value.lastSuccessAt !== undefined ? { lastSuccessAt: value.lastSuccessAt as number } : {}),
+    ...(typeof value.deadlineRate === 'number' && value.deadlineRate > 0 ? { deadlineRate: value.deadlineRate } : {}),
+    ...(typeof value.toolFaultRate === 'number' && value.toolFaultRate > 0 ? { toolFaultRate: value.toolFaultRate } : {})
+  };
 }
 function backoffValue(raw: unknown): RoutingBackoff | undefined {
   const value = object(raw);
@@ -337,14 +376,14 @@ export class RoutingHistory {
       return result;
     });
   }
-  record(source: string, profile: RoutingWorkload, success: boolean, durationMs: number, now: number): Promise<RoutingHistorySnapshot['performance']> {
+  record(source: string, profile: RoutingWorkload, success: boolean, durationMs: number, now: number, failureKind?: RoutingFailureKind): Promise<RoutingHistorySnapshot['performance']> {
     if (!identifier.test(source) || !(routingWorkloads as readonly string[]).includes(profile) || !validTime(now)) return Promise.reject(unsafe());
     return this.run(() => this.transaction(async tx => {
       const result: RoutingHistorySnapshot['performance'] = [];
       for (const key of ['all', profile] as const) {
         const row = (await tx.execute({ sql: 'SELECT value FROM routing_performance WHERE source=? AND profile=?', args: [source, key] })).rows[0];
         let old; try { old = performanceValue(JSON.parse(String(row?.value))); } catch { /* Corrupt observations are not routing authority. */ }
-        const value = nextRoutingPerformance(old, success, durationMs, now);
+        const value = nextRoutingPerformance(old, success, durationMs, now, failureKind);
         await tx.execute({ sql: 'INSERT INTO routing_performance(source,profile,value,at) VALUES (?,?,?,?) ON CONFLICT(source,profile) DO UPDATE SET value=excluded.value,at=excluded.at', args: [source, key, JSON.stringify(value), value.at] });
         result.push({ source, profile: key, value });
       }
@@ -397,7 +436,30 @@ export class RoutingHistory {
     else await tx.execute({ sql: 'DELETE FROM routing_backoff WHERE source=?', args: [source] });
   }
   clear(source: string, at = Date.now(), tools = true): Promise<void> {
-    return this.run(() => this.transaction(tx => this.recover(tx, source, at, tools, true)));
+    return this.run(() => this.transaction(async tx => {
+      await this.recover(tx, source, at, tools, true);
+      // Verified recovery lifts degraded performance rows in durable storage too so
+      // subsequent writes or restarts do not re-demote a freshly verified route.
+      const rows = await tx.execute({ sql: 'SELECT profile,value FROM routing_performance WHERE source=?', args: [source] });
+      for (const row of rows.rows) {
+        if (typeof row.profile !== 'string' || !profiles.has(row.profile)) continue;
+        let perf: RoutingPerformance | undefined;
+        try { perf = performanceValue(JSON.parse(String(row.value))); } catch { continue; }
+        if (!perf) continue;
+        const lifted: RoutingPerformance = {
+          ...perf,
+          reliability: Math.max(perf.reliability, 0.55),
+          at: Math.max(perf.at, at),
+          lastSuccessAt: Math.max(perf.lastSuccessAt ?? 0, at),
+          ...(perf.deadlineRate !== undefined && perf.deadlineRate >= 0.4 ? { deadlineRate: Math.min(perf.deadlineRate, 0.2) } : {}),
+          ...(perf.toolFaultRate !== undefined && perf.toolFaultRate >= 0.4 ? { toolFaultRate: Math.min(perf.toolFaultRate, 0.2) } : {})
+        };
+        await tx.execute({
+          sql: 'UPDATE routing_performance SET value=?,at=? WHERE source=? AND profile=?',
+          args: [JSON.stringify(lifted), lifted.at, source, row.profile]
+        });
+      }
+    }));
   }
   async flush() { await this.pending.catch(() => {}); }
   close(): Promise<void> { return this.closing ??= (async () => { this.closed = true; await this.flush(); this.client.close(); if (--this.serial.users === 0) localQueues.delete(this.path); })(); }

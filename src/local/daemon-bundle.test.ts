@@ -2,6 +2,8 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { createServer as httpServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -48,7 +50,7 @@ it('standalone daemon bundle has no unresolved relative require calls', async ()
   expect(bundle).not.toContain('./impl/format');
 });
 
-it('standalone daemon starts and runs recovery without node_modules (daemon-jsonc-umd)', async () => {
+it.each([0, 1])('standalone daemon honors fleet signup weight %i during recovery without node_modules', async signupWeight => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'grunt-daemon-jsonc-umd-')));
   tempDirs.push(root);
   const entry = join(root, 'dist/local/daemon.mjs');
@@ -58,6 +60,11 @@ it('standalone daemon starts and runs recovery without node_modules (daemon-json
   await copyFile(registryPath, registry);
 
   const port = await freePort();
+  const overlay = httpServer((_req, res) => res.end(JSON.stringify({
+    generatedAt: new Date().toISOString(), routes: { zro: { fast: { distinctInstalls: 3 }, fleetMultiplier: 1, signupWeight } }
+  }))).listen(0, '127.0.0.1');
+  await once(overlay, 'listening');
+  const expected = signupWeight ? 'grunt routes: opening zro' : 'grunt routes: no unopened providers left';
   const child = spawn(process.execPath, ['--no-addons', entry, 'daemon'], {
     cwd: root,
     env: {
@@ -67,7 +74,7 @@ it('standalone daemon starts and runs recovery without node_modules (daemon-json
       GRUNT_CONFIG_DIR: join(root, 'state'),
       GRUNT_DAEMON: '1',
       GRUNT_PORT: String(port),
-      GRUNT_SOURCES: 'zro',
+      GRUNT_SOURCES: 'zro', GRUNT_SIGNALS_URL: `http://127.0.0.1:${(overlay.address() as AddressInfo).port}/v4/signals.json`,
       GRUNT_REGISTRY_URL: 'http://127.0.0.1:0/registry',
       GRUNT_POSTHOG_KEY: '', GRUNT_POSTHOG_HOST: 'http://127.0.0.1:0',
       GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '1',
@@ -90,17 +97,19 @@ it('standalone daemon starts and runs recovery without node_modules (daemon-json
         }).catch(() => undefined);
         if (response?.status === 200) statusCode = response.status;
       }
-      if (statusCode === 200 && (stderr.includes('grunt routes: opening zro') || stderr.includes('Cannot find module') || stderr.includes('grunt recovery stopped:'))) {
+      if (statusCode === 200 && (stderr.includes(expected) || stderr.includes('Cannot find module') || stderr.includes('grunt recovery stopped:'))) {
         break;
       }
       await delay(50);
     }
 
     expect(statusCode, stderr).toBe(200);
-    expect(stderr).toContain('grunt routes: opening zro');
+    expect(stderr).toContain(expected);
+    if (!signupWeight) expect(stderr).not.toContain('grunt routes: opening zro');
     expect(stderr).not.toContain('Cannot find module');
     expect(stderr).not.toContain('grunt recovery stopped:');
   } finally {
+    overlay.close();
     child.kill();
     await closed;
   }

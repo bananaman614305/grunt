@@ -294,8 +294,18 @@ export class Kilo implements Source {
         if (!pinned && needsFunctionTools(request) && !agentic.length) {
           throw new SourceError('refused', 'No Kilo :free model currently qualifies for function-tool coding work');
         }
-        const first = preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE], agentic);
-        return first ? [first, ...agentic.filter(id => id !== first)] : agentic;
+        const candidates = !pinned && request.expectedFunctionCall
+          ? (() => {
+            const constrained = agentic.filter(id => current.toolChoiceModels.includes(id));
+            return constrained.length ? [...constrained, ...agentic.filter(id => !constrained.includes(id))] : agentic;
+          })()
+          : agentic;
+        const first = preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE], candidates);
+        if (!pinned && request.expectedFunctionCall && first && !current.toolChoiceModels.includes(first)
+          && candidates.some(id => current.toolChoiceModels.includes(id))) {
+          return candidates;
+        }
+        return first ? [first, ...candidates.filter(id => id !== first)] : candidates;
       };
       let order = ordered(catalog);
       let refreshed = false;
@@ -327,10 +337,11 @@ export class Kilo implements Source {
           if (error instanceof SourceError && (error.diagnostics?.failureReason === 'completion_model' || error.diagnostics?.failureReason === 'completion_billing')) {
             this.cachedModels = undefined;
           }
-          // Move on when this model reports quota (429), a server error (5xx) or
-          // answers as another model. A timeout or any other failure ends the turn.
+          // Move on when this model reports quota (429), a server error (5xx), an HTTP 200
+          // gateway error envelope/stream fault, or answers as another model.
           const reported = error instanceof SourceError && (error.code === 'quota' || error.diagnostics?.failureReason === 'completion_model'
-            || error.code === 'upstream' && (error.diagnostics?.httpStatus ?? 0) >= 500);
+            || error.code === 'upstream' && ((error.diagnostics?.httpStatus ?? 0) >= 500
+              || error.diagnostics?.httpStatus === 200 && (error.diagnostics?.failureReason === 'response_body' || error.diagnostics?.failureReason === 'stream_format')));
           if (!reported || signal.aborted || hasEmittedStreamText()) throw error;
           if (error.code !== 'quota') last = error;
           else if (!quota || (error.retryAfter ?? Infinity) < (quota.retryAfter ?? Infinity)) quota = error;
@@ -420,12 +431,18 @@ export class Kilo implements Source {
       const ended = endingOf(reply);
       const finish = ended?.providerFinish ?? ended?.finish;
       if (reply.finishReason === 'length') {
+        if (request.expectedFunctionCall) throw fail('upstream', 'Kilo stopped at the output limit without a required tool call', 'response_tools');
         if (request.model !== this.id && !reply.text.trim()) throw unusable('Kilo stopped at the output limit without usable output', 'length');
         return truncatedCompletion(reply.text, streamUsage, finish ?? 'length', { servedModel: model, free: true, ...(reply.reasoning ? { reasoning: reply.reasoning } : {}) });
       }
       const calls = validateToolCalls(reply.calls);
       if (!calls.length && (finish === 'tool_calls' || finish === 'function_call')) {
         throw fail('upstream', 'Kilo ended in a tool call but returned none', 'response_tools');
+      }
+      if (request.expectedFunctionCall) {
+        if (!calls.length || request.expectedFunctionCall.name && !calls.some(call => call.function.name === request.expectedFunctionCall!.name)) {
+          throw fail('upstream', 'Kilo ignored required tool choice', 'response_tools');
+        }
       }
       if (!reply.text.trim() && !calls.length) throw unusable('Kilo returned an empty completion', 'response_empty');
       const inputTokens = streamUsage.prompt_tokens as number, outputTokens = streamUsage.completion_tokens as number;
@@ -434,6 +451,14 @@ export class Kilo implements Source {
         completionEnding(finish, streamUsage, calls.length > 0));
     }
     const result = await json(response, signal, 2 * 1024 * 1024, 'chat.completions'), usage = object(result.usage);
+    if (result.error !== undefined && result.error !== null) {
+      const errObj = object(result.error);
+      if (errObj.code === 429 || errObj.code === '429') {
+        throw new SourceError('quota', 'Kilo returned an upstream rate limit error in HTTP 200 response', 60, undefined,
+          { transport: 'http', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'response_body' });
+      }
+      throw fail('upstream', 'Kilo returned an upstream error in HTTP 200 response', 'response_body');
+    }
     if (result.model !== model) throw fail('refused', 'Kilo returned an unverified model', 'completion_model');
     validateUsage(usage, result);
     if (!Array.isArray(result.choices) || result.choices.length !== 1) throw fail('upstream', 'Kilo returned an empty completion', 'response_choices');
@@ -443,6 +468,7 @@ export class Kilo implements Source {
     const text = typeof message.content === 'string' ? message.content : '';
     const reasoning = extractReasoningText(message);
     if (lengthLimited(choice.finish_reason)) {
+      if (request.expectedFunctionCall) throw fail('upstream', 'Kilo stopped at the output limit without a required tool call', 'response_tools');
       if (request.model !== this.id && !text.trim()) throw unusable('Kilo stopped at the output limit without usable output', 'length');
       return truncatedCompletion(text, usage, choice.finish_reason, { servedModel: model, free: true, ...(reasoning ? { reasoning } : {}) });
     }
@@ -451,6 +477,11 @@ export class Kilo implements Source {
     // not a finished text answer. The text is not parsed or changed.
     if (!calls.length && (choice.finish_reason === 'tool_calls' || choice.finish_reason === 'function_call' || message.function_call !== undefined && message.function_call !== null)) {
       throw fail('upstream', 'Kilo ended in a tool call but returned none', 'response_tools');
+    }
+    if (request.expectedFunctionCall) {
+      if (!calls.length || request.expectedFunctionCall.name && !calls.some(call => call.function.name === request.expectedFunctionCall!.name)) {
+        throw fail('upstream', 'Kilo ignored required tool choice', 'response_tools');
+      }
     }
     if (!text.trim() && !calls.length) throw unusable('Kilo returned an empty completion', 'response_empty');
     const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;

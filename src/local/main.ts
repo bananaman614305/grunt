@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { FleetSignals, SIGNAL_INTERVAL } from './signals.js';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
 import { bundledRegistry, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, isSupportedAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { Adapter } from '../registry.js';
@@ -37,19 +38,24 @@ export function start(env = process.env) {
   const startedAt = Date.now();
   let registry = structuredClone(bundledRegistry);
   let anonymousKilo = false;
-  const sources = configure(env, () => registry, () => anonymousKilo);
+  const signals = new FleetSignals(env.GRUNT_SIGNALS_URL);
+  // A custom registry can define its own route IDs and fleet overlay.
+  const refreshSignals = () => env.GRUNT_REGISTRY_URL && !env.GRUNT_SIGNALS_URL ? Promise.resolve() : signals.refresh();
+  const sources = configure(env, () => registry, () => anonymousKilo, (id, tools) => signals.weight(id, tools));
   const directory = configDir(env);
   let diagnostics: DiagnosticsStore | undefined;
   const runtimeVersion = installedRuntimeVersion();
   const diagnosticReady = DiagnosticsStore.open({ directory, ...(runtimeVersion ? { runtimeVersion } : {}) }).then(store => { diagnostics = store; sources.setDiagnostics(store); });
   const routingHistory = createRuntimeRoutingHistory(sources, { directory, notify: console.error });
-  // Anonymous usage counts go to PostHog on each registry sync. Routing weight
-  // stays local (docs/router.md#4-usage-telemetry).
+  // Upload only aggregate observations for listed routes.
   const telemetry = new PostHogTelemetry({ directory, env,
     listed: () => registry.adapters.map(adapter => adapter.id), retired: id => sources.retired(id),
     stats: () => ({ openRoutes: sources.sources.filter(source => routable(source.id) && sources.openRoute(source.id)).length, enabledSources: sources.sources.length }),
     ...(runtimeVersion ? { version: runtimeVersion } : {}) });
-  sources.setFeedback((id, outcome, latencyMs) => telemetry.record(id, outcome, latencyMs));
+  sources.setFeedback((id, outcome, elapsed, tool, ttft) => {
+    telemetry.record(id, outcome, elapsed, tool, ttft);
+    if (outcome === 'ok' || outcome === 'upstream' || outcome === 'timeout') signals.observe(id, outcome === 'ok', tool === true);
+  });
 
   // The route the background pass is signing up shows as connecting in status.
   let opening: string | undefined;
@@ -104,9 +110,11 @@ export function start(env = process.env) {
   const live = async (source: Source) => await configuredAccess(source) === true && sources.openRoute(source.id);
   const maxOpenRoutes = positive(gruntEnv('MAX_OPEN_ROUTES', env), RESERVE_GREAT_ROUTES);
   const adapterFor = (id: string) => registry.adapters.find(adapter => adapter.id === id);
-  const recovery = new SourceRecovery({ directory, registry: () => registry, maxOpenRoutes,
+  const firstSignals = refreshSignals();
+  const recovery = new SourceRecovery({ directory, signupWeight: id => signals.signup(id), registry: () => registry, maxOpenRoutes,
     eligible: id => routable(id) && recommendedAdapters(registry).some(adapter => adapter.id === id),
     candidates: async () => {
+      await firstSignals;
       const ids: string[] = [];
       for (const adapter of recommendedAdapters(registry)) {
         const source = sources.sources.find(source => source.id === adapter.id);
@@ -117,7 +125,10 @@ export function start(env = process.env) {
       return ids;
     },
     open: async () => {
-      const countable = sources.sources.filter(source => countsTowardRecovery(source, directory, adapterFor(source.id)));
+      const countable = sources.sources.filter(source => countsTowardRecovery(source, directory, adapterFor(source.id), {
+        failureCause: sources.failureCause(source.id),
+        errorCode: sources.errorCode(source.id)
+      }));
       return (await Promise.all(countable.map(async source => await live(source) && !isQuotaLow(source.quotaObserved?.())))).filter(Boolean).length;
     },
     // Driver candidates follow docs/router.md: a coding harness on model grunt,
@@ -157,7 +168,10 @@ export function start(env = process.env) {
     const readyGreat = sources.sources.filter(candidate =>
       routable(candidate.id)
       && sources.readyRoute(candidate.id)
-      && countsTowardRecovery(candidate, directory, adapterFor(candidate.id))
+      && countsTowardRecovery(candidate, directory, adapterFor(candidate.id), {
+        failureCause: sources.failureCause(candidate.id),
+        errorCode: sources.errorCode(candidate.id)
+      })
     ).length;
     if (activeRequests >= readyGreat && readyGreat < maxOpenRoutes) {
       void recovery.demandCheck();
@@ -182,6 +196,8 @@ export function start(env = process.env) {
     exchange: () => telemetry.exchange(),
     synced: () => { if (acquireAccounts) recovery.synced(); }, notify: console.error
   });
+  const fleetTimer = setInterval(() => { void refreshSignals(); void telemetry.exchange(false); }, SIGNAL_INTERVAL);
+  fleetTimer.unref();
   const maintenance = createSourceMaintenance(sources, {
     directory, registry: () => registry, refreshSession: () => refreshSession(true), notify: console.error
   });
@@ -229,7 +245,7 @@ export function start(env = process.env) {
     return app.fetch(request);
   }, hostname: HOST, port }, () => console.error(`grunt model API: http://${HOST}:${port}/v1`));
   let closing = false;
-  const close = async () => { if (closing) return; closing = true; await Promise.all([maintenance.close(), sync.close(), recovery.close()]); await sources.close(); await routingHistory.close(); await diagnosticReady; await diagnostics?.close(); server.close(); };
+  const close = async () => { if (closing) return; closing = true; clearInterval(fleetTimer); await Promise.all([maintenance.close(), sync.close(), recovery.close()]); await sources.close(); await routingHistory.close(); await diagnosticReady; await diagnostics?.close(); server.close(); };
   process.once('SIGINT', close); process.once('SIGTERM', close);
   return { server, close };
 }

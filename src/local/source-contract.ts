@@ -443,8 +443,17 @@ function usableArguments(value: unknown): string | undefined {
 // later request of that conversation fail validation. A reply that hit its output budget keeps its
 // text as a length-limited completion, whatever finish_reason the provider claimed. Anything else is
 // an invalid sample, so routing records a short bench and the task continues on another source.
-export function guardToolCalls(result: Completion, request: Pick<ModelRequest, 'maxTokens'>): Completion {
+export function guardToolCalls(
+  result: Completion,
+  request: Pick<ModelRequest, 'maxTokens'> & Partial<Pick<ModelRequest, 'tools' | 'expectedFunctionCall' | 'model'>>,
+  options?: { enforceExpectedToolCall?: boolean }
+): Completion {
+  const enforceExpected = options?.enforceExpectedToolCall !== false && request.expectedFunctionCall !== undefined;
+  const expected = request.expectedFunctionCall;
   if (!result.calls?.length) {
+    if (enforceExpected) {
+      throw new SourceError('upstream', 'Source ignored required tool choice and returned no tool call', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+    }
     // A reply that says it ended in a tool call but carries none cannot be executed, and the client would treat the
     // text as a finished answer. Only the provider's own finish_reason decides; text is never inspected or changed.
     const finish = endingOf(result)?.finish, claimed = finish === 'tool_calls' || finish === 'function_call';
@@ -453,14 +462,35 @@ export function guardToolCalls(result: Completion, request: Pick<ModelRequest, '
     if (budget !== undefined && result.outputTokens !== undefined && result.outputTokens >= budget) return withEnding({ ...result, finishReason: 'length' }, { ...endingOf(result), finish: 'length' });
     throw new SourceError('upstream', 'Source ended in a tool call but returned none', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
   }
-  const fixed = result.calls.map(call => usableArguments(call?.function?.arguments));
+  const fixed = result.calls.map(call => {
+    if (!call || typeof call.id !== 'string' || !call.id.trim() || call.type !== 'function'
+      || typeof call.function?.name !== 'string' || !call.function.name.trim()) return undefined;
+    return usableArguments(call.function.arguments);
+  });
   if (fixed.every(text => text !== undefined)) {
     result.calls.forEach((call, index) => { call.function.arguments = fixed[index]!; });
+    if (enforceExpected && expected) {
+      if (expected.name && !result.calls.some(call => call.function.name === expected.name)) {
+        throw new SourceError('upstream', `Source ignored required tool choice "${expected.name}"`, undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+      }
+      if (request.tools?.length) {
+        const declared = new Set(request.tools
+          .filter(tool => tool.type === 'function')
+          .map(tool => (tool.function as { name?: unknown } | undefined)?.name)
+          .filter((name): name is string => typeof name === 'string' && name.length > 0));
+        if (declared.size > 0 && !result.calls.some(call => declared.has(call.function.name))) {
+          throw new SourceError('upstream', 'Source returned only undeclared tool calls for required tool choice', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+        }
+      }
+    }
     return result;
   }
   const budget = request.maxTokens;
   if (result.finishReason === 'length' || budget !== undefined && result.outputTokens !== undefined && result.outputTokens >= budget) {
     const { calls: _dropped, ...kept } = result;
+    if (enforceExpected) {
+      throw new SourceError('upstream', 'Source returned a truncated malformed tool call for required tool choice', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
+    }
     return withEnding({ ...kept, finishReason: 'length' }, { ...endingOf(result), finish: 'length', toolCalls: false });
   }
   throw new SourceError('upstream', 'Source returned a tool call with unparseable arguments', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
@@ -574,5 +604,5 @@ export const toolCapable = (source: Source) => source.supportsFunctionTools === 
 export const bridgedTools = (source: Source) => source.jsonToolBridge === true;
 export const NO_TOOL_SOURCE = 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets';
 // A source that has not produced first output by this time counts as failed.
-export const FIRST_OUTPUT_MS = 45000;
-export const DEFAULT_IDLE_MS = 25000;
+export const FIRST_OUTPUT_MS = 25000;
+export const DEFAULT_IDLE_MS = 22000;
