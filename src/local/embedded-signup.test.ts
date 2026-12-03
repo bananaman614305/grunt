@@ -54,6 +54,7 @@ interface BrokerState {
   forceFinishCalls: number;
   activeSessionId?: string;
   sessions: SignupSession[];
+  invokedCommands: string[];
 }
 type ActFn = (sessionId: string, action: { kind: 'click'; target: string }) => Promise<Record<string, unknown>>;
 
@@ -65,18 +66,23 @@ type ActFn = (sessionId: string, action: { kind: 'click'; target: string }) => P
 function createRealSessionRuntime(input: {
   onDrive: (args: DriveArgs, context: DriveContext, deps: DriveDeps, state: BrokerState) => Promise<Record<string, unknown>>;
   onAct?: ActFn;
+  onClick?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  onExtract?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  onType?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  onNavigate?: (args: Record<string, unknown>) => Promise<Record<string, unknown>>;
   onObserve?: (sessionId: string) => Promise<Record<string, unknown>>;
   onStartHarness?: (opts: { serviceUrl: string }, sessionId: string) => void;
   onBrowserClose?: () => void;
   onFinish?: (sessionId: string) => void;
 }) {
   let seq = 0;
-  const state: BrokerState = { browserStarts: 0, browserCloses: 0, harnessStarts: 0, finishCalls: 0, forceFinishCalls: 0, sessions: [] };
+  const state: BrokerState = { browserStarts: 0, browserCloses: 0, harnessStarts: 0, finishCalls: 0, forceFinishCalls: 0, sessions: [], invokedCommands: [] };
   const createOperator = (session: SignupSession): SignupOperator => {
     state.browserStarts += 1;
     state.sessions.push(session);
     return {
       invoke: async (name, args, _requestId, signal) => {
+        state.invokedCommands.push(name);
         if (name === 'operate_drive') {
           const delivered: { kind: 'api_key'; url: string; fields: Record<string, string> }[] = [];
           const result = await input.onDrive(args as unknown as DriveArgs, {
@@ -100,9 +106,12 @@ function createRealSessionRuntime(input: {
           input.onFinish?.(sessionId);
           return { closed: true, session_id: sessionId };
         }
+        if (name === 'operate_click' && input.onClick) return await input.onClick(args);
         if (name === 'operate_click' && input.onAct) return { observation: await input.onAct(String(args.session_id), { kind: 'click', target: String(args.ref) }) };
         if (name === 'operate_observe' && input.onObserve) return await input.onObserve(String(args.session_id));
-        if (name === 'operate_extract') return { credentials: {} };
+        if (name === 'operate_extract') return input.onExtract ? await input.onExtract(args) : { credentials: {} };
+        if (name === 'operate_type' && input.onType) return await input.onType(args);
+        if (name === 'operate_navigate' && input.onNavigate) return await input.onNavigate(args);
         throw new Error(`unexpected broker command ${name}`);
       },
       close: async () => {
@@ -1188,3 +1197,314 @@ it('lets a paused signup-turn holder resume its open dialog when queued signups 
   expect(receiptRaw).not.toContain(secrets.zro);
   expect(await readZroGrant(directory, {})).toMatchObject({ base_url: 'https://zro.moonmath.ai', token: secrets.zro });
 }, 10000);
+
+it('routes manual operate_navigate, operate_type, and operate_click capture into Grunt local vault without leaking secrets', async () => {
+  const secret = 'sk-zro-manual-click-capture-secret-424242';
+  const brokerNavigates: Record<string, unknown>[] = [];
+  const brokerTypes: Record<string, unknown>[] = [];
+  const brokerClicks: Record<string, unknown>[] = [];
+  const agentResults: Record<string, unknown>[] = [];
+  let captured = false;
+
+  const ensureSession = vi.fn(async () => ({
+    status: 'already_connected' as const,
+    session: embeddedSession,
+    providers: ['google' as const],
+    browserLocation: { kind: 'none' as const }
+  }));
+
+  const { signupRuntime, state } = createRealSessionRuntime({
+    onDrive: async (args, _context, deps) => {
+      if (!args.session_id) {
+        const obs = await deps.startSession({ serviceUrl: args.url! });
+        return {
+          status: 'low_confidence',
+          session_id: obs.session_id,
+          question: 'Need manual steps to mint and copy API key',
+          options: {},
+          done: '',
+          remaining: 'Navigate to keys page and copy key',
+          reason: 'model confidence is below the drive threshold',
+          steps: 2,
+          seconds: 0.8,
+          jev_calls: 1,
+          trajectory: [],
+          observation: {
+            session_id: obs.session_id,
+            url: 'https://zro.moonmath.ai/overview',
+            safe_table: []
+          }
+        };
+      }
+      return {
+        status: captured ? 'complete' : 'low_confidence',
+        session_id: args.session_id,
+        done: captured ? 'Captured via manual click' : '',
+        remaining: '',
+        steps: 1,
+        seconds: 0.4,
+        jev_calls: 1,
+        trajectory: [],
+        observation: {
+          session_id: args.session_id,
+          url: 'https://zro.moonmath.ai/api-keys',
+          safe_table: []
+        }
+      };
+    },
+    onNavigate: async args => {
+      brokerNavigates.push(args);
+      return {
+        observation: {
+          session_id: String(args.session_id),
+          url: String(args.url),
+          navigated: true,
+          safe_table: [
+            ['key-name', 't', 'Key Name'],
+            ['copy-key', 'b', 'Copy API Key']
+          ]
+        }
+      };
+    },
+    onObserve: async sessionId => ({
+      session_id: sessionId,
+      url: 'https://zro.moonmath.ai/api-keys',
+      safe_table: [
+        ['key-name', 't', 'Key Name'],
+        ['copy-key', 'b', 'Copy API Key']
+      ]
+    }),
+    onType: async args => {
+      brokerTypes.push(args);
+      return {
+        observation: {
+          session_id: String(args.session_id),
+          url: 'https://zro.moonmath.ai/api-keys',
+          safe_table: [
+            ['key-name', 't', 'Key Name'],
+            ['copy-key', 'b', 'Copy API Key']
+          ]
+        }
+      };
+    },
+    onClick: async args => {
+      brokerClicks.push(args);
+      captured = true;
+      return {
+        stored: true,
+        storage: 'stored',
+        error: `echoed ${secret}`,
+        delivered_credentials: [
+          {
+            kind: 'api_key',
+            url: 'https://zro.moonmath.ai/api-keys',
+            fields: { api_key: secret }
+          }
+        ],
+        observation: {
+          session_id: String(args.session_id),
+          url: 'https://zro.moonmath.ai/api-keys',
+          safe_table: [['e1', 't', `Revealed ${secret}`]]
+        }
+      };
+    }
+  });
+
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url, init) => {
+    expect(String(url)).toBe('https://zro.moonmath.ai/v1/chat/completions');
+    expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${secret}`);
+    return Response.json({
+      id: 'chatcmpl-zro-manual-click',
+      model: ZRO_DEEPSEEK,
+      choices: [{ message: { role: 'assistant', content: 'ready' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 4, completion_tokens: 1 }
+    });
+  }));
+
+  const squire = new BrowserSquire({ directory, embeddedRuntime: { ensureSession, signupRuntime } });
+  const callSpy = vi.spyOn(squire, 'call');
+  squire.useSignupAgent(async agent => {
+    expect(agent.tools.map(tool => tool.name)).toEqual(
+      expect.arrayContaining(['operate_drive', 'operate_click', 'operate_extract', 'operate_type', 'operate_navigate', 'operate_observe'])
+    );
+    await agent.call('operate_drive', {});
+    agentResults.push(await agent.call('operate_navigate', { url: 'https://zro.moonmath.ai/api-keys' }));
+    agentResults.push(await agent.call('operate_observe', {}));
+    agentResults.push(await agent.call('operate_type', { ref: 'key-name', text: 'grunt' }));
+    // Cross-provider capture on operate_click must be refused before reaching the broker.
+    expect(await agent.call('operate_click', {
+      ref: 'copy-key',
+      capture: { store: { service: 'groq' }, source: { clipboard: true } }
+    })).toMatchObject({ status: 'stopped' });
+    const clickResult = await agent.call('operate_click', {
+      ref: 'copy-key',
+      capture: { store: { service: 'zro', label: 'grunt' }, source: { clipboard: true } }
+    });
+    agentResults.push(clickResult);
+    expect(clickResult).toMatchObject({ stored: true, storage: 'stored' });
+    expect(JSON.stringify(clickResult)).not.toContain(secret);
+    await agent.call('operate_drive', { answer: 'DONE' });
+  });
+
+  try {
+    await squire.connect();
+    await setup(() => {}, ['zro'], { squire, directory });
+    expect(await squire.call('fetch_credential', { action: 'start', reference: 'local-vault:zro' }))
+      .toMatchObject({ status: 'refused' });
+  } finally {
+    await squire.close();
+  }
+
+  expect(brokerNavigates).toEqual([{ session_id: 'prov-session-1', url: 'https://zro.moonmath.ai/api-keys' }]);
+  expect(brokerTypes).toEqual([{ session_id: 'prov-session-1', ref: 'key-name', text: 'grunt' }]);
+  expect(brokerClicks).toEqual([{
+    session_id: 'prov-session-1',
+    ref: 'copy-key',
+    capture: { store: { service: 'zro', label: 'grunt' }, source: { clipboard: true } }
+  }]);
+  expect(state.invokedCommands).not.toContain('fetch_credential');
+  expect(state.invokedCommands).not.toContain('use_credential');
+  const rawCallResults = await Promise.all(callSpy.mock.results.map(item => Promise.resolve(item.value)));
+  expect(JSON.stringify(rawCallResults)).not.toContain(secret);
+  expect(JSON.stringify(agentResults)).not.toContain(secret);
+  expect(await readVaultEntry('zro', directory)).toMatchObject({
+    api_key: secret,
+    origin: 'https://zro.moonmath.ai',
+    source: 'squire'
+  });
+  const receiptRaw = await readFile(join(directory, 'zro.json'), 'utf8');
+  expect(receiptRaw).not.toContain(secret);
+  expect(await readZroGrant(directory, {})).toMatchObject({ base_url: 'https://zro.moonmath.ai', token: secret });
+});
+
+it.each(['capture', 'store'] as const)(
+  'routes manual operate_extract (%s) through BrowserSquire into Grunt local vault and redacts raw secrets',
+  async mode => {
+    const secret = `sk-zro-manual-extract-${mode}-secret-778899`;
+    const writeUuid = '3f2b8c1e-9d4a-4e6f-a1b2-c3d4e5f60718';
+    const brokerExtracts: Record<string, unknown>[] = [];
+    const directResults: Record<string, unknown>[] = [];
+    let captured = false;
+
+    const ensureSession = vi.fn(async () => ({
+      status: 'already_connected' as const,
+      session: embeddedSession,
+      providers: ['google' as const],
+      browserLocation: { kind: 'none' as const }
+    }));
+
+    const { signupRuntime, state } = createRealSessionRuntime({
+      onDrive: async (args, _context, deps) => {
+        if (!args.session_id) {
+          const obs = await deps.startSession({ serviceUrl: args.url! });
+          return {
+            status: 'low_confidence',
+            session_id: obs.session_id,
+            question: 'Extract revealed API key',
+            options: {},
+            done: '',
+            remaining: 'Capture revealed API key',
+            reason: 'model confidence is below the drive threshold',
+            steps: 2,
+            seconds: 0.7,
+            jev_calls: 1,
+            trajectory: [],
+            observation: {
+              session_id: obs.session_id,
+              url: 'https://zro.moonmath.ai/api-keys',
+              safe_table: [['e1', 't', 'API key']]
+            }
+          };
+        }
+        return {
+          status: captured ? 'complete' : 'low_confidence',
+          session_id: args.session_id,
+          done: captured ? 'Captured via manual extract' : '',
+          remaining: '',
+          steps: 1,
+          seconds: 0.3,
+          jev_calls: 1,
+          trajectory: [],
+          observation: {
+            session_id: args.session_id,
+            url: 'https://zro.moonmath.ai/api-keys',
+            safe_table: []
+          }
+        };
+      },
+      onExtract: async args => {
+        if (!args.capture && !args.store) return { credentials: {} };
+        brokerExtracts.push(args);
+        captured = true;
+        return {
+          stored: true,
+          storage: 'stored',
+          write_id: writeUuid,
+          error: `debug leaked ${secret}`,
+          delivered_credentials: [
+            {
+              kind: 'api_key',
+              url: 'https://zro.moonmath.ai/api-keys',
+              fields: { api_key: secret }
+            }
+          ],
+          observation: {
+            session_id: String(args.session_id),
+            url: 'https://zro.moonmath.ai/api-keys',
+            safe_table: [['e1', 't', `Key value ${secret}`]]
+          }
+        };
+      }
+    });
+
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (url, init) => {
+      expect(String(url)).toBe('https://zro.moonmath.ai/v1/chat/completions');
+      expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${secret}`);
+      return Response.json({
+        id: `chatcmpl-zro-manual-extract-${mode}`,
+        model: ZRO_DEEPSEEK,
+        choices: [{ message: { role: 'assistant', content: 'ready' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 4, completion_tokens: 1 }
+      });
+    }));
+
+    const extractPayload = mode === 'capture'
+      ? { capture: { store: { service: 'zro', label: 'grunt' }, source: { role: 'textbox', name: 'API key' } } }
+      : { store: { service: 'zro', label: 'grunt' } };
+
+    const squire = new BrowserSquire({ directory, embeddedRuntime: { ensureSession, signupRuntime } });
+    const callSpy = vi.spyOn(squire, 'call');
+    squire.useSignupAgent(async agent => {
+      await agent.call('operate_drive', {});
+      const extractResult = await agent.call('operate_extract', extractPayload);
+      directResults.push(extractResult);
+      expect(extractResult).toMatchObject({ stored: true, storage: 'stored', write_id: writeUuid });
+      expect(JSON.stringify(extractResult)).not.toContain(secret);
+      await agent.call('operate_drive', { answer: 'DONE' });
+    });
+
+    try {
+      await squire.connect();
+      await setup(() => {}, ['zro'], { squire, directory });
+      expect(await squire.call('fetch_credential', { action: 'start', reference: 'local-vault:zro' }))
+        .toMatchObject({ status: 'refused' });
+    } finally {
+      await squire.close();
+    }
+
+    expect(brokerExtracts).toEqual([{ session_id: 'prov-session-1', ...extractPayload }]);
+    expect(state.invokedCommands).not.toContain('fetch_credential');
+    expect(state.invokedCommands).not.toContain('use_credential');
+    const rawCallResults = await Promise.all(callSpy.mock.results.map(item => Promise.resolve(item.value)));
+    expect(JSON.stringify(rawCallResults)).not.toContain(secret);
+    expect(JSON.stringify(directResults)).not.toContain(secret);
+    expect(await readVaultEntry('zro', directory)).toMatchObject({
+      api_key: secret,
+      origin: 'https://zro.moonmath.ai',
+      source: 'squire'
+    });
+    const receiptRaw = await readFile(join(directory, 'zro.json'), 'utf8');
+    expect(receiptRaw).not.toContain(secret);
+    expect(await readZroGrant(directory, {})).toMatchObject({ base_url: 'https://zro.moonmath.ai', token: secret });
+  }
+);

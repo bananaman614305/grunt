@@ -63,7 +63,8 @@ import type {
   ManagedEmbeddedSignupSession,
   SignupAgent,
   SignupCeremonyOpenInfo,
-  SignupSession
+  SignupSession,
+  SignupTypeInput
 } from './signup-mcp.js';
 import type { SquireResolutionOptions } from './squire-client-path.js';
 import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
@@ -450,8 +451,23 @@ const EMBEDDED_SIGNUP_TOOLS: Tool[] = [
   },
   {
     name: 'operate_click',
-    description: 'Click a safe control ref on the live embedded signup page.',
-    inputSchema: { type: 'object', properties: { ref: { type: 'string' } }, required: ['ref'] }
+    description: 'Click a safe control ref on the live embedded signup page, optionally capturing a revealed or copied key into Grunt local vault.',
+    inputSchema: { type: 'object', properties: { ref: { type: 'string' }, capture: { type: 'object' } }, required: ['ref'] }
+  },
+  {
+    name: 'operate_extract',
+    description: 'Capture a revealed API key from the live embedded signup page directly into Grunt local vault.',
+    inputSchema: { type: 'object', properties: { store: { type: 'object' }, capture: { type: 'object' } } }
+  },
+  {
+    name: 'operate_type',
+    description: 'Type non-password text into an observed input control ref on the live embedded signup page.',
+    inputSchema: { type: 'object', properties: { ref: { type: 'string' }, text: { type: 'string' } }, required: ['ref', 'text'] }
+  },
+  {
+    name: 'operate_navigate',
+    description: 'Navigate the live embedded signup session to an http or https URL.',
+    inputSchema: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] }
   },
   {
     name: 'operate_observe',
@@ -471,17 +487,23 @@ export const PROVIDER_HINTS = ' Provider hints for a new signup (page, control, 
 // Squire's explicit capture stores one revealed textbox/code value, or retries
 // an unresolved write by write_id. Only this provider's vault entry is allowed.
 // Returns undefined when absent and null when it is not acceptable.
-function signupCapture(value: unknown, provider: string): ObjectValue | undefined | null {
+function signupCapture(
+  value: unknown,
+  provider: string,
+  options: { allowClipboard?: boolean; allowWriteId?: boolean } = {}
+): ObjectValue | undefined | null {
   if (value === undefined) return undefined;
   const capture = object(value), store = object(capture.store), source = object(capture.source);
-  if (Object.keys(capture).some(key => !['store', 'source', 'write_id'].includes(key)) || store.service !== provider) return null;
+  const allowedKeys = options.allowWriteId === false ? ['store', 'source'] : ['store', 'source', 'write_id'];
+  if (Object.keys(capture).some(key => !allowedKeys.includes(key)) || store.service !== provider) return null;
   if (capture.write_id !== undefined && (typeof capture.write_id !== 'string' || !writeId.test(capture.write_id))) return null;
   const container = source.container === undefined ? undefined : object(source.container);
   if (container && (!['dialog', 'region'].includes(String(container.role)) || Object.keys(container).some(key => !['role', 'name'].includes(key)))) return null;
   const named = (keys: string[]) => Object.keys(source).every(key => keys.includes(key));
   const role = ['textbox', 'code'].includes(String(source.role)) && named(['role', 'name', 'container']) && (source.name === undefined || typeof source.name === 'string');
   const selector = typeof source.selector === 'string' && source.selector.length > 0 && named(['selector', 'container']);
-  if (!role && !selector) return null;
+  const clipboard = options.allowClipboard === true && source.clipboard === true && named(['clipboard']);
+  if (!role && !selector && !clipboard) return null;
   return { store, source, ...(typeof capture.write_id === 'string' ? { write_id: capture.write_id } : {}) };
 }
 const object = (value: unknown): ObjectValue => value && typeof value === 'object' && !Array.isArray(value) ? value as ObjectValue : {};
@@ -726,8 +748,62 @@ export class BrowserSquire implements SetupSquire {
             throw new Error(`Embedded signup session ${sessionId || '(missing)'} is closed or unavailable`);
           }
           if (!ref) throw new Error('operate_click requires a non-empty ref');
-          const observation = await tracked.handle.click(ref);
-          return { content: [], structuredContent: { session_id: sessionId, observation } };
+          const capture = args.capture && typeof args.capture === 'object' && !Array.isArray(args.capture)
+            ? args.capture as NonNullable<Parameters<ManagedEmbeddedSignupSession['click']>[1]>['capture']
+            : undefined;
+          const summary = await tracked.handle.click(ref, capture ? { capture } : undefined);
+          return { content: [], structuredContent: { ...summary, session_id: sessionId, observation: summary } };
+        }
+        if (name === 'operate_extract') {
+          const sessionId = typeof args.session_id === 'string' ? args.session_id : '';
+          const tracked = this.embeddedSessions.get(sessionId);
+          if (!tracked || tracked.handle.closed) {
+            throw new Error(`Embedded signup session ${sessionId || '(missing)'} is closed or unavailable`);
+          }
+          const capture = args.capture && typeof args.capture === 'object' && !Array.isArray(args.capture)
+            ? args.capture as NonNullable<Parameters<ManagedEmbeddedSignupSession['extract']>[0]>['capture']
+            : undefined;
+          const store = args.store && typeof args.store === 'object' && !Array.isArray(args.store)
+            ? args.store as NonNullable<Parameters<ManagedEmbeddedSignupSession['extract']>[0]>['store']
+            : undefined;
+          const extractOptions: Parameters<ManagedEmbeddedSignupSession['extract']>[0] = {
+            ...(capture ? { capture } : {}),
+            ...(store ? { store } : {})
+          };
+          const summary = await tracked.handle.extract(
+            Object.keys(extractOptions).length ? extractOptions : undefined
+          );
+          return { content: [], structuredContent: { ...summary, session_id: sessionId, observation: summary } };
+        }
+        if (name === 'operate_type') {
+          const sessionId = typeof args.session_id === 'string' ? args.session_id : '';
+          const ref = typeof args.ref === 'string' ? args.ref.trim() : '';
+          const tracked = this.embeddedSessions.get(sessionId);
+          if (!tracked || tracked.handle.closed) {
+            throw new Error(`Embedded signup session ${sessionId || '(missing)'} is closed or unavailable`);
+          }
+          if (!ref) throw new Error('operate_type requires a non-empty ref');
+          const hasText = typeof args.text === 'string';
+          const hasSlot = typeof args.slot === 'string' && args.slot.trim().length > 0;
+          if (hasText === hasSlot) throw new Error('operate_type requires either text or a non-empty slot');
+          const input: SignupTypeInput = hasSlot
+            ? { slot: (args.slot as string).trim() }
+            : { text: args.text as string };
+          const summary = await tracked.handle.type(ref, input);
+          return { content: [], structuredContent: { ...summary, session_id: sessionId, observation: summary } };
+        }
+        if (name === 'operate_navigate') {
+          const sessionId = typeof args.session_id === 'string' ? args.session_id : '';
+          const url = typeof args.url === 'string' ? args.url.trim() : '';
+          const tracked = this.embeddedSessions.get(sessionId);
+          if (!tracked || tracked.handle.closed) {
+            throw new Error(`Embedded signup session ${sessionId || '(missing)'} is closed or unavailable`);
+          }
+          if (!/^https?:\/\//i.test(url) || !URL.canParse(url)) {
+            throw new Error('operate_navigate requires a valid http or https url');
+          }
+          const summary = await tracked.handle.navigate(url);
+          return { content: [], structuredContent: { ...summary, session_id: sessionId, observation: summary } };
         }
         if (name === 'operate_observe') {
           const sessionId = typeof args.session_id === 'string' ? args.session_id : '';
@@ -736,7 +812,7 @@ export class BrowserSquire implements SetupSquire {
             throw new Error(`Embedded signup session ${sessionId || '(missing)'} is closed or unavailable`);
           }
           const observation = await tracked.handle.observe(args.format === 'full' ? 'full' : 'compact');
-          return { content: [], structuredContent: { session_id: sessionId, observation } };
+          return { content: [], structuredContent: { ...observation, session_id: sessionId, observation } };
         }
         if (name === 'operate_finish') {
           if (typeof args.session_id === 'string') {
@@ -1445,7 +1521,11 @@ export class BrowserSquire implements SetupSquire {
             const label = Array.isArray(control) ? String(control[2] ?? '') : '';
             const safe = name === 'operate_type' ? Array.isArray(control) && !password.test(`${String(ref)} ${label}`.replace(/[_|-]/g, ' ')) : guardedSignupChoice(String(ref), label);
             if (!safe) return { status: 'stopped', reason: name === 'operate_type' && control ? 'Type into a field other than a password; operate_drive fills passwords' : 'Observe and choose a safe browser control: use a ref from the latest operate_observe result' };
-            if (name === 'operate_click') args = { ref };
+            if (name === 'operate_click') {
+              const capture = signupCapture(args.capture, provider, { allowClipboard: true, allowWriteId: false });
+              if (capture === null) return { status: 'stopped', reason: 'Capture directly into this provider’s vault entry' };
+              args = { ref, ...(capture ? { capture } : {}) };
+            }
             if (name === 'operate_type') args = { ref, text };
             if (name === 'operate_select') {
               const values = Array.isArray(args.values) ? args.values : [];
