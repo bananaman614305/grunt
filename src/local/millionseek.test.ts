@@ -76,7 +76,8 @@ it.each([
       expect(response.status).toBe(429);
       expect(response.headers.get('retry-after')).toBe(hint);
     } else {
-      expect(response.status).toBe(402);
+      // An exhausted pool is a wait: Grunt answers 429, never 402.
+      expect(response.status).toBe(429);
       expect((await response.json()).error.message).toContain('earliest reset in 9h');
     }
   } finally { await sources.close(); }

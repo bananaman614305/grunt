@@ -235,8 +235,8 @@ it('never returns to a failed source in the same request after its short cooldow
 });
 it.each([
   [503, 0, 1],
-  [503, 7200, 7200],
-  [503, 172800, 86400],
+  [503, 7200, 900],
+  [503, 172800, 900],
   [503, Infinity, 60],
   [503, -1, 60],
   [undefined, 4, 900],
@@ -257,14 +257,15 @@ it('benches a source only briefly when its reply held an invalid function call',
   await sources.complete(request, AbortSignal.timeout(1000));
   expect(sources.status().sources[0]).toMatchObject({ id: 'runcrate', state: 'error', retryAt: now + 30 * 1000 });
 });
-it('does not report another source cooldown when an explicitly named source is unavailable', async () => {
+it('does not report another source cooldown and reaches an explicitly named source whose admission check says unavailable', async () => {
   const runcrate = source('runcrate'), kilo = source('kilo'), opencode = source('opencode');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Unavailable', 4, undefined, { httpStatus: 529 }));
   vi.mocked(opencode.available).mockResolvedValue(false);
   const sources = new Sources([runcrate, kilo, opencode], { registry: () => bundledRegistry, random: () => 0, now: () => 1000 });
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'kilo done' });
   await expect(sources.complete({ ...request, model: 'opencode', userMessages: ['explicit task'] }, AbortSignal.timeout(1000)))
-    .rejects.toMatchObject({ code: 'quota', retryAfter: undefined });
+    .resolves.toEqual({ text: 'opencode done' });
+  expect(runcrate.complete).toHaveBeenCalledOnce();
 });
 it.each([[false, '4'], [true, null]] as const)('reports the actionable retry after a RunCrate 529, slow fallback=%s', async (slowFallback, retryAfter) => {
   let now = 1000;

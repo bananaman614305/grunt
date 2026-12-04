@@ -47,8 +47,8 @@ function ask(content: string, patch: Partial<ModelRequest> = {}): ModelRequest {
   return { model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: [readTool], stream: false, ...patch };
 }
 
-it('demotes a degraded route behind healthy peers, unpins a degraded session, and recovers via a bounded half-open trial', async () => {
-  let now = 100_000;
+it('demotes a degraded route to a small share behind healthy peers, unpins a degraded session, and recovers via a bounded half-open trial', async () => {
+  let now = 100_000, draw = 0;
   const degradedGreat = makeSource('beatapi', { complete: async () => ({ text: 'beatapi' }) });
   const healthyPossible = makeSource('kilo', { complete: async () => ({ text: 'kilo' }) });
   const observation = new SourceStatus([degradedGreat.id, healthyPossible.id], () => now);
@@ -58,7 +58,7 @@ it('demotes a degraded route behind healthy peers, unpins a degraded session, an
       ...bundledRegistry,
       adapters: [adapterOf('beatapi', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })]
     }),
-    random: () => 0,
+    random: () => draw,
     now: () => now
   });
   routers.push(router);
@@ -78,9 +78,14 @@ it('demotes a degraded route behind healthy peers, unpins a degraded session, an
   // Clear beatapi's availability mark (simulating cooldown expiry) while its rolling health remains degraded.
   degradedGreat.complete.mockResolvedValue({ text: 'beatapi-healed' });
   observation.healthy('beatapi');
-  // A healthy peer takes over a degraded pin.
+  // A healthy peer takes over a degraded pin. The degraded route keeps only a small share of the draw:
+  // the lowest draws still reach it.
+  draw = 0.5;
   expect((await router.complete(ask('turn 2', { sessionId: 'degrade-sess' }), AbortSignal.timeout(2000))).text).toBe('kilo');
   expect((await router.complete(ask('fresh turn'), AbortSignal.timeout(2000))).text).toBe('kilo');
+  draw = 0;
+  expect((await router.complete(ask('small share'), AbortSignal.timeout(2000))).text).toBe('beatapi-healed');
+  expect(observation.routeHealth('beatapi', 'interactive-tools')).toMatchObject({ state: 'degraded' });
 
   // After DEGRADED_TRIAL_COOLDOWN_MS, beatapi re-enters for one bounded half-open trial and recovers to healthy on clean pass.
   now += DEGRADED_TRIAL_COOLDOWN_MS + 1;
@@ -109,7 +114,8 @@ it('keeps legitimate tool_choice auto text finishes passing while flagging susta
   }
   expect(observation.hasToolAnomaly('kilo')).toBe(true);
   expect(router.needsToolProbe('kilo')).toBe(true);
-  await expect(router.complete(ask('quarantined'), AbortSignal.timeout(2000))).rejects.toThrow();
+  // The anomaly lowers the route's share of tool draws; as the only route it still answers.
+  await expect(router.complete(ask('quarantined'), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Plain text final answer.' });
   router.verified('kilo', false);
   expect(observation.hasToolAnomaly('kilo')).toBe(true);
   router.verified('kilo', true);

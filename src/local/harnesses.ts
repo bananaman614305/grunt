@@ -456,8 +456,9 @@ function gruntRouteError(message) {
   try {
     const body = JSON.parse(message.slice(prefix[0].length));
     const error = body?.error ?? body;
-    const unavailable = prefix[1] === '402' ? error?.type === 'pool_exhausted'
-      : error?.type === 'server_error' && error.code === 'quota';
+    // Grunt answers an exhausted pool with 429 (older versions sent 402).
+    const unavailable = error?.type === 'pool_exhausted'
+      || prefix[1] === '429' && error?.type === 'server_error' && error.code === 'quota';
     return unavailable ? error : null;
   } catch {
     return null;

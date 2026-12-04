@@ -2,7 +2,7 @@ import { DeclarativeApi } from './declarative-api.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
-import { StickyRouter } from './routing.js';
+import { EMULATED_TOOLS_SHARE, StickyRouter } from './routing.js';
 import { SourceError } from './source.js';
 import { ConsentSource } from './consent-source.js';
 import { Kilo } from './kilo.js';
@@ -11,7 +11,8 @@ import { Perch } from './perch.js';
 import { Pollinations } from './pollinations.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 
-// A fresh tool draw prefers healthy native tool routes over JSON bridges.
+// A fresh tool draw prefers healthy native tool routes over JSON bridges by weight: a bridge keeps a
+// reduced share (EMULATED_TOOLS_SHARE) instead of being skipped.
 const routers: StickyRouter[] = [];
 afterEach(async () => { await Promise.all(routers.splice(0).map(router => router.close())); });
 const read = { type: 'function' as const, function: { name: 'read', parameters: { type: 'object' } } };
@@ -31,19 +32,24 @@ function pool(items: Source[], attempt: (source: Source, request: ModelRequest, 
 const answer = async (item: Source) => ({ text: item.id });
 const mixed = () => [source('mistral-vibe', true), source('perch', true), source('kilo'), source('livekit'), source('runcrate')];
 
-it.each([0, 0.2, 0.5, 0.99])('draws a native source for a first request with tools whatever the draw (%s)', async random => {
+it('keeps bridged sources in a first tool draw with a reduced share next to open native sources', async () => {
   const picked: string[] = [];
-  const router = pool(mixed(), async item => { picked.push(item.id); return answer(item); }, { random: () => random });
-  const result = await router.complete(ask('first draw'), AbortSignal.timeout(2000));
-  expect(['kilo', 'livekit', 'runcrate']).toContain(result.text);
-  expect(picked).toEqual([result.text]);
+  for (let step = 0; step < 20; step++) {
+    const router = pool(mixed(), async item => { picked.push(item.id); return answer(item); }, { random: () => step / 20 });
+    await router.complete(ask(`first draw ${step}`), AbortSignal.timeout(2000));
+  }
+  const bridged = picked.filter(id => id === 'mistral-vibe' || id === 'perch').length;
+  expect(picked).toHaveLength(20);
+  expect(EMULATED_TOOLS_SHARE).toBeLessThan(1);
+  expect(bridged).toBeGreaterThan(0);
+  expect(bridged).toBeLessThan(20 - bridged);
 });
 
 it('keeps relative native weights within each tool tier', async () => {
   const picks = async (random: number) => {
     const picked: string[] = [];
-    const items = [source('mistral-vibe', true), source('perch', true), source('kilo'), source('livekit'), source('beatapi')];
-    const router = pool(items, async item => { picked.push(item.id); return answer(item); }, { random: () => random }, { 'mistral-vibe': 100, perch: 100, kilo: 1, livekit: 3, beatapi: 1 });
+    const items = [source('kilo'), source('livekit'), source('beatapi')];
+    const router = pool(items, async item => { picked.push(item.id); return answer(item); }, { random: () => random }, { kilo: 1, livekit: 3, beatapi: 1 });
     await router.complete(ask(`weights ${random}`), AbortSignal.timeout(2000));
     return picked[0];
   };
@@ -65,23 +71,16 @@ it.each(['disabled', 'unavailable'])('draws a bridged tool route when the native
   await expect(router.complete(ask('bridge available'), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'mistral-vibe' });
 });
 
-it('tries eligible native sources before falling back to a JSON bridge', async () => {
+it('answers from a JSON bridge when every native source fails', async () => {
   const picked: string[] = [];
   const router = pool(mixed(), async item => {
     picked.push(item.id);
     if (['kilo', 'livekit', 'runcrate'].includes(item.id)) throw new SourceError('upstream', 'overloaded', 30);
     return answer(item);
-  });
-  await expect(router.complete(ask('fallback'), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'mistral-vibe' });
-  expect(picked.slice(0, -1).sort()).toEqual(['kilo', 'livekit', 'runcrate']);
-  expect(picked.at(-1)).toBe('mistral-vibe');
-});
-
-it('does not take a bridged source while a native fallback is eligible', async () => {
-  const picked: string[] = [];
-  const router = pool(mixed(), async item => { picked.push(item.id); if (item.id === 'kilo') throw new SourceError('quota', 'limit', 3600); return answer(item); });
-  await expect(router.complete(ask('native fallback'), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'livekit' });
-  expect(picked).toEqual(['kilo', 'livekit']);
+  }, { random: () => 0.99 });
+  const result = await router.complete(ask('fallback'), AbortSignal.timeout(2000));
+  expect(['mistral-vibe', 'perch']).toContain(result.text);
+  expect(picked.at(-1)).toBe(result.text);
 });
 
 it('keeps a healthy session pinned to a bridged source when tools are attached', async () => {
@@ -115,23 +114,22 @@ it('uses a ready bridge while the native source is still checking availability',
   } finally { pending.open(); }
 });
 
-it('spreads concurrent tool tasks across idle native sources and never to a bridged one', async () => {
+it('spreads concurrent tool tasks across idle sources', async () => {
   const picked: string[] = [], hold = gate();
   const router = pool(mixed(), async item => { picked.push(item.id); await hold.promise; return answer(item); });
   const tasks = [1, 2, 3].map(n => router.complete(ask(`subagent ${n}`), AbortSignal.timeout(5000)));
   await vi.waitFor(() => expect(picked).toHaveLength(3));
-  expect([...picked].sort()).toEqual(['kilo', 'livekit', 'runcrate']);
+  expect(new Set(picked).size).toBe(3);
   hold.open();
   await Promise.all(tasks);
 });
 
-it('shares busy native sources when there are more subagents than idle native sources, leaving bridged ones unused', async () => {
+it('spreads more subagents than native sources across idle routes first', async () => {
   const picked: string[] = [], hold = gate();
   const router = pool(mixed(), async item => { picked.push(item.id); await hold.promise; return answer(item); });
   const tasks = [1, 2, 3, 4, 5].map(n => router.complete(ask(`crowd ${n}`), AbortSignal.timeout(5000)));
   await vi.waitFor(() => expect(picked).toHaveLength(5));
-  expect(new Set(picked.slice(0, 3)).size).toBe(3);
-  expect(picked.filter(id => id === 'mistral-vibe' || id === 'perch')).toEqual([]);
+  expect(new Set(picked).size).toBe(5);
   hold.open();
   await Promise.all(tasks);
 });

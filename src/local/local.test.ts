@@ -62,8 +62,9 @@ it('models, failover, last typed error and loopback binding', async () => {
   expect((await (await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: {'Content-Type':'application/json'}, body })).json()).choices[0].message.content).toBe('hello');
   for (const path of paths) {
     const response = await createLocalApp(new Sources([bad])).request(`http://localhost:8788/v1/${path}`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ input: 'hello', messages: [{ role: 'user', content: 'hello' }] }) });
-    expect(response.status).toBe(402);
-    expect(response.headers.get('x-should-retry')).toBe('false');
+    expect(response.status).toBe(429);
+    expect(response.headers.get('x-should-retry')).toBeNull();
+    expect(Number(response.headers.get('retry-after'))).toBeGreaterThan(0);
     expect((await response.json()).error.code).toBe('globally_exhausted');
   }
   const server = serve({ fetch: app.fetch, hostname: HOST, port: 0 });

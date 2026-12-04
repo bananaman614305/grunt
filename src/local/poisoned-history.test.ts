@@ -186,11 +186,12 @@ it('keeps the retryable error for the incident mix: five local refusals plus an 
   expect(error).toMatchObject({ code: 'quota' }); expect(error.retryAfter).toBeGreaterThan(0);
   expect(error.message).toMatch(/5 adapters refused/);
 });
-it('keeps the retryable error when a limited or pending adapter might still serve the request', async () => {
+it('tries an adapter whose admission read says limited, and keeps the retryable error while one is pending setup', async () => {
+  // A quota read is metadata only: the limited adapter is tried last, and refusing locally too makes the request invalid.
   const r = router(['kilo', 'runcrate'], async () => { throw requestRefusal('refused'); }, { limited: ['runcrate'] });
   const error = await r.complete(input, AbortSignal.timeout(1000)).catch(e => e);
   await r.close();
-  expect(error).not.toBeInstanceOf(RequestError); expect(error).toMatchObject({ code: 'quota' });
+  expect(error).toBeInstanceOf(RequestError);
   const pending = router(['kilo', 'runcrate'], async () => { throw requestRefusal('refused'); }, { pending: ['runcrate'] });
   const waiting = await pending.complete(input, AbortSignal.timeout(1000)).catch(e => e);
   await pending.close();

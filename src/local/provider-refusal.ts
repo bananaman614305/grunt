@@ -1,5 +1,5 @@
 import { readFile, rm } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DelegatingSource } from './delegating-source.js';
 import { writePrivateFileAtomic } from './private-file.js';
@@ -12,10 +12,13 @@ import { observeAvailabilityFailure, withAvailabilityFailureCapture } from './pr
 // banned, has refused this account. Signing up again only makes more accounts
 // and can get the provider to ban them all, so setup records the refusal here,
 // the daemon stops routing to the source, and no new signup starts until the
-// person clears it with `usegrunt add <provider> --force`.
+// person clears it with `usegrunt add <provider> --force`. Routing treats a refusal as a short bench
+// only: automatic routing skips the source for ROUTING_REFUSAL_MS after the refusal, then sends one
+// real request again, and a request that names the source always reaches it. A success clears the record.
 // Each provider has its own marker file, written by atomic rename and cleared by
 // removal, so concurrent setup runs never rewrite another provider's record.
 const DIRECTORY = 'refused-providers';
+export const ROUTING_REFUSAL_MS = 15 * 60 * 1000;
 export interface ProviderRefusal { reason: string; http_status?: number; refused_at: string }
 const markerPath = (directory: string, provider: string) => {
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(provider) || provider.includes('..')) throw new Error('Invalid provider id');
@@ -94,8 +97,16 @@ export async function assertProviderNotRefused(directory: string, provider: stri
 
 // Switches a refused source off in the daemon until the refusal is cleared.
 export class RefusalSource extends DelegatingSource {
-  constructor(source: Source, private directory: string) { super(source); }
-  override accountRefused() { return existsSync(markerPath(this.directory, this.id)); }
+  constructor(source: Source, private directory: string, private now: () => number = Date.now) { super(source); }
+  override accountRefused() {
+    const path = markerPath(this.directory, this.id);
+    if (!existsSync(path)) return false;
+    let refusedAt = NaN;
+    try { refusedAt = Date.parse(String((JSON.parse(readFileSync(path, 'utf8')) as Partial<ProviderRefusal> | null)?.refused_at)); }
+    catch { /* A damaged record still blocks signup but not routing. */ }
+    const age = this.now() - refusedAt;
+    return Number.isFinite(age) && age < ROUTING_REFUSAL_MS;
+  }
   private async run<T>(operation: () => Promise<T>): Promise<T> {
     try { return await operation(); }
     catch (error) {
@@ -119,7 +130,9 @@ export class RefusalSource extends DelegatingSource {
   }
   async complete(request: ModelRequest, signal: AbortSignal, output?: () => void, beforeNativeWork?: () => void) {
     signal.throwIfAborted();
-    if (this.accountRefused()) throw new SourceError('refused', `${this.id} refused this account; run usegrunt add ${this.id} --force to retry`);
-    return this.run(() => super.complete(request, signal, output, beforeNativeWork));
+    const result = await this.run(() => super.complete(request, signal, output, beforeNativeWork));
+    // The provider just served this account, so the refusal no longer holds.
+    if (existsSync(markerPath(this.directory, this.id))) await clearProviderRefusal(this.directory, this.id).catch(() => false);
+    return result;
   }
 }

@@ -219,12 +219,12 @@ it('uses a healthy text route for fresh user images while keeping quota waits fo
   expect(userServed.status).toBe(200);
   expect(seen(items[0]!)[0]!.messages[0]!.content).toBe(`describe\n${FRESH_NOTE}`);
 
-  // Long cooldown: system images fail with 402, while user images and old history still answer via the healthy text route.
+  // Long cooldown: system images fail with 429, while user images and old history still answer via the healthy text route.
   now += 200_000;
   vi.mocked(capable.complete).mockRejectedValue(new SourceError('quota', 'daily limit', 6 * 3600));
   await sources.complete({ ...imageOnlyRequest, messages: [{ role: 'user', content: 'prime again' }] }, AbortSignal.timeout(2000)).catch(() => undefined);
   const systemExhausted = await post(app, 'chat/completions', systemBody);
-  expect(systemExhausted.status).toBe(402);
+  expect(systemExhausted.status).toBe(429);
   const freshUser = await post(app, 'messages', messagesBody([image]));
   expect(freshUser.status).toBe(200);
   expect(seen(items[0]!).at(-1)!.messages[0]!.content).toBe(FRESH_NOTE);
@@ -479,7 +479,7 @@ it('rejects X-Grunt-Require-Image: 1 when no image-capable route is available in
   expect(noVision.status).toBe(400);
   expect(textOnly.items.flatMap(seen)).toHaveLength(0);
 
-  // Pool where the only image-capable route is exhausted -> HTTP 402, healthy text-only route is never tried.
+  // Pool where the only image-capable route is exhausted -> HTTP 429, healthy text-only route is never tried.
   const exhausted = pool({ ids: ['zro', 'kilo'], image: ['kilo'] });
   vi.mocked(exhausted.items.find(item => item.id === 'kilo')!.complete).mockRejectedValue(new SourceError('quota', 'daily limit', 6 * 3600));
   const blocked = await post(exhausted.app, 'chat/completions', {
@@ -487,6 +487,6 @@ it('rejects X-Grunt-Require-Image: 1 when no image-capable route is available in
     stream: false,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'are the units drawn on the road?' }, chatImage] }]
   }, { 'X-Grunt-Require-Image': '1' });
-  expect(blocked.status).toBe(402);
+  expect(blocked.status).toBe(429);
   expect(seen(exhausted.items.find(item => item.id === 'zro')!)).toHaveLength(0);
 });

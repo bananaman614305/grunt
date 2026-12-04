@@ -10,7 +10,7 @@ import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-ty
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
-import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, toolHold, withRoutingWorkload, bareRateLimit, RATE_LIMIT_BASE_SECONDS, QUOTA_BACKOFF_SECONDS } from './routing-history.js';
+import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, toolHold, withRoutingWorkload } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -283,7 +283,7 @@ export class Sources {
     const router = this.registeredRouter, snapshot = this.status(false);
     return snapshot.sources.map(row => {
       const cooldown = router?.cooldown(row.id, false);
-      return { ...row, retired: router?.retired(row.id) ?? false, trialInProgress: router?.trialBusy(row.id) ?? false,
+      return { ...row, retired: router?.retired(row.id) ?? false,
         cooldown: cooldown && cooldown.until > snapshot.updatedAt
           ? { until: Number.isFinite(cooldown.until) ? cooldown.until : null, reason: cooldown.code ?? null }
           : row.retryAt !== undefined ? { until: row.retryAt, reason: row.errorCode ?? null } : null };
@@ -388,7 +388,6 @@ export class Sources {
     let cwd: string | undefined;
     let guard: ObservationGuard | undefined;
     let probeTools = false;
-    let probeAdmittedAt = now();
     const newerEvidence = (): MaintenanceResult | undefined => {
       if (!guard || !this.observation.changed(id, guard)) return;
       const state = this.status().sources.find(source => source.id === id)!;
@@ -437,7 +436,6 @@ export class Sources {
         return reply;
       } };
       guard = this.observation.guard(id);
-      probeAdmittedAt = now();
       // This fixed synthetic probe never contains caller or repository data.
       await this.observation.complete(guarded, { model: id, cwd, messages: [{ role: 'user', content: prompt }], tools, stream: false, maxTokens: 1024, publicContext: true }, signal, guard);
       signal.throwIfAborted();
@@ -452,11 +450,10 @@ export class Sources {
       const failure = signal.aborted ? new SourceError('timeout', 'Maintenance request timed out')
         : error instanceof SourceError ? error : new SourceError('upstream', 'Maintenance request failed');
       if (failure.code === 'cancelled') return { outcome: 'deferred', code: 'cancelled' };
-      const retryAfter = failure.code === 'quota' ? (typeof failure.retryAfter === 'number' && Number.isFinite(failure.retryAfter) && failure.retryAfter >= 0 ? failure.retryAfter : bareRateLimit(failure) ? RATE_LIMIT_BASE_SECONDS : QUOTA_BACKOFF_SECONDS) : undefined;
-      this.observation.failed(id, failure.code, retryAfter);
-      // A failed recovery trial extends its existing hold. Routine access
-      // checks keep their observation and can recover on fresh availability.
-      if (this.observation.routingBackoff(id)) await this.registeredRouter?.recordFailure(id, failure, probeTools, probeAdmittedAt);
+      const retryAfter = failure.code === 'quota' && typeof failure.retryAfter === 'number' && Number.isFinite(failure.retryAfter) && failure.retryAfter >= 0 ? failure.retryAfter : undefined;
+      // A maintenance check is not a routed request: its failure is shown in status but never benches the
+      // route or extends a bench. The next real request decides.
+      this.observation.failed(id, failure.code, retryAfter, undefined, undefined, false, true);
       const retryAt = retryAfter === undefined ? undefined : now() + retryAfter * 1000;
       return { outcome: 'failed', code: failure.code, ...(retryAt !== undefined && Number.isFinite(retryAt) ? { retryAt } : {}) };
     } finally {
@@ -619,7 +616,7 @@ export class Sources {
       if (!toolsRequired || !router || !bridgedTools(source)) return -1;
       for (let position = index + 1; position < candidates.length; position++) {
         const peer = candidates[position]!;
-        if (toolRouteBlockReason(peer) || router.trialBusy(peer.id)) continue;
+        if (toolRouteBlockReason(peer)) continue;
         const payload = textRequest !== request && !router.supportsInput(peer.id, true) ? textRequest : request;
         if (!payload || !this.dispatchEligible(peer.id, payload)) continue;
         if (!bridgedTools(peer) && this.readyRoute(peer.id) && this.observation.routeHealth(peer.id, workload).state === 'healthy') return position;
@@ -639,9 +636,10 @@ export class Sources {
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const toolBlock = toolsRequired ? this.observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source) : undefined;
       const blocked = toolBlock ?? (this.pending.has(source.id) ? 'pending_setup'
-        : this.retired(source.id) ? 'retired' : this.registeredRouter?.trialBusy(source.id) ? 'trial_in_progress'
+        : automatic && this.retired(source.id) ? 'retired'
         : imageUnsupported && !textRequest ? 'input_unsupported'
-        : this.chainRouter && this.chainRouter.registered(source.id) && !this.dispatchEligible(source.id)
+        : this.chainRouter && this.chainRouter.registered(source.id)
+          && !(automatic ? this.dispatchEligible(source.id) : this.chainRouter.listed(source.id) && !this.disabledModels.has(source.id))
           ? !this.chainRouter.listed(source.id) ? 'not_listed' : this.disabledModels.has(source.id) ? 'disabled' : 'cooldown' : undefined);
       if (blocked) {
         if (blocked === 'input_unsupported') imageBlocked = true;
@@ -676,7 +674,6 @@ export class Sources {
       this.observeRoute(source.id, !automatic ? 'explicit' : attempted || pool !== this.sources ? 'fallback' : undefined);
       attempted = true;
       let completion: Completion;
-      const release = this.registeredRouter?.claimTrial(source.id) ?? (() => {});
       const admittedAt = (this.routing?.now ?? Date.now)();
       try { completion = await this.attempt(source, payload, signal); }
       catch (error) {
@@ -699,7 +696,7 @@ export class Sources {
           last = failure;
         }
         continue;
-      } finally { release(); }
+      }
       console.error(`grunt source: ${source.id} answered model ${this.safeModel(request.model)}`);
       answeredBy.set(completion, source.id);
       return completion;

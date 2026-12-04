@@ -512,7 +512,8 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
 
     const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
     expect(source.supportsFunctionTools).toBe(false);
-    expect(source.metadataOnlyMaintenance).toBe(true);
+    // Maintenance sends the app a real request, not a sign-in status check.
+    expect(source.metadataOnlyMaintenance).toBeUndefined();
     expect(await source.available()).toBe(true);
 
     // Turn 1: natural user text, host project .env NOT mounted
@@ -562,12 +563,12 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       stream: false
     }, AbortSignal.timeout(15000))).rejects.toMatchObject({ code: 'quota' });
 
-    // Quiet metadata-only maintenance (does not run an inference prompt)
+    // Maintenance sends one real request: a sign-in check says nothing about whether the app answers.
     const completeSpy = vi.spyOn(source, 'complete');
     const sources = new Sources([source]);
     const check = await sources.check(adapter.id, AbortSignal.timeout(15000));
-    expect(check).toEqual({ outcome: 'passed', evidence: 'metadata' });
-    expect(completeSpy).not.toHaveBeenCalled();
+    expect(check).toMatchObject({ outcome: 'passed', evidence: 'reply' });
+    expect(completeSpy).toHaveBeenCalledOnce();
 
     await source.close();
   }, 15000);

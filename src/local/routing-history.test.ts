@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
-import { inputRefusal, mergeRoutingBackoff, RoutingHistory, MAX_ADAPTIVE_BACKOFF_SECONDS, RETIRED_REOPEN_MS, ROUTING_HISTORY_TTL_MS, withRoutingWorkload } from './routing-history.js';
+import { inputRefusal, RoutingHistory, MAX_BENCH_SECONDS, ROUTING_HISTORY_TTL_MS, withRoutingWorkload } from './routing-history.js';
 import { SourceStatus } from './source-status.js';
 import { RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { SourceError } from './source.js';
@@ -173,30 +173,24 @@ it('penalizes slow failed attempts and keeps workload-specific suitability separ
   expect(status.routingWeight('kilo', false, 'interactive-text')).toBeGreaterThan(status.routingWeight('kilo', true, 'background-tools'));
 });
 
-it('uses finite escalating cooldowns for repeated identical failures and resets after an admitted reply', async () => {
+it('benches repeated identical failures for at most fifteen minutes, never retires, and clears on an admitted reply', async () => {
   let now = 10000; const path = await directory(), history = await open(path), status = new SourceStatus(['kilo', 'livekit'], () => now); await status.setRoutingHistory(history);
   const failing = source('kilo'), fallback = source('livekit'); failing.complete.mockRejectedValue(new SourceError('upstream', 'PRIVATE_ERROR', undefined, undefined, { failureReason: 'response_json' }));
-  let value = router([failing, fallback], status, () => now);
-  // The fifth identical failure reaches the ceiling and retires the route (docs/router.md).
-  for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) {
-    await value.complete({ ...request, userMessages: ['task-' + i] }, AbortSignal.timeout(1000));
-    const delay = value.cooldown('kilo')!.until - now;
-    // Failures 1-4 back off adaptively; the 5th retires the route and its first reopen wait is 15 minutes.
-    expect(delay).toBe(i === RETIRE_AFTER_FAILURES - 1 ? RETIRED_REOPEN_MS : Math.min(MAX_ADAPTIVE_BACKOFF_SECONDS, 900 * 2 ** i) * 1000);
-    now = value.cooldown('kilo')!.until + (i === RETIRE_AFTER_FAILURES - 1 ? -1 : 1);
+  const value = router([failing, fallback], status, () => now);
+  for (let i = 0; i < RETIRE_AFTER_FAILURES + 1; i++) {
+    await value.complete({ ...request, model: 'kilo', userMessages: ['task-' + i] }, AbortSignal.timeout(1000)).catch(() => {});
+    expect(value.cooldown('kilo')!.until - now).toBe(MAX_BENCH_SECONDS * 1000);
+    expect(value.retired('kilo')).toBe(false);
+    now = value.cooldown('kilo')!.until + 1;
   }
+  expect(failing.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES + 1);
   failing.complete.mockResolvedValue({ text: 'recovered' });
-  await expect(value.complete({ ...request, model: 'kilo', userMessages: ['recover'] }, AbortSignal.timeout(1000))).rejects.toThrow();
-  expect(failing.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES);
-  value.verified('kilo');
-  await value.complete({ ...request, model: 'kilo', userMessages: ['verified recovery'] }, AbortSignal.timeout(1000));
-  failing.complete.mockRejectedValue(new SourceError('upstream', 'PRIVATE_ERROR', undefined, undefined, { failureReason: 'response_json' }));
-  value = router([failing, fallback], status, () => now);
-  await value.complete({ ...request, userMessages: ['failure after real recovery'] }, AbortSignal.timeout(1000));
-  expect(value.cooldown('kilo')!.until - now).toBe(900000);
+  await value.complete({ ...request, model: 'kilo', userMessages: ['recover'] }, AbortSignal.timeout(1000));
+  expect(value.cooldown('kilo')).toBeUndefined();
+  expect((await history.snapshot(now)).backoff).toEqual([]);
 });
 
-it.each([['quota', 1234, undefined], ['upstream', 4, 503]] as const)('preserves explicit %s timing across repeats and restart', async (code, retry, httpStatus) => {
+it.each([['quota', 1234, 429], ['upstream', 4, 503]] as const)('preserves explicit %s timing across repeats and restart', async (code, retry, httpStatus) => {
   let now = 10000; const path = await directory(), history = await open(path), status = new SourceStatus(['kilo', 'livekit'], () => now); await status.setRoutingHistory(history);
   const one = source('kilo'), two = source('livekit'); one.complete.mockRejectedValue(new SourceError(code, 'PRIVATE_ERROR', retry, undefined, httpStatus ? { httpStatus } : undefined));
   const value = router([one, two], status, () => now);
@@ -225,12 +219,12 @@ it('ignores caller cancellations, and metadata cannot erase a repeated failure s
   expect((await store.snapshot(now)).performance).toEqual([]); expect(status.routingBackoff('kilo')!.streak).toBe(2);
 });
 
-it('observes a sibling admitted recovery without resurrecting a quota cooldown', async () => {
+it('observes a sibling admitted recovery that clears an upstream or a quota bench', async () => {
   let now = 10000; const path = await directory(), one = await open(path), two = await open(path), status = new SourceStatus(['kilo'], () => now); await status.setRoutingHistory(one);
   await status.failureBackoff('kilo', new SourceError('upstream', 'PRIVATE'), 900, true);
   now += 1000; await two.record('kilo', 'interactive-text', true, 1000, now); await status.refreshRoutingHistory(); expect(status.routingBackoff('kilo')).toBeUndefined();
-  await status.failureBackoff('kilo', new SourceError('quota', 'PRIVATE', 3600), 3600, false); const until = status.routingBackoff('kilo')!.until;
-  now += 1000; await two.record('kilo', 'interactive-text', true, 1000, now); await status.refreshRoutingHistory(); expect(status.routingBackoff('kilo')!.until).toBe(until);
+  await status.failureBackoff('kilo', new SourceError('quota', 'PRIVATE', 3600), 3600, false); expect(status.routingBackoff('kilo')).toMatchObject({ code: 'quota' });
+  now += 1000; await two.record('kilo', 'interactive-text', true, 1000, now); await status.refreshRoutingHistory(); expect(status.routingBackoff('kilo')).toBeUndefined();
 });
 
 it('rejects unsafe files and newer schemas without deleting them; malformed advisory rows are ignored', async () => {
@@ -254,7 +248,7 @@ it('keeps accepted replies and original errors intact when advisory persistence 
   const error = new SourceError('upstream', 'PRIVATE_ERROR'); one.complete.mockRejectedValue(error); now += 1000;
   await expect(status.complete(one, request, new AbortController().signal)).rejects.toBe(error);
   expect((await status.failureBackoff('kilo', error, 900, true)).until).toBe(now + 900000);
-  now += 1000; expect((await status.failureBackoff('kilo', error, 900, true)).until).toBe(now + 1800000);
+  now += 1000; expect((await status.failureBackoff('kilo', error, 900, true)).until).toBe(now + MAX_BENCH_SECONDS * 1000);
   await Promise.all([history.close(), history.close()]);
 });
 
@@ -282,7 +276,7 @@ it('ignores stale adaptive failures instead of rewinding or escalating a newer h
   const path = await directory(), first = await open(path), second = await open(path), error = new SourceError('upstream', 'PRIVATE');
   await first.failure('kilo', error, 900, true, 20000);
   const newest = await second.failure('kilo', error, 900, true, 30000);
-  expect(newest).toMatchObject({ at: 30000, streak: 2, until: 1830000 });
+  expect(newest).toMatchObject({ at: 30000, streak: 2, until: 30000 + MAX_BENCH_SECONDS * 1000 });
   expect(await first.failure('kilo', error, 900, true, 25000)).toEqual(newest);
   expect((await second.snapshot(31000)).backoff[0]!.value).toEqual(newest);
 });
@@ -414,7 +408,7 @@ it('rejects exhausted startup read contention without deleting durable observati
   expect((await (await open(path)).snapshot(11000)).performance.find(row => row.profile === 'all')!.value.samples).toBe(1);
 });
 
-it.each([false, true])('keeps concurrent HTTP 529 stragglers in one episode while escalating sequential post-cooldown 529s to retirement (stored=%s)', async stored => {
+it.each([false, true])('keeps concurrent HTTP 529 stragglers in one episode and never retires on sequential post-cooldown 529s (stored=%s)', async stored => {
   let now = 10000;
   const path = await directory();
   const status = new SourceStatus(['runcrate', 'livekit'], () => now);
@@ -433,25 +427,24 @@ it.each([false, true])('keeps concurrent HTTP 529 stragglers in one episode whil
   }
   expect(value.cooldown('runcrate')!.until).toBe(firstStart + 4 * 200 + 11000);
 
-  // Sequential post-cooldown 529s advance the streak and escalate cleanly to retirement.
+  // Sequential post-cooldown 529s lengthen a short bench but never retire the route.
   now = value.cooldown('runcrate')!.until + 1;
   failing.complete.mockRejectedValue(overload());
-  const expectedAfterBurst = [60, 120, 240, RETIRED_REOPEN_MS / 1000];
+  const expectedAfterBurst = [60, 120, 240, 480, 480, 480];
   for (const [offset, seconds] of expectedAfterBurst.entries()) {
     await value.complete({ ...request, userMessages: [`hinted 529 task ${offset}`] }, AbortSignal.timeout(1000));
     expect(value.cooldown('runcrate')!.until - now).toBe(seconds * 1000);
-    expect(status.routingBackoff('runcrate')!.streak).toBe(offset + 2);
-    expect(value.retired('runcrate')).toBe(offset === expectedAfterBurst.length - 1);
-    now += seconds * 1000 + (offset === expectedAfterBurst.length - 1 ? -1 : 1);
+    expect(status.routingBackoff('runcrate')!.streak).toBe(Math.min(RETIRE_AFTER_FAILURES, offset + 2));
+    expect(value.retired('runcrate')).toBe(false);
+    now += seconds * 1000 + 1;
   }
   expect(failing.complete).toHaveBeenCalledTimes(expectedAfterBurst.length);
   if (stored) {
     const restored = new SourceStatus(['runcrate', 'livekit'], () => now);
     await restored.setRoutingHistory(await open(path));
-    expect(router([failing, fallback], restored, () => now).retired('runcrate')).toBe(true);
+    expect(router([failing, fallback], restored, () => now).retired('runcrate')).toBe(false);
   }
-  // Once a half-open trial succeeds after reopen, the streak resets and a fresh 529 honors its short hint again.
-  now += 2;
+  // A success resets the streak and a fresh 529 honors its short hint again.
   failing.complete.mockResolvedValueOnce({ text: 'runcrate recovered' });
   await expect(value.complete({ ...request, model: 'runcrate', userMessages: ['trial recovery'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'runcrate recovered' });
   expect(value.retired('runcrate')).toBe(false);
@@ -509,66 +502,54 @@ it.each([false, true])('does not advance the HTTP 529 streak when a pre-cooldown
   expect(value.retired('runcrate')).toBe(false);
 });
 
-it.each([
-  [false, 'quota'], [false, 'different'], [true, 'quota'], [true, 'different']
-] as const)('keeps retirement with stored=%s after a sixth admitted %s failure', async (stored, later) => {
+it.each([false, true])('benches five admitted outages briefly without retiring the route (stored=%s)', async stored => {
   let now = 10000;
   const path = await directory();
   const status = new SourceStatus(['runcrate'], () => now);
   if (stored) await status.setRoutingHistory(await open(path));
   const one = source('runcrate');
-  const rejects: ((reason: SourceError) => void)[] = [];
-  // Admission includes asynchronous filesystem work, so completion order need not match launch order.
-  one.complete.mockImplementation((input: ModelRequest) => new Promise((_resolve, reject) => {
-    rejects[Number(input.userMessages![0]!.split(' ').at(-1))] = reject;
-  }));
+  one.complete.mockRejectedValue(new SourceError('upstream', 'Synthetic outage'));
   const value = router([one], status, () => now);
-  const turns = Array.from({ length: 6 }, (_, i) => value.complete({ ...request, userMessages: [`admitted task ${i}`] }, AbortSignal.timeout(5000))
-    .then(() => undefined, error => error));
+  for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) {
+    await value.complete({ ...request, userMessages: [`admitted task ${i}`] }, AbortSignal.timeout(1000)).catch(() => {});
+    expect(value.cooldown('runcrate')!.until - now).toBeLessThanOrEqual(MAX_BENCH_SECONDS * 1000);
+    now = value.cooldown('runcrate')!.until + 1;
+  }
+  expect(value.retired('runcrate')).toBe(false);
+  if (stored) {
+    const restored = new SourceStatus(['runcrate'], () => now);
+    await restored.setRoutingHistory(await open(path));
+    expect(router([one], restored, () => now).retired('runcrate')).toBe(false);
+  }
+  one.complete.mockResolvedValueOnce({ text: 'recovered' });
+  await expect(value.complete({ ...request, userMessages: ['after the bench'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'recovered' });
+  expect(one.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES + 1);
+  expect(value.cooldown('runcrate')).toBeUndefined();
+});
+
+it('reads a retirement or a days-long bench written by an older version as one short bench', async () => {
+  const path = await directory(), store = await open(path), at = 10000;
+  const { createClient } = await import('@libsql/client');
+  const client = createClient({ url: pathToFileURL(join(path, 'routing-history.db')).href });
   try {
-    await vi.waitFor(() => expect(rejects.filter(Boolean)).toHaveLength(6));
-    for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) {
-      rejects[i]!(new SourceError('upstream', 'Synthetic outage'));
-      await turns[i];
-      now += 1000;
-    }
-    expect(value.retired('runcrate')).toBe(true);
-    const retired = status.routingBackoff('runcrate');
-    rejects[5]!(later === 'quota' ? new SourceError('quota', 'Daily limit', 60)
-      : new SourceError('upstream', 'Different outage', undefined, undefined, { httpStatus: 502 }));
-    await turns[5];
-    expect(status.routingBackoff('runcrate')).toEqual({ ...retired, ...(later === 'quota' ? { code: 'quota', quotaUntil: 75000 } : {}) });
-    expect(value.retired('runcrate')).toBe(true);
-    if (stored) {
-      const restored = new SourceStatus(['runcrate'], () => now);
-      await restored.setRoutingHistory(await open(path));
-      expect(router([one], restored, () => now).retired('runcrate')).toBe(true);
-    }
-    now = status.routingBackoff('runcrate')!.until - 1;
-    await expect(value.complete({ ...request, model: 'runcrate', userMessages: ['after late failure'] }, AbortSignal.timeout(1000))).rejects.toThrow();
-    expect(one.complete).toHaveBeenCalledTimes(6);
-    value.verified('runcrate');
-    one.complete.mockResolvedValueOnce({ text: 'verified recovery' });
-    await expect(value.complete({ ...request, model: 'runcrate', userMessages: ['after verification'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'verified recovery' });
-  } finally {
-    for (const reject of rejects) reject(new SourceError('cancelled', 'Test cleanup'));
-    await Promise.all(turns);
+    for (const [id, value] of [
+      ['runcrate', { code: 'upstream', signature: 'outage:::', streak: 5, at, until: at + 4 * 3600000, trials: 3 }],
+      ['tokenharbor', { code: 'quota', signature: 'quota:::', streak: 1, at, until: at + 7 * 86400000, quotaUntil: at + 7 * 86400000 }]
+    ] as const) await client.execute({ sql: 'INSERT INTO routing_backoff(source,value,at) VALUES (?,?,?)', args: [id, JSON.stringify(value), at] });
+  } finally { client.close(); }
+  const rows = (await store.snapshot(at + 1000)).backoff;
+  expect(rows.find(row => row.source === 'runcrate')?.value).toEqual({ code: 'upstream', signature: 'outage:::', streak: 5, at, until: at + MAX_BENCH_SECONDS * 1000 });
+  expect(rows.find(row => row.source === 'tokenharbor')?.value).toEqual({ code: 'quota', signature: 'quota:::', streak: 1, at, until: at + MAX_BENCH_SECONDS * 1000, quotaUntil: at + MAX_BENCH_SECONDS * 1000 });
+  const status = new SourceStatus(['runcrate', 'tokenharbor'], () => at + MAX_BENCH_SECONDS * 1000 + 1);
+  await status.setRoutingHistory(store);
+  const value = router([source('runcrate'), source('tokenharbor')], status, () => at + MAX_BENCH_SECONDS * 1000 + 1);
+  for (const id of ['runcrate', 'tokenharbor']) {
+    expect(value.retired(id)).toBe(false);
+    expect(value.cooldown(id)!.until).toBeLessThan(at + MAX_BENCH_SECONDS * 1000 + 1);
   }
 });
 
-it('preserves retirement when sibling bookkeeping arrives in either order', () => {
-  const retired = { code: 'upstream' as const, signature: 'upstream:::', streak: 5, at: 10000, until: 7210000 };
-  for (const other of [
-    { code: 'quota' as const, signature: 'quota:::', streak: 1, at: 11000, until: 86411000 },
-    { code: 'upstream' as const, signature: 'upstream:502::', streak: 1, at: 11000, until: 911000 }
-  ]) {
-    const until = other.code === 'quota' ? 86411000 : 7210000;
-    expect(mergeRoutingBackoff(retired, other)).toEqual({ ...retired, code: other.code === 'quota' ? 'quota' : 'upstream', until, ...(other.code === 'quota' ? { quotaUntil: 86411000 } : {}) });
-    expect(mergeRoutingBackoff(other, retired)).toEqual({ ...retired, code: other.code === 'quota' ? 'quota' : 'upstream', until, ...(other.code === 'quota' ? { quotaUntil: 86411000 } : {}) });
-  }
-});
-
-it.each([false, true])('counts five HTTP 502 failures after an admitted quota response without shortening its deadline (stored=%s)', async stored => {
+it.each([false, true])('counts five HTTP 502 failures after an admitted quota response without shortening its deadline or retiring (stored=%s)', async stored => {
   let now = 10000;
   const path = await directory();
   const status = new SourceStatus(['runcrate'], () => now);
@@ -593,23 +574,24 @@ it.each([false, true])('counts five HTTP 502 failures after an admitted quota re
       await turns[i];
       expect(value.cooldown('runcrate')!.until).toBeGreaterThanOrEqual(70000);
       expect(status.routingBackoff('runcrate')).toMatchObject({ code: 'quota', signature: 'outage:::', streak: i, quotaUntil: 70000 });
-      expect(value.retired('runcrate')).toBe(i === 5);
+      expect(value.retired('runcrate')).toBe(false);
     }
-    now = 70001;
-    await expect(value.complete({ ...request, model: 'runcrate', userMessages: ['after quota reset'] }, AbortSignal.timeout(1000))).rejects.toThrow();
-    expect(one.complete).toHaveBeenCalledTimes(6);
     if (stored) {
       const restored = new SourceStatus(['runcrate'], () => now);
       await restored.setRoutingHistory(await open(path));
-      expect(router([one], restored, () => now).retired('runcrate')).toBe(true);
+      expect(router([one], restored, () => now).retired('runcrate')).toBe(false);
     }
+    now = value.cooldown('runcrate')!.until + 1;
+    one.complete.mockResolvedValueOnce({ text: 'after the bench' });
+    await expect(value.complete({ ...request, userMessages: ['after the bench'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'after the bench' });
+    expect(one.complete).toHaveBeenCalledTimes(7);
   } finally {
     for (const reject of rejects) reject(new SourceError('cancelled', 'Test cleanup'));
     await Promise.all(turns);
   }
 });
 
-it.each([false, true])('a successful admitted reply clears the failure streak while retaining the quota hold (stored=%s)', async stored => {
+it.each([false, true])('a successful admitted reply clears the failure streak and the quota hold (stored=%s)', async stored => {
   let now = 10000;
   const path = await directory();
   const status = new SourceStatus(['runcrate'], () => now);
@@ -620,24 +602,20 @@ it.each([false, true])('a successful admitted reply clears the failure streak wh
     now += 1000;
     await status.failureBackoff('runcrate', new SourceError('upstream', 'Temporary error', undefined, undefined, { httpStatus: 502 }), 4, false);
   }
-  expect(value.retired('runcrate')).toBe(true);
+  expect(value.cooldown('runcrate')!.until).toBeGreaterThanOrEqual(70000);
   now += 1000;
   await status.complete(one, request, new AbortController().signal);
   expect(value.retired('runcrate')).toBe(false);
-  expect(value.cooldown('runcrate')).toEqual({ code: 'quota', until: 70000 });
+  expect(value.cooldown('runcrate')).toBeUndefined();
   if (stored) {
     const restored = new SourceStatus(['runcrate'], () => now);
     await restored.setRoutingHistory(await open(path));
-    const reloaded = router([one], restored, () => now);
-    expect(reloaded.retired('runcrate')).toBe(false);
-    expect(reloaded.cooldown('runcrate')).toEqual({ code: 'quota', until: 70000 });
+    expect(router([one], restored, () => now).cooldown('runcrate')).toBeUndefined();
   }
-  await expect(value.complete({ ...request, model: 'runcrate', userMessages: ['still quota held'] }, AbortSignal.timeout(1000))).rejects.toThrow();
-  now = 70001;
-  await expect(value.complete({ ...request, model: 'runcrate', userMessages: ['after actual reset'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'PRIVATE_ANSWER' });
+  await expect(value.complete({ ...request, userMessages: ['after the success'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'PRIVATE_ANSWER' });
 });
 
-it.each([false, true])('clears a recovered upstream cooldown while preserving the actual sixty-second quota reset (stored=%s)', async stored => {
+it.each([false, true])('clears both an upstream cooldown and a quota bench when a sibling reply succeeds (stored=%s)', async stored => {
   let now = 10000;
   const path = await directory();
   const status = new SourceStatus(['runcrate'], () => now);
@@ -664,19 +642,17 @@ it.each([false, true])('clears a recovered upstream cooldown while preserving th
     now = 12000;
     admitted[2]!.resolve({ text: 'Sibling recovered' });
     expect(await turns[2]).toEqual({ text: 'Sibling recovered' });
-    expect(value.cooldown('runcrate')).toEqual({ code: 'quota', until: 70000 });
+    expect(value.cooldown('runcrate')).toBeUndefined();
     if (sibling) {
       await sibling.refreshRoutingHistory();
-      expect(router([one], sibling, () => now).cooldown('runcrate')).toEqual({ code: 'quota', until: 70000 });
+      expect(router([one], sibling, () => now).cooldown('runcrate')).toBeUndefined();
       const restored = new SourceStatus(['runcrate'], () => now);
       await restored.setRoutingHistory(await open(path));
-      expect(router([one], restored, () => now).cooldown('runcrate')).toEqual({ code: 'quota', until: 70000 });
+      expect(router([one], restored, () => now).cooldown('runcrate')).toBeUndefined();
     }
-    await expect(value.complete({ ...request, model: 'runcrate', userMessages: ['before quota reset'] }, AbortSignal.timeout(1000))).rejects.toThrow();
-    expect(one.complete).toHaveBeenCalledTimes(3);
-    now = 70001;
-    one.complete.mockResolvedValueOnce({ text: 'Available at the actual reset' });
-    await expect(value.complete({ ...request, model: 'runcrate', userMessages: ['after quota reset'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'Available at the actual reset' });
+    one.complete.mockResolvedValueOnce({ text: 'Available after the success' });
+    await expect(value.complete({ ...request, userMessages: ['after the success'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'Available after the success' });
+    expect(one.complete).toHaveBeenCalledTimes(4);
   } finally {
     for (const turn of admitted) turn.reject(new SourceError('cancelled', 'Test cleanup'));
     await Promise.all(turns);
@@ -684,7 +660,7 @@ it.each([false, true])('clears a recovered upstream cooldown while preserving th
 });
 
 
-it('retries a real COMMIT reader lock without duplicating samples or shortening quota', async () => {
+it('retries a real COMMIT reader lock without duplicating samples, then clears the quota on the admitted reply', async () => {
   const path = await directory(), history = await open(path);
   const quota = await history.failure('kilo', new SourceError('quota', 'PRIVATE'), 86400, false, 10000);
   // A shared reader allows BEGIN IMMEDIATE and the writes, but blocks COMMIT's
@@ -712,7 +688,8 @@ it('retries a real COMMIT reader lock without duplicating samples or shortening 
     expect(begin).toHaveBeenCalledTimes(1); // Retrying COMMIT must keep ownership and never replay the SQL unit.
     const snapshot = await history.snapshot(12000);
     expect(snapshot.performance.map(row => row.value.samples)).toEqual([1, 1]);
-    expect(snapshot.backoff[0]!.value).toMatchObject({ code: 'quota', until: quota.until });
+    expect(quota.until).toBeGreaterThan(11000);
+    expect(snapshot.backoff).toEqual([]);
     await history.record('kilo', 'interactive-text', true, 1000, 12000);
     expect((await history.snapshot(13000)).performance.map(row => row.value.samples)).toEqual([2, 2]);
   } finally { child.stdin.end(); await exited; }
@@ -780,26 +757,6 @@ it('keeps the tool streak across text replies in memory and after restart', asyn
   expect((await history.snapshot(now)).backoff).toEqual([]);
 });
 
-it('keeps due retired routes behind healthy peers and admits a trial after exhaustion', async () => {
-  let now = 10000;
-  const primary = source('kilo'), peer = source('runcrate');
-  const status = new SourceStatus([primary.id, peer.id], () => now);
-  const schedule = vi.fn();
-  const value = new StickyRouter([primary, peer], { registry: () => bundledRegistry, observation: status, now: () => now, random: () => 0, scheduleRecovery: schedule });
-  routers.push(value);
-  for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) {
-    await value.recordFailure(primary.id, new SourceError('upstream', 'unavailable'));
-    now = status.routingBackoff(primary.id)!.until + 1;
-  }
-  expect(schedule).toHaveBeenLastCalledWith(primary.id, now - 1);
-  await value.complete(request, AbortSignal.timeout(1000));
-  expect(primary.complete).not.toHaveBeenCalled();
-  peer.complete.mockRejectedValue(new SourceError('quota', 'reset', 60));
-  await value.complete(request, AbortSignal.timeout(1000));
-  expect(primary.complete).toHaveBeenCalledOnce();
-  expect(status.routingBackoff(primary.id)).toBeUndefined();
-});
-
 it.each([false, true])('retains an independent tool streak across an outage and text recovery (stored=%s)', async stored => {
   const path = stored ? await directory() : undefined;
   let now = 10000;
@@ -835,23 +792,7 @@ it.each([false, true])('retains an independent tool streak across an outage and 
   if (path) expect((await (await open(path)).snapshot(now)).backoff).toEqual([]);
 });
 
-it('extends a retired tool trial when its maintenance probe times out', async () => {
-  let now = 10000;
-  const status = new SourceStatus(['kilo'], () => now);
-  const routes = router([source('kilo')], status, () => now);
-  const bad = new SourceError('upstream', 'Invalid tool call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' });
-  for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) {
-    await routes.recordFailure('kilo', bad);
-    now = status.routingBackoff('kilo')!.tool!.until;
-  }
-  await routes.recordFailure('kilo', new SourceError('timeout', 'Probe timed out'), true);
-  expect(status.routingBackoff('kilo')).toMatchObject({ signature: 'outage:::', streak: 1, tool: { trials: 1, until: now + 2 * RETIRED_REOPEN_MS } });
-  routes.verified('kilo', false);
-  expect(withRoutingWorkload('interactive-text', () => routes.cooldown('kilo'))).toBeUndefined();
-  expect(withRoutingWorkload('interactive-tools', () => routes.retired('kilo'))).toBe(true);
-});
-
-it('preserves quota across a tool failure and both kinds of verification on reload', async () => {
+it('keeps a tool hold separate when verification clears a quota bench, across reload', async () => {
   let now = 10000;
   const path = await directory(), history = await open(path);
   const status = new SourceStatus(['kilo'], () => now);
@@ -867,15 +808,16 @@ it('preserves quota across a tool failure and both kinds of verification on relo
   const restored = new SourceStatus(['kilo'], () => now);
   await restored.setRoutingHistory(await open(path));
   const next = router([source('kilo')], restored, () => now);
-  expect(withRoutingWorkload('interactive-text', () => next.cooldown('kilo'))).toEqual({ until: reset, code: 'quota' });
+  expect(reset).toBeGreaterThan(now);
+  expect(withRoutingWorkload('interactive-text', () => next.cooldown('kilo'))).toBeUndefined();
   expect(withRoutingWorkload('interactive-tools', () => next.cooldown('kilo')?.until)).toBe(until);
   next.verified('kilo', true);
   await restored.flushRoutingHistory();
-  expect(next.cooldown('kilo')).toEqual({ until: reset, code: 'quota' });
+  expect(next.cooldown('kilo')).toBeUndefined();
   expect((await history.snapshot(now)).backoff[0]?.value.tool).toBeUndefined();
 });
 
-it('restores a tool quarantine after mixed bad completions and requires verified tool recovery', async () => {
+it('restores a tool anomaly after two bad tool replies; the route stays drawable and one good tool turn clears it', async () => {
   let now = 10_000;
   const history = await open(await directory());
   const one = { ...source('kilo'), supportsFunctionTools: true };
@@ -890,13 +832,12 @@ it('restores a tool quarantine after mixed bad completions and requires verified
   const restarted = new SourceStatus(['kilo'], () => ++now);
   await restarted.setRoutingHistory(history);
   const pool = router([one], restarted, () => ++now);
-  await expect(pool.complete(toolRequest, AbortSignal.timeout(1000))).rejects.toThrow();
-  expect(one.complete).toHaveBeenCalledTimes(2);
-  await expect(pool.complete(request, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'PRIVATE_ANSWER' });
-  pool.verified('kilo', false);
   expect(restarted.hasToolAnomaly('kilo')).toBe(true);
-  pool.verified('kilo', true);
-  await expect(pool.complete(toolRequest, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'PRIVATE_ANSWER' });
+  one.complete.mockResolvedValueOnce({ text: '', calls: [{ id: 'good', type: 'function', function: { name: 'read', arguments: '{}' } }] });
+  await expect(pool.complete(toolRequest, AbortSignal.timeout(1000))).resolves.toMatchObject({ calls: [{ id: 'good' }] });
+  expect(one.complete).toHaveBeenCalledTimes(3);
+  expect(restarted.hasToolAnomaly('kilo')).toBe(false);
+  expect((await history.snapshot(now)).gates).toEqual([{ source: 'kilo', strikes: 0 }]);
 });
 
 it('hydrates legacy reliability without inferring speed and isolates repeated personal quotas', async () => {

@@ -40,13 +40,14 @@ async function busyMain(items: Source[]) {
   return { picked, hold, router, main };
 }
 
-it('spreads cold-cache subagents over idle native sources instead of the busy ready one', async () => {
+it('spreads cold-cache subagents over idle sources instead of the busy ready one', async () => {
   const items = [make('kilo'), make('livekit', delayed(50)), make('runcrate', delayed(80)), make('mistral-vibe', undefined, true)];
   const { picked, hold, router, main } = await busyMain(items);
   const subagents = [1, 2].map(n => router.complete(ask(`subagent ${n}`), AbortSignal.timeout(10000)));
   await vi.waitFor(() => expect(picked).toHaveLength(3), { timeout: 2000 });
   await vi.waitFor(() => expect(new Set(picked.slice(1)).size).toBe(2), { timeout: 2000 });
-  expect([...picked.slice(1)].sort()).toEqual(['livekit', 'runcrate']);
+  // An emulated-tool route keeps a reduced share, so either idle route can take a subagent; never the busy one.
+  expect(picked.slice(1)).not.toContain('kilo');
   hold.open();
   await Promise.all([main, ...subagents]);
 });
