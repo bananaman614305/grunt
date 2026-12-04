@@ -1,4 +1,6 @@
-const maxDelaySeconds = 31 * 86400;
+// The longest provider retry delay the parsers accept. Routing honors any accepted delay as sent.
+export const MAX_QUOTA_DELAY_SECONDS = 31 * 86400;
+const maxDelaySeconds = MAX_QUOTA_DELAY_SECONDS;
 
 export function quotaSeconds(value: unknown): number | undefined {
   const seconds = typeof value === 'number' ? value

@@ -8,6 +8,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { Client, Transaction } from '@libsql/client';
 import { sanitizeSafeDiagnosticMetadata } from './diagnostic-types.js';
+import { MAX_QUOTA_DELAY_SECONDS } from './quota-timing.js';
 import type { ErrorCode, ModelRequest, SourceError } from './source-contract.js';
 
 // Consecutive identical failures are counted up to this cap. Only sign-in failures bar a route;
@@ -149,9 +150,9 @@ export function localRequestRefusal(error: SourceError) {
 // A provider's rate-limit reply (HTTP 429) may bench for as long as its retry hint says. Any other quota hint,
 // including one a source derived itself (an account allowance, a daily counter, a busy lock), benches for at most
 // MAX_BENCH_SECONDS.
-// A provider's 429 retry deadline is honored as sent. This bound only keeps stored holds within the
-// routing-history row limit (32 days).
-export const MAX_PROVIDER_HINT_SECONDS = 30 * 24 * 60 * 60;
+// A provider's 429 retry deadline is honored as sent: the parsers already bound it (MAX_QUOTA_DELAY_SECONDS),
+// and stored rows allow up to 32 days.
+export const MAX_PROVIDER_HINT_SECONDS = MAX_QUOTA_DELAY_SECONDS;
 export function providerQuotaHint(error: SourceError) {
   return error.code === 'quota' && (error.diagnostics?.httpStatus === 429 || error.rateLimited === true);
 }

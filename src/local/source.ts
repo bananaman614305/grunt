@@ -117,7 +117,8 @@ export class Sources {
   // One routed call to one source, with the first-output deadline. A failure
   // (not a cancellation) is logged and reported to the source.
   private attempt = async (source: Source, request: ModelRequest, signal: AbortSignal): Promise<Completion> => {
-    if (this.retired(source.id)) throw new SourceError('not_installed', `${source.id} routing is retired`);
+    // A request that names the source always reaches it; only automatic routing honors a refusal bench.
+    if (request.model !== source.id && this.retired(source.id)) throw new SourceError('not_installed', `${source.id} routing is retired`);
     const timed: Source = { id: source.id, supportsFunctionTools: toolCapable(source), available: () => source.available(), complete: (r, s, output) => this.firstOutput(source, r, s, output) };
     const requestKey = activeRequestScope.getStore() ?? Symbol('attempt');
     this.activeRequestAttempts.set(requestKey, (this.activeRequestAttempts.get(requestKey) ?? 0) + 1);

@@ -18,6 +18,7 @@ import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
+import { RefusalSource } from './provider-refusal.js';
 // Router behavior is tested independently of the changing published pool and weights.
 const launchRegistry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
   ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
@@ -1153,4 +1154,20 @@ it('resets the sign-in streak when the failure changes, so mixed or interrupted 
   expect(a.complete).toHaveBeenCalledTimes(failures.length);
   // A bar shows as a cooldown with no end; the upstream failure's short bench has one.
   expect(sources.observationRoutes().find(row => row.id === 'opencode')?.cooldown?.until).not.toBeNull();
+});
+it('ends a sign-in streak when the provider refuses the account between otherwise identical sign-in failures', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-signin-refusal-'));
+  try {
+    const a = source('opencode'), b = source('kilo');
+    const sources = new Sources([new RefusalSource(a, directory), b], { registry: () => launchRegistry, random: () => 0 });
+    const failures = ['logged_out', 'logged_out', 'logged_out', 'logged_out', 'refused', 'logged_out', 'logged_out', 'logged_out', 'logged_out'] as const;
+    for (const [i, code] of failures.entries()) {
+      vi.mocked(a.complete).mockRejectedValueOnce(new SourceError(code, 'synthetic', undefined, undefined, code === 'refused' ? { httpStatus: 403 } : undefined));
+      await sources.complete({ ...request, model: 'opencode', userMessages: [`streak ${i}`] }, AbortSignal.timeout(1000)).catch(() => {});
+    }
+    expect(a.complete).toHaveBeenCalledTimes(failures.length);
+    // A bar shows as a cooldown with no end.
+    expect(sources.observationRoutes().find(row => row.id === 'opencode')?.cooldown?.until).not.toBeNull();
+    await sources.close();
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });
