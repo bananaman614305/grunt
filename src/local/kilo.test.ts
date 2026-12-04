@@ -1,6 +1,8 @@
 import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { claudeCodeRequest } from './fixtures/claude-code-tools.js';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { preparePages } from '../../scripts/registry-pages.mjs';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -413,26 +415,35 @@ it('admits only Particle by default and refuses a retired pinned route', async (
   await expect(verifyKiloAccess({ fetcher, pinned: migratedAdapter('reflection-beam') })).rejects.toMatchObject({ code: 'refused' });
 });
 it.each([false, true])('revokes a cached live model after registry sync (empty feed %s)', async empty => {
-  const next = structuredClone(bundledRegistry);
-  next.modelFamilies = next.modelFamilies!.filter(family => !family.aliases.includes(KILO_PARTICLE));
-  const kilo = next.adapters.find(adapter => adapter.id === 'kilo')!;
-  delete kilo.model;
-  kilo.models = ['qwen/qwen4-max:free'];
-  // Keep this single-tier fixture independent of production tier normalization.
-  next.adapters = next.adapters.filter(adapter => adapter.tier === 'stable');
+  const previous = structuredClone(bundledRegistry);
+  previous.adapters = previous.adapters.filter(adapter => adapter.id === 'kilo');
+  previous.published = new Date(Date.parse(previous.published) + 60_000).toISOString();
+  let next = structuredClone(previous);
   if (empty) {
-    next.adapters = [];
-    next.modelFamilies = [];
-    next.retired = [...(next.retired ?? []), 'kilo'];
-    next.candidates = [];
+    const site = join(directory, 'site');
+    for (let version = 1; version <= 7; version++) await mkdir(join(site, `v${version}`), { recursive: true });
+    await preparePages(site, async (path: string) => path === 'v7/registry.json' ? Response.json(previous)
+      : new Response(null, { status: path === 'registry.json' ? 503 : 404 }));
+    const output = join(site, 'v7/registry.json');
+    execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', 'registry/adapters.json', '--publish-v7', output]);
+    next = JSON.parse(await readFile(output, 'utf8'));
+    expect(next.adapters).toHaveLength(0);
+  } else {
+    next.modelFamilies = next.modelFamilies!.filter(family => !family.aliases.includes(KILO_PARTICLE));
+    delete next.adapters[0]!.model;
+    next.adapters[0]!.models = ['qwen/qwen4-max:free'];
+    next.published = new Date(Date.parse(previous.published) + 1).toISOString();
   }
-  next.published = new Date(Date.parse(next.published) + 60_000).toISOString();
-  const sync = new RegistrySync({ directory, fetcher: async () => Response.json(next) });
+  let deployed = previous;
+  const sync = new RegistrySync({ directory, fetcher: async () => Response.json(deployed) });
   const fetcher = vi.fn<typeof fetch>(async (url) => String(url).endsWith('/models')
     ? Response.json({ data: [model()] }) : Response.json(result()));
   const source = new Kilo({ directory, registry: () => sync.current, fetcher });
   sources.push(source);
+  await sync.sync();
+  expect(sync.current.adapters).toHaveLength(1);
   expect(await source.available()).toBe(true);
+  deployed = next;
   await sync.sync();
   expect(sync.current.published).toBe(next.published);
   await expect(source.complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });

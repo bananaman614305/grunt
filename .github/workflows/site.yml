@@ -2,7 +2,7 @@ name: site
 on:
   push:
     branches: [main]
-    paths: ["site/**", "registry/adapters.json", "registry/models.json", "registry/scouting/**", "registry/mcp-tool-proxies.json", "registry/v5-apps.json", "src/registry.ts", "scripts/qualify-tool-route.mjs", ".github/workflows/site.yml"]
+    paths: ["site/**", "registry/adapters.json", "registry/models.json", "registry/scouting/**", "registry/mcp-tool-proxies.json", "registry/v5-apps.json", "src/registry.ts", "scripts/qualify-tool-route.mjs", "scripts/registry-pages.mjs", ".github/workflows/site.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -31,18 +31,7 @@ jobs:
           cp site/index.html site/harnesses.html site/404.html site/grunt.svg site/favicon.svg site/og.png site/CNAME dist/site/
           cp site/harnesses.html dist/site/harnesses/index.html
           touch dist/site/.nojekyll
-          # Preserve the deployed publication floor across fresh checkouts.
-          for version in v1 v2 v3 v4 v5 v6 v7; do
-            path="$version/registry.json"
-            if [ "$version" = v1 ]; then path=registry.json; fi
-            status=$(curl --silent --show-error --retry 3 --max-time 30 --output "$RUNNER_TEMP/previous-${version}.json" --write-out '%{http_code}' \
-              "https://grunt.run/$path?publication=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
-            case "$status" in
-              200) mv "$RUNNER_TEMP/previous-${version}.json" "dist/site/$path" ;;
-              404) date -u '+{"published":"%Y-%m-%dT%H:%M:%S.000Z"}' > "dist/site/$path" ;; # New or previously withdrawn
-              *) echo "Previous ${version} feed returned HTTP $status" >&2; exit 1 ;;
-            esac
-          done
+          node scripts/registry-pages.mjs prepare dist/site
           pnpm exec tsx src/registry.ts registry/adapters.json --publish-v1 dist/site/registry.json
           pnpm exec tsx src/registry.ts dist/site/registry.json
           cp dist/site/registry.json dist/site/v1/registry
@@ -80,13 +69,7 @@ jobs:
           test -f dist/site/v5/registry.json
           cmp -s dist/site/registry.json dist/site/v1/registry
       - name: Withdraw empty feeds rejected by legacy readers
-        run: |
-          for path in registry.json v2/registry.json v3/registry.json; do
-            if node -e 'process.exit(require("./dist/site/" + process.argv[1]).adapters.length ? 1 : 0)' "$path"; then
-              rm "dist/site/$path"
-              if [ "$path" = registry.json ]; then rm dist/site/v1/registry; fi
-            fi
-          done
+        run: node scripts/registry-pages.mjs finish dist/site
       - name: Deploy to Cloudflare Pages
         if: github.ref == 'refs/heads/main'
         env:

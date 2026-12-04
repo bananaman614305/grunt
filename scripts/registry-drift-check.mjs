@@ -5,7 +5,7 @@ import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPr
 import { readBoundedJson } from '../src/local/http-transport.ts';
 export { endpoint } from './qualify-tool-route.mjs';
 import { endpoint, hasCompleteCatalog, passedInstalledQualification } from './qualify-tool-route.mjs';
-import { adapterErrors, bundledModels, candidateErrors, publishedV5Registry, qualificationFingerprint, validateRegistry } from '../src/registry.ts';
+import { adapterErrors, bundledModels, candidateErrors, publishedV5Registry, qualificationFingerprint, TIER_TOTALS, validateRegistry } from '../src/registry.ts';
 
 const publicFetch = createPublicHttpsFetcher({});
 const DAY = 86_400_000;
@@ -788,6 +788,13 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     reports.push({ ...report, endpoint: url });
   }
 
+  const retiredReportById = new Map(reports.filter(r => !r.candidate && r.retirement).map(r => [r.route, r]));
+  const kept = registry.adapters.filter(a => !retiredReportById.has(a.id)).map(a => structuredClone(a));
+  const usedWeight = { stable: 0, experimental: 0 };
+  for (const entry of allAdapters) {
+    if (!retiredReportById.has(entry.id)) usedWeight[entry.tier] += entry.weight;
+  }
+  const deferredPromotions = [];
   const eligibleCandidates = [];
   const deferredCaptchaCandidates = [];
   const blockedGateCandidates = [];
@@ -841,9 +848,15 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
         && expected.every(model => aliases.has(model) && result.models.includes(model)
           && liveProbe.qualifications.some(report => passedInstalledQualification(report, candidate.id, model, fingerprint)))
         && !adapterErrors(entry, families).length) {
-        admitted.push(entry);
-        admissions.push({ adapter: entry, signupOk: true, catalog: { ...result, complete: true, endpoint: url, adapterSha256: fingerprint },
-          qualifications: liveProbe.qualifications.filter(report => expected.some(model => passedInstalledQualification(report, candidate.id, model, fingerprint))) });
+        if (usedWeight[entry.tier] + entry.weight > TIER_TOTALS[entry.tier] + 1e-9) {
+          deferredPromotions.push({ route: entry.id, reason: 'tier weight limit', tier: entry.tier,
+            requestedWeight: entry.weight, availableWeight: Math.max(0, TIER_TOTALS[entry.tier] - usedWeight[entry.tier]) });
+        } else {
+          usedWeight[entry.tier] += entry.weight;
+          admitted.push(entry);
+          admissions.push({ adapter: entry, signupOk: true, catalog: { ...result, complete: true, endpoint: url, adapterSha256: fingerprint },
+            qualifications: liveProbe.qualifications.filter(report => expected.some(model => passedInstalledQualification(report, candidate.id, model, fingerprint))) });
+        }
       }
     }
     const prev = history[candidate.id];
@@ -868,8 +881,6 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     reports.push({ route: candidate.id, candidate: true, status: result.status, http: result.http, endpoint: url, promotions, missing: [] });
   }
 
-  const retiredReportById = new Map(reports.filter(r => !r.candidate && r.retirement).map(r => [r.route, r]));
-  const kept = registry.adapters.filter(a => !retiredReportById.has(a.id)).map(a => structuredClone(a));
   kept.push(...admitted);
   const retiredAdapters = allAdapters.filter(a => retiredReportById.has(a.id));
   const changed = Boolean(retiredAdapters.length || candidatesChanged || admitted.length);
@@ -990,6 +1001,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     promotions,
     reentries,
     eligibleCandidates,
+    deferredPromotions,
     deferredCaptchaCandidates,
     blockedGateCandidates
   };
@@ -1063,11 +1075,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
 
   const leads = result.reports.filter(r => r.retirement || r.probation || r.reentry || r.promotions.length || r.missing.length);
-  if (cli.reportPath && !cli.dryRun && (leads.length || result.changed)) {
+  if (cli.reportPath && !cli.dryRun && (leads.length || result.changed || result.deferredPromotions.length)) {
     await writeFile(cli.reportPath, JSON.stringify({
       date: result.date,
       findings: leads,
       admissions: result.admissions,
+      deferredPromotions: result.deferredPromotions,
       retirements: result.retirements,
       probations: result.probations,
       promotions: result.promotions,
@@ -1083,6 +1096,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     probations: result.probations,
     promotions: result.promotions,
     reentries: result.reentries,
+    deferredPromotions: result.deferredPromotions,
     eligibleCandidates: result.eligibleCandidates,
     deferredCaptchaCandidates: result.deferredCaptchaCandidates,
     blockedGateCandidates: result.blockedGateCandidates,

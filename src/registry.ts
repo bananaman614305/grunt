@@ -1411,7 +1411,10 @@ function writePublication(output: string, feed: Registry) {
     if (!Number.isFinite(floor)) throw new Error('Invalid previous publication');
     if (floor >= Date.parse(feed.published)) {
       const sameTime = JSON.parse(JSON.stringify({ ...feed, published: previous.published }));
-      feed.published = isDeepStrictEqual(sameTime, previous) ? previous.published : new Date(floor + 1).toISOString();
+      const unchanged = previous.sha256
+        ? createHash('sha256').update(`${JSON.stringify(sameTime, null, 2)}\n`).digest('hex') === previous.sha256
+        : isDeepStrictEqual(sameTime, previous);
+      feed.published = unchanged ? previous.published : new Date(floor + 1).toISOString();
     }
   }
   writeFileSync(output, `${JSON.stringify(feed, null, 2)}\n`);

@@ -36,13 +36,14 @@ function healthyAdapterCatalog(target: { model?: string; models?: string[] }) {
   return { status: 'ok', http: 200, models, free: [] };
 }
 
-it.each(['signup', 'qualification', 'catalog', 'changed endpoint', 'all'])('promotes only with complete scout evidence (%s)', async gate => {
+it.each(['signup', 'qualification', 'catalog', 'changed endpoint', 'full tier', 'all'])('promotes only with complete scout evidence (%s)', async gate => {
   const registry = baseRegistry();
   const originalWeights = new Map(registry.adapters.map(entry => [entry.id, entry.weight]));
   const model = 'deepseek-v4.1-flash-free';
   const id = 'scout-probe';
   const candidate = { id, signup: 'https://example.org/signup', hints: 'Complete signup.', models: [model] };
   registry.candidates = [candidate];
+  const beforeSweep = JSON.stringify(registry);
   const choices = ['auto', 'required', 'read_file', 'read_snapshot', 'required', 'apply_edit', 'required', 'auto'];
   const report = { target: id, mode: 'grunt', qualified: true, turns: choices.map((toolChoice, index) => ({
     scenario: index < 4 ? 'tool-choice' : 'repair-then-verify', turn: index < 4 ? 1 : index - 3,
@@ -51,7 +52,7 @@ it.each(['signup', 'qualification', 'catalog', 'changed endpoint', 'all'])('prom
   if (gate === 'qualification') report.turns.pop();
   const probes = { [id]: {
     signupOk: gate !== 'signup', qualifications: [report],
-    adapter: { id, install: 'declarative:openai', kind: 'model', tier: 'experimental', weight: 0.01,
+    adapter: { id, install: 'declarative:openai', kind: 'model', tier: gate === 'full tier' ? 'stable' : 'experimental', weight: 0.01,
       modalities: ['text'], expires: '2027-01-01', declarative: { baseUrl: 'https://example.org', apiPath: '/v1/chat/completions', modelsEndpoint: '/v1/models',
         zeroPriceCheck: 'none', stream: true, disclosure: 'Requests go to Example.', policyVersion: 'v1', policyUrl: 'https://example.org/policy' } },
     catalog: { status: 'ok', models: gate === 'catalog' ? ['unlisted:free'] : [model] }
@@ -60,11 +61,23 @@ it.each(['signup', 'qualification', 'catalog', 'changed endpoint', 'all'])('prom
   const entry = { ...receipt.adapter, signup: candidate.signup, hints: candidate.hints, model, models: [model] } as Registry['adapters'][number];
   for (const turn of report.turns) turn.adapterSha256 = qualificationFingerprint(entry);
   if (gate === 'changed endpoint') receipt.adapter.declarative.baseUrl = 'https://changed.example.org';
-  const result = await scan(registry, {}, {}, '2026-12-04', async (url: string) =>
-    url === receipt.adapter.declarative.baseUrl + '/v1/models' ? receipt.catalog : { status: 'failed' }, { probes });
+  const result = await scan(registry, {}, {}, '2026-12-04', async (url: string, adapter) =>
+    gate === 'full tier' && adapter.id === 'beatapi' ? { status: 'ok', models: [] } : url === receipt.adapter.declarative.baseUrl + '/v1/models' ? receipt.catalog : { status: 'failed' }, { probes });
   expect(result.admissions.length).toBe(gate === 'all' ? 1 : 0);
   expect(registry.adapters.some(entry => entry.id === id)).toBe(gate === 'all');
   expect(registry.candidates.some(entry => entry.id === id)).toBe(gate !== 'all');
+  if (gate === 'full tier') {
+    expect(result.deferredPromotions).toContainEqual(expect.objectContaining({ route: id, tier: 'stable', reason: 'tier weight limit' }));
+    const dir = await makeTempDir(), input = join(dir, 'registry.json'), findings = join(dir, 'findings.json');
+    await writeFile(input, beforeSweep);
+    execFileSync(process.execPath, ['--import', 'tsx', 'scripts/registry-drift-check.mjs', input, '--report', findings,
+      '--date', '2026-12-04', '--probes', JSON.stringify(probes),
+      '--fixtures', JSON.stringify({ [id]: receipt.catalog, beatapi: { status: 'ok', models: [] } })]);
+    expect(JSON.parse(await readFile(input, 'utf8')).retired).toContain('beatapi');
+    expect(JSON.parse(await readFile(findings, 'utf8')).deferredPromotions).toEqual(result.deferredPromotions);
+    expect(registry.retired).toContain('beatapi');
+    for (const adapter of registry.adapters) expect(adapter.weight).toBe(originalWeights.get(adapter.id));
+  }
   if (gate === 'all') {
     for (const adapter of registry.adapters) expect(adapter.weight).toBe(originalWeights.get(adapter.id) ?? entry.weight);
     const directory = await makeTempDir();

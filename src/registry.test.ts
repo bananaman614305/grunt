@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { preparePages, finishPages } from '../scripts/registry-pages.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
@@ -738,6 +739,31 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
   expect(written.adapters.map(adapter => adapter.id)).not.toContain('zro');
   // Neither route has a scout record next to this input.
   expect(written.adapters).toEqual([]);
+});
+
+it('restores the legacy publication floor from Pages after withdrawal with the clock behind the cached feed', async () => {
+  const site = await directory();
+  for (let version = 1; version <= 7; version++) await mkdir(join(site, `v${version}`));
+  const published = '2099-01-01T00:00:00.950Z';
+  const retired = { published, adapters: [] };
+  for (const path of ['registry.json', 'v1/registry', ...[2, 3, 4, 5, 6].map(v => `v${v}/registry.json`)]) {
+    await writeFile(join(site, path), JSON.stringify(retired));
+  }
+  await finishPages(site);
+  await expect(stat(join(site, 'registry.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  const headers = new Headers();
+  for (const line of (await readFile(join(site, '_headers'), 'utf8')).split('\n').filter(line => line.startsWith('  '))) {
+    const split = line.indexOf(':');
+    headers.set(line.slice(0, split).trim(), line.slice(split + 1).trim());
+  }
+  await preparePages(site, async (path: string) => {
+    expect(path).toBe('v7/registry.json');
+    return Response.json(bundledRegistry, { headers });
+  });
+  const { execFileSync } = await import('node:child_process');
+  const output = join(site, 'registry.json');
+  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', 'registry/adapters.json', '--publish-v1', output]);
+  expect(JSON.parse(await readFile(output, 'utf8')).published).toBe('2099-01-01T00:00:00.951Z');
 });
 
 it('publishes the versioned feed after Copilot is explicitly retired', async () => {
