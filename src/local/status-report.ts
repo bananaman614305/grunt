@@ -60,6 +60,11 @@ function formatQuota(quota: RemainingUsage) {
   return `Used ${amount(used)} · remaining ${amount(remaining)}${limit === undefined ? '' : ` · limit ${amount(limit)}`}${provenance}`;
 }
 
+function admission(source: SourceSnapshot) {
+  if (!source.admission) return '';
+  return source.admission.grade === 'trial' ? ` · trial share (${source.admission.reason})` : ` · admitted (${source.admission.reason})`;
+}
+
 function formatRoute(source: SourceSnapshot, quota: RemainingUsage, cooldown: Observation['routes'][number]['cooldown'] | undefined, now: number) {
   const retryAt = cooldown?.until ?? source.retryAt;
   const retry = retryAt !== undefined && retryAt > now ? time(retryAt) : cooldown?.until === null ? 'indefinite' : undefined;
@@ -70,7 +75,7 @@ function formatRoute(source: SourceSnapshot, quota: RemainingUsage, cooldown: Ob
       ? `${time(source.scheduledQuotaRefillAt)} (scheduled)` : 'unknown';
   const model = source.model === 'Free model rotation' || isDiagnosticModel(source.model) ? ` · configured model ${source.model}` : '';
   return [
-    `  ${source.id} · ${source.state}${source.active ? ` · ${source.active} active` : ''}${model}${source.lastReplyMs === undefined ? '' : ` · last reply ${Math.round(source.lastReplyMs)} ms`}`,
+    `  ${source.id} · ${source.state}${source.active ? ` · ${source.active} active` : ''}${admission(source)}${model}${source.lastReplyMs === undefined ? '' : ` · last reply ${Math.round(source.lastReplyMs)} ms`}`,
     `    ${formatQuota(quota)} · quota reset ${reset}${retry === undefined ? '' : ` · cooldown ${retry}`}`
   ];
 }

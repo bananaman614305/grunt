@@ -304,6 +304,7 @@ export class Sources {
       }
     });
     const maintenance = this.maintenance?.();
+    const admissions = this.router?.admissions();
     const privateRequest: ModelRequest = { model: 'grunt', cwd: '', messages: [], tools: [], stream: false };
     for (const row of snapshot.sources) {
       const source = this.sources.find(candidate => candidate.id === row.id);
@@ -317,6 +318,8 @@ export class Sources {
       if (activeToolHoldUntil > snapshot.updatedAt && Number.isFinite(activeToolHoldUntil) && row.retryAt === undefined) {
         row.toolRetryAt = activeToolHoldUntil;
       }
+      const admission = admissions?.get(row.id);
+      if (admission) row.admission = { grade: admission.grade, reason: admission.reason };
       row.toolRoutable = Boolean(
         source
         && !row.toolQuarantined && row.routable === true

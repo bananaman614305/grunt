@@ -49,10 +49,12 @@ it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar
   delete adapter.model;
   adapter.models = id === 'kilo' ? ['particle-ai/particle-1:free'] : ['deepseek-v4.1-flash-free'];
   expect(validateRegistry(registry).adapters.find(a => a.id === id)?.models).toEqual(adapter.models);
-  for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null], ['unlisted:free']]) {
+  for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null], ['deepseek/deepseek-v4-pro-0813'], ['minimax/minimax-m2.5']]) {
     expect(adapterErrors({ ...adapter, models: invalid })).toContainEqual(expect.objectContaining({ field: 'models' }));
   }
-  expect(adapterErrors({ ...adapter, model: 'unlisted' })).toContainEqual(expect.objectContaining({ field: 'model' }));
+  expect(adapterErrors({ ...adapter, model: 'nvidia/nemotron-3.5-super-vl:free' })).toContainEqual(expect.objectContaining({ field: 'model' }));
+  // An unscored model is valid; it routes on the trial share.
+  expect(adapterErrors({ ...adapter, models: ['unlisted:free'] })).toEqual([]);
 });
 
 it('publishes Kilo model pools only to feeds supporting them', () => {

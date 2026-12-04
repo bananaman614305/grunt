@@ -171,7 +171,7 @@ that have yet to complete a successful publish after two days.
 
 The scout tests providers before listing them in `registry/adapters.json`. Grunt
 routes to listed providers whose live catalog offers a model in the adapter's
-pool and the human-maintained `registry/models.json` allowlist. Daily drift runs
+pool that the [model gate](docs/router.md#model-gate) does not reject. Daily drift runs
 report catalog and fleet evidence for the scout to use when updating the registry.
 
 Setup automatically records current source policies, including material terms, without a data-sharing prompt. `GRUNT_SETUP_NO_DATA_SHARING=1` keeps sources with explicit or material policies off. Supported providers can reuse the person's Google or GitHub identity and may still require their own verification. `usegrunt add <provider>` remains available for supported providers. Runcrate needs a GitHub account at least 30 days old. Mistral uses its native Vibe Free coding allowance, not ordinary API credit. NVIDIA stays optional while account verification is unvetted; Cloudflare Qwen is excluded by choice. Kilo model selection follows the [Kilo reference](docs/reference.md#kilo-free-models). Repeat setup preserves eligible previously connected API sources.

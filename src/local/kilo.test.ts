@@ -135,7 +135,7 @@ it('reports a Kilo HTTP 401 without a saved token as a sign-in problem, not a re
   await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'logged_out', diagnostics: { httpStatus: 401 } });
 });
 it.each([
-  { isFree: false }, { id: 'kilo-auto/free' }, { context_length: 199999 }, { pricing: { prompt: '0', completion: '0.01' } },
+  { isFree: false }, { id: 'kilo-auto/free' }, { context_length: 127999 }, { pricing: { prompt: '0', completion: '0.01' } },
   { pricing: { prompt: '', completion: '0' } }, { pricing: { prompt: '0', completion: '0', request: '0.01' } }, { supported_parameters: ['max_tokens'] }
 ])('fails closed before inference when the free catalog changes (%j)', async patch => {
   const f = fixture({ catalog: { ...model(), ...patch } }); expect(await f.source.available()).toBe(false);

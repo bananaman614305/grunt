@@ -21,6 +21,7 @@ import {
   safePublicHttpsOrigin
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
+import { gradeModel, MIN_SERVED_CONTEXT } from '../model-gate.js';
 import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -236,6 +237,12 @@ export function isUsageZeroCost(record: Record<string, unknown>): boolean {
   return !hasNonZeroMonetaryField(record);
 }
 
+// A model list row that publishes a context size below the shared floor cannot
+// route, whatever the model's card says. Rows that publish none fall back to the registry.
+export function servesEnoughContext(offer: Record<string, unknown>): boolean {
+  const served = extractCatalogTokenLimits(offer)?.contextWindow;
+  return served === undefined || served >= MIN_SERVED_CONTEXT;
+}
 // Verify a single /models catalog entry carries positive zero-price proof and no paid pricing fields.
 export function isCatalogOfferZeroPrice(offer: Record<string, unknown>, minContextLength?: number, now = Date.now(), nestedFreeFlag = false): boolean {
   if (offer.is_free !== undefined && offer.is_free !== true) return false;
@@ -594,7 +601,7 @@ export class DeclarativeApi implements Source {
     const candidate = adapter ? adapter() : registry ? resolveRegistryMigrations(registry()).adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
     if (!isDeclarativeAdapter(candidate) || candidate.id !== this.id) return undefined;
     const families = registry?.().modelFamilies ?? bundledModels;
-    if (!families.some(family => family.aliases.includes(candidate.model))) return undefined;
+    if (gradeModel(candidate.model, families).grade === 'rejected') return undefined;
     if (!safePublicHttpsOrigin(candidate.declarative.baseUrl) || !safeApiPath(candidate.declarative.apiPath)) return undefined;
     if (candidate.declarative.zeroPriceCheck === 'models_catalog' && !safeApiPath(candidate.declarative.modelsEndpoint)) return undefined;
     return structuredClone(candidate);
@@ -687,6 +694,7 @@ export class DeclarativeApi implements Source {
       if (typeof row.id !== 'string' || row.id === rejected) return false;
       if (config.modelAttestation === 'deepseek-v4.1' && !isDeepSeekV41Model(row.id)) return false;
       // Runcrate publishes list prices. Its verified account grant determines which requests are free.
+      if (!servesEnoughContext(row)) return false;
       if (config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none') return true;
       return adapter.declarative.zeroPriceCheck === 'none' && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row)
         || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, this.now);
@@ -903,6 +911,7 @@ export class DeclarativeApi implements Source {
         // Provider-specific offer gates and consent can bind a route to an exact alias.
         if (publicOffer && id !== publicOffer.model) return false;
         if (config.catalog && !matchesMetadata(config.catalog, row, headers, this.now)) return false;
+        if (!servesEnoughContext(row)) return false;
         if (quota?.from === 'modelsHeaders') {
           const { quota_multiplier: _multiplier, ...priceFields } = row;
           if (typeof row.price_label === 'string' && /^\d+(?:\.\d+)?x\s+price$/i.test(row.price_label.trim())) {

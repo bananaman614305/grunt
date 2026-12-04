@@ -1,8 +1,8 @@
 # Router
 
 The scout tests providers before adding them to `registry/adapters.json`.
-A listed route can serve a live model alias from the human-maintained list in
-`registry/models.json`.
+A listed route can serve any live model in its pool that the
+[model gate](#model-gate) does not reject.
 The daemon opens admitted routes in weight order until its warm reserve is full
 (default four routes, configurable with `GRUNT_MAX_OPEN_ROUTES`). The signup driver selection and handoff rules
 are described below. Every request records success, failure and latency
@@ -98,6 +98,47 @@ enables acquisition.
   defers the failed signup, switching drivers before subsequent signups and the
   deferred retry pass.
 
+## Model gate
+
+Grunt admits a model by measured quality, not by name. Each row of
+`registry/models.json` records one model: its aliases, a public coding score
+(Terminal-Bench first, SWE-bench Verified when the model is not on it), the
+DeepSeek V4.1 Flash score on the same board, the context it serves, and the
+source URL and check date of each number. Registry validation rejects a score
+without its source, date or reference, and warns when a check is more than 60
+days old.
+
+A provider spelling of a recorded model matches its record without a new alias:
+owner prefixes, separators, case, `:free`-style tiers and four-digit build dates
+are ignored (`deepseek/deepseek-v4.1-flash-free` is DeepSeek V4.1 Flash). Each
+model gets one grade (`src/model-gate.ts`):
+
+- **Rejected** when it serves less than 128K tokens of context, or its score is
+  more than 10 points below DeepSeek V4.1 Flash. It never routes, and the
+  registry may not list it. A provider model list that publishes a smaller
+  context than the record (`context_length` or equivalent) wins.
+- **Admitted** when its score is within the margin and its served context is
+  known and at least 128K. It routes at its registry weight.
+- **Trial** otherwise: an unnamed CLI house model, a model on neither board, or
+  one whose context is unknown. It routes, but only on the trial share.
+
+A route is admitted when any of its models is admitted; admitted models are
+tried before trial ones. When a fresh draw has both trial and full-weight routes
+ready, 5% of draws go to the trial routes and the rest to the normal weighted
+draw. That bounds the cost of a bad model and keeps a trial route from starving.
+Sticky sessions and explicit requests are unchanged.
+
+Real requests then move routes (`src/local/live-admission.ts`). After 20 real
+requests, a trial route whose success rate is within 5 points of the median of
+admitted routes, and whose tool-fault rate is no more than 5 points above it, is
+promoted to full weight; it returns to the trial share if it falls below. Any
+admitted route that is more than 20 points worse on either rate drops to the
+trial share, which catches a weaker model served under a good label.
+`usegrunt status` shows each route's grade and the reason.
+
+The registry tool-call check (`scripts/qualify-tool-route.mjs`) still runs before
+a route is listed. Grunt runs no synthetic coding tasks.
+
 ## 2. Switching model, score, back-off, retirement
 
 ### Four-rule switching model
@@ -105,7 +146,7 @@ enables acquisition.
 Grunt uses one simple, failure-only switching model for automatic (`model: "grunt"`) routing:
 
 1. **Check admission and runtime health.** Each live catalog selection must belong
-   to the listed adapter's model pool and the global allowlist. An empty
+   to the listed adapter's model pool and pass the model gate. An empty
    intersection refuses the request before inference. The router prefers healthy
    routes and allows a degraded route its bounded recovery trial.
 2. **Pin each session to one provider.**
@@ -481,7 +522,7 @@ observations in Actions. A draft PR carries the evidence for newly free models,
 probation, or suggested retirement, including dated probe results, fleet fault counts,
 and distinct-install counts for each observed day (up to 14 days). A missing
 fleet sample is recorded as null. Protected and unsupported catalogs remain
-inconclusive. A complete catalog with no allowlisted alias is evidence for
+inconclusive. A complete catalog with neither a listed nor an admitted model is evidence for
 retirement. A disappearing model must have appeared in a previous catalog, and
 only a complete catalog can establish that it disappeared. The scout owns
 registry changes, and CI validates the registry schema.

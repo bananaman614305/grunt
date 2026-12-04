@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
+import { findModelRecord, gradeModel, modelRecordWarnings, readModelRecords, type ModelRecord, type ModelVerdict } from './model-gate.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
 export const DECLARATIVE_APP_INSTALL = 'declarative:app';
@@ -339,20 +340,10 @@ export const CANDIDATES_MAX = 100;
 export const KINDS = ['agent', 'model'] as const;
 export const TIERS = ['stable', 'experimental'] as const;
 export const MODALITIES = ['text', 'image'] as const;
-export interface ModelFamily { family: string; aliases: string[] }
-
-function readModelFamilies(value: unknown): ModelFamily[] {
-  const seen = new Set<string>();
-  if (!Array.isArray(value) || value.length > ADAPTERS_MAX) throw new Error('Invalid model allowlist');
-  for (const row of value) {
-    if (!row || typeof row.family !== 'string' || !row.family.trim() || !Array.isArray(row.aliases) || !row.aliases.length) throw new Error('Invalid model family');
-    for (const alias of row.aliases) {
-      if (typeof alias !== 'string' || !alias.trim() || alias.length > MODEL_MAX || seen.has(alias)) throw new Error('Invalid model alias');
-      seen.add(alias);
-    }
-  }
-  return value;
-}
+// Each row of registry/models.json is a model record (src/model-gate.ts).
+// Released clients read only `family` and `aliases` from it.
+export type ModelFamily = ModelRecord;
+const readModelFamilies = readModelRecords;
 const packagedModels = new URL('./registry/models.json', import.meta.url);
 declare const GRUNT_MODEL_FAMILIES: unknown;
 export const bundledModels = readModelFamilies(typeof GRUNT_MODEL_FAMILIES !== 'undefined' ? GRUNT_MODEL_FAMILIES : JSON.parse(readFileSync(existsSync(packagedModels) ? packagedModels : new URL('../registry/models.json', import.meta.url), 'utf8')));
@@ -363,10 +354,39 @@ export function qualificationFingerprint(adapter: Adapter): string {
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
   return createHash('sha256').update(serialized).digest('hex');
 }
+function adapterModels(adapter: Adapter | undefined): string[] {
+  return adapter?.models ?? (adapter?.model ? [adapter.model] : []);
+}
+// The adapter's routable models: benchmark-admitted ones first, then trial ones.
+// Rejected models never route.
 export function admittedModels(source: string | Adapter, registry: Registry = bundledRegistry): string[] {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
-  const aliases = new Set((registry.modelFamilies ?? bundledModels).flatMap(row => row.aliases));
-  return (adapter?.models ?? (adapter?.model ? [adapter.model] : [])).filter(model => aliases.has(model));
+  const records = registry.modelFamilies ?? bundledModels;
+  const graded = adapterModels(adapter).map(model => ({ model, grade: gradeModel(model, records).grade }));
+  return [...graded.filter(entry => entry.grade === 'admitted'), ...graded.filter(entry => entry.grade === 'trial')].map(entry => entry.model);
+}
+// A route's registry grade: admitted when any of its models is benchmark-admitted,
+// trial when it can serve only trial models, rejected when it can serve none.
+export function routeGrade(source: string | Adapter, registry: Registry = bundledRegistry): ModelVerdict {
+  const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
+  const records = registry.modelFamilies ?? bundledModels;
+  const verdicts = adapterModels(adapter).map(model => gradeModel(model, records));
+  return verdicts.find(verdict => verdict.grade === 'admitted') ?? verdicts.find(verdict => verdict.grade === 'trial')
+    ?? verdicts[0] ?? { grade: 'rejected', reason: 'no model' };
+}
+// Released clients require every adapter model to be a listed alias. Add the
+// provider spelling to the record it matches, or an unscored record of its own,
+// so the feed stays readable by them; new clients grade both the same way.
+export function compatibleModelRecords(records: readonly ModelRecord[], adapters: readonly Adapter[]): ModelRecord[] {
+  const result = records.map(record => ({ ...record, aliases: [...record.aliases] }));
+  for (const model of new Set(adapters.flatMap(adapterModels))) {
+    if (result.some(record => record.aliases.includes(model))) continue;
+    const matched = findModelRecord(model, records);
+    const target = matched && result[records.indexOf(matched)];
+    if (target) target.aliases.push(model);
+    else result.push({ family: model, aliases: [model] });
+  }
+  return result;
 }
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
 export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
@@ -588,8 +608,8 @@ export const ADAPTER_RULES = {
   modalities: `must be a non-empty list of distinct values from ${MODALITIES.join(', ')}; a shipped adapter must include text, and a declarative adapter must be text only`,
   install: `must be the shipped installer for a shipped adapter id, ${DECLARATIVE_OPENAI_INSTALL}, ${DECLARATIVE_APP_INSTALL}, another declarative:<type>, or npm:<package>`,
   signup: 'must be an https URL without credentials; required and public DNS only for a declarative adapter',
-  model: `must be a non-blank string; required (at most ${MODEL_MAX} characters) for a declarative adapter; a single-model shipped adapter keeps its shipped model`,
-  models: `must list allowlisted models: 1 to ${MODELS_MAX} distinct aliases`,
+  model: `must be a non-blank string of at most ${MODEL_MAX} characters that the model gate does not reject; required for a declarative adapter; a single-model shipped adapter keeps its shipped model`,
+  models: `must list 1 to ${MODELS_MAX} distinct models that the model gate does not reject`,
   status: `must be one of ${STATUSES.join(', ')}`,
   expires: 'must be a YYYY-MM-DD day; required for a declarative adapter',
   hints: `must be non-blank text of at most ${HINTS_MAX} characters; required for a declarative adapter`,
@@ -1004,10 +1024,11 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   check(modalities && modalities.length && modalities.every(m => MODALITIES.includes(m as never)) && new Set(modalities).size === modalities.length, 'modalities');
   check(typeof a.install === 'string' && (NPM_INSTALL.test(a.install) || known && a.install === installers[id as string] || !known && !disabled && (declarativeInstall || declarativeAppInstall || futureDeclarative)), 'install');
   const primary = a.model ?? (Array.isArray(a.models) ? a.models[0] : undefined);
-  const aliases = new Set(families.flatMap(row => row.aliases));
-  check(a.model === undefined || nonBlank(a.model) && aliases.has(a.model), 'model');
+  // Any model may be listed; the model gate grades it. A model the gate rejects may not.
+  const routable = (id: unknown) => nonBlank(id) && id.length <= MODEL_MAX && !CONTROL_CHARS.test(id) && gradeModel(id, families).grade !== 'rejected';
+  check(a.model === undefined || routable(a.model), 'model');
   check(a.models === undefined || Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
-    && a.models.every(id => aliases.has(id)) && (a.model === undefined || a.models.includes(a.model)) && new Set(a.models).size === a.models.length, 'models');
+    && a.models.every(routable) && (a.model === undefined || a.models.includes(a.model)) && new Set(a.models).size === a.models.length, 'models');
   check(a.status === undefined || STATUSES.includes(a.status as never), 'status');
   check(a.hints === undefined || hintsValid(a.hints), 'hints');
   check(a.expires === undefined || dayValid(a.expires), 'expires');
@@ -1425,7 +1446,7 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     const base = withMcpToolProxies(validateLegacyRegistry(data));
     const v5 = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
     const feed = poolFeed ? publishedV6Registry(v5) : v5;
-    const projected = admissionFeed ? validateRegistry({ ...feed, modelFamilies: bundledModels }) : legacyLabels(feed, poolFeed);
+    const projected = admissionFeed ? validateRegistry({ ...feed, modelFamilies: compatibleModelRecords(bundledModels, feed.adapters) }) : legacyLabels(feed, poolFeed);
     writePublication(output, projected);
   }
   for (const [flag, project] of [
@@ -1438,5 +1459,6 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     if (!output) throw new Error(`Missing output for ${flag}`);
     writePublication(output, validateRegistry(project(registry)));
   }
+  for (const warning of modelRecordWarnings(bundledModels)) console.warn(`Recheck registry/models.json: ${warning}`);
   console.log('Adapter registry is valid');
 }

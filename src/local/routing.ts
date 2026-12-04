@@ -14,6 +14,7 @@ import { formatResetCountdown } from './provider-error.js';
 import type { Adapter, Registry } from '../registry.js';
 import { isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, scoutRetired, TIER_TOTALS } from '../registry.js';
 import { SourceStatus } from './source-status.js';
+import { routeAdmissions, splitTrialDraw, TRIAL_SHARE, type RouteAdmission } from './live-admission.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
@@ -239,6 +240,10 @@ export class StickyRouter {
     return isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter);
   }
   listed(id: string) { return this.registered(id) && this.options.registry().adapters.some(a => a.id === id && !scoutRetired(a, this.now())); }
+  // Model gate grade of every configured route: full weight or trial share.
+  admissions(): Map<string, RouteAdmission> {
+    return routeAdmissions(this.sources.map(source => source.id), this.options.registry(), id => this.observation.routeHealth(id));
+  }
   offerRetired(id: string) { return isRegistryRetired(this.options.registry(), id, this.now()); }
   supportsInput(id: string, imageInput = false) {
     return this.registered(id) && this.options.registry().adapters.some(adapter => adapter.id === id && adapter.modalities.includes('text') && (!imageInput || adapter.modalities.includes('image')));
@@ -581,6 +586,10 @@ export class StickyRouter {
         for (const id of this.pendingWorkSince.keys()) {
           if (!this.options.pending?.has(id) && !this.trialBusy(id)) this.pendingWorkSince.delete(id);
         }
+        // Trial routes rank below full-weight routes so a pending full-weight probe
+        // is worth its short settle wait, and share a bounded slice of fresh draws.
+        const admissions = explicit ? undefined : this.admissions();
+        const trial = (id: string) => admissions?.get(id)?.grade === 'trial';
         for (const source of this.sources) {
           signal.throwIfAborted();
           // Sources outside the registry are never drawn or reported as skipped;
@@ -648,7 +657,7 @@ export class StickyRouter {
           const candidate: Candidate = {
             source,
             adapter,
-            weight: adapter.weight * (this.options.fleetWeight?.(source.id, toolsRequired) ?? 1),
+            weight: adapter.weight * (this.options.fleetWeight?.(source.id, toolsRequired) ?? 1) * (trial(source.id) ? TRIAL_SHARE : 1),
             healthRank: this.healthRank(source.id, workload)
           };
           if (source.id === task.source || available === true) {
@@ -805,13 +814,15 @@ export class StickyRouter {
         const bound = selected !== undefined && selected.source.id === task.source;
         if (!selected) {
           const random = this.options.random ?? Math.random;
+          const split = admissions ? splitTrialDraw(ready, route => trial(route.source.id), random()) : undefined;
+          const pool = split?.rest ?? ready;
           const totals = { stable: 0, experimental: 0 };
-          for (const route of ready) totals[route.adapter.tier] += route.weight;
-          selected = drawPosterior(ready, route => {
+          for (const route of pool) totals[route.adapter.tier] += route.weight;
+          selected = split?.route ?? drawPosterior(pool, route => {
             const tier = route.adapter.tier;
             return { weight: toolsRequired ? route.weight * TIER_TOTALS[tier] / (totals[tier] || 1) : route.weight,
               local: observation.localEvidence(route.source.id, workload), prior: this.options.fleetPrior?.(route.source.id) };
-          }, toolsRequired, random);
+          }, toolsRequired, split ? () => split.draw! : random);
 
         }
         for (const candidate of ready) if (candidate !== selected) skip(candidate.source.id, bound ? 'sticky_binding' : 'weighted_draw');

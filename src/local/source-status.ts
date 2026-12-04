@@ -89,6 +89,8 @@ export interface SourceSnapshot {
   detail?: string;
   health?: { state: 'healthy' | 'degraded'; reliability: number; samples: number; deadlineRate?: number; toolFaultRate?: number };
   maintenance?: MaintenanceEntry;
+  // Model gate: full weight, or the bounded trial share, and why.
+  admission?: { grade: 'admitted' | 'trial'; reason: string };
 }
 export interface PoolSnapshot { version: 1; updatedAt: number; poolState?: PoolState; pool?: PoolStateInfo; sources: SourceSnapshot[]; activeRequests: number }
 interface Observation {

@@ -995,7 +995,7 @@ it('exposes maxRequestBytes and classifies body caps and upstream context-limit 
   });
   await approve(entry);
   const fetcher = vi.fn<typeof fetch>()
-    .mockResolvedValueOnce(Response.json({ data: [{ id: entry.model, context_length: 65536, pricing: { request: '0' } }] }))
+    .mockResolvedValueOnce(Response.json({ data: [{ id: entry.model, context_length: 131072, pricing: { request: '0' } }] }))
     .mockResolvedValueOnce(Response.json({ error: { message: 'This model maximum context length is 28000 tokens, however your messages resulted in 28401 tokens.' } }, { status: 400 }))
     .mockResolvedValueOnce(Response.json({ error: { code: 'free_rate_limited', type: 'invalid_request_error', message: '提示词超过限制', metadata: { reason: 'err_free_prompt_cap', retryable: false } } }, { status: 400 }))
     .mockResolvedValueOnce(Response.json({ error: { code: 'request_too_large' } }, { status: 413 }));
@@ -1271,7 +1271,7 @@ it.each([false, true])('honors compatible catalog headroom and refresh when only
   const liveModel = secondary ? 'big-pickle' : entry.model;
   entry.models = [entry.model, 'big-pickle'];
   let clock = NOW;
-  let publishedContextLength = 65536;
+  let publishedContextLength = 131072;
   const sentMaxTokens: Array<number | undefined> = [];
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input);
@@ -1302,28 +1302,28 @@ it.each([false, true])('honors compatible catalog headroom and refresh when only
   ]);
   try {
     expect(await runcrate.available()).toBe(true);
-    expect(runcrate.maxInputTokens).toBe(61440);
+    expect(runcrate.maxInputTokens).toBe(126976);
 
-    // 1) Medium prompt (~40k estimated tokens) fits the 65536 context window and clamps max_tokens: 65536 to ~25.5k.
-    const mediumPrompt = 'const item = "abc123";\n'.repeat(5200); // 119,600 bytes -> ~39,873 estimated tokens
+    // 1) Medium prompt (~105k estimated tokens) fits the 131072 context window and clamps max_tokens: 65536 to ~26k.
+    const mediumPrompt = 'const item = "abc123";\n'.repeat(13700); // 315,100 bytes -> ~105,040 estimated tokens
     const mediumReq: ModelRequest = { ...sampleRequest('grunt'), messages: [{ role: 'user', content: mediumPrompt }], maxTokens: 65536 };
-    const expectedHeadroom = 65536 - estimatedInputTokens(mediumReq);
+    const expectedHeadroom = 131072 - estimatedInputTokens(mediumReq);
     expect(expectedHeadroom).toBeGreaterThan(20000);
     expect(expectedHeadroom).toBeLessThan(32768);
     await expect(pool.complete(mediumReq, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'runcrate ok' });
     expect(sentMaxTokens.at(-1)).toBe(expectedHeadroom);
 
-    // 2) Prompt whose lower-bound token count alone exceeds 65536 refuses after model selection without POSTing and fails over to backup.
-    const oversizedPrompt = Array.from({ length: 45_000 }, (_, i) => `token_${i.toString(36)} `).join(''); // > 400k non-repeating chars -> min tokens > 66k
+    // 2) Prompt whose lower-bound token count alone exceeds 131072 refuses after model selection without POSTing and fails over to backup.
+    const oversizedPrompt = Array.from({ length: 90_000 }, (_, i) => `token_${i.toString(36)} `).join(''); // > 900k non-repeating chars -> min tokens > 131k
     const oversizedReq: ModelRequest = { ...sampleRequest('grunt'), messages: [{ role: 'user', content: oversizedPrompt }], maxTokens: 65536 };
     await expect(pool.complete(oversizedReq, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'backup ok' });
     expect(backupComplete).toHaveBeenCalledOnce();
     expect(sentMaxTokens).toHaveLength(1);
 
-    // 3) After the catalog TTL expires and /v1/models raises context_length to 200000, automatic routing refreshes and serves the same large prompt on runcrate.
-    publishedContextLength = 200000;
+    // 3) After the catalog TTL expires and /v1/models raises context_length to 400000, automatic routing refreshes and serves the same large prompt on runcrate.
+    publishedContextLength = 400000;
     clock += 61_000;
-    const expectedExpandedHeadroom = Math.min(32768, 200000 - estimatedInputTokens(oversizedReq));
+    const expectedExpandedHeadroom = Math.min(32768, 400000 - estimatedInputTokens(oversizedReq));
     await expect(pool.complete(oversizedReq, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'runcrate ok' });
     expect(backupComplete).toHaveBeenCalledOnce();
     expect(sentMaxTokens).toHaveLength(2);
@@ -1344,7 +1344,7 @@ it('re-evaluates dynamic context limits on catalog refresh and grant change for 
   await approve(adapter);
   let clock = NOW;
   let currentToken = 'grant-small';
-  let smallContext = 32768;
+  let smallContext = 131072;
   const sentMaxTokens: Array<number | undefined> = [];
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input);
@@ -1376,12 +1376,12 @@ it('re-evaluates dynamic context limits on catalog refresh and grant change for 
     { id: 'backup', supportsFunctionTools: true, available: async () => true, complete: backupComplete }
   ]);
   try {
-    const largePrompt = 'const route = routes.find(route => route.active);\n'.repeat(2200);
+    const largePrompt = 'const route = routes.find(route => route.active);\n'.repeat(8000);
     const req: ModelRequest = { ...sampleRequest('grunt'), messages: [{ role: 'user', content: largePrompt }], maxTokens: 65536 };
 
     // The first request learns the provider's context from its catalog and only posts to the backup.
     await expect(pool.complete(req, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'backup ok' });
-    expect(promo.maxInputTokens).toBe(28672);
+    expect(promo.maxInputTokens).toBe(126976);
     expect(backupComplete).toHaveBeenCalledTimes(1);
     expect(sentMaxTokens).toHaveLength(0);
 

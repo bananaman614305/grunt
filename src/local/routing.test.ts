@@ -1,4 +1,5 @@
 import { historicalAdapter } from './fixtures/declarative-transport.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { estimatedInputTokens } from './source-contract.js';
 import { FleetSignals } from './signals.js';
 import { idleEvents } from './fixtures/opencode-events.js';
@@ -19,9 +20,9 @@ import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 // Router behavior is tested independently of the changing published pool and weights.
-const launchRegistry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
+const launchRegistry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
   ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
-})) };
+})) });
 
 const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'Finish the task' }], cwd: '/tmp', tools: [], stream: false };
 const source = (id: string): Source => ({ id, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: `${id} done` })) });
@@ -903,10 +904,10 @@ it('fails over when a tool-capable route emits a tool-forbidding refusal and rec
     available: vi.fn(async () => true),
     complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(callEnvelope) : { text: 'numes text ok' })
   };
-  const routeRegistry = {
+  const routeRegistry = admitListed({
     ...bundledRegistry,
     adapters: ['kilo', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
-  };
+  });
   const sources = new Sources([refusingRoute, healthyRoute], {
     registry: () => routeRegistry,
     random: () => 0,

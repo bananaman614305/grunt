@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from 'node:fs/promises';
+import { admitListed } from './fixtures/admitted-models.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -441,9 +442,9 @@ it.each([
   [0.81, 'livekit']
 ] as const)('preserves the stable share for tool requests when a stable text route is unavailable to them (draw %s)', async (draw, expected) => {
   const adapters = [['opencode', 0.6], ['kilo', 0.2], ['livekit', 0.2]] as const;
-  const registry = { ...bundledRegistry, adapters: adapters.map(([id, weight]) => ({
+  const registry = admitListed({ ...bundledRegistry, adapters: adapters.map(([id, weight]) => ({
     ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight, fit: 'possible' as const
-  })) };
+  })) });
   const pool = adapters.map(([id]) => ({ ...source(id), supportsFunctionTools: id !== 'opencode' }));
   const sources = new Sources(pool, { registry: () => registry, random: () => draw });
   try {

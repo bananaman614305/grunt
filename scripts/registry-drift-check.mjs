@@ -3,6 +3,8 @@ import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
+import { extractCatalogTokenLimits } from '../src/local/source-contract.ts';
+import { gradeModel } from '../src/model-gate.ts';
 import { bundledModels, candidateErrors, publishedV5Registry, validateRegistry } from '../src/registry.ts';
 
 const publicModels = {
@@ -420,7 +422,8 @@ function retiredEndpoint(registry, id, previous, liveProbe) {
 }
 
 export function frontierOffer(row) {
-  if (!bundledModels.some(family => family.aliases.includes(row.id))) return false;
+  // Only models the gate admits on benchmark and served context are worth promoting.
+  if (gradeModel(row.id, bundledModels, extractCatalogTokenLimits(row)?.contextWindow).grade !== 'admitted') return false;
   const chat = Array.isArray(row.endpoint_capabilities) && row.endpoint_capabilities.includes('chat_completions') || row.capabilities?.tool_calling === true
     || ['text-generation', 'conversational'].includes(row.pipeline_tag)
     || Array.isArray(row.architecture?.output_modalities) && row.architecture.output_modalities.includes('text')
@@ -777,7 +780,6 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
 
 export async function scan(registry, history = {}, overlay = {}, date = new Date().toISOString().slice(0, 10), get = probe, options = {}) {
   const families = registry.modelFamilies ?? bundledModels;
-  const aliases = new Set(families.flatMap(row => row.aliases));
   const liveProbes = options.probes ?? {};
   const nowMs = options.now !== undefined
     ? toTimestampMs(options.now)
@@ -814,8 +816,9 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
         zeroPriceCheck: zeroPriceCheckMode(registry, adapter)
       }
     );
-    if (!report.retirement && hasCompleteCatalog(result) && !result.models.some(id => aliases.has(id))) {
-      report.retirement = 'complete catalog contains no allowlisted model';
+    const listed = adapter.models ?? (adapter.model ? [adapter.model] : []);
+    if (!report.retirement && hasCompleteCatalog(result) && !result.models.some(id => listed.includes(id) || gradeModel(id, families).grade === 'admitted')) {
+      report.retirement = 'complete catalog contains neither a listed nor an admitted model';
       report.evictionSpeed = 'immediate';
     }
     if (report.retirement) retirements.push({

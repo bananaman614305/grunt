@@ -1,4 +1,5 @@
 import { admittedModels, type Registry } from '../registry.js';
+import { MIN_SERVED_CONTEXT } from '../model-gate.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { dataSharingAccepted } from './data-sharing.js';
@@ -85,7 +86,7 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     const verified = (model: Record<string, unknown>) => {
       const pricing = object(model.pricing), parameters = model.supported_parameters;
       return model.isFree === true && zero(pricing, 'prompt') && zero(pricing, 'completion') && !costs.some(key => key in pricing && !zero(pricing, key))
-        && Number.isSafeInteger(model.context_length) && Number(model.context_length) >= 200000
+        && Number.isSafeInteger(model.context_length) && Number(model.context_length) >= MIN_SERVED_CONTEXT
         && Array.isArray(parameters) && ['tools', 'max_tokens'].every(key => parameters.includes(key));
     };
     const supportsImage = (model: Record<string, unknown>) => {
@@ -99,8 +100,8 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     const rowById = new Map(unique.map(id => [id, rows.find(row => row.id === id)!]));
     const models = unique.filter(id => verified(rowById.get(id)!));
     const order = (id: string) => allowed.indexOf(id);
-    if (!models.length) throw new SourceError('refused', pinned ? `${pinned.model} is not currently a verified free model with at least 200K context`
-      : 'No allowlisted Kilo :free model is currently verified free with at least 200K context');
+    if (!models.length) throw new SourceError('refused', pinned ? `${pinned.model} is not currently a verified free model with at least 128K context`
+      : 'No allowlisted Kilo :free model is currently verified free with at least 128K context');
     models.sort((a, b) => order(a) - order(b));
     const imageModels = pinned && !pinned.modalities.includes('image') ? [] : models.filter(id => id.endsWith(':free') && supportsImage(rowById.get(id)!));
     const toolChoiceModels = models.filter(id => {
@@ -123,7 +124,7 @@ export async function verifyKiloAccess(options: { fetcher?: typeof fetch; signal
   const catalog = await verifyKiloCatalog(options);
   if (options.imageInput) {
     if (!catalog.imageModels.length) {
-      throw new SourceError('refused', 'No Kilo :free model currently supports image input with at least 200K context');
+      throw new SourceError('refused', 'No Kilo :free model currently supports image input with at least 128K context');
     }
     return catalog.imageModels;
   }
@@ -268,7 +269,7 @@ export class Kilo implements Source {
       signal.throwIfAborted();
       const models = wantsImage ? catalog.imageModels : catalog.models;
       if (wantsImage && !models.length) {
-        throw requestFailure('No Kilo :free model currently supports image input with at least 200K context', 'request_body');
+        throw requestFailure('No Kilo :free model currently supports image input with at least 128K context', 'request_body');
       }
       let grant = pinned || this.options.anonymous?.() ? undefined : await this.grant();
       // Kilo already rejected this saved token in this process; use the anonymous free route.

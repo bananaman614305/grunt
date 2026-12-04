@@ -1445,9 +1445,9 @@ The daemon synchronizes on startup and on the
 If-None-Match. Current daemons fetch the adapter list and model families
 together from `https://grunt.run/v7/registry.json`. The scout tests providers before
 adding them to the registry. A listed route can serve a live model from its
-configured pool when the alias is allowlisted. Humans maintain the provider
-aliases in `registry/models.json` through pull requests. Update affected adapter
-pools in the same change when removing an alias. Earlier pool-aware daemons fetch
+configured pool when the [model gate](router.md#model-gate) does not reject it.
+Humans maintain the scores and context sizes in `registry/models.json` through
+pull requests. Earlier pool-aware daemons fetch
 `https://grunt.run/v6/registry.json`. Both projections use the pool from Kilo's adapter entry.
 An explicit `GRUNT_REGISTRY_URL` overrides this URL. It writes the
 valid registry and ETag atomically in a private `registry.json` in its existing
