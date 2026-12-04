@@ -356,8 +356,8 @@ function readModelFamilies(value: unknown): ModelFamily[] {
 const packagedModels = new URL('./registry/models.json', import.meta.url);
 declare const GRUNT_MODEL_FAMILIES: unknown;
 export const bundledModels = readModelFamilies(typeof GRUNT_MODEL_FAMILIES !== 'undefined' ? GRUNT_MODEL_FAMILIES : JSON.parse(readFileSync(existsSync(packagedModels) ? packagedModels : new URL('../registry/models.json', import.meta.url), 'utf8')));
-export function admittedModels(id: string, registry: Registry = bundledRegistry): string[] {
-  const adapter = registry.adapters.find(entry => entry.id === id);
+export function admittedModels(source: string | Adapter, registry: Registry = bundledRegistry): string[] {
+  const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
   const aliases = new Set((registry.modelFamilies ?? bundledModels).flatMap(row => row.aliases));
   return (adapter?.models ?? (adapter?.model ? [adapter.model] : [])).filter(model => aliases.has(model));
 }
@@ -991,6 +991,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   check(typeof a.weight === 'number' && Number.isFinite(a.weight) && a.weight > 0 && a.weight <= 1, 'weight');
   check(modalities && modalities.length && modalities.every(m => MODALITIES.includes(m as never)) && new Set(modalities).size === modalities.length, 'modalities');
   check(typeof a.install === 'string' && (NPM_INSTALL.test(a.install) || known && a.install === installers[id as string] || !known && !disabled && (declarativeInstall || declarativeAppInstall || futureDeclarative)), 'install');
+  const primary = a.model ?? (Array.isArray(a.models) ? a.models[0] : undefined);
   const aliases = new Set(families.flatMap(row => row.aliases));
   check(a.model === undefined || nonBlank(a.model) && aliases.has(a.model), 'model');
   check(a.models === undefined || Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
@@ -1005,13 +1006,13 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
     check(a.kind === (modelAdapters.has(id as string) ? 'model' : 'agent'), 'kind');
     check(a.install === installers[id as string], 'install');
     check(modalities?.includes('text'), 'modalities');
-    check(pinnedModels[id as string] === undefined || a.model === pinnedModels[id as string], 'model');
+    check(pinnedModels[id as string] === undefined || primary === pinnedModels[id as string], 'model');
     check(a.declarative === undefined, 'declarative');
     check(a.declarativeApp === undefined, 'declarativeApp');
   } else if (declarativeInstall && !disabled) {
     check(a.kind === 'model', 'kind');
     check(!modalities || modalities.every(m => m === 'text'), 'modalities');
-    check(nonBlank(a.model) && a.model.length <= MODEL_MAX && !CONTROL_CHARS.test(a.model), 'model');
+    check(nonBlank(primary) && primary.length <= MODEL_MAX && !CONTROL_CHARS.test(primary), 'model');
     check(safePublicHttpsUrl(a.signup), 'signup');
     check(hintsValid(a.hints), 'hints');
     check(dayValid(a.expires), 'expires');
@@ -1146,8 +1147,11 @@ export function validateRegistry(value: unknown): Registry {
       ids.add(candidate.id);
     }
   }
-  const result = value as Registry;
-  if (!skipped.size) return structuredClone(result);
+  const result = structuredClone(value as Registry);
+  for (const adapter of result.adapters) {
+    if (!adapter.model && adapter.models?.[0] && (isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter))) adapter.model = adapter.models[0];
+  }
+  if (!skipped.size) return result;
   const projected = projectPublishedRegistry(result, adapter => !skipped.has(adapter.id));
   if (!projected.adapters.length) projected.retired ??= [];
   return projected;
@@ -1194,7 +1198,6 @@ const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapte
 // The raw file is still fetched by released clients with a strict schema.
 export function validateLegacyRegistry(value: unknown): Registry {
   const registry = validateRegistry(value);
-  if (registry.adapters.some(adapter => adapter.id === 'kilo' && adapter.models)) throw new Error('Put Kilo model pools in registry/v6-kilo.json');
   if (registry.adapters.length !== (value as Registry).adapters.length || registry.adapters.some(requiresV5Transport)) {
     throw new Error('Add new app transports to registry/v5-apps.json');
   }
@@ -1202,7 +1205,6 @@ export function validateLegacyRegistry(value: unknown): Registry {
 }
 
 export function publishedV5Registry(base: Registry, value: unknown, now = Date.now()): Registry {
-  if (base.adapters.some(adapter => adapter.id === 'kilo' && adapter.models)) throw new Error('Put Kilo model pools in registry/v6-kilo.json');
   const overlay = record(value);
   if (!overlay || !Array.isArray(overlay.adapters) || Object.keys(overlay).some(key => !['published', 'adapters'].includes(key))) {
     throw new Error('Invalid v5 app registry');
@@ -1227,18 +1229,14 @@ export function publishedV5Registry(base: Registry, value: unknown, now = Date.n
 }
 
 // Promote a model pool only on the feed fetched by pool-aware clients.
-export function publishedV6Registry(v5: Registry, value: unknown, previous?: Registry): Registry {
-  const overlay = record(value);
-  if (!overlay || typeof overlay.published !== 'string' || !PUBLISHED_PATTERN.test(overlay.published)
-    || !Number.isFinite(Date.parse(overlay.published)) || !Array.isArray(overlay.models)
-    || Object.keys(overlay).some(key => !['published', 'models'].includes(key))) throw new Error('Invalid Kilo pool overlay');
-  const adapters = v5.adapters.map(adapter => {
-    if (adapter.id !== 'kilo') return adapter;
-    const { model: _model, ...kilo } = adapter;
-    return { ...kilo, models: overlay.models };
+export function publishedV6Registry(base: Registry, previous?: Registry): Registry {
+  const adapters = base.adapters.map(adapter => {
+    if (adapter.id !== 'kilo' || adapter.models || !adapter.model) return adapter;
+    const { model, ...kilo } = adapter;
+    return { ...kilo, models: [model] };
   });
-  const timestamp = Math.max(Date.parse(v5.published), Date.parse(overlay.published)) + 1;
-  const feed = validateRegistry({ ...v5, adapters, published: new Date(timestamp).toISOString() });
+  const timestamp = Date.parse(base.published) + 1;
+  const feed = validateRegistry({ ...base, adapters, published: new Date(timestamp).toISOString() });
   if (!previous || timestamp > Date.parse(previous.published)) return feed;
   // A newer v5 timestamp can mask successive changes to the Kilo overlay.
   const sameTime = { ...feed, published: previous.published };
@@ -1252,8 +1250,9 @@ function legacyLabels(registry: Registry, kiloPool = false): Registry {
   const { modelFamilies: _families, ...feed } = registry;
   return { ...feed, adapters: feed.adapters.map(adapter => {
     const { models, ...scalar } = adapter;
-    const entry = adapter.id === 'opencode' || kiloPool && adapter.id === 'kilo' || !models
-      ? adapter : { ...scalar, model: models[0]! };
+    const { model: _primary, ...pool } = adapter;
+    const supportsPool = adapter.id === 'opencode' || kiloPool && adapter.id === 'kilo';
+    const entry = !models ? adapter : supportsPool ? pool : { ...scalar, model: models[0]! };
     return { ...entry, fit: legacyGreat.has(adapter.id) ? 'great' : 'possible', toolQualified: adapter.toolQualified === true };
   }) };
 }
@@ -1269,9 +1268,9 @@ function legacyFeed(registry: Registry): Registry {
   // catalog and credential checks intact in the feeds that support them.
   const compatible = projectPublishedRegistry(legacy, adapter => !isDeclarativeAdapter(adapter)
     || adapter.declarative.catalog === undefined && adapter.declarative.vaultHosts === undefined);
-  const { adapters } = legacyLabels(compatible);
+  const labelled = legacyLabels(compatible);
   const candidates = compatible.candidates?.map(({ blockedGate: _blockedGate, ...candidate }) => candidate);
-  return previousCanonicalRegistry({ ...compatible, adapters, ...(candidates !== undefined ? { candidates } : {}) });
+  return previousCanonicalRegistry({ ...labelled, ...(candidates !== undefined ? { candidates } : {}) });
 }
 
 export function previousCanonicalRegistry(registry: Registry): Registry {
@@ -1351,8 +1350,9 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
     // Legacy clients only understand their original migration map. The newer
     // transport and login contracts ship with the executable that implements them.
     let declarative = migration ?? fallback;
-    let model = bundled.model;
-    if (adapter.id === 'darus') {
+    let model = adapter.model ?? adapter.models?.[0];
+    if (!model) return adapter;
+    if (adapter.id === 'darus' && model === bundled.model) {
       // Older feeds pin the wire alias and may still carry the old gateway.
       const catalogModel = fallback.catalog?.equals?.id;
       if (typeof catalogModel === 'string') {
@@ -1383,9 +1383,14 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v5 <output>');
     const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
     const v5 = publishedV5Registry(withMcpToolProxies(validateLegacyRegistry(data)), apps);
-    const previous = poolFeed && existsSync(output) ? validateRegistry(JSON.parse(readFileSync(output, 'utf8'))) : undefined;
-    const feed = poolFeed ? publishedV6Registry(v5, JSON.parse(readFileSync(new URL('../registry/v6-kilo.json', import.meta.url), 'utf8')), previous) : v5;
-    const projected = admissionFeed ? validateRegistry({ ...feed, modelFamilies: bundledModels, published: new Date(Math.max(Date.now(), Date.parse(feed.published))).toISOString() }) : legacyLabels(feed, poolFeed);
+    const previous = poolFeed && existsSync(output) ? JSON.parse(readFileSync(output, 'utf8')) : undefined;
+    if (previous && !Number.isFinite(Date.parse(previous.published))) throw new Error('Invalid previous publication');
+    const feed = poolFeed ? publishedV6Registry(v5) : v5;
+    const projected = admissionFeed ? validateRegistry({ ...feed, modelFamilies: bundledModels }) : legacyLabels(feed, poolFeed);
+    if (previous && Date.parse(previous.published) >= Date.parse(projected.published)) {
+      const sameTime = { ...projected, published: previous.published };
+      projected.published = isDeepStrictEqual(sameTime, previous) ? previous.published : new Date(Date.parse(previous.published) + 1).toISOString();
+    }
     writeFileSync(output, `${JSON.stringify(projected, null, 2)}\n`);
   }
   const publish = process.argv.indexOf('--publish');

@@ -5,11 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
-import { LOW_OPEN_ROUTES, MAX_OPEN_ROUTES, RESERVE_GREAT_ROUTES, SourceRecovery, countsTowardRecovery, isQuotaLow } from './recovery.js';
+import { LOW_OPEN_ROUTES, MAX_OPEN_ROUTES, RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isQuotaLow } from './recovery.js';
 import { OpenCode } from './opencode.js';
 import { FreePi } from './freepi.js';
 import { DeclarativeApi } from './declarative-api.js';
-import { migratedAdapter } from './fixtures/declarative-transport.js';
+import { migratedAdapter, legacyGoedelRegistry } from './fixtures/declarative-transport.js';
 import { Kilo } from './kilo.js';
 import { SourceError, Sources } from './source.js';
 import { bundledRegistry } from '../registry.js';
@@ -92,12 +92,12 @@ describe('low open routes', () => {
 
   it('starts a pass whenever a drop leaves healthy great reserve below the reserve target', async () => {
     const dir = await directory();
-    let open = RESERVE_GREAT_ROUTES;
+    let open = RESERVE_CODING_ROUTES;
     const setup = vi.fn(async () => { open++; return { unavailable: [] }; });
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['zro'], open: async () => open, notify: () => {}, setup });
     await recovery.lowRoutes();
     expect(setup).not.toHaveBeenCalled();
-    open = RESERVE_GREAT_ROUTES - 1;
+    open = RESERVE_CODING_ROUTES - 1;
     await recovery.lowRoutes();
     await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
     await recovery.close();
@@ -518,7 +518,7 @@ describe('confirmed exhaustion and demand checks', () => {
     const recovery = new SourceRecovery({
       directory: dir,
       candidates: async () => ['opencode', 'runcrate', 'livekit'],
-      open: async () => RESERVE_GREAT_ROUTES + 2,
+      open: async () => RESERVE_CODING_ROUTES + 2,
       notify,
       setup
     });
@@ -556,12 +556,12 @@ describe('confirmed exhaustion and demand checks', () => {
     const recovery = new SourceRecovery({
       directory: dir,
       candidates: async () => candidates.filter(id => !opened.has(id)),
-      open: async () => RESERVE_GREAT_ROUTES,
+      open: async () => RESERVE_CODING_ROUTES,
       notify: () => {},
       setup
     });
     try {
-      // 5 failed signups exceed RESERVE_GREAT_ROUTES (4), yet recovery continues to the 6th working candidate and stops before the 7th.
+      // 5 failed signups exceed RESERVE_CODING_ROUTES (4), yet recovery continues to the 6th working candidate and stops before the 7th.
       recovery.exhausted();
       await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro', 'runcrate', 'tokenharbor', 'livekit', 'beatapi', 'openference']));
       await finished(dir);
@@ -639,7 +639,7 @@ describe('confirmed exhaustion and demand checks', () => {
         openCalled();
         return await new Promise<number>(resolve => { resolveOpen = resolve; });
       }
-      return RESERVE_GREAT_ROUTES;
+      return RESERVE_CODING_ROUTES;
     });
     const setup = vi.fn(async () => ({ unavailable: [] }));
     const recovery = new SourceRecovery({
@@ -654,12 +654,12 @@ describe('confirmed exhaustion and demand checks', () => {
       await openStarted;
       // Exhaustion arrives mid-await while open() is still pending, then open() returns the reserve target.
       recovery.exhausted();
-      resolveOpen(RESERVE_GREAT_ROUTES);
+      resolveOpen(RESERVE_CODING_ROUTES);
       await vi.waitFor(() => expect(adapters(setup)).toEqual(['zro']));
       await finished(dir);
       expect(adapters(setup)).toEqual(['zro']);
     } finally {
-      resolveOpen?.(RESERVE_GREAT_ROUTES);
+      resolveOpen?.(RESERVE_CODING_ROUTES);
       await recovery.close();
     }
   });
@@ -675,7 +675,7 @@ describe('confirmed exhaustion and demand checks', () => {
     const recovery = new SourceRecovery({
       directory: dir,
       candidates: async () => ['zro', 'runcrate'],
-      open: async () => RESERVE_GREAT_ROUTES,
+      open: async () => RESERVE_CODING_ROUTES,
       beginSession: async (sessionDir, ids) => {
         const real = await beginSetupSession(sessionDir, ids);
         if (++sessions > 1) return real;
@@ -735,7 +735,7 @@ describe('confirmed exhaustion and demand checks', () => {
     const recovery = new SourceRecovery({
       directory: dir,
       candidates,
-      open: async () => RESERVE_GREAT_ROUTES,
+      open: async () => RESERVE_CODING_ROUTES,
       driver,
       notify: () => {},
       setup
@@ -804,23 +804,16 @@ describe('confirmed exhaustion and demand checks', () => {
   });
 });
 
-it('counts only healthy, unexhausted great-fit coding routes and excludes possible, poor, public-only, and low-quota routes', async () => {
-  expect(RESERVE_GREAT_ROUTES).toBe(4);
+it('counts only healthy, unexhausted coding routes and excludes public-only and low-quota routes', async () => {
+  expect(RESERVE_CODING_ROUTES).toBe(4);
   expect(MAX_OPEN_ROUTES).toBe(4);
   expect(LOW_OPEN_ROUTES).toBe(4);
   const dir = await directory();
   const listed = (id: string) => bundledRegistry.adapters.find(entry => entry.id === id);
-  // Unrated/possible routes (opencode, kilo in bundledRegistry) do not satisfy the great reserve.
-  expect(countsTowardRecovery(new OpenCode(), dir, listed('opencode'))).toBe(false);
-  expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, listed('kilo'))).toBe(false);
-  // Great-fit coding routes count when tool-capable, private-request-eligible, and above 20% quota.
-  expect(countsTowardRecovery(new OpenCode(), dir, { ...listed('opencode')!, fit: 'great' })).toBe(true);
-  expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, { ...listed('kilo')!, fit: 'great' })).toBe(true);
-  // Poor routes never count.
-  expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, { ...listed('kilo')!, fit: 'poor' })).toBe(false);
-  // Public-only routes (freepi is fit: great, goedel is public-only) do not count.
+  expect(countsTowardRecovery(new OpenCode(), dir, listed('opencode'))).toBe(true);
+  expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, listed('kilo'))).toBe(true);
   expect(countsTowardRecovery(new FreePi({ directory: dir }), dir, listed('freepi'))).toBe(false);
-  expect(countsTowardRecovery(new DeclarativeApi('goedel', { adapter: () => adapter, directory: dir }), dir, { ...adapter, fit: 'great' })).toBe(false);
+  expect(countsTowardRecovery(new DeclarativeApi('goedel', { registry: () => legacyGoedelRegistry, directory: dir }), dir, adapter)).toBe(false);
   // Non-tool-capable great route does not count.
   const noTools: Source = { id: 'zro', supportsFunctionTools: false, available: async () => true, complete: async () => ({ text: 'ok' }) };
   expect(countsTowardRecovery(noTools, dir, listed('zro'))).toBe(false);

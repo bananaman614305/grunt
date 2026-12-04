@@ -30,7 +30,7 @@ function legacyRegistry(offset: number): Registry {
 
 it.each([-1000, 1000])('never re-enables retired routes from stale or freshly republished legacy caches (offset %s)', async offset => {
   const path = await directory(), registry = legacyRegistry(offset);
-  const expected = offset < 0 ? bundledRegistry : registry;
+  const expected = bundledRegistry;
   const expectedIds = expected.adapters.filter(adapter => !retired.includes(adapter.id)).map(adapter => adapter.id);
   const saved = JSON.stringify({ registry, etag: '"old-release"' });
   await writeFile(join(path, 'registry.json'), saved, { mode: 0o600 });

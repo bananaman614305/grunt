@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { bundledRegistry } from '../registry.js';
+import { historicalRegistry } from './fixtures/declarative-transport.js';
 import type { DeclarativeAdapter } from '../registry.js';
 import { declarativeDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApi } from './declarative-api.js';
@@ -192,7 +192,7 @@ describe('adapter SSE/JSON parity, usage-only frames, tool calls, and truncation
 
   it('DeclarativeApi has SSE/JSON parity for cachedInputTokens', async () => {
     const dir = await makeTempDir('grunt-decl-cache-');
-    const base = bundledRegistry.adapters.find((a): a is DeclarativeAdapter => a.id === 'orcarouter' && 'declarative' in a);
+    const base = historicalRegistry().adapters.find((a): a is DeclarativeAdapter => a.id === 'orcarouter' && 'declarative' in a);
     if (!base) throw new Error('Expected declarative orcarouter adapter');
     const { compatibleApi: _unused, ...directDeclarative } = base.declarative;
     const adapter: DeclarativeAdapter = {
@@ -217,7 +217,7 @@ describe('adapter SSE/JSON parity, usage-only frames, tool calls, and truncation
       const api = new DeclarativeApi(adapter.id, {
         directory: dir,
         loadGrant: async () => grant,
-        adapter: () => adapter,
+        adapter: () => adapter, registry: historicalRegistry,
         fetcher: async url => String(url).endsWith(adapter.declarative.modelsEndpoint)
           ? Response.json({ data: [catalogRow] })
           : response()

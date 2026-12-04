@@ -305,7 +305,7 @@ it.each(['freepi', 'goedel'] as const)('excludes %s from private signup traffic 
   const { legacyGoedelRegistry, migratedAdapter } = await import('./fixtures/declarative-transport.js');
   const dir = await directory();
   const route = id === 'freepi' ? new FreePi({ directory: dir })
-    : new DeclarativeApi('goedel', { directory: dir, adapter: () => migratedAdapter('goedel') });
+    : new DeclarativeApi('goedel', { directory: dir, adapter: () => migratedAdapter('goedel'), registry: () => legacyGoedelRegistry });
   const sources = new Sources([route], { registry: () => id === 'goedel' ? legacyGoedelRegistry : bundledRegistry });
   const request = ask('Complete a provider signup', true);
   try {
@@ -342,7 +342,7 @@ it.each(['automatic', 'managed custom', 'manual'] as const)('matches restart enr
   const sources = configure(env, () => current);
   const additions = [
     ...localOptInAdapters,
-    { id: 'reflection-beam', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:reflection-beam', model: 'reflection/beam-free' }
+    bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!
   ];
   current = { ...current, adapters: [...current.adapters, ...additions] };
   const restarted = configure(env, () => current);
@@ -351,7 +351,7 @@ it.each(['automatic', 'managed custom', 'manual'] as const)('matches restart enr
     sources.adopt(current);
     const ids = sources.sources.map(source => source.id);
     expect(ids).toEqual(restarted.sources.map(source => source.id));
-    for (const id of ['crowllm', 'antseed-vikey', 'reflection-beam']) {
+    for (const id of ['crowllm', 'antseed-vikey', 'zro']) {
       expect(ids.includes(id)).toBe(mode !== 'manual');
     }
   } finally { await Promise.all([sources.close(), restarted.close()]); }
@@ -401,11 +401,12 @@ it('shares retirement from main failures across mixed-pool request paths', async
   } finally { await sources.close(); }
 });
 
-it.each(['boot', 'hot-add', 'explicit', 'receipt'] as const)('distinguishes %s enrollment from opt-in authority after registry removal', async enrollment => {
+it.each(['boot', 'hot-add', 'explicit', 'receipt'] as const)('refuses a removed route after %s enrollment', async enrollment => {
   const { RegistrySource } = await import('./registry-source.js');
-  for (const mixed of [false, true]) for (const adapter of localOptInAdapters) {
+  for (const mixed of [false, true]) for (const descriptor of localOptInAdapters) {
+    const adapter = { ...descriptor, model: descriptor.model ?? 'deepseek/deepseek-v4.1-flash-free' };
     const dir = await directory();
-    const base: Registry = { ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!] };
+    const base: Registry = { ...bundledRegistry, modelFamilies: [...bundledRegistry.modelFamilies!, { family: 'Test', aliases: [adapter.model] }], adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!] };
     let current = enrollment === 'hot-add' ? base : { ...base, adapters: [...base.adapters, adapter] };
     const managed = mixed || enrollment === 'receipt';
     const configured = ['opencode', ...(mixed ? ['codex'] : [])];
@@ -428,13 +429,8 @@ it.each(['boot', 'hot-add', 'explicit', 'receipt'] as const)('distinguishes %s e
       await expect(sources.complete(request, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'synthetic response' });
       current = base;
       sources.adopt(current);
-      if (enrollment === 'explicit' || enrollment === 'receipt') {
-        await expect(sources.complete(request, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'synthetic response' });
-        expect(completed).toHaveBeenCalledTimes(2);
-      } else {
-        await expect(sources.complete(request, AbortSignal.timeout(1000))).rejects.toThrow();
-        expect(completed).toHaveBeenCalledOnce();
-      }
+      await expect(sources.complete(request, AbortSignal.timeout(1000))).rejects.toThrow();
+      expect(completed).toHaveBeenCalledOnce();
     } finally { await sources.close(); }
   }
 });

@@ -155,7 +155,7 @@ export function configure(
     const consent = !declarative && requiresDataSharing(id) && !['nous', 'crowllm'].includes(id) ? new ConsentSource(source, directory) : source;
     // A provider that refused this account stays off until `usegrunt add <id> --force` clears it.
     const guarded = new RefusalSource(consent, directory);
-    return !routing && (knownAdapters.has(id) || localOptIns.has(id) || declarative || declarativeApp) ? new RegistrySource(guarded, routingRegistry) : guarded;
+    return new RegistrySource(guarded, registry);
   };
   const sources = new Sources(ids.map(id => build(id)), routing, disabledAdapters);
   sources.setChainRegistry(routingRegistry, localOptIns);

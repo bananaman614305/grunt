@@ -1,3 +1,4 @@
+import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,7 +41,7 @@ afterEach(async () => {
 
 it('keeps signup and grant requests behind current consent', async () => {
   const squire = squireClient();
-  await expect(setupDeclarativeApi(adapter, { directory, squire, notify, background: false })).rejects.toThrow('data-sharing approval');
+  await expect(setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false })).rejects.toThrow('data-sharing approval');
   expect(squire.call).not.toHaveBeenCalled();
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.credentials.grant).not.toHaveBeenCalled();
@@ -49,7 +50,7 @@ it('keeps signup and grant requests behind current consent', async () => {
 it('reuses a scoped credential and writes a private grant', async () => {
   const squire = squireClient();
   await recordDataSharingConsent(directory, ['kenari']);
-  await setupDeclarativeApi(adapter, { directory, squire, notify, background: false });
+  await setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false });
   expect(squire.call).toHaveBeenCalledExactlyOnceWith('list_credentials', { service: 'kenari', fields: 'summary' });
   expect(squire.credentials.grant).toHaveBeenCalledExactlyOnceWith(metadata.reference);
   expect(squire.signup).not.toHaveBeenCalled();
@@ -62,7 +63,7 @@ it('accepts the extra hosts Squire stores after kenari.id', async () => {
   const squire = squireClient();
   squire.call.mockResolvedValueOnce({ credentials: [{ ...metadata, allowed_hosts: ['kenari.id', 'www.kenari.id'] }] });
   await recordDataSharingConsent(directory, ['kenari']);
-  await setupDeclarativeApi(adapter, { directory, squire, notify, background: false });
+  await setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false });
   expect(squire.credentials.grant).toHaveBeenCalledExactlyOnceWith(metadata.reference);
 });
 
@@ -70,7 +71,7 @@ it('provisions once on the ordinary cold-start flow and grants only after scoped
   const squire = squireClient();
   squire.call.mockResolvedValueOnce({ credentials: [] });
   await recordDataSharingConsent(directory, ['kenari']);
-  await setupDeclarativeApi(adapter, { directory, squire, notify, background: false });
+  await setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false });
   expect(squire.signup).toHaveBeenCalledExactlyOnceWith('kenari', 'https://kenari.id/login', expect.stringContaining(KENARI_FREE_MODEL),
     { model: KENARI_FREE_MODEL, key_name: 'grunt' });
   expect(planSteps(String((squire.signup.mock.calls[0] as unknown[])[2]))).toEqual([]);
@@ -82,7 +83,7 @@ it('uses the first of several credentials that passes the free check, in backgro
   const squire = squireClient();
   await recordDataSharingConsent(directory, ['kenari']);
   squire.call.mockResolvedValueOnce({ credentials: [metadata, { ...metadata, reference: 'vault://other-synthetic' }] });
-  await setupDeclarativeApi(adapter, { directory, squire, notify, background: true });
+  await setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: true });
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.credentials.grant).toHaveBeenCalledExactlyOnceWith(metadata.reference);
 });
@@ -94,7 +95,7 @@ it.each([
   const squire = squireClient();
   squire.call.mockResolvedValueOnce({ credentials: [{ ...metadata, ...invalid }] });
   await recordDataSharingConsent(directory, ['kenari']);
-  await expect(setupDeclarativeApi(adapter, { directory, squire, notify, background: false })).rejects.toThrow('kenari.id as its first host');
+  await expect(setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false })).rejects.toThrow('kenari.id as its first host');
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.credentials.grant).not.toHaveBeenCalled();
 });
@@ -104,7 +105,7 @@ it('keeps a working free route available when Squire is offline during repeat se
   const connect = vi.fn(async () => { throw new Error('Squire offline'); });
   await recordDataSharingConsent(directory, ['kenari']);
   await writeFile(join(directory, 'kenari.json'), JSON.stringify(grant), { mode: 0o600 });
-  await expect(setupFallbacks({ directory, squire, adapters: ['kenari'], connect, notify,
+  await expect(setupFallbacks({ registry: historicalRegistry, directory, squire, adapters: ['kenari'], connect, notify,
     run: async () => { throw new Error('Unexpected install'); } })).resolves.toEqual({ unavailable: [] });
   expect(connect).not.toHaveBeenCalled();
   expect(squire.call).not.toHaveBeenCalled();

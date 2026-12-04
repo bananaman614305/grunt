@@ -10,7 +10,7 @@ export const retiredAdapters: Adapter[] = JSON.parse(readFileSync(new URL('./ret
 export function historicalAdapter(id: string) {
   const adapter = retiredAdapters.find(entry => entry.id === id);
   if (!adapter) throw new Error(`Missing historical adapter ${id}`);
-  return adapter;
+  return structuredClone(adapter);
 }
 
 // Keep exercising the old transport and consent checks with a pre-retirement route.
@@ -22,6 +22,7 @@ const legacyGoedel: DeclarativeAdapter = {
 
 export const legacyGoedelRegistry: Registry = {
   ...bundledRegistry, adapters: [...bundledRegistry.adapters, legacyGoedel],
+  modelFamilies: [...bundledRegistry.modelFamilies!, { family: 'Goedel fixture', aliases: [legacyGoedel.model] }],
   retired: (bundledRegistry.retired ?? []).filter(id => id !== legacyGoedel.id)
 };
 
@@ -35,6 +36,23 @@ export function migratedAdapter(id: string) {
   const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
   if (!isDeclarativeAdapter(adapter)) throw new Error(`Missing declarative adapter ${id}`);
   return adapter;
+}
+
+// Historical provider tests install their own registry. Production never reads these entries.
+export function historicalRegistry(): Registry {
+  const registry = structuredClone(bundledRegistry);
+  const historical = retiredAdapters.map(adapter => {
+    const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
+    return migration ? migratedAdapter(adapter.id) : structuredClone(adapter);
+  });
+  registry.adapters.push(...historical);
+  registry.retired = (registry.retired ?? []).filter(id => !historical.some(entry => entry.id === id));
+  const extraAliases = historical.flatMap(adapter => adapter.model ? [adapter.model] : []);
+  registry.modelFamilies = [...registry.modelFamilies!, { family: 'Historical fixtures', aliases: extraAliases }];
+  const experimental = registry.adapters.filter(adapter => adapter.tier === 'experimental');
+  const total = experimental.reduce((sum, adapter) => sum + adapter.weight, 0);
+  for (const adapter of experimental) adapter.weight *= 0.2 / total;
+  return registry;
 }
 
 // Exercise the production HTTPS path without connecting to a provider.

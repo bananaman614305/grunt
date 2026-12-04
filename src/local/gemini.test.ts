@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { bundledRegistry } from '../registry.js';
+import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { GEMINI_SKIP_THOUGHT_SIGNATURE, GeminiApi, setupGemini } from './gemini.js';
@@ -29,13 +29,13 @@ it('requires a verified free key and routes Gemini image input and function hist
     const message = replies.shift()!;
     return Response.json({ model, choices: [{ message, finish_reason: message.tool_calls ? 'tool_calls' : 'stop' }] });
   });
-  const sources = new Sources([new GeminiApi(directory, { fetcher })], { registry: () => bundledRegistry });
+  const sources = new Sources([new GeminiApi(directory, { fetcher })], { registry: historicalRegistry });
   try {
     await recordDataSharingConsent(directory, [id]);
     await writeVaultEntry(id, { api_key: grant.token, origin, source: 'local' }, directory);
     expect(await sources.sources[0]!.available()).toBe(false);
     const signup = vi.fn(async (_goal: string) => grant);
-    const signupUrl = bundledRegistry.adapters.find(adapter => adapter.id === id)!.signup!;
+    const signupUrl = historicalRegistry().adapters.find(adapter => adapter.id === id)!.signup!;
     await setupGemini(signupUrl, { directory, notify() {}, signup, fetcher });
     expect(signup.mock.calls[0]![0]).toContain('has no active billing or payment method');
     expect(await readFile(join(directory, `${id}-free.json`), 'utf8')).not.toContain(grant.token);

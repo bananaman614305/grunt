@@ -1,3 +1,4 @@
+import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -34,6 +35,40 @@ function healthyAdapterCatalog(target: { model?: string; models?: string[] }) {
   const models = target.models ?? (target.model ? [target.model] : []);
   return { status: 'ok', http: 200, models, free: [] };
 }
+
+it.each(['signup', 'qualification', 'catalog', 'all'])('promotes only with complete scout evidence (%s)', async gate => {
+  const registry = baseRegistry();
+  const model = 'deepseek-v4.1-flash-free';
+  const id = 'scout-probe';
+  const candidate = { id, signup: 'https://example.org/signup', hints: 'Complete signup.', models: [model] };
+  registry.candidates = [candidate];
+  const choices = ['auto', 'required', 'read_file', 'read_snapshot', 'required', 'apply_edit', 'required', 'auto'];
+  const report = { target: id, mode: 'grunt', qualified: true, turns: choices.map((toolChoice, index) => ({
+    scenario: index < 4 ? 'tool-choice' : 'repair-then-verify', turn: index < 4 ? 1 : index - 3,
+    toolChoice, passed: true, ttftMs: 25, model
+  })) };
+  if (gate === 'qualification') report.turns.pop();
+  const probes = { [id]: {
+    signupOk: gate !== 'signup', qualifications: [report],
+    adapter: { id, install: 'declarative:openai', kind: 'model', tier: 'experimental', weight: 0.01,
+      modalities: ['text'], expires: '2027-01-01', declarative: { baseUrl: 'https://example.org', apiPath: '/v1/chat/completions',
+        zeroPriceCheck: 'none', stream: true, disclosure: 'Requests go to Example.', policyVersion: 'v1', policyUrl: 'https://example.org/policy' } },
+    catalog: { status: 'ok', models: gate === 'catalog' ? ['unlisted:free'] : [model] }
+  } };
+  await scan(registry, {}, {}, '2026-12-04', async () => ({ status: 'failed' }), { probes });
+  expect(registry.adapters.some(entry => entry.id === id)).toBe(gate === 'all');
+  expect(registry.candidates.some(entry => entry.id === id)).toBe(gate !== 'all');
+});
+
+it.each([
+  { status: 'ok', models: ['unlisted:free'], retired: true },
+  { status: 'ok', models: [], incomplete: true, retired: false },
+  { status: 'failed', retired: false }
+])('retires only on a complete catalog with no admitted alias (%j)', async result => {
+  const registry = baseRegistry();
+  await scan(registry, {}, {}, '2026-12-04', async (_url, target) => target.id === 'kilo' ? result : { status: 'failed' });
+  expect(registry.retired?.includes('kilo')).toBe(result.retired);
+});
 
 describe('candidate gate screening and CAPTCHA retry backoff', () => {
   it('computes 24h -> 72h -> 7d capped CAPTCHA backoff and re-enables candidates after cooldown without setting blockedGate', async () => {
@@ -519,7 +554,12 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     // Live endpoint change before retirement: zai has a static publicModels fallback,
     // so re-entry must probe the migrated live endpoint recorded in sweep history instead.
     const registry = baseRegistry();
-    const zai = registry.adapters.find(a => a.id === 'zai')!;
+    const zai = historicalAdapter('zai');
+    registry.modelFamilies!.push({ family: 'Historical Z.ai', aliases: [zai.model!] });
+    const peer = registry.adapters.find(entry => entry.tier === zai.tier)!;
+    zai.weight = peer.weight;
+    registry.adapters.splice(registry.adapters.indexOf(peer), 1, zai);
+    registry.retired = registry.retired?.filter(id => id !== 'zai');
     zai.declarative = {
       ...zai.declarative!,
       baseUrl: 'https://v5.z.ai',
@@ -706,7 +746,7 @@ describe('CLI compatibility and structured runner output', () => {
     const tokenharborModel = initial.adapters.find(a => a.id === 'tokenharbor')!.model!;
     await writeFile(fixturesPath, JSON.stringify({
       tokenharbor: { status: 'ok', http: 200, models: [tokenharborModel], free: [tokenharborModel] },
-      kilo: { status: 'ok', http: 200, models: ['kilo-free'], free: [] },
+      kilo: { status: 'ok', http: 200, models: ['particle-ai/particle-1:free'], free: [] },
       runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
     }));
 
@@ -753,7 +793,7 @@ describe('CLI compatibility and structured runner output', () => {
     await writeFile(fixturesPath, JSON.stringify({
       tokenharbor: { status: 'ok', http: 200, models: [], free: [] },
       livekit: { status: 'billing_ended', http: 402 },
-      kilo: { status: 'ok', http: 200, models: ['kilo-free'], free: [] },
+      kilo: { status: 'ok', http: 200, models: ['particle-ai/particle-1:free'], free: [] },
       runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
     }));
     const day3 = runCli([
@@ -803,7 +843,7 @@ describe('CLI compatibility and structured runner output', () => {
     await writeFile(overlapRegistryPath, `${JSON.stringify(initial, null, 2)}\n`);
     await writeFile(rerunRegistryPath, `${JSON.stringify(initial, null, 2)}\n`);
     await writeFile(fixturesPath, JSON.stringify({
-      kilo: { status: 'ok', http: 200, models: ['kilo-free'], free: [] },
+      kilo: { status: 'ok', http: 200, models: ['particle-ai/particle-1:free'], free: [] },
       runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
     }));
 

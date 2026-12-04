@@ -1,4 +1,5 @@
 import { idleEvents } from './fixtures/opencode-events.js';
+import { registryWithPool } from './fixtures/model-registry.js';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,7 +33,7 @@ it('passes the OpenCode fixture conversation and finish reason through Grunt HTT
     calls.push({ path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
     return Response.json(path === '/session' ? { id: `session_${++sessions}` } : { info: { role: 'assistant', finish: 'length' }, parts: [{ type: 'text', text: 'bridge works 42' }] });
   };
-  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher, model: 'big-pickle' });
+  const driver = new OpenCode({ registry: () => registryWithPool('opencode', ['big-pickle']), url: 'http://127.0.0.1:4096', fetcher, model: 'big-pickle' });
   const app = createLocalApp(new Sources([driver]));
   fixture.cwd = '/tmp'; fixture.model = 'opencode'; fixture.stream = false; fixture.tools = [];
   expect((await (await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fixture) })).json()).choices[0]).toMatchObject({ finish_reason: 'length', message: { content: 'bridge works 42' } });
@@ -48,7 +49,7 @@ it('passes the OpenCode fixture conversation and finish reason through Grunt HTT
 });
 
 it.each(['ProviderAuthError', 'UnknownError'])('types OpenCode %s without returning upstream secrets', async name => {
-  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: async url => String(url).endsWith('/event') ? idleEvents() : Response.json(String(url).includes('/message') ? { info: { error: { name, data: { message: 'secret' } } }, parts: [] } : { id: 'session_one' }) });
+  const driver = new OpenCode({ registry: () => registryWithPool('opencode', ['big-pickle']), url: 'http://127.0.0.1:4096', fetcher: async url => String(url).endsWith('/event') ? idleEvents() : Response.json(String(url).includes('/message') ? { info: { error: { name, data: { message: 'secret' } } }, parts: [] } : { id: 'session_one' }) });
   await expect(driver.complete(decode({ messages: request.messages }, 'chat', '/tmp'), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: name === 'ProviderAuthError' ? 'logged_out' : 'refused', message: name === 'ProviderAuthError' ? 'OpenCode free model requires sign-in. Run: usegrunt add opencode' : 'OpenCode provider refused the request' });
 });
 

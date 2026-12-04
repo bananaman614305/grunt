@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { setupDeclarativeApi } from './declarative-api.js';
-import { migratedAdapter } from './fixtures/declarative-transport.js';
+import { legacyGoedelRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 
 const adapter = migratedAdapter('goedel');
@@ -26,7 +26,7 @@ function squire(credential: ReturnType<typeof key>) {
     credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => ({ base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop', token: 'synthetic-grant' })) },
   };
 }
-const run = (s: ReturnType<typeof squire>) => setupDeclarativeApi(adapter, { fetcher, directory, squire: s as never, notify: () => {}, background: false });
+const run = (s: ReturnType<typeof squire>) => setupDeclarativeApi(adapter, { registry: () => legacyGoedelRegistry, fetcher, directory, squire: s as never, notify: () => {}, background: false });
 
 it.each([
   [['api.goedelmachines.com']],

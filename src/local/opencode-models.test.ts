@@ -1,3 +1,4 @@
+import { registryWithPool } from './fixtures/model-registry.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { OpenCode, DEFAULT_OPENCODE_MODELS } from './opencode.js';
@@ -29,7 +30,7 @@ function backend(reply: (model: string) => Response = model => Response.json({ p
 it('skips an absent preference before inference and sends full conversation in a fresh worker session', async () => {
   const fake = backend();
   const catalogFetcher = vi.fn(async () => opencodeCatalog(['listed-free', 'another-free']));
-  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher, models: ['missing-free', 'listed-free'] });
+  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher, registry: () => registryWithPool('opencode', ['missing-free', 'listed-free']) });
   try {
     expect(await driver.available()).toBe(true);
     await driver.complete(request('one'), signal());
@@ -105,14 +106,14 @@ it.each([
   { name: 'APIError', data: { statusCode: 404 } },
   { name: 'APIError', data: { code: 'model_not_found' } }
 ])('refreshes once and tries only a listed replacement on model-not-found (%j)', async error => {
-  const [removed, preferred] = DEFAULT_OPENCODE_MODELS;
+  const [removed, preferred] = ['old-free', 'new-free'];
   const fake = backend(model => model === removed
     ? Response.json({ info: { error } })
     : Response.json({ parts: [{ type: 'text', text: model }] }));
   const catalogFetcher = vi.fn()
     .mockImplementationOnce(async () => opencodeCatalog([removed, preferred]))
     .mockImplementationOnce(async () => opencodeCatalog(['catalog-first', preferred]));
-  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher });
+  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher, registry: () => registryWithPool('opencode', ['old-free', 'new-free']) });
   try {
     await expect(driver.complete(request('hello'), signal())).resolves.toMatchObject({ text: preferred });
     expect(catalogFetcher).toHaveBeenCalledTimes(2);
@@ -122,16 +123,16 @@ it.each([
 });
 
 it('recovers when a rejected model disappears and is later listed again', async () => {
-  const [preferred, replacement] = DEFAULT_OPENCODE_MODELS;
+  const [preferred, replacement] = ['old-free', 'new-free'];
   let offered: readonly string[] = [preferred];
   const rejected = new Set<string>([preferred]);
   const fake = backend(model => rejected.has(model)
     ? Response.json({ info: { error: { name: 'ProviderModelNotFoundError' } } })
     : Response.json({ parts: [{ type: 'text', text: model }] }));
   const catalogFetcher = vi.fn(async () => opencodeCatalog(offered));
-  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher });
+  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher, registry: () => registryWithPool('opencode', ['old-free', 'new-free']) });
   try {
-    await expect(driver.complete(request('before replacement'), signal())).rejects.toMatchObject({ code: 'upstream' });
+    await expect(driver.complete(request('before replacement'), signal())).rejects.toMatchObject({ code: 'refused' });
     expect(await driver.available()).toBe(false);
     expect(fake.calls.map(call => call.model)).toEqual([preferred]);
 

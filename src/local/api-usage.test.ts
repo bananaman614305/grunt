@@ -413,10 +413,11 @@ it('throttles reasoningEffort to low on deep automatic tool-continuation turns w
   const { join } = await import('node:path');
   const { declarativeDataSharingPolicy, recordDataSharingConsent } = await import('./data-sharing.js');
   const { writeDeclarativeProviderGrant } = await import('./provider-grant.js');
-  const { bundledRegistry } = await import('../registry.js');
+  const { historicalRegistry } = await import('./fixtures/declarative-transport.js');
+  const registry = historicalRegistry();
   const tempDir = await mkdtemp(join(tmpdir(), 'grunt-reasoning-decl-'));
   try {
-    const adapter = bundledRegistry.adapters.find(item => item.id === 'exaone')!;
+    const adapter = registry.adapters.find(item => item.id === 'exaone')!;
     const reasoningAdapter = {
       ...adapter,
       declarative: {
@@ -429,7 +430,7 @@ it('throttles reasoningEffort to low on deep automatic tool-continuation turns w
     const sentDecl: Record<string, unknown>[] = [];
     const decl = new DeclarativeApi('exaone', {
       directory: tempDir,
-      registry: () => ({ ...bundledRegistry, adapters: [reasoningAdapter as typeof adapter] }),
+      registry: () => ({ ...registry, adapters: [reasoningAdapter as typeof adapter] }),
       fetcher: async (input, init) => {
         const url = String(input);
         if (url.endsWith('/models')) return Response.json({ data: [{ id: adapter.model, pricing: { prompt: '0', completion: '0' }, context_length: 131072 }] });

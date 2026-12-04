@@ -176,7 +176,7 @@ export class OpenCode implements Source {
       if (signal.aborted) throw error;
       const refreshed = await this.liveModels(signal, catalog);
       const replacement = this.selectedModel(refreshed);
-      if (!replacement) throw error;
+      if (!replacement) throw new SourceError('refused', 'OpenCode currently offers no allowlisted free models');
       try { return await this.completeModel(request, caller, replacement, signal, bridge, refreshed); }
       catch (retryError) {
         if (retryError instanceof ModelNotFound) {

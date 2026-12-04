@@ -1,3 +1,4 @@
+import { registryWithPool } from './fixtures/model-registry.js';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -59,7 +60,7 @@ function backend(response: (prompt: string, model: string) => Response | Promise
     prompts.push({ cwd: new Headers(init?.headers).get('x-opencode-directory'), session: url.pathname, text });
     return response(text, model.modelID);
   };
-  return { driver: new OpenCode({ fetcher, catalogFetcher, configFile }), prompts, sessions };
+  return { driver: new OpenCode({ fetcher, catalogFetcher, configFile, registry: () => registryWithPool('opencode', ['deepseek-v4.1-flash-free', 'big-pickle']) }), prompts, sessions };
 }
 
 function reply(text: string, finish = 'stop') {

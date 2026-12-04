@@ -1,4 +1,4 @@
-import { admittedModels } from '../registry.js';
+import { admittedModels, publishedRegistry } from '../registry.js';
 import { readEffectiveRegistry } from './registry.js';
 import { configRoot } from '../brand.js';
 import { spawn } from 'node:child_process';
@@ -1411,7 +1411,7 @@ async function inTemporary<T>(use: (directory: string) => Promise<T>) {
  */
 export async function listFreeModels(reach: { openCode: boolean; pi: boolean }, run = runHarness, signal?: AbortSignal): Promise<FreeModel[]> {
   signal?.throwIfAborted();
-  const registry = readEffectiveRegistry(configRoot());
+  const registry = publishedRegistry(readEffectiveRegistry(configRoot()));
   const found: FreeModel[] = [];
   if (reach.openCode) {
     // Anonymous OpenCode lists only the free models it can reach.

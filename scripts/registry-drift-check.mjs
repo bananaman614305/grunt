@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
 import { passedInstalledQualification } from './qualify-tool-route.mjs';
-import { adapterErrors, bundledModels, candidateErrors, validateRegistry } from '../src/registry.ts';
+import { adapterErrors, bundledModels, candidateErrors, TIER_TOTALS, validateRegistry } from '../src/registry.ts';
 
 const publicFetch = createPublicHttpsFetcher({});
 const DAY = 86_400_000;
@@ -112,6 +112,7 @@ function hasCompleteCatalog(catalogProbe) {
     || catalogProbe.complete === false
     || catalogProbe.has_more
     || catalogProbe.next
+    || catalogProbe.nextPageToken
     || catalogProbe.next_page_token
   ) {
     return false;
@@ -437,7 +438,7 @@ async function probe(url) {
     }
     let body;
     try { body = await readBoundedJson(response, signal, 2 * 1024 * 1024); } catch { return { status: 'incomplete catalog' }; }
-    if (!Array.isArray(body.data) || !body.data.every(m => typeof m?.id === 'string') || body.has_more || body.next || body.next_page_token) return { status: 'incomplete catalog' };
+    if (!Array.isArray(body.data) || !body.data.every(m => typeof m?.id === 'string') || body.incomplete === true || body.complete === false || body.has_more || body.next || body.next_page_token || body.nextPageToken) return { status: 'incomplete catalog' };
     const expired = body.data.filter(m => m.expiration_date && Date.parse(m.expiration_date) <= Date.now()).map(m => m.id);
     const models = body.data.map(m => m.id);
     const free = body.data.filter(frontierOffer).map(m => m.id);
@@ -853,7 +854,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     const receipt = liveProbe?.adapter;
     if (receipt?.id === candidate.id && liveProbe.signupOk === true && !candidate.blockedGate
       && !isCaptchaProbe(liveProbe) && !structuralGateReason(liveProbe) && completeCatalog
-      && candidate.signup && candidate.hints && Array.isArray(liveProbe.qualifications)) {
+      && !Object.hasOwn(receipt, 'fit') && !candidateErrors(candidate).length && Array.isArray(liveProbe.qualifications)) {
       const models = expected.filter(model => aliases.has(model) && result.models.includes(model)
         && liveProbe.qualifications.some(report => passedInstalledQualification(report, candidate.id, model)));
       if (models.length) {
@@ -890,7 +891,8 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     const before = registry.adapters.filter(a => a.tier === tier).reduce((s, a) => s + a.weight, 0);
     const remaining = kept.filter(a => a.tier === tier);
     const after = remaining.reduce((s, a) => s + a.weight, 0);
-    if (after && after !== before) for (const a of remaining) a.weight = Math.min(1, a.weight * before / after);
+    const target = before || TIER_TOTALS[tier];
+    if (after && after !== target) for (const a of remaining) a.weight = Math.min(1, a.weight * target / after);
   }
   const retiredAdapters = registry.adapters.filter(a => retiredReportById.has(a.id));
   const changed = Boolean(retiredAdapters.length || candidatesChanged || admitted.length);

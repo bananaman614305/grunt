@@ -1130,32 +1130,32 @@ it('lists free models and excludes Google models from both harnesses, from priva
     expect(agent).not.toBe(dir);
     copies.push({ models: JSON.parse(await readFile(join(agent, 'models.json'), 'utf8')), auth: JSON.parse(await readFile(join(agent, 'auth.json'), 'utf8')) });
     expect((await stat(join(agent, 'auth.json'))).mode & 0o777).toBe(0o600);
-    return ['provider    model                 context', 'grunt       grunt-free            65K', 'openrouter  particle-ai/particle-1:free     128K',
+    return ['provider    model                 context', 'grunt       grunt-free            65K', 'kilo  particle-ai/particle-1:free     128K',
       'openrouter  vendor/paid           128K', 'keyed       coder-free            32K',
       'openrouter  google/gemma-3-27b-it:free 128K', 'google  custom-free 128K',
       'google-vertex  custom-free 128K', 'keyed  gemini-2.5-flash-free 128K', 'keyed  gemma-3-free 128K'].join('\n');
   });
   expect(models).toEqual([
-    { harness: 'opencode', model: 'opencode/big-pickle' }, { harness: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' },
-    { harness: 'pi', model: 'openrouter/particle-ai/particle-1:free' }
+    { harness: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' },
+    { harness: 'pi', model: 'kilo/particle-ai/particle-1:free' }
   ]);
   // OAuth entries stay in the person's own file, where Pi may rotate them.
   expect(copies).toEqual([{ models: JSON.parse(await readFile(path, 'utf8')), auth: { keyed: { type: 'api_key', key: 'synthetic-keyed' } } }]);
   // Discovery requires live evidence from the CLI.
-  expect(await listFreeModels({ openCode: true, pi: false }, async () => { throw new Error('Could not run opencode'); })).toEqual([]);
+  await expect(listFreeModels({ openCode: true, pi: false }, async () => 'opencode/unlisted-free')).rejects.toMatchObject({ code: 'refused' });
 });
 
 it('keeps inherited OpenCode credentials out of anonymous discovery, probes and signups', async () => {
   const { listFreeModels, probeFreeModel, signupHarness } = await import('./harnesses.js');
   dir = await mkdtemp(join(tmpdir(), 'grunt-anonymous-key-'));
   const binary = join(dir, 'opencode');
-  await writeFile(binary, `#!${process.execPath}\nif (process.env.OPENCODE_API_KEY !== undefined) { console.error('credential inherited'); process.exit(1); }\nconsole.log(process.argv[2] === 'models' ? 'opencode/big-pickle' : 'anonymous ready');\n`, { mode: 0o755 });
+  await writeFile(binary, `#!${process.execPath}\nif (process.env.OPENCODE_API_KEY !== undefined) { console.error('credential inherited'); process.exit(1); }\nconsole.log(process.argv[2] === 'models' ? 'opencode/deepseek-v4.1-flash-free' : 'anonymous ready');\n`, { mode: 0o755 });
   vi.stubEnv('OPENCODE_API_KEY', 'synthetic-paid-key');
   const run: typeof runHarness = (_binary, args, env, timeout, options) => runHarness(binary, args, env, timeout, options);
   expect(await listFreeModels({ openCode: true, pi: false }, run)).toEqual([
-    { harness: 'opencode', model: 'opencode/big-pickle' }
+    { harness: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' }
   ]);
-  const model = { harness: 'opencode' as const, model: 'opencode/big-pickle' };
+  const model = { harness: 'opencode' as const, model: 'opencode/deepseek-v4.1-flash-free' };
   await expect(probeFreeModel(model, undefined, run)).resolves.toBe('anonymous ready');
   await expect(signupHarness(HARNESSES.find(harness => harness.id === 'opencode')!, 19878, run, model.model)({
     service: 'zro', url: 'https://zro.test', goal: 'Free access', signal: new AbortController().signal, tools: [], call: async () => ({})
@@ -1177,7 +1177,7 @@ it.each(['before discovery', 'opencode resolves', 'opencode rejects', 'pi resolv
       controller.abort(cancelled);
       if (stage.endsWith('rejects')) throw new Error('CLI aborted');
     }
-    return binary === 'opencode' ? 'opencode/big-pickle' : 'provider model context\nkeyed coder-free 32K';
+    return binary === 'opencode' ? 'opencode/deepseek-v4.1-flash-free' : 'provider model context\nkeyed coder-free 32K';
   };
   await expect(listFreeModels({ openCode: true, pi: true }, run, controller.signal)).rejects.toBe(cancelled);
   expect(called).toEqual(stage === 'before discovery' ? [] : stage.startsWith('opencode') ? ['opencode'] : ['opencode', 'pi']);
@@ -1194,7 +1194,7 @@ it.each([
   vi.stubEnv('PI_CODING_AGENT_DIR', join(dir, 'pi-agent'));
   const input = { service: 'zro', url: 'https://zro.test', goal: 'Free access', signal: new AbortController().signal, tools: [], call: vi.fn(async () => ({})) };
   const tried: string[] = [];
-  const list = vi.fn(async () => [{ harness: 'opencode' as const, model: 'opencode/big-pickle' }, { harness: 'opencode' as const, model: 'opencode/glm-free' },
+  const list = vi.fn(async () => [{ harness: 'opencode' as const, model: 'opencode/deepseek-v4.1-flash-free' }, { harness: 'opencode' as const, model: 'opencode/glm-free' },
     { harness: 'pi' as const, model: 'openrouter/vendor/model:free' }]);
   const driver = await signupDriver(19878, { routed: true, openCode: true, list, run: async (binary, args) => {
     const model = binary === 'pi' ? `${args[2]}/${args[4]}` : args[4]!;
@@ -1209,8 +1209,8 @@ it.each([
   if (timeout) await expect(run).rejects.toThrow(failure);
   else if (piAnswers) await run;
   else await expect(run).rejects.toThrow('pi exited with code 1');
-  expect(tried).toEqual(timeout ? ['pi:grunt/grunt', 'opencode:opencode/big-pickle']
-    : ['pi:grunt/grunt', 'opencode:opencode/big-pickle', 'opencode:opencode/glm-free', 'pi:openrouter/vendor/model:free']);
+  expect(tried).toEqual(timeout ? ['pi:grunt/grunt', 'opencode:opencode/deepseek-v4.1-flash-free']
+    : ['pi:grunt/grunt', 'opencode:opencode/deepseek-v4.1-flash-free', 'opencode:opencode/glm-free', 'pi:openrouter/vendor/model:free']);
   expect(list).toHaveBeenCalledExactlyOnceWith({ openCode: true, pi: true }, expect.any(Function), input.signal);
 });
 

@@ -13,6 +13,7 @@ import { buildRecoveryAudit } from '../recovery-audit.js';
 import { createLocalApp } from './api.js';
 import { Sources, endingOf, guardToolCalls } from './source.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
+import { RegistrySync } from './registry.js';
 import { bundledRegistry } from '../registry.js';
 let directory: string;
 const sources: Kilo[] = [];
@@ -411,6 +412,27 @@ it('admits only Particle by default and refuses a retired pinned route', async (
   expect(await verifyKiloAccess({ fetcher })).toEqual([KILO_PARTICLE]);
   await expect(verifyKiloAccess({ fetcher, pinned: migratedAdapter('reflection-beam') })).rejects.toMatchObject({ code: 'refused' });
 });
+it('revokes a cached live model after the next registry sync', async () => {
+  const next = structuredClone(bundledRegistry);
+  next.modelFamilies = next.modelFamilies!.filter(family => !family.aliases.includes(KILO_PARTICLE));
+  const kilo = next.adapters.find(adapter => adapter.id === 'kilo')!;
+  delete kilo.model;
+  kilo.models = ['qwen/qwen4-max:free'];
+  // Keep this single-tier fixture independent of production tier normalization.
+  next.adapters = next.adapters.filter(adapter => adapter.tier === 'stable');
+  next.published = new Date(Date.parse(next.published) + 60_000).toISOString();
+  const sync = new RegistrySync({ directory, fetcher: async () => Response.json(next) });
+  const fetcher = vi.fn<typeof fetch>(async (url) => String(url).endsWith('/models')
+    ? Response.json({ data: [model()] }) : Response.json(result()));
+  const source = new Kilo({ directory, registry: () => sync.current, fetcher });
+  sources.push(source);
+  expect(await source.available()).toBe(true);
+  await sync.sync();
+  expect(sync.current.published).toBe(next.published);
+  await expect(source.complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
+  expect(fetcher.mock.calls.every(([url]) => String(url).endsWith('/models'))).toBe(true);
+  await sync.close();
+});
 it.each([true, false])('refuses an unvetted catalog before inference (tools %s)', async withTools => {
   const f = fixture({ catalogRows: [model('recursive/flint-v1.1:free'), model('nvidia/nemotron-3.5-lightning:free')] });
   await expect(f.source.complete({ ...request(), tools: withTools ? [tool] : [] }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
@@ -593,11 +615,13 @@ it('discovers only verified $0 :free vision models from architecture.input_modal
   ];
   const fetcher = async () => Response.json({ data: rows });
   const models = [KILO_PARTICLE, ling, nemotronVl];
-  const catalog = await verifyKiloCatalog({ fetcher, models });
+  const registry = () => ({ ...bundledRegistry, modelFamilies: [{ family: 'Vision fixtures', aliases: models }],
+    adapters: [{ ...bundledRegistry.adapters.find(entry => entry.id === 'kilo')!, models }] });
+  const catalog = await verifyKiloCatalog({ fetcher, registry });
   expect(catalog.models).toEqual(models);
   expect(catalog.imageModels).toEqual([KILO_PARTICLE, ling, nemotronVl]);
-  expect(await verifyKiloAccess({ fetcher, models, imageInput: true })).toEqual([KILO_PARTICLE, ling, nemotronVl]);
-  expect((await verifyKiloCatalog({ fetcher, pinned: migratedAdapter('reflection-beam') })).imageModels).toEqual([]);
+  expect(await verifyKiloAccess({ fetcher, registry, imageInput: true })).toEqual([KILO_PARTICLE, ling, nemotronVl]);
+  await expect(verifyKiloCatalog({ fetcher, pinned: migratedAdapter('reflection-beam') })).rejects.toMatchObject({ code: 'refused' });
   await expect(verifyKiloAccess({ fetcher: async () => Response.json({ data: [model(KILO_PARTICLE), visionModel('vendor/paid:free', { isFree: false })] }), imageInput: true }))
     .rejects.toMatchObject({ code: 'refused' });
 });

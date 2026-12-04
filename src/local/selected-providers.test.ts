@@ -1,4 +1,4 @@
-import { migratedAdapter } from './fixtures/declarative-transport.js';
+import { migratedAdapter, historicalRegistry } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,13 +38,13 @@ it('reconciles a matching setup-managed source list with curated additions while
   } finally { await managed.close(); await manual.close(); await overridden.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-it('offers curated Beam by default while keeping unqualified Vikey explicitly selected', async () => {
+it('omits retired Beam from automatic discovery while keeping unqualified Vikey explicitly selected', async () => {
   const explicit = configure({ GRUNT_SOURCES: 'antseed-vikey,reflection-beam' }), normal = configure({});
   const optedIn = configure({ GRUNT_SOURCES: 'kilo', GRUNT_OPT_IN_SOURCES: 'antseed-vikey,reflection-beam,unknown,antseed-vikey' });
   try {
     expect(explicit.sources.map(source => source.id)).toEqual(['antseed-vikey', 'reflection-beam']);
     expect(normal.sources.map(source => source.id)).not.toContain('antseed-vikey');
-    expect(normal.sources.map(source => source.id)).toContain('reflection-beam');
+    expect(normal.sources.map(source => source.id)).not.toContain('reflection-beam');
     expect(optedIn.sources.map(source => source.id)).toEqual(['kilo', 'antseed-vikey', 'reflection-beam']);
   } finally { await explicit.close(); await normal.close(); await optedIn.close(); }
 });
@@ -114,6 +114,7 @@ it('uses a validated Kilo model pool in setup and inference when Particle is abs
   const kilo = feed.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
   kilo.models = [promoted];
+  feed.modelFamilies!.push({ family: 'Test model', aliases: [promoted] });
   const registry = validateRegistry(feed);
   const directory = await mkdtemp(join(tmpdir(), 'grunt-promoted-kilo-'));
   const pool = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'kilo' }, () => registry);
@@ -146,7 +147,7 @@ it('gates Beam on the exact live $0 offer and never uses a Kilo grant', async ()
         usage: { prompt_tokens: 3, completion_tokens: 1, cost: 0, cost_details: {
           upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0,
         } } }));
-    const source = new Kilo({ directory, fetcher, pinned: migratedAdapter('reflection-beam') });
+    const source = new Kilo({ directory, registry: historicalRegistry, fetcher, pinned: migratedAdapter('reflection-beam') });
     await expect(source.complete(req, signal)).rejects.toMatchObject({ code: 'refused' });
     expect(fetcher).not.toHaveBeenCalled();
     await recordDataSharingConsent(directory, ['reflection-beam']);
@@ -163,7 +164,7 @@ it('gates Beam on the exact live $0 offer and never uses a Kilo grant', async ()
 it('includes the qualified new sources in ordinary setup and pins their registry identities', async () => {
   const pool = configure({});
   try {
-    expect(pool.sources.map(source => source.id)).toEqual(expect.arrayContaining(['millionseek', 'freepi', 'reflection-beam']));
+    expect(pool.sources.map(source => source.id)).toEqual(expect.arrayContaining(['millionseek', 'freepi']));
     const publicOnly = pool.sources.find(source => source.id === 'freepi')!;
     expect(publicOnly.acceptsRequest?.(req)).toBe(false);
     expect(publicOnly.acceptsRequest?.({ ...req, publicContext: true })).toBe(true);

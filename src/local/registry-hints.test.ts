@@ -1,24 +1,25 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { BrowserSquire, PROVIDER_HINTS, setupProviders, squireStore } from './setup.js';
 import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
+import { historicalRegistry } from './fixtures/declarative-transport.js';
 import type { Registry } from '../registry.js';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
 async function driveCalls(provider: string, url: string, options: { facts?: Record<string, string>; registry?: Registry; goal?: string } = {}) {
-  const squire = new BrowserSquire(options.registry ? { registry: () => options.registry! } : {});
+  const squire = new BrowserSquire({ registry: () => options.registry ?? historicalRegistry() });
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', session_id: `${provider}-session` } : {});
   await squire.signup(provider, url, options.goal ?? 'Sign in and capture one API key.', options.facts);
   return call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => args as Record<string, unknown>);
 }
 const synced = (id: string, fields: Record<string, unknown>): Registry => {
-  const registry = structuredClone(bundledRegistry);
+  const registry = bundledRegistry.adapters.some(entry => entry.id === id) ? structuredClone(bundledRegistry) : historicalRegistry();
   Object.assign(registry.adapters.find(a => a.id === id)!, fields);
   return registry;
 };
 
 it('appends registry hints to the drive goal and derives the Squire store from the vault service', async () => {
-  const entry = bundledRegistry.adapters.find(a => a.id === 'aperture-ai')!;
+  const entry = historicalRegistry().adapters.find(a => a.id === 'aperture-ai')!;
   const [first] = await driveCalls('aperture-ai', 'https://www.aperture-ai.run/login.html');
   expect(String(first!.goal)).toContain(`${PROVIDER_HINTS}${entry.hints}`);
   // Hints script a new signup; an existing account skips the steps it has done.
@@ -199,7 +200,7 @@ it.each([
 });
 
 it('does not duplicate registry hints when the custom goal already embeds them', async () => {
-  const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi')!;
+  const omi = historicalRegistry().adapters.find(adapter => adapter.id === 'omi')!;
   const customGoal = `Complete Omi CLI sign-in. ${omi.hints} Finish.`;
   const [drive] = await driveCalls('omi', omi.signup!, { goal: customGoal });
   const goal = String(drive!.goal);

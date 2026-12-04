@@ -47,15 +47,15 @@ enables acquisition.
   After the routed driver come the free models that installed harness CLIs
   reach on their own, bypassing the router:
   - OpenCode, with current data-sharing approval and `opencode` on `PATH`, even
-    when its route is not open: each non-Google free model the anonymous CLI lists
-    (`opencode models opencode`), Big Pickle first and still tried if catalog
-    listing fails. Discovery, probes and signups use private temporary config,
+    when its route is not open, lists models with `opencode models opencode`.
+    It tries the adapter's admitted aliases in registry order when the CLI lists
+    them. A failed listing contributes no models. Discovery, probes and signups use private temporary config,
     data and state directories, with inherited `OPENCODE_API_KEY` and config
     overrides cleared. OpenCode executes its own tools rather than returning
     tool calls to another harness.
-  - Pi, with `pi` on `PATH`: each `:free` or `-free` model of the person's own
-    Pi providers, except loopback providers and Google models (including
-    Gemini and Gemma). Pi runs from a private temporary copy of their Pi models
+  - Pi, with `pi` on `PATH`, lists provider/model pairs from its private
+    configuration. Each pair must match a currently published adapter and an
+    admitted alias. Loopback providers are excluded. Pi copies its models
     file and API-key entries, without their
     extensions, sessions or MCP servers. OAuth entries are not copied, so the
     temporary driver cannot rotate their refresh tokens.
@@ -293,7 +293,7 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   (`install: "declarative:openai"`) adapter becomes a routable source at once,
   with no restart. A manual `GRUNT_SOURCES` list stays fixed.
 - **Scout to registry.** The daemon never reads the scout's sheet. The scout
-  updates three optional fields per adapter in `registry/adapters.json` (and
+  updates the offer status fields per adapter in `registry/adapters.json` (and
   `site/registry.json`; see [reference](reference.md#sources-and-app-sessions)):
 
 | Scout column | Registry field | Effect in the daemon |
@@ -484,8 +484,12 @@ inconclusive. Candidate endpoint mappings follow the provider API documentation
 ([Kyrune](https://kyrune.com/docs), [AxForge](https://axforge.ai/docs/glossary/),
 [Inferbase](https://inferbase.ai/docs/getting-started/quickstart), and
 [TokenRouter](https://www.tokenrouter.com/docs/openclaw-setup/)).
-Promotion requires zero pricing plus a supported frontier family and an explicit
-generation capability in the catalog metadata.
+Promotion requires a completed signup with no payment or CAPTCHA wall, signup URL
+and hints, and a live catalog containing an exact alias from `registry/models.json`.
+For each promoted alias, the scout supplies the full `qualify-tool-route.mjs --source`
+report from the installed adapter. Every turn must pass and identify that alias.
+A complete catalog with no allowlisted alias retires the route. An unavailable
+or partial catalog cannot establish that a model disappeared.
 A disappeared model must previously have been observed in the catalog.
 
 ## Operator fixes in this change

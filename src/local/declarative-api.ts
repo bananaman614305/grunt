@@ -8,6 +8,7 @@ import {
   DAY_PATTERN,
   ID_PATTERN,
   SQUIRE_EGRESS_HOST,
+  bundledModels,
   bundledRegistry,
   disabledAdapters,
   isDeclarativeAdapter,
@@ -590,6 +591,8 @@ export class DeclarativeApi implements Source {
     const { adapter, registry } = this.options;
     const candidate = adapter ? adapter() : registry ? registry().adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
     if (!isDeclarativeAdapter(candidate) || candidate.id !== this.id) return undefined;
+    const families = registry?.().modelFamilies ?? bundledModels;
+    if (!families.some(family => family.aliases.includes(candidate.model))) return undefined;
     if (!safePublicHttpsOrigin(candidate.declarative.baseUrl) || !safeApiPath(candidate.declarative.apiPath)) return undefined;
     if (candidate.declarative.zeroPriceCheck === 'models_catalog' && !safeApiPath(candidate.declarative.modelsEndpoint)) return undefined;
     return structuredClone(candidate);
@@ -681,8 +684,8 @@ export class DeclarativeApi implements Source {
     const liveRows = data.map(object).filter(row => row.id === adapter.model || (
       config.modelAttestation === 'deepseek-v4.1' && isDeepSeekV41Model(row.id) && isCatalogOfferZeroPrice(row, undefined, this.now)
     )).filter(row => String(row.id) !== rejected);
-    const selected = preferredLiveModel(this.id, adapter.models ?? [adapter.model], liveRows.map(row => String(row.id)), this.options.registry?.());
-    if (!selected) return;
+    const selected = preferredLiveModel(adapter, adapter.models ?? [adapter.model], liveRows.map(row => String(row.id)), this.options.registry?.());
+    if (!selected) throw new SourceError('refused', `${this.id} has no admitted live model`);
     const limits = extractCatalogTokenLimits(liveRows.find(row => String(row.id) === selected));
     this.assertActiveEntry(adapter);
     this.observeCatalogCeiling(adapter, inputCeiling(limits?.contextWindow), body);
@@ -902,8 +905,8 @@ export class DeclarativeApi implements Source {
         return (config.zeroPriceCheck === 'none' && id === adapter.model && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row))
           || isCatalogOfferZeroPrice(row, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true);
       });
-      const selected = preferredLiveModel(this.id, adapter.models ?? [adapter.model], offers.map(offer => String(offer.id)), this.options.registry?.());
-      if (!selected) return undefined;
+      const selected = preferredLiveModel(adapter, adapter.models ?? [adapter.model], offers.map(offer => String(offer.id)), this.options.registry?.());
+      if (!selected) throw new SourceError('refused', `${this.id} has no admitted live model`);
       model = selected;
       catalogLimits = extractCatalogTokenLimits(offers.find(offer => String(offer.id) === selected));
       if (quota?.from === 'modelsHeaders') allowance = this.observeDailyQuota(quota, catalog, headers);
@@ -1263,6 +1266,7 @@ export async function setupAccountPath(adapter: DeclarativeAdapter, { directory,
 
 export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: {
   directory: string;
+  registry?: () => Registry;
   squire: DeclarativeSetupSquire;
   notify(line: string): void;
   connect?: () => Promise<void>;
@@ -1290,6 +1294,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   const probeSource = (loadGrant?: () => Promise<FreeApiGrant>) => new DeclarativeApi(adapter.id, {
     directory,
     adapter: () => adapter,
+    ...(options.registry ? { registry: options.registry } : {}),
     ...(options.fetcher ? { fetcher: options.fetcher } : {}),
     ...(options.now ? { now: options.now } : {}),
     ...(loadGrant ? { loadGrant } : {})

@@ -1,3 +1,4 @@
+import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -42,20 +43,19 @@ afterEach(async () => {
 });
 
 it.each([
-  { great: 2, possible: 5, poor: 5, limited: 0, lowQuota: 0, opens: true },
-  { great: 4, possible: 0, poor: 0, limited: 1, lowQuota: 0, opens: true },
-  { great: 4, possible: 0, poor: 0, limited: 0, lowQuota: 1, opens: true },
-  { great: 4, possible: 0, poor: 0, limited: 0, lowQuota: 0, opens: false },
-  { great: 4, possible: 0, poor: 0, limited: 0, lowQuota: 0, maxOpenRoutes: '5', opens: true }
-])('checks the great-fit reserve cap with $great great, $possible possible, $poor poor, $limited limited and $lowQuota low-quota routes', async ({ great, possible, poor, limited, lowQuota, maxOpenRoutes, opens }) => {
+  { ready: 2, limited: 0, lowQuota: 0, opens: true },
+  { ready: 4, limited: 1, lowQuota: 0, opens: true },
+  { ready: 4, limited: 0, lowQuota: 1, opens: true },
+  { ready: 4, limited: 0, lowQuota: 0, opens: false },
+  { ready: 4, limited: 0, lowQuota: 0, maxOpenRoutes: '5', opens: true }
+])('checks the reserve cap with $ready ready, $limited limited and $lowQuota low-quota routes', async ({ ready, limited, lowQuota, maxOpenRoutes, opens }) => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-recovery-cap-')); directories.push(directory);
-  const template = bundledRegistry.adapters.find(adapter => adapter.id === 'anyapi')!;
+  const template = { ...historicalAdapter('anyapi'), model: 'deepseek-v4.1-flash-free' };
   const candidate = 'signup-candidate';
-  const totalExisting = great + possible + poor;
+  const totalExisting = ready;
   const adapters = Array.from({ length: totalExisting + 1 }, (_, index) => ({
     ...template,
-    id: index === totalExisting ? candidate : `test-route-${index}`,
-    fit: index < great || index === totalExisting ? 'great' as const : index < great + possible ? 'possible' as const : 'poor' as const
+    id: index === totalExisting ? candidate : `test-route-${index}`
   }));
   const lowQuotaIds = new Set(adapters.slice(limited, limited + lowQuota).map(adapter => adapter.id));
   daemon.serve.mockReturnValue({ close: daemon.serverClose });
@@ -94,7 +94,7 @@ it.each([
     lowRoutes.mockRestore();
     demandCheck.mockRestore();
     daemon.options!.synced!();
-    await vi.waitFor(() => expect(openRoute.mock.calls.length).toBeGreaterThanOrEqual(great - lowQuota), WAIT);
+    await vi.waitFor(() => expect(openRoute.mock.calls.length).toBeGreaterThanOrEqual(ready - lowQuota), WAIT);
     await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
     if (opens) expect(signup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ adapters: [candidate], background: true }));
     else expect(signup).not.toHaveBeenCalled();
@@ -108,7 +108,7 @@ it.each([
 
 it('bypasses the reserve cap and attempt cap on confirmed pool exhaustion until a usable candidate opens', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-exhausted-bypass-')); directories.push(directory);
-  const template = bundledRegistry.adapters.find(adapter => adapter.id === 'anyapi')!;
+  const template = { ...historicalAdapter('anyapi'), model: 'deepseek-v4.1-flash-free' };
   const existing = Array.from({ length: 4 }, (_, index) => ({ ...template, id: `open-great-${index}`, fit: 'great' as const }));
   const candidates = Array.from({ length: 6 }, (_, index) => ({ ...template, id: `cand-${index}`, fit: 'great' as const }));
   const adapters = [...existing, ...candidates];
@@ -156,7 +156,7 @@ it('bypasses the reserve cap and attempt cap on confirmed pool exhaustion until 
 
 it('triggers background signups dynamically on reserve dip (4->3), concurrency saturation, and < 20% observed quota', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-dynamic-triggers-')); directories.push(directory);
-  const template = bundledRegistry.adapters.find(adapter => adapter.id === 'anyapi')!;
+  const template = { ...historicalAdapter('anyapi'), model: 'deepseek-v4.1-flash-free' };
   const existing = Array.from({ length: 4 }, (_, index) => ({ ...template, id: `great-${index}`, fit: 'great' as const }));
   const candidate = { ...template, id: 'signup-candidate', fit: 'great' as const };
   const adapters = [...existing, candidate];

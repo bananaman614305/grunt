@@ -1,8 +1,9 @@
+import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { bundledRegistry, validateRegistry } from '../registry.js';
+import { bundledRegistry } from '../registry.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
 import { recordDataSharingConsent } from './data-sharing.js';
@@ -29,7 +30,7 @@ function transport(account: unknown = { valid: true, plan: 'free' }, catalog: un
     return reply();
   });
 }
-const source = (fetcher: typeof fetch, access = grant) => new DeclarativeApi('aperture-ai', { adapter: () => adapter, directory, fetcher, now: () => now, loadGrant: async () => access });
+const source = (fetcher: typeof fetch, access = grant) => new DeclarativeApi('aperture-ai', { adapter: () => adapter, registry: historicalRegistry, directory, fetcher, now: () => now, loadGrant: async () => access });
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'aperture-test-')); });
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); });
 
@@ -133,7 +134,7 @@ it.each([
 it('retains availability quota signals in Sources and skips requests during their explicit cooldown', async () => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({ error: { code: 'rate_limit' } }, { status: 429, headers: { 'Retry-After': '60' } }));
-  const pool = new Sources([source(fetcher)], { registry: () => bundledRegistry, now: () => now });
+  const pool = new Sources([source(fetcher)], { registry: historicalRegistry, now: () => now });
   try {
     expect(await pool.models()).toEqual(['grunt']);
     expect(pool.status().sources).toEqual([expect.objectContaining({ id: APERTURE_ID, state: 'limited', retryAt: now + 60000 })]);
@@ -156,18 +157,17 @@ it('bounds account metadata and cancels a pending completion body', async () => 
   await adapter.close();
   await expect(adapter.complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'cancelled' });
 });
-it('reaches the exact source through Grunt and includes it in candidate automatic onboarding', async () => {
+it('reaches the exact source through Grunt using a historical registry', async () => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   await writePrivateProviderGrant(APERTURE_ID, grant, directory);
   mockDeclarativeFetch(transport());
-  const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: APERTURE_ID });
+  const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: APERTURE_ID }, historicalRegistry);
   try {
     const response = await createLocalApp(sources, { cwd: directory }).request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: APERTURE_ID, messages: request().messages, max_tokens: 1024 }) });
     expect(response.status).toBe(200);
     expect(response.headers.get('x-grunt-source')).toBe(APERTURE_ID);
     expect((await response.json()).choices[0].message.content).toBe('Hello');
-    expect(bundledRegistry.adapters.find(adapter => adapter.id === APERTURE_ID)).toMatchObject({ model: APERTURE_MODEL, install: 'builtin:aperture-ai' });
-    expect(() => validateRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(adapter => adapter.id === APERTURE_ID ? { ...adapter, model: 'paid-model' } : adapter) })).toThrow();
+    expect(bundledRegistry.retired).toContain(APERTURE_ID);
   } finally { await sources.close(); }
 });

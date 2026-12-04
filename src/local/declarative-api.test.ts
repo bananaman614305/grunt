@@ -775,6 +775,7 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
   const source = new DeclarativeApi(exaoneLike.id, {
     directory,
     adapter: () => exaoneLike,
+    registry: () => ({ ...bundledRegistry, modelFamilies: [{ family: 'Test', aliases: [exaoneLike.model] }] }),
     fetcher,
     now: () => NOW,
     loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-key' })
@@ -813,6 +814,7 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
   const notifications: string[] = [];
   await setupDeclarativeApi(exaone, {
     directory,
+    registry: () => ({ ...bundledRegistry, modelFamilies: [{ family: 'Test', aliases: [exaone.model] }] }),
     squire: squire as never,
     notify: line => notifications.push(line),
     background: false,
@@ -921,6 +923,7 @@ it('lets an active compatibleApi stream finish on the old client when a registry
   const source = new DeclarativeApi('runcrate', {
     directory,
     adapter: () => makeEntry(),
+    registry: () => ({ ...bundledRegistry, modelFamilies: [{ family: 'Test', aliases: [currentModel] }] }),
     loadGrant: async () => ({ base_url: 'https://api.runcrate.ai', token: 'rc_live_synthetic_token' }),
     fetcher,
     now: () => NOW

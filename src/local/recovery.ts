@@ -15,16 +15,16 @@ export { LOW_QUOTA_RATIO, isQuotaLow };
 const exec = promisify(execFile);
 const RUN_TIMEOUT_MS = 10 * 60000;
 // Warm reserve target: healthy, unexhausted coding routes kept open in background.
-export const RESERVE_GREAT_ROUTES = 4;
+export const RESERVE_CODING_ROUTES = 4;
 // Backwards-compatible alias for the default reserve target (GRUNT_MAX_OPEN_ROUTES overrides it).
-export const MAX_OPEN_ROUTES = RESERVE_GREAT_ROUTES;
+export const MAX_OPEN_ROUTES = RESERVE_CODING_ROUTES;
 // Below the reserve target, a route leaving the open set starts a pass at once.
-export const LOW_OPEN_ROUTES = RESERVE_GREAT_ROUTES;
+export const LOW_OPEN_ROUTES = RESERVE_CODING_ROUTES;
 // Cooldown for hot-path demand checks after finding zero eligible non-failed candidates.
 export const DEMAND_EMPTY_DEBOUNCE_MS = 30_000;
 
-// Great-fit coding routes with client-owned tools that accept ordinary private requests.
-export function isGreatCodingRoute(source: Source, cwd: string, adapter: Adapter | undefined): boolean {
+// Coding routes with client-owned tools that accept ordinary private requests.
+export function isCodingRoute(source: Source, cwd: string, adapter: Adapter | undefined): boolean {
   if (!adapter || !toolCapable(source)) return false;
   if (!source.acceptsRequest) return true;
   const sample: ModelRequest = {
@@ -55,7 +55,7 @@ export function countsTowardRecovery(
   if (state?.routable === false) return false;
   if (state?.failureCause === 'banned' || state?.failureCause === 'auth_invalid' || state?.failureCause === 'offer_ended') return false;
   if (state?.errorCode === 'logged_out' || state?.errorCode === 'not_installed' || state?.errorCode === 'refused') return false;
-  return isGreatCodingRoute(source, cwd, adapter) && !isQuotaLow(source.quotaObserved?.());
+  return isCodingRoute(source, cwd, adapter) && !isQuotaLow(source.quotaObserved?.());
 }
 
 export interface RecoveryOptions {
@@ -64,7 +64,7 @@ export interface RecoveryOptions {
   candidates: () => Promise<readonly string[]>;
   // How many healthy, unexhausted coding routes are open.
   open: () => Promise<number>;
-  // Optional override for RESERVE_GREAT_ROUTES / MAX_OPEN_ROUTES.
+  // Optional override for RESERVE_CODING_ROUTES / MAX_OPEN_ROUTES.
   maxOpenRoutes?: number;
   signupWeight?: (id: string) => number;
   eligible?: (id: string) => boolean;
@@ -104,7 +104,7 @@ export class SourceRecovery {
   constructor(private options: RecoveryOptions) {}
   private reserveTarget(): number {
     return this.options.maxOpenRoutes !== undefined && Number.isInteger(this.options.maxOpenRoutes) && this.options.maxOpenRoutes > 0
-      ? this.options.maxOpenRoutes : RESERVE_GREAT_ROUTES;
+      ? this.options.maxOpenRoutes : RESERVE_CODING_ROUTES;
   }
   private now(): number { return (this.options.now ?? Date.now)(); }
   private hasUnhandledExhaustion(): boolean {

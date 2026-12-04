@@ -285,16 +285,16 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
     maxRequestBytes: 512000,
     complete: vi.fn(async () => new Promise<Completion>(resolve => { releaseActive = () => resolve({ text: 'text ok' }); }))
   };
-  const poor: Source = { ...fake('orcarouter'), supportsFunctionTools: true, maxInputTokens: 28000 };
+  const limited: Source = { ...fake('numes'), supportsFunctionTools: true, maxInputTokens: 28000 };
   const bridged: Source = { ...fake('mistral-vibe'), supportsFunctionTools: true, jsonToolBridge: true };
-  const qualified: Source = { ...fake('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
+  const qualified: Source = { ...fake('beatapi'), supportsFunctionTools: true, jsonToolBridge: true };
   const publicOnly: Source = { ...fake('freepi'), supportsFunctionTools: true, acceptsRequest: req => req.publicContext === true };
   const noTools: Source = { ...fake('opencode'), supportsFunctionTools: false };
-  const adapters = ['zro', 'orcarouter', 'mistral-vibe', 'copilot', 'freepi', 'opencode'].map(id => {
+  const adapters = ['zro', 'numes', 'mistral-vibe', 'beatapi', 'freepi', 'opencode'].map(id => {
     const adapter = bundledRegistry.adapters.find(a => a.id === id)!;
     return id === qualified.id ? { ...adapter, fit: 'possible' as const, toolQualified: true } : adapter;
   });
-  const routes = [zro, poor, bridged, qualified, publicOnly, noTools];
+  const routes = [zro, limited, bridged, qualified, publicOnly, noTools];
   const sources = new Sources(routes, {
     registry: () => ({ ...bundledRegistry, adapters }),
     now: () => now
@@ -307,21 +307,21 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
 
     expect(initial.pool).toMatchObject({
       readyCount: 6,
-      toolReadyCount: 2,
-      detail: '6 routes ready (2 coding/tool-ready, 4 non-tool fallback).'
+      toolReadyCount: 3,
+      detail: '6 routes ready (3 coding/tool-ready, 3 non-tool fallback).'
     });
-    expect(parseStatus(initial).pool).toMatchObject({ readyCount: 6, toolReadyCount: 2 });
+    expect(parseStatus(initial).pool).toMatchObject({ readyCount: 6, toolReadyCount: 3 });
 
     expect(byId(initial.sources, 'zro')).toMatchObject({
       routable: true, toolRoutable: true, supportsFunctionTools: true, maxInputTokens: 128000, maxRequestBytes: 512000
     });
-    expect(byId(initial.sources, 'orcarouter')).toMatchObject({
-      routable: true, toolRoutable: false, supportsFunctionTools: true, maxInputTokens: 28000
+    expect(byId(initial.sources, 'numes')).toMatchObject({
+      routable: true, toolRoutable: true, supportsFunctionTools: true, maxInputTokens: 28000
     });
     expect(byId(initial.sources, 'mistral-vibe')).toMatchObject({
       routable: true, toolRoutable: false, supportsFunctionTools: true
     });
-    expect(byId(initial.sources, 'copilot')).toMatchObject({
+    expect(byId(initial.sources, 'beatapi')).toMatchObject({
       routable: true, toolRoutable: true, supportsFunctionTools: true
     });
     expect(byId(initial.sources, 'freepi')).toMatchObject({

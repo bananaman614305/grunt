@@ -1,3 +1,4 @@
+import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import type { Socket } from 'node:net';
@@ -5,7 +6,7 @@ import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/prom
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DECLARATIVE_APP_INSTALL, bundledRegistry, isDeclarativeAppAdapter } from '../registry.js';
+import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
@@ -1086,7 +1087,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
   });
 
   it('Reproduction omi-squire-unavailable: recovers from Omi 2-device backoff with force, verifies available(), and runs omi logout on clean', async () => {
-    const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
+    const omi = historicalAdapter('omi');
     expect(isDeclarativeAppAdapter(omi)).toBe(true);
     if (!isDeclarativeAppAdapter(omi)) return;
     expect(omi.declarativeApp.auth.type).toBe('device-code');
@@ -1230,7 +1231,7 @@ async function rpc(method, params) {
 })().catch(() => process.exit(1));
 `);
   const adapter: DeclarativeAppAdapter = {
-    ...bundledRegistry.adapters.find(a => a.id === 'copilot')! as DeclarativeAppAdapter, id: 'fixture-cli',
+    ...historicalAdapter('copilot') as DeclarativeAppAdapter, id: 'fixture-cli',
     declarativeApp: {
       execution: 'inference', mcpToolProxy: 'copilot-http',
       installer: { type: 'archive', bin: 'fixture', urls: { 'linux-x64': 'https://example.org/fixture.tar.gz', 'linux-arm64': 'https://example.org/fixture.tar.gz' } },

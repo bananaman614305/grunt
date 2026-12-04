@@ -48,7 +48,7 @@ it('enforces registry revocation with Codex in the same list', async () => {
   const sources = configure({ GRUNT_CONFIG_DIR: await directory(), GRUNT_SOURCES: 'codex,zro' }, () => registry);
   const zro = sources.sources.find(source => source.id === 'zro')!;
   const legacy = sources.sources.find(source => source.id === 'codex')!;
-  expect(zro).toBeInstanceOf(RegistrySource); expect(legacy).not.toBeInstanceOf(RegistrySource);
+  expect(zro).toBeInstanceOf(RegistrySource); expect(await legacy.available()).toBe(false);
   const delegate = (zro as RegistrySource).source;
   const available = vi.spyOn(delegate, 'available').mockResolvedValue(true);
   const complete = vi.spyOn(delegate, 'complete').mockResolvedValue({ text: 'hello' });

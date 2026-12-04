@@ -20,7 +20,7 @@ import { RegistrySync } from './registry.js';
 import { PostHogTelemetry, anonymousId, postHogKey } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createSourceMaintenance } from './runtime-maintenance.js';
-import { RESERVE_GREAT_ROUTES, SourceRecovery, countsTowardRecovery, isGreatCodingRoute, isQuotaLow } from './recovery.js';
+import { RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isCodingRoute, isQuotaLow } from './recovery.js';
 import { readKiloRoute, readSetupSession } from './setup-session.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { installedRuntimeVersion } from './runtime-version.js';
@@ -109,7 +109,7 @@ export function start(env = process.env) {
     catch (error) { return error instanceof SourceError && error.code === 'timeout' ? undefined : false; }
   };
   const live = async (source: Source) => await configuredAccess(source) === true && sources.openRoute(source.id);
-  const maxOpenRoutes = positive(gruntEnv('MAX_OPEN_ROUTES', env), RESERVE_GREAT_ROUTES);
+  const maxOpenRoutes = positive(gruntEnv('MAX_OPEN_ROUTES', env), RESERVE_CODING_ROUTES);
   const adapterFor = (id: string) => registry.adapters.find(adapter => adapter.id === id);
   const firstSignals = refreshSignals();
   const recovery = new SourceRecovery({ directory, signupWeight: id => signals.signup(id), registry: () => registry, maxOpenRoutes,
@@ -161,7 +161,7 @@ export function start(env = process.env) {
   sources.setDemandPressure(({ reason, source, activeRequests }) => {
     if (!acquireAccounts) return;
     if (reason === 'low_quota') {
-      if (isGreatCodingRoute(source, directory, adapterFor(source.id)) && isQuotaLow(source.quotaObserved?.())) {
+      if (isCodingRoute(source, directory, adapterFor(source.id)) && isQuotaLow(source.quotaObserved?.())) {
         void recovery.demandCheck();
       }
       return;

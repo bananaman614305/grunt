@@ -1649,7 +1649,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAdapter(declarative) && !declarative.declarative.compatibleApi) {
         recordReuse(provider, await setupDeclarativeApi(declarative, {
-          directory: location, squire, notify, background: options.background ?? false,
+          directory: location, squire, notify, registry: () => currentRegistry, background: options.background ?? false,
           connect: ensureConnected, ...signalOpt
         }));
         providers = providers.filter(id => id !== provider);

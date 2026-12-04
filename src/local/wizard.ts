@@ -1,3 +1,4 @@
+import { SourceError } from './source-contract.js';
 import { hasOwnerMode } from './private-file.js';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
@@ -950,7 +951,10 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           && consent.approved.includes('opencode') && await onPath('opencode');
         const reach = { openCode, pi: await onPath('pi') };
         if (!reach.openCode && !reach.pi) return false;
-        const models = await table.wait('Finding free signup models', () => (actions.listFreeModels ?? listFreeModels)(reach, undefined, session!.signal));
+        const models = await table.wait('Finding free signup models', () => (actions.listFreeModels ?? listFreeModels)(reach, undefined, session!.signal).catch(error => {
+          if (error instanceof SourceError && error.code === 'refused') return [];
+          throw error;
+        }));
         for (const [index, model] of models.entries()) {
           try { await table.wait(`Testing free model ${model.model}`, () => probeFreeModel(model, session!.signal)); }
           catch { session!.signal.throwIfAborted(); continue; }

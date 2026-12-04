@@ -59,10 +59,9 @@ it('publishes Kilo model pools only to feeds supporting them', () => {
   const kilo = registry.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
   kilo.models = ['particle-ai/particle-1:free'];
-  expect(() => validateLegacyRegistry(registry)).toThrow('v6-kilo');
-  expect(() => publishedV5Registry(registry, { adapters: [] })).toThrow('v6-kilo');
+  expect(validateRegistry(registry).adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
   const v5 = publishedV5Registry(bundledRegistry, { adapters: [] });
-  const v6 = publishedV6Registry(v5, { published: registry.published, models: kilo.models });
+  const v6 = publishedV6Registry(publishedV5Registry(registry, { adapters: [] }));
   expect(v6.adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
   expect(v5.adapters.find(a => a.id === 'kilo')).not.toHaveProperty('models');
   expect(Date.parse(v6.published)).toBeGreaterThan(Date.parse(v5.published));
@@ -249,8 +248,8 @@ it('incorporates live Fly registry updates and advances published past legacy da
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper', 'zai']) {
-    const promoted = bundledRegistry.adapters.find(adapter => adapter.id === id);
-    expect(isDeclarativeAdapter(promoted)).toBe(true);
+    expect(bundledRegistry.retired).toContain(id);
+    expect(bundledRegistry.adapters.some(adapter => adapter.id === id)).toBe(false);
   }
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'perch')?.hints).toContain("On this walk Privacy showed 'Your plan is protected'");
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'nous')?.hints).toContain('The free tier does not give a usable API key.');
@@ -265,16 +264,7 @@ it('incorporates live Fly registry updates and advances published past legacy da
   await sync.sync();
   expect(sync.current).toEqual(publishedRegistry(bundledRegistry));
 });
-it('publishes Opper and Z.ai as verified declarative OpenAI-compatible adapters', () => {
-  const opper = bundledRegistry.adapters.find(adapter => adapter.id === 'opper');
-  const zai = bundledRegistry.adapters.find(adapter => adapter.id === 'zai');
-  expect(isDeclarativeAdapter(opper) && isDeclarativeAdapter(zai)).toBe(true);
-  if (!isDeclarativeAdapter(opper) || !isDeclarativeAdapter(zai)) return;
-  expect([opper.declarative.baseUrl, opper.declarative.apiPath, opper.declarative.modelsEndpoint]).toEqual(['https://api.opper.ai', '/v3/compat/chat/completions', '/v3/compat/models']);
-  expect([zai.declarative.baseUrl, zai.declarative.apiPath, zai.declarative.modelsEndpoint]).toEqual(['https://api.z.ai', '/api/paas/v4/chat/completions', undefined]);
-  expect(opper.signup).toBe('https://platform.opper.ai/auth/new-user');
-  expect(opper.hints).toContain('6-digit code');
-  expect(zai.hints).toContain('Aliyun drag-slider');
+it('preserves signup hints for a candidate awaiting promotion', () => {
   const axforge = (bundledRegistry.candidates ?? []).find(candidate => candidate.id === 'axforge');
   expect(axforge?.hints).toContain('id.atom9.com');
   expect(axforge?.hints).toContain('Unlock your free tokens, or pay');
@@ -341,16 +331,16 @@ it('keeps no active bundled promotional adapter past its configured expiry', () 
 });
 
 it('reads shipped adapter modalities from the registry', () => {
-  const beam = bundledRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')!;
-  const image = ['kilo', 'tokenharbor', 'runcrate', 'cloudflare', 'gemini'];
+  const textOnly = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const image = ['kilo', 'tokenharbor', 'runcrate'];
   for (const id of image) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id)!;
     expect(adapter.modalities).toEqual(['text', 'image']);
     expect(adapterErrors(adapter)).toEqual([]);
   }
-  expect(beam.modalities).toEqual(['text']);
-  expect(adapterErrors({ ...beam, modalities: ['text', 'image'] })).toEqual([]);
-  expect(adapterErrors({ ...beam, modalities: ['image'] })).toEqual([expect.objectContaining({ field: 'modalities' })]);
+  expect(textOnly.modalities).toEqual(['text']);
+  expect(adapterErrors({ ...textOnly, modalities: ['text', 'image'] })).toEqual([]);
+  expect(adapterErrors({ ...textOnly, modalities: ['image'] })).toEqual([expect.objectContaining({ field: 'modalities' })]);
   for (const adapter of bundledRegistry.adapters) {
     if (!image.includes(adapter.id)) expect(adapter.modalities).toEqual(['text']);
   }
@@ -358,7 +348,7 @@ it('reads shipped adapter modalities from the registry', () => {
 
 it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 feeds that usegrunt <= 0.10.25 validates', () => {
   const imageIds = (registry: { adapters: Adapter[] }) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
-  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'gemini', 'kilo', 'runcrate', 'tokenharbor']);
+  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['kilo', 'runcrate', 'tokenharbor']);
   for (const legacy of [publishedV2Registry(bundledRegistry), publishedV1Registry(bundledRegistry)]) {
     expect(imageIds(legacy)).toEqual(['kilo']);
     const unknownBuiltins = ['cloudflare', 'gemini'];
@@ -654,15 +644,6 @@ it('accepts seedFiles, logoutArgs, and codeQueryParam in v4 while keeping v1/v2/
   };
   expect(adapterErrors(withSeedAndLogout)).toEqual([]);
 
-  const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
-  const copilot = bundledRegistry.adapters.find(adapter => adapter.id === 'copilot');
-  expect(omi?.install).toBe(DECLARATIVE_APP_INSTALL);
-  expect(omi?.declarativeApp?.auth.type === 'device-code' ? omi.declarativeApp.auth.logoutArgs : undefined).toEqual(['logout']);
-  expect(omi?.declarativeApp?.auth.type === 'device-code' ? omi.declarativeApp.auth.codeQueryParam : undefined).toBe('code');
-  expect(copilot?.install).toBe(DECLARATIVE_APP_INSTALL);
-  expect(copilot?.declarativeApp?.execution).toBe('inference');
-  expect(copilot?.declarativeApp?.seedFiles?.['.copilot/settings.json']).toContain('storeTokenPlaintext');
-
   const v1 = validateRegistry(JSON.parse(await readFile(new URL('../site/registry.json', import.meta.url), 'utf8')));
   const v2 = validateRegistry(JSON.parse(await readFile(new URL('../site/v2/registry.json', import.meta.url), 'utf8')));
   const v3 = validateRegistry(JSON.parse(await readFile(new URL('../site/v3/registry.json', import.meta.url), 'utf8')));
@@ -671,11 +652,9 @@ it('accepts seedFiles, logoutArgs, and codeQueryParam in v4 while keeping v1/v2/
   expect(v1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
   expect(v2.adapters.some(adapter => adapter.id === 'copilot' || adapter.id === 'cloudflare')).toBe(false);
   expect(v2.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id)).toEqual(['kilo']);
-  expect(v2.adapters.map(adapter => adapter.id)).toContain('omi');
-
-  expect(v3.adapters.some(adapter => adapter.id === 'copilot')).toBe(false);
-  expect(v3.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['omi', 'cloudflare']));
-  expect(v4.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['omi', 'copilot', 'cloudflare']));
+  for (const feed of [v2, v3, v4]) {
+    expect(feed.adapters.some(adapter => ['omi', 'copilot', 'cloudflare'].includes(adapter.id))).toBe(false);
+  }
 
   // Exact schema guard matching released 0.10.25 (v2) and 0.10.26-0.10.27 (v3) validators:
   // neither may contain seedFiles, auth.logoutArgs, or auth.codeQueryParam.
@@ -732,7 +711,7 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
 
 it('publishes the versioned feed after Copilot is explicitly retired', async () => {
   const registry = structuredClone(bundledRegistry);
-  registry.adapters.find(a => a.id === 'copilot')!.status = 'inactive';
+  expect(registry.retired).toContain('copilot');
   const retired = publishedRegistry(registry);
   const path = await directory();
   await writeFile(join(path, 'in.json'), JSON.stringify(retired));

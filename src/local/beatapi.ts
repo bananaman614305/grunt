@@ -293,7 +293,7 @@ export class BeatAPI implements Source {
       const candidates: string[] = grant.version === 2 ? [...grant.models] : [BEATAPI_MODEL];
       if (this.nextModel === 1 && candidates.length === 2) candidates.reverse();
       const resolveModel = async (rejected?: string) => preferredLiveModel(this.id, candidates,
-        (await this.liveModels(grant, signal)).filter(id => id !== rejected && admittedModels(this.id, this.options.registry?.()).includes(id)), this.options.registry?.());
+        (await this.liveModels(grant, signal)).filter(id => id !== rejected), this.options.registry?.());
       let model = await resolveModel();
       if (!model) throw new SourceError('refused', 'BeatAPI currently offers no vetted free model');
       const dispatch = async (selected: string) => {

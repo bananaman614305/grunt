@@ -10,7 +10,7 @@ import { createLocalApp, decode } from './api.js';
 import { configurePi, onPath } from './harnesses.js';
 import { SESSION_IDLE_TTL_MS, StickyRouter } from './routing.js';
 import { DEGRADED_MIN_SAMPLES, DEGRADED_TRIAL_COOLDOWN_MS, SourceStatus, ZERO_TOOL_ANOMALY_THRESHOLD } from './source-status.js';
-import { RequestError, SourceError, Sources } from './source.js';
+import { SourceError, Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 import { serve } from '@hono/node-server';
 
@@ -62,7 +62,7 @@ it('demotes a degraded route behind healthy peers, unpins a degraded session, an
   });
   routers.push(router);
 
-  // Turn 1 binds the session to healthy beatapi (great > possible).
+  // Turn 1 binds the session to healthy beatapi.
   expect((await router.complete(ask('turn 1', { sessionId: 'degrade-sess' }), AbortSignal.timeout(2000))).text).toBe('beatapi');
   expect(observation.routeHealth('beatapi', 'interactive-tools').state).toBe('healthy');
 
@@ -86,7 +86,7 @@ it('demotes a degraded route behind healthy peers, unpins a degraded session, an
   expect(observation.routeHealth('beatapi', 'interactive-tools')).toMatchObject({ state: 'degraded', trialDue: true });
   expect((await router.complete(ask('half-open trial'), AbortSignal.timeout(2000))).text).toBe('beatapi-healed');
   expect(observation.routeHealth('beatapi', 'interactive-tools').state).toBe('healthy');
-  // Subsequent turns stay on recovered great route beatapi.
+  // Subsequent turns stay on recovered beatapi route.
   expect((await router.complete(ask('post-recovery'), AbortSignal.timeout(2000))).text).toBe('beatapi-healed');
 });
 

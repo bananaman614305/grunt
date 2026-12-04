@@ -183,10 +183,10 @@ it('marks a ready source not routable while a fresh negative check bars it', asy
 });
 
 it('lets a higher-ranked cold-fallback probe settle before committing to a faster lower-weight route', async () => {
-  const cloudflare = make('cloudflare', delayed(10));
+  const cloudflare = make('runcrate', delayed(10));
   const kilo = make('kilo', delayed(60));
   const picked: string[] = [];
-  const cfAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'cloudflare')!, fit: 'possible' as const, weight: 0.1 };
+  const cfAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'runcrate')!, fit: 'possible' as const, weight: 0.1 };
   const kiloAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'kilo')!, fit: 'great' as const, weight: 0.9 };
   const router = new StickyRouter([cloudflare, kilo], {
     registry: () => ({ ...bundledRegistry, adapters: [cfAdapter, kiloAdapter] }),
@@ -202,8 +202,8 @@ it('lets a higher-ranked cold-fallback probe settle before committing to a faste
 it('waits for a slower higher-ranked probe to join the fallback draw after the first attempt expires cached availability', async () => {
   let clock = 5_000_000;
   let warmChecks = true;
-  const exaone = make('exaone', vi.fn(async () => true));
-  const cloudflare = make('cloudflare', vi.fn(async () => {
+  const exaone = make('zro', vi.fn(async () => true));
+  const cloudflare = make('runcrate', vi.fn(async () => {
     if (!warmChecks) await new Promise(resolve => setTimeout(resolve, 10));
     return true;
   }));
@@ -211,8 +211,8 @@ it('waits for a slower higher-ranked probe to join the fallback draw after the f
     if (!warmChecks) await new Promise(resolve => setTimeout(resolve, 60));
     return true;
   }));
-  const exaoneAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'exaone')!, tier: 'stable' as const, fit: 'great' as const, weight: 10 };
-  const cfAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'cloudflare')!, tier: 'stable' as const, fit: 'possible' as const, weight: 0.1 };
+  const exaoneAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'zro')!, tier: 'stable' as const, fit: 'great' as const, weight: 10 };
+  const cfAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'runcrate')!, tier: 'stable' as const, fit: 'possible' as const, weight: 0.1 };
   const kiloAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'kilo')!, tier: 'stable' as const, fit: 'great' as const, weight: 0.9 };
   const picked: string[] = [];
   let failExaone = false;
@@ -225,7 +225,7 @@ it('waits for a slower higher-ranked probe to join the fallback draw after the f
     failedAttemptBudgetMs: Infinity,
     attempt: async source => {
       picked.push(source.id);
-      if (source.id === 'exaone' && failExaone) {
+      if (source.id === 'zro' && failExaone) {
         // Simulate a long first attempt that outlives the 30s fallback availability cache.
         clock += 65_000;
         throw replayTimeout('exaone stalled before output', true);
@@ -236,7 +236,7 @@ it('waits for a slower higher-ranked probe to join the fallback draw after the f
   routers.push(router);
 
   // Warm the availability cache for all three routes on an initial turn.
-  await expect(router.complete(ask('warm cache'), AbortSignal.timeout(5000))).resolves.toEqual({ text: 'exaone' });
+  await expect(router.complete(ask('warm cache'), AbortSignal.timeout(5000))).resolves.toEqual({ text: 'zro' });
   await vi.waitFor(() => {
     expect(cloudflare.available).toHaveBeenCalledTimes(1);
     expect(kilo.available).toHaveBeenCalledTimes(1);
@@ -247,7 +247,7 @@ it('waits for a slower higher-ranked probe to join the fallback draw after the f
   warmChecks = false;
   failExaone = true;
   await expect(router.complete(ask('fallback after expiry'), AbortSignal.timeout(5000))).resolves.toEqual({ text: 'kilo' });
-  expect(picked).toEqual(['exaone', 'kilo']);
+  expect(picked).toEqual(['zro', 'kilo']);
   expect(cloudflare.available).toHaveBeenCalledTimes(2);
   expect(kilo.available).toHaveBeenCalledTimes(2);
 });

@@ -1,3 +1,4 @@
+import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { estimatedInputTokens } from './source-contract.js';
 import { FleetSignals } from './signals.js';
 import { idleEvents } from './fixtures/opencode-events.js';
@@ -668,8 +669,8 @@ it('returns a vision-specific refusal without cooling down Kilo for text request
   } finally { await pool.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-it('recognizes bundled declarative:app adapters as registered and listed routes', () => {
-  const router = new StickyRouter([source('omi')], { registry: () => bundledRegistry });
+it('recognizes registered declarative:app adapters as registered and listed routes', () => {
+  const router = new StickyRouter([source('omi')], { registry: () => ({ ...bundledRegistry, adapters: [historicalAdapter('omi')], retired: [] }) });
   expect(router.registered('omi')).toBe(true);
   expect(router.listed('omi')).toBe(true);
   expect(router.supportsInput('omi', false)).toBe(true);
@@ -836,11 +837,11 @@ it.each(['request_size', 'empty truncation'] as const)('learns a route input cei
 it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt pre-flight while routing large prompts known to fit', async () => {
   // A route with a published context window and a reserved output budget.
   const catalogLimited: Source = { ...source('runcrate'), supportsFunctionTools: true, maxInputTokens: 28672 };
-  const full: Source = { ...source('gemini'), supportsFunctionTools: true };
+  const full: Source = { ...source('beatapi'), supportsFunctionTools: true };
   const skippedEvents: { source: string; reason: string }[] = [];
   const poolRegistry = {
     ...bundledRegistry,
-    adapters: ['runcrate', 'gemini'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
+    adapters: ['runcrate', 'beatapi'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
   };
   const router = new StickyRouter([catalogLimited, full], {
     registry: () => poolRegistry,
@@ -849,7 +850,7 @@ it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt p
   });
   try {
     const oversized: ModelRequest = { ...request, messages: [{ role: 'user', content: 'const route = routes.find(route => route.active);\n'.repeat(2200) }], tools: piTools };
-    await expect(router.complete(oversized, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'gemini done' });
+    await expect(router.complete(oversized, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'beatapi done' });
     expect(full.complete).toHaveBeenCalledOnce();
     expect(catalogLimited.complete).not.toHaveBeenCalled();
     expect(skippedEvents).toContainEqual({ source: catalogLimited.id, reason: 'request_too_large' });
@@ -874,65 +875,6 @@ it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt p
     expect(byteCapped.complete).not.toHaveBeenCalled();
   } finally {
     await onlyByteCapped.close();
-  }
-});
-
-it('prefers fit-great native DeepSeek V4.1 Flash routes over fit-unset peers and falls back when great routes are unavailable', async () => {
-  let now = 10_000;
-  let draw = 0;
-  const toolSource = (id: string): Source => ({ ...source(id), supportsFunctionTools: true });
-  const kilo = toolSource('kilo');
-  const numes = toolSource('numes');
-  const zro = toolSource('zro');
-  const livekit = toolSource('livekit');
-  const skipped: Array<{ source: string; reason: string }> = [];
-  const router = new StickyRouter([kilo, numes, zro, livekit], {
-    registry: () => bundledRegistry,
-    random: () => draw,
-    now: () => now,
-    observe: (id, reason, isSkipped) => { if (isSkipped) skipped.push({ source: id, reason }); }
-  });
-  try {
-    // Even with kilo and numes listed first and draw at 0 or 0.99, great routes win and unset peers are skipped with quality_tier_preferred.
-    for (const value of [0, 0.99]) {
-      draw = value;
-      const result = await router.complete(
-        { ...request, messages: [{ role: 'user', content: `coding task ${value}` }], tools: piTools },
-        AbortSignal.timeout(1000)
-      );
-      expect(['zro done', 'livekit done']).toContain(result.text);
-    }
-    expect(kilo.complete).not.toHaveBeenCalled();
-    expect(numes.complete).not.toHaveBeenCalled();
-    expect(skipped).toContainEqual({ source: 'kilo', reason: 'quality_tier_preferred' });
-    expect(skipped).toContainEqual({ source: 'numes', reason: 'quality_tier_preferred' });
-
-    // Quota exhaustion on zro fails over to the remaining fit:great route (livekit) before touching possible/unset peers.
-    draw = 0;
-    vi.mocked(zro.complete).mockRejectedValueOnce(new SourceError('quota', 'zro daily limit', 3600));
-    await expect(router.complete(
-      { ...request, messages: [{ role: 'user', content: 'zro exhausted' }], tools: piTools },
-      AbortSignal.timeout(1000)
-    )).resolves.toEqual({ text: 'livekit done' });
-    expect(kilo.complete).not.toHaveBeenCalled();
-    expect(numes.complete).not.toHaveBeenCalled();
-
-    // Once all fit:great routes are unavailable/in cooldown, routing falls back cleanly to possible/unset peers.
-    vi.mocked(livekit.complete).mockRejectedValueOnce(new SourceError('upstream', 'livekit down'));
-    await expect(router.complete(
-      { ...request, messages: [{ role: 'user', content: 'all great down' }], tools: piTools },
-      AbortSignal.timeout(1000)
-    )).resolves.toEqual({ text: 'kilo done' });
-    expect(kilo.complete).toHaveBeenCalledOnce();
-
-    // When a fit:great route's cooldown expires, a fresh conversation returns to the great tier.
-    now += 15 * 60 * 1000 + 1;
-    await expect(router.complete(
-      { ...request, messages: [{ role: 'user', content: 'great recovered' }], tools: piTools },
-      AbortSignal.timeout(1000)
-    )).resolves.toEqual({ text: 'livekit done' });
-  } finally {
-    await router.close();
   }
 });
 
@@ -1006,95 +948,8 @@ it('fails over when a tool-capable route emits a tool-forbidding refusal and rec
   }
 });
 
-it('forbids fit: poor and unqualified bridged routes on automatic tool calls while preserving explicit selection', async () => {
-  const primary: Source = { ...source('zro'), supportsFunctionTools: true };
-  const poorCapped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxInputTokens: 10 };
-  const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
-  const unroutedBridged: Source = { ...source('legacy-bridge'), supportsFunctionTools: true, jsonToolBridge: true };
-  vi.mocked(primary.complete).mockRejectedValue(new SourceError('quota', 'zro daily limit', 3600));
-  const sources = new Sources([primary, poorCapped, bridged, unroutedBridged], {
-    registry: () => ({
-      ...bundledRegistry,
-      adapters: ['zro', 'orcarouter', 'copilot'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
-    }),
-    unrouted: new Set(['legacy-bridge']),
-    random: () => 0
-  });
-  try {
-    // Automatic tool request with oversized prompt for orcarouter still returns PoolExhaustedError (not RequestError)
-    // and never touches orcarouter (fit: poor), copilot (fit: poor + bridged), or unrouted legacy-bridge (bridged).
-    const toolErr = await sources.complete(
-      { ...request, messages: [{ role: 'user', content: 'alpha '.repeat(200) }], tools: piTools },
-      AbortSignal.timeout(1000)
-    ).catch(e => e);
-    expect(toolErr).toBeInstanceOf(PoolExhaustedError);
-    expect(toolErr).not.toBeInstanceOf(RequestError);
-    expect(poorCapped.complete).not.toHaveBeenCalled();
-    expect(bridged.complete).not.toHaveBeenCalled();
-    expect(unroutedBridged.complete).not.toHaveBeenCalled();
-
-    // Only the unlisted text fallback can answer while primary is cooling.
-    const textReply = await sources.complete(
-      { ...request, sessionId: 'text-then-tool', messages: [{ role: 'user', content: 'hello' }], tools: [] },
-      AbortSignal.timeout(1000)
-    );
-    expect(textReply.text).toBe('legacy-bridge done');
-
-    // Explicit model selection still reaches fit: poor and bridged routes with tools.
-    await expect(sources.complete(
-      { ...request, model: 'copilot', messages: [{ role: 'user', content: 'probe copilot' }], tools: piTools },
-      AbortSignal.timeout(1000)
-    )).resolves.toEqual({ text: 'copilot done' });
-    await expect(sources.complete(
-      { ...request, model: 'orcarouter', messages: [{ role: 'user', content: 'probe orcarouter' }], tools: piTools },
-      AbortSignal.timeout(1000)
-    )).resolves.toEqual({ text: 'orcarouter done' });
-
-    // Once primary is available again, attaching tools to the session previously pinned on a text-only poor/bridged route switches away cleanly.
-    vi.mocked(primary.complete).mockResolvedValueOnce({ text: 'zro resumed' });
-    // Create a fresh router with primary healthy to verify text-to-tool transition directly.
-  } finally {
-    await sources.close();
-  }
-
-  const healthyPrimary: Source = { ...source('zro'), supportsFunctionTools: true };
-  const poorRoute: Source = { ...source('gemini'), supportsFunctionTools: true };
-  vi.mocked(healthyPrimary.available).mockResolvedValueOnce(false).mockResolvedValue(true);
-  let clock = 10_000;
-  const switchSources = new Sources([healthyPrimary, poorRoute], {
-    registry: () => ({
-      ...bundledRegistry,
-      adapters: ['zro', 'gemini'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
-    }),
-    random: () => 0,
-    now: () => clock
-  });
-  try {
-    // Turn 1 (text-only while primary unavailable) exhausts the available pool.
-    await expect(switchSources.complete(
-      { ...request, sessionId: 'upgrade-on-tools', messages: [{ role: 'user', content: 'hi' }], tools: [] },
-      AbortSignal.timeout(1000)
-    )).rejects.toBeInstanceOf(PoolExhaustedError);
-    // Turn 2 attaches tools while primary is still unavailable -> returns PoolExhaustedError.
-    await expect(switchSources.complete(
-      { ...request, sessionId: 'upgrade-on-tools', messages: [{ role: 'user', content: 'edit file' }], tools: piTools },
-      AbortSignal.timeout(1000)
-    )).rejects.toBeInstanceOf(PoolExhaustedError);
-    expect(poorRoute.complete).not.toHaveBeenCalled();
-    // The primary can serve the same session after its availability check expires.
-    clock += 31_000;
-    await expect(switchSources.complete(
-      { ...request, sessionId: 'upgrade-on-tools', messages: [{ role: 'user', content: 'edit file now' }], tools: piTools },
-      AbortSignal.timeout(1000)
-    )).resolves.toEqual({ text: 'zro done' });
-    expect(poorRoute.complete).not.toHaveBeenCalled();
-  } finally {
-    await switchSources.close();
-  }
-});
-
 it.each([undefined, false])('reports when a bridged CLI requires qualification (toolQualified=%s)', async toolQualified => {
-  const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
+  const bridged: Source = { ...source('opencode'), inferenceOnly: true, supportsFunctionTools: true, jsonToolBridge: true };
   const adapter = { ...bundledRegistry.adapters.find(a => a.id === bridged.id)!, fit: 'possible' as const, toolQualified };
   const observe = vi.fn();
   const router = new StickyRouter([bridged], { registry: () => ({ ...bundledRegistry, adapters: [adapter] }), observe });
@@ -1103,11 +958,11 @@ it.each([undefined, false])('reports when a bridged CLI requires qualification (
   expect(bridged.complete).not.toHaveBeenCalled();
 });
 
-it.each(['great', 'possible'] as const)('draws a qualified CLI by fit and respects tool-only quarantine (%s)', async cliFit => {
+it('draws a qualified CLI and respects tool-only quarantine', async () => {
   const native: Source = { ...source('kilo'), supportsFunctionTools: true };
-  const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
+  const bridged: Source = { ...source('opencode'), inferenceOnly: true, supportsFunctionTools: true, jsonToolBridge: true };
   const adapters = [
-    { ...bundledRegistry.adapters.find(a => a.id === bridged.id)!, fit: cliFit, toolQualified: true },
+    { ...bundledRegistry.adapters.find(a => a.id === bridged.id)!, toolQualified: true },
     { ...bundledRegistry.adapters.find(a => a.id === native.id)!, fit: 'possible' as const }
   ];
   const pool = new Sources([bridged, native], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, now: () => 10_000 });
@@ -1115,26 +970,19 @@ it.each(['great', 'possible'] as const)('draws a qualified CLI by fit and respec
   const complete = (sessionId: string) => pool.complete({ ...tools, sessionId }, AbortSignal.timeout(1000));
   try {
     await Promise.all([pool.available(native), pool.available(bridged)]);
-    if (cliFit === 'possible') {
       await expect(complete('native-open')).resolves.toEqual({ text: 'kilo done' });
       vi.mocked(native.complete).mockRejectedValueOnce(new SourceError('quota', 'daily limit', 3600));
-    }
-    await expect(complete('cli-draw')).resolves.toEqual({ text: 'copilot done' });
+    await expect(complete('cli-draw')).resolves.toEqual({ text: 'opencode done' });
 
     vi.mocked(bridged.complete).mockRejectedValueOnce(new SourceError('upstream', 'bad tool call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
-    if (cliFit === 'great') {
-      await expect(complete('cli-draw')).resolves.toEqual({ text: 'kilo done' });
-      await expect(complete('fresh-tool')).resolves.toEqual({ text: 'kilo done' });
-    } else {
-      await expect(complete('cli-draw')).rejects.toBeInstanceOf(PoolExhaustedError);
-    }
+    await expect(complete('cli-draw')).rejects.toBeInstanceOf(PoolExhaustedError);
     expect(bridged.complete).toHaveBeenCalledTimes(2);
-    await expect(pool.complete({ ...request, sessionId: 'fresh-text' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'copilot done' });
+    await expect(pool.complete({ ...request, sessionId: 'fresh-text' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode done' });
   } finally { await pool.close(); }
 });
 
 it('prefers a ready native route in the fixed chain only for automatic tool requests', async () => {
-  const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
+  const bridged: Source = { ...source('opencode'), inferenceOnly: true, supportsFunctionTools: true, jsonToolBridge: true };
   const native: Source = { ...source('kilo'), supportsFunctionTools: true };
   const adapters = [native, bridged].map(provider => ({
     ...bundledRegistry.adapters.find(a => a.id === provider.id)!, fit: 'possible' as const, toolQualified: provider === bridged
@@ -1154,28 +1002,23 @@ it('prefers a ready native route in the fixed chain only for automatic tool requ
     await Promise.all([pool.available(native), pool.available(bridged)]);
     await expect(post('grunt')).resolves.toBe('kilo');
     expect(bridged.complete).not.toHaveBeenCalled();
-    await expect(post('grunt', [])).resolves.toBe('copilot');
-    await expect(post('copilot')).resolves.toBe('copilot');
+    await expect(post('grunt', [])).resolves.toBe('opencode');
+    await expect(post('opencode')).resolves.toBe('opencode');
 
     vi.mocked(native.complete).mockRejectedValueOnce(new SourceError('quota', 'daily limit', 3600));
-    await expect(post('grunt')).resolves.toBe('copilot');
-    await expect(post('grunt')).resolves.toBe('copilot');
+    await expect(post('grunt')).resolves.toBe('opencode');
+    await expect(post('grunt')).resolves.toBe('opencode');
     expect(native.complete).toHaveBeenCalledTimes(2);
   } finally { await pool.close(); }
 });
 
-it.each([
-  { case: 'the bridge refuses context before a greater fit', bridgeFit: 'possible', middleFit: 'great', bridgeAccepts: false, expected: 'zro' },
-  { case: 'an eligible greater fit precedes the native peer', bridgeFit: 'possible', middleFit: 'great', bridgeAccepts: true, expected: 'copilot' },
-  { case: 'the bridge refuses context before a lower fit', bridgeFit: 'great', middleFit: 'possible', bridgeAccepts: false, expected: 'zro' }
-] as const)('preserves the fixed-chain tool order when $case', async ({ bridgeFit, middleFit, bridgeAccepts, expected }) => {
-  const bridge: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true, acceptsRequest: () => bridgeAccepts };
+it.each([true, false])('preserves fixed-chain native tool preference (bridge accepts %s)', async bridgeAccepts => {
+  const bridge: Source = { ...source('opencode'), supportsFunctionTools: true, jsonToolBridge: true, acceptsRequest: () => bridgeAccepts };
   const middle: Source = { ...source('zro'), supportsFunctionTools: true };
   const nativePeer: Source = { ...source('kilo'), supportsFunctionTools: true };
   const providers = [bridge, middle, nativePeer];
   const adapters = providers.map(provider => ({
     ...bundledRegistry.adapters.find(adapter => adapter.id === provider.id)!,
-    fit: provider === middle ? middleFit : bridgeFit,
     toolQualified: provider === bridge
   }));
   const pool = new Sources(providers);
@@ -1187,15 +1030,15 @@ it.each([
       body: JSON.stringify({ ...request, tools: piTools })
     });
     expect(response.status).toBe(200);
-    expect(response.headers.get('x-grunt-source')).toBe(expected);
+    expect(response.headers.get('x-grunt-source')).toBe('zro');
     expect(nativePeer.complete).not.toHaveBeenCalled();
-    expect(bridge.complete).toHaveBeenCalledTimes(bridgeAccepts ? 1 : 0);
+    expect(bridge.complete).not.toHaveBeenCalled();
   } finally { await pool.close(); }
 });
 
 it.each([true, false])('prefers a native peer for the first stalled-request hedge only with tools (%s)', async withTools => {
   const primary: Source = { ...source('runcrate'), supportsFunctionTools: true };
-  const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
+  const bridged: Source = { ...source('opencode'), inferenceOnly: true, supportsFunctionTools: true, jsonToolBridge: true };
   const native: Source = { ...source('kilo'), supportsFunctionTools: true, inferenceOnly: true };
   const providers = [primary, bridged, native];
   const adapters = providers.map(provider => ({
