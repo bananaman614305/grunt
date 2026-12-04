@@ -216,19 +216,6 @@ async function revokeDataSharingConsent(directory: string, providers: readonly s
   await writeReceipt(directory, saved);
 }
 
-// The daemon renews saved approvals the way setup does, without prompting: an
-// approval recorded for an earlier version of a provider's policy is recorded
-// again for the current one. The setup opt-out still keeps explicit and
-// material policies off. This renewal only covers existing approvals;
-// acquisition uses approveDataSharing for new providers.
-export async function refreshDataSharingConsent(directory: string, env?: NodeJS.ProcessEnv, extraPolicies?: readonly DataSharingPolicy[]): Promise<string[]> {
-  const saved = await receipt(directory), optOut = gruntEnv('SETUP_NO_DATA_SHARING', env) === '1';
-  const stale = allDataSharingPolicies(extraPolicies).filter(policy => Object.hasOwn(saved.approved, policy.provider)
-    && saved.approved[policy.provider]!.policy !== fingerprint(policy) && !policy.manual && !(optOut && policy.approval !== undefined)).map(policy => policy.provider);
-  await recordDataSharingConsent(directory, stale, extraPolicies);
-  return stale;
-}
-
 export const requiresManualDataSharing = (provider: string) => DATA_SHARING_POLICIES.some(policy => policy.provider === provider && policy.manual === true);
 export const DATA_SHARING_OPT_OUT = 'GRUNT_SETUP_NO_DATA_SHARING=1';
 export const DATA_SHARING_MANUAL_APPROVAL = 'GRUNT_APPROVE_DATA_SHARING';

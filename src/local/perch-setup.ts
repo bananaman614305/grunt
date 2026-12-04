@@ -187,7 +187,8 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
     if (signal.aborted) throw setupFailure();
     if (options.background) await Perch.verifyPerchInstallation(options.directory, signal);
     else {
-      options.squire.approveDataSharing?.(acceptedDataSharing(DATA_SHARING_POLICIES.map(policy => policy.provider)));
+      // Keep the registry-aware list from setup so a parallel registry-only signup keeps its acceptance.
+      options.squire.approveDataSharing?.([...new Set([...(options.dataSharingApproved ?? []), ...acceptedDataSharing(DATA_SHARING_POLICIES.map(policy => policy.provider))])]);
       await (options.install ?? installPerch)(options.directory, { signal, ...(options.fetcher ? { fetcher: options.fetcher } : {}), ...(options.processes ? { command: options.processes.command } : {}) });
     }
     stage = 'startup isolation check';

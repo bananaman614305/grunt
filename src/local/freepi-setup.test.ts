@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setupFreePi } from './freepi-setup.js';
 import { readFreePiToken } from './freepi.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'freepi-setup-')); });
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
@@ -21,6 +22,11 @@ function fixture() {
   });
   return { directory, squire: { signup }, notify, fetcher, background: false };
 }
+it('sends nothing to Free-Pi under the setup opt-out', async () => {
+  const f = fixture();
+  await withDataSharingOptOut(async () => { await expect(setupFreePi(f)).rejects.toThrow('data sharing is off'); });
+  expect(f.fetcher).not.toHaveBeenCalled(); expect(f.squire.signup).not.toHaveBeenCalled();
+});
 it('does not begin new device authentication in background', async () => {
   const f = fixture(); await expect(setupFreePi({ ...f, background: true })).rejects.toThrow('foreground'); expect(f.fetcher).not.toHaveBeenCalled();
 });

@@ -45,7 +45,7 @@ function squire(existing = false) {
 it('captures new private access after consent, verifies server guards, and reuses it without another signup', async () => {
   await recordDataSharingConsent(directory, ['pollinations', 'kilo']);
   const browser = squire(), fetcher = metadata(), notify = vi.fn();
-  await setupPollinations({ directory, squire: browser, fetcher, notify });
+  await setupPollinations({ directory, squire: browser, fetcher, notify, dataSharingApproved: ['registry-only-source'] });
   expect(browser.signup).toHaveBeenCalledOnce();
   const [provider, url, goal, facts] = browser.signup.mock.calls[0] as unknown as [string, string, string, Record<string, string>];
   // A fresh key name per attempt: an earlier key's value can never be shown again.
@@ -56,7 +56,7 @@ it('captures new private access after consent, verifies server guards, and reuse
   expect(goal).toContain('budget must be exactly 0'); expect(goal).toContain('Quest Pollen Only must be enabled');
   expect(goal).toContain('account permissions must be usage only'); expect(goal).toContain('operate_extract');
   expect(goal).toContain('never return or display the key');
-  expect(browser.approveDataSharing).toHaveBeenCalledWith(expect.arrayContaining(['kilo', 'pollinations']));
+  expect(browser.approveDataSharing).toHaveBeenCalledWith(expect.arrayContaining(['kilo', 'pollinations', 'registry-only-source']));
   expect(browser.credentials.list).toHaveBeenCalledTimes(2);
   expect(browser.credentials.grant).toHaveBeenCalledWith(credential.reference);
   expect((await stat(pollinationsGrantPath(directory))).mode & 0o777).toBe(0o600);

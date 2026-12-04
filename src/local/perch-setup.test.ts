@@ -48,7 +48,7 @@ async function fixture() {
 it('verifies active Starter before official native pairing and checks the exact native email afterward', async () => {
   const f = await fixture(), notify = vi.fn();
   await recordDataSharingConsent(directory, ['perch', 'kilo']);
-  await setupPerch({ ...f.options, dataSharingApproved: [], notify });
+  await setupPerch({ ...f.options, dataSharingApproved: ['registry-only-source'], notify });
   expect(f.squire.signup.mock.calls.map(([provider]) => provider)).toEqual(['perch', 'perch', 'perch']);
   // The native app host is a download landing page in ordinary browsers.
   expect(f.squire.signup.mock.calls.map(([, url]) => url)).toEqual([
@@ -71,7 +71,7 @@ it('verifies active Starter before official native pairing and checks the exact 
   expect(await Perch.readPerchFreePlanReceipt(directory)).toMatchObject({ ...plan(), checkedAt: expect.any(String) });
   expect((await stat(f.paths.receipt)).mode & 0o777).toBe(0o600);
   expect((await stat(f.paths.authFile)).mode & 0o777).toBe(0o600);
-  expect(f.squire.approveDataSharing).toHaveBeenCalledWith(expect.arrayContaining(['kilo', 'perch']));
+  expect(f.squire.approveDataSharing).toHaveBeenCalledWith(expect.arrayContaining(['kilo', 'perch', 'registry-only-source']));
   expect(f.configureMemory).toHaveBeenCalledOnce(); expect(f.verifyMemory).toHaveBeenCalledOnce();
   expect(f.configureMemory.mock.invocationCallOrder[0]).toBeGreaterThan(f.squire.signup.mock.invocationCallOrder[2]!);
   expect(f.verifyMemory.mock.invocationCallOrder[0]).toBeGreaterThan(f.configureMemory.mock.invocationCallOrder[0]!);
