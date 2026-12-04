@@ -1,4 +1,5 @@
 import { DeclarativeApi } from './declarative-api.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { EMULATED_TOOLS_SHARE, StickyRouter } from './routing.js';
@@ -22,7 +23,7 @@ function gate() { let open!: () => void; const promise = new Promise<void>(resol
 // Bridged sources come first in the source list, so a fixed draw of 0 tests the native preference.
 function pool(items: Source[], attempt: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>, extra: Partial<ConstructorParameters<typeof StickyRouter>[1]> = {}, weights: Record<string, number> = {}) {
   const router = new StickyRouter(items, {
-    registry: () => ({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: weights[item.id] ?? 1, fit: 'possible' as const })) }),
+    registry: () => admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: weights[item.id] ?? 1, fit: 'possible' as const })) }),
     random: () => 0, attempt, ...extra
   });
   routers.push(router);

@@ -137,7 +137,7 @@ it('reports a Kilo HTTP 401 without a saved token as a sign-in problem, not a re
   await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'logged_out', diagnostics: { httpStatus: 401 } });
 });
 it.each([
-  { isFree: false }, { id: 'kilo-auto/free' }, { context_length: 199999 }, { pricing: { prompt: '0', completion: '0.01' } },
+  { isFree: false }, { id: 'kilo-auto/free' }, { context_length: 127999 }, { pricing: { prompt: '0', completion: '0.01' } },
   { pricing: { prompt: '', completion: '0' } }, { pricing: { prompt: '0', completion: '0', request: '0.01' } }, { supported_parameters: ['max_tokens'] }
 ])('fails closed before inference when the free catalog changes (%j)', async patch => {
   const f = fixture({ catalog: { ...model(), ...patch } }); expect(await f.source.available()).toBe(false);
@@ -861,4 +861,16 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
   } finally {
     await textPool.close();
   }
+});
+it('admits a model on the first catalog read that reaches the 128K floor', async () => {
+  const rows = [{ ...model(), context_length: 127999 }];
+  const f = fixture({ catalogRows: rows });
+  const start = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+  try {
+    expect(await f.source.available()).toBe(false);
+    rows[0]!.context_length = 128000;
+    clock.mockReturnValue(start + KILO_CATALOG_CACHE_MS + 1);
+    expect(await f.source.available()).toBe(true);
+  } finally { clock.mockRestore(); }
 });

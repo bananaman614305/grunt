@@ -1,4 +1,5 @@
 import { registryWithPool } from './fixtures/model-registry.js';
+import { admittedModels } from '../registry.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { OpenCode, DEFAULT_OPENCODE_MODELS } from './opencode.js';
@@ -161,4 +162,20 @@ it('refuses when only unvetted free models are live', async () => {
 
 it('leaves model selection empty when every live ID is outside the preference list', () => {
   expect(preferredLiveModel('opencode', DEFAULT_OPENCODE_MODELS, ['flint-40b-free'])).toBeUndefined();
+});
+
+it('uses the context the OpenCode catalog publishes on both sides of the 128K floor', async () => {
+  const fake = backend();
+  const limits: Record<string, number> = { 'small-free': 127999, 'large-free': 128000 };
+  const catalogFetcher = vi.fn(async () => Response.json({ opencode: { id: 'opencode', models: Object.fromEntries(Object.entries(limits)
+    .map(([id, context]) => [id, { id, cost: { input: 0, output: 0 }, limit: { context, output: 32768 } }])) } }));
+  const registry = registryWithPool('opencode', ['small-free', 'large-free']);
+  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher, registry: () => registry });
+  try {
+    expect(await driver.available()).toBe(true);
+    await driver.complete(request('one'), signal());
+    expect(fake.calls.map(call => call.model)).toEqual(['large-free']);
+    // The served value decides the grade: the smaller model is rejected, the larger stays routable.
+    expect(admittedModels('opencode', registry)).toEqual(['large-free']);
+  } finally { await driver.close(); }
 });

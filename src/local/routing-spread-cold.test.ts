@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 import { StickyRouter } from './routing.js';
 import { SourceAvailability } from './source-availability.js';
@@ -24,7 +25,7 @@ function make(id: string, available: Source['available'] | undefined = undefined
 function gate() { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; }
 function pool(items: Source[], attempt: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>) {
   const router = new StickyRouter(items, {
-    registry: () => ({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1, fit: 'possible' as const })) }),
+    registry: () => admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1, fit: 'possible' as const })) }),
     random: () => 0, attempt
   });
   routers.push(router);
@@ -155,7 +156,7 @@ it('probes the most promising sources first: recently positive, then never check
 it('reports the age of the last check and whether routing would consider the source now, without changing state', async () => {
   let clock = 5_000_000;
   const items = [make('kilo'), make('livekit')];
-  const sources = new Sources(items, { registry: () => ({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0, now: () => clock });
+  const sources = new Sources(items, { registry: () => admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0, now: () => clock });
   try {
     const row = (id: string) => sources.status().sources.find(candidate => candidate.id === id)!;
     expect(row('kilo')).not.toHaveProperty('checkedAgoSeconds');
@@ -190,7 +191,7 @@ it('lets a higher-ranked cold-fallback probe settle before committing to a faste
   const cfAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'runcrate')!, fit: 'possible' as const, weight: 0.1 };
   const kiloAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'kilo')!, fit: 'great' as const, weight: 0.9 };
   const router = new StickyRouter([cloudflare, kilo], {
-    registry: () => ({ ...bundledRegistry, adapters: [cfAdapter, kiloAdapter] }),
+    registry: () => admitListed({ ...bundledRegistry, adapters: [cfAdapter, kiloAdapter] }),
     // Draw from the front of the weighted list so kilo wins whenever it joins the draw.
     random: () => 0.5,
     attempt: async source => { picked.push(source.id); return { text: source.id }; }
@@ -218,7 +219,7 @@ it('waits for a slower higher-ranked probe to join the fallback draw after the f
   const picked: string[] = [];
   let failExaone = false;
   const router = new StickyRouter([exaone, cloudflare, kilo], {
-    registry: () => ({ ...bundledRegistry, adapters: [exaoneAdapter, cfAdapter, kiloAdapter] }),
+    registry: () => admitListed({ ...bundledRegistry, adapters: [exaoneAdapter, cfAdapter, kiloAdapter] }),
     now: () => clock,
     // Draw from the weighted list so exaone wins initially, and kilo wins fallback whenever it joins the draw.
     random: () => 0.5,

@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { dispatchLane } from '../model-gate.js';
 import { randomUUID } from 'node:crypto';
 import { quotaRetryAfter } from './quota-timing.js';
 
@@ -16,7 +17,7 @@ export const diagnosticErrors = ['not_installed', 'logged_out', 'quota', 'timeou
 export const diagnosticEndpoints = ['chat.completions', 'models', 'account', 'local.opencode', 'cli'] as const;
 export const diagnosticNetworks = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'] as const;
 export const diagnosticFailureReasons = [
-  'request_body', 'request_tools', 'request_tool_schema', 'request_size', 'request_context',
+  'request_body', 'request_tools', 'request_tool_schema', 'request_size', 'request_context', 'request_model',
   'response_body', 'response_json', 'response_choices', 'response_content', 'response_empty', 'response_tools',
   'completion_model', 'completion_billing', 'completion_usage', 'completion_attestation', 'completion_protocol',
   'stream_read', 'stream_format', 'stream_incomplete', 'stream_cleanup',
@@ -164,6 +165,8 @@ export function observeAccountAvailable(source: string) {
 
 export function observeAttemptDispatch({ maxOutputTokens, constrained = false, ...details }: Pick<DiagnosticEvent, 'model' | 'account'> & { maxOutputTokens?: number | undefined; constrained?: boolean }) {
   const current = currentDiagnosticContext();
+  // The model gate charges a dispatch's outcome to the model actually requested.
+  if (typeof details.model === 'string' && details.model) dispatchLane.getStore()?.dispatched?.(details.model);
   if (current?.attemptModel) {
     delete current.attemptModel.served;
     if (isDiagnosticModel(details.model)) current.attemptModel.dispatched = details.model;
@@ -178,6 +181,7 @@ export function observeAttemptDispatch({ maxOutputTokens, constrained = false, .
 }
 
 export function observeServedModel(value: unknown) {
+  if (typeof value === 'string' && value) dispatchLane.getStore()?.served?.(value);
   const model = currentDiagnosticContext()?.attemptModel;
   if (model && model.served === undefined && isDiagnosticModel(value)) model.served = value;
 }

@@ -221,6 +221,12 @@ export function parseStatus(value: unknown): PoolSnapshot {
       if (typeof source.supportsFunctionTools !== 'boolean') throw new Error('Invalid local source status');
       result.supportsFunctionTools = source.supportsFunctionTools;
     }
+    if (source.admission !== undefined) {
+      const admission = source.admission as Record<string, unknown> | null;
+      if (!admission || typeof admission !== 'object' || (admission.grade !== 'admitted' && admission.grade !== 'trial')
+        || typeof admission.reason !== 'string' || admission.reason.length > 512) throw new Error('Invalid local source status');
+      result.admission = { grade: admission.grade, reason: sanitizeTerminalText(admission.reason) };
+    }
     if (source.probeFresh !== undefined) {
       if (typeof source.probeFresh !== 'boolean') throw new Error('Invalid local source status');
       result.probeFresh = source.probeFresh;

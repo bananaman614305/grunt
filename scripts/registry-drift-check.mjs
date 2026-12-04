@@ -3,6 +3,8 @@ import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
+import { extractCatalogTokenLimits } from '../src/local/source-contract.ts';
+import { gradeModel } from '../src/model-gate.ts';
 import { bundledModels, candidateErrors, publishedV5Registry, validateRegistry } from '../src/registry.ts';
 
 const publicModels = {
@@ -420,7 +422,8 @@ function retiredEndpoint(registry, id, previous, liveProbe) {
 }
 
 export function frontierOffer(row) {
-  if (!bundledModels.some(family => family.aliases.includes(row.id))) return false;
+  // Only models the gate admits on benchmark and served context are worth promoting.
+  if (gradeModel(row.id, bundledModels, extractCatalogTokenLimits(row)?.contextWindow).grade !== 'admitted') return false;
   const chat = Array.isArray(row.endpoint_capabilities) && row.endpoint_capabilities.includes('chat_completions') || row.capabilities?.tool_calling === true
     || ['text-generation', 'conversational'].includes(row.pipeline_tag)
     || Array.isArray(row.architecture?.output_modalities) && row.architecture.output_modalities.includes('text')
@@ -445,9 +448,14 @@ async function probe(url) {
     if (!Array.isArray(body.data) || !body.data.every(m => typeof m?.id === 'string') || body.incomplete === true || body.complete === false || body.has_more || body.next || body.next_page_token || body.nextPageToken) return { status: 'incomplete catalog' };
     const expired = body.data.filter(m => m.expiration_date && Date.parse(m.expiration_date) <= Date.now()).map(m => m.id);
     const models = body.data.map(m => m.id);
+    // Published context sizes decide whether a pool model can still route (MIN_SERVED_CONTEXT).
+    const contexts = Object.fromEntries(body.data.flatMap(m => {
+      const tokens = extractCatalogTokenLimits(m)?.contextWindow;
+      return tokens === undefined ? [] : [[m.id, tokens]];
+    }));
     const free = body.data.filter(frontierOffer).map(m => m.id);
     const paid = body.data.filter(isCatalogOfferPaid).map(m => m.id);
-    return { status: 'ok', http: response.status, models, free, paid, expired };
+    return { status: 'ok', http: response.status, models, contexts, free, paid, expired };
   } catch (error) { return { status: error.code === 'refused' ? 'unavailable' : 'failed' }; }
 }
 
@@ -777,7 +785,6 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
 
 export async function scan(registry, history = {}, overlay = {}, date = new Date().toISOString().slice(0, 10), get = probe, options = {}) {
   const families = registry.modelFamilies ?? bundledModels;
-  const aliases = new Set(families.flatMap(row => row.aliases));
   const liveProbes = options.probes ?? {};
   const nowMs = options.now !== undefined
     ? toTimestampMs(options.now)
@@ -814,8 +821,11 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
         zeroPriceCheck: zeroPriceCheckMode(registry, adapter)
       }
     );
-    if (!report.retirement && hasCompleteCatalog(result) && !result.models.some(id => aliases.has(id))) {
-      report.retirement = 'complete catalog contains no allowlisted model';
+    // The route can serve only its configured pool, so only a pool model the gate does not reject counts.
+    const pool = adapter.models ?? (adapter.model ? [adapter.model] : []);
+    const served = id => typeof result.contexts?.[id] === 'number' ? result.contexts[id] : undefined;
+    if (!report.retirement && hasCompleteCatalog(result) && !pool.some(id => result.models.includes(id) && gradeModel(id, families, served(id)).grade !== 'rejected')) {
+      report.retirement = 'complete catalog contains no model from the route\'s pool';
       report.evictionSpeed = 'immediate';
     }
     if (report.retirement) retirements.push({

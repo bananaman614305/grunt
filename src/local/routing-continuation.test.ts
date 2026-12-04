@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -36,14 +37,14 @@ async function fixture(options: { samples?: number; slowMs?: number; fastMs?: nu
   };
   const observation = new SourceStatus([slow.id, fast.id], () => now);
   const pending = new Set<string>();
-  const registry = {
+  const registry = admitListed({
     ...bundledRegistry,
     adapters: [slow, fast].map(source => ({
       ...bundledRegistry.adapters.find(adapter => adapter.id === source.id)!,
       weight: 1,
       fit: 'great' as const
     }))
-  };
+  });
   const router = new StickyRouter([slow, fast], {
     observation,
     registry: () => registry,

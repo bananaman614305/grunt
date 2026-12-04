@@ -1,4 +1,5 @@
 import { historicalAdapter } from './fixtures/declarative-transport.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { estimatedInputTokens } from './source-contract.js';
 import { FleetSignals } from './signals.js';
 import { idleEvents } from './fixtures/opencode-events.js';
@@ -19,9 +20,9 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { RefusalSource } from './provider-refusal.js';
 // Router behavior is tested independently of the changing published pool and weights.
-const launchRegistry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
+const launchRegistry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
   ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
-})) };
+})) });
 
 const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'Finish the task' }], cwd: '/tmp', tools: [], stream: false };
 const source = (id: string): Source => ({ id, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: `${id} done` })) });
@@ -366,7 +367,7 @@ it.each([false, true])('skips an oversized handoff before dispatch (hedged=%s)',
   const observe = vi.fn((id, reason, skipped) => {
     if (id === backup.id && skipped && reason === 'request_too_large') finishSlow?.();
   });
-  const router = new StickyRouter(providers, { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, observe, hedgeAfterMs: 10 });
+  const router = new StickyRouter(providers, { registry: () => admitListed({ ...bundledRegistry, adapters }), random: () => 0, observe, hedgeAfterMs: 10 });
   try {
     vi.mocked(backup.complete).mockRejectedValueOnce(requestRefusal('too large', 'request_context'));
     await expect(router.complete({ ...request, model: backup.id, messages: [{ role: 'user', content: 'abc'.repeat(30) }] },
@@ -931,10 +932,10 @@ it('fails over when a tool-capable route emits a tool-forbidding refusal and rec
     available: vi.fn(async () => true),
     complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(callEnvelope) : { text: 'numes text ok' })
   };
-  const routeRegistry = {
+  const routeRegistry = admitListed({
     ...bundledRegistry,
     adapters: ['kilo', 'numes'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 }))
-  };
+  });
   const sources = new Sources([refusingRoute, healthyRoute], {
     registry: () => routeRegistry,
     random: () => 0,
@@ -1055,7 +1056,7 @@ it.each([true, false])('prefers a native peer for the first stalled-request hedg
   const adapters = providers.map(provider => ({
     ...bundledRegistry.adapters.find(a => a.id === provider.id)!, fit: 'possible' as const
   }));
-  const pool = new Sources(providers, { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, hedgeAfterMs: 10 });
+  const pool = new Sources(providers, { registry: () => admitListed({ ...bundledRegistry, adapters }), random: () => 0, hedgeAfterMs: 10 });
   const app = createLocalApp(pool);
   vi.mocked(primary.complete).mockImplementationOnce((_input, signal) => new Promise((_, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });

@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { admitListed } from './fixtures/admitted-models.js';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -53,7 +54,7 @@ it('demotes a degraded route to a small share behind healthy peers, unpins a deg
   const observation = new SourceStatus([degradedGreat.id, healthyPossible.id], () => now);
   const router = new StickyRouter([degradedGreat, healthyPossible], {
     observation,
-    registry: () => ({
+    registry: () => admitListed({
       ...bundledRegistry,
       adapters: [adapterOf('beatapi', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })]
     }),

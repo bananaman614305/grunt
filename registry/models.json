@@ -12,13 +12,37 @@
       "DeepSeek-V4.1-Flash-1017-Free",
       "darus/deepseek-v4.1-flash-1017-FREE",
       "gtw/deepseek-v4.1-flash-1017-FREE"
-    ]
+    ],
+    "publishers": [
+      "deepseek",
+      "deepseek-ai"
+    ],
+    "benchmark": {
+      "board": "terminal-bench",
+      "score": 38.5,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/leaderboard",
+      "checkedAt": "2026-12-04"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-04"
+    }
   },
   {
     "family": "Particle 1",
     "aliases": [
       "particle-ai/particle-1:free"
-    ]
+    ],
+    "publishers": [
+      "particle-ai"
+    ],
+    "context": {
+      "tokens": 1048576,
+      "url": "https://api.kilo.ai/api/openrouter/models",
+      "checkedAt": "2026-12-04"
+    }
   },
   {
     "family": "GLM 5.3 Flash",
@@ -26,24 +50,184 @@
       "zai-glm-5-3-flash-vibe-free",
       "community/morriszdweck/glm-5.3-flash-free",
       "z-ai/glm-5.3-flash:free"
-    ]
+    ],
+    "publishers": [
+      "z-ai",
+      "zai-org"
+    ],
+    "benchmark": {
+      "board": "terminal-bench",
+      "score": 37.0,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/leaderboard",
+      "checkedAt": "2026-12-04"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-04"
+    }
   },
   {
     "family": "Qwen4 Max",
     "aliases": [
       "qwen/qwen4-max:free"
-    ]
+    ],
+    "publishers": [
+      "qwen"
+    ],
+    "benchmark": {
+      "board": "terminal-bench",
+      "score": 45.2,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/leaderboard",
+      "checkedAt": "2026-12-04"
+    },
+    "context": {
+      "tokens": 1000000,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-04"
+    }
   },
   {
     "family": "Step 3.7 Flash",
     "aliases": [
       "stepfun/step-3.7-flash:free"
-    ]
+    ],
+    "publishers": [
+      "stepfun"
+    ],
+    "context": {
+      "tokens": 256000,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-04"
+    }
   },
   {
     "family": "Big Pickle",
     "aliases": [
       "big-pickle"
     ]
+  },
+  {
+    "family": "GLM 5.3",
+    "aliases": [
+      "z-ai/glm-5.3"
+    ],
+    "publishers": [
+      "z-ai",
+      "zai-org"
+    ],
+    "benchmark": {
+      "board": "terminal-bench",
+      "score": 41.2,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/leaderboard",
+      "checkedAt": "2026-12-04"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-04"
+    }
+  },
+  {
+    "family": "GLM 5.4",
+    "aliases": [
+      "z-ai/glm-5.4"
+    ],
+    "publishers": [
+      "z-ai",
+      "zai-org"
+    ],
+    "benchmark": {
+      "board": "terminal-bench",
+      "score": 44.2,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/leaderboard",
+      "checkedAt": "2026-12-04"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-04"
+    }
+  },
+  {
+    "family": "Kimi K3.1 Pro",
+    "aliases": [
+      "moonshotai/kimi-k3.1-pro"
+    ],
+    "publishers": [
+      "moonshotai"
+    ],
+    "benchmark": {
+      "board": "terminal-bench",
+      "score": 59.7,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/leaderboard",
+      "checkedAt": "2026-12-04"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-04"
+    }
+  },
+  {
+    "family": "DeepSeek V4 Pro 0813",
+    "aliases": [
+      "deepseek/deepseek-v4-pro-0813"
+    ],
+    "publishers": [
+      "deepseek"
+    ],
+    "benchmark": {
+      "board": "terminal-bench",
+      "score": 6.7,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/leaderboard",
+      "checkedAt": "2026-12-04"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-04"
+    }
+  },
+  {
+    "family": "Nemotron 3.5 Super VL",
+    "aliases": [
+      "nvidia/nemotron-3.5-super-vl:free"
+    ],
+    "publishers": [
+      "nvidia"
+    ],
+    "benchmark": {
+      "board": "terminal-bench",
+      "score": 0.3,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/leaderboard",
+      "checkedAt": "2026-12-04"
+    },
+    "context": {
+      "tokens": 1000000,
+      "url": "https://api.kilo.ai/api/openrouter/models",
+      "checkedAt": "2026-12-04"
+    }
+  },
+  {
+    "family": "MiniMax M2.5",
+    "aliases": [
+      "minimax/minimax-m2.5"
+    ],
+    "publishers": [
+      "minimax"
+    ],
+    "context": {
+      "tokens": 65536,
+      "url": "https://openrouter.ai/api/v1/models",
+      "checkedAt": "2026-12-04"
+    }
   }
 ]

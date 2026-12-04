@@ -13,7 +13,7 @@ import { DEFAULT_OPENCODE_MODELS, ModelNotFound, preferredLiveModel } from './mo
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import type { OpenCodeCatalog } from './opencode-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { lengthLimited, needsFunctionTools, preventReplay, replayTimeout, stripReasoningHistory, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
+import { noModelRefusal, lengthLimited, needsFunctionTools, preventReplay, replayTimeout, stripReasoningHistory, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
 export { DEFAULT_OPENCODE_MODELS };
@@ -168,7 +168,7 @@ export class OpenCode implements Source {
     }
     const catalog = await this.liveModels(signal);
     const model = this.selectedModel(catalog);
-    if (!model) throw new SourceError('refused', 'OpenCode currently offers no allowlisted free models');
+    if (!model) throw noModelRefusal('OpenCode currently offers no allowlisted free models');
     try { return await this.completeModel(request, caller, model, signal, bridge, catalog); }
     catch (error) {
       if (!(error instanceof ModelNotFound)) throw error;
@@ -176,7 +176,7 @@ export class OpenCode implements Source {
       if (signal.aborted) throw error;
       const refreshed = await this.liveModels(signal, catalog);
       const replacement = this.selectedModel(refreshed);
-      if (!replacement) throw new SourceError('refused', 'OpenCode currently offers no allowlisted free models');
+      if (!replacement) throw noModelRefusal('OpenCode currently offers no allowlisted free models');
       try { return await this.completeModel(request, caller, replacement, signal, bridge, refreshed); }
       catch (retryError) {
         if (retryError instanceof ModelNotFound) {

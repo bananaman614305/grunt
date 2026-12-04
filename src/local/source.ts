@@ -1,4 +1,5 @@
 import { qualificationFingerprint, resolveRegistryMigrations } from '../registry.js';
+import { describeLanes } from './live-admission.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -305,6 +306,7 @@ export class Sources {
       }
     });
     const maintenance = this.maintenance?.();
+    const lanes = this.router?.lanes();
     const privateRequest: ModelRequest = { model: 'grunt', cwd: '', messages: [], tools: [], stream: false };
     for (const row of snapshot.sources) {
       const source = this.sources.find(candidate => candidate.id === row.id);
@@ -318,6 +320,9 @@ export class Sources {
       if (activeToolHoldUntil > snapshot.updatedAt && Number.isFinite(activeToolHoldUntil) && row.retryAt === undefined) {
         row.toolRetryAt = activeToolHoldUntil;
       }
+      const routeLanes = lanes?.get(row.id);
+      const admission = routeLanes && describeLanes(routeLanes);
+      if (admission) row.admission = admission;
       row.toolRoutable = Boolean(
         source
         && !row.toolQuarantined && row.routable === true

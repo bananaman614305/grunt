@@ -1,4 +1,5 @@
 import { historicalRegistry, legacyFikraRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -54,7 +55,7 @@ it('offers curated Beam when active in a feed while keeping unqualified Vikey ex
 });
 
 it('keeps normal sticky routing when opt-in sources are configured', async () => {
-  const pool = configure({ GRUNT_SOURCES: 'kilo,antseed-vikey,reflection-beam' }, () => legacyReflectionBeamRegistry);
+  const pool = configure({ GRUNT_SOURCES: 'kilo,antseed-vikey,reflection-beam' }, () => admitListed(legacyReflectionBeamRegistry));
   const choose = vi.spyOn(Math, 'random').mockReturnValue(0);
   try {
     for (const source of pool.sources) {
