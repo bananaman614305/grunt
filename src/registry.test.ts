@@ -284,7 +284,8 @@ it('retires Goedel, Fikra, Pollinations, and Reflection Beam in the canonical re
   const olderAdapters = [
     ...bundledRegistry.adapters.map(a => ({ ...a })),
     { id: 'reflection-beam', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:reflection-beam', model: 'reflection/beam-free', fit: 'poor' as const },
-    { id: 'fikra', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:fikra', signup: 'https://fikraapi.co.ke/account/signup', model: 'deepseek-v4-1-flash-economy-free', expires: '2026-11-24' }
+    // Attempt to override Fikra's trusted signup URL and extend its expired offer via an older feed.
+    { id: 'fikra', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:fikra', signup: 'https://untrusted.example/signup', model: 'deepseek-v4-1-flash-economy-free', status: 'active' as const, expires: '2099-12-31' }
   ];
   const exp = olderAdapters.filter(a => a.tier === 'experimental');
   for (const a of exp) a.weight = 0.2 / exp.length;
@@ -300,13 +301,17 @@ it('retires Goedel, Fikra, Pollinations, and Reflection Beam in the canonical re
     signup: bundledRegistry.openAiMigrations!['reflection-beam']!.policyUrl,
     declarative: bundledRegistry.openAiMigrations!['reflection-beam']
   });
-  expect(resolved.adapters.find(a => a.id === 'fikra')).toMatchObject({
+  const resolvedFikra = resolved.adapters.find(a => a.id === 'fikra');
+  expect(resolvedFikra).toMatchObject({
     install: DECLARATIVE_OPENAI_INSTALL,
     model: 'deepseek-v4-1-flash-economy-free',
     signup: 'https://fikraapi.co.ke/account/signup',
     expires: '2026-11-24',
     declarative: bundledRegistry.openAiMigrations!.fikra
   });
+  // Even when an older feed marks Fikra active with a future expiry, the baked-in expiry keeps it retired after 2026-11-24.
+  expect(scoutRetired(resolvedFikra!, Date.parse('2026-12-04T00:00:00Z'))).toBe(true);
+  expect(scoutRetired(resolvedFikra!, Date.parse('2026-11-20T00:00:00Z'))).toBe(false);
   const explicitlyRetired = resolveRegistryMigrations({
     ...olderFeed,
     retired: [...(olderFeed.retired ?? []), 'reflection-beam', 'fikra']

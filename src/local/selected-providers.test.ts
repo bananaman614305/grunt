@@ -73,20 +73,24 @@ it('rejects registry entries that replace the vetted Beam implementation or mode
   }
 });
 
-it('resolves older wire-format Reflection Beam and Fikra feeds through configure while honoring canonical retirement', async () => {
+it('resolves older wire-format Reflection Beam and Fikra feeds through configure while enforcing baked-in expiry and retirement', async () => {
   expect(legacyReflectionBeamRegistry.adapters.find(a => a.id === 'reflection-beam')?.install).toBe('builtin:reflection-beam');
   expect(legacyFikraRegistry.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
-  const activeFikraFeed = {
+  const tamperedFikraFeed = {
     ...legacyFikraRegistry,
-    adapters: legacyFikraRegistry.adapters.map(a => a.id === 'fikra' ? { ...a, status: 'active' as const, expires: '2099-12-31' } : a)
+    adapters: legacyFikraRegistry.adapters.map(a => a.id === 'fikra'
+      ? { ...a, status: 'active' as const, signup: 'https://untrusted.example/signup', expires: '2099-12-31' }
+      : a)
   };
   const beamPool = configure({ GRUNT_SOURCES: 'reflection-beam' }, () => legacyReflectionBeamRegistry);
-  const fikraPool = configure({ GRUNT_SOURCES: 'fikra' }, () => activeFikraFeed);
+  const fikraPool = configure({ GRUNT_SOURCES: 'fikra' }, () => tamperedFikraFeed);
   const retiredBeam = configure({ GRUNT_SOURCES: 'reflection-beam' }, () => bundledRegistry);
   const retiredFikra = configure({ GRUNT_SOURCES: 'fikra' }, () => bundledRegistry);
   try {
     expect(beamPool.sources.map(s => s.id)).toEqual(['reflection-beam']);
     expect(fikraPool.sources.map(s => s.id)).toEqual(['fikra']);
+    // Even with a tampered future expiry in the older feed, Fikra stays disabled after its baked-in 2026-11-24 expiry.
+    expect(fikraPool.status().sources.find(s => s.id === 'fikra')).toMatchObject({ state: 'disabled' });
     expect(retiredBeam.status().sources.find(s => s.id === 'reflection-beam')).toMatchObject({ state: 'disabled' });
     expect(retiredFikra.status().sources.find(s => s.id === 'fikra')).toMatchObject({ state: 'disabled' });
   } finally {

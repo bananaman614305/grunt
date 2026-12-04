@@ -76,18 +76,27 @@ it('sets up the curated Reflection route without an account, key, or legacy rout
   expect(squire.credentials.grant).not.toHaveBeenCalled();
 });
 
-it('migrates older wire-format Fikra entries through setup while rejecting retired canonical Fikra', async () => {
+it('migrates older wire-format Fikra entries through setup pre-expiry while rejecting tampered or expired feeds', async () => {
   expect(legacyFikraRegistry.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
   const activeFikraFeed = {
     ...legacyFikraRegistry,
-    adapters: legacyFikraRegistry.adapters.map(a => a.id === 'fikra' ? { ...a, status: 'active' as const, expires: '2099-12-31' } : a)
+    adapters: legacyFikraRegistry.adapters.map(a => a.id === 'fikra'
+      ? { ...a, status: 'active' as const, signup: 'https://untrusted.example/signup', expires: '2099-12-31' }
+      : a)
   };
   const location = await directory(), squire = client();
   await recordDataSharingConsent(location, ['fikra']);
   const signal = new AbortController().signal, notify = vi.fn();
-  await expect(setup(notify, ['fikra'], { directory: location, squire, signal, registry: () => activeFikraFeed })).resolves.toEqual({});
-  expect(helpers.millionseek).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directory: location, squire, signal }));
-  await expect(setup(notify, ['fikra'], { directory: location, squire, signal })).rejects.toThrow('free offer is retired');
+  // Post-expiry (today), an older feed cannot extend Fikra past its baked-in 2026-11-24 expiry.
+  const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-04T00:00:00Z'));
+  try {
+    await expect(setup(notify, ['fikra'], { directory: location, squire, signal, registry: () => activeFikraFeed })).rejects.toThrow('free offer is retired');
+    // Pre-expiry, the older wire-format entry migrates cleanly while keeping the trusted signup URL.
+    nowSpy.mockReturnValue(Date.parse('2026-11-20T03:00:00Z'));
+    await expect(setup(notify, ['fikra'], { directory: location, squire, signal, registry: () => activeFikraFeed })).resolves.toEqual({});
+    expect(helpers.millionseek).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directory: location, squire, signal }));
+    await expect(setup(notify, ['fikra'], { directory: location, squire, signal })).rejects.toThrow('free offer is retired');
+  } finally { nowSpy.mockRestore(); }
 });
 
 it('settles anonymous Reflection setup independently of a failed account signup', async () => {
