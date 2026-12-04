@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
 
@@ -1215,7 +1216,7 @@ export function publishedV5Registry(base: Registry, value: unknown, now = Date.n
 }
 
 // Promote a model pool only on the feed fetched by pool-aware clients.
-export function publishedV6Registry(v5: Registry, value: unknown): Registry {
+export function publishedV6Registry(v5: Registry, value: unknown, previous?: Registry): Registry {
   const overlay = record(value);
   if (!overlay || typeof overlay.published !== 'string' || !PUBLISHED_PATTERN.test(overlay.published)
     || !Number.isFinite(Date.parse(overlay.published)) || !Array.isArray(overlay.models)
@@ -1225,7 +1226,13 @@ export function publishedV6Registry(v5: Registry, value: unknown): Registry {
     const { model: _model, ...kilo } = adapter;
     return { ...kilo, models: overlay.models };
   });
-  return validateRegistry({ ...v5, adapters, published: new Date(Math.max(Date.parse(v5.published), Date.parse(overlay.published)) + 1).toISOString() });
+  const timestamp = Math.max(Date.parse(v5.published), Date.parse(overlay.published)) + 1;
+  const feed = validateRegistry({ ...v5, adapters, published: new Date(timestamp).toISOString() });
+  if (!previous || timestamp > Date.parse(previous.published)) return feed;
+  // A newer v5 timestamp can mask successive changes to the Kilo overlay.
+  const sameTime = { ...feed, published: previous.published };
+  if (isDeepStrictEqual(sameTime, previous)) return sameTime;
+  return { ...feed, published: new Date(Date.parse(previous.published) + 1).toISOString() };
 }
 
 // v4 clients require their original installer and modality declarations.
@@ -1352,7 +1359,8 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v5 <output>');
     const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
     const v5 = publishedV5Registry(withMcpToolProxies(validateLegacyRegistry(data)), apps);
-    const feed = poolFeed ? publishedV6Registry(v5, JSON.parse(readFileSync(new URL('../registry/v6-kilo.json', import.meta.url), 'utf8'))) : v5;
+    const previous = poolFeed && existsSync(output) ? validateRegistry(JSON.parse(readFileSync(output, 'utf8'))) : undefined;
+    const feed = poolFeed ? publishedV6Registry(v5, JSON.parse(readFileSync(new URL('../registry/v6-kilo.json', import.meta.url), 'utf8')), previous) : v5;
     writeFileSync(output, `${JSON.stringify(feed, null, 2)}\n`);
   }
   const publish = process.argv.indexOf('--publish');

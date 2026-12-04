@@ -43,6 +43,14 @@ jobs:
           pnpm exec tsx src/registry.ts dist/site/v4/registry.json
           pnpm exec tsx src/registry.ts registry/adapters.json --publish-v5 dist/site/v5/registry.json
           pnpm exec tsx src/registry.ts dist/site/v5/registry.json
+          # Preserve the deployed publication floor across fresh checkouts.
+          status=$(curl --silent --show-error --retry 3 --max-time 30 --output "$RUNNER_TEMP/previous-v6.json" --write-out '%{http_code}' \
+            "https://grunt.run/v6/registry.json?publication=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT")
+          case "$status" in
+            200) mv "$RUNNER_TEMP/previous-v6.json" dist/site/v6/registry.json ;;
+            404) ;; # First v6 deployment
+            *) echo "Previous v6 feed returned HTTP $status" >&2; exit 1 ;;
+          esac
           pnpm exec tsx src/registry.ts registry/adapters.json --publish-v6 dist/site/v6/registry.json
           pnpm exec tsx src/registry.ts dist/site/v6/registry.json
           echo '/v4/signals.json https://signals.grunt.run/v4/signals.json 302' > dist/site/_redirects

@@ -158,6 +158,21 @@ it('upgrades the v5 cache to v6 without sending its ETag to the new endpoint', a
   expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 6, etag: '"v6"' });
 });
 
+it('applies successive Kilo promotions even when v5 is newer than both overlays', async () => {
+  const v5 = published(2000);
+  const first = publishedV6Registry(v5, { published: published(0).published, models: ['example/first:free'] });
+  const second = publishedV6Registry(v5, { published: published(1000).published, models: ['example/second:free'] }, first);
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json(first))
+    .mockResolvedValueOnce(Response.json(second));
+  const sync = new RegistrySync({ directory: await directory(), fetcher });
+  await sync.sync();
+  expect(sync.enabled.find(adapter => adapter.id === 'kilo')?.models).toEqual(['example/first:free']);
+  await sync.sync();
+  expect(sync.enabled.find(adapter => adapter.id === 'kilo')?.models).toEqual(['example/second:free']);
+  expect(Date.parse(second.published)).toBeGreaterThan(Date.parse(first.published));
+});
+
 it('upgrades a pre-v2 cached v1 feed cleanly to the canonical registry containing Omi and Copilot at both same and newer timestamps', async () => {
   // 1. Legacy v1 feed at the bundled timestamp omits declarative:app (omi/copilot) so <= 0.10.23 accepts it cleanly.
   const sameTimeV1 = publishedV1Registry(bundledRegistry);
