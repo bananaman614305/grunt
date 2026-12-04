@@ -7,6 +7,7 @@ import { SetupRefusal } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 import { observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
+import { currentDiagnosticContext } from './diagnostic-types.js';
 
 // A provider that answers a saved key with HTTP 403, or says the account is
 // banned, has refused this account. Signing up again only makes more accounts
@@ -19,7 +20,9 @@ import { observeAvailabilityFailure, withAvailabilityFailureCapture } from './pr
 // removal, so concurrent setup runs never rewrite another provider's record.
 const DIRECTORY = 'refused-providers';
 export const ROUTING_REFUSAL_MS = 15 * 60 * 1000;
-export interface ProviderRefusal { reason: string; http_status?: number; refused_at: string }
+// `routed` marks a refusal of a real routed request. Only those keep a route out of automatic routing;
+// a refusal seen by an availability read or a maintenance check is recorded for setup and status only.
+export interface ProviderRefusal { reason: string; http_status?: number; refused_at: string; routed?: boolean }
 const markerPath = (directory: string, provider: string) => {
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(provider) || provider.includes('..')) throw new Error('Invalid provider id');
   return join(directory, DIRECTORY, `${provider}.json`);
@@ -74,13 +77,14 @@ export async function readProviderRefusal(directory: string, provider: string): 
   return { reason: 'unreadable refusal record', refused_at: new Date(0).toISOString() };
 }
 // Records the refusal and returns the error that stops setup for this provider.
-export async function recordProviderRefusal(directory: string, provider: string, error: unknown): Promise<ProviderRefusedError> {
+export async function recordProviderRefusal(directory: string, provider: string, error: unknown, routed = false): Promise<ProviderRefusedError> {
   if (error instanceof ProviderRefusedError && error.provider === provider) return error;
   const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
   const refusal: ProviderRefusal = {
     reason: status === 403 ? 'HTTP 403' : 'account banned',
     ...(status !== undefined ? { http_status: status } : {}),
-    refused_at: new Date().toISOString()
+    refused_at: new Date().toISOString(),
+    ...(routed ? { routed: true } : {})
   };
   await writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(refusal));
   return new ProviderRefusedError(provider, refusal);
@@ -98,19 +102,22 @@ export async function assertProviderNotRefused(directory: string, provider: stri
 // Switches a refused source off in the daemon until the refusal is cleared.
 export class RefusalSource extends DelegatingSource {
   constructor(source: Source, private directory: string, private now: () => number = Date.now) { super(source); }
+  override refusalRecorded() { return existsSync(markerPath(this.directory, this.id)); }
   override accountRefused() {
     const path = markerPath(this.directory, this.id);
     if (!existsSync(path)) return false;
     let refusedAt = NaN;
-    try { refusedAt = Date.parse(String((JSON.parse(readFileSync(path, 'utf8')) as Partial<ProviderRefusal> | null)?.refused_at)); }
-    catch { /* A damaged record still blocks signup but not routing. */ }
+    try {
+      const refusal = JSON.parse(readFileSync(path, 'utf8')) as Partial<ProviderRefusal> | null;
+      if (refusal?.routed === true) refusedAt = Date.parse(String(refusal.refused_at));
+    } catch { /* A damaged record still blocks signup but not routing. */ }
     const age = this.now() - refusedAt;
     return Number.isFinite(age) && age < ROUTING_REFUSAL_MS;
   }
-  private async run<T>(operation: () => Promise<T>): Promise<T> {
+  private async run<T>(operation: () => Promise<T>, routed = false): Promise<T> {
     try { return await operation(); }
     catch (error) {
-      if (isAccountRefusal(error)) await recordProviderRefusal(this.directory, this.id, error);
+      if (isAccountRefusal(error)) await recordProviderRefusal(this.directory, this.id, error, routed);
       throw error;
     }
   }
@@ -130,7 +137,9 @@ export class RefusalSource extends DelegatingSource {
   }
   async complete(request: ModelRequest, signal: AbortSignal, output?: () => void, beforeNativeWork?: () => void) {
     signal.throwIfAborted();
-    const result = await this.run(() => super.complete(request, signal, output, beforeNativeWork));
+    // A maintenance check is not a routed request: its refusal is advisory for routing.
+    const routed = currentDiagnosticContext()?.kind !== 'maintenance';
+    const result = await this.run(() => super.complete(request, signal, output, beforeNativeWork), routed);
     // The provider just served this account, so the refusal no longer holds.
     if (existsSync(markerPath(this.directory, this.id))) await clearProviderRefusal(this.directory, this.id).catch(() => false);
     return result;

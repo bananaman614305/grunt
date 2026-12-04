@@ -120,7 +120,7 @@ it('keeps HTTP 429 with Retry-After and transient_error state for short rate-lim
   expect(sources.status().poolState).toBe('transient_error');
 });
 
-it('bounds cold-pool admission probing so hanging probes do not spin forever', async () => {
+it('bounds cold-pool admission probing and then tries a route whose check hangs', async () => {
   const ids = ['opencode', 'kilo', 'zro', 'livekit', 'darus', 'runcrate'];
   const adapters = ids.map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 1 }));
   const hanging = ids.map(id => ({
@@ -141,10 +141,8 @@ it('bounds cold-pool admission probing so hanging probes do not spin forever', a
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: 'grunt', messages: request.messages })
   });
-  expect(response.status).toBe(429);
-  expect(response.headers.get('x-grunt-pool-state')).toBe('transient_error');
-  expect(response.headers.get('x-should-retry')).toBeNull();
-  expect(Number(response.headers.get('retry-after'))).toBeGreaterThan(0);
+  // Hanging admission checks are metadata: once the probe budget ends a route is tried and answers.
+  expect(response.status).toBe(200);
   expect(Date.now() - started).toBeLessThan(1000);
 });
 

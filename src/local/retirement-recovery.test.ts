@@ -151,3 +151,71 @@ it('still never retires a route for quota with a reset time', async () => {
     expect(routes.sources.retired('opencode')).toBe(false);
   } finally { await routes.sources.close(); }
 });
+
+it.each([
+  ['quota', () => new SourceError('quota', 'Out of quota'), 1],
+  ['refusal', () => new SourceError('refused', 'Forbidden', undefined, undefined, { httpStatus: 403 }), 1],
+  ['overload', () => new SourceError('upstream', 'Overloaded', undefined, undefined, { httpStatus: 529 }), 5]
+] as const)('after a %s bench ends, lets one automatic request test the route while it is in flight', async (_label, failure, admitted) => {
+  const routes = pool(failure);
+  try {
+    await turn(routes);
+    expect(routes.a.complete).toHaveBeenCalledTimes(1);
+    routes.advance(MAX_BENCH_SECONDS * 1000 + 1);
+    // The only other route is down, so every automatic request would otherwise land on the recovering one.
+    vi.mocked(routes.b.available).mockResolvedValue(false);
+    let finish!: () => void;
+    const held = new Promise<void>(resolve => { finish = resolve; });
+    vi.mocked(routes.a.complete).mockImplementation(async () => { await held; return { text: 'opencode back' }; });
+    const first = turn(routes);
+    await vi.waitFor(() => expect(routes.a.complete).toHaveBeenCalledTimes(2));
+    const pending = [1, 2, 3, 4].map(() => turn(routes));
+    if (admitted === 1) {
+      const others = await Promise.allSettled(pending);
+      expect(routes.a.complete).toHaveBeenCalledTimes(2);
+      expect(others.every(result => result.status === 'rejected')).toBe(true);
+      // A request that names the route is not held behind the recovery request.
+      const named = routes.sources.complete({ ...ask('named during recovery'), model: 'opencode' }, AbortSignal.timeout(1000));
+      await vi.waitFor(() => expect(routes.a.complete).toHaveBeenCalledTimes(3));
+      finish();
+      await expect(named).resolves.toEqual({ text: 'opencode back' });
+    } else {
+      // Overload recovery is not gated: every request reaches the route.
+      await vi.waitFor(() => expect(routes.a.complete).toHaveBeenCalledTimes(1 + admitted));
+      finish();
+      await Promise.all(pending);
+    }
+    await expect(first).resolves.toEqual({ text: 'opencode back' });
+  } finally { await routes.sources.close(); }
+});
+
+it('clears a quota bench when a named request succeeds in the same clock tick', async () => {
+  const routes = pool(() => new SourceError('quota', 'Out of quota'));
+  try {
+    await turn(routes);
+    expect(routes.a.complete).toHaveBeenCalledTimes(1);
+    vi.mocked(routes.a.complete).mockResolvedValue({ text: 'opencode back' });
+    await expect(routes.sources.complete({ ...ask('named'), model: 'opencode' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode back' });
+    vi.mocked(routes.b.available).mockResolvedValue(false);
+    await expect(turn(routes)).resolves.toEqual({ text: 'opencode back' });
+  } finally { await routes.sources.close(); }
+});
+
+it.each([
+  ['a provider 429', { httpStatus: 429 }, 24 * 3600],
+  ['a hint without HTTP 429', { httpStatus: 503 }, MAX_BENCH_SECONDS]
+] as const)('keeps one deadline for a 48-hour retry hint from %s in routing and status', async (_label, diagnostics, seconds) => {
+  const routes = pool(() => new SourceError('quota', 'Slow down', 48 * 3600, undefined, diagnostics));
+  try {
+    const start = Date.parse('2026-11-20T00:00:00Z');
+    await turn(routes);
+    expect(routes.sources.status().sources.find(row => row.id === 'opencode')!.retryAt).toBe(start + seconds * 1000);
+    vi.mocked(routes.b.available).mockResolvedValue(false);
+    routes.advance(seconds * 1000 - 1);
+    await expect(turn(routes)).rejects.toBeDefined();
+    expect(routes.a.complete).toHaveBeenCalledTimes(1);
+    routes.advance(2);
+    vi.mocked(routes.a.complete).mockResolvedValue({ text: 'opencode back' });
+    await expect(turn(routes)).resolves.toEqual({ text: 'opencode back' });
+  } finally { await routes.sources.close(); }
+});

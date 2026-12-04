@@ -554,7 +554,10 @@ export interface Source {
   // Local access can remain configured when a live availability probe fails.
   hasConfiguredAccess?(): Promise<boolean>;
   available(signal?: AbortSignal): Promise<boolean>;
+  // A routed request was refused for this account within the last few minutes: automatic routing skips it.
   accountRefused?(): boolean;
+  // Any refusal is on record (from setup, an availability read or a request): no new signup starts.
+  refusalRecorded?(): boolean;
   acceptsRequest?(request: ModelRequest): boolean;
   quotaWindow?(): QuotaWindow | undefined;
   quotaObserved?(): ObservedQuota | undefined;

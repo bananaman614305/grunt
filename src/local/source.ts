@@ -9,7 +9,7 @@ import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-ty
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
-import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, toolHold, withRoutingWorkload } from './routing-history.js';
+import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, quotaHintSeconds, toolHold, withRoutingWorkload } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -228,7 +228,7 @@ export class Sources {
       && this.dispatchEligible(id);
   }
   needsSignup(id: string) {
-    if (this.sources.find(source => source.id === id)?.accountRefused?.()) return false;
+    if (this.sources.find(source => source.id === id)?.refusalRecorded?.()) return false;
     if (!this.observation.needsSignup(id)) return false;
     const cooldown = this.registeredRouter?.cooldown(id, false);
     if (cooldown && cooldown.until > (this.routing?.now ?? Date.now)()) {
@@ -368,7 +368,7 @@ export class Sources {
       }
     };
     const eligible = (): MaintenanceResult | undefined => {
-      if (source.accountRefused?.()) return { outcome: 'deferred', code: 'refused' };
+      if (source.refusalRecorded?.()) return { outcome: 'deferred', code: 'refused' };
       if (this.disabledModels.has(id) || this.router && !this.router.listed(id)) return { outcome: 'deferred', code: 'not_installed' };
       if (this.pending.has(id) || this.verifying.has(id)) return { outcome: 'deferred', code: 'foreground' };
       const snapshot = this.status(), state = snapshot.sources.find(source => source.id === id)!;
@@ -445,10 +445,10 @@ export class Sources {
       const failure = signal.aborted ? new SourceError('timeout', 'Maintenance request timed out')
         : error instanceof SourceError ? error : new SourceError('upstream', 'Maintenance request failed');
       if (failure.code === 'cancelled') return { outcome: 'deferred', code: 'cancelled' };
-      const retryAfter = failure.code === 'quota' && typeof failure.retryAfter === 'number' && Number.isFinite(failure.retryAfter) && failure.retryAfter >= 0 ? failure.retryAfter : undefined;
+      const retryAfter = failure.code === 'quota' ? quotaHintSeconds(failure) : undefined;
       // A maintenance check is not a routed request: its failure is shown in status but never benches the
       // route or extends a bench. The next real request decides.
-      this.observation.failed(id, failure.code, retryAfter, undefined, undefined, false, true);
+      this.observation.failed(id, failure.code, retryAfter);
       const retryAt = retryAfter === undefined ? undefined : now() + retryAfter * 1000;
       return { outcome: 'failed', code: failure.code, ...(retryAt !== undefined && Number.isFinite(retryAt) ? { retryAt } : {}) };
     } finally {
@@ -605,7 +605,10 @@ export class Sources {
     const toolsRequired = automatic && needsFunctionTools(request);
     const router = this.registeredRouter;
     const textRequest = router ? textOnlyImageHistory(request) : request;
-    const candidates = toolsRequired ? [...pool] : automatic ? pool : pool.filter(s => s.id === request.model);
+    // On tool turns a route with a recent tool anomaly is tried after the others instead of being skipped.
+    const candidates = toolsRequired
+      ? [...pool].sort((a, b) => Number(this.observation.hasToolAnomaly(a.id)) - Number(this.observation.hasToolAnomaly(b.id)))
+      : automatic ? pool : pool.filter(s => s.id === request.model);
     const workload = currentRoutingWorkload(request);
     const nativePeerAfter = (source: Source, index: number) => {
       if (!toolsRequired || !router || !bridgedTools(source)) return -1;
@@ -629,9 +632,9 @@ export class Sources {
       const source = candidates[index]!;
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
-      const toolBlock = toolsRequired ? this.observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source) : undefined;
+      const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
       const blocked = toolBlock ?? (this.pending.has(source.id) ? 'pending_setup'
-        : automatic && this.retired(source.id) ? 'retired'
+        : automatic && this.retired(source.id) ? 'retired' : automatic && this.registeredRouter?.trialBusy(source.id) ? 'trial_in_progress'
         : imageUnsupported && !textRequest ? 'input_unsupported'
         : this.chainRouter && this.chainRouter.registered(source.id)
           && !(automatic ? this.dispatchEligible(source.id) : this.chainRouter.listed(source.id) && !this.disabledModels.has(source.id))
@@ -669,6 +672,7 @@ export class Sources {
       this.observeRoute(source.id, !automatic ? 'explicit' : attempted || pool !== this.sources ? 'fallback' : undefined);
       attempted = true;
       let completion: Completion;
+      const release = automatic ? this.registeredRouter?.claimTrial(source.id) ?? (() => {}) : () => {};
       const admittedAt = (this.routing?.now ?? Date.now)();
       try { completion = await this.attempt(source, payload, signal); }
       catch (error) {
@@ -691,7 +695,8 @@ export class Sources {
           last = failure;
         }
         continue;
-      }
+      } finally { release(); }
+      this.registeredRouter?.succeeded(source.id);
       console.error(`grunt source: ${source.id} answered model ${this.safeModel(request.model)}`);
       answeredBy.set(completion, source.id);
       return completion;

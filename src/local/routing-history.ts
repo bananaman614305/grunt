@@ -50,7 +50,7 @@ async function writeInputLimit(tx: Transaction, source: string, change: InputLim
   }
 }
 
-export interface RoutingHistorySnapshot { inputLimits?: (InputLimit & { source: string })[]; gates?: { source: string; strikes: number }[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
+export interface RoutingHistorySnapshot { inputLimits?: (InputLimit & { source: string })[]; gates?: { source: string; strikes: number; at: number }[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
 const workloads = new AsyncLocalStorage<RoutingWorkload>();
 export const activeRoutingWorkload = () => workloads.getStore();
 export function badToolReply(error: SourceError) {
@@ -59,6 +59,10 @@ export function badToolReply(error: SourceError) {
     (reason === 'response_tools' || reason === 'response_empty' || reason === 'response_content');
 }
 export type ToolOutcome = 'bad' | 'success' | 'other_failure';
+// Bad tool replies count toward a tool anomaly only while the last one is this recent.
+export const TOOL_FAULT_WINDOW_MS = 60 * 60 * 1000;
+export const liveToolStrikes = (strikes: number, at: number, now: number) =>
+  Number.isFinite(at) && now - at <= TOOL_FAULT_WINDOW_MS ? strikes : 0;
 export const nextToolStrikes = (strikes: number, outcome: ToolOutcome) =>
   outcome === 'bad' ? Math.min(2, strikes + 1) : outcome === 'other_failure' && strikes >= 2 ? 2 : 0;
 export const toolFailureSignature = (signature?: string) => signature?.split(':')[2] === 'response_tools';
@@ -128,10 +132,19 @@ export function bareRateLimit(error: SourceError) {
 export function localRequestRefusal(error: SourceError) {
   return sizeRefusal(error) || sanitizeSafeDiagnosticMetadata(error.diagnostics).failureReason?.startsWith('request_') === true;
 }
-// A quota failure read from a provider's HTTP response may bench for as long as its retry hint says. A quota a
-// source derived itself (an account allowance, a daily counter, a busy lock) benches for at most MAX_BENCH_SECONDS.
+// A provider's rate-limit reply (HTTP 429) may bench for as long as its retry hint says. Any other quota hint,
+// including one a source derived itself (an account allowance, a daily counter, a busy lock), benches for at most
+// MAX_BENCH_SECONDS.
+export const MAX_PROVIDER_HINT_SECONDS = 24 * 60 * 60;
 export function providerQuotaHint(error: SourceError) {
-  return error.code === 'quota' && error.diagnostics?.httpStatus !== undefined;
+  return error.code === 'quota' && (error.diagnostics?.httpStatus === 429 || error.rateLimited === true);
+}
+// The one deadline a quota failure's retry hint sets, for routing and status alike: a provider rate-limit
+// (HTTP 429) hint up to a day, any other hint up to MAX_BENCH_SECONDS. Undefined without a usable hint.
+export function quotaHintSeconds(error: SourceError) {
+  const hint = error.retryAfter;
+  if (hint === undefined || !Number.isFinite(hint) || hint < 0) return undefined;
+  return Math.min(providerQuotaHint(error) ? MAX_PROVIDER_HINT_SECONDS : MAX_BENCH_SECONDS, hint);
 }
 // A valid server retry hint supplies the delay independently of the failure class.
 export function upstreamRetryHint(error: SourceError) {
@@ -378,6 +391,15 @@ export class RoutingHistory {
           }
         }));
       }
+      const gateColumns = 'PRAGMA table_info(routing_tool_gate)';
+      if (!(await client.execute(gateColumns)).rows.some(row => row.name === 'at')) {
+        await history.run(() => history.transaction(async tx => {
+          // Older rows get time 0, so strikes recorded before fault windows existed have already expired.
+          if (!(await tx.execute(gateColumns)).rows.some(row => row.name === 'at')) {
+            await tx.execute('ALTER TABLE routing_tool_gate ADD COLUMN at REAL NOT NULL DEFAULT 0');
+          }
+        }));
+      }
       await client.execute('CREATE TABLE IF NOT EXISTS routing_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
       if (!(await client.execute({ sql: 'SELECT 1 FROM routing_meta WHERE key=?', args: [INPUT_LIMIT_RESET] })).rows.length) {
         await history.run(() => history.transaction(async tx => {
@@ -443,12 +465,14 @@ export class RoutingHistory {
   }
   // A bad tool reply adds a strike (two mark a tool anomaly). A successful turn clears them. Another
   // failure clears strikes below the threshold but leaves an anomaly for a success to clear.
-  toolOutcome(source: string, outcome: ToolOutcome): Promise<number> {
+  toolOutcome(source: string, outcome: ToolOutcome, now = Date.now()): Promise<{ strikes: number; at: number }> {
     return this.run(() => this.transaction(async tx => {
-      const row = (await tx.execute({ sql: 'SELECT strikes FROM routing_tool_gate WHERE source=?', args: [source] })).rows[0];
-      const strikes = nextToolStrikes(row ? Number(row.strikes) : 0, outcome);
-      await tx.execute({ sql: 'INSERT INTO routing_tool_gate VALUES (?,?) ON CONFLICT(source) DO UPDATE SET strikes=excluded.strikes', args: [source, strikes] });
-      return strikes;
+      const row = (await tx.execute({ sql: 'SELECT strikes,at FROM routing_tool_gate WHERE source=?', args: [source] })).rows[0];
+      const previous = row ? liveToolStrikes(Number(row.strikes), Number(row.at), now) : 0;
+      const strikes = nextToolStrikes(previous, outcome);
+      const at = outcome === 'bad' ? now : row ? Number(row.at) : 0;
+      await tx.execute({ sql: 'INSERT INTO routing_tool_gate(source,strikes,at) VALUES (?,?,?) ON CONFLICT(source) DO UPDATE SET strikes=excluded.strikes,at=excluded.at', args: [source, strikes, at] });
+      return { strikes, at };
     }));
   }
   clearToolGate(source: string) {
@@ -463,8 +487,8 @@ export class RoutingHistory {
           (result.inputLimits ??= []).push({ source: row.source, ceiling: row.ceiling, revision: row.revision });
         }
       }
-      for (const row of (await this.client.execute('SELECT source,strikes FROM routing_tool_gate LIMIT 500')).rows) {
-        if (typeof row.source === 'string' && identifier.test(row.source)) (result.gates ??= []).push({ source: row.source, strikes: Number(row.strikes) });
+      for (const row of (await this.client.execute('SELECT source,strikes,at FROM routing_tool_gate LIMIT 500')).rows) {
+        if (typeof row.source === 'string' && identifier.test(row.source)) (result.gates ??= []).push({ source: row.source, strikes: liveToolStrikes(Number(row.strikes), Number(row.at), now), at: Number(row.at) });
       }
       for (const row of (await this.client.execute({ sql: 'SELECT source,profile,value FROM routing_performance WHERE at>=? AND at<=? ORDER BY at DESC LIMIT 500', args: [cutoff, now] })).rows) {
         if (typeof row.source !== 'string' || !identifier.test(row.source) || typeof row.profile !== 'string' || !profiles.has(row.profile)) continue;
@@ -535,6 +559,10 @@ export class RoutingHistory {
     const keep = afterRoutingSuccess(old, at, tools ? at : -1, verified);
     if (keep) await tx.execute({ sql: 'UPDATE routing_backoff SET value=?,at=? WHERE source=?', args: [backoffRow(keep), Math.max(keep.at, keep.tool?.at ?? 0), source] });
     else await tx.execute({ sql: 'DELETE FROM routing_backoff WHERE source=?', args: [source] });
+  }
+  // Clear holds recorded at or before `at` after a reply that started after them (same clock tick included).
+  recoverHolds(source: string, at: number, tools: boolean): Promise<void> {
+    return this.run(() => this.transaction(tx => this.recover(tx, source, at, tools, true)));
   }
   clear(source: string, at = Date.now(), tools = true): Promise<void> {
     return this.run(() => this.transaction(async tx => {
