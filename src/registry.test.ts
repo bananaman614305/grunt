@@ -22,15 +22,12 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
   expect(isDeclarativeAppAdapter(omi)).toBe(true);
   expect(omi?.declarativeApp?.installer).toEqual({ type: 'npm', package: '@builditomi/cli', bin: 'omi' });
-  const atlarix = bundledRegistry.adapters.find(adapter => adapter.id === 'atlarix');
-  expect(isDeclarativeAppAdapter(atlarix)).toBe(true);
-  expect(atlarix?.declarativeApp?.installer).toEqual({ type: 'npm', package: 'atlarix', bin: 'atlarix' });
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect(bundledRegistry.adapters.some(a => /qwen|freebuff|apinex/.test(a.id))).toBe(false);
   // The owner excludes Cloudflare Qwen; the Cloudflare route pins Gemma 4.
   expect(bundledRegistry.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
   // Weak/tiny and unmeasured non-DeepSeek routes stay configured in the registry strictly as last-resort (`fit: 'poor'`).
-  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot', 'atlarix'];
+  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot'];
   for (const id of lastResortIds) {
     const adapter = bundledRegistry.adapters.find(a => a.id === id);
     expect(adapter, id).toBeDefined();
@@ -173,9 +170,6 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
   expect(publishedV2.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV3.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV4.adapters.some(adapter => adapter.id === 'copilot' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
-  expect(publishedV2.adapters.some(adapter => adapter.id === 'atlarix' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
-  expect(publishedV3.adapters.some(adapter => adapter.id === 'atlarix' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
-  expect(publishedV4.adapters.some(adapter => adapter.id === 'atlarix' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
   for (const feed of [publishedV1, publishedV2, publishedV3, publishedV4]) {
     expect(feed.adapters.some(adapter => adapter.id === 'opper')).toBe(false);
@@ -633,6 +627,23 @@ it('publishes the new app transports only in v5 and skips future transports duri
   }
   expect(validateRegistry(publishedV1Registry(registry)).adapters.map(adapter => adapter.id)).toEqual([stable.id]);
   expect(validateRegistry(validateRegistry({ ...bundledRegistry, adapters: [future] })).adapters).toEqual([]);
+});
+
+it('validates and publishes the shipped v5-apps overlay with Hermes CLI only in v5', async () => {
+  const overlay = JSON.parse(await readFile(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
+  const v5 = publishedV5Registry(bundledRegistry, overlay);
+  expect(validateRegistry(v5)).toEqual(v5);
+  expect(Date.parse(v5.published)).toBeGreaterThan(Date.parse(bundledRegistry.published));
+  const hermes = v5.adapters.find(adapter => adapter.id === 'hermes');
+  expect(isDeclarativeAppAdapter(hermes)).toBe(true);
+  expect(hermes?.model).toBe('stepfun/step-3.7-flash:free');
+  expect(hermes?.declarativeApp?.installer).toEqual({ type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' });
+  expect(hermes?.declarativeApp?.transport.type).toBe('pty-tui');
+  expect(hermes?.declarativeApp?.auth.type).toBe('device-code');
+  expect(v5.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(0.2);
+  for (const feed of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
+    expect(feed(v5).adapters.some(adapter => adapter.id === 'hermes')).toBe(false);
+  }
 });
 
 it.each([

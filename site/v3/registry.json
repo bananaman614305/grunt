@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-04T01:40:00.002Z",
+  "published": "2026-12-04T02:20:00.002Z",
   "adapters": [
     {
       "id": "opencode",
@@ -74,7 +74,7 @@
       "id": "mistral-vibe",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -87,7 +87,7 @@
       "id": "livekit",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -101,7 +101,7 @@
       "id": "pollinations",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -114,7 +114,7 @@
       "id": "beatapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -128,7 +128,7 @@
       "id": "perch",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -141,7 +141,7 @@
       "id": "kenari",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -155,7 +155,7 @@
       "id": "numes",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -167,7 +167,7 @@
       "id": "openference",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -181,7 +181,7 @@
       "id": "darus",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -195,7 +195,7 @@
       "id": "aperture-ai",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -209,7 +209,7 @@
       "id": "reflection-beam",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -221,7 +221,7 @@
       "id": "millionseek",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -235,7 +235,7 @@
       "id": "freepi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -249,7 +249,7 @@
       "id": "omi",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -314,74 +314,10 @@
       }
     },
     {
-      "id": "atlarix",
-      "kind": "agent",
-      "tier": "experimental",
-      "weight": 0.009523809523809523,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:app",
-      "signup": "https://www.atlarix.dev/auth/cli",
-      "fit": "poor",
-      "hints": "On www.atlarix.dev/auth/cli press 'Continue with GitHub' (or 'Continue with Google') and choose the Squire-connected account, authorize Atlarix if asked, then type the device code from user_code into the code input and press 'Approve' on the confirmation screen. Once the page confirms the CLI is connected, choose DONE. Stay strictly on the free Hobby plan (Atlarix Auto). Never choose Atlarix Pro ($19/mo), top up Atlarix Core credits, open billing, or add a payment method.",
-      "declarativeApp": {
-        "execution": "delegated",
-        "installer": {
-          "type": "npm",
-          "package": "atlarix",
-          "bin": "atlarix"
-        },
-        "auth": {
-          "type": "device-code",
-          "command": [
-            "login",
-            "--device"
-          ],
-          "allowedOrigins": [
-            "https://www.atlarix.dev",
-            "https://atlarix.dev"
-          ],
-          "urlPattern": "^https://(?:www\\.)?atlarix\\.dev/auth/cli",
-          "codePattern": "^\\s*([A-Z0-9]{4}-[A-Z0-9]{4})\\s*$",
-          "authFile": ".config/Atlarix/supabase-auth-cli.enc"
-        },
-        "transport": {
-          "type": "oneshot-exec",
-          "args": [
-            "run",
-            "--mode",
-            "plan",
-            "--dont-ask",
-            "--model",
-            "auto",
-            "--prompt-file",
-            "{{promptFile}}"
-          ],
-          "promptInput": "file",
-          "output": {
-            "format": "plain"
-          },
-          "errors": {
-            "quota": "allowance|quota|limit|429|402|credits|upgrade",
-            "loggedOut": "Sign in to use Atlarix Core|atlarix login|not signed in|unauthorized|401"
-          }
-        },
-        "env": {
-          "DO_NOT_TRACK": "1",
-          "NO_BROWSER": "1"
-        },
-        "disclosure": "Prompts and workspace context pass through Norah Labs' Atlarix Core proxy (which states it does not log or retain prompt content) to Amazon Bedrock on the free Hobby tier (Atlarix Auto, 200K context window; AWS does not train on or share requests with model makers). Atlarix CLI sends product analytics via PostHog; upstream retention and review guarantees are not independently verified.",
-        "policyVersion": "2026-12-01",
-        "policyUrl": "https://atlarix.dev/privacy",
-        "name": "Atlarix CLI"
-      }
-    },
-    {
       "id": "exaone",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -407,7 +343,7 @@
       "id": "inferall",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -433,7 +369,7 @@
       "id": "anyapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -459,7 +395,7 @@
       "id": "orcarouter",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -485,7 +421,7 @@
       "id": "zai",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text"
       ],
@@ -510,7 +446,7 @@
       "id": "cloudflare",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.009523809523809523,
+      "weight": 0.009999999999999998,
       "modalities": [
         "text",
         "image"
