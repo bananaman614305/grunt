@@ -1,8 +1,8 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { RefusalSource, ROUTING_REFUSAL_MS, clearRefusalRecordedBefore, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { RefusalSource, ROUTING_REFUSAL_MS, clearRefusalById, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { SourceError, Sources } from './source.js';
 import { bundledRegistry } from '../registry.js';
 import type { ModelRequest, Source } from './source.js';
@@ -20,7 +20,6 @@ it('treats one provider refusal as a short routing bench, still sends a named re
   expect(route.accountRefused()).toBe(true);
   // The refusal keeps automatic routing away briefly, but the wrapper itself never blocks a request. A request
   // that starts after the refusal clears it when it succeeds.
-  now = Date.now() + 5;
   await expect(route.complete(request, new AbortController().signal)).resolves.toEqual({ text: 'served' });
   expect(inner.complete).toHaveBeenCalledOnce();
   await expect(readProviderRefusal(directory, 'beatapi')).resolves.toBeUndefined();
@@ -119,45 +118,28 @@ it('does not let a reply to an older request remove a refusal recorded for a new
   } finally { release(); await sources.close(); }
 });
 
-it('keeps a refusal recorded between an older success reading the record and removing it', async () => {
+it('lets a clearance from a paused success clear only the refusal it saw, never one written after it', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
   const refusal = () => new SourceError('refused', 'forbidden', undefined, undefined, { httpStatus: 403 });
-  await recordProviderRefusal(directory, 'kilo', refusal(), true);
-  const older = (await readProviderRefusal(directory, 'kilo'))!;
-  await new Promise(resolve => setTimeout(resolve, 5));
-  const startedAt = Date.now();
-  await new Promise(resolve => setTimeout(resolve, 5));
-  let fresh: Promise<unknown> | undefined;
-  const removed = await clearRefusalRecordedBefore(directory, 'kilo', startedAt, () => true, async () => {
-    // A newer request is refused while the older success holds the record.
-    fresh = recordProviderRefusal(directory, 'kilo', refusal(), true);
-    await new Promise(resolve => setTimeout(resolve, 50));
-    expect((await readProviderRefusal(directory, 'kilo'))?.refused_at).toBe(older.refused_at);
-  });
-  expect(removed).toBe(true);
-  await fresh;
-  const current = await readProviderRefusal(directory, 'kilo');
-  expect(current).toBeDefined();
-  expect(Date.parse(current!.refused_at)).toBeGreaterThan(startedAt);
-  expect(new RefusalSource({ id: 'kilo', available: async () => true, complete: async () => ({ text: '' }) }, directory).accountRefused()).toBe(true);
+  const route = new RefusalSource({ id: 'kilo', available: async () => true, complete: async () => ({ text: '' }) }, directory);
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'older-refusal');
+  // The old holder saw 'older-refusal' and pauses; another writer records a fresh refusal; the holder resumes.
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'fresh-refusal');
+  await clearRefusalById(directory, 'kilo', 'older-refusal');
+  expect(route.accountRefused()).toBe(true);
+  expect((await readProviderRefusal(directory, 'kilo'))?.id).toBe('fresh-refusal');
+  await clearRefusalById(directory, 'kilo', 'fresh-refusal');
+  expect(route.accountRefused()).toBe(false);
+  await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
 });
 
-it('waits for another process holding the refusal lock before comparing and removing the record', async () => {
+it('clears a refusal when a named request that started after it succeeds in the same clock tick', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
-  const refusal = () => new SourceError('refused', 'forbidden', undefined, undefined, { httpStatus: 403 });
-  await recordProviderRefusal(directory, 'kilo', refusal(), true);
-  await new Promise(resolve => setTimeout(resolve, 5));
-  const startedAt = Date.now();
-  await new Promise(resolve => setTimeout(resolve, 5));
-  // Another process takes the lock and records a newer refusal.
-  const lock = join(directory, 'refused-providers', 'kilo.json.lock');
-  await writeFile(lock, '', { mode: 0o600 });
-  let settled = false;
-  const clearing = clearRefusalRecordedBefore(directory, 'kilo', startedAt).finally(() => { settled = true; });
-  await new Promise(resolve => setTimeout(resolve, 50));
-  expect(settled).toBe(false);
-  await writeFile(join(directory, 'refused-providers', 'kilo.json'), JSON.stringify({ reason: 'HTTP 403', http_status: 403, refused_at: new Date().toISOString(), routed: true }), { mode: 0o600 });
-  await rm(lock);
-  await expect(clearing).resolves.toBe(false);
-  expect(new RefusalSource({ id: 'kilo', available: async () => true, complete: async () => ({ text: '' }) }, directory).accountRefused()).toBe(true);
+  await recordProviderRefusal(directory, 'kilo', new SourceError('refused', 'forbidden', undefined, undefined, { httpStatus: 403 }), true);
+  const refusedAt = Date.parse((await readProviderRefusal(directory, 'kilo'))!.refused_at);
+  // The wrapper's clock never moves past the refusal's own timestamp.
+  const route = new RefusalSource({ id: 'kilo', available: async () => true, complete: async () => ({ text: 'served' }) }, directory, () => refusedAt);
+  expect(route.accountRefused()).toBe(true);
+  await expect(route.complete(request, new AbortController().signal)).resolves.toEqual({ text: 'served' });
+  expect(route.accountRefused()).toBe(false);
 });
