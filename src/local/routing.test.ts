@@ -807,12 +807,11 @@ it('treats an elapsed cold-probe budget with pending probes as transient rather 
   }
 });
 
-it.each(['request_size', 'empty truncation'] as const)('learns a route input ceiling after %s and clears it on larger success', async mode => {
+it('learns a route input ceiling after an explicit size refusal and clears it on larger success', async () => {
   const primary = source('opencode'), backup = source('kilo');
   let limit = 20;
   vi.mocked(primary.complete).mockImplementation(async input => {
     if (estimatedInputTokens(input) <= limit) return { text: 'primary' };
-    if (mode === 'empty truncation') return { text: '', finishReason: 'length' };
     throw requestRefusal('too large', 'request_size');
   });
   const observe = vi.fn();
@@ -831,6 +830,23 @@ it.each(['request_size', 'empty truncation'] as const)('learns a route input cei
     limit = 60;
     expect(await send('explicit', 25, primary.id)).toEqual({ text: 'primary' });
     expect(await send('recovered', 25)).toEqual({ text: 'primary' });
+  } finally { await router.close(); }
+});
+
+it('does not learn an input ceiling from a reply cut at the output limit', async () => {
+  // A reasoning model given a tiny max_tokens can spend it all before any text.
+  const primary = source('opencode'), backup = source('kilo');
+  let truncate = true;
+  vi.mocked(primary.complete).mockImplementation(async () => truncate ? { text: '', finishReason: 'length' } : { text: 'primary' });
+  const router = new StickyRouter([primary, backup], { registry: () => launchRegistry, random: () => 0 });
+  const send = (sessionId: string, model = 'grunt') => router.complete({
+    ...request, model, sessionId, messages: [{ role: 'user', content: 'say hi' }]
+  }, AbortSignal.timeout(2000));
+  try {
+    expect(await send('first')).toEqual({ text: 'kilo done' });
+    truncate = false;
+    expect(await send('second')).toEqual({ text: 'primary' });
+    expect(primary.complete).toHaveBeenCalledTimes(2);
   } finally { await router.close(); }
 });
 

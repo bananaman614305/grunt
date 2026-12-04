@@ -236,7 +236,13 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   a tool turn succeeds or a synthetic function probe returns the requested valid call.
   An overlapping outage or quota hold keeps its own deadline. Text turns can
   resume when that deadline passes while tool turns still await tool recovery. Quota failures use the provider's reset time instead;
-  successful recovery preserves that quota deadline. Missing installations
+  successful recovery preserves that quota deadline. An HTTP 429 with no
+  retry hint is treated as a short rate limit: one minute, doubling on each
+  repeat after the pause up to one hour, and reset by a success. HTTP 402 and other
+  quota failures without a hint keep the one-hour hold. Only an explicit context
+  or size refusal teaches a route an input limit; a reply cut at the output
+  limit does not. Routing history drops limits stored by older versions once,
+  since some were learned from such replies. Missing installations
   and expired logins stay barred until a successful health check.
   On the first upgrade to Kilo's free-model rotation, routing history clears
   the legacy Particle-only Kilo quota hold so other free models can be tried.
