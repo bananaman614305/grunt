@@ -33,8 +33,8 @@ export interface RouteSkip {
   refusedRequest?: boolean;
 }
 
-// Returned when every candidate route failed or is unavailable. `terminal` distinguishes
-// hard global exhaustion (HTTP 402, stop retrying) from a short transient wait (HTTP 429).
+// Returned when every candidate route failed or is unavailable. `terminal` distinguishes global
+// exhaustion (code globally_exhausted) from a short transient wait. Both answer HTTP 429 with Retry-After.
 export class PoolExhaustedError extends SourceError {
   readonly terminal: boolean;
   readonly poolState: 'transient_error' | 'globally_exhausted';

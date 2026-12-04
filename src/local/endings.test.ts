@@ -105,7 +105,7 @@ it('rejects non-empty length-truncated replies without a required tool call over
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'zro', cwd: '/tmp', messages: [{ role: 'user', content: 'read file' }], tools: [readTool], tool_choice: 'required' })
     });
-    expect(res.status).toBe(429);
+    expect(res.status).toBe(503);
     expect(explicit.pool.status().sources.find(s => s.id === 'zro')).toMatchObject({ state: 'error', toolRoutable: false });
     expect(explicit.healthy.complete).not.toHaveBeenCalled();
   } finally { await explicit.pool.close(); }

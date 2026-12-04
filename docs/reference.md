@@ -58,14 +58,14 @@ no secrets, confidential business information or other people’s personal data.
 
 An image in the newest user message or a tool result the assistant still needs
 to act on requires an image-capable adapter. Text-only adapters get short
-placeholders for earlier images. See the [routing details](router.md#2-score-back-off-retirement).
+placeholders for earlier images. See the [routing details](router.md#2-switching-model-score-back-off).
 
 Automatic selection (`grunt`) sends requests containing function tools
 only to sources that return tool calls to the caller's harness. Native API
 sources forward function definitions; validated JSON bridges return correlated
 calls for the caller's harness to execute. Native sources are drawn first and a
 JSON bridge (Mistral Vibe, Perch, Pollinations) only when none is eligible, see
-[native tool sources first](router.md#2-score-back-off-retirement). A bridge tells the
+[native tool sources first](router.md#2-switching-model-score-back-off). A bridge tells the
 model that every listed tool can be called in this reply, several at once, and that
 the caller's harness runs them. It names no particular harness, and its call ids
 keep their opaque `pi_` prefix. OpenCode runs its own delegate tools
@@ -1318,14 +1318,15 @@ still use the provider's Retry-After. Kenari uses its
 documented midnight reset when the response identifies daily exhaustion and
 omits Retry-After. Nous and Vikey also consume documented reset metadata.
 In registry routing, other upstream failures, timeouts and provider refusals
-switch immediately under the [router back-off and retirement policy](router.md#2-score-back-off-retirement).
+switch immediately under the [router back-off policy](router.md#2-switching-model-score-back-off).
 Caller cancellation stops the chain.
 When no eligible adapter remains, the API distinguishes short transient waits
-from hard global exhaustion: if a route will recover within 60 seconds, the API returns HTTP 429 with
-`Retry-After` and `X-Grunt-Pool-State: transient_error`; otherwise it fails
-fast with HTTP 402, `x-should-retry: false`, no `Retry-After`,
+from global exhaustion: if a route will recover within 60 seconds, the API returns HTTP 429 with
+`Retry-After` and `X-Grunt-Pool-State: transient_error`; otherwise it returns
+HTTP 429 with `Retry-After` (the earliest known reset, or 60 seconds),
 `X-Grunt-Pool-State: globally_exhausted`, and `error.code: "globally_exhausted"`
-so coding harnesses stop spinning and show the cause to the user. Agent
+so the user sees the cause. Grunt never answers its own exhaustion with HTTP 402:
+benches are short, and clients such as Claude Code and Codex stop on 402. Agent
 adapters return final text, so streaming headers are sent after completion;
 quota and exhaustion failures retain their HTTP status.
 
@@ -1523,9 +1524,9 @@ token counts, a usage block is checked as before, and a provider that answers
 with a single JSON body is parsed as before. The `/api/status` and `/v1/models`
 entitlement check is reused for 60 seconds and discarded by any failed
 completion. Slow upstream failures (HTTP 502, 503, 504 or 524, a connection
-reset, a cut stream, or a missed output deadline) bench the route for 30
-minutes, doubling per consecutive one to 2 hours; a success resets the count and
-a provider Retry-After wins. Retirement is unchanged.
+reset, a cut stream, or a missed output deadline) bench the route for at most
+15 minutes (the router caps the source's longer policy); a success resets the
+count and a provider Retry-After wins. Failure streaks never retire the route.
 
 `freepi` pins `deepseek-v4.1-flash` and verifies the observed upstream model.
 Use `npx usegrunt add freepi` for its GitHub device signup; setup automatically

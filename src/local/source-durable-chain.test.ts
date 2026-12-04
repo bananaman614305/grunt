@@ -41,7 +41,7 @@ it('exposes exact cold-restored quota deadlines in a mixed fixed-chain status wi
   expect((await store.snapshot(now)).performance).toEqual([]);
 });
 
-it('honors restored quota before a mixed foreground attempt and resumes the same fixed order after expiry', async () => {
+it('honors restored quota for automatic routing, lets a named request through, and resumes the same fixed order after expiry', async () => {
   let now = 10000; const until = 70003;
   vi.spyOn(Date, 'now').mockImplementation(() => now);
   const { pool, legacy, held, fallback } = await restarted(now, until);
@@ -49,10 +49,12 @@ it('honors restored quota before a mixed foreground attempt and resumes the same
   vi.mocked(legacy.complete).mockImplementation(async () => { order.push('codex'); throw new SourceError('upstream', 'synthetic'); });
   vi.mocked(held.complete).mockImplementation(async () => { order.push('perch'); return { text: 'perch' }; });
   vi.mocked(fallback.complete).mockImplementation(async () => { order.push('kilo'); return { text: 'kilo' }; });
-  await expect(pool.complete({ ...request, model: 'perch' }, new AbortController().signal)).rejects.toBeInstanceOf(SourceError);
-  expect(held.available).not.toHaveBeenCalled(); expect(held.complete).not.toHaveBeenCalled();
   expect((await pool.complete(request, new AbortController().signal)).text).toBe('kilo');
   expect(order).toEqual(['codex', 'kilo']);
+  expect(held.complete).not.toHaveBeenCalled();
+  // A request that names the held source still reaches it.
+  expect((await pool.complete({ ...request, model: 'perch' }, new AbortController().signal)).text).toBe('perch');
+  expect(held.complete).toHaveBeenCalledOnce();
   now = until + 1; order.length = 0;
   expect((await pool.complete(request, new AbortController().signal)).text).toBe('perch');
   expect(order).toEqual(['codex', 'perch']);

@@ -61,3 +61,15 @@ it.each([
   expect(controlPayloads.every(payload => JSON.stringify(payload) === JSON.stringify(controlPayloads[0]))).toBe(true);
   expect(result.turns.filter(turn => turn.scenario === 'repair-then-verify').map(turn => turn.passed)).toEqual([true, true, true, true]);
 });
+
+it('records Grunt\'s own error code and a body excerpt so a Grunt-made failure differs from a provider failure', async () => {
+  const body = { error: { type: 'pool_exhausted', code: 'globally_exhausted', message: 'Grunt pool globally exhausted: no eligible adapter' } };
+  const fetcher = async () => Response.json(body, { status: 429, headers: { 'Retry-After': '60', 'X-Grunt-Pool-State': 'globally_exhausted' } });
+  const report = await qualifyToolRoute({ baseUrl: 'http://127.0.0.1:8788/v1', source: 'tokenharbor', fetcher });
+  expect(report.qualified).toBe(false);
+  expect(report.turns[0]).toMatchObject({
+    passed: false, httpStatus: 429, errorCode: 'globally_exhausted', errorType: 'pool_exhausted',
+    retryAfter: '60', poolState: 'globally_exhausted', failure: 'HTTP 429 globally_exhausted'
+  });
+  expect(report.turns[0]!.bodyExcerpt).toContain('Grunt pool globally exhausted');
+});

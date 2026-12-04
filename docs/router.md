@@ -6,8 +6,8 @@ A listed route can serve a live model alias from the human-maintained list in
 The daemon opens admitted routes in weight order until its warm reserve is full
 (default four routes, configurable with `GRUNT_MAX_OPEN_ROUTES`). The signup driver selection and handoff rules
 are described below. Every request records success, failure and latency
-per route. The router turns that record into a score and a back-off, and
-retires a route that keeps failing. Every six hours the daemon re-reads the
+per route. The router turns that record into a score and a short back-off
+(a bench). Only a real routed request can bench a route, and any success clears it. Every six hours the daemon re-reads the
 registry and runs the same pass again. This reuses `StickyRouter`,
 `SourceStatus`, `RegistrySync`, `SourceRecovery` and `setupFallbacks`. There is
 no new service.
@@ -98,7 +98,7 @@ enables acquisition.
   defers the failed signup, switching drivers before subsequent signups and the
   deferred retry pass.
 
-## 2. Switching model, score, back-off, retirement
+## 2. Switching model, score, back-off
 
 ### Four-rule switching model
 
@@ -107,7 +107,7 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 1. **Check admission and runtime health.** Each live catalog selection must belong
    to the listed adapter's model pool and the global allowlist. An empty
    intersection refuses the request before inference. The router prefers healthy
-   routes and allows a degraded route its bounded recovery trial.
+   routes; a degraded route keeps a small share of traffic.
 2. **Pin each session to one provider.**
    Conversations across all three local API surfaces (`/v1/chat/completions`,
    `/v1/messages`, `/v1/responses`) are keyed by an explicit session ID when
@@ -139,7 +139,7 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
    Once a session is pinned to a healthy primary provider, it stays pinned
    across turns without mid-session speed-chasing or performance switches. It
    switches providers **only** when:
-   - the pinned provider fails, hits quota, becomes unavailable/retired, or
+   - the pinned provider fails, hits quota, becomes unavailable or benched, or
      cannot satisfy the turn's required capability (function tools or image
      input) before stream commit;
    - the bound route is degraded and a healthy route becomes eligible;
@@ -149,14 +149,19 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 4. **Fail over cleanly within tier order.**
    When a pinned provider fails before stream commit (replay-safe error), Grunt
    benches that provider according to its cooldown rules and draws the next
-   eligible idle route in health order (native function-tool routes before JSON-bridged peers), carrying a working-tree/output handoff when needed.
+   eligible idle route by weight (healthy native function-tool routes weigh more than degraded or JSON-bridged peers), carrying a working-tree/output handoff when needed.
 
 ### Details
 
 - **Score.** Each success or failure updates the route's reliability, latency
   and failure cost in `SourceStatus`, and this persists in routing history.
-  Within the winning health rank, the draw combines the catalog weight,
-  fresh fleet health and workload-specific local reliability and latency.
+  The draw combines the catalog weight, fresh fleet health and
+  workload-specific local reliability and latency. A degraded route, a route
+  with a tool anomaly on tool turns, and a route whose admission read said no
+  (with no real success since its last real failure) each draw with
+  `DEGRADED_SHARE` (0.1) of their weight. A JSON-bridged route draws with
+  `EMULATED_TOOLS_SHARE` (0.25) of its weight on a tool turn while a healthy
+  native route is open. None of these is skipped.
   The distribution and fleet fallback are described in §4.
 - **Idle first.** A first draw and a fallback (the bound source failed or is
   benched) prefer routes with no active request within the winning health rank
@@ -188,9 +193,11 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 - **Scope.** Browser-web-chat and desktop-IDE scraping are outside the adapter policy.
 
   On fresh automatic tool draws, fixed-chain selection, failover and hedges,
-  Grunt prefers healthy native tools within the same health rank. A tool-capable CLI
-  can carry a healthy pinned session or serve when no healthy native peer is open. Live tool faults
-  quarantine either kind of route on tool turns. A session pinned on an
+  Grunt prefers healthy native tools by weight. A tool-capable CLI
+  can carry a healthy pinned session and keeps a reduced share otherwise. Two
+  consecutive bad tool replies (with no successful turn between them) mark a
+  tool anomaly, which lowers the route's share of tool turns; the next
+  successful turn clears it. A session pinned on an
   ineligible route during a text turn switches with a handoff when tools are
   attached.
 
@@ -202,7 +209,10 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   It also checks schema-valid arguments and correlated tool-result continuation
   in a coding sequence. Every turn must stream its first content, reasoning or tool
   delta in under ten seconds. Use the report for the exact model and adapter
-  that were tested.
+  that were tested. A failed turn records the HTTP status, Grunt's error code
+  and type, `Retry-After`, the pool state and a short body excerpt, so a
+  failure Grunt made (for example `globally_exhausted`) differs from one a
+  provider returned.
 - **Images.** A request with an image in the newest user message or a tool
   result that the assistant has yet to act on requires an adapter that supports
   image input. If none can handle the request's tools and modality, the router
@@ -211,56 +221,59 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   filename or alt text when the client supplies a label. Surrounding text and
   tool result IDs are preserved. Image-capable adapters receive the original
   image content, including images from earlier turns.
-- **Back-off.** Upstream failures, timeouts and refusals normally bench the
-  route for 15 minutes. Each identical repeat within 6 hours doubles that
-  delay, up to 2 hours. An invalid function-call response starts at 30 seconds
-  instead. Explicit HTTP 5xx retry hints bypass multiplication and are bounded
-  to 1 second–24 hours, except repeated HTTP 529 overload responses, which honor
-  the provider's hint on the first failure, treat concurrent stragglers inside an
-  active cooldown as the same episode, and escalate from a 60-second floor
-  (60s, 120s, 240s, then 15-minute retirement on the 5th) across sequential
-  post-cooldown overload errors. Local request-shape refusals (`failureReason`
-  `request_*`: unsupported tools, a tool schema, oversized prompts exceeding a
-  route's context or byte limit, or tool conversation the adapter refused before
-  any provider was reached) set no back-off at all. Routes declaring a verified
-  hard body cap (`maxRequestBytes`) or an automatic conservative input-token
-  ceiling (`maxInputTokens`) are skipped pre-flight when the prompt exceeds
-  their limit; explicit source selections still reach token-guarded routes so
-  token-efficient prompts or higher-tier accounts are never rejected locally. A
-  source uses a one-minute base for gateway/overload errors (HTTP 502, 503, 504,
-  524, 529), connection resets/timeouts, cut streams and output deadlines. MillionSeek
-  uses a thirty-minute base. Consecutive outages double that delay up to two
-  hours. A parallel failure inside the delay does not extend the slow cooldown.
-  Alternating outage symptoms share one retirement streak. Invalid function
-  calls have their own escalating tool hold. Text successes preserve it until
-  a tool turn succeeds or a synthetic function probe returns the requested valid call.
-  An overlapping outage or quota hold keeps its own deadline. Text turns can
-  resume when that deadline passes while tool turns still await tool recovery. Quota failures use the provider's reset time instead;
-  successful recovery preserves that quota deadline. Missing installations
-  and expired logins stay barred until a successful health check.
-  On the first upgrade to Kilo's free-model rotation, routing history clears
-  the legacy Particle-only Kilo quota hold so other free models can be tried.
-  Other holds and subsequent quota holds from exhausting the pool persist.
-- **Retirement.** On the **5th consecutive failure of the same class**, each within
-  6 hours of the last, the route is retired. Quota failures never count
-  toward this, and neither do local request-shape refusals or hinted server errors
-  outside the outage class. Gateway outages count even with a Retry-After hint. Identical
-  non-quota failures still count during a quota hold. A retired route gets no
-  traffic, including explicitly named requests, until it reopens (below),
-  doesn't count as open (so the next pass opens a replacement), and isn't
-  re-signed up.
-- **Return.** Four things bring a retired route back:
-  - maintenance can check the route when its cooldown expires, under the same
-    cross-process lock and quiet gap as daily checks. A due retired route may
-    take a single live trial when no other eligible route remains. Success
-    clears retirement. Failed trials double the reopen delay up to four hours,
-    with a minimum of the applicable slow-upstream cooldown;
-  - a successful reply, which includes the daily access check (that check
-    probes the source directly);
-  - a newer registry publication that changes its entry (a weight-only change
-    does not count, because every registry write rescales its tier);
-  - a restart more than 6 hours after its last failure, because history keeps
-    back-offs for 6 hours.
+- **Back-off (benches).** Only a real routed request can bench a route. A
+  bench never lasts longer than `MAX_BENCH_SECONDS` (15 minutes) unless the
+  provider itself answered a quota failure with an HTTP status and a retry
+  hint; that hint is honored up to 24 hours. When the bench ends, the next
+  real request tests the route; a failure starts a new short bench, so a dead
+  provider gets at most one real request per bench. Any success clears every
+  bench on the route, a quota bench included.
+  - Upstream failures, timeouts and refusals bench for 15 minutes. An invalid
+    function-call response starts at 30 seconds and doubles per repeat, up to
+    15 minutes. Explicit HTTP 5xx retry hints bypass multiplication and are
+    bounded to 1 second–15 minutes. Repeated HTTP 529 overload responses honor
+    the provider's hint on the first failure, treat concurrent stragglers inside
+    an active cooldown as the same episode, and escalate from a 60-second floor
+    (60s, 120s, 240s, 480s) across sequential post-cooldown overload errors.
+  - A source can opt into a slow-upstream policy for gateway/overload errors
+    (HTTP 502, 503, 504, 524, 529), connection resets/timeouts, cut streams and
+    output deadlines: a one-minute base doubling per consecutive outage, capped
+    at 15 minutes whatever the policy asks for. A parallel failure inside the
+    delay does not extend it. These failures also lower the route's health and
+    weight.
+  - A quota failure without a provider hint benches for 15 minutes. A quota a
+    source derived itself (an account allowance window, a daily counter, a busy
+    lock) benches for at most 15 minutes; status still shows the reported reset.
+  - Local request-shape refusals (`failureReason` `request_*`: unsupported
+    tools, a tool schema, oversized prompts exceeding a route's context or byte
+    limit, or tool conversation the adapter refused before any provider was
+    reached) set no back-off at all. Routes declaring a verified hard body cap
+    (`maxRequestBytes`) or an automatic conservative input-token ceiling
+    (`maxInputTokens`) are skipped pre-flight when the prompt exceeds their
+    limit; explicit source selections still reach token-guarded routes.
+  - Invalid function calls have their own tool hold; text turns can resume while
+    tool turns wait for it. Missing installations and expired logins stay barred
+    until a successful health check.
+  - On the first upgrade to Kilo's free-model rotation, routing history clears
+    the legacy Particle-only Kilo quota hold so other free models can be tried.
+  - Routing history written by older versions can hold a retirement or a bench
+    of hours or days. Grunt reads such a row as one bench of at most 15 minutes
+    from when it was recorded.
+- **Metadata never blocks.** Admission reads (account and allowance reads,
+  model catalogs, availability checks) and maintenance checks only order
+  routes. A route whose read said no stays in the draw with a small share (see
+  Score); a maintenance failure shows in status but neither benches the route
+  nor extends a bench. Missing setup or sign-in still keeps a route out.
+- **No retirement.** Failure streaks never retire a route. A provider refusal
+  of the account (HTTP 403 or a banned account) keeps the route out of
+  automatic routing for 15 minutes, then the next request tests it; a success
+  clears the refusal record. Setup still starts no new signup for a refused
+  provider until a success or `usegrunt add <provider> --force`.
+- **Named sources.** A request that names a source always reaches it, even
+  while it is benched or its admission read says no. Benches affect automatic
+  routing only. A named source that fails reports its own error.
+- **Exhausted pool.** When no route can answer, Grunt returns HTTP 429 with a
+  `Retry-After` (the earliest known reset, or 60 seconds), never HTTP 402.
 
 ## 3. Slow loop, hot-add and scout mapping
 
@@ -270,7 +283,7 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   without waiting for it, and starts one acquisition pass. Between syncs,
   acquisition is triggered dynamically by usage need:
   - **Reserve dip on route drop:** whenever a route leaves the open set (an
-    observed availability loss, bench, quota hold, retirement or bar) and fewer
+    observed availability loss, bench, quota hold or bar) and fewer
     than N healthy coding routes (default 4) remain open.
   - **Concurrency saturation:** when a request is dispatched and active
     concurrent requests are at least the count of ready, unexhausted

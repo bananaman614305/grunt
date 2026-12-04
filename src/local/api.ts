@@ -19,6 +19,8 @@ import { rememberImageLabel } from './image-input.js';
 type Obj = Record<string, unknown>;
 const object = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
 const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
+// Retry time sent with an exhausted pool when no route reported its own reset.
+const EXHAUSTED_RETRY_AFTER_SECONDS = 60;
 const SESSION_ID_MAX = 256;
 const SESSION_ID_CONTROL = /[\u0000-\u001f\u007f]/;
 const SESSION_HEADERS = [
@@ -841,9 +843,11 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
         const poolState = err instanceof PoolExhaustedError ? err.poolState : sources.poolState();
         c.header('X-Grunt-Pool-State', poolState);
+        // An empty or benched pool is a wait, not a payment demand: benches are short and clients such as
+        // Claude Code and Codex stop on 402, so answer 429 with a retry time.
         if (exhausted) {
-          c.header('x-should-retry', 'false');
-          return c.json(body, 402);
+          c.header('Retry-After', String(Math.max(1, Math.ceil(err.retryAfter ?? EXHAUSTED_RETRY_AFTER_SECONDS))));
+          return c.json(body, 429);
         }
         if (err.retryAfter !== undefined) c.header('Retry-After', String(Math.max(1, Math.ceil(err.retryAfter))));
         return c.json(body, err instanceof RequestError ? 400 : err.code === 'quota' ? 429 : err.code === 'timeout' ? 504 : 503);

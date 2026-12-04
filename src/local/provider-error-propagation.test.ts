@@ -7,7 +7,6 @@ import { configureCodex } from './harnesses.js';
 import { observeDaemon } from './observe.js';
 import { classifyHttpFailure } from './provider-error.js';
 import { DeclarativeApi } from './declarative-api.js';
-import { RETIRE_AFTER_FAILURES } from './routing.js';
 import { SourceStatus } from './source-status.js';
 import { bundledRegistry } from '../registry.js';
 import { withLegacyAdapters } from './fixtures/declarative-transport.js';
@@ -47,11 +46,12 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
 });
 
-it('fails fast with HTTP 402 and x-should-retry: false when all routes are long-exhausted across all APIs', async () => {
+it('answers HTTP 429 with the earliest reset when all routes are long-exhausted across all APIs', async () => {
   const now = 10_000;
   const a = make('opencode'), b = make('kilo');
-  vi.mocked(a.complete).mockRejectedValue(new SourceError('quota', 'daily limit', 2 * 3600));
-  vi.mocked(b.complete).mockRejectedValue(new SourceError('quota', 'daily limit', 6 * 3600));
+  // Provider 429 replies: their own reset hints may bench longer than fifteen minutes.
+  vi.mocked(a.complete).mockRejectedValue(new SourceError('quota', 'daily limit', 2 * 3600, undefined, { httpStatus: 429 }));
+  vi.mocked(b.complete).mockRejectedValue(new SourceError('quota', 'daily limit', 6 * 3600, undefined, { httpStatus: 429 }));
   const sources = new Sources([a, b], { registry: () => twoRouteRegistry, random: () => 0, now: () => now });
   pools.push(sources);
   const app = createLocalApp(sources);
@@ -67,9 +67,9 @@ it('fails fast with HTTP 402 and x-should-retry: false when all routes are long-
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     });
-    expect(response.status).toBe(402);
-    expect(response.headers.get('x-should-retry')).toBe('false');
-    expect(response.headers.get('retry-after')).toBeNull();
+    expect(response.status).toBe(429);
+    expect(response.headers.get('x-should-retry')).toBeNull();
+    expect(response.headers.get('retry-after')).toBe(String(2 * 3600));
     expect(response.headers.get('x-grunt-pool-state')).toBe('globally_exhausted');
     const json = await response.json();
     expect(json.error).toMatchObject({ type: 'pool_exhausted', code: 'globally_exhausted' });
@@ -79,7 +79,7 @@ it('fails fast with HTTP 402 and x-should-retry: false when all routes are long-
   }
 });
 
-it('fails fast with HTTP 402 instead of retryable 429 when all routes are unconfigured', async () => {
+it('answers HTTP 429 with a default retry time, never 402, when all routes are unconfigured', async () => {
   const a = make('opencode'), b = make('kilo');
   vi.mocked(a.available).mockResolvedValue(false);
   vi.mocked(b.available).mockResolvedValue(false);
@@ -91,9 +91,9 @@ it('fails fast with HTTP 402 instead of retryable 429 when all routes are unconf
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: 'grunt', messages: request.messages })
   });
-  expect(response.status).toBe(402);
-  expect(response.headers.get('x-should-retry')).toBe('false');
-  expect(response.headers.get('retry-after')).toBeNull();
+  expect(response.status).toBe(429);
+  expect(response.headers.get('x-should-retry')).toBeNull();
+  expect(response.headers.get('retry-after')).toBe('60');
   expect(response.headers.get('x-grunt-pool-state')).toBe('globally_exhausted');
   const json = await response.json();
   expect(json.error.message).toContain('2 unconfigured');
@@ -361,7 +361,7 @@ it('renders global exhaustion banner, parses poolState/failureCause safely, and 
   expect(profile).toContain('request_max_retries = 0');
 });
 
-it('enforces the 60s cutoff on image requests and bounds pending setup and in-flight trials', async () => {
+it('enforces the 60s cutoff on image requests and bounds pending setup', async () => {
   let now = 50_000;
   const imageBody = {
     model: 'grunt',
@@ -379,12 +379,12 @@ it('enforces the 60s cutoff on image requests and bounds pending setup and in-fl
   const imgResponse = await createLocalApp(imgPool).request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(imageBody)
   });
-  expect(imgResponse.status).toBe(402);
-  expect(imgResponse.headers.get('x-should-retry')).toBe('false');
-  expect(imgResponse.headers.get('retry-after')).toBeNull();
+  expect(imgResponse.status).toBe(429);
+  expect(imgResponse.headers.get('x-should-retry')).toBeNull();
+  expect(Number(imgResponse.headers.get('retry-after'))).toBeGreaterThan(0);
   expect(imgResponse.headers.get('x-grunt-pool-state')).toBe('globally_exhausted');
 
-  // Pending setup keeps retries bounded to <= 60s even alongside a 2h exhausted route, then flips to HTTP 402.
+  // Pending setup keeps retries bounded to <= 60s even alongside a 2h exhausted route, then reports global exhaustion (still HTTP 429).
   const a = make('opencode'), b = make('kilo');
   vi.mocked(a.complete).mockRejectedValue(new SourceError('quota', 'daily limit', 7200));
   const pendingPool = new Sources([a, b], { registry: () => twoRouteRegistry, random: () => 0, now: () => now });
@@ -400,12 +400,12 @@ it('enforces the 60s cutoff on image requests and bounds pending setup and in-fl
   const expiredPending = await pendingApp.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'grunt', messages: request.messages })
   });
-  expect(expiredPending.status).toBe(402);
-  expect(expiredPending.headers.get('x-should-retry')).toBe('false');
-  expect(expiredPending.headers.get('retry-after')).toBeNull();
+  expect(expiredPending.status).toBe(429);
+  expect(expiredPending.headers.get('x-should-retry')).toBeNull();
+  expect(Number(expiredPending.headers.get('retry-after'))).toBeGreaterThan(0);
   expect(expiredPending.headers.get('x-grunt-pool-state')).toBe('globally_exhausted');
 
-  // Pending-only pool (no other route cooldown) still sends Retry-After bounded to <= 60s, then flips to HTTP 402.
+  // Pending-only pool (no other route cooldown) still sends Retry-After bounded to <= 60s, then reports global exhaustion (still HTTP 429).
   const onlyPendingSource = make('kilo');
   const onlyPendingPool = new Sources([onlyPendingSource], { registry: () => kiloOnly, now: () => now });
   pools.push(onlyPendingPool);
@@ -426,41 +426,9 @@ it('enforces the 60s cutoff on image requests and bounds pending setup and in-fl
   const onlyPendingExpired = await onlyPendingApp.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'grunt', messages: request.messages })
   });
-  expect(onlyPendingExpired.status).toBe(402);
-  expect(onlyPendingExpired.headers.get('x-should-retry')).toBe('false');
-  expect(onlyPendingExpired.headers.get('retry-after')).toBeNull();
-
-  // An in-flight half-open trial is also bounded to 60s with Retry-After before flipping to HTTP 402.
-  const trialSource = make('kilo');
-  const trialPool = new Sources([trialSource], { registry: () => kiloOnly, now: () => now });
-  pools.push(trialPool);
-  vi.mocked(trialSource.complete).mockRejectedValue(new SourceError('upstream', 'down', 30));
-  for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) {
-    await expect(trialPool.complete(request, AbortSignal.timeout(1000))).rejects.toThrow();
-    now = (trialPool.status().sources[0]?.retryAt ?? now) + 1000;
-  }
-  expect(trialPool.retired('kilo')).toBe(false);
-  let finishTrial!: (value: Completion) => void;
-  vi.mocked(trialSource.complete).mockImplementationOnce(() => new Promise<Completion>(resolve => { finishTrial = resolve; }));
-  const inFlight = trialPool.complete(request, AbortSignal.timeout(2000));
-  await vi.waitFor(() => expect(finishTrial).toBeTypeOf('function'));
-  expect(trialPool.observationRoutes()[0]).toMatchObject({ id: 'kilo', trialInProgress: true });
-  const trialApp = createLocalApp(trialPool);
-  const whileTrialFresh = await trialApp.request('http://127.0.0.1:8788/v1/chat/completions', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'grunt', messages: request.messages })
-  });
-  expect(whileTrialFresh.status).toBe(429);
-  expect(Number(whileTrialFresh.headers.get('retry-after'))).toBeGreaterThan(0);
-  expect(Number(whileTrialFresh.headers.get('retry-after'))).toBeLessThanOrEqual(60);
-  now += 61_000;
-  const whileTrialStale = await trialApp.request('http://127.0.0.1:8788/v1/chat/completions', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'grunt', messages: request.messages })
-  });
-  expect(whileTrialStale.status).toBe(402);
-  expect(whileTrialStale.headers.get('x-should-retry')).toBe('false');
-  expect(whileTrialStale.headers.get('retry-after')).toBeNull();
-  finishTrial({ text: 'recovered' });
-  await inFlight;
+  expect(onlyPendingExpired.status).toBe(429);
+  expect(onlyPendingExpired.headers.get('x-should-retry')).toBeNull();
+  expect(Number(onlyPendingExpired.headers.get('retry-after'))).toBeGreaterThan(0);
 });
 
 it('reports globally_exhausted for empty and fully disabled pools across status and observe', async () => {

@@ -80,8 +80,29 @@ function check(condition, detail) {
   if (!condition) throw new Error(detail);
 }
 
+// Grunt's own failures (an exhausted pool, a skipped route) carry its error code; a provider failure
+// relayed through Grunt carries the provider's. Keep both and a short body excerpt so they differ.
+const BODY_EXCERPT_BYTES = 600;
+async function recordHttpFailure(response, sample) {
+  sample.httpStatus = response.status;
+  let text = '';
+  try { text = await response.text(); } catch { /* The status is still recorded. */ }
+  sample.bodyExcerpt = text.slice(0, BODY_EXCERPT_BYTES);
+  let error;
+  try { error = JSON.parse(text)?.error; } catch { /* Not a JSON error body. */ }
+  if (error && typeof error === 'object') {
+    if (typeof error.code === 'string') sample.errorCode = error.code;
+    if (typeof error.type === 'string') sample.errorType = error.type;
+  }
+  const retryAfter = response.headers.get('retry-after');
+  if (retryAfter) sample.retryAfter = retryAfter;
+  const poolState = response.headers.get('x-grunt-pool-state');
+  if (poolState) sample.poolState = poolState;
+  throw new Error(`HTTP ${response.status}${sample.errorCode ? ` ${sample.errorCode}` : ''}`);
+}
+
 async function readTurn(response, startedAt, source, sample) {
-  check(response.ok, `HTTP ${response.status}`);
+  if (!response.ok) await recordHttpFailure(response, sample);
   check(!source || response.headers.get('x-grunt-source') === source, 'Grunt did not confirm the requested source');
   if (source) {
     sample.model = response.headers.get('x-grunt-model');

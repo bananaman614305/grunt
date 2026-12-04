@@ -215,7 +215,7 @@ it('shows exhausted Token Harbor as rate limited and clears the label when free 
   } finally { await sources.close(); }
 });
 
-it('learns the Token Harbor allowance window on the first exhausted request and retries at its reset', async () => {
+it('keeps serving Token Harbor while its allowance read says exhausted, and shows the read only in status', async () => {
   const path = await directory();
   await recordDataSharingConsent(path, ['tokenharbor']);
   await writeTokenHarborGrant(grant, path);
@@ -235,28 +235,21 @@ it('learns the Token Harbor allowance window on the first exhausted request and 
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
   });
   try {
+    // The allowance read is metadata: the provider still answers, so the request goes through.
     const first = await send();
-    expect(first.status).toBe(429);
-    expect(first.headers.get('retry-after')).toBe('60');
-    expect(sources.status().sources[0]).toMatchObject({
-      id: 'tokenharbor', state: 'limited', retryAt: resetAt, supportsFunctionTools: true, quotaWindow: { startedAt, resetAt }
-    });
-    expect((await send()).status).toBe(429);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    now = resetAt;
-    const stale = await send();
-    expect(stale.status).toBe(429);
-    expect(stale.headers.get('retry-after')).toBe('15');
-    expect(sources.status().sources[0]).not.toHaveProperty('quotaWindow');
-    now += 15000;
+    expect(first.status).toBe(200);
+    expect(first.headers.get('x-grunt-source')).toBe('tokenharbor');
+    expect(sources.status().sources[0]).toMatchObject({ id: 'tokenharbor', state: 'ready', supportsFunctionTools: true, quotaWindow: { startedAt, resetAt } });
+    expect(sources.dispatchEligible('tokenharbor')).toBe(true);
+    expect((await send()).status).toBe(200);
+    now = resetAt + 15000;
     const next = await send();
     expect(next.status).toBe(200);
     expect(next.headers.get('x-grunt-source')).toBe('tokenharbor');
-    expect(sources.status().sources[0]?.quotaWindow).toEqual({ startedAt: resetAt, resetAt: resetAt + 7 * 86400000 });
   } finally { await sources.close(); }
 });
 
-it('learns the weekly reset after an earlier short request cooldown expires', async () => {
+it('benches a real 429 for the provider retry hint, not the weekly allowance reset', async () => {
   const path = await directory();
   await recordDataSharingConsent(path, ['tokenharbor']);
   await writeTokenHarborGrant(grant, path);
@@ -278,15 +271,15 @@ it('learns the weekly reset after an earlier short request cooldown expires', as
     expect((await send('First synthetic request')).headers.get('retry-after')).toBe('30');
     now += 30000;
     const weekly = await send('Unrelated synthetic request');
-    expect(weekly.status).toBe(402);
-    expect(weekly.headers.get('x-should-retry')).toBe('false');
-    expect(weekly.headers.get('retry-after')).toBeNull();
-    expect(sources.status().sources[0]).toMatchObject({ state: 'limited', retryAt: now + 86370000 });
-    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(weekly.status).toBe(429);
+    expect(weekly.headers.get('x-should-retry')).toBeNull();
+    expect(weekly.headers.get('retry-after')).toBe('30');
+    expect(sources.status().sources[0]).toMatchObject({ state: 'limited', retryAt: now + 30000 });
+    expect(fetcher.mock.calls.filter(([url]) => !String(url).endsWith('/free-tier'))).toHaveLength(2);
   } finally { await sources.close(); }
 });
 
-it.each([false, true])('distinguishes a request-rate limit from an exhausted weekly allowance (%s)', async exhausted => {
+it.each([false, true])('keeps the provider retry hint after a real 429 whether or not the weekly allowance reads exhausted (%s)', async exhausted => {
   const path = await directory();
   await recordDataSharingConsent(path, ['tokenharbor']);
   await writeTokenHarborGrant(grant, path);
@@ -297,7 +290,7 @@ it.each([false, true])('distinguishes a request-rate limit from an exhausted wee
   const source = new DeclarativeApi('tokenharbor', { directory: path, fetcher, now: () => now });
   try {
     await expect(source.complete({ ...payload, tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000)))
-      .rejects.toMatchObject({ code: 'quota', retryAfter: exhausted ? 86400 : 30 });
+      .rejects.toMatchObject({ code: 'quota', retryAfter: 30, ...(exhausted ? { message: 'tokenharbor reports that its free allowance is exhausted' } : {}) });
     expect(source.quotaWindow()).toEqual({ startedAt: Date.parse('2026-11-15T03:04:18Z'), resetAt: now + 86400000 });
     expect(fetcher).toHaveBeenCalledTimes(2);
   } finally { await source.close(); }

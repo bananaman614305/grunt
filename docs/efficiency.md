@@ -16,7 +16,7 @@ background jobs and checkpoints were removed too; see
 The daemon keeps bounded reliability, latency and failure-cost observations in a
 private `routing-history.db` alongside its local configuration. Text/tool and
 interactive/background workloads have separate observations. Performance history
-expires after six hours. The [router policy](router.md#2-score-back-off-retirement)
+expires after six hours. The [router policy](router.md#2-switching-model-score-back-off)
 defines failure back-off, retirement and provider reset handling, including
 across sibling runtime writes.
 

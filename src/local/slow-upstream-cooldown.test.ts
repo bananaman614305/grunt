@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
-import { RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
+import { MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { SourceStatus } from './source-status.js';
 import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -9,6 +9,8 @@ import { migratedAdapter } from './fixtures/declarative-transport.js';
 
 const millionseekAdapter = migratedAdapter('millionseek');
 const MILLIONSEEK_SLOW_UPSTREAM = millionseekAdapter.declarative.streamTiming!.slowUpstream;
+// A source's slow-upstream policy can ask for longer benches; the router caps every one at fifteen minutes.
+const BASE = Math.min(MILLIONSEEK_SLOW_UPSTREAM.baseSeconds, MAX_BENCH_SECONDS);
 
 const minute = 60000, request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: '/tmp', stream: false };
 const routers: StickyRouter[] = [];
@@ -39,40 +41,43 @@ it('benches default slow failures for one minute, doubles the next, and resets a
   t.advance(1);
   expect(await t.benched('millionseek', slow(503))).toBe(60);
 });
-it('benches a slow upstream failure for the policy base, doubling per consecutive one up to the cap', async () => {
+it('benches slow upstream failures for at most fifteen minutes even when the policy asks for longer', async () => {
   const t = setup(true), { baseSeconds, maxSeconds } = MILLIONSEEK_SLOW_UPSTREAM;
   // Any mix of slow failures escalates together: 502, 524, reset, first-output timeout, 503, 529.
   const mix = [slow(502), slow(524), reset(), timeout(), slow(503), slow(529)];
   const seen: number[] = [];
   for (const failure of mix) { seen.push(await t.benched('millionseek', failure)); t.advance(maxSeconds * 1000 + 1); }
-  expect(seen).toEqual([baseSeconds, baseSeconds * 2, baseSeconds * 4, maxSeconds, maxSeconds, maxSeconds]);
-  expect(baseSeconds).toBeGreaterThan(15 * 60);
+  expect(baseSeconds).toBeGreaterThan(MAX_BENCH_SECONDS);
+  expect(seen).toEqual(mix.map(() => MAX_BENCH_SECONDS));
+  expect(t.router.retired('millionseek')).toBe(false);
 });
 it('a success resets the escalation', async () => {
   const t = setup(true);
-  expect(await t.benched('millionseek', slow(502))).toBe(MILLIONSEEK_SLOW_UPSTREAM.baseSeconds);
-  t.advance(MILLIONSEEK_SLOW_UPSTREAM.baseSeconds * 1000 + 1);
-  expect(await t.benched('millionseek', slow(502))).toBe(MILLIONSEEK_SLOW_UPSTREAM.baseSeconds * 2);
-  t.advance(MILLIONSEEK_SLOW_UPSTREAM.baseSeconds * 2000 + 1);
-  await t.status.complete(t.sources[0]!, request, new AbortController().signal);
-  t.advance(1);
-  expect(await t.benched('millionseek', timeout())).toBe(MILLIONSEEK_SLOW_UPSTREAM.baseSeconds);
+  const t2 = setup(false);
+  expect(await t2.benched('millionseek', slow(502))).toBe(60);
+  t2.advance(60_001);
+  expect(await t2.benched('millionseek', slow(502))).toBe(120);
+  t2.advance(120_001);
+  await t2.status.complete(t2.sources[0]!, request, new AbortController().signal);
+  t2.advance(1);
+  expect(await t2.benched('millionseek', timeout())).toBe(60);
+  expect(await t.benched('millionseek', slow(502))).toBe(BASE);
 });
 it('a straggler inside the cooldown is the same episode and does not escalate', async () => {
-  const t = setup(true), { baseSeconds } = MILLIONSEEK_SLOW_UPSTREAM;
-  expect(await t.benched('millionseek', slow(502))).toBe(baseSeconds);
+  const t = setup(true);
+  expect(await t.benched('millionseek', slow(502))).toBe(BASE);
   t.advance(2 * minute);
-  expect(await t.benched('millionseek', slow(502))).toBe(baseSeconds - 120);
-  t.advance(baseSeconds * 1000);
-  expect(await t.benched('millionseek', timeout())).toBe(baseSeconds * 2);
+  expect(await t.benched('millionseek', slow(502))).toBe(BASE - 120);
+  t.advance(BASE * 1000);
+  expect(await t.benched('millionseek', timeout())).toBe(Math.min(BASE * 2, MAX_BENCH_SECONDS));
 });
 it('a provider Retry-After wins over the policy and over a lower 529 escalation floor', async () => {
   const t = setup(true);
   expect(await t.benched('millionseek', slow(503, { retryAfter: 90 }))).toBe(90);
   t.advance(2 * minute);
   // And it does not count as a slow failure for escalation.
-  expect(await t.benched('millionseek', slow(502))).toBe(MILLIONSEEK_SLOW_UPSTREAM.baseSeconds);
-  t.advance(MILLIONSEEK_SLOW_UPSTREAM.baseSeconds * 1000 + 1);
+  expect(await t.benched('millionseek', slow(502))).toBe(BASE);
+  t.advance(BASE * 1000 + 1);
   // A longer server Retry-After on consecutive HTTP 529 still beats the 60s escalation floor.
   expect(await t.benched('kilo', slow(529, { retryAfter: 11 }))).toBe(11);
   t.advance(12_000);
@@ -86,26 +91,24 @@ it('failures that are not slow keep the default cooldown', async () => {
   t.advance(16 * minute);
   expect(await t.benched('millionseek', new SourceError('refused', 'no'))).toBe(15 * 60);
 });
-it('retirement preserves a longer upstream cooldown', async () => {
-  // Five identical 502s, each after its cooldown, retire the route as before.
+it('five identical slow failures keep a fifteen-minute bench and never retire the route', async () => {
   const t = setup(true);
   for (let i = 1; i <= RETIRE_AFTER_FAILURES; i++) {
-    expect(t.router.retired('millionseek')).toBe(false);
     await t.router.recordFailure('millionseek', slow(502));
+    expect(t.router.retired('millionseek')).toBe(false);
     t.advance(MILLIONSEEK_SLOW_UPSTREAM.maxSeconds * 1000 + 1);
   }
-  expect(RETIRE_AFTER_FAILURES).toBe(5);
-  const retiredAt = t.status.routingBackoff('millionseek')!;
-  expect(retiredAt.streak).toBe(RETIRE_AFTER_FAILURES);
-  expect(retiredAt.until - retiredAt.at).toBe(MILLIONSEEK_SLOW_UPSTREAM.maxSeconds * 1000);
+  const hold = t.status.routingBackoff('millionseek')!;
+  expect(hold.streak).toBe(RETIRE_AFTER_FAILURES);
+  expect(hold.until - hold.at).toBe(MAX_BENCH_SECONDS * 1000);
 });
-it('flapping-outage-streak-reset counts alternating failures toward retirement', async () => {
+it('flapping-outage-streak-reset counts alternating failures without retiring', async () => {
   const t = setup(false);
   for (let i = 1; i <= RETIRE_AFTER_FAILURES; i++) {
     await t.router.recordFailure('millionseek', i % 2 ? timeout() : slow(502));
     const hold = t.status.routingBackoff('millionseek')!;
     expect(hold).toMatchObject({ signature: 'outage:::', streak: i });
-    expect(t.router.retired('millionseek')).toBe(i === RETIRE_AFTER_FAILURES);
+    expect(t.router.retired('millionseek')).toBe(false);
     t.advance(hold.until - t.now() + 1);
   }
 });

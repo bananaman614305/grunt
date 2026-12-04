@@ -134,7 +134,7 @@ it.each([
   const fetcher = transport(undefined, undefined, () => Response.json(body, { status: 429, ...(retry ? { headers: { 'Retry-After': retry } } : {}) }));
   await expect(source(fetcher).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: expected });
 });
-it('retains availability quota signals in Sources and skips requests during their explicit cooldown', async () => {
+it('retains availability quota signals in status and still sends a request that names the source', async () => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({ error: { code: 'rate_limit' } }, { status: 429, headers: { 'Retry-After': '60' } }));
   const pool = new Sources([source(fetcher)], { registry: historicalRegistry, now: () => now });
@@ -142,7 +142,7 @@ it('retains availability quota signals in Sources and skips requests during thei
     expect(await pool.models()).toEqual(['grunt']);
     expect(pool.status().sources).toEqual([expect.objectContaining({ id: APERTURE_ID, state: 'limited', retryAt: now + 60000 })]);
     await expect(pool.complete({ ...request(), model: APERTURE_ID }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: 60 });
-    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher).toHaveBeenCalledTimes(2);
   } finally { await pool.close(); }
 });
 it('bounds account metadata and cancels a pending completion body', async () => {

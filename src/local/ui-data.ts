@@ -55,7 +55,6 @@ export interface UiRouteView {
   errorCode: string | null;
   detail: string;
   retired: boolean;
-  trialInProgress: boolean;
   retryAt: number | null;
   comesBackAt: number | null;
   comesBackKind: 'cooldown' | 'quota_window' | 'scheduled_refill' | 'manual' | 'ready' | 'policy' | 'disabled';
@@ -562,7 +561,6 @@ export async function collectUiSnapshot(options: {
       errorCode: source.errorCode ?? null,
       detail: source.detail ?? 'No runtime activity observed yet',
       retired,
-      trialInProgress: obs?.trialInProgress ?? false,
       retryAt: retryAt && retryAt > now ? retryAt : null,
       comesBackAt,
       comesBackKind,

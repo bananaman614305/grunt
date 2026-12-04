@@ -87,7 +87,9 @@ it('does not extend short quota deadlines with an ordinary negative cooldown', a
   const fixture = source(), status = new SourceStatus([fixture.id], () => now), admission = new SourceAvailability(status);
   vi.mocked(fixture.available).mockRejectedValueOnce(new SourceError('quota', 'fixture daily quota', 2)).mockResolvedValue(true);
   expect(await status.available(fixture)).toBe(false);
-  expect(status.quotaRetryAt(fixture.id)).toBe(2000);
+  // An admission read's reset is shown in status but never benches the route.
+  expect(status.quotaRetryAt(fixture.id)).toBeUndefined();
+  expect(status.snapshot({ ids: [fixture.id], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }).sources[0]).toMatchObject({ retryAt: 2000 });
   now = 2000;
   expect(admission.peek(fixture.id)).toBeUndefined();
   expect(await status.available(fixture)).toBe(true);

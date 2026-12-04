@@ -37,7 +37,8 @@ it('admits a healthy backup beyond a wave of unresponsive metadata checks', asyn
   }));
   const metadata = hung.map(() => hold());
   hung.forEach((item, index) => item.available.mockReturnValue(metadata[index]!.promise));
-  const backup = source('kilo'), value = pool([...hung, backup]);
+  // Timed-out checks keep those routes in the draw with a small share; a high draw lands on the healthy backup.
+  const backup = source('kilo'), value = pool([...hung, backup], undefined, () => 0.99);
   try {
     await expect(value.complete(request, AbortSignal.timeout(1500))).resolves.toEqual({ text: 'kilo' });
     for (const item of hung) {

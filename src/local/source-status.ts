@@ -7,8 +7,8 @@ import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { inputRefusal, badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, sizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
-import type { InputLimit, InputLimitChange, RoutingFailureKind, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
+import { inputRefusal, nextToolStrikes, providerQuotaHint, badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, sizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
+import type { ToolOutcome, InputLimit, InputLimitChange, RoutingFailureKind, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './provider-error.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
@@ -97,10 +97,14 @@ interface Observation {
   revision: number;
   lastReplyMs?: number;
   lastSuccessAt?: number;
+  // When a routed request last failed. A success at or after it outweighs negative admission metadata.
+  lastFailureAt?: number;
   failure?: ErrorCode;
   failureCause?: ProviderFailureCause;
   httpStatus?: number;
   availabilityQuota?: boolean;
+  // The quota was seen by a maintenance check, not a routed request: shown, never a bench.
+  advisoryQuota?: boolean;
   retryAt?: number;
   availabilityCheckedAt?: number;
   available?: boolean;
@@ -205,7 +209,7 @@ export class SourceStatus {
   healthy(id: string) {
     const entry = this.entry(id);
     entry.revision++;
-    delete entry.failure; delete entry.failureCause; delete entry.httpStatus; delete entry.retryAt; delete entry.availabilityQuota;
+    delete entry.failure; delete entry.failureCause; delete entry.httpStatus; delete entry.retryAt; delete entry.availabilityQuota; delete entry.advisoryQuota;
     delete entry.setupFailure; delete entry.needsHumanVerification;
     if (entry.state !== 'ready') entry.state = 'available';
     entry.available = true; entry.availabilityCheckedAt = this.now();
@@ -214,6 +218,11 @@ export class SourceStatus {
   failureCause(id: string) { return this.observations.get(id)?.failureCause; }
   errorCode(id: string) { return this.observations.get(id)?.failure; }
   hasToolAnomaly(id: string) { return this.observations.get(id)?.toolAnomaly === true; }
+  // True when the route answered a real request after its last real failure.
+  servedSinceFailure(id: string) {
+    const entry = this.observations.get(id);
+    return entry?.lastSuccessAt !== undefined && entry.lastSuccessAt >= (entry.lastFailureAt ?? 0);
+  }
   setSetupFailure(id: string, reason: string | undefined) {
     const entry = this.entry(id);
     delete entry.needsHumanVerification;
@@ -313,7 +322,7 @@ export class SourceStatus {
       try { this.routes.dropped(id); } catch { return; }
     }
   }
-  failed(id: string, code: ErrorCode, retryAfter?: number, cause?: ProviderFailureCause, httpStatus?: number, wasOpenBefore = false) {
+  failed(id: string, code: ErrorCode, retryAfter?: number, cause?: ProviderFailureCause, httpStatus?: number, wasOpenBefore = false, advisory = false) {
     const wasOpen = wasOpenBefore || this.routeOpen(id);
     const entry = this.entry(id);
     entry.revision++;
@@ -328,9 +337,15 @@ export class SourceStatus {
     const seconds = code === 'quota' && typeof retryAfter === 'number' && Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : undefined;
     const until = seconds === undefined ? undefined : this.now() + seconds * 1000;
     if (until !== undefined && Number.isFinite(until)) entry.retryAt = until; else delete entry.retryAt;
+    if (advisory && code === 'quota') entry.advisoryQuota = true; else delete entry.advisoryQuota;
     this.notifyClosed(id, wasOpen);
   }
-  quotaRetryAt(id: string) { return this.observations.get(id)?.retryAt; }
+  // The reset time from a real request's quota failure. A reset read by an admission or maintenance check
+  // (for example an account allowance window) is shown in status but never benches the route.
+  quotaRetryAt(id: string) {
+    const entry = this.observations.get(id);
+    return entry?.availabilityQuota || entry?.advisoryQuota ? undefined : entry?.retryAt;
+  }
   availabilityEvidence(id: string): { available: boolean; at: number } | undefined {
     const entry = this.entry(id);
     return entry.availabilityCheckedAt === undefined || entry.available === undefined ? undefined : { available: entry.available, at: entry.availabilityCheckedAt };
@@ -554,16 +569,16 @@ export class SourceStatus {
     const sample = workload ? entry.profiles?.[workload] : entry.performance;
     return evidence(sample?.bandit, this.now() - (sample?.at ?? this.now()));
   }
-  private async toolOutcome(id: string, bad: boolean) {
+  private async toolOutcome(id: string, outcome: ToolOutcome) {
     const entry = this.entry(id);
     const apply = (strikes: number) => {
       entry.toolStrikes = strikes;
       entry.toolAnomaly = strikes >= 2;
     };
     const wasQuarantined = entry.toolAnomaly;
-    apply(bad ? Math.min(2, (entry.toolStrikes ?? 0) + 1) : wasQuarantined ? 2 : 0);
+    apply(nextToolStrikes(entry.toolStrikes ?? 0, outcome));
     try {
-      if (this.history) apply(await this.history.toolOutcome(id, bad));
+      if (this.history) apply(await this.history.toolOutcome(id, outcome));
     } catch { /* Use the in-memory gate during storage contention. */ }
     if (entry.toolAnomaly && !wasQuarantined) this.notifyRestoredHold?.(id, this.now() + 30_000);
   }
@@ -789,13 +804,13 @@ export class SourceStatus {
         entry.revision++;
         entry.state = 'ready'; entry.lastSuccessAt = this.now(); entry.lastReplyMs = Math.max(0, this.now() - started);
         entry.available = true; entry.availabilityCheckedAt = this.now();
-        delete entry.failure; delete entry.failureCause; delete entry.httpStatus; delete entry.retryAt; delete entry.availabilityQuota; delete entry.setupFailure; delete entry.needsHumanVerification;
+        delete entry.failure; delete entry.failureCause; delete entry.httpStatus; delete entry.retryAt; delete entry.availabilityQuota; delete entry.advisoryQuota; delete entry.setupFailure; delete entry.needsHumanVerification;
         const duration = this.now() - started, ttft = (firstOutput ?? this.now()) - started;
         let zeroToolAnomaly = false;
         if (needsFunctionTools(request) && toolCapable(source) && !request.publicContext) {
           entry.consecutiveZeroToolTurns = result.calls?.length ? 0 : (entry.consecutiveZeroToolTurns ?? 0) + 1;
           zeroToolAnomaly = entry.consecutiveZeroToolTurns >= ZERO_TOOL_ANOMALY_THRESHOLD;
-          await this.toolOutcome(source.id, zeroToolAnomaly);
+          await this.toolOutcome(source.id, zeroToolAnomaly ? 'bad' : 'success');
         }
         if (guard) guard.acceptedRevision = entry.revision;
         const tokens = result.outputTokens ?? (Buffer.byteLength(result.text) + (result.calls?.length ? Buffer.byteLength(JSON.stringify(result.calls)) : 0)) / 4;
@@ -826,9 +841,12 @@ export class SourceStatus {
             : 'other';
         if (needsFunctionTools(request) && code !== 'quota' && !(error instanceof SourceError && error.diagnostics?.failureReason === 'length')) {
           const badReply = error instanceof SourceError && badToolReply(error);
-          await this.toolOutcome(source.id, badReply);
+          await this.toolOutcome(source.id, badReply ? 'bad' : 'other_failure');
         }
-        this.failed(source.id, code, typeof retry === 'number' ? retry : undefined, classifySourceError(error), status, wasOpenBefore);
+        // A reset the source derived itself is shown in status; only a provider's own quota reply benches by it.
+        const advisory = code === 'quota' && !(error instanceof SourceError && providerQuotaHint(error));
+        entry.lastFailureAt = this.now();
+        this.failed(source.id, code, typeof retry === 'number' ? retry : undefined, classifySourceError(error), status, wasOpenBefore, advisory);
         if (guard) guard.acceptedRevision = entry.revision;
         this.report(source.id, code, this.now() - started, failureKind === 'tool_fault', undefined, undefined, needsFunctionTools(request));
         if (code !== 'quota') await this.performance(source.id, false, this.now() - started, request, failureKind);
