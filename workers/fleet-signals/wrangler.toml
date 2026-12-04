@@ -2,10 +2,7 @@ name = "grunt-fleet-signals"
 main = "worker.js"
 compatibility_date = "2026-01-01"
 workers_dev = false
-routes = [
-  { pattern = "signals.grunt.run/v4/ping", zone_name = "grunt.run" },
-  { pattern = "signals.grunt.run/v4/signals.json", zone_name = "grunt.run" }
-]
+routes = [{ pattern = "signals.grunt.run", custom_domain = true }]
 
 [[durable_objects.bindings]]
 name = "FLEET"
