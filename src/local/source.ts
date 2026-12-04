@@ -320,7 +320,7 @@ export class Sources {
       row.toolRoutable = Boolean(
         source
         && !row.toolQuarantined && row.routable === true
-        && !toolRouteBlockReason(source, router?.adapter(row.id))
+        && !toolRouteBlockReason(source)
         && row.acceptsPrivateContext !== false
         && activeToolHoldUntil <= snapshot.updatedAt
       );
@@ -614,8 +614,7 @@ export class Sources {
       if (!toolsRequired || !router || !bridgedTools(source)) return -1;
       for (let position = index + 1; position < candidates.length; position++) {
         const peer = candidates[position]!;
-        const adapter = router.adapter(peer.id);
-        if (toolRouteBlockReason(peer, adapter) || router.trialBusy(peer.id)) continue;
+        if (toolRouteBlockReason(peer) || router.trialBusy(peer.id)) continue;
         const payload = textRequest !== request && !router.supportsInput(peer.id, true) ? textRequest : request;
         if (!payload || !this.dispatchEligible(peer.id, payload)) continue;
         if (!bridgedTools(peer) && this.readyRoute(peer.id) && this.observation.routeHealth(peer.id, workload).state === 'healthy') return position;
@@ -633,7 +632,7 @@ export class Sources {
       const source = candidates[index]!;
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
-      const toolBlock = toolsRequired ? this.observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, router?.adapter(source.id)) : undefined;
+      const toolBlock = toolsRequired ? this.observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source) : undefined;
       const blocked = toolBlock ?? (this.pending.has(source.id) ? 'pending_setup'
         : this.retired(source.id) ? 'retired' : this.registeredRouter?.trialBusy(source.id) ? 'trial_in_progress'
         : imageUnsupported && !textRequest ? 'input_unsupported'

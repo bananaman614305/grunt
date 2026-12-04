@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import type { Adapter } from '../registry.js';
 import type { ObservedQuota, SellerQuota } from './quota-policy.js';
 import { currentDiagnosticContext, diagnosticFinishReasons, providerFinishReasons } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -567,9 +566,8 @@ export const unsupportedToolTypes = (request: ModelRequest) =>
   [...new Set(request.tools.filter(tool => tool.type !== 'function').map(tool => /^[\w.-]{1,64}$/.test(String(tool.type)) ? String(tool.type) : 'unknown'))].slice(0, 5);
 export const toolCapable = (source: Source) => source.supportsFunctionTools === true;
 export const bridgedTools = (source: Source) => source.jsonToolBridge === true;
-export function toolRouteBlockReason(source: Source, adapter?: Pick<Adapter, 'toolQualified'>) {
+export function toolRouteBlockReason(source: Source) {
   if (!toolCapable(source)) return 'tools_unsupported';
-  if (bridgedTools(source) && adapter?.toolQualified !== true) return 'tool_qualification_required';
 }
 export const NO_TOOL_SOURCE = 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets';
 // A source that has not produced first output by this time counts as failed.

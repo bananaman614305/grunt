@@ -2,7 +2,7 @@ name: site
 on:
   push:
     branches: [main]
-    paths: ["site/**", "registry/adapters.json", "registry/models.json", "registry/scouting/**", "registry/mcp-tool-proxies.json", "registry/v5-apps.json", "src/registry.ts", "scripts/qualify-tool-route.mjs", "scripts/registry-pages.mjs", ".github/workflows/site.yml"]
+    paths: ["site/**", "registry/adapters.json", "registry/models.json", "registry/mcp-tool-proxies.json", "registry/v5-apps.json", "src/registry.ts", "scripts/registry-pages.mjs", ".github/workflows/site.yml"]
   workflow_dispatch:
 permissions:
   contents: read

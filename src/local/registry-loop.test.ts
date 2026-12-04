@@ -11,7 +11,7 @@ import {
   scan,
   screenCandidate
 } from '../../scripts/registry-drift-check.mjs';
-import { registryForRelease, bundledRegistry, qualificationFingerprint, publishedRegistry, validateRegistry } from '../registry.js';
+import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 
 const DAY_MS = 24 * 3_600_000;
@@ -36,87 +36,42 @@ function healthyAdapterCatalog(target: { model?: string; models?: string[] }) {
   return { status: 'ok', http: 200, models, free: [] };
 }
 
-it.each(['signup', 'qualification', 'catalog', 'changed endpoint', 'full tier', 'all'])('promotes only with complete scout evidence (%s)', async gate => {
-  const registry = baseRegistry();
-  const originalWeights = new Map(registry.adapters.map(entry => [entry.id, entry.weight]));
-  const model = 'deepseek-v4.1-flash-free';
-  const id = 'scout-probe';
-  const candidate = { id, signup: 'https://example.org/signup', hints: 'Complete signup.', models: [model] };
-  registry.candidates = [candidate];
-  const beforeSweep = JSON.stringify(registry);
-  const choices = ['auto', 'required', 'read_file', 'read_snapshot', 'required', 'apply_edit', 'required', 'auto'];
-  const report = { target: id, mode: 'grunt', qualified: true, turns: choices.map((toolChoice, index) => ({
-    scenario: index < 4 ? 'tool-choice' : 'repair-then-verify', turn: index < 4 ? 1 : index - 3,
-    toolChoice, passed: true, ttftMs: 25, model, adapterSha256: ''
-  })) };
-  if (gate === 'qualification') report.turns.pop();
-  const probes = { [id]: {
-    signupOk: gate !== 'signup', qualifications: [report],
-    adapter: { id, install: 'declarative:openai', kind: 'model', tier: gate === 'full tier' ? 'stable' : 'experimental', weight: 0.01,
-      modalities: ['text'], expires: '2027-01-01', declarative: { baseUrl: 'https://example.org', apiPath: '/v1/chat/completions', modelsEndpoint: '/v1/models',
-        zeroPriceCheck: 'none', stream: true, disclosure: 'Requests go to Example.', policyVersion: 'v1', policyUrl: 'https://example.org/policy' } },
-    catalog: { status: 'ok', models: gate === 'catalog' ? ['unlisted:free'] : [model] }
-  } };
-  const receipt = probes[id]!;
-  const entry = { ...receipt.adapter, signup: candidate.signup, hints: candidate.hints, model, models: [model] } as Registry['adapters'][number];
-  for (const turn of report.turns) turn.adapterSha256 = qualificationFingerprint(entry);
-  if (gate === 'changed endpoint') receipt.adapter.declarative.baseUrl = 'https://changed.example.org';
-  const result = await scan(registry, {}, {}, '2026-12-04', async (url: string, adapter) =>
-    gate === 'full tier' && adapter.id === 'beatapi' ? { status: 'ok', models: [] } : url === receipt.adapter.declarative.baseUrl + '/v1/models' ? receipt.catalog : { status: 'failed' }, { probes });
-  expect(result.admissions.length).toBe(gate === 'all' ? 1 : 0);
-  expect(registry.adapters.some(entry => entry.id === id)).toBe(gate === 'all');
-  expect(registry.candidates.some(entry => entry.id === id)).toBe(gate !== 'all');
-  if (gate === 'full tier') {
-    expect(result.deferredPromotions).toContainEqual(expect.objectContaining({ route: id, tier: 'stable', reason: 'tier weight limit' }));
-    const dir = await makeTempDir(), input = join(dir, 'registry.json'), findings = join(dir, 'findings.json');
-    await writeFile(input, beforeSweep);
-    execFileSync(process.execPath, ['--import', 'tsx', 'scripts/registry-drift-check.mjs', input, '--report', findings,
-      '--date', '2026-12-04', '--probes', JSON.stringify(probes),
-      '--fixtures', JSON.stringify({ [id]: receipt.catalog, beatapi: { status: 'ok', models: [] } })]);
-    expect(JSON.parse(await readFile(input, 'utf8')).retired).toContain('beatapi');
-    expect(JSON.parse(await readFile(findings, 'utf8')).deferredPromotions).toEqual(result.deferredPromotions);
-    expect(registry.retired).toContain('beatapi');
-    for (const adapter of registry.adapters) expect(adapter.weight).toBe(originalWeights.get(adapter.id));
-  }
-  if (gate === 'all') {
-    for (const adapter of registry.adapters) expect(adapter.weight).toBe(originalWeights.get(adapter.id) ?? entry.weight);
-    const directory = await makeTempDir();
-    const [admission] = result.admissions;
-    for (const [change, publish] of [
-      [{}, true], [{ endpoint: 'https://different.example/models' }, false],
-      [{ complete: false }, false], [{ complete: undefined }, false], [{ next_page_token: 'page2' }, false]
-    ] as const) {
-      await writeFile(join(directory, '2026-12-04.json'), JSON.stringify({ admissions: [
-        { ...admission, catalog: { ...admission.catalog, ...change } }
-      ] }));
-      const released = await registryForRelease(registry, directory);
-      expect(released.adapters.some(adapter => adapter.id === id)).toBe(publish);
-    }
-  }
+it('publishes listed adapters without scout receipts', async () => {
+  const dir = await makeTempDir();
+  const input = join(dir, 'registry.json'), output = join(dir, 'published.json');
+  await writeFile(input, JSON.stringify(baseRegistry()));
+  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', input, '--publish-v7', output]);
+  const published = validateRegistry(JSON.parse(await readFile(output, 'utf8')));
+  expect(published.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['opencode', 'perch', 'mistral-vibe']));
+  expect(published.retired).not.toContain('opencode');
 });
 
 it.each([
   { status: 'ok', models: ['unlisted:free'], retired: true },
   { status: 'ok', models: [], incomplete: true, retired: false },
   { status: 'failed', retired: false }
-])('retires only on a complete catalog with no admitted alias (%j)', async result => {
+])('reports retirement only on a complete catalog with no allowlisted alias (%j)', async fixture => {
   const registry = baseRegistry();
-  await scan(registry, {}, {}, '2026-12-04', async (_url, target) => target.id === 'kilo' ? result : { status: 'failed' });
-  expect(registry.retired?.includes('kilo')).toBe(result.retired);
+  const before = structuredClone(registry);
+  const result = await scan(registry, {}, {}, '2026-12-04', async (_url, target) => target.id === 'kilo' ? fixture : { status: 'failed' });
+  expect(result.retirements.some(item => item.route === 'kilo')).toBe(fixture.retired);
+  expect(registry).toEqual(before);
 });
 
-it.each([true, false])('writes a Hermes retirement only for a complete live catalog (available %s)', async available => {
+it.each([true, false])('reports Hermes catalog drift without editing either registry (available %s)', async available => {
   const dir = await makeTempDir();
-  const apps = JSON.parse(await readFile(new URL('../../registry/v5-apps.json', import.meta.url), 'utf8'));
+  const apps = await readFile(new URL('../../registry/v5-apps.json', import.meta.url), 'utf8');
+  const base = JSON.stringify(baseRegistry());
   const basePath = join(dir, 'registry.json'), appsPath = join(dir, 'apps.json');
-  await writeFile(basePath, JSON.stringify(baseRegistry()));
-  await writeFile(appsPath, JSON.stringify(apps));
+  await writeFile(basePath, base);
+  await writeFile(appsPath, apps);
   const hermes = available ? { status: 'ok', models: ['unlisted'] } : { status: 'failed', http: 503 };
-  execFileSync(process.execPath, ['--import', 'tsx', 'scripts/registry-drift-check.mjs', basePath, '--apps', appsPath,
-    '--fixtures', JSON.stringify({ hermes }), '--date', '2026-12-04'], { stdio: 'pipe' });
-  const stored = JSON.parse(await readFile(appsPath, 'utf8'));
-  expect(stored.adapters.some((a: { id: string }) => a.id === 'hermes')).toBe(!available);
-  expect(JSON.parse(await readFile(basePath, 'utf8')).retired.includes('hermes')).toBe(available);
+  const stdout = execFileSync(process.execPath, ['--import', 'tsx', 'scripts/registry-drift-check.mjs', basePath, '--apps', appsPath,
+    '--fixtures', JSON.stringify({ hermes }), '--date', '2026-12-04'], { encoding: 'utf8' });
+  const result = JSON.parse(stdout);
+  expect(result.retirements.some((item: { route: string }) => item.route === 'hermes')).toBe(available);
+  expect(await readFile(basePath, 'utf8')).toBe(base);
+  expect(await readFile(appsPath, 'utf8')).toBe(apps);
 });
 
 describe('candidate gate screening and CAPTCHA retry backoff', () => {
@@ -137,7 +92,6 @@ describe('candidate gate screening and CAPTCHA retry backoff', () => {
       id: 'captcha-cand',
       eligible: false,
       status: 'deferred_captcha',
-      mutatedCandidate: false,
       captchaBackoff: {
         attempts: 1,
         lastSeenAt: '2026-12-03T00:00:00.000Z',
@@ -197,10 +151,10 @@ describe('candidate gate screening and CAPTCHA retry backoff', () => {
 
     // Clean signup clears CAPTCHA backoff state completely.
     const cleared = screenCandidate(candidate, { captchaBackoff: hit4.captchaBackoff }, { signupOk: true }, t3 + 7 * DAY_MS);
-    expect(cleared).toEqual({ id: 'captcha-cand', eligible: true, status: 'eligible', mutatedCandidate: false });
+    expect(cleared).toEqual({ id: 'captcha-cand', eligible: true, status: 'eligible' });
   });
 
-  it('parks structural card and phone gates on candidates while keeping transient CAPTCHA purely in sweep state', async () => {
+  it('records structural gates and transient CAPTCHA in sweep state', async () => {
     const registry = baseRegistry();
     registry.candidates = [
       { id: 'card-cand', signup: 'https://card.example/signup', hints: 'Sign up.' },
@@ -224,14 +178,12 @@ describe('candidate gate screening and CAPTCHA retry backoff', () => {
       }
     );
 
-    expect(firstSweep.changed).toBe(true);
-    expect(validateRegistry(registry)).toEqual(registry);
-    expect(registry.candidates.find(c => c.id === 'card-cand')?.blockedGate).toEqual({
+    expect(firstSweep.state['card-cand'].blockedGate).toEqual({
       reason: 'card',
       checkedAt: '2026-12-03T10:00:00.000Z',
       notes: 'Stripe card required before API key creation.'
     });
-    expect(registry.candidates.find(c => c.id === 'captcha-cand')?.blockedGate).toBeUndefined();
+    expect(firstSweep.state['captcha-cand'].blockedGate).toBeUndefined();
 
     expect(firstSweep.blockedGateCandidates.map((c: { id: string }) => c.id)).toEqual(['card-cand', 'phone-cand']);
     expect(firstSweep.deferredCaptchaCandidates.map((c: { id: string }) => c.id)).toEqual(['captcha-cand']);
@@ -250,7 +202,6 @@ describe('candidate gate screening and CAPTCHA retry backoff', () => {
       },
       { now: '2026-12-04T11:00:00.000Z' }
     );
-    expect(secondSweep.changed).toBe(false);
     expect(probedIds).not.toContain('card-cand');
     expect(probedIds).not.toContain('phone-cand');
     expect(secondSweep.blockedGateCandidates.map((c: { id: string }) => c.id)).toEqual(['card-cand', 'phone-cand']);
@@ -273,10 +224,8 @@ describe('candidate gate screening and CAPTCHA retry backoff', () => {
         }
       }
     );
-    expect(thirdSweep.changed).toBe(true);
-    expect(validateRegistry(registry)).toEqual(registry);
-    expect(registry.candidates.find(c => c.id === 'open-cand')?.blockedGate).toBeUndefined();
-    expect(registry.candidates.find(c => c.id === 'card-cand')?.blockedGate).toBeUndefined();
+    expect(thirdSweep.state['open-cand'].blockedGate).toBeUndefined();
+    expect(thirdSweep.state['card-cand'].blockedGate).toBeUndefined();
     expect(thirdSweep.deferredCaptchaCandidates.map((c: { id: string }) => c.id)).toEqual(['open-cand']);
     expect(thirdSweep.blockedGateCandidates.map((c: { id: string }) => c.id)).toEqual(['phone-cand']);
     expect(thirdSweep.eligibleCandidates.map((c: { id: string }) => c.id)).toEqual(['card-cand', 'captcha-cand']);
@@ -468,9 +417,9 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     )).toMatchObject({ retire: true, speed: 'quorum', reason: 'consecutive daily probe and fleet failures' });
   });
 
-  it('immediately evicts confirmed HTTP 402 / billing_ended and paid catalog transitions while preserving surviving weights', async () => {
+  it('reports immediate retirement for confirmed billing walls and paid catalog transitions', async () => {
     const registry = baseRegistry();
-    const weights = new Map(registry.adapters.map(entry => [entry.id, entry.weight]));
+    const before = structuredClone(registry);
     expect(registry.adapters.some(a => a.id === 'zro' && a.tier === 'stable')).toBe(true);
     expect(registry.adapters.some(a => a.id === 'beatapi' && a.tier === 'experimental')).toBe(true);
 
@@ -495,17 +444,12 @@ describe('two-speed eviction and retired catalog re-entry', () => {
       }
     );
 
-    expect(result.changed).toBe(true);
     expect(result.retirements).toEqual(expect.arrayContaining([
       expect.objectContaining({ route: 'zro', tier: 'stable', speed: 'immediate', http: 402, reason: 'confirmed billing wall or ended free tier' }),
       expect.objectContaining({ route: 'beatapi', tier: 'experimental', speed: 'immediate', reason: 'configured models became paid' })
     ]));
-    expect(registry.adapters.some(a => a.id === 'zro' || a.id === 'beatapi')).toBe(false);
-    expect(registry.retired).toEqual(expect.arrayContaining(['zro', 'beatapi']));
-
-    for (const adapter of registry.adapters) expect(adapter.weight).toBe(weights.get(adapter.id));
-    expect(validateRegistry(registry)).toEqual(registry);
-    // Adapters retired in this same sweep are not reported as re-entries.
+    expect(registry).toEqual(before);
+    // A retirement recommendation does not create a reentry lead on the same sweep.
     expect(result.reentries.some((r: { route: string }) => r.route === 'zro' || r.route === 'beatapi')).toBe(false);
   });
 
@@ -606,7 +550,6 @@ describe('two-speed eviction and retired catalog re-entry', () => {
       }
     );
 
-    expect(result.changed).toBe(false);
     expect(registry).toEqual(snapshot);
     expect(result.reentries).toEqual([
       {
@@ -702,8 +645,9 @@ describe('two-speed eviction and retired catalog re-entry', () => {
       async (_url: string, target: { model?: string; models?: string[] }) => healthyAdapterCatalog(target),
       { probes: { zai: { status: 'billing_ended', http: 402 } } }
     );
-    expect(retireSweep.changed).toBe(true);
-    expect(registry.retired).toContain('zai');
+    expect(retireSweep.retirements).toContainEqual(expect.objectContaining({ route: 'zai', speed: 'immediate' }));
+    registry.adapters = registry.adapters.filter(adapter => adapter.id !== 'zai');
+    registry.retired = [...(registry.retired ?? []), 'zai'];
 
     const probedRetiredUrls: string[] = [];
     const reentrySweep = await scan(
@@ -735,7 +679,7 @@ describe('two-speed eviction and retired catalog re-entry', () => {
 });
 
 describe('CLI compatibility and structured runner output', () => {
-  it('supports both legacy positional arguments and Squire --probes / --signals flags', async () => {
+  it('keeps a sweep with an unchanged published gate quiet and reports fresh findings through the CLI', async () => {
     const dir = await makeTempDir();
     const registryPath = join(dir, 'adapters.json');
     const historyPath = join(dir, 'history.json');
@@ -748,7 +692,7 @@ describe('CLI compatibility and structured runner output', () => {
       if (adapter.expires) adapter.expires = '2099-12-31';
     }
     for (const candidate of initial.candidates ?? []) {
-      delete candidate.blockedGate;
+      if (candidate.id !== 'axforge') delete candidate.blockedGate;
     }
     await writeFile(registryPath, `${JSON.stringify(initial, null, 2)}\n`);
     await writeFile(signalsPath, JSON.stringify({ generatedAt: '2026-12-03T00:00:00.000Z', routes: {} }));
@@ -762,16 +706,15 @@ describe('CLI compatibility and structured runner output', () => {
     );
     const legacySummary = JSON.parse(legacyStdout);
     expect(legacySummary).toMatchObject({
-      changed: false,
       retirements: [],
       probations: [],
       promotions: [],
       reentries: [],
       deferredCaptchaCandidates: [],
-      blockedGateCandidates: []
+      blockedGateCandidates: [expect.objectContaining({ id: 'axforge', blockedGate: expect.objectContaining({ reason: 'card' }) })]
     });
     expect(legacySummary.eligibleCandidates.map((c: { id: string }) => c.id)).toEqual(
-      (initial.candidates ?? []).map(c => c.id)
+      (initial.candidates ?? []).filter(c => c.id !== 'axforge').map(c => c.id)
     );
     // Quiet sweep does not create findings.json so registry-drift.yml exits cleanly.
     await expect(stat(reportPath)).rejects.toMatchObject({ code: 'ENOENT' });
@@ -798,7 +741,6 @@ describe('CLI compatibility and structured runner output', () => {
       { encoding: 'utf8' }
     );
     const squireSummary = JSON.parse(squireStdout);
-    expect(squireSummary.changed).toBe(true);
     expect(squireSummary.retirements).toEqual([
       expect.objectContaining({ route: 'zro', speed: 'immediate', http: 402 })
     ]);
@@ -808,18 +750,20 @@ describe('CLI compatibility and structured runner output', () => {
     expect(squireSummary.deferredCaptchaCandidates).toEqual([
       expect.objectContaining({ id: 'inferbase', captchaBackoff: expect.objectContaining({ attempts: 1 }) })
     ]);
-    expect(squireSummary.blockedGateCandidates).toEqual([
+    expect(squireSummary.blockedGateCandidates).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: 'kyrune', blockedGate: expect.objectContaining({ reason: 'card' }) })
-    ]);
+    ]));
 
     const updatedRegistry = validateRegistry(JSON.parse(await readFile(registryPath, 'utf8')));
-    expect(updatedRegistry.retired).toContain('zro');
-    expect(updatedRegistry.candidates?.find(c => c.id === 'kyrune')?.blockedGate?.reason).toBe('card');
+    expect(updatedRegistry.adapters.some(adapter => adapter.id === 'zro')).toBe(true);
+    expect(updatedRegistry.candidates?.find(c => c.id === 'kyrune')?.blockedGate).toBeUndefined();
     expect(updatedRegistry.candidates?.find(c => c.id === 'inferbase')?.blockedGate).toBeUndefined();
 
     const findings = JSON.parse(await readFile(reportPath, 'utf8'));
     expect(findings.retirements).toHaveLength(1);
     expect(findings.reentries).toHaveLength(1);
+    expect(findings.findings).toContainEqual(expect.objectContaining({ route: 'kyrune', status: 'blocked_gate' }));
+    expect(findings.findings).not.toContainEqual(expect.objectContaining({ route: 'axforge' }));
 
     // 3. Invalid gate metadata (e.g. checkedAt: "bad-date") is rejected before writing registry or sweep history.
     const savedRegistryBytes = await readFile(registryPath, 'utf8');
@@ -833,7 +777,7 @@ describe('CLI compatibility and structured runner output', () => {
         '--fixtures', fixturesPath,
         '--date', '2026-12-04',
         '--probes', JSON.stringify({
-          axforge: { gate: 'card', checkedAt: 'bad-date' }
+          kyrune: { gate: 'card', checkedAt: 'bad-date' }
         })
       ],
       { stdio: 'pipe' }
@@ -841,6 +785,105 @@ describe('CLI compatibility and structured runner output', () => {
     expect(await readFile(registryPath, 'utf8')).toBe(savedRegistryBytes);
     await expect(stat(badHistoryPath)).rejects.toMatchObject({ code: 'ENOENT' });
   }, 30_000);
+
+  it('keeps a cleared published gate open across sweeps and reports a newer gate', async () => {
+    const dir = await makeTempDir();
+    const registryPath = join(dir, 'adapters.json'), historyPath = join(dir, 'history.json');
+    const registry = baseRegistry();
+    const axforge = registry.candidates!.find(candidate => candidate.id === 'axforge')!;
+    expect(axforge.blockedGate?.reason).toBe('card');
+    const fixtures = Object.fromEntries(registry.adapters.map(adapter => [adapter.id, healthyAdapterCatalog(adapter)]));
+    const originalRegistry = JSON.stringify(registry);
+    await writeFile(registryPath, originalRegistry);
+    const sweep = (date: string, probes = {}) => JSON.parse(execFileSync(process.execPath, [
+      '--import', 'tsx', 'scripts/registry-drift-check.mjs', '--registry', registryPath, '--history', historyPath,
+      '--report', join(dir, `${date}.json`), '--date', date, '--fixtures', JSON.stringify(fixtures),
+      '--probes', JSON.stringify(probes)
+    ], { encoding: 'utf8' }));
+
+    const cleared = sweep('2026-12-05', { axforge: { signupOk: true } });
+    expect(cleared.eligibleCandidates).toContainEqual(expect.objectContaining({ id: 'axforge' }));
+    const following = sweep('2026-12-06');
+    expect(following.eligibleCandidates).toContainEqual(expect.objectContaining({ id: 'axforge' }));
+    expect(following.blockedGateCandidates).not.toContainEqual(expect.objectContaining({ id: 'axforge' }));
+    expect(await readFile(registryPath, 'utf8')).toBe(originalRegistry);
+    await expect(stat(join(dir, '2026-12-06.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    const clearedReport = JSON.parse(await readFile(join(dir, '2026-12-05.json'), 'utf8'));
+    expect(clearedReport.findings).toContainEqual(expect.objectContaining({ route: 'axforge', gateClearedAt: '2026-12-05T00:00:00.000Z' }));
+
+    axforge.blockedGate = { reason: 'phone', checkedAt: '2026-12-07' };
+    await writeFile(registryPath, JSON.stringify(registry));
+    const updated = sweep('2026-12-07');
+    expect(updated.blockedGateCandidates).toContainEqual(expect.objectContaining({ id: 'axforge', blockedGate: axforge.blockedGate }));
+    const updatedReport = JSON.parse(await readFile(join(dir, '2026-12-07.json'), 'utf8'));
+    expect(updatedReport.findings).toContainEqual(expect.objectContaining({ route: 'axforge', blockedGate: axforge.blockedGate }));
+    sweep('2026-12-08');
+    await expect(stat(join(dir, '2026-12-08.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('reports a published gate correction with the same checkedAt date once', async () => {
+    const dir = await makeTempDir();
+    const registryPath = join(dir, 'adapters.json'), historyPath = join(dir, 'history.json');
+    const registry = baseRegistry();
+    const axforge = registry.candidates!.find(candidate => candidate.id === 'axforge')!;
+    const oldGate = axforge.blockedGate!;
+    const fixtures = Object.fromEntries(registry.adapters.map(adapter => [adapter.id, healthyAdapterCatalog(adapter)]));
+    const sweep = (date: string, reportPath: string) => JSON.parse(execFileSync(process.execPath, [
+      '--import', 'tsx', 'scripts/registry-drift-check.mjs', '--registry', registryPath, '--history', historyPath,
+      '--report', reportPath, '--date', date, '--fixtures', JSON.stringify(fixtures)
+    ], { encoding: 'utf8' }));
+
+    await writeFile(registryPath, JSON.stringify(registry));
+    const initialReport = join(dir, 'initial.json');
+    const initial = sweep('2026-12-05', initialReport);
+    expect(initial.blockedGateCandidates).toContainEqual(expect.objectContaining({ id: 'axforge', blockedGate: oldGate }));
+    await expect(stat(initialReport)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const correctedGate = { ...oldGate, reason: 'phone' as const, notes: 'Signup requires phone verification.' };
+    axforge.blockedGate = correctedGate;
+    await writeFile(registryPath, JSON.stringify(registry));
+    const correctedReport = join(dir, 'correction.json');
+    sweep('2026-12-06', correctedReport);
+    const report = JSON.parse(await readFile(correctedReport, 'utf8'));
+    expect(report.findings).toEqual([expect.objectContaining({ route: 'axforge', blockedGate: correctedGate })]);
+
+    const followingReport = join(dir, 'following.json');
+    const following = sweep('2026-12-07', followingReport);
+    expect(following.blockedGateCandidates).toContainEqual(expect.objectContaining({ id: 'axforge', blockedGate: correctedGate }));
+    await expect(stat(followingReport)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('keeps a same-date gate observation until the published gate changes', async () => {
+    const dir = await makeTempDir();
+    const registryPath = join(dir, 'adapters.json'), historyPath = join(dir, 'history.json');
+    const registry = baseRegistry();
+    const axforge = registry.candidates!.find(candidate => candidate.id === 'axforge')!;
+    const publishedGate = axforge.blockedGate!;
+    expect(publishedGate.reason).toBe('card');
+    const observedGate = { reason: 'phone', checkedAt: publishedGate.checkedAt };
+    const fixtures = Object.fromEntries(registry.adapters.map(adapter => [adapter.id, healthyAdapterCatalog(adapter)]));
+    const sweep = (date: string, probes = {}) => JSON.parse(execFileSync(process.execPath, [
+      '--import', 'tsx', 'scripts/registry-drift-check.mjs', '--registry', registryPath, '--history', historyPath,
+      '--report', join(dir, `${date}.json`), '--date', date, '--fixtures', JSON.stringify(fixtures), '--probes', JSON.stringify(probes)
+    ], { encoding: 'utf8' }));
+    await writeFile(registryPath, JSON.stringify(registry));
+
+    const first = sweep('2026-12-05', { axforge: { blockedGate: observedGate } });
+    expect(first.blockedGateCandidates).toContainEqual(expect.objectContaining({ id: 'axforge', blockedGate: observedGate }));
+    const following = sweep('2026-12-06');
+    expect(following.blockedGateCandidates).toContainEqual(expect.objectContaining({ id: 'axforge', blockedGate: observedGate }));
+    await expect(stat(join(dir, '2026-12-06.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const correctedGate = { ...publishedGate, notes: 'Card requirement confirmed after another signup check.' };
+    axforge.blockedGate = correctedGate;
+    await writeFile(registryPath, JSON.stringify(registry));
+    const corrected = sweep('2026-12-07');
+    expect(corrected.blockedGateCandidates).toContainEqual(expect.objectContaining({ id: 'axforge', blockedGate: correctedGate }));
+    const report = JSON.parse(await readFile(join(dir, '2026-12-07.json'), 'utf8'));
+    expect(report.findings).toEqual([expect.objectContaining({ route: 'axforge', blockedGate: correctedGate })]);
+    sweep('2026-12-08');
+    await expect(stat(join(dir, '2026-12-08.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
 
   it('enforces fresh failure buckets, complete model inventories, strict gate-clear proof, and independent 402 eviction through the CLI', async () => {
     const dir = await makeTempDir();
@@ -886,7 +929,7 @@ describe('CLI compatibility and structured runner output', () => {
     ]);
     expect(day1.retirements).toEqual([]);
     expect(day1.blockedGateCandidates.map((c: { id: string }) => c.id)).toContain('kyrune');
-    expect((JSON.parse(await readFile(registryPath, 'utf8')) as Registry).candidates?.find(c => c.id === 'kyrune')?.blockedGate?.reason).toBe('card');
+    expect((JSON.parse(await readFile(historyPath, 'utf8'))).kyrune.blockedGate.reason).toBe('card');
 
     // Day 2: kilo replays the SAME transientBucket with a newer generatedAt; runcrate uses an overlapping (<24h) generatedAt window;
     // tokenharbor receives a catalog override with ONLY status: "ok" (models omitted -> incomplete inventory, must NOT retire!).
@@ -946,7 +989,7 @@ describe('CLI compatibility and structured runner output', () => {
     expect(finalRegistry.adapters.some(a => a.id === 'kilo')).toBe(true);
     expect(finalRegistry.adapters.some(a => a.id === 'runcrate')).toBe(true);
     expect(finalRegistry.adapters.some(a => a.id === 'beatapi')).toBe(true);
-    expect(finalRegistry.candidates?.find(c => c.id === 'kyrune')?.blockedGate?.reason).toBe('card');
+    expect((JSON.parse(await readFile(historyPath, 'utf8'))).kyrune.blockedGate.reason).toBe('card');
   }, 30_000);
 
   it('rejects overlapping windows even when failure buckets advance, and preserves streaks across same-day CLI reruns', async () => {

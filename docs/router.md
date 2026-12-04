@@ -1,7 +1,8 @@
 # Router
 
-The registry admits routes with a completed signup, a qualified installed adapter
-and a live model alias from the human-maintained list in `registry/models.json`.
+The scout tests providers before adding them to `registry/adapters.json`.
+A listed route can serve a live model alias from the human-maintained list in
+`registry/models.json`.
 The daemon opens admitted routes in weight order until its warm reserve is full
 (default four routes, configurable with `GRUNT_MAX_OPEN_ROUTES`). The signup driver selection and handoff rules
 are described below. Every request records success, failure and latency
@@ -104,7 +105,7 @@ enables acquisition.
 Grunt uses one simple, failure-only switching model for automatic (`model: "grunt"`) routing:
 
 1. **Check admission and runtime health.** Each live catalog selection must belong
-   to the adapter's tested models and the registry's global allowlist. An empty
+   to the listed adapter's model pool and the global allowlist. An empty
    intersection refuses the request before inference. The router prefers healthy
    routes and allows a degraded route its bounded recovery trial.
 2. **Pin each session to one provider.**
@@ -177,23 +178,23 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 - **Stalled inference.** An unbound automatic inference request (first draw or
   failover) that stays silent for `HEDGE_AFTER_MS` (20 seconds) may race one
   idle backup with fresh positive availability in the same or higher quality
-  tier that passes the request's tool qualification gate. Both routes retain their dispatch and
+  tier that supports the request's tools. Both routes retain their dispatch and
   consent guards. The first valid stream text or completion binds the session.
   Grunt cancels the other attempt without counting a failure. Named sources,
   already-pinned continuations, and agents that may perform local work keep a
   single attempt.
-- **Coding tool eligibility.** `toolRoutable` reflects function-tool support, qualification and live availability. An admitted route with native tool support may qualify by default. A JSON bridge earns `toolQualified: true` by passing the coding probe.
-- **Supported adapters.** APIs and qualifying `declarative:app` CLIs are supported under this policy. It applies to `oneshot-exec`, `acp`, `local-http` and `pty-tui` when their transports are implemented.
+- **Coding tool eligibility.** `toolRoutable` reflects function-tool support, live availability and tool back-off. Listed routes can support function calls natively or through a JSON bridge.
+- **Supported adapters.** APIs and `declarative:app` CLIs are supported under this policy. It applies to `oneshot-exec`, `acp`, `local-http` and `pty-tui` when their transports are implemented.
 - **Scope.** Browser-web-chat and desktop-IDE scraping are outside the adapter policy.
 
   On fresh automatic tool draws, fixed-chain selection, failover and hedges,
-  Grunt prefers healthy native tools within the same health rank. A qualified CLI
+  Grunt prefers healthy native tools within the same health rank. A tool-capable CLI
   can carry a healthy pinned session or serve when no healthy native peer is open. Live tool faults
   quarantine either kind of route on tool turns. A session pinned on an
   ineligible route during a text turn switches with a handoff when tools are
-  attached. The qualification gate applies to automatic tool turns.
+  attached.
 
-  Run the probe with `node scripts/qualify-tool-route.mjs --base-url https://provider.example/v1 --model <model-id>`,
+  The scout can run the coding probe with `node scripts/qualify-tool-route.mjs --base-url https://provider.example/v1 --model <model-id>`,
   or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured
   Grunt route. Set `QUALIFY_TOOL_API_KEY` for an endpoint that requires a bearer
   key. The probe sends identical messages and tools under `auto`, `required`,
@@ -475,22 +476,15 @@ counter before summation. Coverage excludes hostnames, cancelled or unfinished
 attempts, installation-hours and unsent buckets lost on daemon restart. The
 optional local recovery report covers the same date in America/New_York.
 
-Daily scouting reads public model catalogs and caches consecutive daily probe
+Daily drift reporting reads public model catalogs and caches consecutive daily probe
 observations in Actions. A draft PR carries the evidence for newly free models,
-probation, or retirement, including dated probe results, fleet fault counts,
+probation, or suggested retirement, including dated probe results, fleet fault counts,
 and distinct-install counts for each observed day (up to 14 days). A missing
 fleet sample is recorded as null. Protected and unsupported catalogs remain
-inconclusive. Candidate endpoint mappings follow the provider API documentation
-([Kyrune](https://kyrune.com/docs), [AxForge](https://axforge.ai/docs/glossary/),
-[Inferbase](https://inferbase.ai/docs/getting-started/quickstart), and
-[TokenRouter](https://www.tokenrouter.com/docs/openclaw-setup/)).
-Promotion requires a completed signup with no payment or CAPTCHA wall, signup URL
-and hints, and a live catalog containing an exact alias from `registry/models.json`.
-For each promoted alias, the scout supplies the full `qualify-tool-route.mjs --source`
-report from the installed adapter. Every turn must pass and identify that alias.
-A complete catalog with no allowlisted alias retires the route. An unavailable
-or partial catalog cannot establish that a model disappeared.
-A disappeared model must previously have been observed in the catalog.
+inconclusive. A complete catalog with no allowlisted alias is evidence for
+retirement. A disappearing model must have appeared in a previous catalog, and
+only a complete catalog can establish that it disappeared. The scout owns
+registry changes, and CI validates the registry schema.
 
 ## Operator fixes in this change
 
