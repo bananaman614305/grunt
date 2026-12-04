@@ -5,6 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bundledRegistry } from '../registry.js';
+import { legacyReflectionBeamCatalogRegistry } from './fixtures/declarative-transport.js';
 import type { Adapter } from '../registry.js';
 import { createLocalApp, decode } from './api.js';
 import { configurePi, onPath } from './harnesses.js';
@@ -167,9 +168,9 @@ it('moves a session already pinned to reflection-beam onto a primary route after
 
   // Start with a 0.10.34-era registry snapshot where reflection-beam and primary routes had no fit rating (possible).
   const preFixRegistry = {
-    ...structuredClone(bundledRegistry),
+    ...structuredClone(legacyReflectionBeamCatalogRegistry),
     published: previousPublished,
-    adapters: bundledRegistry.adapters.map(adapter => {
+    adapters: legacyReflectionBeamCatalogRegistry.adapters.map(adapter => {
       if (!['reflection-beam', 'beatapi', 'tokenharbor'].includes(adapter.id)) return adapter;
       const { fit: _fit, ...withoutFit } = adapter;
       return withoutFit;
@@ -178,7 +179,7 @@ it('moves a session already pinned to reflection-beam onto a primary route after
   let liveRegistry = preFixRegistry;
   const sync = new RegistrySync({
     directory: syncDir,
-    fetcher: async () => Response.json(bundledRegistry, { headers: { ETag: '"quarantine-unproven"' } }),
+    fetcher: async () => Response.json(legacyReflectionBeamCatalogRegistry, { headers: { ETag: '"quarantine-unproven"' } }),
     changed: updated => { liveRegistry = updated; }
   });
   // Seed RegistrySync with the pre-fix floor as a running 0.10.34 daemon would have before the live pull.

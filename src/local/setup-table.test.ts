@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import type * as Prompts from '@clack/prompts';
 import { select } from '@clack/prompts';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
-import { bundledRegistry } from '../registry.js';
+import { legacyPollinationsRegistry } from './fixtures/declarative-transport.js';
 import type { setupFallbacks } from './fallback-setup.js';
 import { SetupTable } from './setup-table.js';
 import { withTerminal } from './terminal.js';
@@ -167,7 +167,7 @@ it('auto-installs Pi without prompting and keeps one compact rail list in place 
   await wizard(undefined, {
     preflight: vi.fn(async () => {}), connectSquire: vi.fn(async () => 'existing' as const),
     setup: vi.fn(async () => ({})), installedSources: vi.fn(async () => ''),
-    loadRegistry: vi.fn(async () => ({ registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id))
+    loadRegistry: vi.fn(async () => ({ registry: { ...legacyPollinationsRegistry, adapters: legacyPollinationsRegistry.adapters.filter(adapter => ids.includes(adapter.id))
       .map(adapter => ({ ...adapter, status: 'active' as const })) }, origin: 'remote' as const })),
     approveDataSharing: vi.fn(async options => { options.notice?.('Data sharing on: nous. Off: GRUNT_SETUP_NO_DATA_SHARING=1'); return { approved: ids, skipped: [] }; }),
     installService: vi.fn(async () => {}), checkService: vi.fn(async () => {}),

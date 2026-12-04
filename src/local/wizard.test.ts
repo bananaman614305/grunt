@@ -14,6 +14,7 @@ import { chooseSetupHarness, configurePi, connectSquire, formatEmbeddedSignInOpe
 import { createLocalApp } from './api.js';
 import { Sources, SourceError } from './source.js';
 import { bundledRegistry, publishedRegistry, scoutRetired } from '../registry.js';
+import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.js';
 import type { Source } from './source.js';
 import { approveDataSharing, dataSharingPolicies, readDataSharingConsent, recordDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
 
@@ -448,8 +449,9 @@ it('connects Kilo and restarts the daemon before reporting success', async () =>
   expect(actions.connectHarnesses).not.toHaveBeenCalled();
 });
 it('adds the anonymous Reflection route without asking for a Squire login', async () => {
-  const actions = stubActions([]);
-  const defaults = stubActions([]);
+  const legacyLoad = vi.fn(async () => ({ registry: legacyReflectionBeamRegistry, origin: 'remote' as const }));
+  const actions = stubActions([], { loadRegistry: legacyLoad });
+  const defaults = stubActions([], { loadRegistry: legacyLoad });
   await wizard(undefined, defaults);
   expect(defaults.setupFallbacks.mock.calls.flatMap(([options]) => options.adapters)).not.toContain('reflection-beam');
   await wizard('reflection-beam', actions);

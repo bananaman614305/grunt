@@ -32,7 +32,7 @@ it.each(['cold', 'warm'] as const)('answers from ready free capacity without awa
 });
 
 it('admits a healthy backup beyond a wave of unresponsive metadata checks', async () => {
-  const hung = ['numes', 'livekit', 'runcrate', 'pollinations'].map(id => ({
+  const hung = ['numes', 'livekit', 'runcrate', 'beatapi'].map(id => ({
     ...source(id), availabilityTimeoutMs: 30
   }));
   const metadata = hung.map(() => hold());
@@ -156,7 +156,7 @@ function occupy(value: Sources, busy: ReturnType<typeof source>) {
   return { working, release: () => { release(); return working; } };
 }
 it('falls back to an idle source rather than one busy with another task', async () => {
-  const failing = source('kilo'), busy = source('livekit'), one = source('runcrate'), two = source('pollinations');
+  const failing = source('kilo'), busy = source('livekit'), one = source('runcrate'), two = source('beatapi');
   const items = [failing, busy, one, two], value = pool(items);
   await warm(value, items);
   failing.complete.mockRejectedValueOnce(new SourceError('upstream', 'overloaded', 4));

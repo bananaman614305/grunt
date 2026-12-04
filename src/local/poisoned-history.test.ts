@@ -161,7 +161,7 @@ function router(ids: string[], complete: (id: string) => Promise<Completion>, ex
   return new StickyRouter(items, { registry: () => ({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0,
     ...(extra.pending ? { pending: new Set(extra.pending) } : {}) });
 }
-const refusing = ['kilo', 'numes', 'millionseek', 'mistral-vibe', 'pollinations'];
+const refusing = ['kilo', 'numes', 'millionseek', 'mistral-vibe', 'beatapi'];
 it('answers a request every adapter refused locally as an invalid request, not quota', async () => {
   const r = router(['kilo', 'numes'], async () => { throw requestRefusal('refused'); });
   const error = await r.complete(input, AbortSignal.timeout(1000)).catch(e => e);

@@ -297,10 +297,10 @@ it.each([
 
 it('keeps status and maintenance passive until setup hands off its released session', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-account-release-')); directories.push(directory);
-  await recordDataSharingConsent(directory, ['pollinations']);
+  await recordDataSharingConsent(directory, ['beatapi']);
   const { beginSetupSession } = await import('./setup-session.js');
   // Setup claims its session before it starts the daemon.
-  const session = await beginSetupSession(directory, ['pollinations']);
+  const session = await beginSetupSession(directory, ['beatapi']);
   daemon.serve.mockReturnValue({ close: daemon.serverClose });
   const trigger = vi.spyOn(SourceRecovery.prototype, 'trigger').mockImplementation(() => {});
   const check = vi.spyOn(Sources.prototype, 'check').mockResolvedValue({ outcome: 'deferred', code: 'busy' });
@@ -309,7 +309,7 @@ it('keeps status and maintenance passive until setup hands off its released sess
   vi.spyOn(BrowserSquire.prototype, 'connect').mockRejectedValue(new Error('No live browser permitted'));
   const signals = ['SIGINT', 'SIGTERM'] as const;
   const original = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
-  const running = start({ GRUNT_SOURCES: 'pollinations', GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18795' });
+  const running = start({ GRUNT_SOURCES: 'beatapi', GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18795' });
   try {
     await vi.waitFor(() => expect(daemon.started).toHaveBeenCalledOnce(), WAIT);
     const { fetch } = daemon.serve.mock.calls[0]![0] as { fetch: (request: Request) => Promise<Response> };
@@ -317,7 +317,7 @@ it('keeps status and maintenance passive until setup hands off its released sess
     const status = async () => (await fetch(new Request(`${base}/v1/status`))).json() as Promise<{ sources: { id: string; state: string }[] }>;
     // The startup pass runs into the held session; a status read while setup holds it starts nothing.
     expect(trigger).toHaveBeenCalledOnce();
-    expect((await status()).sources).toContainEqual(expect.objectContaining({ id: 'pollinations', state: 'connecting' }));
+    expect((await status()).sources).toContainEqual(expect.objectContaining({ id: 'beatapi', state: 'connecting' }));
     expect(trigger).toHaveBeenCalledOnce();
     await session.close();
     await (await fetch(new Request(`${base}/v1/observe?limit=0`))).json();

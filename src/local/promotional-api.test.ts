@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { MAX_REASONING_ONLY_MS, readPromotionalStream } from './promotional-api.js';
 import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
-import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
+import { migratedAdapter, mockDeclarativeFetch, withLegacyAdapters } from './fixtures/declarative-transport.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { configure } from './main.js';
 import { createLocalApp } from './api.js';
@@ -242,14 +242,16 @@ it('does not let transport heartbeats or role-only events postpone the first-out
     expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions'))).toHaveLength(1);
   } finally { clearInterval(heartbeat); vi.useRealTimers(); await sources.close(); }
 });
+const preExpiryBase = withLegacyAdapters(['fikra']);
 const preExpiryRegistry = {
-  ...bundledRegistry,
-  adapters: bundledRegistry.adapters.map(adapter => adapter.id === 'fikra' ? { ...adapter, status: 'active' as const } : adapter)
+  ...preExpiryBase,
+  adapters: preExpiryBase.adapters.map(adapter => adapter.id === 'fikra' ? { ...adapter, status: 'active' as const } : adapter)
 };
 
-it('includes active openference in automatic onboarding and marks expired fikra inactive in bundledRegistry', () => {
+it('includes active openference in automatic onboarding and retires expired fikra in bundledRegistry', () => {
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'openference')?.model).toBe(PROMOTIONAL_PROVIDERS.openference.model);
-  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'fikra')?.status).toBe('inactive');
+  expect(bundledRegistry.adapters.some(adapter => adapter.id === 'fikra')).toBe(false);
+  expect(bundledRegistry.retired).toContain('fikra');
   expect(localOptInAdapters.some(adapter => adapter.id === 'openference' || adapter.id === 'fikra')).toBe(false);
 });
 it('routes Fikra native tools through the Grunt HTTP interface with a mixed source configuration', async () => {

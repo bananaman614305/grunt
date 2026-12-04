@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type * as Prompts from '@clack/prompts';
 import { select } from '@clack/prompts';
 import { chooseSetupHarness, connectSquire, wizard } from './wizard.js';
-import { bundledRegistry } from '../registry.js';
+import { legacyPollinationsRegistry } from './fixtures/declarative-transport.js';
 import type { setupFallbacks } from './fallback-setup.js';
 
 vi.mock('node:child_process', async original => {
@@ -26,7 +26,7 @@ afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); await rm(direc
 const actions = (ids = ['kilo', 'perch']) => ({
   preflight: vi.fn(async () => {}), connectSquire: vi.fn(async () => {}),
   setup: vi.fn(async () => ({})), installedSources: vi.fn(async () => ''),
-  loadRegistry: vi.fn(async () => ({ registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'remote' as const })),
+  loadRegistry: vi.fn(async () => ({ registry: { ...legacyPollinationsRegistry, adapters: legacyPollinationsRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'remote' as const })),
   approveDataSharing: vi.fn(async () => ({ approved: ids, skipped: [] })),
   installService: vi.fn(async () => {}), checkService: vi.fn(async () => {}),
   smokeTest: vi.fn(async (_port: number, _signal: AbortSignal) => {}), resumeBackground: vi.fn(async (_port: number) => {}),
