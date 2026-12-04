@@ -135,15 +135,7 @@ export function sizeRefusal(error: SourceError) {
 export function inputSizeRefusal(error: SourceError) {
   return error.diagnostics?.failureReason === 'request_context';
 }
-// A rate limit with no provider retry time is usually a short per-minute limit.
-// Explicit exhaustion, a 402 or a provider reset time keeps the long hold.
-export const RATE_LIMIT_BASE_SECONDS = 60;
-export const QUOTA_BACKOFF_SECONDS = 3600;
 const INPUT_LIMIT_RESET = 'input_limit_reset_1';
-export function bareRateLimit(error: SourceError) {
-  return error.code === 'quota' && error.retryAfter === undefined && error.quotaExhausted !== true
-    && (error.rateLimited === true || error.diagnostics?.httpStatus === 429);
-}
 export function localRequestRefusal(error: SourceError) {
   return sizeRefusal(error) || sanitizeSafeDiagnosticMetadata(error.diagnostics).failureReason?.startsWith('request_') === true;
 }
@@ -321,11 +313,15 @@ function backoffValue(raw: unknown): RoutingBackoff | undefined {
     && (nested.trials === undefined || Number.isSafeInteger(nested.trials) && Number(nested.trials) > 0 && Number(nested.trials) <= 1000)
     ? { at: nested.at, until: nested.until, streak: Number(nested.streak), ...(nested.trials === undefined ? {} : { trials: Number(nested.trials) }) } : undefined;
   const parsed: RoutingBackoff = { ...(tool ? { tool } : {}), code: value.code as ErrorCode, signature: value.signature as string, streak: Number(value.streak), at: value.at as number, until: value.until as number, ...(value.quotaUntil !== undefined ? { quotaUntil: value.quotaUntil as number } : {}), ...(Number.isSafeInteger(value.trials) && Number(value.trials) > 0 && Number(value.trials) <= 1000 ? { trials: Number(value.trials) } : {}) };
+  // Earlier rows did not distinguish a provider reset from a locally invented quota delay.
+  if (value.v !== BACKOFF_VERSION && parsed.code === 'quota' && parsed.signature.startsWith('quota:')) {
+    return combineHolds(undefined, tool);
+  }
   // Rows from before short benches carry no version and are normalized on every read.
-  return value.v === BACKOFF_VERSION ? parsed : normalizedBackoff(parsed);
+  return value.v === 2 || value.v === BACKOFF_VERSION ? parsed : normalizedBackoff(parsed);
 }
 
-const BACKOFF_VERSION = 2;
+const BACKOFF_VERSION = 3;
 const backoffRow = (value: RoutingBackoff) => JSON.stringify({ ...value, v: BACKOFF_VERSION });
 // Rows written by older versions can hold a retirement or a bench of hours or days (for example a
 // quota hold that ran to an account allowance reset). Read them as one short bench from when they

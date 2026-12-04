@@ -195,7 +195,7 @@ describe('low open routes', () => {
 
   it('reports a route once when a failure benches it', async () => {
     const registry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) };
-    const quota = (id: string): Source => ({ id, available: async () => true, complete: async () => { throw new SourceError('quota', `${id} is out of quota`); } });
+    const quota = (id: string): Source => ({ id, available: async () => true, complete: async () => { throw new SourceError('quota', `${id} is out of quota`, 60); } });
     const sources = new Sources([quota('opencode'), quota('kilo')], { registry: () => registry, random: () => 0 });
     const dropped = vi.fn();
     sources.setRouteDropped(dropped);

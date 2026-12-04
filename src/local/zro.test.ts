@@ -299,9 +299,9 @@ it.each([false, true])('keeps the provider retry hint after a real 429 whether o
 });
 
 it.each([
-  [true, [900]],
-  [false, [60, 120]]
-])('benches an exhausted allowance without a reset time for fifteen minutes, and escalates a bare 429 from a minute (exhausted=%s)', async (exhausted, holds) => {
+  [true, [0]],
+  [false, [0, 0]]
+])('leaves an unhinted rate limit eligible (exhausted=%s)', async (exhausted, holds) => {
   const path = await directory();
   await recordDataSharingConsent(path, ['tokenharbor']);
   await writeTokenHarborGrant(grant, path);
@@ -315,7 +315,6 @@ it.each([
     for (const _ of holds) {
       const failure = await source.complete({ ...payload, tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000)).catch((error: unknown) => error);
       expect(failure).toMatchObject({ code: 'quota', retryAfter: undefined, diagnostics: { httpStatus: 429 } });
-      expect((failure as SourceError).quotaExhausted).toBe(exhausted || undefined);
       failures.push(failure as SourceError);
     }
     expect(await cooldownsAfter('tokenharbor', failures)).toEqual(holds);

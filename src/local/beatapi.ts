@@ -168,7 +168,6 @@ async function status(response: Response): Promise<void> {
     paymentAsRefusal: true
   });
   if (banned) error.code = 'refused';
-  // Routing escalates a 429 without Retry-After from a short pause; it stays a transient wait.
   if (response.status === 429 && retry === undefined) rateLimit(error);
   throw error;
 }
@@ -326,7 +325,10 @@ export class BeatAPI implements Source {
       if (after.credit_balance !== before.credit_balance) throw new SourceError('refused', 'BeatAPI free request changed the account balance; routing stopped');
       if (body.error !== undefined && body.error !== null) {
         const errCode = obj(body.error).code;
-        if (errCode === 429 || errCode === '429') throw rateLimit(new SourceError('quota', 'BeatAPI returned an upstream rate limit error in HTTP 200 response', undefined, undefined, { httpStatus: 200, failureReason: 'response_body' }));
+        if (errCode === 429 || errCode === '429') {
+          this.next = 0;
+          throw rateLimit(new SourceError('quota', 'BeatAPI returned an upstream rate limit error in HTTP 200 response', undefined, undefined, { httpStatus: 200, failureReason: 'response_body' }));
+        }
         throw new SourceError('upstream', 'BeatAPI returned an upstream error in HTTP 200 response', undefined, undefined, { httpStatus: 200, failureReason: 'response_body' });
       }
       if (body.model !== model) throw new SourceError('upstream', 'BeatAPI returned an unverified free model identity');
@@ -354,10 +356,7 @@ export class BeatAPI implements Source {
       if (awaitingInferenceResponse) this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
       if (caller.aborted) throw new SourceError('cancelled', 'BeatAPI request cancelled'); if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'BeatAPI request cancelled during shutdown');
       if (signal.aborted) throw new SourceError('timeout', 'BeatAPI request timed out');
-      if (error instanceof SourceError) {
-        if (error.code === 'quota') this.next = Math.max(this.next, this.now() + (error.retryAfter ?? 60) * 1000);
-        throw error;
-      }
+      if (error instanceof SourceError) throw error;
       throw new SourceError('upstream', 'BeatAPI request failed');
     }
   }

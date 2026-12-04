@@ -88,7 +88,7 @@ it.each([false, true])('omits unresolved providers before availability or comple
     expect(await sources.models()).toContain('kilo');
     expect(await sources.models()).not.toContain('opencode');
     await expect(sources.complete(request(cwd), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'ready route' });
-    await expect(sources.complete(request(cwd, 'opencode'), AbortSignal.timeout(1000))).rejects.toThrow('setup is still in progress');
+    await expect(sources.complete(request(cwd, 'opencode'), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream', message: 'opencode setup is still in progress' });
     expect(pending.available).not.toHaveBeenCalled(); expect(pending.complete).not.toHaveBeenCalled();
   } finally { await sources.close(); }
 });

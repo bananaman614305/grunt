@@ -117,8 +117,6 @@ export class Sources {
   // One routed call to one source, with the first-output deadline. A failure
   // (not a cancellation) is logged and reported to the source.
   private attempt = async (source: Source, request: ModelRequest, signal: AbortSignal): Promise<Completion> => {
-    // A request that names the source always reaches it; only automatic routing honors a refusal bench.
-    if (request.model !== source.id && this.retired(source.id)) throw new SourceError('not_installed', `${source.id} routing is retired`);
     const timed: Source = { id: source.id, supportsFunctionTools: toolCapable(source), available: () => source.available(), complete: (r, s, output) => this.firstOutput(source, r, s, output) };
     const requestKey = activeRequestScope.getStore() ?? Symbol('attempt');
     this.activeRequestAttempts.set(requestKey, (this.activeRequestAttempts.get(requestKey) ?? 0) + 1);
@@ -496,6 +494,8 @@ export class Sources {
     this.observation.onRestoredBackoff(schedule);
   }
   async complete(request: ModelRequest, signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> {
+    const named = this.sources.find(source => request.model.startsWith(source.id + '/'));
+    if (named) request = { ...request, model: named.id };
     const parent = currentDiagnosticContext();
     const actor = parent?.actor ? { actor: parent.actor } : {};
     const context: DiagnosticContext = { ...actor, requestId: parent?.requestId ?? randomUUID(), kind: this.verifying.has(request.model) ? 'setup' : parent?.kind ?? 'user', ...(this.diagnostics ? { sink: this.diagnostics } : {}) };
@@ -576,11 +576,11 @@ export class Sources {
     if (this.pending.has(request.model)) {
       if (!this.verifying.has(request.model)) {
         this.observeRoute(request.model, 'pending_setup', true);
-        throw new SourceError('not_installed', `${request.model} setup is still in progress`);
+        throw new SourceError('upstream', `${request.model} setup is still in progress`);
       }
       const source = this.sources.find(source => source.id === request.model);
       if (!source) throw new SourceError('not_installed', `No source for model ${this.safeModel(request.model)}`);
-      if (this.router && !this.router.listed(source.id)) throw new SourceError('not_installed', `${request.model} is not in the current provider registry`);
+      if (this.router && !this.router.listed(source.id)) throw new SourceError('refused', `${request.model} is not in the current provider registry`);
       const payload = this.router && !this.router.supportsInput(source.id, true) ? textOnlyImageHistory(request) : request;
       if (!payload || this.router && !this.router.supportsInput(source.id)) throw new SourceError('refused', `${request.model} does not support this input modality`);
       // A setup probe is one exact-source call, never sticky failover or a
@@ -627,7 +627,7 @@ export class Sources {
       }
       return -1;
     };
-    let last = routedFailure ?? new SourceError('not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
+    let last = routedFailure ?? new SourceError(toolsRequired ? 'refused' : 'not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
     // A routed pool may report quota for general exhaustion without a retry
     // hint. A concrete hint or an actual quota failure can guide the client.
     let quota = routedFailure?.code === 'quota' && routedFailure.retryAfter !== undefined ? routedFailure : undefined;
@@ -648,8 +648,13 @@ export class Sources {
       if (blocked) {
         if (blocked === 'input_unsupported') imageBlocked = true;
         this.observeRoute(source.id, blocked, true);
-        const code = blocked === 'retired' || blocked === 'cooldown' ? this.registeredRouter?.cooldown(source.id)?.code : undefined;
+        const hold = blocked === 'cooldown' ? router?.cooldown(source.id) : undefined;
+        const code = hold?.code ?? (blocked === 'pending_setup' || blocked === 'trial_in_progress' ? 'upstream' : 'refused');
         const detail = this.observation.routeSkip(source.id, blocked, code);
+        if (hold?.code === 'quota') {
+          const retry = Math.max(0, Math.ceil((hold.until - Date.now()) / 1000));
+          if (retry < (quota?.retryAfter ?? Infinity)) quota = new SourceError('quota', detail ?? 'Quota limited', retry);
+        } else if (!attempted && !routedFailure) last = new SourceError(code, blocked === 'tools_unsupported' ? NO_TOOL_SOURCE : detail ?? blocked);
         if (detail) skipped.set(source.id, { detail });
         continue;
       }
@@ -730,8 +735,8 @@ export class Sources {
       });
     }
     if (automatic && ['not_installed', 'logged_out', 'refused'].includes(finalError.code)) {
-      const cause = classifySourceError(finalError);
-      const summary = `Grunt pool globally exhausted: ${finalError.message} (${cause}).`;
+      const cause = attempted ? ` (${classifySourceError(finalError)})` : '';
+      const summary = `Grunt pool globally exhausted: ${finalError.message}${cause}.`;
       const message = finalError.message === NO_TOOL_SOURCE ? summary : `${summary} Run usegrunt status or usegrunt setup.`;
       throw new PoolExhaustedError(message, {
         terminal: true,

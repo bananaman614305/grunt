@@ -97,7 +97,6 @@ it('caps every bench without a provider quota hint at fifteen minutes', () => {
 });
 
 it.each([
-  ['no hint', new SourceError('quota', 'Out of quota'), MAX_BENCH_SECONDS],
   ['an allowance reset the source read itself', new SourceError('quota', 'Allowance exhausted', 7 * 86400), MAX_BENCH_SECONDS]
 ] as const)('benches a quota with %s for the right time', async (_label, failure, seconds) => {
   const routes = pool(() => failure);
@@ -111,6 +110,37 @@ it.each([
     await turn(routes);
     expect(routes.a.complete).toHaveBeenCalledTimes(2);
   } finally { await routes.sources.close(); }
+});
+
+it('tries the route again immediately after an unhinted quota reply', async () => {
+  const routes = pool(() => new SourceError('quota', 'Too many requests', undefined, undefined, { httpStatus: 429 }));
+  try {
+    await turn(routes);
+    await turn(routes);
+    expect(routes.a.complete).toHaveBeenCalledTimes(2);
+  } finally { await routes.sources.close(); }
+});
+
+it('sends a source/model request to the named benched source', async () => {
+  const routes = pool(() => new SourceError('quota', 'Wait', 60));
+  try {
+    await turn(routes);
+    vi.mocked(routes.a.complete).mockResolvedValue({ text: 'named reply' });
+    await expect(routes.sources.complete({ ...ask('named'), model: 'opencode/big-pickle' }, AbortSignal.timeout(1000)))
+      .resolves.toEqual({ text: 'named reply' });
+  } finally { await routes.sources.close(); }
+});
+
+it('reports the remaining provider wait when the fixed chain skips a quota-limited route', async () => {
+  const route = source('opencode', () => new SourceError('quota', 'Wait', 60));
+  const sources = new Sources([route]);
+  sources.setChainRegistry(() => registry);
+  try {
+    const send = () => sources.complete(ask('test'), AbortSignal.timeout(1000));
+    await expect(send()).rejects.toMatchObject({ code: 'quota' });
+    await expect(send()).rejects.toMatchObject({ code: 'quota', retryAfter: 60 });
+    expect(route.complete).toHaveBeenCalledTimes(1);
+  } finally { await sources.close(); }
 });
 
 it('sends one real request after each bench of at most fifteen minutes and never retires a failing route', async () => {
@@ -153,7 +183,7 @@ it('still never retires a route for quota with a reset time', async () => {
 });
 
 it.each([
-  ['quota', () => new SourceError('quota', 'Out of quota'), 1],
+  ['quota', () => new SourceError('quota', 'Rate limit', 60), 5],
   ['refusal', () => new SourceError('refused', 'Forbidden', undefined, undefined, { httpStatus: 403 }), 1],
   ['overload', () => new SourceError('upstream', 'Overloaded', undefined, undefined, { httpStatus: 529 }), 5]
 ] as const)('after a %s bench ends, lets one automatic request test the route while it is in flight', async (_label, failure, admitted) => {
@@ -190,7 +220,7 @@ it.each([
 });
 
 it('clears a quota bench when a named request succeeds in the same clock tick', async () => {
-  const routes = pool(() => new SourceError('quota', 'Out of quota'));
+  const routes = pool(() => new SourceError('quota', 'Out of quota', 60));
   try {
     await turn(routes);
     expect(routes.a.complete).toHaveBeenCalledTimes(1);

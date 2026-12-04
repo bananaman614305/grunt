@@ -74,7 +74,7 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
     detail: 'Separate daily allowances are 600,000 uncached input tokens and 150,000 output tokens. They reset at 00:00 UTC. The free key also has a 100,000 uncached input token per minute refill rate and two concurrent requests.',
     documentation: 'https://inference.goedelmachines.com/docs' },
   millionseek: { refill: 'utc-daily', limits: [{ amount: 100000000, unit: 'tokens', period: 'day', scope: 'account' }],
-    detail: '100M combined input/output tokens renew at 00:00 UTC, with five concurrent requests. Temporary bonus tokens are not the recurring allowance. Named daily_quota_exceeded errors report the midnight reset; session_limit_reached and capacity errors retain their own retry signals. The exact free alias has the owner-approved 198K usable input exception. No paid model or wallet fallback.',
+    detail: '100M combined input/output tokens renew at 00:00 UTC, with five concurrent requests. Temporary bonus tokens are not the recurring allowance. The exact free alias has the owner-approved 198K usable input exception. No paid model or wallet fallback.',
     documentation: 'https://100milionseek.top/docs' },
   ifm: { refill: 'utc-daily', limits: [{ amount: 10000000, unit: 'tokens', period: 'day', scope: 'account' }],
     detail: 'IFM documents 10M combined prompt and completion tokens per API key per day, renewing at 00:00 UTC; the cap alone does not prove the route is free. Past it IFM returns 429 with Retry-After. Unpublished per-minute guards also exist, and live responses carried larger and differently named daily counters than the documentation, a mismatch Grunt has not reconciled. Grunt treats HTTP 402 as a stop, never as a quota.',

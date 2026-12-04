@@ -540,14 +540,13 @@ it('reads a retirement or a days-long bench written by an older version as one s
   } finally { client.close(); }
   const rows = (await store.snapshot(at + 1000)).backoff;
   expect(rows.find(row => row.source === 'runcrate')?.value).toEqual({ code: 'upstream', signature: 'outage:::', streak: 5, at, until: at + MAX_BENCH_SECONDS * 1000 });
-  expect(rows.find(row => row.source === 'tokenharbor')?.value).toEqual({ code: 'quota', signature: 'quota:::', streak: 1, at, until: at + MAX_BENCH_SECONDS * 1000, quotaUntil: at + MAX_BENCH_SECONDS * 1000 });
+  expect(rows.find(row => row.source === 'tokenharbor')).toBeUndefined();
   const status = new SourceStatus(['runcrate', 'tokenharbor'], () => at + MAX_BENCH_SECONDS * 1000 + 1);
   await status.setRoutingHistory(store);
   const value = router([source('runcrate'), source('tokenharbor')], status, () => at + MAX_BENCH_SECONDS * 1000 + 1);
-  for (const id of ['runcrate', 'tokenharbor']) {
-    expect(value.retired(id)).toBe(false);
-    expect(value.cooldown(id)!.until).toBeLessThan(at + MAX_BENCH_SECONDS * 1000 + 1);
-  }
+  expect(value.retired('runcrate')).toBe(false);
+  expect(value.cooldown('runcrate')!.until).toBeLessThan(at + MAX_BENCH_SECONDS * 1000 + 1);
+  expect(value.cooldown('tokenharbor')).toBeUndefined();
 });
 
 it.each([false, true])('counts five HTTP 502 failures after an admitted quota response without shortening its deadline or retiring (stored=%s)', async stored => {
@@ -898,7 +897,7 @@ it('does not let a reply to an older request clear a newer quota bench, in memor
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   one.complete.mockImplementationOnce(async () => { await held; return { text: 'older reply' }; })
-    .mockRejectedValueOnce(new SourceError('quota', 'Out of quota'));
+    .mockRejectedValueOnce(new SourceError('quota', 'Out of quota', 60));
   const value = router([one], status, () => now);
   const older = value.complete({ ...request, model: 'kilo', userMessages: ['older'] }, AbortSignal.timeout(2000));
   await vi.waitFor(() => expect(one.complete).toHaveBeenCalledTimes(1));

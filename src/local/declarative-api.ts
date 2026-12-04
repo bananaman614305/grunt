@@ -671,10 +671,8 @@ export class DeclarativeApi implements Source {
   private allowanceExhausted(config: DeclarativeAllowanceWindow, allowance: AccountAllowance, original?: SourceError) {
     const remaining = allowance.window ? Math.ceil((allowance.window.resetAt - this.now) / 1000) : undefined;
     const retry = original ? original.retryAfter : remaining !== undefined && remaining <= 0 ? config.staleSeconds : remaining;
-    const error = new SourceError('quota', `${this.id} reports that its free allowance is exhausted`,
+    return new SourceError('quota', `${this.id} reports that its free allowance is exhausted`,
       retry, original?.output, original?.diagnostics);
-    error.quotaExhausted = true;
-    return error;
   }
 
   private readModelCatalog(adapter: DeclarativeAdapter, grant: FreeApiGrant, read: (signal: AbortSignal) => Promise<{ body: Record<string, unknown>; headers: Headers }>,
@@ -769,7 +767,6 @@ export class DeclarativeApi implements Source {
         preserveFinish: config.preserveFinish === true,
         ...(adapter.declarative.reasoning ? { reasoning: adapter.declarative.reasoning } : {}),
         ...((this.options.timeout ?? adapter.declarative.timeoutMs) !== undefined ? { timeout: this.options.timeout ?? adapter.declarative.timeoutMs } : {}),
-        ...(config.dailyAllocationError !== undefined ? { dailyAllocationError: config.dailyAllocationError } : {}),
         ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
           : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: value => value === model })
       })
@@ -826,24 +823,14 @@ export class DeclarativeApi implements Source {
         failureReason: response.status === 413 ? 'request_size' : 'request_context'
       });
     }
-    let retry = nousQuotaDelay(response.headers, body, this.now), exhausted = false;
-    const code = adapter.declarative.dailyQuotaError;
-    if (response.status === 429 && code && (body.code === code || object(body.error).code === code)) {
-      const now = this.now;
-      const reset = Math.max(1, Math.ceil((new Date(now).setUTCHours(24, 0, 0, 0) - now) / 1000));
-      // A provider retry hint wins; without one, wait for the daily reset.
-      retry ??= reset;
-      exhausted = true;
-    }
-    const error = classifyHttpFailure({
+    const retry = nousQuotaDelay(response.headers, body, this.now);
+    throw classifyHttpFailure({
       source: this.id,
       status: response.status,
       ...(retry === undefined ? {} : { retryAfter: retry }),
       httpMethod: endpoint === 'chat.completions' ? 'POST' : 'GET',
       endpointLabel: endpoint
     });
-    if (exhausted) error.quotaExhausted = true;
-    throw error;
   }
 
   private async verifiedAccess(caller?: AbortSignal, availability = false, rejected?: string): Promise<VerifiedAccess | undefined> {
