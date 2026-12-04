@@ -7,8 +7,8 @@ import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, sizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
-import type { InputLimitChange, RoutingFailureKind, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
+import { inputRefusal, badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, sizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
+import type { InputLimit, InputLimitChange, RoutingFailureKind, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './provider-error.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
@@ -132,7 +132,7 @@ const detail: Record<SourceState, string> = {
 export class SourceStatus {
   private observations = new Map<string, Observation>();
   private diagnostics: DiagnosticSink | undefined;
-  private inputLimits = new Map<string, number>();
+  private inputLimits = new Map<string, InputLimit>();
   private pendingLimits = new Map<string, InputLimitChange>();
   private limitWrites = Promise.resolve();
   private history: RoutingHistory | undefined;
@@ -353,37 +353,38 @@ export class SourceStatus {
     return entry.available;
   }
   inputLimit(source: Source) {
-    return Math.min(source.maxInputTokens ?? Infinity, this.inputLimits.get(source.id) ?? Infinity);
+    return Math.min(source.maxInputTokens ?? Infinity, this.effectiveLimit(source.id)?.ceiling ?? Infinity);
   }
   private serializeLimits<T>(work: () => Promise<T>) {
     const operation = this.limitWrites.then(work);
     this.limitWrites = operation.then(() => {}, () => {});
     return operation;
   }
-  private applyLimit(id: string, change: InputLimitChange) {
-    let limit = this.inputLimits.get(id) ?? Infinity;
-    if (change.clearBelow !== undefined && limit < change.clearBelow) limit = Infinity;
-    limit = Math.min(limit, change.ceiling ?? Infinity);
-    if (Number.isFinite(limit)) this.inputLimits.set(id, limit);
-    else this.inputLimits.delete(id);
+  private effectiveLimit(id: string) {
+    const stored = this.inputLimits.get(id), pending = this.pendingLimits.get(id);
+    const retained = stored && stored.revision !== pending?.clearRevision ? stored : undefined;
+    if (!pending?.refusal) return retained;
+    return { ...pending.refusal, ceiling: Math.min(retained?.ceiling ?? Infinity, pending.refusal.ceiling) };
   }
-  private observeLimit<T>(id: string, change: InputLimitChange, persist: (change: InputLimitChange) => Promise<T>) {
+  private acknowledgeLimit(id: string) {
+    const effective = this.effectiveLimit(id);
+    if (effective) this.inputLimits.set(id, effective);
+    else this.inputLimits.delete(id);
+    this.pendingLimits.delete(id);
+  }
+  private observeLimit<T>(id: string, observation: { accepted: number } | { refused: number }, persist: (change: InputLimitChange) => Promise<T>) {
     return this.serializeLimits(async () => {
-      this.applyLimit(id, change);
       const pending = { ...this.pendingLimits.get(id) };
-      // Compact observations in order during an outage. A success above a pending
-      // refusal clears any earlier stored limit, since the refusal took the minimum.
-      if (change.clearBelow !== undefined) {
-        pending.clearBelow = Math.max(pending.clearBelow ?? 0, change.clearBelow);
-        if (pending.ceiling !== undefined && pending.ceiling < change.clearBelow) {
-          delete pending.ceiling;
-          pending.clearBelow = Number.MAX_SAFE_INTEGER;
-        }
+      if ('accepted' in observation) {
+        const stored = this.inputLimits.get(id);
+        if (stored && stored.ceiling < observation.accepted) pending.clearRevision = stored.revision;
+        if (pending.refusal && pending.refusal.ceiling < observation.accepted) delete pending.refusal;
+      } else {
+        pending.refusal = inputRefusal(Math.min(observation.refused - 1, pending.refusal?.ceiling ?? Infinity));
       }
-      if (change.ceiling !== undefined) pending.ceiling = Math.min(pending.ceiling ?? Infinity, change.ceiling);
-      if (this.history) this.pendingLimits.set(id, pending);
+      this.pendingLimits.set(id, pending);
       const value = await persist(pending);
-      this.pendingLimits.delete(id);
+      this.acknowledgeLimit(id);
       return value;
     });
   }
@@ -391,7 +392,7 @@ export class SourceStatus {
     for (const [id, change] of this.pendingLimits) {
       try {
         await history.updateInputLimit(id, change);
-        this.pendingLimits.delete(id);
+        this.acknowledgeLimit(id);
       } catch { /* The pending change stays authoritative until a later retry. */ }
     }
   }
@@ -404,8 +405,7 @@ export class SourceStatus {
       const state = await this.serializeLimits(async () => {
         await this.retryLimits(history);
         const snapshot = await history.snapshot(this.now());
-        this.inputLimits = new Map(snapshot.inputLimits?.map(row => [row.source, row.ceiling]));
-        for (const [id, change] of this.pendingLimits) this.applyLimit(id, change);
+        this.inputLimits = new Map(snapshot.inputLimits?.map(row => [row.source, row]));
         return snapshot;
       });
       for (const gate of state.gates ?? []) {
@@ -602,7 +602,7 @@ export class SourceStatus {
     if (success && backoff) this.setBackoff(id, this.unrecovered(id, backoff));
     try {
       const record = async (change?: InputLimitChange) => this.history?.record(id, profile, success, latencyMs, at, failureKind, speed, change);
-      const rows = acceptedInputTokens === undefined ? await record() : await this.observeLimit(id, { clearBelow: acceptedInputTokens }, record);
+      const rows = acceptedInputTokens === undefined ? await record() : await this.observeLimit(id, { accepted: acceptedInputTokens }, record);
       if (entry.revision === revision) for (const row of rows ?? []) this.mergePerformance(entry, row.profile, row.value);
       if (promoted) {
         this.promoteHealthRecovery(entry, at);
@@ -813,7 +813,7 @@ export class SourceStatus {
       if (!signal.aborted && error instanceof SourceError && !(error instanceof CatalogSizeRefusal) && sizeRefusal(error)) {
         const tokens = estimatedInputTokens(request);
         try {
-          await this.observeLimit(source.id, { ceiling: tokens - 1 }, async change => this.history?.updateInputLimit(source.id, change));
+          await this.observeLimit(source.id, { refused: tokens }, async change => this.history?.updateInputLimit(source.id, change));
         } catch { /* A failed write leaves the local observation pending. */ }
       }
       const local = error instanceof SourceError && localRequestRefusal(error);

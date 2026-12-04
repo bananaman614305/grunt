@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
-import { mergeRoutingBackoff, RoutingHistory, MAX_ADAPTIVE_BACKOFF_SECONDS, RETIRED_REOPEN_MS, ROUTING_HISTORY_TTL_MS, withRoutingWorkload } from './routing-history.js';
+import { inputRefusal, mergeRoutingBackoff, RoutingHistory, MAX_ADAPTIVE_BACKOFF_SECONDS, RETIRED_REOPEN_MS, ROUTING_HISTORY_TTL_MS, withRoutingWorkload } from './routing-history.js';
 import { SourceStatus } from './source-status.js';
 import { RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { SourceError } from './source.js';
@@ -51,16 +51,42 @@ it('skips a repeat oversized request when the first limit write fails and retrie
     expect(primary.complete).toHaveBeenCalledOnce();
   }
   expect(backup.complete).toHaveBeenCalledTimes(2);
-  expect((await store.snapshot()).inputLimits).toContainEqual({ source: primary.id, ceiling: expect.any(Number) });
+  expect((await store.snapshot()).inputLimits).toContainEqual({ source: primary.id, ceiling: expect.any(Number), revision: expect.any(String) });
+});
+
+it.each([19, 15])('preserves a sibling refusal at %i when retrying an older pinned success', async ceiling => {
+  const path = await directory(), file = join(path, 'routing-history.db');
+  const { createClient } = await import('@libsql/client');
+  await writeFile(file, '', { mode: 0o600 });
+  const legacy = createClient({ url: pathToFileURL(file).href });
+  try {
+    await legacy.batch(['CREATE TABLE routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL)',
+      "INSERT INTO routing_input_limit VALUES ('opencode',19)"], 'write');
+  } finally { legacy.close(); }
+  const first = await open(path), sibling = await open(path);
+  const primary = source('opencode'), backup = source('kilo');
+  const status = new SourceStatus([primary.id, backup.id]);
+  await status.setRoutingHistory(first);
+  const dispatch = router([primary, backup], status, Date.now);
+  const large = { ...request, messages: [{ role: 'user', content: 'abc'.repeat(40) }] };
+  vi.spyOn(first, 'record').mockRejectedValueOnce(new Error('disk busy'));
+  await dispatch.complete({ ...large, model: primary.id }, AbortSignal.timeout(2000));
+  await sibling.updateInputLimit(primary.id, { refusal: inputRefusal(ceiling) });
+  vi.spyOn(first, 'updateInputLimit').mockRejectedValueOnce(new Error('still busy'));
+  await dispatch.complete({ ...large, sessionId: 'during-retry' }, AbortSignal.timeout(2000));
+  await dispatch.complete({ ...large, sessionId: 'after-retry' }, AbortSignal.timeout(2000));
+  expect(primary.complete).toHaveBeenCalledOnce();
+  expect(backup.complete).toHaveBeenCalledTimes(2);
+  expect((await sibling.snapshot()).inputLimits).toContainEqual(expect.objectContaining({ source: primary.id, ceiling }));
 });
 
 it('persists the tightest refusal until a larger input succeeds', async () => {
   const path = await directory(), store = await open(path);
-  await Promise.all([30, 20, 40].map(tokens => store.updateInputLimit('kilo', { ceiling: tokens - 1 })));
+  await Promise.all([30, 20, 40].map(tokens => store.updateInputLimit('kilo', { refusal: inputRefusal(tokens - 1) })));
   await store.close();
 
   const restarted = await open(path);
-  const limit = [{ source: 'kilo', ceiling: 19 }];
+  const limit = [{ source: 'kilo', ceiling: 19, revision: expect.any(String) }];
   expect((await restarted.snapshot()).inputLimits).toEqual(limit);
   const status = new SourceStatus(['kilo']);
   await status.setRoutingHistory(restarted);

@@ -203,7 +203,7 @@ it.each([
   if (finish === 'length') {
     const saved = await history.snapshot();
     expect(saved.gates?.find(gate => gate.source === 'zro')?.strikes ?? 0).toBe(0);
-    expect(saved.inputLimits).toContainEqual({ source: 'zro', ceiling: expect.any(Number) });
+    expect(saved.inputLimits).toContainEqual({ source: 'zro', ceiling: expect.any(Number), revision: expect.any(String) });
     expect(saved.performance.some(row => row.source === 'zro')).toBe(false);
     expect(saved.backoff.some(row => row.source === 'zro')).toBe(false);
   }

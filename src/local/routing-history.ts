@@ -1,5 +1,6 @@
 import { evidence, update, validEvidence, type Evidence, type Speed } from './bandit.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
+import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { constants } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
@@ -35,19 +36,22 @@ export interface RoutingPerformance {
 export type RoutingFailureKind = 'deadline' | 'tool_fault' | 'other';
 interface Hold { streak: number; at: number; until: number; trials?: number }
 export interface RoutingBackoff extends Hold { code: ErrorCode; signature: string; quotaUntil?: number; tool?: Hold }
-export interface InputLimitChange { clearBelow?: number; ceiling?: number }
+export interface InputLimit { ceiling: number; revision: string }
+export interface InputLimitChange { clearRevision?: string; refusal?: InputLimit }
+export const inputRefusal = (ceiling: number): InputLimit => ({ ceiling, revision: randomUUID() });
 
 async function writeInputLimit(tx: Transaction, source: string, change: InputLimitChange) {
-  if (change.clearBelow !== undefined) {
-    await tx.execute({ sql: 'DELETE FROM routing_input_limit WHERE source=? AND ceiling<?', args: [source, change.clearBelow] });
+  if (change.clearRevision !== undefined) {
+    await tx.execute({ sql: 'DELETE FROM routing_input_limit WHERE source=? AND revision=?', args: [source, change.clearRevision] });
   }
-  if (change.ceiling !== undefined) {
-    await tx.execute({ sql: `INSERT INTO routing_input_limit VALUES (?,?) ON CONFLICT(source) DO UPDATE SET
-      ceiling=min(ceiling,excluded.ceiling)`, args: [source, change.ceiling] });
+  if (change.refusal) {
+    const { ceiling, revision } = change.refusal;
+    await tx.execute({ sql: `INSERT INTO routing_input_limit(source,ceiling,revision) VALUES (?,?,?) ON CONFLICT(source) DO UPDATE SET
+      ceiling=min(ceiling,excluded.ceiling), revision=excluded.revision`, args: [source, ceiling, revision] });
   }
 }
 
-export interface RoutingHistorySnapshot { inputLimits?: { source: string; ceiling: number }[]; gates?: { source: string; strikes: number }[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
+export interface RoutingHistorySnapshot { inputLimits?: (InputLimit & { source: string })[]; gates?: { source: string; strikes: number }[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
 const workloads = new AsyncLocalStorage<RoutingWorkload>();
 export const activeRoutingWorkload = () => workloads.getStore();
 export function badToolReply(error: SourceError) {
@@ -336,9 +340,21 @@ export class RoutingHistory {
         'PRAGMA user_version=2'
       ], 'write');
       await client.execute('CREATE TABLE IF NOT EXISTS routing_tool_gate (source TEXT PRIMARY KEY, strikes INTEGER NOT NULL)');
-      await client.execute('CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL)');
-      return new RoutingHistory(client, path);
+      await client.execute("CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '')");
     } catch (error) { client.close(); throw error; }
+    const history = new RoutingHistory(client, path);
+    try {
+      const columns = 'PRAGMA table_info(routing_input_limit)';
+      if (!(await client.execute(columns)).rows.some(row => row.name === 'revision')) {
+        await history.run(() => history.transaction(async tx => {
+          // Another connection may have migrated the table while we waited for the write lock.
+          if (!(await tx.execute(columns)).rows.some(row => row.name === 'revision')) {
+            await tx.execute("ALTER TABLE routing_input_limit ADD COLUMN revision TEXT NOT NULL DEFAULT ''");
+          }
+        }));
+      }
+      return history;
+    } catch (error) { await history.close(); throw error; }
   }
   private run<T>(work: () => Promise<T>): Promise<T> {
     if (this.closed) return Promise.reject(unsafe());
@@ -386,7 +402,7 @@ export class RoutingHistory {
     }
   }
   updateInputLimit(source: string, change: InputLimitChange) {
-    if (!identifier.test(source) || Object.values(change).some(n => !Number.isSafeInteger(n) || n < -1)) return Promise.reject(unsafe());
+    if (!identifier.test(source) || change.refusal && (!Number.isSafeInteger(change.refusal.ceiling) || change.refusal.ceiling < -1)) return Promise.reject(unsafe());
     return this.run(() => this.transaction(tx => writeInputLimit(tx, source, change)));
   }
   toolOutcome(source: string, bad: boolean): Promise<number> {
@@ -403,9 +419,9 @@ export class RoutingHistory {
     return this.run(async () => {
       const cutoff = now - ROUTING_HISTORY_TTL_MS;
       const result: RoutingHistorySnapshot = { performance: [], backoff: [] };
-      for (const row of (await this.client.execute('SELECT source,ceiling FROM routing_input_limit LIMIT 500')).rows) {
-        if (typeof row.source === 'string' && identifier.test(row.source) && typeof row.ceiling === 'number' && Number.isSafeInteger(row.ceiling) && row.ceiling >= -1) {
-          (result.inputLimits ??= []).push({ source: row.source, ceiling: row.ceiling });
+      for (const row of (await this.client.execute('SELECT source,ceiling,revision FROM routing_input_limit LIMIT 500')).rows) {
+        if (typeof row.source === 'string' && identifier.test(row.source) && typeof row.ceiling === 'number' && Number.isSafeInteger(row.ceiling) && row.ceiling >= -1 && typeof row.revision === 'string') {
+          (result.inputLimits ??= []).push({ source: row.source, ceiling: row.ceiling, revision: row.revision });
         }
       }
       for (const row of (await this.client.execute('SELECT source,strikes FROM routing_tool_gate LIMIT 500')).rows) {
