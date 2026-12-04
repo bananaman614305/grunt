@@ -1,7 +1,7 @@
-import { readFile, rm } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { DelegatingSource } from './delegating-source.js';
 import { writePrivateFileAtomic } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
@@ -65,15 +65,16 @@ export async function bannedResponse(response: Response): Promise<boolean> {
   return isAccountRefusalText(Buffer.concat(chunks).toString('utf8'));
 }
 
-// Every refusal record carries a unique id. A success never deletes a record: it writes a clearance naming the
-// id of the record it may clear. A record is active while no clearance names it, so a clearance written late
-// (by a paused or slow process) can only clear the record it saw, never a newer one written meanwhile.
-const clearancePath = (directory: string, provider: string) => markerPath(directory, provider).replace(/\.json$/, '.cleared.json');
+// Every refusal record carries a unique id. A success never deletes a record: it creates a clearance file for
+// the id of the record it may clear, one file per id. A record is active while no clearance exists for its id.
+// Clearances only ever get added, so a clearance written late (by a paused or slow process) can only clear the
+// record it saw: it can neither clear a newer record nor undo a newer record's completed clearance.
+const clearanceDirectory = (directory: string, provider: string) => markerPath(directory, provider).replace(/\.json$/, '.cleared');
+const clearancePath = (directory: string, provider: string, id: string) =>
+  join(clearanceDirectory(directory, provider), createHash('sha256').update(id).digest('hex'));
 const refusalIdentity = (refusal: Partial<ProviderRefusal>) => refusal.id ?? `at:${String(refusal.refused_at)}`;
-function clearedId(directory: string, provider: string) {
-  try { return (JSON.parse(readFileSync(clearancePath(directory, provider), 'utf8')) as { id?: unknown } | null)?.id; }
-  catch { return undefined; }
-}
+const isCleared = (directory: string, provider: string, refusal: Partial<ProviderRefusal>) =>
+  existsSync(clearancePath(directory, provider, refusalIdentity(refusal)));
 // The active refusal record, read synchronously for routing decisions. A damaged record counts as present.
 export function activeProviderRefusal(directory: string, provider: string): Partial<ProviderRefusal> | undefined {
   const path = markerPath(directory, provider);
@@ -81,7 +82,7 @@ export function activeProviderRefusal(directory: string, provider: string): Part
   let refusal: Partial<ProviderRefusal>;
   try { refusal = (JSON.parse(readFileSync(path, 'utf8')) as Partial<ProviderRefusal> | null) ?? {}; }
   catch { return { reason: 'unreadable refusal record' }; }
-  return clearedId(directory, provider) === refusalIdentity(refusal) ? undefined : refusal;
+  return isCleared(directory, provider, refusal) ? undefined : refusal;
 }
 
 export async function readProviderRefusal(directory: string, provider: string): Promise<ProviderRefusal | undefined> {
@@ -89,7 +90,7 @@ export async function readProviderRefusal(directory: string, provider: string): 
   try {
     const refusal = JSON.parse(await readFile(path, 'utf8')) as Partial<ProviderRefusal> | null;
     if (refusal && typeof refusal.reason === 'string' && typeof refusal.refused_at === 'string') {
-      return clearedId(directory, provider) === refusalIdentity(refusal) ? undefined : refusal as ProviderRefusal;
+      return isCleared(directory, provider, refusal) ? undefined : refusal as ProviderRefusal;
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
@@ -110,14 +111,20 @@ export async function recordProviderRefusal(directory: string, provider: string,
     ...(routed ? { routed: true } : {})
   };
   await writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(refusal));
+  // Clearances of records this one replaced are no longer needed. Keep this record's own clearance, which a
+  // success may already have written.
+  const keep = basename(clearancePath(directory, provider, id));
+  const stale = await readdir(clearanceDirectory(directory, provider)).catch(() => [] as string[]);
+  await Promise.all(stale.filter(name => name !== keep).map(name => rm(join(clearanceDirectory(directory, provider), name), { force: true }).catch(() => {})));
   return new ProviderRefusedError(provider, refusal);
 }
 // Clears exactly the refusal record with this id. A newer record, whatever its timestamp, stays active.
 export async function clearRefusalById(directory: string, provider: string, id: string) {
-  await writePrivateFileAtomic(clearancePath(directory, provider), JSON.stringify({ id }));
+  await mkdir(clearanceDirectory(directory, provider), { recursive: true, mode: 0o700 });
+  await writePrivateFileAtomic(clearancePath(directory, provider, id), '');
 }
 export async function clearProviderRefusal(directory: string, provider: string): Promise<boolean> {
-  await rm(clearancePath(directory, provider), { force: true });
+  await rm(clearanceDirectory(directory, provider), { recursive: true, force: true });
   try { await rm(markerPath(directory, provider)); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
 }

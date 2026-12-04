@@ -143,3 +143,17 @@ it('clears a refusal when a named request that started after it succeeds in the 
   await expect(route.complete(request, new AbortController().signal)).resolves.toEqual({ text: 'served' });
   expect(route.accountRefused()).toBe(false);
 });
+
+it('keeps a completed clearance of a newer refusal when an older clearance is written last', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  const refusal = () => new SourceError('refused', 'forbidden', undefined, undefined, { httpStatus: 403 });
+  const route = new RefusalSource({ id: 'kilo', available: async () => true, complete: async () => ({ text: '' }) }, directory);
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'older-refusal');
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'newer-refusal');
+  await clearRefusalById(directory, 'kilo', 'newer-refusal');
+  expect(route.accountRefused()).toBe(false);
+  // The older request resumes and writes its clearance last.
+  await clearRefusalById(directory, 'kilo', 'older-refusal');
+  expect(route.accountRefused()).toBe(false);
+  await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
+});
