@@ -3,13 +3,13 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
+import { candidateErrors, validateRegistry } from '../src/registry.ts';
 
 const publicFetch = createPublicHttpsFetcher({});
 const DAY = 86_400_000;
 const DAY_PATTERN = /^\d{4}-\d\d-\d\d$/;
-const NOTES_MAX = 500;
-const TEXT_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 const DISALLOWED_TRANSPORT = /browser[- ]web[- ]chat|desktop[- ]ide[- ]scrap/i;
+const observedSnapshotDate = new WeakMap();
 
 // Transient CAPTCHA cooldowns: 24h on attempt 1, 72h on attempt 2, capped at 7d on attempt 3+.
 export const CAPTCHA_BACKOFF_SCHEDULE_MS = [24 * 3_600_000, 72 * 3_600_000, 7 * 24 * 3_600_000];
@@ -26,37 +26,78 @@ const publicModels = {
   zai: 'https://api.z.ai/api/paas/v4/models'
 };
 
-function toTimestampMs(now = Date.now()) {
-  if (typeof now === 'number' && Number.isFinite(now)) return now;
-  if (now instanceof Date) return now.getTime();
-  if (typeof now === 'string') {
-    const parsed = DAY_PATTERN.test(now) ? Date.parse(`${now}T00:00:00.000Z`) : Date.parse(now);
+function parseTimestampMs(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (value instanceof Date && Number.isFinite(value.getTime())) return value.getTime();
+  if (typeof value === 'string') {
+    const parsed = DAY_PATTERN.test(value) ? Date.parse(`${value}T00:00:00.000Z`) : Date.parse(value);
     if (Number.isFinite(parsed)) return parsed;
   }
-  return Date.now();
+  return NaN;
 }
 
-function sanitizeNotes(value) {
-  if (typeof value !== 'string') return undefined;
-  const cleaned = value.replace(TEXT_CONTROL_CHARS, '').trim();
-  return cleaned ? cleaned.slice(0, NOTES_MAX) : undefined;
+function toTimestampMs(now = Date.now()) {
+  const parsed = parseTimestampMs(now);
+  return Number.isFinite(parsed) ? parsed : Date.now();
+}
+
+function assertValidBlockedGate(blockedGate) {
+  const errors = candidateErrors({
+    id: 'gate-check',
+    signup: 'https://example.com/signup',
+    hints: 'Sign up.',
+    blockedGate
+  });
+  if (errors.length) {
+    throw new Error(`Invalid candidate blockedGate (${errors.map(e => `${e.field}: ${e.rule}`).join('; ')})`);
+  }
 }
 
 function isCaptchaProbe(probe) {
-  return Boolean(probe && (probe.gate === 'captcha' || probe.status === 'captcha' || probe.captcha === true || probe.reason === 'captcha'));
+  if (!probe || typeof probe !== 'object') return false;
+  return Boolean(
+    probe.gate === 'captcha'
+    || probe.status === 'captcha'
+    || probe.captcha === true
+    || probe.reason === 'captcha'
+    || (Array.isArray(probe.gates) && probe.gates.includes('captcha'))
+  );
 }
 
 function structuralGateReason(probe) {
   if (!probe || typeof probe !== 'object') return undefined;
-  const raw = probe.blockedGate?.reason ?? probe.gate
-    ?? (probe.status === 'card_required' ? 'card' : probe.status === 'phone_required' ? 'phone' : undefined);
-  if (raw === 'captcha') {
-    if (probe.blockedGate?.reason === 'captcha') {
-      throw new Error('captcha is a transient gate and must never be stored in blockedGate');
-    }
-    return undefined;
+  if (probe.blockedGate?.reason === 'captcha') {
+    throw new Error('captcha is a transient gate and must never be stored in blockedGate');
   }
+  // Ambiguous responses that report both a structural wall and a CAPTCHA are treated as transient.
+  if (isCaptchaProbe(probe)) return undefined;
+  const gateFromList = Array.isArray(probe.gates)
+    ? probe.gates.find(item => item === 'card' || item === 'phone')
+    : undefined;
+  const raw = probe.blockedGate?.reason
+    ?? probe.gate
+    ?? gateFromList
+    ?? (probe.cardRequired === true || probe.status === 'card_required' ? 'card'
+      : probe.phoneRequired === true || probe.status === 'phone_required' ? 'phone'
+      : undefined);
   return raw === 'card' || raw === 'phone' ? raw : undefined;
+}
+
+function isGateClearedProbe(probe) {
+  if (!probe || typeof probe !== 'object') return false;
+  if (isCaptchaProbe(probe) || structuralGateReason(probe)) return false;
+  return Boolean(
+    probe.signupOk === true
+    || probe.qualified === true
+    || probe.ok === true
+    || probe.gate === 'none'
+    || probe.gate === 'clear'
+    || probe.gateCleared === true
+    || probe.blockedGate === null
+    || probe.status === 'signup_ok'
+    || probe.status === 'qualified'
+    || (probe.status === 'ok' && !Array.isArray(probe.models) && !Array.isArray(probe.data))
+  );
 }
 
 function isCatalogOfferPaid(row) {
@@ -69,6 +110,53 @@ function isCatalogOfferPaid(row) {
   return hasNonZeroMonetaryField(cleaned);
 }
 
+function resolveFreshFleet(fast, fleetGeneratedAt, prior, hasPriorStreak, date, requireGeneratedAt) {
+  if (!fast || typeof fast !== 'object') return { fast: undefined, fleetGeneratedAt: undefined };
+  const generatedAt = fleetGeneratedAt ?? fast.generatedAt ?? fast.observedAt;
+  const dayStartMs = Date.parse(`${date}T00:00:00.000Z`);
+  const dayEndMs = dayStartMs + DAY - 1;
+
+  if (generatedAt !== undefined) {
+    if (typeof generatedAt !== 'string') return { fast: undefined, fleetGeneratedAt: undefined };
+    const generatedMs = parseTimestampMs(generatedAt);
+    if (!Number.isFinite(generatedMs)) return { fast: undefined, fleetGeneratedAt: undefined };
+    if (Number.isFinite(dayStartMs) && (generatedMs < dayStartMs || generatedMs > dayEndMs + 5_000)) {
+      return { fast: undefined, fleetGeneratedAt: undefined };
+    }
+    const priorGeneratedMs = typeof prior?.fleetGeneratedAt === 'string' ? parseTimestampMs(prior.fleetGeneratedAt) : NaN;
+    if (Number.isFinite(priorGeneratedMs) && generatedMs <= priorGeneratedMs) {
+      return { fast: undefined, fleetGeneratedAt: undefined };
+    }
+    return { fast, fleetGeneratedAt: generatedAt };
+  }
+
+  if (requireGeneratedAt) {
+    return { fast: undefined, fleetGeneratedAt: undefined };
+  }
+
+  // Direct unit-level calls without an overlay timestamp still reject replayed snapshot objects or buckets.
+  if (!hasPriorStreak) {
+    observedSnapshotDate.set(fast, date);
+  } else {
+    const firstSeenDate = observedSnapshotDate.get(fast);
+    if (firstSeenDate !== undefined && firstSeenDate !== date) {
+      return { fast: undefined, fleetGeneratedAt: undefined };
+    }
+    observedSnapshotDate.set(fast, date);
+  }
+
+  const transientBucket = typeof fast.transientBucket === 'number' && fast.transientBucket > 0 ? fast.transientBucket : undefined;
+  if (transientBucket !== undefined) {
+    if (prior?.transientBucket !== undefined && transientBucket <= prior.transientBucket) {
+      return { fast: undefined, fleetGeneratedAt: undefined };
+    }
+    if (Number.isFinite(dayStartMs) && transientBucket * 1000 < dayStartMs - DAY) {
+      return { fast: undefined, fleetGeneratedAt: undefined };
+    }
+  }
+  return { fast, fleetGeneratedAt: undefined };
+}
+
 export function nextCaptchaBackoffMs(attempts) {
   const count = Math.max(1, Math.trunc(Number(attempts) || 1));
   return CAPTCHA_BACKOFF_SCHEDULE_MS[Math.min(count - 1, CAPTCHA_BACKOFF_SCHEDULE_MS.length - 1)];
@@ -76,17 +164,52 @@ export function nextCaptchaBackoffMs(attempts) {
 
 export function screenCandidate(candidate, previous = undefined, liveProbe = undefined, now = Date.now()) {
   if (candidate?.blockedGate !== undefined) {
-    if (candidate.blockedGate?.reason === 'captcha') {
-      throw new Error('captcha is a transient gate and must never be stored in blockedGate');
-    }
-    if (candidate.blockedGate?.reason !== 'card' && candidate.blockedGate?.reason !== 'phone') {
-      throw new Error('Invalid candidate blockedGate reason');
-    }
+    assertValidBlockedGate(candidate.blockedGate);
+  }
+  if (liveProbe?.blockedGate?.reason === 'captcha') {
+    throw new Error('captcha is a transient gate and must never be stored in blockedGate');
   }
   if (DISALLOWED_TRANSPORT.test([candidate?.install, candidate?.notes].join(' '))) {
     return { id: candidate.id, eligible: false, status: 'excluded_transport', mutatedCandidate: false };
   }
+
+  const nowMs = toTimestampMs(now);
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Verified evidence that signup succeeded lifts an existing structural gate or active CAPTCHA cooldown.
+  if (isGateClearedProbe(liveProbe)) {
+    const hadGate = Boolean(candidate?.blockedGate);
+    return {
+      id: candidate.id,
+      eligible: true,
+      status: 'eligible',
+      ...(hadGate ? { clearedBlockedGate: true } : {}),
+      mutatedCandidate: hadGate
+    };
+  }
+
+  const captchaObserved = isCaptchaProbe(liveProbe);
+  const structuralWall = captchaObserved ? undefined : structuralGateReason(liveProbe);
+
   if (candidate?.blockedGate) {
+    if (structuralWall && structuralWall !== candidate.blockedGate.reason) {
+      const updatedGate = liveProbe?.blockedGate && typeof liveProbe.blockedGate === 'object'
+        ? { ...liveProbe.blockedGate, reason: structuralWall }
+        : {
+            reason: structuralWall,
+            checkedAt: liveProbe?.checkedAt !== undefined ? liveProbe.checkedAt : nowIso,
+            ...(liveProbe?.notes !== undefined ? { notes: liveProbe.notes } : {})
+          };
+      assertValidBlockedGate(updatedGate);
+      return {
+        id: candidate.id,
+        eligible: false,
+        status: 'blocked_gate',
+        reason: structuralWall,
+        blockedGate: updatedGate,
+        mutatedCandidate: true
+      };
+    }
     return {
       id: candidate.id,
       eligible: false,
@@ -97,32 +220,43 @@ export function screenCandidate(candidate, previous = undefined, liveProbe = und
     };
   }
 
-  const nowMs = toTimestampMs(now);
-  const nowIso = new Date(nowMs).toISOString();
-  const structuralWall = structuralGateReason(liveProbe);
-  if (structuralWall) {
-    const notes = sanitizeNotes(liveProbe?.blockedGate?.notes ?? liveProbe?.notes);
-    const checkedAt = typeof liveProbe?.blockedGate?.checkedAt === 'string'
-      ? liveProbe.blockedGate.checkedAt
-      : typeof liveProbe?.checkedAt === 'string' ? liveProbe.checkedAt : nowIso;
-    const blockedGate = { reason: structuralWall, checkedAt, ...(notes ? { notes } : {}) };
-    return {
-      id: candidate.id,
-      eligible: false,
-      status: 'blocked_gate',
-      reason: structuralWall,
-      blockedGate,
-      mutatedCandidate: true
-    };
-  }
+  const savedBackoff = previous?.captchaBackoff;
+  const retryMs = typeof savedBackoff?.nextRetryAt === 'string' ? Date.parse(savedBackoff.nextRetryAt) : NaN;
+  const inActiveCooldown = Number.isFinite(retryMs) && nowMs < retryMs;
 
-  if (isCaptchaProbe(liveProbe)) {
-    const attempts = (previous?.captchaBackoff?.attempts ?? 0) + 1;
+  if (captchaObserved) {
+    const probeStamp = liveProbe?.lastSeenAt ?? liveProbe?.observedAt ?? liveProbe?.checkedAt;
+    if (probeStamp !== undefined) {
+      assertValidBlockedGate({ reason: 'card', checkedAt: probeStamp });
+    }
+    // Replaying or re-observing CAPTCHA during an active cooldown preserves the existing retry window.
+    if (inActiveCooldown) {
+      return {
+        id: candidate.id,
+        eligible: false,
+        status: 'deferred_captcha',
+        captchaBackoff: savedBackoff,
+        mutatedCandidate: false
+      };
+    }
+    const probeStampMs = probeStamp !== undefined ? parseTimestampMs(probeStamp) : NaN;
+    const lastSeenMs = typeof savedBackoff?.lastSeenAt === 'string' ? parseTimestampMs(savedBackoff.lastSeenAt) : NaN;
+    if (Number.isFinite(probeStampMs) && Number.isFinite(lastSeenMs) && probeStampMs <= lastSeenMs) {
+      return {
+        id: candidate.id,
+        eligible: true,
+        status: 'eligible',
+        captchaBackoff: savedBackoff,
+        mutatedCandidate: false
+      };
+    }
+    const attempts = (savedBackoff?.attempts ?? 0) + 1;
     const backoffMs = nextCaptchaBackoffMs(attempts);
+    const seenIso = Number.isFinite(probeStampMs) ? new Date(probeStampMs).toISOString() : nowIso;
     const captchaBackoff = {
       attempts,
       nextRetryAt: new Date(nowMs + backoffMs).toISOString(),
-      lastSeenAt: nowIso
+      lastSeenAt: seenIso
     };
     return {
       id: candidate.id,
@@ -133,14 +267,27 @@ export function screenCandidate(candidate, previous = undefined, liveProbe = und
     };
   }
 
-  if (liveProbe && (liveProbe.gate === 'none' || liveProbe.gate === 'clear' || liveProbe.captcha === false || liveProbe.signupOk === true || liveProbe.qualified === true)) {
-    return { id: candidate.id, eligible: true, status: 'eligible', mutatedCandidate: false };
+  if (structuralWall) {
+    const blockedGate = liveProbe?.blockedGate && typeof liveProbe.blockedGate === 'object'
+      ? { ...liveProbe.blockedGate, reason: structuralWall }
+      : {
+          reason: structuralWall,
+          checkedAt: liveProbe?.checkedAt !== undefined ? liveProbe.checkedAt : nowIso,
+          ...(liveProbe?.notes !== undefined ? { notes: liveProbe.notes } : {})
+        };
+    assertValidBlockedGate(blockedGate);
+    return {
+      id: candidate.id,
+      eligible: false,
+      status: 'blocked_gate',
+      reason: structuralWall,
+      blockedGate,
+      mutatedCandidate: true
+    };
   }
 
-  const savedBackoff = previous?.captchaBackoff;
-  if (savedBackoff && typeof savedBackoff.nextRetryAt === 'string') {
-    const retryMs = Date.parse(savedBackoff.nextRetryAt);
-    if (Number.isFinite(retryMs) && nowMs < retryMs) {
+  if (savedBackoff && Number.isFinite(retryMs)) {
+    if (inActiveCooldown) {
       return {
         id: candidate.id,
         eligible: false,
@@ -173,13 +320,19 @@ export function endpoint(registry, adapter) {
 
 function retiredEndpoint(registry, id, previous, liveProbe) {
   if (typeof liveProbe?.endpoint === 'string') return liveProbe.endpoint;
-  const known = endpoint(registry, { id });
-  if (known) return known;
+  // Prefer the last verified endpoint recorded while the adapter was live over static defaults.
+  if (typeof previous?.verifiedEndpoint === 'string') return previous.verifiedEndpoint;
+  const verifiedEvidence = Array.isArray(previous?.evidence)
+    ? [...previous.evidence].reverse().find(entry => entry?.status === 'ok' && typeof entry?.endpoint === 'string')
+    : undefined;
+  if (verifiedEvidence) return verifiedEvidence.endpoint;
   if (typeof previous?.endpoint === 'string') return previous.endpoint;
   const priorEvidence = Array.isArray(previous?.evidence)
     ? [...previous.evidence].reverse().find(entry => typeof entry?.endpoint === 'string')
     : undefined;
   if (priorEvidence) return priorEvidence.endpoint;
+  const known = endpoint(registry, { id });
+  if (known) return known;
   const migration = registry.openAiMigrations?.[id] ?? registry.declarativeMigrations?.[id];
   if (migration?.baseUrl) return new URL('/v1/models', migration.baseUrl).href;
   return undefined;
@@ -220,14 +373,22 @@ async function probe(url) {
   } catch (error) { return { status: error.code === 'refused' ? 'unavailable' : 'failed' }; }
 }
 
-export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = undefined, fastArg = undefined, dateArg = undefined, liveProbeArg = undefined) {
+export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = undefined, fastArg = undefined, dateArg = undefined, liveProbeArg = undefined, optionsArg = {}) {
   const bag = adapterOrInput && typeof adapterOrInput === 'object' && 'adapter' in adapterOrInput && adapterOrInput.adapter
     ? adapterOrInput
-    : { adapter: adapterOrInput, probe: probeArg, previous: previousArg, fast: fastArg, date: dateArg, liveProbe: liveProbeArg };
+    : {
+        adapter: adapterOrInput,
+        probe: probeArg,
+        previous: previousArg,
+        fast: fastArg,
+        date: dateArg,
+        liveProbe: liveProbeArg,
+        fleetGeneratedAt: optionsArg?.fleetGeneratedAt,
+        requireGeneratedAt: optionsArg?.requireGeneratedAt
+      };
   const adapter = bag.adapter;
   const catalogProbe = bag.probe ?? {};
   const previous = bag.previous;
-  const fast = bag.fast;
   const date = bag.date ?? new Date().toISOString().slice(0, 10);
   const liveProbe = bag.liveProbe;
 
@@ -238,42 +399,90 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
     : previous?.evidence?.length ? previous : undefined;
   const prior = dated?.date === date ? dated.prior ?? {} : dated?.date === yesterday ? dated : {};
 
+  const { fast, fleetGeneratedAt } = resolveFreshFleet(
+    bag.fast,
+    bag.fleetGeneratedAt ?? bag.generatedAt,
+    prior,
+    Boolean(dated && dated.date !== date),
+    date,
+    Boolean(bag.requireGeneratedAt)
+  );
+
   const failures = catalogProbe.status === 'failed' ? (prior.failures ?? 0) + 1 : 0;
-  const fleetFailureQuorum = (fast?.transientInstalls ?? 0) >= 3 && !fast?.ok;
+  const fleetFailureQuorum = Boolean(fast && (fast.transientInstalls ?? 0) >= 3 && !fast.ok);
   const deadDays = failures && fleetFailureQuorum ? (prior.deadDays ?? 0) + 1 : 0;
   const failureDays = fleetFailureQuorum ? (prior.failureDays ?? prior.deadDays ?? 0) + 1 : 0;
 
   const signupInstalls = fast?.signupInstalls ?? 0;
   const signupFailures = (fast?.signupFailed ?? 0) + (fast?.authRefused ?? 0);
   const signupOk = fast?.signupOk ?? 0;
-  const fleetSignupQuorum = signupInstalls >= 3 && (signupFailures > 0 ? signupFailures > 2 * signupOk : !signupOk);
+  const fleetSignupQuorum = Boolean(fast && signupInstalls >= 3 && (signupFailures > 0 ? signupFailures > 2 * signupOk : !signupOk));
   const signupDays = fleetSignupQuorum ? (prior.signupDays ?? 0) + 1 : 0;
 
-  const toolDays = (fast?.toolFaultInstalls ?? 0) >= 3 && (fast?.toolFault ?? 0) > (fast?.okTool ?? 0) ? (prior.toolDays ?? 0) + 1 : 0;
+  const toolDays = fast && (fast.toolFaultInstalls ?? 0) >= 3 && (fast.toolFault ?? 0) > (fast.okTool ?? 0)
+    ? (prior.toolDays ?? 0) + 1
+    : 0;
 
   const expected = adapter.models ?? (adapter.model ? [adapter.model] : []);
-  const missing = catalogProbe.status === 'ok' && previous?.catalogDate
-    ? expected.filter(id => previous?.models?.includes(id) && !catalogProbe.models?.includes(id))
-    : [];
-  const paid = Array.isArray(catalogProbe.paid) ? expected.filter(id => catalogProbe.paid.includes(id)) : [];
+  const priorSeen = new Set([
+    ...(Array.isArray(previous?.seenModels) ? previous.seenModels : []),
+    ...(previous?.catalogDate && Array.isArray(previous?.models) ? previous.models : [])
+  ]);
+  const seenModels = catalogProbe.status === 'ok' && Array.isArray(catalogProbe.models)
+    ? [...new Set([...priorSeen, ...catalogProbe.models])]
+    : [...priorSeen];
 
+  const missing = catalogProbe.status === 'ok' && priorSeen.size > 0
+    ? expected.filter(id => priorSeen.has(id) && !catalogProbe.models?.includes(id))
+    : [];
+  const paid = catalogProbe.status === 'ok' && Array.isArray(catalogProbe.paid)
+    ? expected.filter(id => catalogProbe.paid.includes(id))
+    : [];
+  const presentFree = catalogProbe.status === 'ok'
+    ? expected.filter(id => catalogProbe.models?.includes(id) && !paid.includes(id))
+    : [];
+
+  const captchaHit = isCaptchaProbe(liveProbe) || isCaptchaProbe(catalogProbe);
   const expired = Boolean(adapter.expires && date > adapter.expires || expected.length && expected.every(id => catalogProbe.expired?.includes(id)));
-  const billingEnded = Boolean(
+  const billingEnded = !captchaHit && Boolean(
     catalogProbe.http === 402 || catalogProbe.status === 'billing_ended' || catalogProbe.billingEnded === true
     || liveProbe?.http === 402 || liveProbe?.status === 'billing_ended' || liveProbe?.billingEnded === true
   );
-  const allDisappeared = missing.length === expected.length && missing.length > 0;
-  const allPaidOrGone = !allDisappeared && expected.length > 0 && paid.length > 0
-    && expected.every(id => paid.includes(id) || missing.includes(id));
+  const allPaidOrGone = catalogProbe.status === 'ok' && expected.length > 0 && presentFree.length === 0 && paid.length > 0
+    && expected.every(id => paid.includes(id) || !catalogProbe.models?.includes(id));
+  const allDisappeared = !allPaidOrGone && catalogProbe.status === 'ok' && expected.length > 0 && presentFree.length === 0 && missing.length > 0;
 
-  const captchaHit = isCaptchaProbe(liveProbe) || isCaptchaProbe(catalogProbe);
-  const localProbeReproduced = !captchaHit && Boolean(
-    liveProbe && (
-      liveProbe.reproduced === true
-      || ['failed', 'signup_failed', 'auth_refused', 'dead', 'unavailable', 'broken_signup'].includes(liveProbe.status)
-      || (typeof liveProbe.http === 'number' && liveProbe.http >= 400)
+  const signupProbeReproduced = !captchaHit && Boolean(
+    liveProbe
+    && liveProbe.reproduced !== false
+    && liveProbe.signupOk !== true
+    && liveProbe.ok !== true
+    && liveProbe.status !== 'ok'
+    && !(typeof liveProbe.http === 'number' && (liveProbe.http === 429 || liveProbe.http >= 500))
+    && (
+      liveProbe.status === 'signup_failed'
+      || liveProbe.status === 'broken_signup'
+      || liveProbe.signupFailed === true
+      || liveProbe.status === 'auth_refused'
     )
   );
+  const routeFailureProbeReproduced = !captchaHit && Boolean(
+    liveProbe
+    && liveProbe.reproduced !== false
+    && liveProbe.ok !== true
+    && liveProbe.status !== 'ok'
+    && liveProbe.status !== 'signup_failed'
+    && liveProbe.status !== 'broken_signup'
+    && !liveProbe.signupFailed
+    && (
+      liveProbe.status === 'failed'
+      || liveProbe.status === 'dead'
+      || liveProbe.status === 'unavailable'
+      || liveProbe.routeFailed === true
+      || (typeof liveProbe.http === 'number' && liveProbe.http >= 500)
+    )
+  );
+  const localProbeReproduced = signupProbeReproduced || routeFailureProbeReproduced;
 
   let speed = null;
   let reason;
@@ -289,13 +498,13 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
   } else if (allPaidOrGone) {
     speed = 'immediate';
     reason = 'configured models became paid';
-  } else if (signupDays >= 3 && localProbeReproduced) {
+  } else if (signupDays >= 3 && signupProbeReproduced) {
     speed = 'quorum';
     reason = 'quorum signup failures reproduced locally';
-  } else if (failureDays >= 3 && localProbeReproduced) {
+  } else if (failureDays >= 3 && routeFailureProbeReproduced) {
     speed = 'quorum';
     reason = 'quorum route failures reproduced locally';
-  } else if (deadDays >= 7) {
+  } else if (deadDays >= 7 && liveProbe === undefined) {
     speed = 'quorum';
     reason = 'consecutive daily probe and fleet failures';
   }
@@ -310,12 +519,19 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
   const streaks = { failures, deadDays, failureDays, signupDays, toolDays };
   const state = {
     date,
+    ...(fleetGeneratedAt ?? prior.fleetGeneratedAt ? { fleetGeneratedAt: fleetGeneratedAt ?? prior.fleetGeneratedAt } : {}),
+    ...(typeof fast?.transientBucket === 'number' && fast.transientBucket > 0
+      ? { transientBucket: fast.transientBucket }
+      : prior.transientBucket !== undefined ? { transientBucket: prior.transientBucket } : {}),
+    ...(seenModels.length ? { seenModels } : {}),
     prior: {
       failures: prior.failures,
       deadDays: prior.deadDays,
       failureDays: prior.failureDays,
       signupDays: prior.signupDays,
-      toolDays: prior.toolDays
+      toolDays: prior.toolDays,
+      ...(prior.fleetGeneratedAt ? { fleetGeneratedAt: prior.fleetGeneratedAt } : {}),
+      ...(prior.transientBucket !== undefined ? { transientBucket: prior.transientBucket } : {})
     },
     ...streaks
   };
@@ -328,18 +544,27 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
     streaks,
     missing,
     paid,
+    seenModels,
     captchaHit,
+    signupProbeReproduced,
+    routeFailureProbeReproduced,
     localProbeReproduced,
     state
   };
 }
 
-export function classify(adapter, catalogProbe, previous, fast, date, liveProbe = undefined) {
-  const eviction = classifyEviction(adapter, catalogProbe, previous, fast, date, liveProbe);
+export function classify(adapter, catalogProbe, previous, fast, date, liveProbe = undefined, options = {}) {
+  const eviction = classifyEviction(adapter, catalogProbe, previous, fast, date, liveProbe, options);
   const expected = adapter.models ?? (adapter.model ? [adapter.model] : []);
   const promotions = (catalogProbe.free ?? []).filter(id => !expected.includes(id) && !previous?.free?.includes(id));
   const { failures, deadDays, failureDays, signupDays, toolDays } = eviction.streaks;
   const http = liveProbe?.http ?? catalogProbe.http;
+  const verifiedEndpoint = catalogProbe.status === 'ok' && typeof catalogProbe.endpoint === 'string'
+    ? catalogProbe.endpoint
+    : previous?.verifiedEndpoint;
+  const effectiveFast = options?.requireGeneratedAt
+    ? resolveFreshFleet(fast, options?.fleetGeneratedAt, eviction.state.prior, false, date, true).fast
+    : fast;
   const evidence = [
     ...(previous?.evidence ?? []).filter(day => day.date < date && Date.parse(date) - Date.parse(day.date) < 14 * DAY),
     {
@@ -347,7 +572,7 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
       endpoint: catalogProbe.endpoint,
       status: catalogProbe.status,
       http,
-      fleet: fast ?? null,
+      fleet: effectiveFast ?? null,
       expected,
       present: expected.filter(id => catalogProbe.models?.includes(id)),
       expires: adapter.expires,
@@ -359,6 +584,10 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
     state: {
       date,
       ...(catalogProbe.endpoint ?? previous?.endpoint ? { endpoint: catalogProbe.endpoint ?? previous?.endpoint } : {}),
+      ...(verifiedEndpoint ? { verifiedEndpoint } : {}),
+      ...(eviction.state.fleetGeneratedAt ? { fleetGeneratedAt: eviction.state.fleetGeneratedAt } : {}),
+      ...(eviction.state.transientBucket !== undefined ? { transientBucket: eviction.state.transientBucket } : {}),
+      ...(eviction.seenModels.length ? { seenModels: eviction.seenModels } : {}),
       evidence,
       catalogDate: catalogProbe.status === 'ok' ? date : previous?.catalogDate,
       prior: eviction.state.prior,
@@ -398,6 +627,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
   const previouslyRetired = [...(registry.retired ?? [])];
   const state = {};
   const reports = [];
+  const fleetGeneratedAt = overlay?.generatedAt;
 
   for (const adapter of registry.adapters) {
     const url = endpoint(registry, adapter);
@@ -409,7 +639,16 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     }
     const liveProbe = liveProbes[adapter.id];
     const result = liveProbe?.catalog ?? await get(url, adapter);
-    const { state: next, report } = classify(adapter, { ...result, endpoint: url }, history[adapter.id], overlay?.routes?.[adapter.id]?.fast, date, liveProbe);
+    const routeSignal = overlay?.routes?.[adapter.id];
+    const { state: next, report } = classify(
+      adapter,
+      { ...result, endpoint: url },
+      history[adapter.id],
+      routeSignal?.fast,
+      date,
+      liveProbe,
+      { fleetGeneratedAt: routeSignal?.generatedAt ?? fleetGeneratedAt, requireGeneratedAt: true }
+    );
     state[adapter.id] = next;
     reports.push({ ...report, endpoint: url });
   }
@@ -417,9 +656,10 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
   const eligibleCandidates = [];
   const deferredCaptchaCandidates = [];
   const blockedGateCandidates = [];
+  const nextCandidates = registry.candidates ? structuredClone(registry.candidates) : undefined;
   let candidatesChanged = false;
 
-  for (const candidate of registry.candidates ?? []) {
+  for (const candidate of nextCandidates ?? []) {
     const liveProbe = liveProbes[candidate.id];
     const screened = screenCandidate(candidate, history[candidate.id], liveProbe, nowMs);
     if (screened.status === 'excluded_transport') {
@@ -443,6 +683,11 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
       deferredCaptchaCandidates.push({ id: candidate.id, signup: candidate.signup, captchaBackoff: screened.captchaBackoff });
       reports.push({ route: candidate.id, candidate: true, status: 'deferred_captcha', captchaBackoff: screened.captchaBackoff, promotions: [], missing: [] });
       continue;
+    }
+
+    if (screened.clearedBlockedGate && candidate.blockedGate) {
+      delete candidate.blockedGate;
+      candidatesChanged = true;
     }
 
     const url = endpoint(registry, candidate);
@@ -471,7 +716,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
   }
 
   const retiredReportById = new Map(reports.filter(r => !r.candidate && r.retirement).map(r => [r.route, r]));
-  const kept = registry.adapters.filter(a => !retiredReportById.has(a.id));
+  const kept = registry.adapters.filter(a => !retiredReportById.has(a.id)).map(a => structuredClone(a));
   for (const tier of ['stable', 'experimental']) {
     const before = registry.adapters.filter(a => a.tier === tier).reduce((s, a) => s + a.weight, 0);
     const remaining = kept.filter(a => a.tier === tier);
@@ -479,29 +724,51 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     if (after && after !== before) for (const a of remaining) a.weight = Math.min(1, a.weight * before / after);
   }
   const retiredAdapters = registry.adapters.filter(a => retiredReportById.has(a.id));
-  if (retiredAdapters.length) {
-    registry.adapters = kept;
-    registry.retired = [...new Set([...(registry.retired ?? []), ...retiredAdapters.map(a => a.id)])];
-  }
   const changed = Boolean(retiredAdapters.length || candidatesChanged);
   if (changed) {
-    registry.published = new Date(Math.max((Date.parse(registry.published) || 0) + 1, nowMs)).toISOString();
+    const nextPublished = new Date(Math.max((Date.parse(registry.published) || 0) + 1, nowMs)).toISOString();
+    const nextRetired = retiredAdapters.length
+      ? [...new Set([...(registry.retired ?? []), ...retiredAdapters.map(a => a.id)])]
+      : registry.retired;
+    const candidatePatch = nextCandidates !== undefined ? { candidates: nextCandidates } : {};
+    const retiredPatch = nextRetired !== undefined ? { retired: nextRetired } : {};
+    const proposed = {
+      ...registry,
+      published: nextPublished,
+      adapters: kept,
+      ...candidatePatch,
+      ...retiredPatch
+    };
+    if (registry.version === 1) {
+      validateRegistry(proposed);
+    }
+    registry.published = nextPublished;
+    if (retiredAdapters.length) {
+      registry.adapters = kept;
+      registry.retired = nextRetired;
+    }
+    if (candidatesChanged && nextCandidates !== undefined) {
+      registry.candidates = nextCandidates;
+    }
   }
 
   const reentries = [];
   for (const id of previouslyRetired) {
     const liveProbe = liveProbes[id];
-    const url = retiredEndpoint(registry, id, history[id], liveProbe);
+    const prev = history[id];
+    const url = retiredEndpoint(registry, id, prev, liveProbe);
     if (!url && !liveProbe) continue;
     const result = liveProbe?.catalog
       ?? (Array.isArray(liveProbe?.free) || Array.isArray(liveProbe?.data) ? liveProbe : await get(url, { id, retired: true }));
     const freeModels = Array.isArray(result?.free)
       ? result.free
       : Array.isArray(result?.data) ? result.data.filter(frontierOffer).map(m => m.id) : [];
+    const verifiedEndpoint = result?.status === 'ok' && url ? url : prev?.verifiedEndpoint;
     state[id] = {
-      ...(history[id] ?? {}),
+      ...(prev ?? {}),
       date,
       ...(url ? { endpoint: url } : {}),
+      ...(verifiedEndpoint ? { verifiedEndpoint } : {}),
       retired: true,
       status: result?.status ?? 'unavailable',
       ...(result?.models ? { models: result.models } : {}),
@@ -613,7 +880,7 @@ export function parseDriftCliArgs(argv = process.argv.slice(2)) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const cli = parseDriftCliArgs();
-  const registry = JSON.parse(await readFile(cli.registryPath, 'utf8'));
+  const registry = validateRegistry(JSON.parse(await readFile(cli.registryPath, 'utf8')));
   const history = cli.historyPath
     ? await readFile(cli.historyPath, 'utf8').then(JSON.parse, error => { if (error.code === 'ENOENT') return {}; throw error; })
     : {};
@@ -626,6 +893,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const date = cli.date ?? new Date(nowMs).toISOString().slice(0, 10);
   const getter = fixtures ? async (_, target) => fixtures[target.id] ?? { status: 'unavailable' } : undefined;
   const result = await scan(registry, history, signals, date, getter, { probes, now: nowMs });
+
+  // Validate the resulting registry before persisting either the registry or sweep history.
+  validateRegistry(registry);
 
   if (!cli.dryRun) {
     if (cli.historyPath) await writeFile(cli.historyPath, JSON.stringify(result.state));

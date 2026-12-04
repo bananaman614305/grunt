@@ -62,17 +62,29 @@ describe('candidate gate screening and CAPTCHA retry backoff', () => {
     });
     expect(hit1.blockedGate).toBeUndefined();
 
-    // Still inside the 24h cooldown window: remains deferred.
+    // Still inside the 24h cooldown window: remains deferred, even if CAPTCHA is replayed.
     const duringCooldown = screenCandidate(candidate, { captchaBackoff: hit1.captchaBackoff }, undefined, t0 + 12 * 3_600_000);
     expect(duringCooldown.eligible).toBe(false);
     expect(duringCooldown.status).toBe('deferred_captcha');
+    const replayedDuringCooldown = screenCandidate(candidate, { captchaBackoff: hit1.captchaBackoff }, { gate: 'captcha' }, t0 + 12 * 3_600_000);
+    expect(replayedDuringCooldown.eligible).toBe(false);
+    expect(replayedDuringCooldown.captchaBackoff).toEqual(hit1.captchaBackoff);
 
-    // Cooldown expired at +24h: candidate becomes eligible again while retaining attempt count.
+    // Cooldown expired at +24h: candidate becomes eligible again while retaining attempt count,
+    // and replaying the historical CAPTCHA timestamp does not increment attempts.
     const t1 = t0 + DAY_MS;
     const afterFirstCooldown = screenCandidate(candidate, { captchaBackoff: hit1.captchaBackoff }, undefined, t1);
     expect(afterFirstCooldown.eligible).toBe(true);
     expect(afterFirstCooldown.status).toBe('eligible');
     expect(afterFirstCooldown.captchaBackoff?.attempts).toBe(1);
+    const staleStampReplay = screenCandidate(
+      candidate,
+      { captchaBackoff: hit1.captchaBackoff },
+      { gate: 'captcha', checkedAt: '2026-12-03T00:00:00.000Z' },
+      t1
+    );
+    expect(staleStampReplay.eligible).toBe(true);
+    expect(staleStampReplay.captchaBackoff).toEqual(hit1.captchaBackoff);
 
     // Second CAPTCHA hit escalates cooldown to 72h.
     const hit2 = screenCandidate(candidate, { captchaBackoff: afterFirstCooldown.captchaBackoff }, { status: 'captcha' }, t1);
@@ -160,6 +172,30 @@ describe('candidate gate screening and CAPTCHA retry backoff', () => {
     expect(secondSweep.blockedGateCandidates.map((c: { id: string }) => c.id)).toEqual(['card-cand', 'phone-cand']);
     expect(secondSweep.deferredCaptchaCandidates).toEqual([]);
     expect(secondSweep.eligibleCandidates.map((c: { id: string }) => c.id)).toEqual(['captcha-cand', 'open-cand']);
+
+    // Ambiguous responses marked as both card-gated and CAPTCHA-triggered stay transient,
+    // and verified signup evidence clears an existing structural blockedGate.
+    const thirdSweep = await scan(
+      registry,
+      secondSweep.state,
+      { routes: {} },
+      '2026-12-05',
+      async (_url: string, target: { id: string; model?: string; models?: string[] }) => healthyAdapterCatalog(target),
+      {
+        now: '2026-12-05T12:00:00.000Z',
+        probes: {
+          'open-cand': { gate: 'card', captcha: true },
+          'card-cand': { signupOk: true }
+        }
+      }
+    );
+    expect(thirdSweep.changed).toBe(true);
+    expect(validateRegistry(registry)).toEqual(registry);
+    expect(registry.candidates.find(c => c.id === 'open-cand')?.blockedGate).toBeUndefined();
+    expect(registry.candidates.find(c => c.id === 'card-cand')?.blockedGate).toBeUndefined();
+    expect(thirdSweep.deferredCaptchaCandidates.map((c: { id: string }) => c.id)).toEqual(['open-cand']);
+    expect(thirdSweep.blockedGateCandidates.map((c: { id: string }) => c.id)).toEqual(['phone-cand']);
+    expect(thirdSweep.eligibleCandidates.map((c: { id: string }) => c.id)).toEqual(['card-cand', 'captcha-cand']);
   });
 });
 
@@ -265,6 +301,87 @@ describe('two-speed eviction and retired catalog re-entry', () => {
       speed: 'quorum',
       reason: 'quorum route failures reproduced locally'
     });
+
+    // Mismatched local failure classes never retire (HTTP 502 is not broken signup; signup_failed is not route failure).
+    expect(classifyEviction(
+      adapter,
+      healthyCatalog,
+      quorumState,
+      { signupInstalls: 3, signupFailed: 9, signupOk: 0 },
+      '2026-12-03',
+      { status: 'failed', http: 502 }
+    ).retire).toBe(false);
+    expect(classifyEviction({
+      adapter,
+      probe: healthyCatalog,
+      previous: routeFailureState,
+      fast: { transientInstalls: 4, transientFail: 30, ok: 0 },
+      date: '2026-12-03',
+      liveProbe: { status: 'signup_failed' }
+    }).retire).toBe(false);
+
+    // Replaying one fleet snapshot across successive dates never builds quorum in classifyEviction or scan.
+    const singleSnapshot = { signupInstalls: 4, signupFailed: 12, signupOk: 0 };
+    let replayState;
+    for (const day of ['2026-12-01', '2026-12-02', '2026-12-03']) {
+      const res = classifyEviction(adapter, healthyCatalog, replayState, singleSnapshot, day, { status: 'signup_failed' });
+      expect(res.retire).toBe(false);
+      replayState = res.state;
+    }
+
+    const scanRegistry = baseRegistry();
+    const staleOverlay = {
+      generatedAt: '2026-12-01T04:23:00.000Z',
+      routes: { kilo: { fast: { signupInstalls: 4, signupFailed: 12, signupOk: 0 } } }
+    };
+    let scanHistory = {};
+    for (const day of ['2026-12-01', '2026-12-02', '2026-12-03']) {
+      const sweep = await scan(
+        scanRegistry,
+        scanHistory,
+        staleOverlay,
+        day,
+        async (_url: string, target: { model?: string; models?: string[] }) => healthyAdapterCatalog(target),
+        { probes: day === '2026-12-03' ? { kilo: { status: 'signup_failed' } } : {} }
+      );
+      expect(sweep.retirements).toEqual([]);
+      scanHistory = sweep.state;
+    }
+
+    // Legacy 7-day catalog+fleet fallback never overrides a conflicting explicit local probe (such as CAPTCHA or ok).
+    let sevenDayState;
+    for (let day = 1; day <= 6; day++) {
+      sevenDayState = classifyEviction(
+        adapter,
+        { status: 'failed', http: 503 },
+        sevenDayState,
+        { transientInstalls: 3, ok: 0 },
+        `2026-12-0${day}`
+      ).state;
+    }
+    expect(classifyEviction(
+      adapter,
+      { status: 'failed', http: 503 },
+      sevenDayState,
+      { transientInstalls: 3, ok: 0 },
+      '2026-12-07',
+      { gate: 'captcha' }
+    ).retire).toBe(false);
+    expect(classifyEviction(
+      adapter,
+      { status: 'failed', http: 503 },
+      sevenDayState,
+      { transientInstalls: 3, ok: 0 },
+      '2026-12-07',
+      { status: 'ok' }
+    ).retire).toBe(false);
+    expect(classifyEviction(
+      adapter,
+      { status: 'failed', http: 503 },
+      sevenDayState,
+      { transientInstalls: 3, ok: 0 },
+      '2026-12-07'
+    )).toMatchObject({ retire: true, speed: 'quorum', reason: 'consecutive daily probe and fleet failures' });
   });
 
   it('immediately evicts confirmed HTTP 402 / billing_ended and paid catalog transitions while preserving 0.8 / 0.2 tier weights', async () => {
@@ -346,6 +463,116 @@ describe('two-speed eviction and retired catalog re-entry', () => {
         reason: 'zero-price frontier model reappeared'
       }
     ]);
+  });
+
+  it('retires staggered multi-model catalog losses and prefers the last verified live endpoint on re-entry', async () => {
+    const poolAdapter = { id: 'opencode', models: ['free-alpha', 'free-beta'] };
+    const day1 = classifyEviction(
+      poolAdapter,
+      { status: 'ok', models: ['free-alpha', 'free-beta'], free: ['free-alpha', 'free-beta'] },
+      undefined,
+      {},
+      '2026-12-01'
+    );
+    expect(day1.retire).toBe(false);
+
+    // Day 2: free-alpha disappears while free-beta stays free.
+    const day2 = classifyEviction(
+      poolAdapter,
+      { status: 'ok', models: ['free-beta'], free: ['free-beta'] },
+      { ...day1.state, catalogDate: '2026-12-01', models: ['free-alpha', 'free-beta'] },
+      {},
+      '2026-12-02'
+    );
+    expect(day2.retire).toBe(false);
+    expect(day2.missing).toEqual(['free-alpha']);
+
+    // Day 3a: free-beta also disappears -> cumulative loss retires immediately.
+    const day3Gone = classifyEviction(
+      poolAdapter,
+      { status: 'ok', models: ['unrelated-model'], free: [] },
+      { ...day2.state, catalogDate: '2026-12-02', models: ['free-beta'] },
+      {},
+      '2026-12-03'
+    );
+    expect(day3Gone).toMatchObject({
+      retire: true,
+      speed: 'immediate',
+      reason: 'previously listed models disappeared',
+      missing: ['free-alpha', 'free-beta']
+    });
+
+    // Day 3b: free-beta turns paid after free-alpha disappeared -> retires as paid.
+    const day3Paid = classifyEviction(
+      poolAdapter,
+      { status: 'ok', models: ['free-beta'], paid: ['free-beta'], free: [] },
+      { ...day2.state, catalogDate: '2026-12-02', models: ['free-beta'] },
+      {},
+      '2026-12-03'
+    );
+    expect(day3Paid).toMatchObject({
+      retire: true,
+      speed: 'immediate',
+      reason: 'configured models became paid'
+    });
+
+    // Live endpoint change before retirement: zai has a static publicModels fallback,
+    // so re-entry must probe the migrated live endpoint recorded in sweep history instead.
+    const registry = baseRegistry();
+    const zai = registry.adapters.find(a => a.id === 'zai')!;
+    zai.declarative = {
+      ...zai.declarative!,
+      baseUrl: 'https://v5.z.ai',
+      modelsEndpoint: '/api/paas/v5/models'
+    };
+    zai.expires = '2099-12-31';
+    expect(validateRegistry(registry)).toEqual(registry);
+    const liveSweep = await scan(
+      registry,
+      {},
+      { routes: {} },
+      '2026-12-03',
+      async (_url: string, target: { model?: string; models?: string[] }) => healthyAdapterCatalog(target)
+    );
+    expect(liveSweep.state.zai.verifiedEndpoint).toBe('https://v5.z.ai/api/paas/v5/models');
+
+    const retireSweep = await scan(
+      registry,
+      liveSweep.state,
+      { routes: {} },
+      '2026-12-04',
+      async (_url: string, target: { model?: string; models?: string[] }) => healthyAdapterCatalog(target),
+      { probes: { zai: { status: 'billing_ended', http: 402 } } }
+    );
+    expect(retireSweep.changed).toBe(true);
+    expect(registry.retired).toContain('zai');
+
+    const probedRetiredUrls: string[] = [];
+    const reentrySweep = await scan(
+      registry,
+      retireSweep.state,
+      { routes: {} },
+      '2026-12-05',
+      async (url: string, target: { id: string; retired?: boolean; model?: string; models?: string[] }) => {
+        if (target.retired && target.id === 'zai') {
+          probedRetiredUrls.push(url);
+          return {
+            status: 'ok',
+            http: 200,
+            models: ['glm-5-free'],
+            free: ['glm-5-free']
+          };
+        }
+        return healthyAdapterCatalog(target);
+      }
+    );
+    expect(probedRetiredUrls).toEqual(['https://v5.z.ai/api/paas/v5/models']);
+    expect(reentrySweep.reentries).toContainEqual({
+      route: 'zai',
+      endpoint: 'https://v5.z.ai/api/paas/v5/models',
+      models: ['glm-5-free'],
+      reason: 'zero-price frontier model reappeared'
+    });
   });
 });
 
@@ -432,5 +659,25 @@ describe('CLI compatibility and structured runner output', () => {
     const findings = JSON.parse(await readFile(reportPath, 'utf8'));
     expect(findings.retirements).toHaveLength(1);
     expect(findings.reentries).toHaveLength(1);
+
+    // 3. Invalid gate metadata (e.g. checkedAt: "bad-date") is rejected before writing registry or sweep history.
+    const savedRegistryBytes = await readFile(registryPath, 'utf8');
+    const badHistoryPath = join(dir, 'bad-history.json');
+    expect(() => execFileSync(
+      process.execPath,
+      [
+        '--import', 'tsx', 'scripts/registry-drift-check.mjs',
+        '--registry', registryPath,
+        '--history', badHistoryPath,
+        '--fixtures', fixturesPath,
+        '--date', '2026-12-04',
+        '--probes', JSON.stringify({
+          axforge: { gate: 'card', checkedAt: 'bad-date' }
+        })
+      ],
+      { stdio: 'pipe' }
+    )).toThrow();
+    expect(await readFile(registryPath, 'utf8')).toBe(savedRegistryBytes);
+    await expect(stat(badHistoryPath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });
