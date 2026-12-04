@@ -1369,7 +1369,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     if (!squire.signup) throw new Error(`${adapter.id} requires browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
     signal?.throwIfAborted();
     const account = store.service === adapter.id ? 'account' : `${store.service} account`;
-    const identity = recover ? 'Recover the key for the existing account only. Stop on account refusal, CAPTCHA, SMS or payment.'
+    const identity = recover ? 'Recover the key for the existing account only. Stop on account refusal, SMS or payment.'
       : 'If no account exists, create one ordinary personal free account.';
     const key = reuseAccountKey
       ? 'Use the account’s existing key. Create one only if the account has none.'
@@ -1377,7 +1377,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     await squire.signup(
       store.service,
       adapter.signup,
-      `Reuse this user's ${account} and connected identity. ${identity} Use Squire's configured verification tools, ${recover ? 'except for CAPTCHA.' : 'including its configured CAPTCHA solver when needed.'} Pause for the user only if Squire cannot finish a required verification step. Never skip or forge verification. Do not add a card, pay, top up, activate a paid plan, or create a second account. ${key} Capture directly into Squire service ${store.service}, label ${store.label}, auth_shape bearer, api_hosts ["${apiHost}"]. Never disclose its value. If key restrictions are offered, restrict it to ${adapter.model}.${setupInstructions ? ` ${setupInstructions}` : ''}`,
+      `Reuse this user's ${account} and connected identity. ${identity} Use Squire's configured verification tools. Pause for the user only if Squire cannot finish a required verification step. Never skip or forge verification. Do not add a card, pay, top up, activate a paid plan, or create a second account. ${key} Capture directly into Squire service ${store.service}, label ${store.label}, auth_shape bearer, api_hosts ["${apiHost}"]. Never disclose its value. If key restrictions are offered, restrict it to ${adapter.model}.${setupInstructions ? ` ${setupInstructions}` : ''}`,
       ...(setupKeyName ? [{ model: adapter.model, key_name: setupKeyName }] as const : [])
     );
   };
