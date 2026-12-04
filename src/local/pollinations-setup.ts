@@ -1,5 +1,5 @@
 import { rm } from 'node:fs/promises';
-import { DATA_SHARING_POLICIES, readDataSharingConsent } from './data-sharing.js';
+import { acceptedDataSharing, DATA_SHARING_POLICIES, dataSharingAccepted } from './data-sharing.js';
 import {
   POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, pollinationsGrantPath, readPollinationsGrant,
   verifyPollinationsAccess, writePollinationsGrant, writePollinationsVaultReceipt
@@ -74,17 +74,15 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
     const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(10000)]);
     try {
       if (signal.aborted) throw foregroundNeeded();
-      const approved = await bounded(() => readDataSharingConsent(options.directory, ['pollinations']), signal);
-      if (!approved.includes('pollinations') || (options.dataSharingApproved && !options.dataSharingApproved.includes('pollinations'))) throw foregroundNeeded();
+      if (!dataSharingAccepted('pollinations')) throw foregroundNeeded();
       const saved = await bounded(() => readPollinationsGrant(options.directory), signal);
       await bounded(() => verifyPollinationsAccess(saved, { signal, ...(options.fetcher ? { fetcher: options.fetcher } : {}) }), signal);
       return 'reused';
     } catch { throw foregroundNeeded(); }
   }
-  const approved = [...new Set([...(options.dataSharingApproved ?? []), ...await readDataSharingConsent(options.directory, DATA_SHARING_POLICIES.map(policy => policy.provider))])];
-  if (!approved.includes('pollinations')) throw new Error('Pollinations data sharing requires the grouped setup approval');
+  if (!dataSharingAccepted('pollinations')) throw new Error('Pollinations data sharing requires the grouped setup approval');
   if (options.signal?.aborted) throw failure();
-  options.squire.approveDataSharing?.(approved);
+  options.squire.approveDataSharing?.(acceptedDataSharing(DATA_SHARING_POLICIES.map(policy => policy.provider)));
   const deadline = new AbortController();
   const timeout = setTimeout(() => deadline.abort(), 600000);
   const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;

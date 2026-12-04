@@ -28,7 +28,7 @@ import { setupFreePi } from './freepi-setup.js';
 import { setupNumes } from './numes-setup.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { verifyKiloAccess } from './kilo.js';
-import { DATA_SHARING_POLICIES, dataSharingPolicies, readDataSharingConsent, refreshDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
+import { acceptedDataSharing, DATA_SHARING_POLICIES, dataSharingPolicies, registryDataSharingPolicies } from './data-sharing.js';
 import { isLocalVaultReference, localVaultReference, parseLocalVaultReference, resolveSquireGrant, readGrantReceipt, validateProviderGrant, writeDeclarativeProviderGrant, writeGrantReceipt, writePrivateProviderGrant } from './provider-grant.js';
 import type { FreeApiGrant } from './free-api.js';
 import { assertProviderNotRefused, clearProviderRefusal, isAccountRefusal, isAccountRefusalText, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
@@ -1601,9 +1601,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
   }
   const extraPolicies = registryDataSharingPolicies(currentRegistry);
   const allPolicies = [...DATA_SHARING_POLICIES, ...extraPolicies];
-  await refreshDataSharingConsent(location, process.env, extraPolicies, providers);
-  const approved = [...new Set([...(options.dataSharingApproved ?? []),
-    ...await readDataSharingConsent(location, allPolicies.map(policy => policy.provider), extraPolicies)])];
+  const approved = acceptedDataSharing(allPolicies.map(policy => policy.provider), extraPolicies);
   const unapproved = dataSharingPolicies(providers, extraPolicies).filter(policy => !approved.includes(policy.provider));
   if (unapproved.length) throw new Error(`${unapproved.map(policy => policy.name).join(', ')} data sharing requires the grouped setup approval`);
   const owned = options.squire ? undefined : new BrowserSquire({ directory: location, ...(options.signal ? { signal: options.signal } : {}), background: options.background, dataSharingApproved: approved, ...(options.registry ? { registry: options.registry } : {}) });

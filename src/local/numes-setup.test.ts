@@ -8,6 +8,7 @@ import { SourceRecovery } from './recovery.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { FREE_API_PROVIDERS } from './free-api.js';
 import { planSteps } from './fixtures/key-only-goal.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const NUMES_FREE_MODEL = FREE_API_PROVIDERS.numes.model;
 
@@ -37,12 +38,14 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-it('keeps signup and grant requests behind current consent', async () => {
-  const squire = squireClient();
-  await expect(setupNumes({ directory, squire, notify })).rejects.toThrow('data-sharing approval');
-  expect(squire.call).not.toHaveBeenCalled();
-  expect(squire.signup).not.toHaveBeenCalled();
-  expect(squire.credentials.grant).not.toHaveBeenCalled();
+it('keeps signup and grant requests off under the setup opt-out', async () => {
+  await withDataSharingOptOut(async () => {
+    const squire = squireClient();
+    await expect(setupNumes({ directory, squire, notify })).rejects.toThrow('data-sharing approval');
+    expect(squire.call).not.toHaveBeenCalled();
+    expect(squire.signup).not.toHaveBeenCalled();
+    expect(squire.credentials.grant).not.toHaveBeenCalled();
+  });
 });
 
 it('reuses a scoped credential and writes a private grant', async () => {

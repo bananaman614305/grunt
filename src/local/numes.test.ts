@@ -8,6 +8,7 @@ import { FREE_API_PROVIDERS } from './free-api.js';
 import { configure } from './main.js';
 import { Numes, NUMES_DEEPSEEK_FLASH_MODEL } from './numes.js';
 import { Sources } from './source.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const { model } = FREE_API_PROVIDERS.numes;
 const request = {
@@ -20,10 +21,10 @@ const deepSeekEndpoint = 'amazee-ai-5149fc8341b341f3a6ebe026ae44f7c7/token-facto
 const endpoint = { ...offer, tag: deepSeekEndpoint, billing_currency: 'USD', max_prompt_tokens: 917504, supported_parameters: ['tools', 'max_tokens'] };
 let directory: string;
 
-function source(fetcher: typeof fetch, deepSeekFlash = false, useCatalogFixture = true) {
+function source(fetcher: typeof fetch, deepSeekFlash = false, useCatalogFixture = true, pool = [model, NUMES_DEEPSEEK_FLASH_MODEL]) {
   const withCatalog: typeof fetch = (url, init) => useCatalogFixture && String(url).endsWith('/models')
     ? Promise.resolve(Response.json({ data: [offer] })) : fetcher(url, init);
-  return new Numes({ directory, registry: () => registryWithPool('numes', [model, NUMES_DEEPSEEK_FLASH_MODEL]), fetcher: withCatalog, deepSeekFlash, loadGrant: async () => ({ base_url: 'https://api.numes.ai', token: 'test-token' }) });
+  return new Numes({ directory, registry: () => registryWithPool('numes', pool), fetcher: withCatalog, deepSeekFlash, loadGrant: async () => ({ base_url: 'https://api.numes.ai', token: 'test-token' }) });
 }
 
 function exactEndpoint(details = endpoint, capturedAt = Date.now(), stale = false) {
@@ -46,12 +47,14 @@ function streamResponse(responseModel: string, usages: Record<string, unknown>[]
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'numes-test-')); });
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
 
-it('does not look up the key or send inference before Numes consent', async () => {
-  const fetcher = vi.fn<typeof fetch>();
-  const numes = source(fetcher);
-  await expect(numes.available()).resolves.toBe(false);
-  await expect(numes.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).not.toHaveBeenCalled();
+it('does not look up the key or send inference under the setup opt-out', async () => {
+  await withDataSharingOptOut(async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    const numes = source(fetcher);
+    await expect(numes.available()).resolves.toBe(false);
+    await expect(numes.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 });
 
 it('checks for the exact free tool-capable offer and a zero spending cap', async () => {
@@ -88,7 +91,7 @@ it('pins model and prices and returns native tool calls only for an exact zero-c
     .mockImplementationOnce(async () => Response.json({ model, choices: [{ message: { content: null, tool_calls: calls } }],
       usage: { cost: 0, prompt_tokens: 24, completion_tokens: 10 } }));
   const tools = [{ type: 'function', function: { name: 'scout_probe', parameters: { type: 'object' } } }];
-  await expect(source(fetcher).complete({ ...request, tools }, new AbortController().signal)).resolves
+  await expect(source(fetcher, false, true, [model]).complete({ ...request, tools }, new AbortController().signal)).resolves
     .toMatchObject({ calls, inputTokens: 24, outputTokens: 10 });
   const [, init] = fetcher.mock.calls[1]!;
   expect(JSON.parse(String(init?.body))).toMatchObject({ model, tools, provider: { max_price: { prompt: 0, completion: 0 } } });
@@ -101,7 +104,7 @@ it.each([[undefined, 60], ['120', 120]])('honors a Numes account retry hint and 
     .mockResolvedValueOnce(Response.json({ error: { metadata: { error_type: 'rate_limited' } } }, {
       status: 429, ...(header === undefined ? {} : { headers: { 'Retry-After': header } })
     }));
-  await expect(source(fetcher).complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter });
+  await expect(source(fetcher, false, true, [model]).complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter });
 });
 
 it('rejects model mismatch and nonzero settled cost', async () => {
@@ -111,7 +114,7 @@ it('rejects model mismatch and nonzero settled cost', async () => {
     fetcher.mockImplementationOnce(async () => Response.json({ data: zeroCap }))
       .mockImplementationOnce(async () => Response.json({ model: responseModel, choices: [{ message: { content: 'hello' } }], usage: { cost } }));
   }
-  const numes = source(fetcher);
+  const numes = source(fetcher, false, true, [model]);
   await expect(numes.complete(request, new AbortController().signal)).rejects.toThrow('HTTP 502');
   await expect(numes.complete(request, new AbortController().signal)).rejects.toThrow('HTTP 502');
 });
@@ -122,7 +125,7 @@ it.each([false, true])('reports upstream progress and accepts zero-cost SSE for 
   const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ data: zeroCap }));
   if (deepSeekFlash) fetcher.mockResolvedValueOnce(exactEndpoint());
   fetcher.mockResolvedValueOnce(streamResponse(selected.slice(0, -':free'.length), [{ cost: 0, prompt_tokens: 24, completion_tokens: 10 }]));
-  const adapter = source(fetcher, deepSeekFlash), progress = vi.fn();
+  const adapter = source(fetcher, deepSeekFlash, true, deepSeekFlash ? [model, NUMES_DEEPSEEK_FLASH_MODEL] : [model]), progress = vi.fn();
   try {
     await expect(adapter.complete(request, AbortSignal.timeout(1000), progress))
       .resolves.toEqual({ text: 'Hello', reasoning: 'thinking', inputTokens: 24, outputTokens: 10 });
@@ -143,7 +146,7 @@ it.each([
   await recordDataSharingConsent(directory, ['numes']);
   const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ data: zeroCap }))
     .mockResolvedValueOnce(streamResponse(responseModel, usages));
-  const pool = new Sources([source(fetcher)]), onText = vi.fn();
+  const pool = new Sources([source(fetcher, false, true, [model])]), onText = vi.fn();
   try {
     const pending = pool.complete({ ...request, stream: true }, AbortSignal.timeout(1000), onText);
     if (accepted) await expect(pending).resolves.toMatchObject({ text: 'Hello' });
@@ -163,15 +166,6 @@ it('allows the private Flash selector only in an exact Numes configuration', asy
   expect(() => configure({ ...env, GRUNT_NUMES_MODEL: NUMES_DEEPSEEK_FLASH_MODEL.slice(0, -5) })).toThrow('exact Numes-only');
   expect(() => configure({ ...env, GRUNT_SOURCES: 'numes,zro', GRUNT_NUMES_MODEL: NUMES_DEEPSEEK_FLASH_MODEL })).toThrow('exact Numes-only');
   await Promise.all([primary.close(), selected.close()]);
-});
-
-it('requires the Flash disclosure separately from the GLM receipt', async () => {
-  await recordDataSharingConsent(directory, ['numes']);
-  const fetcher = vi.fn<typeof fetch>();
-  const numes = source(fetcher, true);
-  await expect(numes.available()).resolves.toBe(false);
-  await expect(numes.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).not.toHaveBeenCalled();
 });
 
 it('rechecks the exact USD endpoint then sends a pinned zero-price Flash request', async () => {

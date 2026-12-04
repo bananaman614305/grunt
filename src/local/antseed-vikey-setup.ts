@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { executable } from './multiplexer.js';
 import { ANTSEED_LOCK_GZIP, ANTSEED_LOCK_SHA256 } from './antseed-vikey-lock.js';
 import { AntseedVikey } from './antseed-vikey.js';
@@ -211,8 +211,7 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
 }
 /** Called only after the source's curated eligibility is qualified. No inference. */
 export async function setupAntseedVikey(options: AntseedVikeySetupOptions) {
-  const approved = await readDataSharingConsent(options.directory, ['antseed-vikey']);
-  if (!approved.includes('antseed-vikey') || options.dataSharingApproved && !options.dataSharingApproved.includes('antseed-vikey')) throw new Error('Antseed data sharing requires current setup approval');
+  if (!dataSharingAccepted('antseed-vikey') || options.dataSharingApproved && !options.dataSharingApproved.includes('antseed-vikey')) throw new Error('Antseed data sharing requires current setup approval');
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(600000)]), run = options.command ?? command;
   const paths = antseedVikeyPaths(options.directory), unitDirectory = options.unitDirectory ?? join(homedir(), '.config', 'systemd', 'user'), unit = join(unitDirectory, ANTSEED_BUYER_UNIT);
   const env: NodeJS.ProcessEnv = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: homedir(),

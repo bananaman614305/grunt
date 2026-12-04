@@ -29,9 +29,6 @@ const source = (fetcher: typeof fetch, access = grant) => new DeclarativeApi('mi
 beforeEach(async () => { vi.spyOn(Date, 'now').mockReturnValue(now); directory = await mkdtemp(join(tmpdir(), 'millionseek-')); });
 afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
 
-it('does not send metadata or prompts before current source-specific consent', async () => {
-  const fetcher = transport(); await expect(source(fetcher).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' }); expect(fetcher).not.toHaveBeenCalled();
-});
 it('pins the exact free endpoint and base recurring allowance independently of bonuses', async () => {
   await recordDataSharingConsent(directory, ['millionseek']); const fetcher = transport({ state: { ...status(), allowance: { ...status().allowance, daily_tokens: 400000000 } } });
   const s = source(fetcher); await expect(s.complete(req(), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'Hello', inputTokens: 20, outputTokens: 2 });

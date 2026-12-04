@@ -1,6 +1,6 @@
 import { bundledRegistry, isSupportedRuntimeAdapter } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { readDataSharingConsent, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
+import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import { DailyMaintenance } from './maintenance.js';
 import { readSetupSession } from './setup-session.js';
 import type { Sources } from './source.js';
@@ -28,9 +28,8 @@ export function createSourceMaintenance(sources: Sources, options: RuntimeMainte
       const session = await refreshSession();
       if (session && (!session.owned.size || session.owned.has(id))) return { outcome: 'deferred', code: 'foreground' };
       const policies = extraPolicies();
-      const approved = await readDataSharingConsent(options.directory, [id], policies);
       signal.throwIfAborted();
-      if (requiresDataSharing(id, policies) && !approved.includes(id)) return { outcome: 'deferred', code: 'consent' };
+      if (!dataSharingAccepted(id, policies)) return { outcome: 'deferred', code: 'consent' };
       const current = await refreshSession();
       signal.throwIfAborted();
       if (current && (!current.owned.size || current.owned.has(id))) return { outcome: 'deferred', code: 'foreground' };

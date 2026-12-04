@@ -63,16 +63,12 @@ it('refuses a raw grant until free access and disabled key top-ups were verified
   expect(await source.available()).toBe(false); expect(fetcher).not.toHaveBeenCalled();
 });
 
-it('gates existing grants and rechecks revoked data-sharing consent on every request', async () => {
+it('serves existing grants on every request without a saved consent receipt', async () => {
   const path = await directory(false); await writeRuncrateGrant(grant, path, { verification: verified(grant) });
   const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models') ? catalog() : reply()), source = new DeclarativeApi('runcrate', { directory: path, fetcher });
-  expect(await source.available()).toBe(false);
-  await expect(source.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).not.toHaveBeenCalled();
-  await recordDataSharingConsent(path, ['runcrate']); await source.complete(request, AbortSignal.timeout(1000));
-  await rm(join(path, 'data-sharing-consent.json'));
-  await expect(source.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).toHaveBeenCalledTimes(2);
+  await source.complete(request, AbortSignal.timeout(1000));
+  await source.complete(request, AbortSignal.timeout(1000));
+  expect(fetcher.mock.calls.filter(([url]) => !String(url).endsWith('/models')).length).toBe(2);
 });
 
 it.each(['deepseek-v4-flash', 'deepseek-v3.2', null])('rejects a different or unidentified returned model: %s', async model => {

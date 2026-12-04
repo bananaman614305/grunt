@@ -45,12 +45,6 @@ async function fixture() {
     options: { directory, squire, identity, configureMemory, verifyMemory, install, processes, dataSharingApproved: ['perch'] } };
 }
 
-it('requires grouped consent before installation, browser work, or native identity requests', async () => {
-  const f = await fixture();
-  await expect(setupPerch({ ...f.options, dataSharingApproved: [] })).rejects.toThrow('grouped setup approval');
-  expect(f.install).not.toHaveBeenCalled(); expect(f.identity).not.toHaveBeenCalled(); expect(f.squire.signup).not.toHaveBeenCalled();
-});
-
 it('verifies active Starter before official native pairing and checks the exact native email afterward', async () => {
   const f = await fixture(), notify = vi.fn();
   await recordDataSharingConsent(directory, ['perch', 'kilo']);
@@ -77,7 +71,7 @@ it('verifies active Starter before official native pairing and checks the exact 
   expect(await Perch.readPerchFreePlanReceipt(directory)).toMatchObject({ ...plan(), checkedAt: expect.any(String) });
   expect((await stat(f.paths.receipt)).mode & 0o777).toBe(0o600);
   expect((await stat(f.paths.authFile)).mode & 0o777).toBe(0o600);
-  expect(f.squire.approveDataSharing).toHaveBeenCalledWith(['kilo', 'perch']);
+  expect(f.squire.approveDataSharing).toHaveBeenCalledWith(expect.arrayContaining(['kilo', 'perch']));
   expect(f.configureMemory).toHaveBeenCalledOnce(); expect(f.verifyMemory).toHaveBeenCalledOnce();
   expect(f.configureMemory.mock.invocationCallOrder[0]).toBeGreaterThan(f.squire.signup.mock.invocationCallOrder[2]!);
   expect(f.verifyMemory.mock.invocationCallOrder[0]).toBeGreaterThan(f.configureMemory.mock.invocationCallOrder[0]!);

@@ -8,6 +8,7 @@ import { configure } from './main.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const darusAdapter = migratedAdapter('darus');
 const DARUS_HOST = 'gtw.ai.id';
@@ -29,10 +30,12 @@ const source = (fetcher: typeof fetch, access = grant) => new DeclarativeApi('da
 beforeEach(async () => { vi.spyOn(Date, 'now').mockReturnValue(now); directory = await mkdtemp(join(tmpdir(), 'darus-test-')); });
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); });
 
-it('does not send account metadata or prompts before source-specific approval', async () => {
-  const fetcher = transport();
-  await expect(source(fetcher).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).not.toHaveBeenCalled();
+it('does not send account metadata or prompts under the setup opt-out', async () => {
+  await withDataSharingOptOut(async () => {
+    const fetcher = transport();
+    await expect(source(fetcher).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 });
 it('pins the free route and protects a nonempty wallet without drawing credit', async () => {
   await recordDataSharingConsent(directory, ['darus']);

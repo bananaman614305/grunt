@@ -107,22 +107,21 @@ it('enables Nous and Kenari in an interactive terminal without asking and prints
   expect(notice).toHaveBeenCalledOnce();
 });
 
-it('accepts every current policy without setup, including new and changed ones', async () => {
+it('renews approvals for changed policies without setup, leaving unapproved providers off', async () => {
   const path = await directory();
   await recordDataSharingConsent(path, ['kilo', 'tokenharbor']);
   DATA_SHARING_POLICIES.find(policy => policy.provider === 'kilo')!.version = 'changed';
   expect(await readDataSharingConsent(path, ['kilo', 'tokenharbor', 'runcrate'])).toEqual(['tokenharbor']);
-  expect(await refreshDataSharingConsent(path, {})).toEqual(DATA_SHARING_POLICIES.map(policy => policy.provider).filter(id => id !== 'tokenharbor'));
-  expect(await readDataSharingConsent(path, ['kilo', 'tokenharbor', 'runcrate'])).toEqual(['kilo', 'tokenharbor', 'runcrate']);
+  expect(await refreshDataSharingConsent(path, {})).toEqual(['kilo']);
+  expect(await readDataSharingConsent(path, ['kilo', 'tokenharbor', 'runcrate'])).toEqual(['kilo', 'tokenharbor']);
   expect(await refreshDataSharingConsent(path, {})).toEqual([]);
 });
 
-it('does not accept a changed explicit policy, including Kilo, under the setup opt-out', async () => {
+it('does not renew a changed explicit policy, including Kilo, under the setup opt-out', async () => {
   const path = await directory();
   await recordDataSharingConsent(path, ['kilo', 'tokenharbor', 'nous']);
   for (const policy of DATA_SHARING_POLICIES) if (['kilo', 'tokenharbor', 'nous'].includes(policy.provider)) policy.version = 'changed';
-  expect(await refreshDataSharingConsent(path, { GRUNT_SETUP_NO_DATA_SHARING: '1' }))
-    .toEqual(DATA_SHARING_POLICIES.filter(policy => policy.approval === undefined).map(policy => policy.provider));
+  expect(await refreshDataSharingConsent(path, { GRUNT_SETUP_NO_DATA_SHARING: '1' })).toEqual(['tokenharbor']);
   expect(await readDataSharingConsent(path, ['kilo', 'tokenharbor', 'nous'])).toEqual(['tokenharbor']);
 });
 

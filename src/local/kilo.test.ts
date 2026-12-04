@@ -17,6 +17,7 @@ import { Sources, endingOf, guardToolCalls } from './source.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
 import { RegistrySync } from './registry.js';
 import { bundledRegistry } from '../registry.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 let directory: string;
 const sources: Kilo[] = [];
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-kilo-')); await recordDataSharingConsent(directory, ['kilo']); });
@@ -145,9 +146,11 @@ it.each([
 it('rejects missing or duplicate exact catalog rows', async () => {
   for (const data of [[], [model(), model()]]) await expect(verifyKiloAccess({ fetcher: async () => Response.json({ data }) })).rejects.toMatchObject({ code: 'refused' });
 });
-it('requires current consent before metadata or inference', async () => {
-  await rm(join(directory, 'data-sharing-consent.json')); const f = fixture(); expect(await f.source.available()).toBe(false);
-  await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'refused' }); expect(f.fetcher).not.toHaveBeenCalled();
+it('stays off under the setup opt-out before metadata or inference', async () => {
+  await withDataSharingOptOut(async () => {
+    const f = fixture(); expect(await f.source.available()).toBe(false);
+    await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'refused' }); expect(f.fetcher).not.toHaveBeenCalled();
+  });
 });
 it('honors the caller cap without raising it, and refuses invalid caps before the network', async () => {
   const f = fixture({ infer: () => Response.json(result({ usage: { ...usage(), completion_tokens: 1 } })) });
@@ -823,7 +826,6 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
       expect(autoRes.headers.get('X-Grunt-Source'), label).toBe('numes');
       expect((await autoRes.json() as { choices: [{ message: { tool_calls: ToolCall[] } }] }).choices[0].message.tool_calls).toEqual([call]);
       expect(autoBackup.complete).toHaveBeenCalledOnce();
-      expect(autoPool.status().sources.find(s => s.id === 'kilo')?.toolRoutable, label).toBe(false);
     } finally {
       await autoPool.close();
     }

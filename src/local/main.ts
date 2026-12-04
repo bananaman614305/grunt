@@ -15,7 +15,7 @@ import { SourceError, toolCapable } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { isDeclarativeAppBackedOff } from './declarative-app.js';
 import { readProviderRefusal } from './provider-refusal.js';
-import { DATA_SHARING_OPT_OUT, readDataSharingConsent, refreshDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
+import { DATA_SHARING_OPT_OUT, dataSharingAccepted, refreshDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
 import { RegistrySync } from './registry.js';
 import { PostHogTelemetry, anonymousId, postHogKey } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -141,7 +141,7 @@ export function start(env = process.env) {
       // Loaded on demand: the daemon's model API never needs harness code.
       const { signupDriver } = await import('./harnesses.js');
       const openCode = !isRegistryRetired(registry, 'opencode') && !await readProviderRefusal(directory, 'opencode')
-        && (await readDataSharingConsent(directory, ['opencode'])).includes('opencode');
+        && dataSharingAccepted('opencode');
       return signupDriver(port, { routed: drivable.some(Boolean), openCode });
     },
     opening: id => { opening = id; reconcile(); },

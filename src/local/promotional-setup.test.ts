@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { setupDeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 type PromotionalProvider = 'fikra' | 'openference';
 const fikra = { ...migratedAdapter('fikra'), status: 'active' as const };
 
@@ -20,11 +21,13 @@ function squire(id: PromotionalProvider) {
     allowed_hosts: [new URL(adapter.declarative.baseUrl).hostname, signupHost, `*.${signupHost}`], field_names: ['value'] }] })), signup: vi.fn(async () => {}),
   credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => ({ base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_synthetic', token: 'synthetic-grant' })) } };
 }
-it('requires foreground source consent before any signup or vault access', async () => {
-  const browser = squire('fikra');
-  await expect(setupDeclarativeApi(fikra, { directory, squire: browser, notify, background: false })).rejects.toThrow('approval');
-  expect(browser.call).not.toHaveBeenCalled();
-  expect(browser.signup).not.toHaveBeenCalled();
+it('stays off under the setup opt-out before any signup or vault access', async () => {
+  await withDataSharingOptOut(async () => {
+    const browser = squire('fikra');
+    await expect(setupDeclarativeApi(fikra, { directory, squire: browser, notify, background: false })).rejects.toThrow('approval');
+    expect(browser.call).not.toHaveBeenCalled();
+    expect(browser.signup).not.toHaveBeenCalled();
+  });
 });
 it('looks up the vault in background as in foreground', async () => {
   await recordDataSharingConsent(directory, ['fikra']);

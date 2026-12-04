@@ -69,14 +69,7 @@ it('does not credit a different model to the pinned Gemma route', async () => {
     .rejects.toMatchObject({ code: 'upstream' });
 });
 
-it('refuses without data-sharing approval and stays unavailable without an account receipt', async () => {
-  const unapproved = await directory(false); await writeCloudflareGrant(grant, unapproved);
-  const fetcher = vi.fn<typeof fetch>();
-  const source = new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: unapproved, fetcher });
-  expect(await source.available()).toBe(false);
-  await expect(source.complete({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: unapproved, stream: false }, AbortSignal.timeout(1000)))
-    .rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).not.toHaveBeenCalled();
+it('stays unavailable without an account receipt', async () => {
   expect(await new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: await directory() }).available()).toBe(false);
 });
 
@@ -133,10 +126,9 @@ it('uses GRUNT_CLOUDFLARE_ACCOUNT_ID for a Workers AI token that lists no accoun
     .rejects.toThrow('not a valid cloudflare account ID');
 });
 
-it('fails setup without data-sharing approval, a local vault token, or a token that reaches Gemma', async () => {
+it('fails setup without a local vault token or a token that reaches Gemma', async () => {
   const none = cloudflareApi({ 'https://api.cloudflare.com/client/v4/accounts': { success: true, result: [{ id: account }] } });
   const env = { GRUNT_VAULT_CLOUDFLARE_KEY: key };
-  await expect(setupCloudflare({ directory: await directory(false), env, fetcher: none, notify: () => {} })).rejects.toThrow('data-sharing');
   await expect(setupCloudflare({ directory: await directory(), env, fetcher: none, notify: () => {} })).rejects.toThrow('cannot reach Cloudflare Workers AI Gemma 4');
   await expect(setupCloudflare({ directory: await directory(), env: {}, fetcher: none, notify: () => {} })).rejects.toThrow('usegrunt vault set cloudflare');
 });

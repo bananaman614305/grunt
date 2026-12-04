@@ -2,7 +2,6 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-vi.mock('./data-sharing.js', () => ({ readDataSharingConsent: vi.fn(async () => ['freepi']) }));
 import { setupFreePi } from './freepi-setup.js';
 import { readFreePiToken } from './freepi.js';
 let directory: string;

@@ -3,7 +3,7 @@ import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js'
 import { readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
 import { isSquireEgressEndpoint } from '../registry.js';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeAttemptQueue } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { readPromotionalStream } from './promotional-api.js';
@@ -153,7 +153,7 @@ export class Ifm implements Source {
   }
   private async checked(caller?: AbortSignal) {
     const directory = this.options.directory ?? configRoot();
-    if (!(await readDataSharingConsent(directory, [this.id])).includes(this.id)) return;
+    if (!dataSharingAccepted(this.id)) return;
     const grant = validateProviderGrant(await (this.options.loadGrant?.() ?? readPrivateProviderGrant(this.id, directory)));
     const url = new URL(grant.base_url);
     if (grant.base_url !== `https://${IFM_HOST}` && (url.pathname.endsWith('/') || !isSquireEgressEndpoint(url))) return;

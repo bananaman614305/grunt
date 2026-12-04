@@ -8,6 +8,7 @@ import { CrowLLM } from './crowllm.js';
 import { Sources } from './source.js';
 import { configure } from './main.js';
 import { createLocalApp } from './api.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const model = 'glm-5.3-flash:free';
 let directory: string;
@@ -27,10 +28,12 @@ function replies(pricing = offer, limited = false) {
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'crowllm-test-')); });
 afterEach(async () => { vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); });
 
-it('does not contact CrowLLM before source-specific consent', async () => {
-  const fetcher = replies();
-  await expect(source(fetcher).complete(request(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).not.toHaveBeenCalled();
+it('does not contact CrowLLM under the setup opt-out', async () => {
+  await withDataSharingOptOut(async () => {
+    const fetcher = replies();
+    await expect(source(fetcher).complete(request(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 });
 
 it.each([0.07, '0', undefined])('blocks nonnumeric or nonzero billing ratios (%s)', async ratio => {

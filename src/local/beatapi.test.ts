@@ -218,9 +218,6 @@ it('preserves native function IDs and validates returned JSON against tool schem
 it('rejects uncorrelated tool results before network calls', async () => {
   const f = fixture(); await expect(f.source.complete({ ...request(), messages: [{ role: 'tool', content: 'fake', tool_call_id: 'invented' }] }, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' }); expect(f.calls).toHaveLength(0);
 });
-it('requires current consent before metadata or inference', async () => {
-  await rm(join(directory, 'data-sharing-consent.json')); const f = fixture(); expect(await f.source.available()).toBe(false); await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'refused' }); expect(f.calls).toHaveLength(0);
-});
 it('cancels stalled body reads and sanitizes upstream failures', async () => {
   const controller = new AbortController();
   const fetcher = vi.fn(async () => new Response(new ReadableStream({ start() {} })));

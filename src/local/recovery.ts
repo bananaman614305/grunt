@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { beginSetupSession } from './setup-session.js';
 import { setupFallbacks } from './fallback-setup.js';
-import { approveDataSharing, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
+import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import { setupFailureReason } from './setup-failure.js';
 import { toolCapable } from './source-contract.js';
 import type { ErrorCode, ModelRequest, ProviderFailureCause, Source } from './source-contract.js';
@@ -172,11 +172,7 @@ export class SourceRecovery {
   private async eligible(skipFailedSinceSync: boolean): Promise<string[]> {
     const candidates = [...await this.options.candidates()].filter(id => this.options.signupWeight?.(id) !== 0 && (!skipFailedSinceSync || !this.failedSinceSync.has(id)));
     const extraPolicies = this.options.registry ? registryDataSharingPolicies(this.options.registry()) : [];
-    const sharing = candidates.filter(id => requiresDataSharing(id, extraPolicies));
-    const { approved: consent } = await approveDataSharing({ directory: this.options.directory, providers: sharing,
-      extraPolicies, notice: this.options.notify ?? console.error }).catch(() => ({ approved: [] }));
-    const approved = new Set(consent);
-    return candidates.filter(id => (!requiresDataSharing(id, extraPolicies) || approved.has(id)) && (!skipFailedSinceSync || !this.options.eligible || this.options.eligible(id)));
+    return candidates.filter(id => dataSharingAccepted(id, extraPolicies) && (!skipFailedSinceSync || !this.options.eligible || this.options.eligible(id)));
   }
   async close(): Promise<void> {
     this.abort.abort();

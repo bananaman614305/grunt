@@ -1,6 +1,6 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { Numes } from './numes.js';
 import { writePrivateFileAtomic } from './private-file.js';
 
@@ -15,7 +15,7 @@ export async function setupNumes(options: {
 }) {
   const { directory, squire, signal, notify } = options;
   const id = 'numes';
-  if (!(await readDataSharingConsent(directory, [id])).includes(id)) throw new Error('Numes requires its current data-sharing approval. Run: usegrunt add numes');
+  if (!dataSharingAccepted(id)) throw new Error('Numes requires its current data-sharing approval. Run: usegrunt add numes');
   signal?.throwIfAborted();
   if (await new Numes({ directory }).available()) {
     notify('Numes: verified free access reused');

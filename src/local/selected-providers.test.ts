@@ -11,6 +11,7 @@ import { configure } from './main.js';
 import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
 import { writeAutomaticPool } from './automatic-pool.js';
 import type { ModelRequest } from './source.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const seller = 'e4c4129c86752a2a8d092ddb0eb1c27cc4933c7b';
 const vik = 'deepseek/deepseek-v4.1-flash-free';
@@ -179,9 +180,8 @@ it('gates Beam on the exact live $0 offer and never uses a Kilo grant', async ()
           upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0,
         } } }));
     const source = new Kilo({ directory, registry: historicalRegistry, fetcher, pinned: migratedAdapter('reflection-beam') });
-    await expect(source.complete(req, signal)).rejects.toMatchObject({ code: 'refused' });
+    await withDataSharingOptOut(async () => { await expect(source.complete(req, signal)).rejects.toMatchObject({ code: 'refused' }); });
     expect(fetcher).not.toHaveBeenCalled();
-    await recordDataSharingConsent(directory, ['reflection-beam']);
     await expect(source.complete(req, signal)).rejects.toMatchObject({ code: 'refused' });
     expect(fetcher).toHaveBeenCalledTimes(1);
     await expect(source.complete(req, signal)).resolves.toMatchObject({ text: 'hello' });

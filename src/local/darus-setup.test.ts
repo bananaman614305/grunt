@@ -6,6 +6,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { setupDeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const darusAdapter = migratedAdapter('darus');
 const DARUS_HOST = new URL(darusAdapter.declarative.baseUrl).hostname;
@@ -26,11 +27,13 @@ const transport = (protectBalance = true) => vi.fn<typeof fetch>(async url => St
   : Response.json({ status: { eligible: true, protectBalance, day: new Date().toISOString().slice(0, 10), allowance: 10000000,
     used: 0, remaining: 10000000, balance: 0, multiplier: 1, tier: { key: 'FREE', tpd: 10000000, minBalance: 0 } } }));
 
-it('requires provider approval before vault or browser access', async () => {
-  const squire = browser();
-  await expect(setupDeclarativeApi(darusAdapter, { directory, squire, notify, background: false })).rejects.toThrow('approval');
-  expect(squire.call).not.toHaveBeenCalled();
-  expect(squire.signup).not.toHaveBeenCalled();
+it('stays off under the setup opt-out before vault or browser access', async () => {
+  await withDataSharingOptOut(async () => {
+    const squire = browser();
+    await expect(setupDeclarativeApi(darusAdapter, { directory, squire, notify, background: false })).rejects.toThrow('approval');
+    expect(squire.call).not.toHaveBeenCalled();
+    expect(squire.signup).not.toHaveBeenCalled();
+  });
 });
 it('looks up the vault in the background as in foreground', async () => {
   await recordDataSharingConsent(directory, ['darus']);

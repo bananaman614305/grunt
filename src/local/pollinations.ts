@@ -11,7 +11,7 @@ import { compileToolSchemas } from './tool-schema.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { readBoundedJson } from './http-transport.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import {
   credentialFingerprint,
   isCredentialFingerprint,
@@ -237,7 +237,7 @@ export class Pollinations implements Source {
   quotaObserved() { return this.observed ? { ...this.observed } : undefined; }
   private grant() { return (this.options.loadGrant?.() ?? readPollinationsGrant(this.options.directory)).then(validateGrant); }
   hasConfiguredAccess() { return this.grant().then(() => true, () => false); }
-  private async approved() { return (await readDataSharingConsent(this.options.directory ?? directory(), [this.id])).includes(this.id); }
+  private async approved() { return dataSharingAccepted(this.id); }
   private async track<T>(task: Promise<T>): Promise<T> { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
   private verifyAccess(grant: PollinationsGrant, signal: AbortSignal) {
     const key = createHash('sha256').update(JSON.stringify([grant.base_url, grant.token])).digest('hex');

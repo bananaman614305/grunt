@@ -21,7 +21,7 @@ import {
   safePublicHttpsOrigin
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
-import { declarativeDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
+import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
@@ -602,7 +602,7 @@ export class DeclarativeApi implements Source {
 
   private async approved(adapter: DeclarativeAdapter) {
     return adapter.declarative.compatibleApi?.noConsent === true
-      || (await readDataSharingConsent(this.options.directory ?? configRoot(), [this.id], [declarativeDataSharingPolicy(adapter)])).includes(this.id);
+      || dataSharingAccepted(this.id, [declarativeDataSharingPolicy(adapter)]);
   }
 
   private async compatibleGrant(adapter: DeclarativeAdapter) {
@@ -830,9 +830,8 @@ export class DeclarativeApi implements Source {
   private async verifiedAccess(caller?: AbortSignal, availability = false, rejected?: string): Promise<VerifiedAccess | undefined> {
     const adapter = this.entry();
     if (!adapter || declarativeRetired(adapter, this.now)) return undefined;
-    const directory = this.options.directory ?? configRoot();
     const policy = declarativeDataSharingPolicy(adapter);
-    if (!(await readDataSharingConsent(directory, [this.id], [policy])).includes(this.id)) return undefined;
+    if (!dataSharingAccepted(this.id, [policy])) return undefined;
     const grant = await this.grant();
     const config = adapter.declarative;
     const directOrigins = migratedAdapters.has(this.id) && isVaultProvider(this.id) ? providerDirectOrigins(this.id) : [];
@@ -1026,10 +1025,9 @@ export class DeclarativeApi implements Source {
       throw new SourceError('refused', `${this.id} declarative free offer expired or retired; select another free route`);
     }
     if (initial.declarative.compatibleApi) return this.completeCompatible(initial, request, caller, progress, rejected);
-    const directory = this.options.directory ?? configRoot();
     const policy = declarativeDataSharingPolicy(initial);
     const unverified = initial.declarative.directKeyPrefix ? 'logged_out' : 'refused';
-    if (!(await readDataSharingConsent(directory, [this.id], [policy])).includes(this.id)) {
+    if (!dataSharingAccepted(this.id, [policy])) {
       throw new SourceError(unverified, `${this.id} data sharing is not approved; rerun usegrunt setup`);
     }
 
@@ -1234,7 +1232,7 @@ export async function setupAccountPath(adapter: DeclarativeAdapter, { directory,
   const config = adapter.declarative.compatibleApi?.accountPath;
   if (!config || !isVaultProvider(id)) throw new Error(`${id} account path is not configured`);
   const name = adapter.declarative.name ?? id;
-  if (!(await readDataSharingConsent(directory, [id], [declarativeDataSharingPolicy(adapter)])).includes(id)) {
+  if (!dataSharingAccepted(id, [declarativeDataSharingPolicy(adapter)])) {
     throw new Error(`${name} requires its current data-sharing approval`);
   }
   const source = new DeclarativeApi(id, { directory, adapter: () => adapter });
@@ -1291,7 +1289,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     throw new SetupRefusal('free promotion expired', `${adapter.id}'s free promotion has expired or been retired; use another free route`);
   }
   const policy = declarativeDataSharingPolicy(adapter);
-  if (!(await readDataSharingConsent(directory, [adapter.id], [policy])).includes(adapter.id)) {
+  if (!dataSharingAccepted(adapter.id, [policy])) {
     throw new Error(`${adapter.id} requires current data-sharing approval. Run: usegrunt add ${adapter.id}`);
   }
   const store = declarativeSquireStore(adapter);

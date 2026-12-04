@@ -17,9 +17,6 @@ function fixture() {
 }
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'millionseek-setup-')); });
 afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
-it('requires exact source consent before provisioning or credentials', async () => {
-  const { options, squire } = fixture(); await expect(setupDeclarativeApi(millionseekAdapter, options)).rejects.toThrow('approval'); expect(squire.call).not.toHaveBeenCalled(); expect(squire.signup).not.toHaveBeenCalled();
-});
 it('signs up a missing account in the background as in foreground', async () => {
   await recordDataSharingConsent(directory, ['millionseek']); vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
   const { options, squire } = fixture(); squire.call.mockResolvedValueOnce({ credentials: [] }).mockResolvedValueOnce({ credentials: [key()] });

@@ -8,6 +8,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { NOUS_FREE_MODEL, Nous, nousFreeAccountPolicy, nousHermesPaths } from './nous.js';
 import { Sources } from './source.js';
 import type { ModelRequest } from './source.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const origin = 'https://inference-api.nousresearch.com';
 let directory: string;
@@ -204,15 +205,17 @@ it.each([
   } finally { await source.close(); }
 });
 
-it('performs no network access when the user has not approved Nous', async () => {
-  const { source, fetcher, loadGrant } = fixture();
-  try {
-    expect(await source.available()).toBe(false);
-    await expect(source.complete({ model: 'nous', messages: [], tools: [] }, AbortSignal.timeout(1000)))
-      .rejects.toMatchObject({ code: 'refused' });
-    expect(loadGrant).not.toHaveBeenCalled();
-    expect(fetcher).not.toHaveBeenCalled();
-  } finally { await source.close(); }
+it('performs no network access under the setup opt-out', async () => {
+  await withDataSharingOptOut(async () => {
+    const { source, fetcher, loadGrant } = fixture();
+    try {
+      expect(await source.available()).toBe(false);
+      await expect(source.complete({ model: 'nous', messages: [], tools: [] }, AbortSignal.timeout(1000)))
+        .rejects.toMatchObject({ code: 'refused' });
+      expect(loadGrant).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally { await source.close(); }
+  });
 });
 
 it('learns the longest grounded reset from the Nous quota response', async () => {

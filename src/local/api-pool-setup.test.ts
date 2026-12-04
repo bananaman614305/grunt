@@ -15,7 +15,7 @@ vi.mock('./declarative-api.js', async importOriginal => ({ ...await importOrigin
 vi.mock('./freepi-setup.js', () => ({ setupFreePi: helpers.freepi }));
 import { BrowserSquire, setup } from './setup.js';
 import { setupFallbacks } from './fallback-setup.js';
-import { readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
+import { recordDataSharingConsent } from './data-sharing.js';
 
 const directories: string[] = [];
 const guardedProviders = ['pollinations', 'beatapi', 'perch'] as const;
@@ -141,7 +141,6 @@ it('accepts Antseed terms by default before invoking its installer', async () =>
   const location = await directory();
   await expect(setup(vi.fn(), ['antseed-vikey'], { directory: location, squire: client() })).resolves.toEqual({});
   expect(helpers.antseed).toHaveBeenCalledOnce();
-  expect(await readDataSharingConsent(location, ['antseed-vikey'])).toEqual(['antseed-vikey']);
 });
 
 it('settles an unsupported Antseed platform without blocking another working free source', async () => {
@@ -162,7 +161,6 @@ it.each(['pollinations', 'beatapi', 'perch', 'kilo'] as const)('accepts %s terms
   const location = await directory(), squire = client();
   await expect(setup(vi.fn(), [provider], { directory: location, squire, registry: () => legacyPoolRegistry })).resolves.toEqual({});
   expect(helpers[provider]).toHaveBeenCalledOnce();
-  expect(await readDataSharingConsent(location, [provider])).toEqual([provider]);
 });
 
 it('keeps explicit sources off under the setup opt-out', async () => {

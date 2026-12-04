@@ -11,7 +11,7 @@ import { SourceStatus } from './source-status.js';
 import { createLocalApp } from './api.js';
 import { configure } from './main.js';
 import { bundledRegistry } from '../registry.js';
-import { readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
+import { recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
 
 const directories: string[] = [];
@@ -179,35 +179,19 @@ it('keeps grouped approvals on the shared Squire client while another provider s
   expect(goals.at(-1)).toContain('Grunt setup enables this free source by default');
 });
 
-it('fails closed for Token Harbor without a receipt, including existing grants and direct requests, until setup accepts its terms', async () => {
-  const path = await directory(); await writeTokenHarborGrant(grant, path);
-  const fetcher = vi.fn<typeof fetch>(async () => response(TOKENHARBOR_DEEPSEEK));
-  const source = new DeclarativeApi('tokenharbor', { directory: path, fetcher });
-  expect(await source.available()).toBe(false);
-  await expect(source.complete({ ...payload, tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).not.toHaveBeenCalled();
-  const squire = { signup: vi.fn(async () => { throw new Error('stub'); }), call: vi.fn(async () => { throw new Error('stub'); }),
-    runs: { start: vi.fn(async () => { throw new Error('stub'); }), get: vi.fn() }, credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => { throw new Error('stub'); }) } };
-  await setup(() => {}, ['tokenharbor'], { directory: path, squire }).catch(() => {});
-  expect(await readDataSharingConsent(path, ['tokenharbor'])).toEqual(['tokenharbor']);
-});
-
 it('accepts Free-Pi terms by default so setup with an empty config directory gets past consent', async () => {
   const path = await directory();
   await expect(setup(() => {}, ['freepi'], { directory: path, background: true })).rejects.toThrow('foreground GitHub device authorization');
-  expect(await readDataSharingConsent(path, ['freepi'])).toEqual(['freepi']);
 });
 
-it('routes approved Token Harbor through its exact free ID and stops after consent is removed', async () => {
-  const path = await directory(); await recordDataSharingConsent(path, ['tokenharbor']); await writeTokenHarborGrant(grant, path);
+it('routes Token Harbor through its exact free ID without a saved consent receipt', async () => {
+  const path = await directory(); await writeTokenHarborGrant(grant, path);
   const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/free-tier') ? Response.json({ models_enabled: true, exhausted: false }) : response(TOKENHARBOR_DEEPSEEK));
   const source = new DeclarativeApi('tokenharbor', { directory: path, fetcher });
   const sources = new Sources([source], { registry: () => bundledRegistry });
   const result = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
   expect(result.status).toBe(200); expect(result.headers.get('x-grunt-source')).toBe('tokenharbor');
   expect(JSON.parse(String(fetcher.mock.calls.find(([url]) => String(url).endsWith('/chat/completions'))![1]?.body)).model).toBe(TOKENHARBOR_DEEPSEEK);
-  await rm(join(path, 'data-sharing-consent.json'));
-  await expect(source.complete({ ...payload, tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
   await sources.close();
 });
 
@@ -328,7 +312,30 @@ it.each(['deepseek-v4-flash', 'deepseek-v3.2', undefined])('does not credit a di
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
+it('reports Free-Pi unavailable when its provider-side consent call is rejected while another route completes setup', async () => {
+  const fetcher = vi.fn<typeof fetch>(async url => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/auth/github/device') return Response.json({ session_id: '12345678-1234-1234-1234-123456789abc', verification_uri: 'https://github.com/login/device', user_code: 'ABCD-EFGH', expires_in: 900, interval: 5 });
+    if (path === '/auth/consent') return new Response(null, { status: 403 });
+    throw new Error('Unexpected endpoint');
+  });
+  vi.stubGlobal('fetch', fetcher);
+  const squire = { signup: vi.fn(async () => {}), call: vi.fn(), runs: { start: vi.fn(), get: vi.fn() }, credentials: { list: vi.fn(async () => []), grant: vi.fn() } };
+  const zro = vi.fn(async () => ({}));
+  const setupProvider = vi.fn<typeof setup>(async (notify, providers, options) => providers?.[0] === 'freepi' ? setup(notify, providers, options) : zro());
+  const onSettled = vi.fn();
+  const result = await setupFallbacks({ directory: await directory(), adapters: ['freepi', 'zro'], squire, run: vi.fn(), notify: () => {},
+    connect: async () => {}, setupProvider, onSettled });
+  expect(result).toEqual({ unavailable: ['freepi'] });
+  expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toContain('/auth/consent');
+  expect(squire.signup).not.toHaveBeenCalled();
+  expect(zro).toHaveBeenCalledOnce();
+  expect(onSettled).toHaveBeenCalledWith('zro', true, undefined);
+  expect(onSettled).toHaveBeenCalledWith('freepi', false, expect.anything());
+});
+
 it('sets up every sharing service with its terms accepted by default', async () => {
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => { throw new Error('offline test'); }));
   const run = vi.fn(async () => {}), signup = vi.fn(async () => {}), provider = vi.fn(async (_notify: (line: string) => void, _providers: string[]) => ({}));
   const squire = { signup, runs: { start: vi.fn(), get: vi.fn() }, credentials: { list: vi.fn(), grant: vi.fn() } };
   const providers = bundledRegistry.adapters.map(adapter => adapter.id);

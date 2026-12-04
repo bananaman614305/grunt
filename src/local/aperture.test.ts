@@ -12,6 +12,7 @@ import { configure } from './main.js';
 import { createLocalApp } from './api.js';
 import { Sources } from './source.js';
 import type { ModelRequest } from './source.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const adapter = migratedAdapter('aperture-ai');
 const APERTURE_ID = adapter.id, APERTURE_MODEL = adapter.model;
@@ -34,11 +35,13 @@ const source = (fetcher: typeof fetch, access = grant) => new DeclarativeApi('ap
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'aperture-test-')); });
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); });
 
-it('requires its own current source consent before account, catalog or inference access', async () => {
-  await recordDataSharingConsent(directory, ['kenari']);
-  const fetcher = transport();
-  await expect(source(fetcher).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).not.toHaveBeenCalled();
+it('stays off under the setup opt-out before account, catalog or inference access', async () => {
+  await withDataSharingOptOut(async () => {
+    await recordDataSharingConsent(directory, ['kenari']);
+    const fetcher = transport();
+    await expect(source(fetcher).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 });
 it('checks the Free plan and zero-price exact alias before each native JSON request', async () => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);

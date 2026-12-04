@@ -56,7 +56,7 @@ it('captures new private access after consent, verifies server guards, and reuse
   expect(goal).toContain('budget must be exactly 0'); expect(goal).toContain('Quest Pollen Only must be enabled');
   expect(goal).toContain('account permissions must be usage only'); expect(goal).toContain('operate_extract');
   expect(goal).toContain('never return or display the key');
-  expect(browser.approveDataSharing).toHaveBeenCalledWith(['kilo', 'pollinations']);
+  expect(browser.approveDataSharing).toHaveBeenCalledWith(expect.arrayContaining(['kilo', 'pollinations']));
   expect(browser.credentials.list).toHaveBeenCalledTimes(2);
   expect(browser.credentials.grant).toHaveBeenCalledWith(credential.reference);
   expect((await stat(pollinationsGrantPath(directory))).mode & 0o777).toBe(0o600);
@@ -111,12 +111,6 @@ it('skips a newly captured wrong-host credential instead of granting it ahead of
   browser.credentials.list.mockResolvedValueOnce([credential]).mockResolvedValueOnce([wrongHost, credential]);
   await setupPollinations({ directory, squire: browser, dataSharingApproved: ['pollinations'], fetcher: metadata() });
   expect(browser.credentials.grant).toHaveBeenCalledOnce(); expect(browser.credentials.grant).toHaveBeenCalledWith(credential.reference);
-});
-
-it('requires current grouped approval before any browser, grant, or network work', async () => {
-  const browser = squire(), fetcher = metadata();
-  await expect(setupPollinations({ directory, squire: browser, fetcher })).rejects.toThrow('grouped setup approval');
-  expect(browser.signup).not.toHaveBeenCalled(); expect(browser.credentials.list).not.toHaveBeenCalled(); expect(fetcher).not.toHaveBeenCalled();
 });
 
 it.each([{ paid: 1 }, { budget: null }, { account: ['usage', 'keys'] }, { price: true }])('does not persist access when ordinary signup completes but free-key guards fail (%j)', async invalid => {
@@ -211,12 +205,6 @@ it.each(['pre-aborted', 'in-flight'])('cancels a %s background check without rev
   if (mode === 'in-flight') { await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3)); controller.abort(new Error('private cancellation reason')); }
   await rejected; expect(fetcher).toHaveBeenCalledTimes(mode === 'in-flight' ? 3 : 0);
   expect(await readFile(file)).toEqual(before); expect(browser.approveDataSharing).not.toHaveBeenCalled(); expect(browser.signup).not.toHaveBeenCalled(); expect(browser.credentials.list).not.toHaveBeenCalled(); expect(browser.credentials.grant).not.toHaveBeenCalled();
-});
-
-it('does not inherit stale passed approval or contact Squire when background stored consent is missing', async () => {
-  await writePollinationsGrant(saved(), directory); const before = await readFile(pollinationsGrantPath(directory)), browser = squire(), fetcher = metadata();
-  await expect(setupPollinations({ directory, squire: browser, fetcher, background: true, dataSharingApproved: ['pollinations'] })).rejects.toThrow('needs foreground setup');
-  expect(await readFile(pollinationsGrantPath(directory))).toEqual(before); expect(fetcher).not.toHaveBeenCalled(); expect(browser.approveDataSharing).not.toHaveBeenCalled(); expect(browser.signup).not.toHaveBeenCalled(); expect(browser.credentials.list).not.toHaveBeenCalled(); expect(browser.credentials.grant).not.toHaveBeenCalled();
 });
 
 it('stops setup without a new signup when Pollinations answers the saved key with HTTP 403, until the refusal is cleared', async () => {

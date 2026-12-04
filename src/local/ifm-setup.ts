@@ -1,6 +1,6 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { Ifm, IFM_HOST, IFM_SERVICE } from './ifm.js';
 import { firstWorkingGrant, listSquireApiKeyCredentials, resolveSquireGrant, writePrivateProviderGrant } from './provider-grant.js';
 import type { SquireSetupClient } from './setup-squire.js';
@@ -22,7 +22,7 @@ export async function setupIfm({ directory, squire, notify, connect, signal, bac
   background: boolean;
 }) {
   const id = IFM_STORE.service;
-  if (!(await readDataSharingConsent(directory, [id])).includes(id)) throw new Error('IFM requires its current data-sharing approval');
+  if (!dataSharingAccepted(id)) throw new Error('IFM requires its current data-sharing approval');
   signal?.throwIfAborted();
   if (await new Ifm({ directory }).available()) {
     notify('IFM: K2 Horizon route reused');

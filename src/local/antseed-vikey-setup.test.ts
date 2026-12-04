@@ -7,6 +7,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { ANTSEED_BUYER_PEER, ANTSEED_BUYER_UNIT, antseedBuyerConfig, antseedBuyerUnit, antseedLock, antseedNativeAsset,
   antseedVikeyPaths, installAntseedVikey, setupAntseedVikey } from './antseed-vikey-setup.js';
 import type { AntseedSetupCommand } from './antseed-vikey-setup.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-antseed-setup-')); await chmod(directory, 0o700); });
@@ -82,9 +83,11 @@ it('provisions privately from the locked graph and starts only its exact owned u
   expect(f.calls.slice(before).every(c => c.binary === 'systemctl')).toBe(true);
   expect(f.fetcher).toHaveBeenCalledTimes(1);
 });
-it('requires provider consent before any installer or service operation', async () => {
-  const f = fixture(); await expect(setupAntseedVikey({ directory, ...f })).rejects.toThrow('setup approval');
-  expect(f.calls).toHaveLength(0); expect(f.fetcher).not.toHaveBeenCalled();
+it('stays off under the setup opt-out before any installer or service operation', async () => {
+  await withDataSharingOptOut(async () => {
+    const f = fixture(); await expect(setupAntseedVikey({ directory, ...f })).rejects.toThrow('setup approval');
+    expect(f.calls).toHaveLength(0); expect(f.fetcher).not.toHaveBeenCalled();
+  });
 });
 it('preserves a conflicting existing service without installation or replacement', async () => {
   const f = fixture(); await recordDataSharingConsent(directory, ['antseed-vikey']);

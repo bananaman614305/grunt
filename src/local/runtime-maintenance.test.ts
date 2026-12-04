@@ -7,6 +7,7 @@ import { Sources } from './source.js';
 import { createSourceMaintenance } from './runtime-maintenance.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import type { SetupSessionState } from './setup-session.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const directories: string[] = [], queues: ReturnType<typeof createSourceMaintenance>[] = [];
 beforeEach(() => { vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] }); vi.setSystemTime('2026-11-20T12:00:00Z'); });
@@ -34,11 +35,14 @@ it('covers every installed vetted source including additional runtime sources an
   expect(f.check).not.toHaveBeenCalled();
 });
 
-it('keeps provider-specific consent gating in shared custom runtime wiring', async () => {
-  const f = await fixture(); await f.queue.start(); await vi.advanceTimersByTimeAsync(0);
-  await settled(() => f.queue.snapshot().numes?.outcome === 'deferred');
-  expect(f.queue.snapshot().numes).toMatchObject({ code: 'consent' }); expect(f.check).not.toHaveBeenCalled();
-  await recordDataSharingConsent(f.directory, ['numes']); await vi.advanceTimersByTimeAsync(5 * 60000);
+it('keeps the setup opt-out in shared custom runtime wiring', async () => {
+  const f = await fixture();
+  await withDataSharingOptOut(async () => {
+    await f.queue.start(); await vi.advanceTimersByTimeAsync(0);
+    await settled(() => f.queue.snapshot().numes?.outcome === 'deferred');
+    expect(f.queue.snapshot().numes).toMatchObject({ code: 'consent' }); expect(f.check).not.toHaveBeenCalled();
+  });
+  await vi.advanceTimersByTimeAsync(5 * 60000);
   await settled(() => f.queue.snapshot().numes?.outcome === 'passed');
   expect(f.check).toHaveBeenCalledExactlyOnceWith('numes', expect.any(AbortSignal));
 });

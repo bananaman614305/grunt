@@ -5,7 +5,7 @@ import { access, lstat, mkdtemp, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { configRoot, gruntEnv } from '../brand.js';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FREE_API_PROVIDERS, FreeApi } from './free-api.js';
 import { createActivityTimeout } from './http-transport.js';
@@ -343,7 +343,7 @@ export class Nous implements Source {
   }
 
   private async approved(): Promise<boolean> {
-    return (await readDataSharingConsent(this.directory, [this.id])).includes(this.id);
+    return dataSharingAccepted(this.id);
   }
 
   private async grant(): Promise<FreeApiGrant> {

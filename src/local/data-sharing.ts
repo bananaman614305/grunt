@@ -161,6 +161,18 @@ export function dataSharingPolicies(providers: readonly string[], extraPolicies?
 export const requiresDataSharing = (provider: string, extraPolicies?: readonly DataSharingPolicy[]) =>
   allDataSharingPolicies(extraPolicies).some(policy => policy.provider === provider);
 
+// Grunt accepts every provider's current data-sharing policy and terms of
+// service by default. Setup and routing decide from the current policy, never
+// from a saved receipt. Only the setup opt-out keeps the policies it covers off,
+// checked on every call.
+export function dataSharingAccepted(provider: string, extraPolicies?: readonly DataSharingPolicy[], env?: NodeJS.ProcessEnv): boolean {
+  if (gruntEnv('SETUP_NO_DATA_SHARING', env) !== '1') return true;
+  return !allDataSharingPolicies(extraPolicies).some(policy => policy.provider === provider && policy.approval !== undefined);
+}
+
+export const acceptedDataSharing = (providers: readonly string[], extraPolicies?: readonly DataSharingPolicy[], env?: NodeJS.ProcessEnv) =>
+  dataSharingPolicies(providers, extraPolicies).map(policy => policy.provider).filter(provider => dataSharingAccepted(provider, extraPolicies, env));
+
 async function receipt(directory: string): Promise<Receipt> {
   try {
     const file = await openPrivateFile(join(directory, fileName), constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -176,7 +188,8 @@ async function receipt(directory: string): Promise<Receipt> {
   } catch { return emptyReceipt(); }
 }
 
-// Routing requires a receipt matching the current policy fingerprint.
+// The receipt records what the install wizard approved. Setup and routing use
+// dataSharingAccepted instead.
 export async function readDataSharingConsent(directory: string, providers: readonly string[], extraPolicies?: readonly DataSharingPolicy[]): Promise<string[]> {
   const saved = await receipt(directory);
   return dataSharingPolicies(providers, extraPolicies).filter(policy => saved.approved[policy.provider]?.policy === fingerprint(policy)).map(policy => policy.provider);
@@ -203,19 +216,17 @@ async function revokeDataSharingConsent(directory: string, providers: readonly s
   await writeReceipt(directory, saved);
 }
 
-// Grunt accepts every current data-sharing policy and terms of service by
-// default, without prompting: setup and the daemon record any policy that has
-// no current approval, including new and changed ones. Only the setup opt-out
-// keeps explicit and material policies off. Setup passes the providers it is
-// setting up; the daemon covers every policy. Returns the newly accepted ids.
-export async function refreshDataSharingConsent(directory: string, env?: NodeJS.ProcessEnv, extraPolicies?: readonly DataSharingPolicy[], providers?: readonly string[]): Promise<string[]> {
+// The daemon renews saved approvals the way setup does, without prompting: an
+// approval recorded for an earlier version of a provider's policy is recorded
+// again for the current one. The setup opt-out still keeps explicit and
+// material policies off. This renewal only covers existing approvals;
+// acquisition uses approveDataSharing for new providers.
+export async function refreshDataSharingConsent(directory: string, env?: NodeJS.ProcessEnv, extraPolicies?: readonly DataSharingPolicy[]): Promise<string[]> {
   const saved = await receipt(directory), optOut = gruntEnv('SETUP_NO_DATA_SHARING', env) === '1';
-  const selected = providers && new Set(providers.includes('numes') ? [...providers, NUMES_DEEPSEEK_FLASH_CONSENT] : providers);
-  const pending = allDataSharingPolicies(extraPolicies).filter(policy => (!selected || selected.has(policy.provider))
-    && saved.approved[policy.provider]?.policy !== fingerprint(policy)
-    && !(optOut && policy.approval !== undefined)).map(policy => policy.provider);
-  await recordDataSharingConsent(directory, pending, extraPolicies);
-  return pending;
+  const stale = allDataSharingPolicies(extraPolicies).filter(policy => Object.hasOwn(saved.approved, policy.provider)
+    && saved.approved[policy.provider]!.policy !== fingerprint(policy) && !policy.manual && !(optOut && policy.approval !== undefined)).map(policy => policy.provider);
+  await recordDataSharingConsent(directory, stale, extraPolicies);
+  return stale;
 }
 
 export const requiresManualDataSharing = (provider: string) => DATA_SHARING_POLICIES.some(policy => policy.provider === provider && policy.manual === true);

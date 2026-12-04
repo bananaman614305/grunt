@@ -3,11 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
-import { approveDataSharing, recordDataSharingConsent } from './data-sharing.js';
+import { recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { legacyGoedelRegistry } from './fixtures/declarative-transport.js';
 import { RegistrySource } from './registry-source.js';
 import { SourceError, Sources, type ModelRequest } from './source.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 
 let directory: string;
@@ -69,7 +70,7 @@ it.each([false, true])('skips Gödel before provider contact on unclassified tra
   } finally { await sources.close(); }
 });
 
-it('stops before sending messages with a paid key, revoked consent, or an unchecked handoff', async () => {
+it('stops before sending messages with a paid key, the setup opt-out, or an unchecked handoff', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => key('paid'));
   const squireGrant = { base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_test-grant', token: 'test' };
   const source = new DeclarativeApi('goedel', { registry: () => legacyGoedelRegistry, directory, fetcher, loadGrant: async () => squireGrant });
@@ -80,9 +81,10 @@ it('stops before sending messages with a paid key, revoked consent, or an unchec
     expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([squireGrant.base_url + '/v1/key']);
     fetcher.mockClear();
     await expect(source.complete({ ...publicRequest, handoffPrompt: 'private diff' }, signal)).rejects.toMatchObject({ code: 'refused' });
-    await approveDataSharing({ directory, providers: ['goedel'], env: { GRUNT_SETUP_NO_DATA_SHARING: '1' } });
-    await expect(source.complete(publicRequest, signal)).rejects.toMatchObject({ code: 'logged_out' });
-    expect(fetcher).not.toHaveBeenCalled();
+    await withDataSharingOptOut(async () => {
+      await expect(source.complete(publicRequest, signal)).rejects.toMatchObject({ message: expect.stringContaining('data sharing is not approved') });
+      expect(fetcher).not.toHaveBeenCalled();
+    });
   } finally { await source.close(); }
 });
 

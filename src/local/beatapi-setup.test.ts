@@ -58,9 +58,6 @@ it('refuses a new receipt if the captured key can reach another model', async ()
   await expect(setupBeatAPI({ directory, ...f })).rejects.toThrow('verification did not complete');
   await expect(readBeatAPIGrant(directory)).rejects.toBeDefined();
 });
-it('blocks before signup without current consent', async () => {
-  const f = fixture(); await rm(join(directory, 'data-sharing-consent.json')); await expect(setupBeatAPI({ directory, ...f, dataSharingApproved: ['beatapi'] })).rejects.toThrow('current grouped'); expect(f.squire.signup).not.toHaveBeenCalled(); expect(f.fetcher).not.toHaveBeenCalled();
-});
 it.each([false, true])('preserves an earlier receipt when fresh signup is refused (background=%s)', async background => {
   const before = await savedReceipt(), f = fixture();
   f.fetcher.mockRejectedValueOnce(new Error('temporarily unavailable')); f.squire.signup.mockRejectedValueOnce(new Error('sk-browser-secret'));

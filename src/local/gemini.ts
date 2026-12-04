@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { FreeApi, FREE_API_PROVIDERS } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
@@ -14,7 +14,7 @@ const id = 'gemini';
 export const GEMINI_STORE = { service: id, label: 'grunt', api_hosts: [new URL(defaultProviderOrigin(id)).hostname], auth_shape: 'bearer' };
 
 async function verifiedGrant(directory: string): Promise<FreeApiGrant> {
-  if (!(await readDataSharingConsent(directory, [id])).includes(id)) throw new Error(`${id} requires data-sharing approval`);
+  if (!dataSharingAccepted(id)) throw new Error(`${id} requires data-sharing approval`);
   const grant = await readVaultGrant(id, directory);
   if (!grant || grant.source !== 'squire') throw new Error(`${id} requires a free account connected through Squire`);
   const file = await openPrivateFile(join(directory, `${id}-free.json`), constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -107,7 +107,7 @@ export async function setupGemini(signupUrl: string, options: {
 }) {
   const { directory, notify, signal } = options;
   signal?.throwIfAborted();
-  if (!(await readDataSharingConsent(directory, [id])).includes(id)) throw new Error(`${id} requires data-sharing approval`);
+  if (!dataSharingAccepted(id)) throw new Error(`${id} requires data-sharing approval`);
   if (await verifiedGrant(directory).catch(() => undefined)) {
     notify(`${id}: saved free account reused`);
     return 'reused' as const;

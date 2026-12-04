@@ -8,6 +8,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { Sources } from './source.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const adapter = migratedAdapter('kenari');
 const KENARI_FREE_MODEL = adapter.model;
@@ -22,12 +23,14 @@ const source = (fetcher: typeof fetch) => new DeclarativeApi('kenari', { adapter
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'kenari-test-')); });
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
 
-it('does not make any request before current provider consent', async () => {
-  const fetcher = vi.fn<typeof fetch>();
-  const kenari = source(fetcher);
-  await expect(kenari.available()).resolves.toBe(false);
-  await expect(kenari.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).not.toHaveBeenCalled();
+it('does not make any request under the setup opt-out', async () => {
+  await withDataSharingOptOut(async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    const kenari = source(fetcher);
+    await expect(kenari.available()).resolves.toBe(false);
+    await expect(kenari.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 });
 
 it('does not treat the public catalogue as evidence that a revoked key is installed', async () => {
