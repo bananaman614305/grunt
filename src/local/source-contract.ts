@@ -25,6 +25,10 @@ export const providerFailureCauses = new Set<ProviderFailureCause>([
 export class SourceError extends Error {
   replay?: 'safe' | 'unsafe';
   failureCause?: ProviderFailureCause;
+  // The provider reported a rate limit without a retry time (also inside an HTTP 200 body).
+  rateLimited?: true;
+  // The provider said its quota or allowance is used up, so a short rate-limit pause does not apply.
+  quotaExhausted?: true;
   constructor(public code: ErrorCode, message: string, public retryAfter?: number, public output?: string, public diagnostics?: SafeDiagnosticMetadata) { super(message); }
 }
 
@@ -79,7 +83,13 @@ export function preventReplay(error: unknown, message: string): SourceError {
 
 // The request's own shape (tools, schema, tool conversation, or context size) was refused before any provider was reached.
 // failureReason 'request_*' marks it so routing never counts it as provider health.
-export const requestRefusal = (message: string, failureReason: 'request_tools' | 'request_tool_schema' | 'request_size' = 'request_tools') =>
+// Marks a provider rate limit that carried no retry time. It stays a transient wait; routing picks the pause.
+export function rateLimit(error: SourceError) {
+  error.rateLimited = true;
+  error.failureCause = 'transient';
+  return error;
+}
+export const requestRefusal = (message: string, failureReason: 'request_tools' | 'request_tool_schema' | 'request_size' | 'request_context' = 'request_tools') =>
   new SourceError('refused', message, undefined, undefined, { failureReason });
 
 // Catalog gates are refreshed per model and grant. Only an observed refusal should become a learned route limit.

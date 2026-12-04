@@ -45,7 +45,7 @@ it('skips a repeat oversized request when the first limit write fails and retrie
   const status = new SourceStatus([primary.id, backup.id]);
   await status.setRoutingHistory(store);
   const dispatch = router([primary, backup], status, Date.now);
-  primary.complete.mockRejectedValue(new SourceError('refused', 'too large', undefined, undefined, { failureReason: 'request_size' }));
+  primary.complete.mockRejectedValue(new SourceError('refused', 'too large', undefined, undefined, { failureReason: 'request_context' }));
   vi.spyOn(store, 'updateInputLimit').mockRejectedValueOnce(new Error('disk busy'));
   for (const sessionId of ['first', 'repeat']) {
     await dispatch.complete({ ...request, sessionId }, AbortSignal.timeout(2000));
@@ -79,6 +79,22 @@ it.each([19, 15])('preserves a sibling refusal at %i when retrying an older pinn
   expect(primary.complete).toHaveBeenCalledOnce();
   expect(backup.complete).toHaveBeenCalledTimes(2);
   expect((await sibling.snapshot()).inputLimits).toContainEqual(expect.objectContaining({ source: primary.id, ceiling }));
+});
+
+it('drops input limits learned by older versions once and keeps limits learned afterwards', async () => {
+  const path = await directory(), file = join(path, 'routing-history.db');
+  const { createClient } = await import('@libsql/client');
+  await writeFile(file, '', { mode: 0o600 });
+  const legacy = createClient({ url: pathToFileURL(file).href });
+  try {
+    await legacy.batch(["CREATE TABLE routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '')",
+      "INSERT INTO routing_input_limit VALUES ('kilo',7,'old')"], 'write');
+  } finally { legacy.close(); }
+  const store = await open(path);
+  expect((await store.snapshot()).inputLimits).toBeUndefined();
+  await store.updateInputLimit('kilo', { refusal: inputRefusal(4000) });
+  await store.close();
+  expect((await (await open(path)).snapshot()).inputLimits).toEqual([{ source: 'kilo', ceiling: 4000, revision: expect.any(String) }]);
 });
 
 it('persists the tightest refusal until a larger input succeeds', async () => {

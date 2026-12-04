@@ -22,7 +22,8 @@ ERRORS = {'not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refuse
 STAGES = {'task', 'queue', 'setup', 'tool', 'verification', 'checkpoint', 'collection', 'capture'}
 DISPOSITIONS = {'fresh', 'reused', 'deduplicated'}
 OPERATIONS = {'checkpoint_write', 'checkpoint_read', 'checkpoint_resume'}
-FAILURES = {'request_body', 'request_tools', 'request_tool_schema', 'request_size', 'response_body',
+FAILURES = {'request_body', 'request_tools', 'request_tool_schema', 'request_size', 'request_context',
+            'response_body',
             'response_json', 'response_choices', 'response_content', 'response_tools', 'completion_model',
             'completion_billing', 'completion_usage', 'completion_attestation', 'completion_protocol',
             'stream_read', 'stream_format', 'stream_incomplete', 'stream_cleanup', 'turn_limit',

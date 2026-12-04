@@ -30,15 +30,15 @@ async function retire(routes: ReturnType<typeof pool>) {
   expect(routes.sources.retired('opencode')).toBe(true);
 }
 
-it.each(['request_tools', 'request_tool_schema', 'request_body', 'request_size'] as const)('never retires or cools down a route for a local %s refusal', async failureReason => {
+it.each(['request_tools', 'request_tool_schema', 'request_body', 'request_size', 'request_context'] as const)('never retires or cools down a route for a local %s refusal', async failureReason => {
   const routes = pool(() => new SourceError('refused', 'Synthetic', undefined, undefined, { failureReason }));
   try {
     for (let i = 0; i < RETIRE_AFTER_FAILURES * 2; i++) {
       await expect(turn(routes)).resolves.toEqual({ text: 'kilo done' });
       expect(routes.sources.retired('opencode')).toBe(false);
     }
-    // Only size refusals prevent a repeat attempt with the same input.
-    expect(routes.a.complete).toHaveBeenCalledTimes(failureReason === 'request_size' ? 1 : RETIRE_AFTER_FAILURES * 2);
+    // Only a context-length refusal teaches a ceiling that prevents a repeat attempt with the same input.
+    expect(routes.a.complete).toHaveBeenCalledTimes(failureReason === 'request_context' ? 1 : RETIRE_AFTER_FAILURES * 2);
     expect(routes.sources.status().sources.find(row => row.id === 'opencode')!.state).not.toBe('error');
   } finally { await routes.sources.close(); }
 });

@@ -239,10 +239,14 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured
   Grunt route. Set `QUALIFY_TOOL_API_KEY` for an endpoint that requires a bearer
   key. The probe sends identical messages and tools under `auto`, `required`,
-  and two named choices to verify that selection changes with `tool_choice`.
-  It also checks schema-valid arguments and correlated tool-result continuation
-  in a coding sequence. Every turn must stream its first content, reasoning or tool
-  delta in under ten seconds. Use the report for the exact model and adapter
+  and two named choices. Grunt's tool pipe owns tool selection, so each turn passes
+  on well-formed text or on tool calls whose names were supplied and whose arguments
+  match the schema; it does not check which tool or wording the model chose.
+  It also checks correlated tool-result continuation in a coding sequence.
+  With `--model`, every turn must stream its first content, reasoning or tool
+  delta in under ten seconds. With `--source`, every turn must finish in under
+  thirty seconds, because the tool pipe holds back output until the whole
+  upstream reply is in. Use the report for the exact model and adapter
   that were tested.
 - **Images.** A request with an image in the newest user message or a tool
   result that the assistant has yet to act on requires an adapter that supports
@@ -277,7 +281,16 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   a tool turn succeeds or a synthetic function probe returns the requested valid call.
   An overlapping outage or quota hold keeps its own deadline. Text turns can
   resume when that deadline passes while tool turns still await tool recovery. Quota failures use the provider's reset time instead;
-  successful recovery preserves that quota deadline. Missing installations
+  successful recovery preserves that quota deadline. A rate limit with no
+  provider retry time (an HTTP 429, or a 429 error inside an HTTP 200 reply) is
+  treated as a short rate limit: one minute, doubling on each repeat after the
+  pause up to one hour, and reset by a success. Adapters pass the missing hint
+  through instead of filling in their own delay. HTTP 402, a provider message
+  that the quota or allowance is used up, and other quota failures without a
+  hint keep the one-hour hold. Only a provider context-length error
+  (`request_context`) teaches a route an input limit. A body byte cap, an HTTP
+  413 (`request_size`) or a reply cut at the output limit does not. Routing history drops limits stored by older versions once,
+  since some were learned from such replies. Missing installations
   and expired logins stay barred until a successful health check.
   On the first upgrade to Kilo's free-model rotation, routing history clears
   the legacy Particle-only Kilo quota hold so other free models can be tried.

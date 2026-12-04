@@ -9,7 +9,7 @@ import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-ty
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
-import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, toolHold, withRoutingWorkload } from './routing-history.js';
+import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, toolHold, withRoutingWorkload, bareRateLimit, RATE_LIMIT_BASE_SECONDS, QUOTA_BACKOFF_SECONDS } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -450,7 +450,7 @@ export class Sources {
       const failure = signal.aborted ? new SourceError('timeout', 'Maintenance request timed out')
         : error instanceof SourceError ? error : new SourceError('upstream', 'Maintenance request failed');
       if (failure.code === 'cancelled') return { outcome: 'deferred', code: 'cancelled' };
-      const retryAfter = failure.code === 'quota' ? (typeof failure.retryAfter === 'number' && Number.isFinite(failure.retryAfter) && failure.retryAfter >= 0 ? failure.retryAfter : 3600) : undefined;
+      const retryAfter = failure.code === 'quota' ? (typeof failure.retryAfter === 'number' && Number.isFinite(failure.retryAfter) && failure.retryAfter >= 0 ? failure.retryAfter : bareRateLimit(failure) ? RATE_LIMIT_BASE_SECONDS : QUOTA_BACKOFF_SECONDS) : undefined;
       this.observation.failed(id, failure.code, retryAfter);
       // A failed recovery trial extends its existing hold. Routine access
       // checks keep their observation and can recover on fresh availability.
