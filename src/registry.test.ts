@@ -22,12 +22,15 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
   expect(isDeclarativeAppAdapter(omi)).toBe(true);
   expect(omi?.declarativeApp?.installer).toEqual({ type: 'npm', package: '@builditomi/cli', bin: 'omi' });
+  const atlarix = bundledRegistry.adapters.find(adapter => adapter.id === 'atlarix');
+  expect(isDeclarativeAppAdapter(atlarix)).toBe(true);
+  expect(atlarix?.declarativeApp?.installer).toEqual({ type: 'npm', package: 'atlarix', bin: 'atlarix' });
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect(bundledRegistry.adapters.some(a => /qwen|freebuff|apinex/.test(a.id))).toBe(false);
   // The owner excludes Cloudflare Qwen; the Cloudflare route pins Gemma 4.
   expect(bundledRegistry.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
   // Weak/tiny and unmeasured non-DeepSeek routes stay configured in the registry strictly as last-resort (`fit: 'poor'`).
-  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot'];
+  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot', 'atlarix'];
   for (const id of lastResortIds) {
     const adapter = bundledRegistry.adapters.find(a => a.id === id);
     expect(adapter, id).toBeDefined();
@@ -170,6 +173,9 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
   expect(publishedV2.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV3.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   expect(publishedV4.adapters.some(adapter => adapter.id === 'copilot' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
+  expect(publishedV2.adapters.some(adapter => adapter.id === 'atlarix' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
+  expect(publishedV3.adapters.some(adapter => adapter.id === 'atlarix' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
+  expect(publishedV4.adapters.some(adapter => adapter.id === 'atlarix' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
   for (const feed of [publishedV1, publishedV2, publishedV3, publishedV4]) {
     expect(feed.adapters.some(adapter => adapter.id === 'opper')).toBe(false);
@@ -266,7 +272,7 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'inferbase', 'kyrune', 'tokenrouter', 'axforge'
+    'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab'
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper', 'zai']) {

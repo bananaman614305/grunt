@@ -41,6 +41,8 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
     documentation: 'https://cli.builditomi.com/' },
   copilot: { refill: 'utc-monthly', detail: 'GitHub Copilot Free ($0/mo, no credit card) includes a monthly allowance for Copilot chat and CLI requests, resetting monthly. Exact CLI request caps depend on the model multiplier.',
     documentation: 'https://docs.github.com/en/copilot/get-started/plans#github-copilot-free' },
+  atlarix: { refill: 'monthly', detail: 'Atlarix Hobby ($0/mo, no credit card) includes a monthly Atlarix Auto allowance on Amazon Bedrock for accounts with no Pro subscription or credit balance. Exact token caps and reset clock are unpublished.',
+    documentation: 'https://atlarix.dev/terms' },
   livekit: { refill: 'monthly', limits: [{ amount: 100, unit: 'requests', period: 'minute', scope: 'free projects' },
     { amount: 600000, unit: 'tokens', period: 'minute', scope: 'free projects' }], detail: 'Build allowances reset on the first day of the month. Inference rate limits use sliding 60-second windows shared across the account’s free projects.',
     documentation: 'https://docs.livekit.io/deploy/admin/quotas-and-limits/' },
