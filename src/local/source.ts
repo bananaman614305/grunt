@@ -29,7 +29,7 @@ import {
   bridgedTools,
   canReplay,
   effectiveReasoningEffort,
-  estimatedMinInputTokens,
+  estimatedInputTokens,
   estimatedRequestBytes,
   extractCachedInputTokens,
   extractReasoningText,
@@ -243,9 +243,10 @@ export class Sources {
   dispatchEligible(id: string, request?: ModelRequest) {
     const router = this.registeredRouter;
     const source = this.sources.find(source => source.id === id);
+    const maxInputTokens = request && request.model !== id ? source?.maxInputTokens : undefined;
     return source !== undefined && !(request && needsFunctionTools(request) && this.observation.hasToolAnomaly(id)) && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
-      && (!request || request.model === id || source.maxInputTokens === undefined || estimatedMinInputTokens(request) <= source.maxInputTokens)
+      && (!request || maxInputTokens === undefined || estimatedInputTokens(request) <= maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
       && !router.retired(id) && (router.cooldown(id)?.until ?? 0) <= (this.routing?.now ?? Date.now)();
   }
@@ -651,8 +652,9 @@ export class Sources {
         skipped.set(source.id, { detail: 'request context needs approval' });
         continue;
       }
+      const maxInputTokens = automatic ? source.maxInputTokens : undefined;
       if (source.maxRequestBytes !== undefined && estimatedRequestBytes(payload) > source.maxRequestBytes
-        || automatic && source.maxInputTokens !== undefined && estimatedMinInputTokens(payload) > source.maxInputTokens) {
+        || maxInputTokens !== undefined && estimatedInputTokens(payload) > maxInputTokens) {
         this.observeRoute(source.id, 'request_too_large', true);
         if (!automatic) throw new RequestError(`${source.id} request exceeds its context or size limit`);
         skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });

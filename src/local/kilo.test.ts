@@ -319,7 +319,7 @@ it.each([null, 'partial answer'])('keeps usable truncated text and falls back on
       expect(response).toEqual({ text: 'usable answer' });
       expect(backup.complete).toHaveBeenCalledExactlyOnceWith(payload, expect.any(AbortSignal));
       await expect(pool.complete({ ...payload, model: f.source.id }, AbortSignal.timeout(5000)))
-        .resolves.toMatchObject({ text: '', finishReason: 'length' });
+        .rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'length', httpStatus: 200 } });
     }
     expect(JSON.parse(String(f.posts()[0]![1]?.body))).toMatchObject({ max_tokens: 4096, tools: [tool] });
   } finally { await pool.close(); }

@@ -712,9 +712,12 @@ export class SourceStatus {
       let firstOutput: number | undefined;
       const progress = () => { firstOutput ??= this.now(); routingProgress?.(); output?.(); };
       const reply = await source.complete(request, signal, progress);
-      const result = guardToolCalls(reply, request);
-      if (result.finishReason !== 'length' && !result.calls?.length && !result.text.trim()) {
-        throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, { failureReason: 'response_empty', httpStatus: 200 });
+      // An empty truncation also takes precedence over required tool choice.
+      const result = reply.finishReason === 'length' && !reply.calls?.length && !reply.text.trim() ? reply : guardToolCalls(reply, request);
+      if (!result.calls?.length && !result.text.trim()) {
+        throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, {
+          failureReason: result.finishReason === 'length' ? 'length' : 'response_empty', httpStatus: 200
+        });
       }
       if (!acceptRoutingCompletion()) signal.throwIfAborted();
       const attemptModel = currentDiagnosticContext()?.attemptModel;
@@ -755,7 +758,7 @@ export class SourceStatus {
           : error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools'
             ? 'tool_fault'
             : 'other';
-        if (needsFunctionTools(request) && code !== 'quota') {
+        if (needsFunctionTools(request) && code !== 'quota' && !(error instanceof SourceError && error.diagnostics?.failureReason === 'length')) {
           const badReply = error instanceof SourceError && badToolReply(error);
           await this.toolOutcome(source.id, badReply);
         }

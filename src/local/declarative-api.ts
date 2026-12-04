@@ -50,18 +50,12 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedMinInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
+import { SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
 export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
-// Verified free-tier input-token ceilings not published in /v1/models.
-// OrcaRouter documents an unpublished free-tier per-request prompt token cap
-// (https://docs.orcarouter.ai/routing/free-models -> HTTP 400 metadata.reason="err_free_prompt_cap");
-// live daemon traces passed up to 28,064 input tokens and failed from 28,401 upward.
-export const KNOWN_MAX_INPUT_TOKENS: Readonly<Record<string, number>> = {
-  orcarouter: 28000
-};
+const MODEL_CATALOG_TTL_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
 const COMPLETION_MAX_BYTES = 4 * 1024 * 1024;
@@ -464,8 +458,13 @@ interface VerifiedAccess {
   model: string;
   grant: FreeApiGrant;
   limits?: ModelTokenLimits;
+  catalogInputCeiling?: number;
   allowance?: DailyAllowance;
   offerDeadline?: number;
+}
+
+function inputCeiling(contextWindow?: number) {
+  if (contextWindow !== undefined) return contextWindow - Math.min(4096, Math.floor(contextWindow / 4));
 }
 
 interface AccountAllowance {
@@ -504,6 +503,7 @@ export class DeclarativeApi implements Source {
   private observed?: ObservedQuota;
   private cached: { key: string; at: number; access: VerifiedAccess } | undefined;
   private catalog: { key: string; until: number; metadata: { body: Record<string, unknown>; headers: Headers } } | undefined;
+  private catalogCeiling: { adapter: DeclarativeAdapter; tokens: number; until: number } | undefined;
   private accountAllowance: { key: string; value: AccountAllowance } | undefined;
   private allowanceKey: string | undefined;
   private compatibleClient: { key: string; client: FreeApi; active: number } | undefined;
@@ -525,7 +525,19 @@ export class DeclarativeApi implements Source {
   get idleMs() { return this.entry()?.declarative.streamTiming?.idleMs; }
   get slowUpstream() { return this.entry()?.declarative.streamTiming?.slowUpstream; }
   get maxRequestBytes() { return this.entry()?.declarative.maxRequestBytes; }
-  get maxInputTokens() { return KNOWN_MAX_INPUT_TOKENS[this.id]; }
+  get maxInputTokens() {
+    const ceiling = this.catalogCeiling;
+    if (!ceiling || ceiling.until <= this.now) return;
+    const current = this.entry();
+    if (current && sameDeclarativeEntry(ceiling.adapter, current)) return ceiling.tokens;
+  }
+
+  private observeCatalogCeiling(adapter: DeclarativeAdapter, tokens: number | undefined, metadata?: Record<string, unknown>) {
+    // Expire this ceiling with the metadata so a route skipped for size can be checked again.
+    const catalog = this.catalog;
+    const until = catalog && catalog.metadata.body === metadata ? catalog.until : this.now + MODEL_CATALOG_TTL_MS;
+    this.catalogCeiling = tokens === undefined ? undefined : { adapter, tokens, until };
+  }
 
   quotaWindow(): QuotaWindow | undefined {
     const window = this.accountAllowance?.value.window;
@@ -651,7 +663,7 @@ export class DeclarativeApi implements Source {
     if (this.catalog?.key === key && this.catalog.until > this.now) return Promise.resolve(this.catalog.metadata);
     return this.metadata.run(`catalog:${key}`, async signal => {
       const metadata = await read(signal);
-      if (Array.isArray(metadata.body.data)) this.catalog = { key, until: this.now + 60000, metadata };
+      if (Array.isArray(metadata.body.data)) this.catalog = { key, until: this.now + MODEL_CATALOG_TTL_MS, metadata };
       return metadata;
     }, caller);
   }
@@ -660,9 +672,10 @@ export class DeclarativeApi implements Source {
     const config = adapter.declarative.compatibleApi!;
     const path = config.catalogAvailabilityPath;
     if (!path) return { model: adapter.model };
-    const { body: { data } } = await this.readModelCatalog(adapter, grant, async shared => ({
+    const { body } = await this.readModelCatalog(adapter, grant, async shared => ({
       body: await this.readCompatibleMetadata(grant, path, 'models', shared), headers: new Headers()
     }), signal, rejected !== undefined);
+    const { data } = body;
     if (!Array.isArray(data)) return;
     const liveRows = data.map(object).filter(row => row.id === adapter.model || (
       config.modelAttestation === 'deepseek-v4.1' && isDeepSeekV41Model(row.id) && isCatalogOfferZeroPrice(row, undefined, this.now)
@@ -670,6 +683,8 @@ export class DeclarativeApi implements Source {
     const selected = preferredLiveModel(this.id, [adapter.model], liveRows.map(row => String(row.id)));
     if (!selected) return;
     const limits = extractCatalogTokenLimits(liveRows.find(row => String(row.id) === selected));
+    this.assertActiveEntry(adapter);
+    this.observeCatalogCeiling(adapter, inputCeiling(limits?.contextWindow), body);
     return { model: selected, ...(limits ? { limits } : {}) };
   }
 
@@ -708,7 +723,8 @@ export class DeclarativeApi implements Source {
     if (!selected) throw new SourceError('refused', `${this.id} currently offers no verified free model`);
     const { model, limits } = selected;
     this.assertActiveEntry(adapter);
-    if (request.model === 'grunt' && limits?.contextWindow !== undefined && estimatedMinInputTokens(request) > limits.contextWindow) {
+    const ceiling = inputCeiling(limits?.contextWindow);
+    if (request.model === 'grunt' && ceiling !== undefined && estimatedInputTokens(request) > ceiling) {
       throw requestRefusal(`${this.id} request exceeds its model context limit`, 'request_size');
     }
     const attested = config.modelAttestation === 'deepseek-v4.1';
@@ -832,6 +848,7 @@ export class DeclarativeApi implements Source {
     let model = adapter.model;
     let accountLimits: ModelTokenLimits | undefined;
     let catalogLimits: ModelTokenLimits | undefined;
+    let catalogBody: Record<string, unknown> | undefined;
     const read = async (path: string, endpoint: 'account' | 'models', maxBytes?: number, requestSignal = caller) => {
       if (!safeApiPath(path)) throw new SourceError('refused', 'Invalid declarative metadata path');
       const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(5000), ...(requestSignal ? [requestSignal] : [])]);
@@ -864,6 +881,7 @@ export class DeclarativeApi implements Source {
         ? await read(path, 'models', MODELS_MAX_BYTES)
         : await this.readModelCatalog(adapter, grant, signal => read(path, 'models', MODELS_MAX_BYTES, signal), caller, rejected !== undefined);
       if (!Array.isArray(catalog.data)) return undefined;
+      catalogBody = catalog;
       const rows = catalog.data.map(object);
       const counts = new Map<unknown, number>();
       for (const { id } of rows) counts.set(id, (counts.get(id) ?? 0) + 1);
@@ -897,6 +915,8 @@ export class DeclarativeApi implements Source {
     if (!latest || declarativeRetired(latest, this.now) || this.now >= (offerDeadline ?? Infinity) || !sameDeclarativeEntry(adapter, latest)) return undefined;
     if (quota && !allowance) return undefined;
     if (allowance?.remaining === 0) throw this.exhausted(allowance);
+    const catalogInputCeiling = inputCeiling(catalogLimits?.contextWindow);
+    this.observeCatalogCeiling(adapter, catalogInputCeiling, catalogBody);
     const contextWindow = catalogLimits?.contextWindow ?? accountLimits?.contextWindow;
     const maxOutputTokens = catalogLimits?.maxOutputTokens ?? accountLimits?.maxOutputTokens;
     const limits: ModelTokenLimits | undefined = contextWindow !== undefined || maxOutputTokens !== undefined
@@ -905,7 +925,8 @@ export class DeclarativeApi implements Source {
           ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
         }
       : undefined;
-    return { adapter, model, grant, ...(limits ? { limits } : {}), ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
+    return { adapter, model, grant, ...(limits ? { limits } : {}), ...(catalogInputCeiling === undefined ? {} : { catalogInputCeiling }),
+      ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
   }
 
   private async checkPublicOffer(adapter: DeclarativeAdapter, caller?: AbortSignal) {
@@ -1020,12 +1041,11 @@ export class DeclarativeApi implements Source {
       throw new SourceError(unverified, `${this.id} declarative free offer could not be verified`);
     }
 
-    const { adapter: current, model: selected, grant, limits, allowance, offerDeadline } = verified;
+    const { adapter: current, model: selected, grant, limits, catalogInputCeiling, allowance, offerDeadline } = verified;
     const config = current.declarative;
     const model = migratedAdapters.has(this.id) ? undefined : selected;
     const messages = coalesceParallelToolCalls(config.reasoning?.history ? request.messages : stripReasoningHistory(request.messages));
-    if (request.model === 'grunt' && limits?.contextWindow !== undefined
-      && estimatedMinInputTokens({ messages, tools: request.tools }) > limits.contextWindow) {
+    if (request.model === 'grunt' && catalogInputCeiling !== undefined && estimatedInputTokens({ messages, tools: request.tools }) > catalogInputCeiling) {
       throw requestRefusal(`${this.id} request exceeds its model context limit`, 'request_size');
     }
     const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, limits);
