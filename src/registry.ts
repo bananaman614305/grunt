@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { benchmarkRejects, dispatchLane, findModelRecord, gradeModel, modelRecordWarnings, readModelRecords, servedContext, type ModelRecord, type ModelVerdict } from './model-gate.js';
+import { benchmarkRejects, dispatchLane, findModelRecord, gradeModel, modelRecordWarnings, readModelRecords, servedContextReading, type ModelRecord, type ModelVerdict } from './model-gate.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
 export const DECLARATIVE_APP_INSTALL = 'declarative:app';
@@ -362,7 +362,10 @@ function adapterModels(adapter: Adapter | undefined): string[] {
 export function modelGrades(source: string | Adapter, registry: Registry = bundledRegistry): { model: string; verdict: ModelVerdict }[] {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
   const records = registry.modelFamilies ?? bundledModels;
-  return adapterModels(adapter).map(model => ({ model, verdict: gradeModel(model, records, adapter ? servedContext(adapter.id, model) : undefined) }));
+  return adapterModels(adapter).map(model => {
+    const reading = adapter ? servedContextReading(adapter.id, model) : undefined;
+    return { model, verdict: gradeModel(model, records, reading?.stale ? undefined : reading?.tokens, reading?.stale) };
+  });
 }
 // The adapter's routable models: benchmark-admitted ones first, then trial ones.
 // Rejected models never route. Inside an automatic dispatch only the models in

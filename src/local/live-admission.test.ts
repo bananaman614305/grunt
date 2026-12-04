@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { admittedModels, bundledRegistry, type Adapter, type Registry } from '../registry.js';
-import { noteServedContext } from '../model-gate.js';
+import { noteServedContext, SERVED_CONTEXT_TTL_MS } from '../model-gate.js';
 import { ADMISSION_REASON_MAX, DEMOTE_GAP, LIVE_MIN_SAMPLES, LIVE_WINDOW_MS, ModelEvidence, PROMOTE_GAP, routeLanes, TRIAL_SHARE } from './live-admission.js';
 import { observeAttemptDispatch, observeServedModel } from './diagnostic-types.js';
 import { Sources, SourceError, type ModelRequest, type Source } from './source.js';
@@ -234,6 +234,49 @@ describe('routing with the model gate', () => {
     await expect(router.complete({ ...request, sessionId: 'next' }, AbortSignal.timeout(2000))).rejects.toThrow();
     expect(vi.mocked(shrinking.complete)).toHaveBeenCalledTimes(1);
     expect(router.lanes().get('zro')).toMatchObject({ full: false, trial: false, listed: 1, models: [] });
+  });
+
+  it('rereads a below-floor catalog once its reading is stale and admits the route only if the new limit qualifies', async () => {
+    let limit = 64000;
+    const start = Date.now();
+    let clock = start;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    const model = 'deepseek/deepseek-v4.1-flash-free';
+    const catalogRoute: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => {
+      // Every dispatch reads the provider's model list first.
+      noteServedContext('zro', model, limit);
+      if (limit < 128000) throw new SourceError('refused', 'no model in lane', undefined, undefined, { failureReason: 'request_model' });
+      observeAttemptDispatch({ model });
+      return { text: 'zro', servedModel: model };
+    }) };
+    const router = new StickyRouter([catalogRoute], { registry: () => only('zro'), random: () => 0.5, now: () => clock });
+    await expect(router.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
+    // Still below the floor after the reading goes stale: the reread refuses again without inference.
+    clock = start + SERVED_CONTEXT_TTL_MS + 61_000;
+    await expect(router.complete({ ...request, sessionId: 'again' }, AbortSignal.timeout(2000))).rejects.toThrow();
+    expect(vi.mocked(catalogRoute.complete)).toHaveBeenCalledTimes(2);
+    expect(router.modelEvidence.stats('zro', model).samples).toBe(0);
+    // The provider raises its limit; once the reading is stale the route is read again and serves.
+    limit = 200000;
+    clock += SERVED_CONTEXT_TTL_MS + 61_000;
+    await expect(router.complete({ ...request, sessionId: 'raised' }, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'zro', servedModel: model });
+    expect(router.lanes().get('zro')).toMatchObject({ full: true, models: [{ lane: 'full', basis: 'benchmark' }] });
+  });
+
+  it('credits the model that answered after a rotation, not an earlier verified one', async () => {
+    const zro = bundledRegistry.adapters.find(entry => entry.id === 'zro')!;
+    const pool: Registry = { ...bundledRegistry, adapters: [{ ...zro, model: 'z-ai/glm-5.4', models: ['z-ai/glm-5.4', 'deepseek-v4.1-flash-free'] }] };
+    const rotating: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => {
+      observeAttemptDispatch({ model: 'z-ai/glm-5.4' });
+      observeServedModel('z-ai/glm-5.4');
+      // GLM's reply was unusable; the pool rotated and DeepSeek answered.
+      observeAttemptDispatch({ model: 'deepseek-v4.1-flash-free' });
+      return { text: 'ok', servedModel: 'deepseek-v4.1-flash-free' };
+    }) };
+    const router = new StickyRouter([rotating], { registry: () => pool, random: () => 0.5 });
+    await expect(router.complete(request, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'ok' });
+    expect(router.modelEvidence.stats('zro', 'deepseek-v4.1-flash-free')).toMatchObject({ samples: 1, success: 1 });
+    expect(router.modelEvidence.stats('zro', 'z-ai/glm-5.4').samples).toBe(0);
   });
 
   it('counts a success the adapter verified under its wire model name', async () => {

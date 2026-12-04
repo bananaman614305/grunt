@@ -294,7 +294,8 @@ export class StickyRouter {
     const context: LaneContext = {
       lane, laneOf: (route, model) => lanes.get(route)?.models.find(entry => entry.model === model)?.lane,
       // A pool that rotates records each model it asks; the outcome belongs to the last one.
-      dispatched: model => { requested = model; },
+      // A new provider request starts a new identity: an earlier verification belongs to an earlier model.
+      dispatched: model => { requested = model; verified = undefined; },
       served: model => { verified = model; }
     };
     // An adapter can verify the wire name of the model that answered (Perch reports

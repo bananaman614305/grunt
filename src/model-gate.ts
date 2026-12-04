@@ -137,20 +137,32 @@ export function benchmarkRejects(model: string, records: readonly ModelRecord[])
 // Context sizes providers publish in their own model lists, by route and model.
 // A provider value wins over the record because a free tier can serve less (or
 // more) than the model card says.
-const servedContexts = new Map<string, number>();
+// A below-floor reading goes stale after SERVED_CONTEXT_TTL_MS: the model is then
+// graded as if its context were unknown, so the route gets a dispatch or check that
+// reads the provider's list again, and is admitted only if the new limit qualifies.
+export const SERVED_CONTEXT_TTL_MS = 60_000;
+const servedContexts = new Map<string, { tokens: number; at: number }>();
 const servedKey = (route: string, model: string) => `${route}\n${model}`;
 export function noteServedContext(route: string, model: string, tokens: number | undefined) {
-  if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) servedContexts.set(servedKey(route, model), tokens);
+  if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) servedContexts.set(servedKey(route, model), { tokens, at: Date.now() });
+}
+// The provider's published limit; `stale` marks a below-floor reading old enough to recheck.
+export function servedContextReading(route: string, model: string): { tokens: number; stale: boolean } | undefined {
+  const reading = servedContexts.get(servedKey(route, model));
+  return reading && { tokens: reading.tokens, stale: reading.tokens < MIN_SERVED_CONTEXT && Date.now() - reading.at >= SERVED_CONTEXT_TTL_MS };
 }
 export function servedContext(route: string, model: string): number | undefined {
-  return servedContexts.get(servedKey(route, model));
+  const reading = servedContextReading(route, model);
+  return reading && !reading.stale ? reading.tokens : undefined;
 }
 export function forgetServedContexts() { servedContexts.clear(); }
 
 // `context` is the provider's published limit when known, else the record's.
-export function gradeModel(model: string, records: readonly ModelRecord[], served?: number): ModelVerdict {
+// `contextUnknown` grades as if no size were known (a stale provider reading
+// overrides the record until the provider's list is read again).
+export function gradeModel(model: string, records: readonly ModelRecord[], served?: number, contextUnknown = false): ModelVerdict {
   const record = findModelRecord(model, records);
-  const context = served ?? record?.context?.tokens;
+  const context = contextUnknown ? undefined : served ?? record?.context?.tokens;
   const withRecord = (verdict: Omit<ModelVerdict, 'record'>): ModelVerdict => record ? { ...verdict, record } : verdict;
   const below = benchmarkRejects(model, records);
   if (below) return withRecord({ grade: 'rejected', reason: below });

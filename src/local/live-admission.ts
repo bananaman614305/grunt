@@ -1,5 +1,5 @@
 import { modelGrades, type Registry } from '../registry.js';
-import { MIN_SERVED_CONTEXT, servedContext, type DispatchLane, type ModelVerdict } from '../model-gate.js';
+import { MIN_SERVED_CONTEXT, servedContextReading, type DispatchLane, type ModelVerdict } from '../model-gate.js';
 
 // Live half of the model gate (docs/router.md, "Model gate"). Real automatic
 // requests move each (route, model) pair between the full lane and the trial lane.
@@ -57,12 +57,17 @@ const percent = (value: number) => `${Math.round(value * 100)}%`;
 
 interface Pair { route: string; model: string; verdict: ModelVerdict; stats: LiveStats; context: number | undefined }
 
+// A stale below-floor reading leaves the context unknown until the provider is read again.
+const contextOf = (route: string, model: string, verdict: ModelVerdict) => {
+  const reading = servedContextReading(route, model);
+  return reading ? reading.stale ? undefined : reading.tokens : verdict.record?.context?.tokens;
+};
 export function routeLanes(ids: readonly string[], registry: Registry, evidence: ModelEvidence): Map<string, RouteLanes> {
   const graded = new Map(ids.map(route => [route, modelGrades(route, registry)]));
   const pairs: Pair[] = ids.flatMap(route => graded.get(route)!
     .filter(({ verdict }) => verdict.grade !== 'rejected')
     .map(({ model, verdict }) => ({ route, model, verdict, stats: evidence.stats(route, model),
-      context: servedContext(route, model) ?? verdict.record?.context?.tokens })));
+      context: contextOf(route, model, verdict) })));
   const measured = (pair: Pair) => pair.stats.samples >= LIVE_MIN_SAMPLES;
   const benchmarked = pairs.filter(pair => pair.verdict.grade === 'admitted');
   const baseline = (self: Pair, excluded: ReadonlySet<Pair>) => {
