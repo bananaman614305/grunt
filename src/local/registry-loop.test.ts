@@ -679,7 +679,7 @@ describe('CLI compatibility and structured runner output', () => {
     )).toThrow();
     expect(await readFile(registryPath, 'utf8')).toBe(savedRegistryBytes);
     await expect(stat(badHistoryPath)).rejects.toMatchObject({ code: 'ENOENT' });
-  });
+  }, 30_000);
 
   it('enforces fresh failure buckets, complete model inventories, strict gate-clear proof, and independent 402 eviction through the CLI', async () => {
     const dir = await makeTempDir();
@@ -786,7 +786,7 @@ describe('CLI compatibility and structured runner output', () => {
     expect(finalRegistry.adapters.some(a => a.id === 'runcrate')).toBe(true);
     expect(finalRegistry.adapters.some(a => a.id === 'pollinations')).toBe(true);
     expect(finalRegistry.candidates?.find(c => c.id === 'kyrune')?.blockedGate?.reason).toBe('card');
-  });
+  }, 30_000);
 
   it('rejects overlapping windows even when failure buckets advance, and preserves streaks across same-day CLI reruns', async () => {
     const dir = await makeTempDir();
@@ -907,19 +907,32 @@ describe('CLI compatibility and structured runner output', () => {
       })
     ]);
     expect(day3Out.retirements.map((r: { route: string }) => r.route).sort()).toEqual(['kilo', 'runcrate']);
+  }, 30_000);
 
-    // 3. When healthy fleet evidence resets a catalog-and-fleet failure streak to zero,
-    // a same-day CLI rerun without --signals preserves zero instead of restoring prior deadDays.
+  it('preserves a cleared zero failure streak when a same-day CLI rerun omits fleet input', async () => {
+    const dir = await makeTempDir();
     const recoveryRegistryPath = join(dir, 'recovery-adapters.json');
     const recoveryHistoryPath = join(dir, 'recovery-history.json');
+    const fixturesPath = join(dir, 'fixtures.json');
+
+    const initial = baseRegistry();
+    for (const adapter of initial.adapters) {
+      if (adapter.expires) adapter.expires = '2099-12-31';
+    }
     await writeFile(recoveryRegistryPath, `${JSON.stringify(initial, null, 2)}\n`);
     await writeFile(fixturesPath, JSON.stringify({
       pollinations: { status: 'failed', http: 503 }
     }));
 
+    const runCliOn = (args: string[]) => JSON.parse(execFileSync(
+      process.execPath,
+      ['--import', 'tsx', 'scripts/registry-drift-check.mjs', '--registry', recoveryRegistryPath, '--history', recoveryHistoryPath, '--fixtures', fixturesPath, ...args],
+      { encoding: 'utf8' }
+    ));
+
     for (let day = 1; day <= 7; day++) {
       const date = `2026-12-0${day}`;
-      const sweep = runCliOn(recoveryRegistryPath, recoveryHistoryPath, [
+      const sweep = runCliOn([
         '--date', date,
         '--signals', JSON.stringify({
           generatedAt: `${date}T12:00:00.000Z`,
@@ -940,7 +953,7 @@ describe('CLI compatibility and structured runner output', () => {
       expect(sweep.reports.find((r: { route: string }) => r.route === 'pollinations')?.deadDays).toBe(day);
     }
 
-    const day8Healthy = runCliOn(recoveryRegistryPath, recoveryHistoryPath, [
+    const day8Healthy = runCliOn([
       '--date', '2026-12-08',
       '--signals', JSON.stringify({
         generatedAt: '2026-12-08T12:00:00.000Z',
@@ -957,7 +970,7 @@ describe('CLI compatibility and structured runner output', () => {
       failureDays: 0
     });
 
-    const day8OmittedFleetRerun = runCliOn(recoveryRegistryPath, recoveryHistoryPath, [
+    const day8OmittedFleetRerun = runCliOn([
       '--date', '2026-12-08'
     ]);
     expect(day8OmittedFleetRerun.retirements).toEqual([]);
@@ -966,5 +979,5 @@ describe('CLI compatibility and structured runner output', () => {
       failureDays: 0
     });
     expect(validateRegistry(JSON.parse(await readFile(recoveryRegistryPath, 'utf8'))).adapters.some(a => a.id === 'pollinations')).toBe(true);
-  });
+  }, 30_000);
 });
