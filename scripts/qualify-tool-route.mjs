@@ -5,7 +5,12 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Ajv } from 'ajv';
 
-const firstTokenLimitMs = 10_000;
+// Direct API routes stream, so they are timed to the first token. Grunt's tool pipe sends nothing
+// until the whole upstream reply is in, so grunt routes are timed on the whole reply.
+const latencyLimits = {
+  api: { metric: 'first-token', limitMs: 10_000, failure: 'First token took 10 seconds or more' },
+  grunt: { metric: 'whole-reply', limitMs: 30_000, failure: 'Whole reply took 30 seconds or more' }
+};
 const turnTimeoutMs = 45_000;
 const string = { type: 'string', minLength: 1 };
 const integer = { type: 'integer', minimum: 1 };
@@ -148,12 +153,14 @@ function assertAnswer(message, tools, history, sample) {
 }
 
 export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher = fetch }) {
-  const report = { target: source ?? model, mode: source ? 'grunt' : 'api', firstTokenLimitMs, qualified: false, turns: [] };
+  const mode = source ? 'grunt' : 'api';
+  const latency = latencyLimits[mode];
+  const report = { target: source ?? model, mode, latencyMetric: latency.metric, latencyLimitMs: latency.limitMs, qualified: false, turns: [] };
   const probes = scenarios();
   for (const scenario of probes) {
     const messages = [{ role: 'user', content: scenario.prompt }];
     for (const [index, step] of scenario.steps.entries()) {
-      const sample = { scenario: scenario.name, turn: index + 1, toolChoice: typeof step.choice === 'string' ? step.choice : step.choice.function.name, ttftMs: null, passed: false };
+      const sample = { scenario: scenario.name, turn: index + 1, toolChoice: typeof step.choice === 'string' ? step.choice : step.choice.function.name, ttftMs: null, elapsedMs: null, passed: false };
       report.turns.push(sample);
       const cutoff = AbortSignal.timeout(turnTimeoutMs);
       const startedAt = performance.now();
@@ -166,6 +173,7 @@ export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher
           body: JSON.stringify({ model: source ?? model, messages, tools: scenario.tools, tool_choice: step.choice, stream: true, max_tokens: 1536 })
         });
         const message = await readTurn(response, startedAt, source, sample);
+        sample.elapsedMs = performance.now() - startedAt;
         const ids = assertAnswer(message, scenario.tools, messages, sample);
         if (step.expectText !== undefined) {
           check(messages.some(turn => turn.role === 'tool' && turn.content.includes(step.expectText)),
@@ -173,8 +181,8 @@ export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher
           check(!ids.length && message.content.includes(step.expectText), 'Final answer did not report the result from the tool');
         }
         if (step.result !== undefined) messages.push(message, ...ids.map(id => ({ role: 'tool', tool_call_id: id, content: step.result })));
-        sample.passed = sample.ttftMs < firstTokenLimitMs;
-        if (!sample.passed) sample.failure = 'First token took 10 seconds or more';
+        sample.passed = (mode === 'grunt' ? sample.elapsedMs : sample.ttftMs) < latency.limitMs;
+        if (!sample.passed) sample.failure = latency.failure;
       } catch (error) {
         sample.failure = cutoff.aborted ? 'Turn timed out' : error.message;
         break;
