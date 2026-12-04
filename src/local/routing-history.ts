@@ -35,6 +35,18 @@ export interface RoutingPerformance {
 export type RoutingFailureKind = 'deadline' | 'tool_fault' | 'other';
 interface Hold { streak: number; at: number; until: number; trials?: number }
 export interface RoutingBackoff extends Hold { code: ErrorCode; signature: string; quotaUntil?: number; tool?: Hold }
+export interface InputLimitChange { clearBelow?: number; ceiling?: number }
+
+async function writeInputLimit(tx: Transaction, source: string, change: InputLimitChange) {
+  if (change.clearBelow !== undefined) {
+    await tx.execute({ sql: 'DELETE FROM routing_input_limit WHERE source=? AND ceiling<?', args: [source, change.clearBelow] });
+  }
+  if (change.ceiling !== undefined) {
+    await tx.execute({ sql: `INSERT INTO routing_input_limit VALUES (?,?) ON CONFLICT(source) DO UPDATE SET
+      ceiling=min(ceiling,excluded.ceiling)`, args: [source, change.ceiling] });
+  }
+}
+
 export interface RoutingHistorySnapshot { inputLimits?: { source: string; ceiling: number }[]; gates?: { source: string; strikes: number }[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
 const workloads = new AsyncLocalStorage<RoutingWorkload>();
 export const activeRoutingWorkload = () => workloads.getStore();
@@ -373,12 +385,9 @@ export class RoutingHistory {
       finally { tx.close(); }
     }
   }
-  recordSizeRefusal(source: string, tokens: number) {
-    if (!identifier.test(source) || !Number.isSafeInteger(tokens) || tokens < 0) return Promise.reject(unsafe());
-    return this.run(() => this.transaction(async tx => {
-      await tx.execute({ sql: `INSERT INTO routing_input_limit VALUES (?,?) ON CONFLICT(source) DO UPDATE SET
-        ceiling=min(ceiling,excluded.ceiling)`, args: [source, tokens - 1] });
-    }));
+  updateInputLimit(source: string, change: InputLimitChange) {
+    if (!identifier.test(source) || Object.values(change).some(n => !Number.isSafeInteger(n) || n < -1)) return Promise.reject(unsafe());
+    return this.run(() => this.transaction(tx => writeInputLimit(tx, source, change)));
   }
   toolOutcome(source: string, bad: boolean): Promise<number> {
     return this.run(() => this.transaction(async tx => {
@@ -419,7 +428,7 @@ export class RoutingHistory {
       return result;
     });
   }
-  record(source: string, profile: RoutingWorkload, success: boolean, durationMs: number, now: number, failureKind?: RoutingFailureKind, speed?: Speed, acceptedInputTokens?: number): Promise<RoutingHistorySnapshot['performance']> {
+  record(source: string, profile: RoutingWorkload, success: boolean, durationMs: number, now: number, failureKind?: RoutingFailureKind, speed?: Speed, limitChange?: InputLimitChange): Promise<RoutingHistorySnapshot['performance']> {
     if (!identifier.test(source) || !(routingWorkloads as readonly string[]).includes(profile) || !validTime(now)) return Promise.reject(unsafe());
     return this.run(() => this.transaction(async tx => {
       const result: RoutingHistorySnapshot['performance'] = [];
@@ -430,9 +439,7 @@ export class RoutingHistory {
         await tx.execute({ sql: 'INSERT INTO routing_performance(source,profile,value,at) VALUES (?,?,?,?) ON CONFLICT(source,profile) DO UPDATE SET value=excluded.value,at=excluded.at', args: [source, key, JSON.stringify(value), value.at] });
         result.push({ source, profile: key, value });
       }
-      if (acceptedInputTokens !== undefined) {
-        await tx.execute({ sql: 'DELETE FROM routing_input_limit WHERE source=? AND ceiling<?', args: [source, acceptedInputTokens] });
-      }
+      if (limitChange) await writeInputLimit(tx, source, limitChange);
       if (success) await this.recover(tx, source, now, profile.endsWith('-tools'));
       await tx.execute({ sql: 'DELETE FROM routing_performance WHERE rowid NOT IN (SELECT rowid FROM routing_performance ORDER BY at DESC LIMIT 500)', args: [] });
       return result;

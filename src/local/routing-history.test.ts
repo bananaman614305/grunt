@@ -39,9 +39,24 @@ it('restores completed-call weights across restart without granting availability
   expect(JSON.stringify(restarted.snapshot({ ids: ['kilo'], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }))).not.toContain('lastSuccessAt');
 });
 
+it('skips a repeat oversized request when the first limit write fails and retries persistence', async () => {
+  const store = await open(await directory()), primary = source('opencode'), backup = source('kilo');
+  const status = new SourceStatus([primary.id, backup.id]);
+  await status.setRoutingHistory(store);
+  const dispatch = router([primary, backup], status, Date.now);
+  primary.complete.mockRejectedValue(new SourceError('refused', 'too large', undefined, undefined, { failureReason: 'request_size' }));
+  vi.spyOn(store, 'updateInputLimit').mockRejectedValueOnce(new Error('disk busy'));
+  for (const sessionId of ['first', 'repeat']) {
+    await dispatch.complete({ ...request, sessionId }, AbortSignal.timeout(2000));
+    expect(primary.complete).toHaveBeenCalledOnce();
+  }
+  expect(backup.complete).toHaveBeenCalledTimes(2);
+  expect((await store.snapshot()).inputLimits).toContainEqual({ source: primary.id, ceiling: expect.any(Number) });
+});
+
 it('persists the tightest refusal until a larger input succeeds', async () => {
   const path = await directory(), store = await open(path);
-  await Promise.all([30, 20, 40].map(tokens => store.recordSizeRefusal('kilo', tokens)));
+  await Promise.all([30, 20, 40].map(tokens => store.updateInputLimit('kilo', { ceiling: tokens - 1 })));
   await store.close();
 
   const restarted = await open(path);
@@ -58,7 +73,13 @@ it('persists the tightest refusal until a larger input succeeds', async () => {
   // The estimator includes six tokens of framing and one token per three bytes.
   await complete('abc'.repeat(13));
   expect((await restarted.snapshot()).inputLimits).toEqual(limit);
+  vi.spyOn(restarted, 'record').mockRejectedValueOnce(new Error('disk busy'));
   await complete('abc'.repeat(14));
+  expect((await restarted.snapshot()).inputLimits).toEqual(limit);
+  vi.spyOn(restarted, 'updateInputLimit').mockRejectedValueOnce(new Error('still busy'));
+  await status.refreshRoutingHistory();
+  expect(status.inputLimit(kilo)).toBe(Infinity);
+  await status.refreshRoutingHistory();
   expect(status.inputLimit(kilo)).toBe(Infinity);
   expect((await restarted.snapshot()).inputLimits).toBeUndefined();
 });
