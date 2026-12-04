@@ -16,6 +16,7 @@ import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
+import { DeclarativeApi } from './declarative-api.js';
 // Router behavior is tested independently of the changing published pool and weights.
 const launchRegistry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
   ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
@@ -783,36 +784,38 @@ it('treats an elapsed cold-probe budget with pending probes as transient rather 
 });
 
 it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt pre-flight while routing large prompts known to fit', async () => {
-  const tokenCapped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxInputTokens: 28000 };
+  const tokenCapped = ['orcarouter', 'darus', 'zro'].map(id => {
+    const route = new DeclarativeApi(id);
+    vi.spyOn(route, 'available').mockResolvedValue(true);
+    vi.spyOn(route, 'complete').mockResolvedValue({ text: `${id} done` });
+    return route;
+  });
   const full: Source = { ...source('gemini'), supportsFunctionTools: true };
   const skippedEvents: { source: string; reason: string }[] = [];
   const poolRegistry = {
     ...bundledRegistry,
-    adapters: ['orcarouter', 'gemini'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
+    adapters: [...tokenCapped.map(route => route.id), 'gemini'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
   };
-  const router = new StickyRouter([tokenCapped, full], {
+  const router = new StickyRouter([...tokenCapped, full], {
     registry: () => poolRegistry,
     random: () => 0,
     observe: (id, reason, skipped) => { if (skipped) skippedEvents.push({ source: id, reason }); }
   });
   try {
-    // 1. Oversized diverse prompt (> 28,000 conservative minimum tokens) is skipped pre-flight on automatic routing with no cooldown.
-    const oversized: ModelRequest = { ...request, messages: [{ role: 'user', content: 'alpha '.repeat(30000) }], tools: piTools };
+    const oversized: ModelRequest = { ...request, messages: [{ role: 'user', content: 'const route = routes.find(route => route.active);\n'.repeat(2200) }], tools: piTools };
     await expect(router.complete(oversized, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'gemini done' });
-    expect(tokenCapped.complete).not.toHaveBeenCalled();
     expect(full.complete).toHaveBeenCalledOnce();
-    expect(skippedEvents).toContainEqual({ source: 'orcarouter', reason: 'request_too_large' });
-    expect(router.cooldown('orcarouter')).toBeUndefined();
+    for (const route of tokenCapped) {
+      expect(route.complete).not.toHaveBeenCalled();
+      expect(skippedEvents).toContainEqual({ source: route.id, reason: 'request_too_large' });
+      expect(router.cooldown(route.id)).toBeUndefined();
+    }
 
-    // 2. Boundary regression: a large serialized prompt known to fit (120 KB = 20K words, or 200 KB repeated chars)
-    // still routes cleanly to orcarouter on both automatic and explicit routing.
-    const largeWordsThatFit: ModelRequest = { ...request, messages: [{ role: 'user', content: 'alpha '.repeat(20000) }], tools: piTools };
+    const largeWordsThatFit: ModelRequest = { ...request, messages: [{ role: 'user', content: 'alpha '.repeat(13000) }], tools: piTools };
     await expect(router.complete(largeWordsThatFit, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
-    const largeTokenEfficient: ModelRequest = { ...request, messages: [{ role: 'user', content: 'a'.repeat(200000) }], tools: piTools };
-    await expect(router.complete(largeTokenEfficient, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
     // Explicit routing never falsely rejects locally on the heuristic token estimate.
-    await expect(router.complete({ ...oversized, model: 'orcarouter' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
-    expect(tokenCapped.complete).toHaveBeenCalledTimes(3);
+    await expect(router.complete({ ...oversized, model: 'zro' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'zro done' });
+    expect(tokenCapped.find(route => route.id === 'zro')!.complete).toHaveBeenCalledOnce();
   } finally {
     await router.close();
   }

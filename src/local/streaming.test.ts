@@ -11,6 +11,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { FreeApi } from './free-api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
+import { RoutingHistory } from './routing-history.js';
 import { Sources, SourceError, emitStreamText } from './source.js';
 import type { Completion, Source } from './source.js';
 
@@ -141,14 +142,22 @@ it('fails over cleanly on pre-first-delta 429 before committing SSE headers', as
   expect(wire).toContain('data: [DONE]');
 });
 
-it.each([false, true])('falls back when a provider stops after reasoning and whitespace (stream=%s)', async stream => {
+it.each([
+  { stream: false, finish: 'stop', capped: true },
+  { stream: true, finish: 'stop', capped: true },
+  { stream: false, finish: 'length', capped: false },
+  { stream: true, finish: 'length', capped: false },
+  { stream: true, finish: 'length', capped: true }
+])('falls back after reasoning only (finish=$finish, stream=$stream, capped=$capped)', async ({ stream, finish, capped }) => {
   const grant = { base_url: 'https://grant.test/zro', token: 'synthetic-grant', free_account_verified: true as const, verified_at: '2026-11-24T00:00:00Z' };
-  const fetcher = vi.fn<typeof fetch>(async () => sse([
+  const usage = { prompt_tokens: 32687, completion_tokens: 182, completion_tokens_details: { reasoning_tokens: 182 } };
+  const fetcher = vi.fn<typeof fetch>(async () => stream || finish === 'stop' ? sse([
     JSON.stringify({ model: ZRO_DEEPSEEK, choices: [{ index: 0, delta: { reasoning_content: 'Private reasoning' }, finish_reason: null }] }),
-    JSON.stringify({ model: ZRO_DEEPSEEK, choices: [{ index: 0, delta: { content: '\n\n' }, finish_reason: 'stop' }] }),
+    JSON.stringify({ model: ZRO_DEEPSEEK, choices: [{ index: 0, delta: { content: finish === 'length' ? '' : '\n\n' }, finish_reason: finish }], usage }),
     '[DONE]'
-  ]));
-  const primary = new DeclarativeApi('zro', { loadGrant: async () => grant, fetcher });
+  ]) : Response.json({ model: ZRO_DEEPSEEK, choices: [{ finish_reason: finish, message: { content: '', reasoning_content: 'Private reasoning' } }], usage }));
+  const options = { loadGrant: async () => grant, fetcher };
+  const primary = capped ? new DeclarativeApi('zro', options) : new FreeApi('zro', options);
   vi.spyOn(primary, 'available').mockResolvedValue(true);
   const complete = vi.fn(async () => {
     if (stream) {
@@ -158,27 +167,53 @@ it.each([false, true])('falls back when a provider stops after reasoning and whi
     return { text: '  Recovered' };
   });
   const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['zro', 'runcrate'].includes(adapter.id)) };
-  const pool = new Sources([primary, { id: 'runcrate', available: async () => true, complete }],
-    stream ? { registry: () => registry, random: () => 0 } : undefined);
+  const pool = new Sources([primary, { id: 'runcrate', supportsFunctionTools: true, available: async () => true, complete }],
+    stream || finish === 'length' ? { registry: () => registry, random: () => 0 } : undefined);
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-empty-length-'));
+  const store = await DiagnosticsStore.open({ directory });
+  const history = await RoutingHistory.open(directory);
+  onTestFinished(async () => { await store.close(); await history.close(); await rm(directory, { recursive: true, force: true }); });
+  pool.setDiagnostics(store);
+  await pool.setRoutingHistory(history);
   const local = await startLocal(pool);
+  // Reproduction R-empty-length-32k. Exercise the same large turn with a known
+  // cap, then with no cap so the upstream response reaches the failover check.
+  const coding = finish === 'length' ? {
+    messages: [{ role: 'user', content: 'const route = routes.find(route => route.active);\n'.repeat(2200) }],
+    tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object' } } }]
+  } : { messages: [{ role: 'user', content: 'hi' }] };
   const response = await fetch(local.url('chat/completions'), {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }], stream })
+    body: JSON.stringify({ model: 'grunt', stream, ...coding })
   });
   expect(response.status).toBe(200);
+  const wire = await response.text();
   expect(response.headers.get('x-grunt-source')).toBe('runcrate');
+  expect(wire).not.toContain('Private reasoning');
   if (stream) {
-    const wire = await response.text();
     expect(wire).toContain('"content":"  Recovered"');
-    expect(wire).not.toContain('Private reasoning');
     expect(wire).toContain('data: [DONE]');
   } else {
-    const body = await response.json();
+    const body = JSON.parse(wire);
     expect(body.choices[0].message.content).toBe('  Recovered');
     expect(body.choices[0].message).not.toHaveProperty('reasoning_content');
   }
-  expect(pool.status().sources.find(source => source.id === 'zro')?.errorCode).toBe('upstream');
-  expect(fetcher).toHaveBeenCalledOnce();
+  const events = (await store.trace(response.headers.get('x-grunt-request-id')!)).events;
+  const attempt = events.find(event => event.type === 'attempt.finish' && event.source === 'zro');
+  if (finish === 'length' && capped) {
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(attempt).toBeUndefined();
+  } else {
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(attempt).toMatchObject({ outcome: 'failed', errorCode: 'upstream', httpStatus: 200,
+      failureReason: finish === 'length' ? 'length' : 'response_empty' });
+    if (finish === 'length') {
+      const saved = await history.snapshot();
+      expect(saved.gates?.find(gate => gate.source === 'zro')?.strikes ?? 0).toBe(0);
+      expect(saved.performance.find(row => row.source === 'zro' && row.profile === 'interactive-tools')?.value)
+        .toMatchObject({ samples: 1, reliability: 0, bandit: { wins: 0, losses: 1 } });
+    }
+  }
   expect(complete).toHaveBeenCalledOnce();
 });
 
