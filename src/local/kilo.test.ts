@@ -433,6 +433,18 @@ it('revokes a cached live model after the next registry sync', async () => {
   expect(fetcher.mock.calls.every(([url]) => String(url).endsWith('/models'))).toBe(true);
   await sync.close();
 });
+it('refuses before inference when admission changes during account selection', async () => {
+  const registry = structuredClone(bundledRegistry);
+  const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/models')
+    ? Response.json({ data: [model()] }) : Response.json(result()));
+  const source = new Kilo({ directory, registry: () => registry, fetcher, anonymous: () => {
+    registry.adapters = registry.adapters.filter(entry => entry.id !== 'kilo');
+    return true;
+  } });
+  sources.push(source);
+  await expect(source.complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
+  expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([`${KILO_ORIGIN}/models`]);
+});
 it.each([true, false])('refuses an unvetted catalog before inference (tools %s)', async withTools => {
   const f = fixture({ catalogRows: [model('recursive/flint-v1.1:free'), model('nvidia/nemotron-3.5-lightning:free')] });
   await expect(f.source.complete({ ...request(), tools: withTools ? [tool] : [] }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });

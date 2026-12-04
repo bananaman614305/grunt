@@ -8,6 +8,7 @@ import {
   DAY_PATTERN,
   ID_PATTERN,
   SQUIRE_EGRESS_HOST,
+  admittedModels,
   bundledModels,
   bundledRegistry,
   disabledAdapters,
@@ -580,9 +581,10 @@ export class DeclarativeApi implements Source {
     });
   }
 
-  private assertActiveEntry(expected: DeclarativeAdapter): void {
+  private assertActiveEntry(expected: DeclarativeAdapter, model?: string): void {
     const current = this.entry();
-    if (!current || declarativeRetired(current, this.now) || !sameDeclarativeEntry(expected, current)) {
+    if (!current || declarativeRetired(current, this.now) || !sameDeclarativeEntry(expected, current)
+      || model !== undefined && !admittedModels(current, this.options.registry?.()).includes(model)) {
       throw new SourceError('refused', `${this.id} declarative free offer expired or changed before connection`);
     }
   }
@@ -681,9 +683,14 @@ export class DeclarativeApi implements Source {
     }), signal, rejected !== undefined);
     const { data } = body;
     if (!Array.isArray(data)) return;
-    const liveRows = data.map(object).filter(row => row.id === adapter.model || (
-      config.modelAttestation === 'deepseek-v4.1' && isDeepSeekV41Model(row.id) && isCatalogOfferZeroPrice(row, undefined, this.now)
-    )).filter(row => String(row.id) !== rejected);
+    const liveRows = data.map(object).filter(row => {
+      if (typeof row.id !== 'string' || row.id === rejected) return false;
+      if (config.modelAttestation === 'deepseek-v4.1' && !isDeepSeekV41Model(row.id)) return false;
+      // Runcrate publishes list prices. Its verified account grant determines which requests are free.
+      if (config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none') return true;
+      return adapter.declarative.zeroPriceCheck === 'none' && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row)
+        || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, this.now);
+    });
     const selected = preferredLiveModel(adapter, adapter.models ?? [adapter.model], liveRows.map(row => String(row.id)), this.options.registry?.());
     if (!selected) throw new SourceError('refused', `${this.id} has no admitted live model`);
     const limits = extractCatalogTokenLimits(liveRows.find(row => String(row.id) === selected));
@@ -726,7 +733,7 @@ export class DeclarativeApi implements Source {
     const selected = await this.compatibleModel(adapter, grant, signal, rejected);
     if (!selected) throw new SourceError('refused', `${this.id} currently offers no verified free model`);
     const { model, limits } = selected;
-    this.assertActiveEntry(adapter);
+    this.assertActiveEntry(adapter, model);
     const ceiling = inputCeiling(limits?.contextWindow);
     if (request.model === 'grunt' && ceiling !== undefined && estimatedInputTokens(request) > ceiling) {
       throw new CatalogSizeRefusal(`${this.id} request exceeds its model context limit`);
@@ -876,8 +883,10 @@ export class DeclarativeApi implements Source {
       if (quota?.from === 'account') allowance = this.observeDailyQuota(quota, account.body, account.headers);
       return true;
     };
-    const offerDeadline = config.freeOfferGate ? await this.checkPublicOffer(adapter, caller) : undefined;
-    if (config.freeOfferGate && offerDeadline === undefined) return undefined;
+    const publicOffer = config.freeOfferGate ? await this.checkPublicOffer(adapter, caller) : undefined;
+    if (config.freeOfferGate && !publicOffer) return undefined;
+    const offerDeadline = publicOffer?.deadline;
+    if (publicOffer) model = publicOffer.model;
     if (quota?.from !== 'account' && !await checkAccount()) return undefined;
     const path = config.modelsEndpoint;
     if (path) {
@@ -893,7 +902,7 @@ export class DeclarativeApi implements Source {
         const id = row.id;
         if (typeof id !== 'string' || !id.trim() || id === rejected || counts.get(id) !== 1) return false;
         // Provider-specific offer gates and consent can bind a route to an exact alias.
-        if ((config.freeOfferGate || config.catalog || adapter.modalities.includes('image')) && id !== adapter.model) return false;
+        if (publicOffer && id !== publicOffer.model) return false;
         if (config.catalog && !matchesMetadata(config.catalog, row, headers, this.now)) return false;
         if (quota?.from === 'modelsHeaders') {
           const { quota_multiplier: _multiplier, ...priceFields } = row;
@@ -902,7 +911,7 @@ export class DeclarativeApi implements Source {
           }
           return !hasNonZeroMonetaryField(priceFields);
         }
-        return (config.zeroPriceCheck === 'none' && id === adapter.model && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row))
+        return (config.zeroPriceCheck === 'none' && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row))
           || isCatalogOfferZeroPrice(row, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true);
       });
       const selected = preferredLiveModel(adapter, adapter.models ?? [adapter.model], offers.map(offer => String(offer.id)), this.options.registry?.());
@@ -944,14 +953,15 @@ export class DeclarativeApi implements Source {
       return typeof value === 'string' && /^\d{4}-\d\d-\d\dT/.test(value) ? Date.parse(value) : NaN;
     };
     const now = this.now, checkedAt = instant(gate.checkedAt), deadline = instant(gate.expiresAt);
-    if (metadataValue(body, gate.active) !== true || metadataValue(body, gate.model) !== adapter.model
+    const model = metadataValue(body, gate.model);
+    if (typeof model !== 'string' || !(adapter.models ?? [adapter.model]).includes(model) || metadataValue(body, gate.active) !== true
       || !Number.isFinite(deadline) || deadline <= now || !Number.isFinite(checkedAt) || Math.abs(now - checkedAt) > gate.maxAgeMs) return;
     if (!gate.budgets.every(({ used, cap, integer }) => {
       const consumed = metadataValue(body, used), limit = metadataValue(body, cap);
       return typeof consumed === 'number' && typeof limit === 'number' && Number.isFinite(consumed) && Number.isFinite(limit)
         && consumed >= 0 && consumed < limit && (!integer || count(consumed) && count(limit));
     })) return;
-    return deadline;
+    return { deadline, model };
   }
 
   async available(signal?: AbortSignal): Promise<boolean> {
@@ -1090,7 +1100,7 @@ export class DeclarativeApi implements Source {
     try {
       observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: maxTokens });
       const beforeConnect = () => {
-        this.assertActiveEntry(current);
+        this.assertActiveEntry(current, selected);
         if (this.now >= Math.min(allowance?.resetAt ?? Infinity, offerDeadline ?? Infinity)) {
           throw new SourceError('refused', `${this.id} allowance changed before dispatch`);
         }

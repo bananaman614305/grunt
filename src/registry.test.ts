@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
-import type { Adapter } from './registry.js';
+import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
 
@@ -131,23 +131,9 @@ it('ignores unknown adapter code and starts a route pass after every sync, chang
   expect(sync.enabled.map(adapter => adapter.id)).toEqual(['opencode']);
   await sync.sync(); expect(sync.enabled.map(adapter => adapter.id)).toEqual(['kilo']);
 });
-it('keeps the four compatibility feeds synced byte-for-byte with registry/adapters.json', async () => {
-  const [adaptersBytes, siteV1Bytes, siteV2Bytes, siteV3Bytes, siteV4Bytes] = await Promise.all([
-    readFile(new URL('../registry/adapters.json', import.meta.url)),
-    readFile(new URL('../site/registry.json', import.meta.url)),
-    readFile(new URL('../site/v2/registry.json', import.meta.url)),
-    readFile(new URL('../site/v3/registry.json', import.meta.url)),
-    readFile(new URL('../site/v4/registry.json', import.meta.url)),
-  ]);
-  const source = validateLegacyRegistry(JSON.parse(adaptersBytes.toString('utf8')));
-  const publishedV1 = publishedV1Registry(source);
-  const publishedV2 = publishedV2Registry(source);
-  const publishedV3 = publishedV3Registry(source);
-  const publishedV4 = publishedV4Registry(source);
-  expect(siteV1Bytes.equals(Buffer.from(`${JSON.stringify(publishedV1, null, 2)}\n`))).toBe(true);
-  expect(siteV2Bytes.equals(Buffer.from(`${JSON.stringify(publishedV2, null, 2)}\n`))).toBe(true);
-  expect(siteV3Bytes.equals(Buffer.from(`${JSON.stringify(publishedV3, null, 2)}\n`))).toBe(true);
-  expect(siteV4Bytes.equals(Buffer.from(`${JSON.stringify(publishedV4, null, 2)}\n`))).toBe(true);
+it('preserves released model pools, labels and retirements when projecting an eligible registry', () => {
+  const [publishedV1, publishedV2, publishedV3, publishedV4] = [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]
+    .map(project => project(bundledRegistry)) as [Registry, Registry, Registry, Registry];
   expect(publishedV1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
   expect(validateRegistry(publishedV1)).toEqual(publishedV1);
   const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
@@ -690,10 +676,8 @@ it('accepts seedFiles, logoutArgs, and codeQueryParam in v4 while keeping v1/v2/
   };
   expect(adapterErrors(withSeedAndLogout)).toEqual([]);
 
-  const v1 = validateRegistry(JSON.parse(await readFile(new URL('../site/registry.json', import.meta.url), 'utf8')));
-  const v2 = validateRegistry(JSON.parse(await readFile(new URL('../site/v2/registry.json', import.meta.url), 'utf8')));
-  const v3 = validateRegistry(JSON.parse(await readFile(new URL('../site/v3/registry.json', import.meta.url), 'utf8')));
-  const v4 = validateRegistry(JSON.parse(await readFile(new URL('../site/v4/registry.json', import.meta.url), 'utf8')));
+  const [v1, v2, v3, v4] = [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]
+    .map(project => validateRegistry(project(bundledRegistry))) as [Registry, Registry, Registry, Registry];
 
   expect(v1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
   expect(v2.adapters.some(adapter => adapter.id === 'copilot' || adapter.id === 'cloudflare')).toBe(false);
@@ -752,7 +736,8 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
   execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', join(path, 'in.json'), '--publish', join(path, 'out.json')]);
   const written = JSON.parse(await readFile(join(path, 'out.json'), 'utf8')) as { adapters: Adapter[] };
   expect(written.adapters.map(adapter => adapter.id)).not.toContain('zro');
-  expect(written.adapters.map(adapter => adapter.id)).toContain('tokenharbor');
+  // Neither route has a scout record next to this input.
+  expect(written.adapters).toEqual([]);
 });
 
 it('publishes the versioned feed after Copilot is explicitly retired', async () => {
@@ -783,7 +768,7 @@ it('keeps native MCP opt-in on inference oneshot adapters and strips it from leg
   expect(publishedV1Registry(registry).adapters).toEqual([]);
 });
 
-it('validates structural candidate blockedGate walls, explicitly forbids captcha gates, and strips blockedGate from v1-v4 feeds', async () => {
+it('validates structural candidate blockedGate walls, explicitly forbids captcha gates, and strips blockedGate from v1-v5 feeds', async () => {
   const cardBlocked = {
     ...validCandidate,
     id: 'card-wall',
@@ -841,10 +826,7 @@ it('validates structural candidate blockedGate walls, explicitly forbids captcha
     const outPath = join(path, file);
     execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inputPath, flag, outPath], { stdio: 'pipe' });
     const written = validateRegistry(JSON.parse(await readFile(outPath, 'utf8')));
-    if (flag === '--publish-v5') {
-      expect(written.candidates?.find(c => c.id === 'phone-wall')?.blockedGate).toEqual(phoneBlocked.blockedGate);
-    } else {
-      expect(written.candidates?.every(c => !Object.hasOwn(c, 'blockedGate'))).toBe(true);
-    }
+    expect(written.candidates?.some(c => c.id === 'phone-wall')).toBe(true);
+    expect(written.candidates?.every(c => !Object.hasOwn(c, 'blockedGate'))).toBe(true);
   }
 });

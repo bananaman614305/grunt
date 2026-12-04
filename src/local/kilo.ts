@@ -276,7 +276,9 @@ export class Kilo implements Source {
       const anonymousEndpoint = pinned ? `${pinned.declarative.baseUrl}${pinned.declarative.apiPath}` : `${KILO_ORIGIN}/chat/completions`;
       let endpoint = grant ? `${grant.base_url}/api/gateway/chat/completions` : anonymousEndpoint;
       const ordered = (current: KiloCatalog) => {
-        const live = wantsImage ? current.imageModels : current.models;
+        const admitted = admittedModels(this.id, this.options.registry?.());
+        const live = (wantsImage ? current.imageModels : current.models).filter(id => admitted.includes(id));
+        if (!live.length) throw new SourceError('refused', 'No admitted Kilo model is available for inference');
         const candidates = !pinned && request.expectedFunctionCall
           ? (() => {
             const constrained = live.filter(id => current.toolChoiceModels.includes(id));
@@ -295,6 +297,10 @@ export class Kilo implements Source {
       let quota: SourceError | undefined, last: SourceError | undefined;
       for (let index = 0; index < order.length; index++) {
         const model = order[index]!;
+        if (!admittedModels(this.id, this.options.registry?.()).includes(model)) {
+          if (index + 1 === order.length) throw new SourceError('refused', 'No remaining Kilo model is admitted');
+          continue;
+        }
         try {
           const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model), catalog.reasoningModels.includes(model)), endpoint, grant, request, messages, validators, limit, signal, touchProgress);
           this.preferred = model; return completion;

@@ -2,7 +2,7 @@ name: site
 on:
   push:
     branches: [main]
-    paths: ["site/**", "registry/adapters.json", "registry/models.json", "registry/mcp-tool-proxies.json", "registry/v5-apps.json", "src/registry.ts", ".github/workflows/site.yml"]
+    paths: ["site/**", "registry/adapters.json", "registry/models.json", "registry/scouting/**", "registry/mcp-tool-proxies.json", "registry/v5-apps.json", "src/registry.ts", ".github/workflows/site.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,6 +33,8 @@ jobs:
           touch dist/site/.nojekyll
           pnpm exec tsx src/registry.ts registry/adapters.json --publish-v1 dist/site/registry.json
           pnpm exec tsx src/registry.ts dist/site/registry.json
+          # Released v1-v3 readers reject an empty registry. Keep the existing deployment until a route qualifies.
+          node -e "if (!require('./dist/site/registry.json').adapters.length) throw Error('No qualified v1 route for released readers')"
           cp dist/site/registry.json dist/site/v1/registry
           printf '/v1/registry\n  Content-Type: application/json; charset=utf-8\n' > dist/site/_headers
           pnpm exec tsx src/registry.ts registry/adapters.json --publish-v2 dist/site/v2/registry.json

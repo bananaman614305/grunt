@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { pathToFileURL } from 'node:url';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
@@ -356,6 +358,13 @@ function readModelFamilies(value: unknown): ModelFamily[] {
 const packagedModels = new URL('./registry/models.json', import.meta.url);
 declare const GRUNT_MODEL_FAMILIES: unknown;
 export const bundledModels = readModelFamilies(typeof GRUNT_MODEL_FAMILIES !== 'undefined' ? GRUNT_MODEL_FAMILIES : JSON.parse(readFileSync(existsSync(packagedModels) ? packagedModels : new URL('../registry/models.json', import.meta.url), 'utf8')));
+// Routing weight and the qualification verdict change at promotion. All execution settings must match.
+export function qualificationFingerprint(adapter: Adapter): string {
+  const { weight: _weight, toolQualified: _verdict, ...settings } = adapter;
+  const serialized = JSON.stringify(settings, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  return createHash('sha256').update(serialized).digest('hex');
+}
 export function admittedModels(source: string | Adapter, registry: Registry = bundledRegistry): string[] {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
   const aliases = new Set((registry.modelFamilies ?? bundledModels).flatMap(row => row.aliases));
@@ -1383,10 +1392,26 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
   return changed ? { ...registry, adapters } : registry;
 }
 
+// Only used by the release tools. Receipts are not distributed to the daemon.
+export async function registryForRelease(registry: Registry, directory: string): Promise<Registry> {
+  const verifier = new URL('../scripts/qualify-tool-route.mjs', import.meta.url);
+  const { readAdmissions, hasAdmission } = await import(verifier.href);
+  const receipts = await readAdmissions(directory);
+  const resolved = resolveRegistryMigrations(registry);
+  const eligible = new Set(resolved.adapters.filter(entry => hasAdmission(entry, receipts, qualificationFingerprint)).map(entry => entry.id));
+  const withheld = registry.adapters.filter(entry => !eligible.has(entry.id));
+  return validateRegistry({ ...registry, adapters: registry.adapters.filter(entry => eligible.has(entry.id)).map(entry => ({ ...entry, toolQualified: true })),
+    ...(withheld.length ? { retired: [...new Set([...(registry.retired ?? []), ...withheld.map(entry => entry.id)])] } : {}) });
+}
+
 if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const input = process.argv[2] ?? 'registry/adapters.json';
   const data: unknown = JSON.parse(readFileSync(input, 'utf8'));
-  const registry = input === 'registry/adapters.json' ? validateLegacyRegistry(data) : validateRegistry(data);
+  const canonical = resolve(input) === fileURLToPath(new URL('../registry/adapters.json', import.meta.url));
+  const receipts = resolve(dirname(input), 'scouting');
+  const inventory = canonical ? validateLegacyRegistry(data) : validateRegistry(data);
+  const publishing = process.argv.some(arg => arg.startsWith('--publish'));
+  const registry = publishing ? await registryForRelease(inventory, receipts) : inventory;
   // `tsx src/registry.ts <input> --publish <output>` writes the v4 compatibility feed.
   // `tsx src/registry.ts <input> --publish-v3 <output>` omits v4 declarativeApp fields (seedFiles, logoutArgs) for 0.10.26.
   // `tsx src/registry.ts <input> --publish-v2 <output>` also restricts image/cloudflare to what 0.10.22 to 0.10.25 accept.
@@ -1399,7 +1424,8 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v5 <output>');
     const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
     const base = withMcpToolProxies(validateLegacyRegistry(data));
-    const v5 = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
+    const extended = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
+    const v5 = await registryForRelease(extended, receipts);
     const previous = poolFeed && existsSync(output) ? JSON.parse(readFileSync(output, 'utf8')) : undefined;
     if (previous && !Number.isFinite(Date.parse(previous.published))) throw new Error('Invalid previous publication');
     const feed = poolFeed ? publishedV6Registry(v5) : v5;

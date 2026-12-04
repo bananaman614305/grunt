@@ -1,3 +1,5 @@
+import { readdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
@@ -83,7 +85,11 @@ function check(condition, detail) {
 async function readTurn(response, startedAt, source, sample) {
   check(response.ok, `HTTP ${response.status}`);
   check(!source || response.headers.get('x-grunt-source') === source, 'Grunt did not confirm the requested source');
-  if (source) sample.model = response.headers.get('x-grunt-model');
+  if (source) {
+    sample.model = response.headers.get('x-grunt-model');
+    sample.adapterSha256 = response.headers.get('x-grunt-adapter-sha256');
+    check(/^[0-9a-f]{64}$/.test(sample.adapterSha256 ?? ''), 'Installed adapter configuration was not attested');
+  }
   check(response.body && /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? ''), 'Expected a streaming chat response');
   const message = { role: 'assistant', content: '' };
   const calls = new Map();
@@ -137,17 +143,42 @@ function assertToolCall(message, step, history, sample) {
   return call.id;
 }
 
-export function passedInstalledQualification(report, source, model) {
-  if (report?.mode !== 'grunt' || report.target !== source || report.qualified !== true || !Array.isArray(report.turns)) return false;
+export function passedInstalledQualification(report, source, model, adapterSha256) {
+  if (!/^[0-9a-f]{64}$/.test(adapterSha256 ?? '') || report?.mode !== 'grunt' || report.target !== source || report.qualified !== true || !Array.isArray(report.turns)) return false;
   const expected = scenarios().flatMap(scenario => scenario.steps.map((step, i) => ({
     scenario: scenario.name, turn: i + 1, toolChoice: typeof step.choice === 'string' ? step.choice : step.name
   })));
   return report.turns.length === expected.length && expected.every((step, i) => {
     const observed = report.turns[i];
-    return observed?.passed === true && observed.model === model && observed.scenario === step.scenario
+    return observed?.passed === true && observed.model === model && observed.adapterSha256 === adapterSha256 && observed.scenario === step.scenario
       && observed.turn === step.turn && observed.toolChoice === step.toolChoice
       && Number.isFinite(observed.ttftMs) && observed.ttftMs >= 0 && observed.ttftMs < firstTokenLimitMs;
   });
+}
+
+export async function readAdmissions(directory) {
+  const files = await readdir(directory).catch(error => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const receipts = [];
+  for (const name of files.filter(file => /^\d{4}-\d{2}-\d{2}\.json$/.test(file)).sort()) {
+    const report = JSON.parse(await readFile(join(directory, name), 'utf8'));
+    receipts.push(...(report.admissions ?? []));
+  }
+  return receipts;
+}
+
+export function hasAdmission(adapter, receipts, fingerprint) {
+  const models = adapter.models ?? (adapter.model ? [adapter.model] : []);
+  const config = fingerprint(adapter);
+  return models.length > 0 && receipts.some(receipt =>
+    receipt?.adapter?.id === adapter.id && fingerprint(receipt.adapter) === config
+    && receipt.signupOk === true && !receipt.blockedGate && Boolean(adapter.signup && adapter.hints || ['opencode', 'kilo'].includes(adapter.id))
+    && receipt.catalog?.adapterSha256 === config && typeof receipt.catalog.endpoint === 'string'
+    && Array.isArray(receipt.catalog.models) && Array.isArray(receipt.qualifications)
+    && models.every(model => receipt.catalog.models.includes(model)
+      && receipt.qualifications.some(report => passedInstalledQualification(report, adapter.id, model, config))));
 }
 
 export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher = fetch }) {
@@ -165,7 +196,7 @@ export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher
           method: 'POST',
           redirect: 'error',
           signal: cutoff,
-          headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+          headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...(source ? { 'X-Grunt-Qualify': '1' } : {}), ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
           body: JSON.stringify({ model: source ?? model, messages, tools: scenario.tools, tool_choice: step.choice, stream: true, max_tokens: 1536 })
         });
         const message = await readTurn(response, startedAt, source, sample);

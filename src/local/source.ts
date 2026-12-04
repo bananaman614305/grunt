@@ -1,3 +1,4 @@
+import { qualificationFingerprint, resolveRegistryMigrations } from '../registry.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -211,6 +212,11 @@ export class Sources {
   }
   private safeModel(model: string) { return ['grunt', ...this.sources.map(source => source.id)].includes(model) ? model : 'grunt'; }
   healthy(id: string) { this.registeredRouter?.healthy(id); this.observation.healthy(id); }
+  qualificationConfig(id: string): string | undefined {
+    const registry = this.routing?.registry();
+    const adapter = registry && resolveRegistryMigrations(registry).adapters.find(entry => entry.id === id);
+    return adapter && qualificationFingerprint(adapter);
+  }
   available(source: Source) {
     return this.metadata.run(source.id, signal => this.observation.available(source, false, undefined, signal), undefined, source.availabilityTimeoutMs);
   }

@@ -58,6 +58,8 @@ jobs:
       - run: pnpm build
         env:
           POSTHOG_PROJECT_KEY: ${{ secrets.POSTHOG_PROJECT_KEY }}
+      - name: Verify a qualified route is bundled before release
+        run: node -e "if (!require('./dist/registry/adapters.json').adapters.length) throw Error('No qualified route to release')"
       - run: npm pack --ignore-scripts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

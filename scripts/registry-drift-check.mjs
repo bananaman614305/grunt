@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
 import { passedInstalledQualification } from './qualify-tool-route.mjs';
-import { adapterErrors, bundledModels, candidateErrors, TIER_TOTALS, validateRegistry } from '../src/registry.ts';
+import { adapterErrors, bundledModels, candidateErrors, publishedV5Registry, qualificationFingerprint, TIER_TOTALS, validateRegistry } from '../src/registry.ts';
 
 const publicFetch = createPublicHttpsFetcher({});
 const DAY = 86_400_000;
@@ -19,6 +19,7 @@ const publicModels = {
   opencode: 'https://opencode.ai/zen/v1/models', kilo: 'https://ai-gateway.kilo.ai/api/v1/models',
   'mistral-vibe': 'https://api.mistral.ai/v1/models', livekit: 'https://agent-gateway.livekit.cloud/v1/models',
   pollinations: 'https://gen.pollinations.ai/v1/models', beatapi: 'https://api.beatapi.io/v1/models',
+  hermes: 'https://inference-api.nousresearch.com/v1/models',
   nous: 'https://inference-api.nousresearch.com/v1/models', numes: 'https://api.numes.ai/api/v1/models',
   inferbase: 'https://api.inferbase.ai/v1/models', tokenrouter: 'https://api.tokenrouter.com/v1/models',
   kyrune: 'https://kyrune.com/api/v1/models', axforge: 'https://api.axforge.ai/v1/models',
@@ -791,7 +792,9 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
   const reports = [];
   const fleetGeneratedAt = overlay?.generatedAt;
 
-  for (const adapter of registry.adapters) {
+  const overlayEntries = options.apps?.adapters ?? [];
+  const allAdapters = [...registry.adapters, ...overlayEntries];
+  for (const adapter of allAdapters) {
     const url = endpoint(registry, adapter);
     // Only model-list APIs are eligible. A candidate can document a disallowed
     // transport before it has an install descriptor.
@@ -828,6 +831,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
   const blockedGateCandidates = [];
   const nextCandidates = registry.candidates ? structuredClone(registry.candidates) : undefined;
   const admitted = [];
+  const admissions = [];
   let candidatesChanged = false;
 
   for (const candidate of nextCandidates ?? []) {
@@ -861,19 +865,23 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
       candidatesChanged = true;
     }
 
-    const url = endpoint(registry, candidate);
-    const result = liveProbe?.catalog ?? await get(url, candidate);
+    const receipt = liveProbe?.adapter;
+    const url = endpoint(registry, receipt?.id === candidate.id ? receipt : candidate);
+    const result = receipt ? await get(url, receipt) : liveProbe?.catalog ?? await get(url, candidate);
     const completeCatalog = hasCompleteCatalog(result);
     const expected = candidate.models ?? [];
-    const receipt = liveProbe?.adapter;
     if (receipt?.id === candidate.id && liveProbe.signupOk === true && !candidate.blockedGate
       && !isCaptchaProbe(liveProbe) && !structuralGateReason(liveProbe) && completeCatalog
       && !Object.hasOwn(receipt, 'fit') && !candidateErrors(candidate).length && Array.isArray(liveProbe.qualifications)) {
-      const models = expected.filter(model => aliases.has(model) && result.models.includes(model)
-        && liveProbe.qualifications.some(report => passedInstalledQualification(report, candidate.id, model)));
-      if (models.length) {
-        const entry = { ...receipt, signup: candidate.signup, hints: candidate.hints, model: models[0], models, toolQualified: true };
-        if (!adapterErrors(entry, families).length) admitted.push(entry);
+      const entry = { ...receipt, signup: candidate.signup, hints: candidate.hints, model: expected[0], models: expected, toolQualified: true };
+      const fingerprint = qualificationFingerprint(entry);
+      if (expected.length && url
+        && expected.every(model => aliases.has(model) && result.models.includes(model)
+          && liveProbe.qualifications.some(report => passedInstalledQualification(report, candidate.id, model, fingerprint)))
+        && !adapterErrors(entry, families).length) {
+        admitted.push(entry);
+        admissions.push({ adapter: entry, signupOk: true, catalog: { endpoint: url, adapterSha256: fingerprint, models: result.models },
+          qualifications: liveProbe.qualifications.filter(report => expected.some(model => passedInstalledQualification(report, candidate.id, model, fingerprint))) });
       }
     }
     const prev = history[candidate.id];
@@ -908,7 +916,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     const target = before || TIER_TOTALS[tier];
     if (after && after !== target) for (const a of remaining) a.weight = Math.min(1, a.weight * target / after);
   }
-  const retiredAdapters = registry.adapters.filter(a => retiredReportById.has(a.id));
+  const retiredAdapters = allAdapters.filter(a => retiredReportById.has(a.id));
   const changed = Boolean(retiredAdapters.length || candidatesChanged || admitted.length);
   if (changed) {
     const nextPublished = new Date(Math.max((Date.parse(registry.published) || 0) + 1, nowMs)).toISOString();
@@ -926,6 +934,10 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     };
     if (registry.version === 1) {
       validateRegistry(proposed);
+    }
+    if (options.apps && overlayEntries.some(entry => retiredReportById.has(entry.id))) {
+      options.apps.adapters = overlayEntries.filter(entry => !retiredReportById.has(entry.id));
+      options.apps.published = nextPublished;
     }
     registry.published = nextPublished;
     registry.adapters = kept;
@@ -1017,6 +1029,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     changed,
     state,
     reports,
+    admissions,
     retirements,
     probations,
     promotions,
@@ -1040,6 +1053,7 @@ export function parseDriftCliArgs(argv = process.argv.slice(2)) {
     allowPositionals: true,
     options: {
       registry: { type: 'string' },
+      apps: { type: 'string' },
       history: { type: 'string' },
       signals: { type: 'string' },
       report: { type: 'string' },
@@ -1051,6 +1065,7 @@ export function parseDriftCliArgs(argv = process.argv.slice(2)) {
     }
   });
   return {
+    appsPath: values.apps,
     registryPath: values.registry ?? positionals[0] ?? 'registry/adapters.json',
     historyPath: values.history ?? positionals[1],
     signalsInput: values.signals ?? positionals[2],
@@ -1077,12 +1092,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     : cli.date !== undefined ? toTimestampMs(cli.date) : Date.now();
   const date = cli.date ?? new Date(nowMs).toISOString().slice(0, 10);
   const getter = fixtures ? async (_, target) => fixtures[target.id] ?? { status: 'unavailable' } : undefined;
-  const result = await scan(registry, history, signals, date, getter, { probes, now: nowMs });
+  const apps = cli.appsPath ? JSON.parse(await readFile(cli.appsPath, 'utf8')) : undefined;
+  if (apps) publishedV5Registry(registry, apps, nowMs);
+  const previousApps = JSON.stringify(apps);
+  const result = await scan(registry, history, signals, date, getter, { probes, now: nowMs, apps });
+  if (apps) publishedV5Registry(registry, apps, nowMs);
 
   // Validate the resulting registry before persisting either the registry or sweep history.
   validateRegistry(registry);
 
   if (!cli.dryRun) {
+    if (cli.appsPath && JSON.stringify(apps) !== previousApps) await writeFile(cli.appsPath, JSON.stringify(apps, null, 2) + '\n');
     if (cli.historyPath) await writeFile(cli.historyPath, JSON.stringify(result.state));
     if (result.changed) await writeFile(cli.registryPath, JSON.stringify(registry, null, 2) + '\n');
   }
@@ -1092,6 +1112,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     await writeFile(cli.reportPath, JSON.stringify({
       date: result.date,
       findings: leads,
+      admissions: result.admissions,
       retirements: result.retirements,
       probations: result.probations,
       promotions: result.promotions,

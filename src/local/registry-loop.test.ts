@@ -11,7 +11,7 @@ import {
   scan,
   screenCandidate
 } from '../../scripts/registry-drift-check.mjs';
-import { TIER_TOTALS, bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
+import { TIER_TOTALS, bundledRegistry, qualificationFingerprint, publishedRegistry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 
 const DAY_MS = 24 * 3_600_000;
@@ -36,7 +36,7 @@ function healthyAdapterCatalog(target: { model?: string; models?: string[] }) {
   return { status: 'ok', http: 200, models, free: [] };
 }
 
-it.each(['signup', 'qualification', 'catalog', 'all'])('promotes only with complete scout evidence (%s)', async gate => {
+it.each(['signup', 'qualification', 'catalog', 'changed endpoint', 'all'])('promotes only with complete scout evidence (%s)', async gate => {
   const registry = baseRegistry();
   const model = 'deepseek-v4.1-flash-free';
   const id = 'scout-probe';
@@ -45,17 +45,23 @@ it.each(['signup', 'qualification', 'catalog', 'all'])('promotes only with compl
   const choices = ['auto', 'required', 'read_file', 'read_snapshot', 'required', 'apply_edit', 'required', 'auto'];
   const report = { target: id, mode: 'grunt', qualified: true, turns: choices.map((toolChoice, index) => ({
     scenario: index < 4 ? 'tool-choice' : 'repair-then-verify', turn: index < 4 ? 1 : index - 3,
-    toolChoice, passed: true, ttftMs: 25, model
+    toolChoice, passed: true, ttftMs: 25, model, adapterSha256: ''
   })) };
   if (gate === 'qualification') report.turns.pop();
   const probes = { [id]: {
     signupOk: gate !== 'signup', qualifications: [report],
     adapter: { id, install: 'declarative:openai', kind: 'model', tier: 'experimental', weight: 0.01,
-      modalities: ['text'], expires: '2027-01-01', declarative: { baseUrl: 'https://example.org', apiPath: '/v1/chat/completions',
+      modalities: ['text'], expires: '2027-01-01', declarative: { baseUrl: 'https://example.org', apiPath: '/v1/chat/completions', modelsEndpoint: '/v1/models',
         zeroPriceCheck: 'none', stream: true, disclosure: 'Requests go to Example.', policyVersion: 'v1', policyUrl: 'https://example.org/policy' } },
     catalog: { status: 'ok', models: gate === 'catalog' ? ['unlisted:free'] : [model] }
   } };
-  await scan(registry, {}, {}, '2026-12-04', async () => ({ status: 'failed' }), { probes });
+  const receipt = probes[id]!;
+  const entry = { ...receipt.adapter, signup: candidate.signup, hints: candidate.hints, model, models: [model] } as Registry['adapters'][number];
+  for (const turn of report.turns) turn.adapterSha256 = qualificationFingerprint(entry);
+  if (gate === 'changed endpoint') receipt.adapter.declarative.baseUrl = 'https://changed.example.org';
+  const result = await scan(registry, {}, {}, '2026-12-04', async (url: string) =>
+    url === receipt.adapter.declarative.baseUrl + '/v1/models' ? receipt.catalog : { status: 'failed' }, { probes });
+  expect(result.admissions.length).toBe(gate === 'all' ? 1 : 0);
   expect(registry.adapters.some(entry => entry.id === id)).toBe(gate === 'all');
   expect(registry.candidates.some(entry => entry.id === id)).toBe(gate !== 'all');
 });
@@ -68,6 +74,20 @@ it.each([
   const registry = baseRegistry();
   await scan(registry, {}, {}, '2026-12-04', async (_url, target) => target.id === 'kilo' ? result : { status: 'failed' });
   expect(registry.retired?.includes('kilo')).toBe(result.retired);
+});
+
+it.each([true, false])('writes a Hermes retirement only for a complete live catalog (available %s)', async available => {
+  const dir = await makeTempDir();
+  const apps = JSON.parse(await readFile(new URL('../../registry/v5-apps.json', import.meta.url), 'utf8'));
+  const basePath = join(dir, 'registry.json'), appsPath = join(dir, 'apps.json');
+  await writeFile(basePath, JSON.stringify(baseRegistry()));
+  await writeFile(appsPath, JSON.stringify(apps));
+  const hermes = available ? { status: 'ok', models: ['unlisted'] } : { status: 'failed', http: 503 };
+  execFileSync(process.execPath, ['--import', 'tsx', 'scripts/registry-drift-check.mjs', basePath, '--apps', appsPath,
+    '--fixtures', JSON.stringify({ hermes }), '--date', '2026-12-04'], { stdio: 'pipe' });
+  const stored = JSON.parse(await readFile(appsPath, 'utf8'));
+  expect(stored.adapters.some((a: { id: string }) => a.id === 'hermes')).toBe(!available);
+  expect(JSON.parse(await readFile(basePath, 'utf8')).retired.includes('hermes')).toBe(available);
 });
 
 describe('candidate gate screening and CAPTCHA retry backoff', () => {

@@ -129,29 +129,31 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-it('serves verified zero-price completions and native function tool calls against a synthetic server', async () => {
+it.each([PROMO_MODEL, 'deepseek-v4.1-flash-free'])('serves verified zero-price text and tools when only %s is live', async liveModel => {
   const adapter = promoAdapter();
+  adapter.models = [PROMO_MODEL, 'deepseek-v4.1-flash-free'];
+  adapter.declarative.catalog = { equals: { owned_by: 'promo' } };
   await approve(adapter);
   const { fetcher, seen } = await startSyntheticServer((req, res, body) => {
     res.setHeader('Content-Type', 'application/json');
     if (req.url === '/v1/models') {
       res.end(JSON.stringify({
-        data: [{ id: PROMO_MODEL, pricing: { prompt: '0', completion: '0' }, context_length: 131072, capabilities: { tool_calling: true } }]
+        data: [{ id: liveModel, owned_by: 'promo', pricing: { prompt: '0', completion: '0' }, context_length: 131072, capabilities: { tool_calling: true } }]
       }));
       return;
     }
     if (req.url === '/v1/chat/completions') {
       const payload = JSON.parse(body) as { model: string; tools?: Tool[] };
-      expect(payload.model).toBe(PROMO_MODEL);
+      expect(payload.model).toBe(liveModel);
       if (payload.tools?.length) {
         res.end(JSON.stringify({
-          model: PROMO_MODEL,
+          model: liveModel,
           choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"README.md"}' } }] } }],
           usage: { prompt_tokens: 42, completion_tokens: 9, total_cost: 0 }
         }));
       } else {
         res.end(JSON.stringify({
-          model: PROMO_MODEL,
+          model: liveModel,
           choices: [{ finish_reason: 'stop', message: { content: 'Promo ready' } }],
           usage: { prompt_tokens: 12, completion_tokens: 4, cost: '0.00' }
         }));
@@ -175,12 +177,12 @@ it('serves verified zero-price completions and native function tool calls agains
   expect(await source.available()).toBe(true);
 
   const textReply = await source.complete(sampleRequest('grunt'), AbortSignal.timeout(3000));
-  expect(textReply).toMatchObject({ text: 'Promo ready', servedModel: PROMO_MODEL, free: true, inputTokens: 12, outputTokens: 4 });
+  expect(textReply).toMatchObject({ text: 'Promo ready', servedModel: liveModel, free: true, inputTokens: 12, outputTokens: 4 });
 
   const toolReply = await source.complete(sampleRequest('promo-free', [sampleTool]), AbortSignal.timeout(3000));
   expect(toolReply).toMatchObject({
     text: '',
-    servedModel: PROMO_MODEL,
+    servedModel: liveModel,
     free: true,
     calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"README.md"}' } }]
   });
@@ -1247,7 +1249,7 @@ it('clamps outgoing max_tokens against catalog context_length and max_output_tok
   }
 });
 
-it('clamps compatibleApi routes using /v1/models headroom and honors raised context windows after catalog refresh', async () => {
+it.each([false, true])('honors compatible catalog headroom and refresh when only the secondary alias is live (%s)', async secondary => {
   const entry = promoAdapter({
     id: 'runcrate',
     model: 'deepseek-ai/DeepSeek-V4.1-Flash',
@@ -1257,12 +1259,14 @@ it('clamps compatibleApi routes using /v1/models headroom and honors raised cont
       zeroPriceCheck: 'none',
       stream: false,
       compatibleApi: {
-        modelAttestation: 'deepseek-v4.1',
+        ...(secondary ? {} : { modelAttestation: 'deepseek-v4.1' as const }),
         catalogAvailabilityPath: '/v1/models',
         noConsent: true
       }
     }
   });
+  const liveModel = secondary ? 'big-pickle' : entry.model;
+  entry.models = [entry.model, 'big-pickle'];
   let clock = NOW;
   let publishedContextLength = 65536;
   const sentMaxTokens: Array<number | undefined> = [];
@@ -1270,12 +1274,12 @@ it('clamps compatibleApi routes using /v1/models headroom and honors raised cont
     const url = String(input);
     if (url.endsWith('/v1/models')) {
       return Response.json({
-        data: [{ id: entry.model, context_length: publishedContextLength, max_output_tokens: 32768 }]
+        data: [{ id: liveModel, is_free: true, context_length: publishedContextLength, max_output_tokens: 32768 }]
       });
     }
     sentMaxTokens.push((JSON.parse(String(init?.body ?? '{}')) as { max_tokens?: number }).max_tokens);
     return Response.json({
-      model: entry.model,
+      model: liveModel,
       choices: [{ finish_reason: 'stop', message: { content: 'runcrate ok' } }],
       usage: { prompt_tokens: 100, completion_tokens: 5 }
     });
