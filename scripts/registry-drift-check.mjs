@@ -157,6 +157,7 @@ function evaluateFleetFreshness(rawFast, rawGeneratedAt, prior, hasPriorStreak, 
   const dayStartMs = Date.parse(`${date}T00:00:00.000Z`);
   const dayEndMs = dayStartMs + DAY - 1;
   const priorGeneratedMs = typeof prior?.fleetGeneratedAt === 'string' ? parseTimestampMs(prior.fleetGeneratedAt) : NaN;
+  const priorWindowEndMs = Number.isFinite(prior?.fleetWindowEndMs) ? prior.fleetWindowEndMs : priorGeneratedMs;
 
   let generatedMs = NaN;
   if (generatedAt !== undefined) {
@@ -166,7 +167,7 @@ function evaluateFleetFreshness(rawFast, rawGeneratedAt, prior, hasPriorStreak, 
     if (Number.isFinite(dayStartMs) && (generatedMs < dayStartMs || generatedMs > dayEndMs + 5_000)) {
       return none;
     }
-    if (Number.isFinite(priorGeneratedMs) && generatedMs <= priorGeneratedMs) {
+    if (Number.isFinite(priorWindowEndMs) && generatedMs <= priorWindowEndMs) {
       return none;
     }
   } else {
@@ -180,11 +181,15 @@ function evaluateFleetFreshness(rawFast, rawGeneratedAt, prior, hasPriorStreak, 
     }
   }
 
-  // Daily summary queries cover a 24h window ending at generatedAt; two snapshots are
-  // non-overlapping only when their generatedAt timestamps are at least 24h apart.
-  const priorWindowEndMs = Number.isFinite(prior?.signupWindowEndMs) ? prior.signupWindowEndMs : priorGeneratedMs;
+  // Aggregate 24h counts can carry failing installs across overlapping windows even when
+  // the latest failure timestamp advances, so every aggregate fault class requires a
+  // strictly non-overlapping 24h window relative to the previous counted window.
   const nonOverlappingWindow = !Number.isFinite(generatedMs) || !Number.isFinite(priorWindowEndMs)
     || generatedMs - priorWindowEndMs >= DAY;
+  if (!nonOverlappingWindow) {
+    return none;
+  }
+
   const windowStartMs = Number.isFinite(generatedMs)
     ? generatedMs - DAY
     : Number.isFinite(dayStartMs) ? dayStartMs - DAY : -Infinity;
@@ -200,7 +205,7 @@ function evaluateFleetFreshness(rawFast, rawGeneratedAt, prior, hasPriorStreak, 
       if (Number.isFinite(priorBucketMs) && bucketMs <= priorBucketMs) {
         return { ok: false, bucketMs: undefined };
       }
-      if (Number.isFinite(priorGeneratedMs) && bucketMs <= priorGeneratedMs) {
+      if (Number.isFinite(priorWindowEndMs) && bucketMs <= priorWindowEndMs) {
         return { ok: false, bucketMs: undefined };
       }
       if (bucketMs < windowStartMs || bucketMs > windowEndMs) {
@@ -208,7 +213,7 @@ function evaluateFleetFreshness(rawFast, rawGeneratedAt, prior, hasPriorStreak, 
       }
       return { ok: true, bucketMs };
     }
-    return { ok: nonOverlappingWindow, bucketMs: undefined };
+    return { ok: true, bucketMs: undefined };
   };
 
   const failureCheck = freshClassEvidence('transientBucket', 'transientBucketMs');
@@ -467,29 +472,43 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
   const dated = previous?.date && (previous?.evidence?.length || previous?.signupDays !== undefined || previous?.failureDays !== undefined)
     ? previous
     : previous?.evidence?.length ? previous : undefined;
-  const prior = dated?.date === date ? dated.prior ?? {} : dated?.date === yesterday ? dated : {};
+  const isSameDayRerun = Boolean(dated && dated.date === date);
+  const prior = isSameDayRerun ? dated.prior ?? {} : dated?.date === yesterday ? dated : {};
+  // On a same-day rerun, compare against watermarks from before today so replaying today's
+  // accepted snapshot preserves the accepted streak and counts today at most once.
+  const watermarkSource = isSameDayRerun ? prior : dated ?? previous ?? {};
+  const sourceGeneratedMs = typeof watermarkSource.fleetGeneratedAt === 'string'
+    ? parseTimestampMs(watermarkSource.fleetGeneratedAt)
+    : NaN;
   const priorWatermarks = {
-    fleetGeneratedAt: prior.fleetGeneratedAt ?? previous?.fleetGeneratedAt,
-    signupWindowEndMs: prior.signupWindowEndMs ?? previous?.signupWindowEndMs,
-    transientBucketMs: prior.transientBucketMs ?? previous?.transientBucketMs ?? normalizeBucketMs(prior.transientBucket ?? previous?.transientBucket),
-    signupBucketMs: prior.signupBucketMs ?? previous?.signupBucketMs,
-    toolBucketMs: prior.toolBucketMs ?? previous?.toolBucketMs ?? normalizeBucketMs(prior.toolBucket ?? previous?.toolBucket)
+    fleetGeneratedAt: watermarkSource.fleetGeneratedAt,
+    fleetWindowEndMs: Number.isFinite(watermarkSource.fleetWindowEndMs)
+      ? watermarkSource.fleetWindowEndMs
+      : Number.isFinite(sourceGeneratedMs) ? sourceGeneratedMs : undefined,
+    transientBucketMs: watermarkSource.transientBucketMs ?? normalizeBucketMs(watermarkSource.transientBucket),
+    signupBucketMs: watermarkSource.signupBucketMs,
+    toolBucketMs: watermarkSource.toolBucketMs ?? normalizeBucketMs(watermarkSource.toolBucket)
   };
 
   const fleetEval = evaluateFleetFreshness(
     bag.fast,
     bag.fleetGeneratedAt ?? bag.generatedAt,
     priorWatermarks,
-    Boolean(dated && dated.date !== date),
+    Boolean(dated && !isSameDayRerun),
     date,
     Boolean(bag.requireGeneratedAt)
   );
   const fast = fleetEval.fast;
+  const preserveTodayFleet = isSameDayRerun && bag.fast === undefined && bag.fleetGeneratedAt === undefined;
 
   const failures = catalogProbe.status === 'failed' ? (prior.failures ?? 0) + 1 : 0;
   const fleetFailureQuorum = Boolean(fleetEval.allowFailure && fast && (fast.transientInstalls ?? 0) >= 3 && !fast.ok);
-  const deadDays = failures && fleetFailureQuorum ? (prior.deadDays ?? 0) + 1 : 0;
-  const failureDays = fleetFailureQuorum ? (prior.failureDays ?? prior.deadDays ?? 0) + 1 : 0;
+  const deadDays = preserveTodayFleet
+    ? (failures ? Math.max(dated.deadDays ?? 0, (prior.deadDays ?? 0)) : 0)
+    : failures && fleetFailureQuorum ? (prior.deadDays ?? 0) + 1 : 0;
+  const failureDays = preserveTodayFleet
+    ? (dated.failureDays ?? 0)
+    : fleetFailureQuorum ? (prior.failureDays ?? prior.deadDays ?? 0) + 1 : 0;
 
   const signupInstalls = fast?.signupInstalls ?? 0;
   const signupFailures = (fast?.signupFailed ?? 0) + (fast?.authRefused ?? 0);
@@ -500,11 +519,15 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
     && signupInstalls >= 3
     && (signupFailures > 0 ? signupFailures > 2 * signupOk : !signupOk)
   );
-  const signupDays = fleetSignupQuorum ? (prior.signupDays ?? 0) + 1 : 0;
+  const signupDays = preserveTodayFleet
+    ? (dated.signupDays ?? 0)
+    : fleetSignupQuorum ? (prior.signupDays ?? 0) + 1 : 0;
 
-  const toolDays = fleetEval.allowTool && fast && (fast.toolFaultInstalls ?? 0) >= 3 && (fast.toolFault ?? 0) > (fast.okTool ?? 0)
-    ? (prior.toolDays ?? 0) + 1
-    : 0;
+  const toolDays = preserveTodayFleet
+    ? (dated.toolDays ?? 0)
+    : fleetEval.allowTool && fast && (fast.toolFaultInstalls ?? 0) >= 3 && (fast.toolFault ?? 0) > (fast.okTool ?? 0)
+      ? (prior.toolDays ?? 0) + 1
+      : 0;
 
   const completeCatalog = hasCompleteCatalog(catalogProbe);
   const expected = adapter.models ?? (adapter.model ? [adapter.model] : []);
@@ -608,31 +631,41 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
     : undefined;
 
   const anyCountedFleet = fleetFailureQuorum || fleetSignupQuorum || toolDays > 0;
-  const nextFleetGeneratedAt = anyCountedFleet && fleetEval.fleetGeneratedAt
-    ? fleetEval.fleetGeneratedAt
-    : priorWatermarks.fleetGeneratedAt;
+  const nextFleetGeneratedAt = preserveTodayFleet
+    ? (dated.fleetGeneratedAt ?? priorWatermarks.fleetGeneratedAt)
+    : anyCountedFleet && fleetEval.fleetGeneratedAt
+      ? fleetEval.fleetGeneratedAt
+      : priorWatermarks.fleetGeneratedAt;
   const parsedCurrentGeneratedMs = fleetEval.fleetGeneratedAt ? parseTimestampMs(fleetEval.fleetGeneratedAt) : NaN;
-  const nextSignupWindowEndMs = fleetSignupQuorum && Number.isFinite(parsedCurrentGeneratedMs)
-    ? parsedCurrentGeneratedMs
-    : priorWatermarks.signupWindowEndMs;
-  const nextTransientBucketMs = Math.max(
-    Number.isFinite(priorWatermarks.transientBucketMs) ? priorWatermarks.transientBucketMs : 0,
-    Number.isFinite(fleetEval.transientBucketMs) ? fleetEval.transientBucketMs : 0
-  ) || undefined;
-  const nextSignupBucketMs = Math.max(
-    Number.isFinite(priorWatermarks.signupBucketMs) ? priorWatermarks.signupBucketMs : 0,
-    Number.isFinite(fleetEval.signupBucketMs) ? fleetEval.signupBucketMs : 0
-  ) || undefined;
-  const nextToolBucketMs = Math.max(
-    Number.isFinite(priorWatermarks.toolBucketMs) ? priorWatermarks.toolBucketMs : 0,
-    Number.isFinite(fleetEval.toolBucketMs) ? fleetEval.toolBucketMs : 0
-  ) || undefined;
+  const nextFleetWindowEndMs = preserveTodayFleet
+    ? (dated.fleetWindowEndMs ?? priorWatermarks.fleetWindowEndMs)
+    : anyCountedFleet && Number.isFinite(parsedCurrentGeneratedMs)
+      ? parsedCurrentGeneratedMs
+      : priorWatermarks.fleetWindowEndMs;
+  const nextTransientBucketMs = preserveTodayFleet
+    ? (dated.transientBucketMs ?? priorWatermarks.transientBucketMs)
+    : Math.max(
+        Number.isFinite(priorWatermarks.transientBucketMs) ? priorWatermarks.transientBucketMs : 0,
+        Number.isFinite(fleetEval.transientBucketMs) ? fleetEval.transientBucketMs : 0
+      ) || undefined;
+  const nextSignupBucketMs = preserveTodayFleet
+    ? (dated.signupBucketMs ?? priorWatermarks.signupBucketMs)
+    : Math.max(
+        Number.isFinite(priorWatermarks.signupBucketMs) ? priorWatermarks.signupBucketMs : 0,
+        Number.isFinite(fleetEval.signupBucketMs) ? fleetEval.signupBucketMs : 0
+      ) || undefined;
+  const nextToolBucketMs = preserveTodayFleet
+    ? (dated.toolBucketMs ?? priorWatermarks.toolBucketMs)
+    : Math.max(
+        Number.isFinite(priorWatermarks.toolBucketMs) ? priorWatermarks.toolBucketMs : 0,
+        Number.isFinite(fleetEval.toolBucketMs) ? fleetEval.toolBucketMs : 0
+      ) || undefined;
 
   const streaks = { failures, deadDays, failureDays, signupDays, toolDays };
   const state = {
     date,
     ...(nextFleetGeneratedAt ? { fleetGeneratedAt: nextFleetGeneratedAt } : {}),
-    ...(Number.isFinite(nextSignupWindowEndMs) ? { signupWindowEndMs: nextSignupWindowEndMs } : {}),
+    ...(Number.isFinite(nextFleetWindowEndMs) ? { fleetWindowEndMs: nextFleetWindowEndMs } : {}),
     ...(nextTransientBucketMs !== undefined ? { transientBucketMs: nextTransientBucketMs } : {}),
     ...(nextSignupBucketMs !== undefined ? { signupBucketMs: nextSignupBucketMs } : {}),
     ...(nextToolBucketMs !== undefined ? { toolBucketMs: nextToolBucketMs } : {}),
@@ -644,7 +677,7 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
       signupDays: prior.signupDays,
       toolDays: prior.toolDays,
       ...(priorWatermarks.fleetGeneratedAt ? { fleetGeneratedAt: priorWatermarks.fleetGeneratedAt } : {}),
-      ...(Number.isFinite(priorWatermarks.signupWindowEndMs) ? { signupWindowEndMs: priorWatermarks.signupWindowEndMs } : {}),
+      ...(Number.isFinite(priorWatermarks.fleetWindowEndMs) ? { fleetWindowEndMs: priorWatermarks.fleetWindowEndMs } : {}),
       ...(Number.isFinite(priorWatermarks.transientBucketMs) ? { transientBucketMs: priorWatermarks.transientBucketMs } : {}),
       ...(Number.isFinite(priorWatermarks.signupBucketMs) ? { signupBucketMs: priorWatermarks.signupBucketMs } : {}),
       ...(Number.isFinite(priorWatermarks.toolBucketMs) ? { toolBucketMs: priorWatermarks.toolBucketMs } : {})
@@ -701,7 +734,7 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
       ...(catalogProbe.endpoint ?? previous?.endpoint ? { endpoint: catalogProbe.endpoint ?? previous?.endpoint } : {}),
       ...(verifiedEndpoint ? { verifiedEndpoint } : {}),
       ...(eviction.state.fleetGeneratedAt ? { fleetGeneratedAt: eviction.state.fleetGeneratedAt } : {}),
-      ...(eviction.state.signupWindowEndMs !== undefined ? { signupWindowEndMs: eviction.state.signupWindowEndMs } : {}),
+      ...(eviction.state.fleetWindowEndMs !== undefined ? { fleetWindowEndMs: eviction.state.fleetWindowEndMs } : {}),
       ...(eviction.state.transientBucketMs !== undefined ? { transientBucketMs: eviction.state.transientBucketMs } : {}),
       ...(eviction.state.signupBucketMs !== undefined ? { signupBucketMs: eviction.state.signupBucketMs } : {}),
       ...(eviction.state.toolBucketMs !== undefined ? { toolBucketMs: eviction.state.toolBucketMs } : {}),

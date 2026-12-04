@@ -787,4 +787,125 @@ describe('CLI compatibility and structured runner output', () => {
     expect(finalRegistry.adapters.some(a => a.id === 'pollinations')).toBe(true);
     expect(finalRegistry.candidates?.find(c => c.id === 'kyrune')?.blockedGate?.reason).toBe('card');
   });
+
+  it('rejects overlapping windows even when failure buckets advance, and preserves streaks across same-day CLI reruns', async () => {
+    const dir = await makeTempDir();
+    const overlapRegistryPath = join(dir, 'overlap-adapters.json');
+    const overlapHistoryPath = join(dir, 'overlap-history.json');
+    const rerunRegistryPath = join(dir, 'rerun-adapters.json');
+    const rerunHistoryPath = join(dir, 'rerun-history.json');
+    const fixturesPath = join(dir, 'fixtures.json');
+
+    const initial = baseRegistry();
+    for (const adapter of initial.adapters) {
+      if (adapter.expires) adapter.expires = '2099-12-31';
+    }
+    await writeFile(overlapRegistryPath, `${JSON.stringify(initial, null, 2)}\n`);
+    await writeFile(rerunRegistryPath, `${JSON.stringify(initial, null, 2)}\n`);
+    await writeFile(fixturesPath, JSON.stringify({
+      kilo: { status: 'ok', http: 200, models: ['kilo-free'], free: [] },
+      runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
+    }));
+
+    const runCliOn = (regPath: string, histPath: string, args: string[]) => JSON.parse(execFileSync(
+      process.execPath,
+      ['--import', 'tsx', 'scripts/registry-drift-check.mjs', '--registry', regPath, '--history', histPath, '--fixtures', fixturesPath, ...args],
+      { encoding: 'utf8' }
+    ));
+
+    // 1. Three overlapping 24h windows with strictly advancing transientBucket timestamps must NOT retire kilo.
+    const overlapSchedule = [
+      { date: '2026-12-01', generatedAt: '2026-12-01T22:00:00.000Z', bucketIso: '2026-12-01T21:00:00.000Z' },
+      { date: '2026-12-02', generatedAt: '2026-12-02T10:00:00.000Z', bucketIso: '2026-12-02T09:00:00.000Z' },
+      { date: '2026-12-03', generatedAt: '2026-12-03T10:00:00.000Z', bucketIso: '2026-12-03T09:00:00.000Z' }
+    ];
+    for (const step of overlapSchedule) {
+      const out = runCliOn(overlapRegistryPath, overlapHistoryPath, [
+        '--date', step.date,
+        '--now', step.generatedAt,
+        '--signals', JSON.stringify({
+          generatedAt: step.generatedAt,
+          routes: {
+            kilo: {
+              fast: {
+                transientInstalls: 3,
+                transientFail: 12,
+                ok: 0,
+                transientBucket: Math.floor(Date.parse(step.bucketIso) / 1000)
+              }
+            }
+          }
+        }),
+        ...(step.date === '2026-12-03' ? ['--probes', JSON.stringify({ kilo: { status: 'failed', http: 502 } })] : [])
+      ]);
+      expect(out.retirements).toEqual([]);
+    }
+
+    // 2. Replaying the identical snapshot on a same-day rerun preserves day 1's accepted streak (counted once)
+    // so non-overlapping fresh quorums on days 2 and 3 + matching local failure retire the route on day 3.
+    const day1Signals = JSON.stringify({
+      generatedAt: '2026-12-01T12:00:00.000Z',
+      routes: {
+        kilo: {
+          fast: {
+            transientInstalls: 4,
+            transientFail: 20,
+            ok: 0,
+            transientBucket: Math.floor(Date.parse('2026-12-01T11:00:00.000Z') / 1000)
+          }
+        },
+        runcrate: { fast: { signupInstalls: 4, signupFailed: 12, signupOk: 0 } }
+      }
+    });
+    const d1First = runCliOn(rerunRegistryPath, rerunHistoryPath, ['--date', '2026-12-01', '--signals', day1Signals]);
+    expect(d1First.reports.find((r: { route: string }) => r.route === 'kilo')?.failureDays).toBe(1);
+    expect(d1First.reports.find((r: { route: string }) => r.route === 'runcrate')?.signupDays).toBe(1);
+
+    const d1Rerun = runCliOn(rerunRegistryPath, rerunHistoryPath, ['--date', '2026-12-01', '--signals', day1Signals]);
+    expect(d1Rerun.reports.find((r: { route: string }) => r.route === 'kilo')?.failureDays).toBe(1);
+    expect(d1Rerun.reports.find((r: { route: string }) => r.route === 'runcrate')?.signupDays).toBe(1);
+
+    const day2Signals = JSON.stringify({
+      generatedAt: '2026-12-02T12:00:00.000Z',
+      routes: {
+        kilo: {
+          fast: {
+            transientInstalls: 4,
+            transientFail: 18,
+            ok: 0,
+            transientBucket: Math.floor(Date.parse('2026-12-02T11:00:00.000Z') / 1000)
+          }
+        },
+        runcrate: { fast: { signupInstalls: 3, signupFailed: 9, signupOk: 0 } }
+      }
+    });
+    const d2First = runCliOn(rerunRegistryPath, rerunHistoryPath, ['--date', '2026-12-02', '--signals', day2Signals]);
+    const d2Rerun = runCliOn(rerunRegistryPath, rerunHistoryPath, ['--date', '2026-12-02', '--signals', day2Signals]);
+    expect(d2First.reports.find((r: { route: string }) => r.route === 'kilo')?.failureDays).toBe(2);
+    expect(d2Rerun.reports.find((r: { route: string }) => r.route === 'kilo')?.failureDays).toBe(2);
+    expect(d2Rerun.reports.find((r: { route: string }) => r.route === 'runcrate')?.signupDays).toBe(2);
+
+    const day3Out = runCliOn(rerunRegistryPath, rerunHistoryPath, [
+      '--date', '2026-12-03',
+      '--signals', JSON.stringify({
+        generatedAt: '2026-12-03T12:00:00.000Z',
+        routes: {
+          kilo: {
+            fast: {
+              transientInstalls: 5,
+              transientFail: 22,
+              ok: 0,
+              transientBucket: Math.floor(Date.parse('2026-12-03T11:00:00.000Z') / 1000)
+            }
+          },
+          runcrate: { fast: { signupInstalls: 4, signupFailed: 11, signupOk: 0 } }
+        }
+      }),
+      '--probes', JSON.stringify({
+        kilo: { status: 'failed', http: 502 },
+        runcrate: { status: 'signup_failed' }
+      })
+    ]);
+    expect(day3Out.retirements.map((r: { route: string }) => r.route).sort()).toEqual(['kilo', 'runcrate']);
+  });
 });
