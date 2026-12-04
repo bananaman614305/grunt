@@ -587,7 +587,7 @@ export class DeclarativeApi implements Source {
 
   private entry(): DeclarativeAdapter | undefined {
     const { adapter, registry } = this.options;
-    const candidate = adapter ? adapter() : registry ? registry().adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
+    const candidate = adapter ? adapter() : registry ? resolveRegistryMigrations(registry()).adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
     if (!isDeclarativeAdapter(candidate) || candidate.id !== this.id) return undefined;
     if (!safePublicHttpsOrigin(candidate.declarative.baseUrl) || !safeApiPath(candidate.declarative.apiPath)) return undefined;
     if (candidate.declarative.zeroPriceCheck === 'models_catalog' && !safeApiPath(candidate.declarative.modelsEndpoint)) return undefined;

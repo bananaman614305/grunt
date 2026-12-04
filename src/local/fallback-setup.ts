@@ -213,6 +213,7 @@ export async function setupFallbacks(options: {
           ...(spec.connect === 'pass' ? { connect } : {}),
           ...(spec.passBackground ? { background: reuseOnly } : {}),
           ...(spec.passApproved ? { dataSharingApproved: approved } : {}),
+          ...(options.registry ? { registry: options.registry } : {}),
           ...(options.signal ? { signal: options.signal } : {})
         });
         if (spec.success) options.notify(spec.success);

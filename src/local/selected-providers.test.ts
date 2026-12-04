@@ -1,4 +1,4 @@
-import { migratedAdapter } from './fixtures/declarative-transport.js';
+import { legacyFikraRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,19 +38,22 @@ it('reconciles a matching setup-managed source list with curated additions while
   } finally { await managed.close(); await manual.close(); await overridden.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-it('offers curated Beam by default while keeping unqualified Vikey explicitly selected', async () => {
-  const explicit = configure({ GRUNT_SOURCES: 'antseed-vikey,reflection-beam' }), normal = configure({});
-  const optedIn = configure({ GRUNT_SOURCES: 'kilo', GRUNT_OPT_IN_SOURCES: 'antseed-vikey,reflection-beam,unknown,antseed-vikey' });
+it('offers curated Beam when active in a feed while keeping unqualified Vikey explicitly selected', async () => {
+  const explicit = configure({ GRUNT_SOURCES: 'antseed-vikey,reflection-beam' }, () => legacyReflectionBeamRegistry);
+  const normal = configure({}, () => legacyReflectionBeamRegistry);
+  const optedIn = configure({ GRUNT_SOURCES: 'kilo', GRUNT_OPT_IN_SOURCES: 'antseed-vikey,reflection-beam,unknown,antseed-vikey' }, () => legacyReflectionBeamRegistry);
+  const canonical = configure({});
   try {
     expect(explicit.sources.map(source => source.id)).toEqual(['antseed-vikey', 'reflection-beam']);
     expect(normal.sources.map(source => source.id)).not.toContain('antseed-vikey');
     expect(normal.sources.map(source => source.id)).toContain('reflection-beam');
     expect(optedIn.sources.map(source => source.id)).toEqual(['kilo', 'antseed-vikey', 'reflection-beam']);
-  } finally { await explicit.close(); await normal.close(); await optedIn.close(); }
+    expect(canonical.sources.map(source => source.id)).not.toContain('reflection-beam');
+  } finally { await explicit.close(); await normal.close(); await optedIn.close(); await canonical.close(); }
 });
 
 it('keeps normal sticky routing when opt-in sources are configured', async () => {
-  const pool = configure({ GRUNT_SOURCES: 'kilo,antseed-vikey,reflection-beam' });
+  const pool = configure({ GRUNT_SOURCES: 'kilo,antseed-vikey,reflection-beam' }, () => legacyReflectionBeamRegistry);
   const choose = vi.spyOn(Math, 'random').mockReturnValue(0);
   try {
     for (const source of pool.sources) {
@@ -64,9 +67,37 @@ it('keeps normal sticky routing when opt-in sources are configured', async () =>
 });
 
 it('rejects registry entries that replace the vetted Beam implementation or model', () => {
-  const beam = bundledRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')!;
+  const beam = legacyReflectionBeamRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')!;
   for (const patch of [{ kind: 'agent' }, { modalities: ['image'] }, { install: 'npm:fake-beam' }, { model: 'paid-beam' }]) {
-    expect(() => validateRegistry({ ...bundledRegistry, adapters: [{ ...beam, ...patch }] })).toThrow();
+    expect(() => validateRegistry({ ...legacyReflectionBeamRegistry, adapters: [{ ...beam, ...patch }] })).toThrow();
+  }
+});
+
+it('resolves older wire-format Reflection Beam and Fikra feeds through configure while enforcing baked-in expiry and retirement', async () => {
+  expect(legacyReflectionBeamRegistry.adapters.find(a => a.id === 'reflection-beam')?.install).toBe('builtin:reflection-beam');
+  expect(legacyFikraRegistry.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
+  const tamperedFikraFeed = {
+    ...legacyFikraRegistry,
+    adapters: legacyFikraRegistry.adapters.map(a => a.id === 'fikra'
+      ? { ...a, status: 'active' as const, signup: 'https://untrusted.example/signup', expires: '2099-12-31' }
+      : a)
+  };
+  const beamPool = configure({ GRUNT_SOURCES: 'reflection-beam' }, () => legacyReflectionBeamRegistry);
+  const fikraPool = configure({ GRUNT_SOURCES: 'fikra' }, () => tamperedFikraFeed);
+  const retiredBeam = configure({ GRUNT_SOURCES: 'reflection-beam' }, () => bundledRegistry);
+  const retiredFikra = configure({ GRUNT_SOURCES: 'fikra' }, () => bundledRegistry);
+  try {
+    expect(beamPool.sources.map(s => s.id)).toEqual(['reflection-beam']);
+    expect(fikraPool.sources.map(s => s.id)).toEqual(['fikra']);
+    // Even with a tampered future expiry in the older feed, Fikra stays disabled after its baked-in 2026-11-24 expiry.
+    expect(fikraPool.status().sources.find(s => s.id === 'fikra')).toMatchObject({ state: 'disabled' });
+    expect(retiredBeam.status().sources.find(s => s.id === 'reflection-beam')).toMatchObject({ state: 'disabled' });
+    expect(retiredFikra.status().sources.find(s => s.id === 'fikra')).toMatchObject({ state: 'disabled' });
+  } finally {
+    await beamPool.close();
+    await fikraPool.close();
+    await retiredBeam.close();
+    await retiredFikra.close();
   }
 });
 
@@ -163,7 +194,7 @@ it('gates Beam on the exact live $0 offer and never uses a Kilo grant', async ()
 it('includes the qualified new sources in ordinary setup and pins their registry identities', async () => {
   const pool = configure({});
   try {
-    expect(pool.sources.map(source => source.id)).toEqual(expect.arrayContaining(['millionseek', 'freepi', 'reflection-beam']));
+    expect(pool.sources.map(source => source.id)).toEqual(expect.arrayContaining(['millionseek', 'freepi']));
     const publicOnly = pool.sources.find(source => source.id === 'freepi')!;
     expect(publicOnly.acceptsRequest?.(req)).toBe(false);
     expect(publicOnly.acceptsRequest?.({ ...req, publicContext: true })).toBe(true);

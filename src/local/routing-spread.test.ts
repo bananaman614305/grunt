@@ -17,7 +17,7 @@ afterEach(async () => {
   await Promise.all(stores.splice(0).map(store => store.close()));
   await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true })));
 });
-const ids = ['kilo', 'livekit', 'runcrate', 'pollinations'];
+const ids = ['kilo', 'livekit', 'runcrate', 'beatapi'];
 const source = (id: string): Source => ({ id, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: id })) });
 const ask = (content: string): ModelRequest => ({ model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: [], stream: false });
 function gate() { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; }
@@ -64,8 +64,8 @@ it('spreads concurrent fallbacks across idle sources while handoff is still in f
     return { text: item.id };
   });
   const tasks = [1, 2].map(n => router.complete(ask(`fallback ${n}`), AbortSignal.timeout(5000)));
-  await vi.waitFor(() => expect(picked.filter(id => id === 'runcrate' || id === 'pollinations')).toHaveLength(2));
-  expect(picked.slice(2).sort()).toEqual(['pollinations', 'runcrate']);
+  await vi.waitFor(() => expect(picked.filter(id => id === 'runcrate' || id === 'beatapi')).toHaveLength(2));
+  expect(picked.slice(2).sort()).toEqual(['beatapi', 'runcrate']);
   hold.open();
   await Promise.all(tasks);
 });
@@ -89,9 +89,9 @@ it('spreads concurrent fallbacks in a real pool and git checkout (handoff awaits
     const tasks = [1, 2].map(n => pooled.complete({ ...ask(`real ${n}`), cwd: repo }, AbortSignal.timeout(5000)));
     // Checkpoints finish at different times, so which tasks fail first varies; the two that end on a
     // healthy source must hold different ones.
-    const serving = () => picked.filter(id => id === 'runcrate' || id === 'pollinations');
+    const serving = () => picked.filter(id => id === 'runcrate' || id === 'beatapi');
     await vi.waitFor(() => expect(serving()).toHaveLength(2));
-    expect(serving().sort()).toEqual(['pollinations', 'runcrate']);
+    expect(serving().sort()).toEqual(['beatapi', 'runcrate']);
     hold.open();
     await Promise.all(tasks);
   } finally { await pooled.close(); }

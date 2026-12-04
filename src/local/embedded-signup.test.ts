@@ -13,7 +13,7 @@ import { setupBeatAPI } from './beatapi-setup.js';
 import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, pollinationsGrantPath, readPollinationsGrant } from './pollinations.js';
 import { setupPollinations } from './pollinations-setup.js';
 import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
-import { legacyGoedelRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
+import { legacyGoedelRegistry, legacyPollinationsRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 
 let directory: string;
 
@@ -447,6 +447,7 @@ it('wires embedded capture into local Grunt vault for BeatAPI, Pollinations, and
     expect(await readBeatAPIGrant(directory, {})).toMatchObject({ base_url: BEATAPI_ORIGIN, token: keys.beatapi, version: 2 });
 
     // Pollinations
+    squire.useRegistry(() => legacyPollinationsRegistry);
     const pollFetcher = vi.fn<typeof fetch>(async (url, init) => {
       expect(String(url).startsWith(POLLINATIONS_ORIGIN)).toBe(true);
       expect(new Headers(init?.headers).get('Authorization')).toBe(`Bearer ${keys.pollinations}`);

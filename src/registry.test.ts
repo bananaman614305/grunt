@@ -12,7 +12,7 @@ async function directory() { const path = await mkdtemp(join(tmpdir(), 'grunt-re
 afterEach(async () => { vi.restoreAllMocks(); await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 
 it('preserves the established vetted sources while allowing reviewed pool additions', () => {
-  const established = ['opencode', 'kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'pollinations', 'beatapi', 'perch'];
+  const established = ['opencode', 'kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'beatapi', 'perch'];
   const ids = bundledRegistry.adapters.map(adapter => adapter.id);
   expect(ids.filter(id => established.includes(id))).toEqual(established);
   for (const adapter of bundledRegistry.adapters) {
@@ -27,7 +27,7 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   // The owner excludes Cloudflare Qwen; the Cloudflare route pins Gemma 4.
   expect(bundledRegistry.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
   // Weak/tiny and unmeasured non-DeepSeek routes stay configured in the registry strictly as last-resort (`fit: 'poor'`).
-  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot'];
+  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot'];
   for (const id of lastResortIds) {
     const adapter = bundledRegistry.adapters.find(a => a.id === id);
     expect(adapter, id).toBeDefined();
@@ -47,7 +47,7 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(scoutRetired(adapter!, Date.parse('2026-12-01T19:00:00Z')), id).toBe(false);
   }
   // Non-DeepSeek, JSON-bridged CLI wrappers, and retired/inactive routes stay `possible` (unset `fit`).
-  for (const id of ['opencode', 'kilo', 'perch', 'numes', 'fikra', 'nous', 'mistral-vibe', 'pollinations']) {
+  for (const id of ['opencode', 'kilo', 'perch', 'numes', 'nous', 'mistral-vibe']) {
     const adapter = bundledRegistry.adapters.find(a => a.id === id)!;
     expect(adapter.fit, id).toBeUndefined();
     expect(isLastResortAdapter(adapter), id).toBe(false);
@@ -102,11 +102,11 @@ it('publishes Kilo model pools only to feeds supporting them', () => {
   }
 });
 
-it('publishes the anonymous Reflection route as an ordinary curated source', () => {
+it('retires Reflection Beam in the canonical registry while keeping its known adapter and migration metadata', () => {
   expect(knownAdapters.has('reflection-beam')).toBe(true);
-  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')).toMatchObject({
-    kind: 'model', install: 'builtin:reflection-beam', model: 'reflection/beam-free', modalities: ['text']
-  });
+  expect(bundledRegistry.retired ?? []).toContain('reflection-beam');
+  expect(bundledRegistry.adapters.some(adapter => adapter.id === 'reflection-beam')).toBe(false);
+  expect(bundledRegistry.openAiMigrations?.['reflection-beam']?.anonymousGateway).toBe('kilo');
 });
 
 it('supports explicit Antseed setup while withholding automatic enrollment until context qualifies', () => {
@@ -193,13 +193,11 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
   const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
   for (const feed of [publishedV1, publishedV2, publishedV3, publishedV4]) {
     expect(feed.adapters.some(adapter => adapter.id === 'opper')).toBe(false);
-    const beam = feed.adapters.find(adapter => adapter.id === 'reflection-beam');
-    expect(beam?.fit).toBe('poor');
-    expect(isLastResortAdapter(beam!)).toBe(true);
+    expect(feed.retired).toEqual(expect.arrayContaining(['fikra', 'pollinations', 'reflection-beam']));
     for (const id of greatIds) {
       expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBe('great');
     }
-    for (const id of ['opencode', 'kilo', 'perch', 'numes', 'mistral-vibe', 'pollinations']) {
+    for (const id of ['opencode', 'kilo', 'perch', 'numes', 'mistral-vibe']) {
       expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBeUndefined();
     }
     const opencode = feed.adapters.find(adapter => adapter.id === 'opencode');
@@ -226,7 +224,7 @@ it('keeps boolean tool qualification in the current feed and strips it from comp
 });
 
 it('runs migrated providers with the same model and tier from canonical and legacy feeds', () => {
-  const ids = ['kenari', 'aperture-ai', 'openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor', 'cloudflare', 'reflection-beam'];
+  const ids = ['kenari', 'aperture-ai', 'openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor', 'cloudflare'];
   const previousFeed = publishedV4Registry(bundledRegistry, Date.parse('2026-11-29'));
   expect(previousFeed.declarativeMigrations).toBeUndefined();
   expect(previousFeed.openAiMigrations).toBeUndefined();
@@ -276,9 +274,50 @@ it('keeps the Darus model alias accepted by released validators while resolving 
   });
 });
 
-it('retires Goedel in the canonical registry before publication applies expiry rules', () => {
-  expect(bundledRegistry.retired ?? []).toContain('goedel');
-  expect(bundledRegistry.adapters.map(adapter => adapter.id)).not.toContain('goedel');
+it('retires Goedel, Fikra, Pollinations, and Reflection Beam in the canonical registry before publication applies expiry rules', () => {
+  for (const id of ['goedel', 'fikra', 'pollinations', 'reflection-beam']) {
+    expect(bundledRegistry.retired ?? [], id).toContain(id);
+    expect(bundledRegistry.adapters.map(adapter => adapter.id), id).not.toContain(id);
+  }
+  // Older compatibility feeds carrying builtin:reflection-beam and builtin:fikra still migrate cleanly
+  // while honoring explicit retirement when retired lists those IDs.
+  const olderAdapters = [
+    ...bundledRegistry.adapters.map(a => ({ ...a })),
+    { id: 'reflection-beam', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:reflection-beam', model: 'reflection/beam-free', fit: 'poor' as const },
+    // Attempt to override Fikra's trusted signup URL and extend its expired offer via an older feed.
+    { id: 'fikra', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:fikra', signup: 'https://untrusted.example/signup', model: 'deepseek-v4-1-flash-economy-free', status: 'active' as const, expires: '2099-12-31' }
+  ];
+  const exp = olderAdapters.filter(a => a.tier === 'experimental');
+  for (const a of exp) a.weight = 0.2 / exp.length;
+  const olderFeed = validateRegistry({
+    ...bundledRegistry,
+    adapters: olderAdapters,
+    retired: (bundledRegistry.retired ?? []).filter(id => id !== 'reflection-beam' && id !== 'fikra')
+  });
+  const resolved = resolveRegistryMigrations(olderFeed);
+  expect(resolved.adapters.find(a => a.id === 'reflection-beam')).toMatchObject({
+    install: DECLARATIVE_OPENAI_INSTALL,
+    model: 'reflection/beam-free',
+    signup: bundledRegistry.openAiMigrations!['reflection-beam']!.policyUrl,
+    declarative: bundledRegistry.openAiMigrations!['reflection-beam']
+  });
+  const resolvedFikra = resolved.adapters.find(a => a.id === 'fikra');
+  expect(resolvedFikra).toMatchObject({
+    install: DECLARATIVE_OPENAI_INSTALL,
+    model: 'deepseek-v4-1-flash-economy-free',
+    signup: 'https://fikraapi.co.ke/account/signup',
+    expires: '2026-11-24',
+    declarative: bundledRegistry.openAiMigrations!.fikra
+  });
+  // Even when an older feed marks Fikra active with a future expiry, the baked-in expiry keeps it retired after 2026-11-24.
+  expect(scoutRetired(resolvedFikra!, Date.parse('2026-12-04T00:00:00Z'))).toBe(true);
+  expect(scoutRetired(resolvedFikra!, Date.parse('2026-11-20T00:00:00Z'))).toBe(false);
+  const explicitlyRetired = resolveRegistryMigrations({
+    ...olderFeed,
+    retired: [...(olderFeed.retired ?? []), 'reflection-beam', 'fikra']
+  });
+  expect(explicitlyRetired.adapters.find(a => a.id === 'reflection-beam')?.install).toBe('builtin:reflection-beam');
+  expect(explicitlyRetired.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
 });
 
 it('incorporates live Fly registry updates and advances published past legacy daemon caches', async () => {
@@ -319,6 +358,7 @@ it('publishes Opper and Z.ai as verified declarative OpenAI-compatible adapters'
   const axforge = (bundledRegistry.candidates ?? []).find(candidate => candidate.id === 'axforge');
   expect(axforge?.hints).toContain('id.atom9.com');
   expect(axforge?.hints).toContain('Unlock your free tokens, or pay');
+  expect(axforge?.blockedGate).toMatchObject({ reason: 'card', checkedAt: '2026-12-02' });
 });
 it('never sends an explicit registry override to another host', async () => {
   const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new Error('offline'));
@@ -396,22 +436,22 @@ it('accepts absent, empty and 100 valid candidates without changing their fields
 });
 
 it('keeps no active bundled promotional adapter past its configured expiry', () => {
-  const fikra = resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === 'fikra')!;
-  expect(fikra).toMatchObject({ status: 'inactive', expires: '2026-11-24', install: DECLARATIVE_OPENAI_INSTALL });
+  expect(bundledRegistry.adapters.some(adapter => adapter.id === 'fikra')).toBe(false);
+  expect(bundledRegistry.retired).toContain('fikra');
   expect(publishedRegistry(bundledRegistry).retired).toContain('fikra');
 });
 
 it('reads shipped adapter modalities from the registry', () => {
-  const beam = bundledRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')!;
+  const textSample = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
   const image = ['kilo', 'tokenharbor', 'runcrate', 'cloudflare', 'gemini'];
   for (const id of image) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id)!;
     expect(adapter.modalities).toEqual(['text', 'image']);
     expect(adapterErrors(adapter)).toEqual([]);
   }
-  expect(beam.modalities).toEqual(['text']);
-  expect(adapterErrors({ ...beam, modalities: ['text', 'image'] })).toEqual([]);
-  expect(adapterErrors({ ...beam, modalities: ['image'] })).toEqual([expect.objectContaining({ field: 'modalities' })]);
+  expect(textSample.modalities).toEqual(['text']);
+  expect(adapterErrors({ ...textSample, modalities: ['text', 'image'] })).toEqual([]);
+  expect(adapterErrors({ ...textSample, modalities: ['image'] })).toEqual([expect.objectContaining({ field: 'modalities' })]);
   for (const adapter of bundledRegistry.adapters) {
     if (!image.includes(adapter.id)) expect(adapter.modalities).toEqual(['text']);
   }

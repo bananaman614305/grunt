@@ -62,7 +62,7 @@ it('announces a completed provider while another signup still waits', async () =
 
 it('starts anonymous routes before a reordered registry can fill every worker with Squire login', async () => {
   const login = deferred(), events: [string, boolean][] = [], started: string[] = [];
-  const ids = ['zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'pollinations', 'beatapi', 'perch', 'opencode', 'kilo'];
+  const ids = ['zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'beatapi', 'perch', 'millionseek', 'opencode', 'kilo'];
   const connect = vi.fn(async () => { await login.promise; });
   const verify = vi.fn(async () => {});
   let finished = false;
@@ -89,7 +89,7 @@ it('starts anonymous routes before a reordered registry can fill every worker wi
 
 it('does not occupy a provider worker while an observer verifies a ready route', async () => {
   const providers = deferred(), observer = deferred();
-  const ids = ['kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'pollinations'];
+  const ids = ['kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'beatapi'];
   const started: string[] = [], events: string[] = [];
   let finished = false;
   const pending = setupFallbacks(await fixture({ adapters: ids,
@@ -181,7 +181,7 @@ it('waits for successful provider observers even after an unsupported provider f
 
 it('settles active and unstarted providers as unavailable on cancellation', async () => {
   const hold = deferred(), controller = new AbortController();
-  const ids = ['kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'pollinations'];
+  const ids = ['kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'beatapi'];
   const started: string[] = [], events: [string, boolean][] = [];
   const pending = setupFallbacks(await fixture({ adapters: ids, signal: controller.signal,
     setupProvider: async (_notify, providers) => { started.push(providers![0]!); await hold.promise; return {}; },
