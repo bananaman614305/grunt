@@ -634,18 +634,41 @@ export class Sources {
     let attempted = false;
     let imageBlocked = false;
     let requestSkip: SourceError | undefined;
+    let temporarySkip: SourceError | undefined;
     for (let index = 0; index < candidates.length; index++) {
       signal.throwIfAborted();
       const source = candidates[index]!;
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
-      const blocked = toolBlock ?? (this.pending.has(source.id) ? 'pending_setup'
-        : automatic && this.retired(source.id) ? 'retired' : automatic && this.registeredRouter?.trialBusy(source.id) ? 'trial_in_progress'
-        : imageUnsupported && !textRequest ? 'input_unsupported'
-        : this.chainRouter && this.chainRouter.registered(source.id)
-          && !(automatic ? this.dispatchEligible(source.id) : this.chainRouter.listed(source.id) && !this.disabledModels.has(source.id))
-          ? !this.chainRouter.listed(source.id) ? 'not_listed' : this.disabledModels.has(source.id) ? 'disabled' : 'cooldown' : undefined);
+      const chain = this.chainRouter?.registered(source.id) ? this.chainRouter : undefined;
+      const blocked = toolBlock ?? (imageUnsupported && !textRequest ? 'input_unsupported'
+        : automatic && this.retired(source.id) ? 'retired'
+        : chain && !chain.listed(source.id) ? 'not_listed'
+        : chain && this.disabledModels.has(source.id) ? 'disabled'
+        : this.pending.has(source.id) ? 'pending_setup'
+        : automatic && router?.trialBusy(source.id) ? 'trial_in_progress'
+        : automatic && chain && !this.dispatchEligible(source.id) ? 'cooldown' : undefined);
+      const temporary = blocked === 'pending_setup' || blocked === 'trial_in_progress' || blocked === 'cooldown';
+      const payload = imageUnsupported && textRequest ? textRequest : request;
+      if (!blocked || (automatic && temporary)) {
+        if (source.acceptsRequest && !source.acceptsRequest(payload)) {
+          this.observeRoute(source.id, 'context_not_approved', true);
+          requestSkip = new SourceError('refused', `${source.id} requires approved request context`);
+          if (!automatic) throw requestSkip;
+          skipped.set(source.id, { detail: 'request context needs approval' });
+          continue;
+        }
+        const maxInputTokens = automatic ? this.observation.inputLimit(source) : Infinity;
+        if (source.maxRequestBytes !== undefined && estimatedRequestBytes(payload) > source.maxRequestBytes
+          || Number.isFinite(maxInputTokens) && estimatedInputTokens(payload) > maxInputTokens) {
+          this.observeRoute(source.id, 'request_too_large', true);
+          requestSkip = new RequestError(`${source.id} request exceeds its context or size limit`);
+          if (!automatic) throw requestSkip;
+          skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });
+          continue;
+        }
+      }
       if (blocked) {
         if (blocked === 'input_unsupported') imageBlocked = true;
         this.observeRoute(source.id, blocked, true);
@@ -655,25 +678,11 @@ export class Sources {
         if (hold?.code === 'quota') {
           const retry = Math.max(0, Math.ceil((hold.until - Date.now()) / 1000));
           if (retry < (quota?.retryAfter ?? Infinity)) quota = new SourceError('quota', detail ?? 'Quota limited', retry);
-        } else if (!attempted && !routedFailure) last = new SourceError(code, blocked === 'tools_unsupported' ? NO_TOOL_SOURCE : detail ?? blocked);
+        } else if (!attempted && !routedFailure) {
+          last = new SourceError(code, blocked === 'tools_unsupported' ? NO_TOOL_SOURCE : detail ?? blocked);
+          if (temporary) temporarySkip = last;
+        }
         if (detail) skipped.set(source.id, { detail });
-        continue;
-      }
-      const payload = imageUnsupported && textRequest ? textRequest : request;
-      if (source.acceptsRequest && !source.acceptsRequest(payload)) {
-        this.observeRoute(source.id, 'context_not_approved', true);
-        requestSkip = new SourceError('refused', `${source.id} requires approved request context`);
-        if (!automatic) throw requestSkip;
-        skipped.set(source.id, { detail: 'request context needs approval' });
-        continue;
-      }
-      const maxInputTokens = automatic ? this.observation.inputLimit(source) : Infinity;
-      if (source.maxRequestBytes !== undefined && estimatedRequestBytes(payload) > source.maxRequestBytes
-        || Number.isFinite(maxInputTokens) && estimatedInputTokens(payload) > maxInputTokens) {
-        this.observeRoute(source.id, 'request_too_large', true);
-        requestSkip = new RequestError(`${source.id} request exceeds its context or size limit`);
-        if (!automatic) throw requestSkip;
-        skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });
         continue;
       }
       const preferred = nativePeerAfter(source, index);
@@ -718,7 +727,10 @@ export class Sources {
     if (!attempted && imageBlocked && !routedFailure) {
       throw new RequestError('This conversation contains an image, but no source on this route accepts image input; remove the image or continue in text');
     }
-    if (requestSkip && !attempted && !routedFailure && !quota) throw requestSkip;
+    if (requestSkip && !attempted && !routedFailure && !quota) {
+      if (!temporarySkip) throw requestSkip;
+      last = temporarySkip;
+    }
     const finalError = quota ?? last;
     if (finalError instanceof PoolExhaustedError || finalError instanceof RequestError || finalError.replay === 'unsafe') throw finalError;
     const routedRefused = routedFailure instanceof PoolExhaustedError ? routedFailure.requestRefusedRoutes : [];
