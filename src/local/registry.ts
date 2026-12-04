@@ -10,7 +10,7 @@ import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
 // Only transport-aware clients fetch this projection. Released clients keep
 // using the strict raw registry or one of the earlier Pages projections.
-export const REGISTRY_URL = 'https://grunt.run/v6/registry.json';
+export const REGISTRY_URL = 'https://grunt.run/v7/registry.json';
 // Synchronous read of the private cached registry when newer than the bundle,
 // so synced adapters are recognized before they ship in a release bundle.
 export function readEffectiveRegistry(directory: string): Registry {
@@ -24,7 +24,7 @@ export function readEffectiveRegistry(directory: string): Registry {
     if (!info.isFile() || !hasOwnerMode(info, 0o600) || info.size > 1024 * 1024) return bundledRegistry;
     const saved = JSON.parse(readFileSync(fd, 'utf8')) as { registry?: unknown };
     const cached = validateRegistry(saved.registry);
-    return Date.parse(cached.published) > Date.parse(bundledRegistry.published) ? cached : bundledRegistry;
+    return cached.modelFamilies && Date.parse(cached.published) > Date.parse(bundledRegistry.published) ? cached : bundledRegistry;
   } catch { return bundledRegistry; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
@@ -70,12 +70,12 @@ export class RegistrySync {
     try {
       const saved = JSON.parse(await readFile(join(this.options.directory, 'registry.json'), 'utf8'));
       const registry = validateRegistry(saved.registry);
-      if (this.accepts(registry)) {
+      if (registry.modelFamilies && this.accepts(registry)) {
         this.current = registry;
-        if (this.options.url || saved.feed === 6 || saved.feed === 5) this.legacyFeed = undefined;
+        if (this.options.url || saved.feed === 7 || saved.feed === 6 || saved.feed === 5) this.legacyFeed = undefined;
         else if (saved.feed === 'canonical' || saved.feed === 4 || saved.feed === 3 || saved.feed === 2) this.legacyFeed = saved.feed;
         else this.legacyFeed = 1;
-        this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 6) && typeof saved.etag === 'string' ? saved.etag : undefined;
+        this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 7) && typeof saved.etag === 'string' ? saved.etag : undefined;
       }
     } catch { /* A missing or damaged cache uses the packaged registry. */ }
     this.options.changed?.(this.current);
@@ -92,10 +92,11 @@ export class RegistrySync {
       });
       if (response.status === 200) {
         const source = validateRegistry(await response.json());
+        if (!source.modelFamilies) throw new Error('Missing global model allowlist');
         const registry = this.options.url ? source : publishedRegistry(source);
         if (!this.accepts(registry, true)) throw new Error('Registry unavailable');
         const etag = response.headers.get('ETag') ?? undefined;
-        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: this.options.url ? 'canonical' : 6 }));
+        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: this.options.url ? 'canonical' : 7 }));
         this.current = registry; this.etag = etag; this.legacyFeed = undefined;
         this.options.changed?.(registry);
       } else if (response.status !== 304) {

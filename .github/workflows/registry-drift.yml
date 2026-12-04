@@ -29,7 +29,7 @@ jobs:
           POSTHOG_READ_KEY: ${{ secrets.POSTHOG_READ_KEY }}
         run: |
           node scripts/build-signals.mjs "$RUNNER_TEMP/signals.json" --daily
-          pnpm exec tsx scripts/registry-drift-check.mjs registry/adapters.json .drift-history.json "$RUNNER_TEMP/signals.json" "$RUNNER_TEMP/findings.json"
+          pnpm exec tsx scripts/registry-drift-check.mjs registry/adapters.json --apps registry/v5-apps.json .drift-history.json "$RUNNER_TEMP/signals.json" "$RUNNER_TEMP/findings.json"
           pnpm exec tsx src/registry.ts registry/adapters.json
       - name: Open draft with probe evidence
         env:
@@ -49,7 +49,7 @@ jobs:
           git switch -c "$branch"
           mkdir -p registry/scouting
           cp "$RUNNER_TEMP/findings.json" "registry/scouting/$day.json"
-          git add registry/adapters.json "registry/scouting/$day.json"
+          git add registry/adapters.json registry/v5-apps.json "registry/scouting/$day.json"
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -m "Record daily catalog and fleet findings"

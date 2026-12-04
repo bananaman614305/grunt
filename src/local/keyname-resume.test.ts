@@ -1,3 +1,4 @@
+import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { BrowserSquire } from './setup.js';
 
@@ -25,7 +26,7 @@ function drives(squire: BrowserSquire, answer: (args: Record<string, unknown>) =
 it('offers Zro only its stamped key_name as the name, and resumes an unsure Alias field with it', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2026-11-23T14:54:22Z'));
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: historicalRegistry });
   const calls = drives(squire, args => args.answer === 'kalias_ph_agent_prod_fm_1_t'
     ? { status: 'complete', session_id: 'tab' } : unsure('https://zro.moonmath.ai/api-keys', 'Alias|ph=agent-prod|fm=1', 'kalias_ph_agent_prod_fm_1_t'));
   await expect(squire.runs.start(zroInput)).resolves.toMatchObject({ run: { state: 'completed' } });
@@ -37,7 +38,7 @@ it('offers Zro only its stamped key_name as the name, and resumes an unsure Alia
 });
 
 it('names an optional label field by its own label', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: historicalRegistry });
   const calls = drives(squire, args => args.answer === 'klabel'
     ? { status: 'complete', session_id: 'tab' } : unsure('https://kenari.test/keys', 'Label (opsional)|ph=grunt|fm=1', 'klabel'));
   await squire.signup('kenari', 'https://kenari.test/overview', 'Create one key.', { key_name: 'grunt', model: 'free-model' });
@@ -50,7 +51,7 @@ it.each([
   ['the field is a person\'s name on a sign-up page', 'https://openference.test/sign-up', 'Name|fm=1', { key_name: 'grunt' }],
   ['the field is not a name field', 'https://openference.test/keys', 'Email|fm=1', { key_name: 'grunt' }],
 ])('drops with Squire\'s own question, score and reason when %s', async (_case, url, field, facts) => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: historicalRegistry });
   const calls = drives(squire, () => unsure(url, field, 'kfield'));
   await expect(squire.signup('openference', url, 'Create one key.', facts)).rejects.toThrow('confidence 0.32');
   expect(calls).toHaveLength(1);
@@ -59,7 +60,7 @@ it.each([
 });
 
 it('answers a name field once, then reports Squire\'s stop', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: historicalRegistry });
   const calls = drives(squire, () => unsure('https://zro.moonmath.ai/api-keys', 'Alias|fm=1', 'kalias'));
   await expect(squire.runs.start(zroInput)).resolves.toMatchObject({ run: { state: 'dropped' }, diagnostic: { question, confidence: 0.32 } });
   expect(calls.map(call => call.answer)).toEqual([undefined, 'kalias']);
@@ -69,7 +70,7 @@ it('answers a name field once, then reports Squire\'s stop', async () => {
 it.each(['budget', 'evaluate_timeout'].flatMap(status => ['provisioning', 'signup'].map(path => ({ status, path }))))('retains recovered field facts across $status in $path and clears them after completion', async ({ status, path }) => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2026-11-23T14:54:22Z'));
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: historicalRegistry });
   const provisioning = path === 'provisioning';
   const service = provisioning ? 'zro' : 'kenari';
   const field = provisioning ? 'Alias' : 'Label (opsional)';
@@ -108,7 +109,7 @@ const factQuestion = (field: string) => ({
 });
 
 it.each(['Alias', 'Label', 'Name'])('resumes an offered key_name fact for %s once, using this provider\'s fact', async field => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: historicalRegistry });
   const calls = drives(squire, args => args.answer === 'key_name' ? { status: 'complete', session_id: 'tab' } : factQuestion(field));
   await squire.signup('kenari', 'https://kenari.test/keys', 'Create one key.', { key_name: 'Grunt Free' });
   expect(calls).toHaveLength(2);
@@ -117,7 +118,7 @@ it.each(['Alias', 'Label', 'Name'])('resumes an offered key_name fact for %s onc
 });
 
 it('does not answer an offered key_name without this provider supplying that fact', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: historicalRegistry });
   const calls = drives(squire, () => factQuestion('Alias'));
   await expect(squire.signup('openference', 'https://openference.test/keys', 'Create one key.')).rejects.toThrow('confidence 0.32');
   expect(calls).toHaveLength(1);
@@ -126,7 +127,7 @@ it('does not answer an offered key_name without this provider supplying that fac
 });
 
 it('answers a repeated key_name fact question only once across a polling yield', async () => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: historicalRegistry });
   let turn = 0;
   const calls = drives(squire, () => ++turn === 2 ? { status: 'budget', session_id: 'tab' } : factQuestion('Alias'));
   await expect(squire.runs.start(zroInput)).resolves.toMatchObject({ run: { state: 'running' } });
@@ -137,7 +138,7 @@ it('answers a repeated key_name fact question only once across a polling yield',
 
 // The intent permits fact recovery only for key name/alias/label fields.
 it.each(['Email', 'Password', 'Project', 'Spend limit'])('does not use key_name for an unrelated %s field', async field => {
-  const squire = new BrowserSquire();
+  const squire = new BrowserSquire({ registry: historicalRegistry });
   const calls = drives(squire, () => factQuestion(field));
   await expect(squire.signup('kenari', 'https://kenari.test/keys', 'Create one key.', { key_name: 'grunt' })).rejects.toThrow('confidence 0.32');
   expect(calls.map(call => call.answer)).toEqual([undefined]);

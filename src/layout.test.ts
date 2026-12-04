@@ -8,13 +8,14 @@ import { vetArchive } from "./local/update.js";
 it("tracks only the local app, packaged skill, proof adapters, static site, registry, configuration and release workflows", () => {
   const paths = execFileSync("git", ["ls-files"], { encoding: "utf8" }).trim().split("\n");
   const files = new Set([".gitignore", "CLAUDE.md", "README.md", "VISION.md", "CHANGELOG.md", "package.json", "pnpm-lock.yaml", "tsconfig.json", "eslint.config.js", "vitest.config.ts", "docs/reference.md", "docs/efficiency.md", "docs/router.md", "docs/antseed-vikey-provisioning.md", "docs/providers/freepi.md", "PRODUCT.md", "DESIGN.md", "registry/adapters.json", "proof/freebuff-json-bridge.md", "proof/vetted-onboarding.mjs", "proof/free-api-route.mjs", "proof/nvidia-route.mjs", "proof/opencode-model-pool.mjs"]);
+  files.add("registry/models.json");
   files.add("registry/mcp-tool-proxies.json");
   files.add("registry/v5-apps.json");
-  files.add("registry/v6-kilo.json");
   files.add("scripts/build.mjs");
   files.add("scripts/build-signals.mjs");
   files.add("scripts/fleet-report.mjs");
   files.add("scripts/registry-drift-check.mjs");
+  files.add("scripts/registry-pages.mjs");
   files.add("scripts/smoke-daemon.mjs");
   files.add("scripts/recovery-audit.mjs");
   files.add("scripts/qualify-tool-route.mjs");

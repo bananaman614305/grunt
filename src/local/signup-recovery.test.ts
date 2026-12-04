@@ -1,3 +1,4 @@
+import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,7 +14,7 @@ type Args = Record<string, unknown>;
 const unsure = (options: Record<string, string>) => ({ status: 'low_confidence', session_id: 'tab', question: 'Choose one current target key, or DONE, BLOCKED, NONE_OF_THESE, or WAIT.', options });
 
 it('fills a supplied email once when an unsure drive offers its field', async () => {
-  const squire = new BrowserSquire({ directory });
+  const squire = new BrowserSquire({ registry: historicalRegistry, directory });
   const drives: Args[] = [];
   vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
     if (name !== 'operate_drive') return {};
@@ -29,7 +30,7 @@ it('fills a supplied email once when an unsure drive offers its field', async ()
 });
 
 it('leaves a provider control on an unsure drive to the drive model', async () => {
-  const squire = new BrowserSquire({ directory, background: true });
+  const squire = new BrowserSquire({ registry: historicalRegistry, directory, background: true });
   const answers: unknown[] = [];
   let turn = 0;
   vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
@@ -47,7 +48,7 @@ it('leaves a provider control on an unsure drive to the drive model', async () =
 });
 
 it('never presses an undocumented or paid control on an unsure drive', async () => {
-  const squire = new BrowserSquire({ directory, background: true });
+  const squire = new BrowserSquire({ registry: historicalRegistry, directory, background: true });
   const answers: unknown[] = [];
   vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
     if (name !== 'operate_drive') return {};
@@ -60,7 +61,7 @@ it('never presses an undocumented or paid control on an unsure drive', async () 
 });
 
 it('observes after an unfinished turn so Squire can solve a gated CAPTCHA, unless an operator drives', async () => {
-  const squire = new BrowserSquire({ directory, background: true });
+  const squire = new BrowserSquire({ registry: historicalRegistry, directory, background: true });
   const calls: string[] = [];
   vi.spyOn(squire, 'call').mockImplementation(async name => {
     calls.push(name);
@@ -71,7 +72,7 @@ it('observes after an unfinished turn so Squire can solve a gated CAPTCHA, unles
   expect(calls).toEqual(['operate_drive', 'operate_observe', 'operate_drive', 'operate_finish']);
   await squire.close();
   // An operator observes the page itself; Grunt adds no observation of its own.
-  const driven = new BrowserSquire({ directory, background: true });
+  const driven = new BrowserSquire({ registry: historicalRegistry, directory, background: true });
   const operatorCalls: string[] = [];
   vi.spyOn(driven, 'call').mockImplementation(async name => {
     operatorCalls.push(name);
@@ -88,7 +89,7 @@ it('hands no provider capture pointers to the embedded drive', async () => {
   const session: SignupSession = { apiBaseUrl: 'https://api.example.test', registryBaseUrl: 'https://registry.example.test', accountId: 'a', agentSessionToken: 't', machineToken: 'm', savedAt: new Date().toISOString() };
   const drive = vi.fn(async (_options: Record<string, unknown>) => ({ status: 'completed' as const, service: '100milionseek', url: 'https://100milionseek.top/signup', captured: false, credentials: [] }));
   const createSignupSession = vi.fn(async () => ({ service: '100milionseek', sessionId: 's', currentUrl: null, closed: false, credentials: [], drive, click: vi.fn(), observe: vi.fn(), close: vi.fn(async () => {}) }));
-  const squire = new BrowserSquire({ directory, embeddedRuntime: { createSignupSession: createSignupSession as never } });
+  const squire = new BrowserSquire({ registry: historicalRegistry, directory, embeddedRuntime: { createSignupSession: createSignupSession as never } });
   (squire as unknown as { signupSession: SignupSession }).signupSession = session;
   for (const [service, url] of [['100milionseek', 'https://100milionseek.top/signup'], ['pollinations', 'https://enter.pollinations.ai/keys'], ['zro', 'https://zro.moonmath.ai/overview']] as const) {
     const result = await squire.call('operate_drive', { service, url, goal: 'Create a free key' });
@@ -104,7 +105,7 @@ it('hands no provider capture pointers to the embedded drive', async () => {
 it('stops at once when Squire waits on verification mail this session may not read', async () => {
   const waiting = { status: 'budget', session_id: 'tab', reason: 'drive budget ended while waiting for verification mail' };
   for (const consent of [false, true]) {
-    const squire = new BrowserSquire({ directory, background: true });
+    const squire = new BrowserSquire({ registry: historicalRegistry, directory, background: true });
     (squire as unknown as { signupSession: Partial<SignupSession> }).signupSession = { consentOperatorInboxOtp: consent };
     let drives = 0;
     vi.spyOn(squire, 'call').mockImplementation(async name => {
@@ -121,7 +122,7 @@ it('stops at once when Squire waits on verification mail this session may not re
 });
 
 it('offers a supplied device code under the page code field label once', async () => {
-  const squire = new BrowserSquire({ directory, background: true });
+  const squire = new BrowserSquire({ registry: historicalRegistry, directory, background: true });
   const drives: Args[] = [];
   vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
     if (name !== 'operate_drive') return {};
@@ -137,7 +138,7 @@ it('offers a supplied device code under the page code field label once', async (
 });
 
 it('ends every signup and account-check goal, custom or default, with the free-plan-only rule', async () => {
-  const squire = new BrowserSquire({ directory, background: true });
+  const squire = new BrowserSquire({ registry: historicalRegistry, directory, background: true });
   const goals: unknown[] = [];
   vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
     if (name !== 'operate_drive') return {};

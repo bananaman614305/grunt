@@ -3,7 +3,9 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
-import { candidateErrors, validateRegistry } from '../src/registry.ts';
+export { endpoint } from './qualify-tool-route.mjs';
+import { endpoint, hasCompleteCatalog, passedInstalledQualification } from './qualify-tool-route.mjs';
+import { adapterErrors, bundledModels, candidateErrors, publishedV5Registry, qualificationFingerprint, TIER_TOTALS, validateRegistry } from '../src/registry.ts';
 
 const publicFetch = createPublicHttpsFetcher({});
 const DAY = 86_400_000;
@@ -13,18 +15,6 @@ const observedSnapshotDate = new WeakMap();
 
 // Transient CAPTCHA cooldowns: 24h on attempt 1, 72h on attempt 2, capped at 7d on attempt 3+.
 export const CAPTCHA_BACKOFF_SCHEDULE_MS = [24 * 3_600_000, 72 * 3_600_000, 7 * 24 * 3_600_000];
-
-const publicModels = {
-  opencode: 'https://opencode.ai/zen/v1/models', kilo: 'https://ai-gateway.kilo.ai/api/v1/models',
-  'mistral-vibe': 'https://api.mistral.ai/v1/models', livekit: 'https://agent-gateway.livekit.cloud/v1/models',
-  pollinations: 'https://gen.pollinations.ai/v1/models', beatapi: 'https://api.beatapi.io/v1/models',
-  nous: 'https://inference-api.nousresearch.com/v1/models', numes: 'https://api.numes.ai/api/v1/models',
-  inferbase: 'https://api.inferbase.ai/v1/models', tokenrouter: 'https://api.tokenrouter.com/v1/models',
-  kyrune: 'https://kyrune.com/api/v1/models', axforge: 'https://api.axforge.ai/v1/models',
-  zro: 'https://zro.moonmath.ai/v1/models', tokenharbor: 'https://tokenharbor.ai/v1/models',
-  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/models',
-  zai: 'https://api.z.ai/api/paas/v4/models'
-};
 
 function parseTimestampMs(value) {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -102,21 +92,6 @@ function isGateClearedProbe(probe) {
     || probe.status === 'signup_ok'
     || probe.status === 'qualified'
   );
-}
-
-function hasCompleteCatalog(catalogProbe) {
-  if (!catalogProbe || typeof catalogProbe !== 'object' || catalogProbe.status !== 'ok') return false;
-  if (
-    catalogProbe.incomplete === true
-    || catalogProbe.complete === false
-    || catalogProbe.has_more
-    || catalogProbe.next
-    || catalogProbe.next_page_token
-  ) {
-    return false;
-  }
-  return Array.isArray(catalogProbe.models)
-    && catalogProbe.models.every(id => typeof id === 'string' && id.length > 0);
 }
 
 function confirmsBillingEnded(probeResult) {
@@ -391,16 +366,6 @@ function zeroPriceCheckMode(registry, adapter) {
   return api?.zeroPriceCheck;
 }
 
-export function endpoint(registry, adapter) {
-  const id = typeof adapter === 'string' ? adapter : adapter.id;
-  const api = (typeof adapter === 'object' && adapter ? adapter.declarative : undefined)
-    ?? registry.openAiMigrations?.[id]
-    ?? registry.declarativeMigrations?.[id];
-  const path = api?.modelsEndpoint ?? api?.compatibleApi?.catalogAvailabilityPath;
-  if (api?.baseUrl && path && !path.includes('{')) return new URL(path, api.baseUrl).href;
-  return publicModels[id];
-}
-
 function retiredEndpoint(registry, id, previous, liveProbe) {
   if (typeof liveProbe?.endpoint === 'string') return liveProbe.endpoint;
   // Prefer the last verified endpoint recorded while the adapter was live over static defaults.
@@ -422,10 +387,7 @@ function retiredEndpoint(registry, id, previous, liveProbe) {
 }
 
 export function frontierOffer(row) {
-  const name = row.id.split('/').at(-1);
-  // Only versioned frontier families with explicit generation capabilities qualify.
-  const family = /^(?:deepseek[-_.]v[4-9]|claude[-_.](?:opus|sonnet)|gpt-[5-9]|gemini-[3-9]|qwen-?[3-9](?:[.][0-9]+)?-(?:max|next|(?:coder-)?(?:235|397|480)b)|kimi-k[2-9]|glm-[5-9]|hy[3-9])(?:[.:-]|$)/i;
-  if (!family.test(name) || /guard|moderat|classifi|embed|rerank|reward|safety|tts|image-gen|transcrib/i.test([row.id, row.name, row.type, row.task].join(' '))) return false;
+  if (!bundledModels.some(family => family.aliases.includes(row.id))) return false;
   const chat = Array.isArray(row.endpoint_capabilities) && row.endpoint_capabilities.includes('chat_completions') || row.capabilities?.tool_calling === true
     || ['text-generation', 'conversational'].includes(row.pipeline_tag)
     || Array.isArray(row.architecture?.output_modalities) && row.architecture.output_modalities.includes('text')
@@ -441,13 +403,13 @@ async function probe(url) {
     if (!response.ok) {
       await response.body?.cancel();
       // Google's documented model list requires a bearer key. Its anonymous response can be 404.
-      if (url === publicModels.gemini && response.status === 404) return { status: 'auth-gated', http: response.status };
+      if (url === endpoint({}, 'gemini') && response.status === 404) return { status: 'auth-gated', http: response.status };
       if (response.status === 402) return { status: 'billing_ended', http: 402 };
       return { status: response.status >= 500 ? 'failed' : [401, 403].includes(response.status) ? 'auth-gated' : response.status === 404 ? 'unsupported catalog' : 'unavailable', http: response.status };
     }
     let body;
     try { body = await readBoundedJson(response, signal, 2 * 1024 * 1024); } catch { return { status: 'incomplete catalog' }; }
-    if (!Array.isArray(body.data) || !body.data.every(m => typeof m?.id === 'string') || body.has_more || body.next || body.next_page_token) return { status: 'incomplete catalog' };
+    if (!Array.isArray(body.data) || !body.data.every(m => typeof m?.id === 'string') || body.incomplete === true || body.complete === false || body.has_more || body.next || body.next_page_token || body.nextPageToken) return { status: 'incomplete catalog' };
     const expired = body.data.filter(m => m.expiration_date && Date.parse(m.expiration_date) <= Date.now()).map(m => m.id);
     const models = body.data.map(m => m.id);
     const free = body.data.filter(frontierOffer).map(m => m.id);
@@ -781,6 +743,8 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
 }
 
 export async function scan(registry, history = {}, overlay = {}, date = new Date().toISOString().slice(0, 10), get = probe, options = {}) {
+  const families = registry.modelFamilies ?? bundledModels;
+  const aliases = new Set(families.flatMap(row => row.aliases));
   const liveProbes = options.probes ?? {};
   const nowMs = options.now !== undefined
     ? toTimestampMs(options.now)
@@ -790,7 +754,9 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
   const reports = [];
   const fleetGeneratedAt = overlay?.generatedAt;
 
-  for (const adapter of registry.adapters) {
+  const overlayEntries = options.apps?.adapters ?? [];
+  const allAdapters = [...registry.adapters, ...overlayEntries];
+  for (const adapter of allAdapters) {
     const url = endpoint(registry, adapter);
     // Only model-list APIs are eligible. A candidate can document a disallowed
     // transport before it has an install descriptor.
@@ -814,14 +780,27 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
         zeroPriceCheck: zeroPriceCheckMode(registry, adapter)
       }
     );
+    if (!report.retirement && hasCompleteCatalog(result) && !result.models.some(id => aliases.has(id))) {
+      report.retirement = 'complete catalog contains no allowlisted model';
+      report.evictionSpeed = 'immediate';
+    }
     state[adapter.id] = next;
     reports.push({ ...report, endpoint: url });
   }
 
+  const retiredReportById = new Map(reports.filter(r => !r.candidate && r.retirement).map(r => [r.route, r]));
+  const kept = registry.adapters.filter(a => !retiredReportById.has(a.id)).map(a => structuredClone(a));
+  const usedWeight = { stable: 0, experimental: 0 };
+  for (const entry of allAdapters) {
+    if (!retiredReportById.has(entry.id)) usedWeight[entry.tier] += entry.weight;
+  }
+  const deferredPromotions = [];
   const eligibleCandidates = [];
   const deferredCaptchaCandidates = [];
   const blockedGateCandidates = [];
   const nextCandidates = registry.candidates ? structuredClone(registry.candidates) : undefined;
+  const admitted = [];
+  const admissions = [];
   let candidatesChanged = false;
 
   for (const candidate of nextCandidates ?? []) {
@@ -855,10 +834,31 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
       candidatesChanged = true;
     }
 
-    const url = endpoint(registry, candidate);
-    const result = liveProbe?.catalog ?? await get(url, candidate);
+    const receipt = liveProbe?.adapter;
+    const url = endpoint(registry, receipt?.id === candidate.id ? receipt : candidate);
+    const result = receipt ? await get(url, receipt) : liveProbe?.catalog ?? await get(url, candidate);
     const completeCatalog = hasCompleteCatalog(result);
     const expected = candidate.models ?? [];
+    if (receipt?.id === candidate.id && liveProbe.signupOk === true && !candidate.blockedGate
+      && !isCaptchaProbe(liveProbe) && !structuralGateReason(liveProbe) && completeCatalog
+      && !Object.hasOwn(receipt, 'fit') && !candidateErrors(candidate).length && Array.isArray(liveProbe.qualifications)) {
+      const entry = { ...receipt, signup: candidate.signup, hints: candidate.hints, model: expected[0], models: expected, toolQualified: true };
+      const fingerprint = qualificationFingerprint(entry);
+      if (expected.length && url
+        && expected.every(model => aliases.has(model) && result.models.includes(model)
+          && liveProbe.qualifications.some(report => passedInstalledQualification(report, candidate.id, model, fingerprint)))
+        && !adapterErrors(entry, families).length) {
+        if (usedWeight[entry.tier] + entry.weight > TIER_TOTALS[entry.tier] + 1e-9) {
+          deferredPromotions.push({ route: entry.id, reason: 'tier weight limit', tier: entry.tier,
+            requestedWeight: entry.weight, availableWeight: Math.max(0, TIER_TOTALS[entry.tier] - usedWeight[entry.tier]) });
+        } else {
+          usedWeight[entry.tier] += entry.weight;
+          admitted.push(entry);
+          admissions.push({ adapter: entry, signupOk: true, catalog: { ...result, complete: true, endpoint: url, adapterSha256: fingerprint },
+            qualifications: liveProbe.qualifications.filter(report => expected.some(model => passedInstalledQualification(report, candidate.id, model, fingerprint))) });
+        }
+      }
+    }
     const prev = history[candidate.id];
     const promotions = (result.free ?? []).filter(id => !expected.includes(id) && !prev?.free?.includes(id));
     state[candidate.id] = {
@@ -881,22 +881,15 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     reports.push({ route: candidate.id, candidate: true, status: result.status, http: result.http, endpoint: url, promotions, missing: [] });
   }
 
-  const retiredReportById = new Map(reports.filter(r => !r.candidate && r.retirement).map(r => [r.route, r]));
-  const kept = registry.adapters.filter(a => !retiredReportById.has(a.id)).map(a => structuredClone(a));
-  for (const tier of ['stable', 'experimental']) {
-    const before = registry.adapters.filter(a => a.tier === tier).reduce((s, a) => s + a.weight, 0);
-    const remaining = kept.filter(a => a.tier === tier);
-    const after = remaining.reduce((s, a) => s + a.weight, 0);
-    if (after && after !== before) for (const a of remaining) a.weight = Math.min(1, a.weight * before / after);
-  }
-  const retiredAdapters = registry.adapters.filter(a => retiredReportById.has(a.id));
-  const changed = Boolean(retiredAdapters.length || candidatesChanged);
+  kept.push(...admitted);
+  const retiredAdapters = allAdapters.filter(a => retiredReportById.has(a.id));
+  const changed = Boolean(retiredAdapters.length || candidatesChanged || admitted.length);
   if (changed) {
     const nextPublished = new Date(Math.max((Date.parse(registry.published) || 0) + 1, nowMs)).toISOString();
     const nextRetired = retiredAdapters.length
       ? [...new Set([...(registry.retired ?? []), ...retiredAdapters.map(a => a.id)])]
       : registry.retired;
-    const candidatePatch = nextCandidates !== undefined ? { candidates: nextCandidates } : {};
+    const candidatePatch = nextCandidates !== undefined ? { candidates: nextCandidates.filter(candidate => !admitted.some(entry => entry.id === candidate.id)) } : {};
     const retiredPatch = nextRetired !== undefined ? { retired: nextRetired } : {};
     const proposed = {
       ...registry,
@@ -908,13 +901,17 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     if (registry.version === 1) {
       validateRegistry(proposed);
     }
+    if (options.apps && overlayEntries.some(entry => retiredReportById.has(entry.id))) {
+      options.apps.adapters = overlayEntries.filter(entry => !retiredReportById.has(entry.id));
+      options.apps.published = nextPublished;
+    }
     registry.published = nextPublished;
+    registry.adapters = kept;
     if (retiredAdapters.length) {
-      registry.adapters = kept;
       registry.retired = nextRetired;
     }
-    if (candidatesChanged && nextCandidates !== undefined) {
-      registry.candidates = nextCandidates;
+    if ((candidatesChanged || admitted.length) && nextCandidates !== undefined) {
+      registry.candidates = proposed.candidates;
     }
   }
 
@@ -998,11 +995,13 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     changed,
     state,
     reports,
+    admissions,
     retirements,
     probations,
     promotions,
     reentries,
     eligibleCandidates,
+    deferredPromotions,
     deferredCaptchaCandidates,
     blockedGateCandidates
   };
@@ -1021,6 +1020,7 @@ export function parseDriftCliArgs(argv = process.argv.slice(2)) {
     allowPositionals: true,
     options: {
       registry: { type: 'string' },
+      apps: { type: 'string' },
       history: { type: 'string' },
       signals: { type: 'string' },
       report: { type: 'string' },
@@ -1032,6 +1032,7 @@ export function parseDriftCliArgs(argv = process.argv.slice(2)) {
     }
   });
   return {
+    appsPath: values.apps,
     registryPath: values.registry ?? positionals[0] ?? 'registry/adapters.json',
     historyPath: values.history ?? positionals[1],
     signalsInput: values.signals ?? positionals[2],
@@ -1058,21 +1059,28 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     : cli.date !== undefined ? toTimestampMs(cli.date) : Date.now();
   const date = cli.date ?? new Date(nowMs).toISOString().slice(0, 10);
   const getter = fixtures ? async (_, target) => fixtures[target.id] ?? { status: 'unavailable' } : undefined;
-  const result = await scan(registry, history, signals, date, getter, { probes, now: nowMs });
+  const apps = cli.appsPath ? JSON.parse(await readFile(cli.appsPath, 'utf8')) : undefined;
+  if (apps) publishedV5Registry(registry, apps, nowMs);
+  const previousApps = JSON.stringify(apps);
+  const result = await scan(registry, history, signals, date, getter, { probes, now: nowMs, apps });
+  if (apps) publishedV5Registry(registry, apps, nowMs);
 
   // Validate the resulting registry before persisting either the registry or sweep history.
   validateRegistry(registry);
 
   if (!cli.dryRun) {
+    if (cli.appsPath && JSON.stringify(apps) !== previousApps) await writeFile(cli.appsPath, JSON.stringify(apps, null, 2) + '\n');
     if (cli.historyPath) await writeFile(cli.historyPath, JSON.stringify(result.state));
     if (result.changed) await writeFile(cli.registryPath, JSON.stringify(registry, null, 2) + '\n');
   }
 
   const leads = result.reports.filter(r => r.retirement || r.probation || r.reentry || r.promotions.length || r.missing.length);
-  if (cli.reportPath && !cli.dryRun && (leads.length || result.changed)) {
+  if (cli.reportPath && !cli.dryRun && (leads.length || result.changed || result.deferredPromotions.length)) {
     await writeFile(cli.reportPath, JSON.stringify({
       date: result.date,
       findings: leads,
+      admissions: result.admissions,
+      deferredPromotions: result.deferredPromotions,
       retirements: result.retirements,
       probations: result.probations,
       promotions: result.promotions,
@@ -1088,6 +1096,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     probations: result.probations,
     promotions: result.promotions,
     reentries: result.reentries,
+    deferredPromotions: result.deferredPromotions,
     eligibleCandidates: result.eligibleCandidates,
     deferredCaptchaCandidates: result.deferredCaptchaCandidates,
     blockedGateCandidates: result.blockedGateCandidates,

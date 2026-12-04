@@ -1,3 +1,4 @@
+import { registryWithPool } from './fixtures/model-registry.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,7 +23,7 @@ let directory: string;
 function source(fetcher: typeof fetch, deepSeekFlash = false, useCatalogFixture = true) {
   const withCatalog: typeof fetch = (url, init) => useCatalogFixture && String(url).endsWith('/models')
     ? Promise.resolve(Response.json({ data: [offer] })) : fetcher(url, init);
-  return new Numes({ directory, fetcher: withCatalog, deepSeekFlash, loadGrant: async () => ({ base_url: 'https://api.numes.ai', token: 'test-token' }) });
+  return new Numes({ directory, registry: () => registryWithPool('numes', [model, NUMES_DEEPSEEK_FLASH_MODEL]), fetcher: withCatalog, deepSeekFlash, loadGrant: async () => ({ base_url: 'https://api.numes.ai', token: 'test-token' }) });
 }
 
 function exactEndpoint(details = endpoint, capturedAt = Date.now(), stale = false) {
@@ -157,8 +158,8 @@ it('allows the private Flash selector only in an exact Numes configuration', asy
   const selected = configure({ ...env, GRUNT_NUMES_MODEL: NUMES_DEEPSEEK_FLASH_MODEL });
   expect(primary.sources.map(adapter => adapter.id)).toEqual(['numes']);
   expect(selected.sources.map(adapter => adapter.id)).toEqual(['numes']);
-  expect(primary.status().sources.find(adapter => adapter.id === 'numes')).toMatchObject({ model: 'Free model rotation' });
-  expect(selected.status().sources.find(adapter => adapter.id === 'numes')).toMatchObject({ model: NUMES_DEEPSEEK_FLASH_MODEL });
+  expect(primary.status().sources.find(adapter => adapter.id === 'numes')).toMatchObject({ model });
+  expect(selected.status().sources.find(adapter => adapter.id === 'numes')).toMatchObject({ model });
   expect(() => configure({ ...env, GRUNT_NUMES_MODEL: NUMES_DEEPSEEK_FLASH_MODEL.slice(0, -5) })).toThrow('exact Numes-only');
   expect(() => configure({ ...env, GRUNT_SOURCES: 'numes,zro', GRUNT_NUMES_MODEL: NUMES_DEEPSEEK_FLASH_MODEL })).toThrow('exact Numes-only');
   await Promise.all([primary.close(), selected.close()]);

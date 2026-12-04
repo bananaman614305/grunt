@@ -1,3 +1,4 @@
+import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,7 @@ import {
   scan,
   screenCandidate
 } from '../../scripts/registry-drift-check.mjs';
-import { TIER_TOTALS, bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
+import { registryForRelease, bundledRegistry, qualificationFingerprint, publishedRegistry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 
 const DAY_MS = 24 * 3_600_000;
@@ -34,6 +35,89 @@ function healthyAdapterCatalog(target: { model?: string; models?: string[] }) {
   const models = target.models ?? (target.model ? [target.model] : []);
   return { status: 'ok', http: 200, models, free: [] };
 }
+
+it.each(['signup', 'qualification', 'catalog', 'changed endpoint', 'full tier', 'all'])('promotes only with complete scout evidence (%s)', async gate => {
+  const registry = baseRegistry();
+  const originalWeights = new Map(registry.adapters.map(entry => [entry.id, entry.weight]));
+  const model = 'deepseek-v4.1-flash-free';
+  const id = 'scout-probe';
+  const candidate = { id, signup: 'https://example.org/signup', hints: 'Complete signup.', models: [model] };
+  registry.candidates = [candidate];
+  const beforeSweep = JSON.stringify(registry);
+  const choices = ['auto', 'required', 'read_file', 'read_snapshot', 'required', 'apply_edit', 'required', 'auto'];
+  const report = { target: id, mode: 'grunt', qualified: true, turns: choices.map((toolChoice, index) => ({
+    scenario: index < 4 ? 'tool-choice' : 'repair-then-verify', turn: index < 4 ? 1 : index - 3,
+    toolChoice, passed: true, ttftMs: 25, model, adapterSha256: ''
+  })) };
+  if (gate === 'qualification') report.turns.pop();
+  const probes = { [id]: {
+    signupOk: gate !== 'signup', qualifications: [report],
+    adapter: { id, install: 'declarative:openai', kind: 'model', tier: gate === 'full tier' ? 'stable' : 'experimental', weight: 0.01,
+      modalities: ['text'], expires: '2027-01-01', declarative: { baseUrl: 'https://example.org', apiPath: '/v1/chat/completions', modelsEndpoint: '/v1/models',
+        zeroPriceCheck: 'none', stream: true, disclosure: 'Requests go to Example.', policyVersion: 'v1', policyUrl: 'https://example.org/policy' } },
+    catalog: { status: 'ok', models: gate === 'catalog' ? ['unlisted:free'] : [model] }
+  } };
+  const receipt = probes[id]!;
+  const entry = { ...receipt.adapter, signup: candidate.signup, hints: candidate.hints, model, models: [model] } as Registry['adapters'][number];
+  for (const turn of report.turns) turn.adapterSha256 = qualificationFingerprint(entry);
+  if (gate === 'changed endpoint') receipt.adapter.declarative.baseUrl = 'https://changed.example.org';
+  const result = await scan(registry, {}, {}, '2026-12-04', async (url: string, adapter) =>
+    gate === 'full tier' && adapter.id === 'beatapi' ? { status: 'ok', models: [] } : url === receipt.adapter.declarative.baseUrl + '/v1/models' ? receipt.catalog : { status: 'failed' }, { probes });
+  expect(result.admissions.length).toBe(gate === 'all' ? 1 : 0);
+  expect(registry.adapters.some(entry => entry.id === id)).toBe(gate === 'all');
+  expect(registry.candidates.some(entry => entry.id === id)).toBe(gate !== 'all');
+  if (gate === 'full tier') {
+    expect(result.deferredPromotions).toContainEqual(expect.objectContaining({ route: id, tier: 'stable', reason: 'tier weight limit' }));
+    const dir = await makeTempDir(), input = join(dir, 'registry.json'), findings = join(dir, 'findings.json');
+    await writeFile(input, beforeSweep);
+    execFileSync(process.execPath, ['--import', 'tsx', 'scripts/registry-drift-check.mjs', input, '--report', findings,
+      '--date', '2026-12-04', '--probes', JSON.stringify(probes),
+      '--fixtures', JSON.stringify({ [id]: receipt.catalog, beatapi: { status: 'ok', models: [] } })]);
+    expect(JSON.parse(await readFile(input, 'utf8')).retired).toContain('beatapi');
+    expect(JSON.parse(await readFile(findings, 'utf8')).deferredPromotions).toEqual(result.deferredPromotions);
+    expect(registry.retired).toContain('beatapi');
+    for (const adapter of registry.adapters) expect(adapter.weight).toBe(originalWeights.get(adapter.id));
+  }
+  if (gate === 'all') {
+    for (const adapter of registry.adapters) expect(adapter.weight).toBe(originalWeights.get(adapter.id) ?? entry.weight);
+    const directory = await makeTempDir();
+    const [admission] = result.admissions;
+    for (const [change, publish] of [
+      [{}, true], [{ endpoint: 'https://different.example/models' }, false],
+      [{ complete: false }, false], [{ complete: undefined }, false], [{ next_page_token: 'page2' }, false]
+    ] as const) {
+      await writeFile(join(directory, '2026-12-04.json'), JSON.stringify({ admissions: [
+        { ...admission, catalog: { ...admission.catalog, ...change } }
+      ] }));
+      const released = await registryForRelease(registry, directory);
+      expect(released.adapters.some(adapter => adapter.id === id)).toBe(publish);
+    }
+  }
+});
+
+it.each([
+  { status: 'ok', models: ['unlisted:free'], retired: true },
+  { status: 'ok', models: [], incomplete: true, retired: false },
+  { status: 'failed', retired: false }
+])('retires only on a complete catalog with no admitted alias (%j)', async result => {
+  const registry = baseRegistry();
+  await scan(registry, {}, {}, '2026-12-04', async (_url, target) => target.id === 'kilo' ? result : { status: 'failed' });
+  expect(registry.retired?.includes('kilo')).toBe(result.retired);
+});
+
+it.each([true, false])('writes a Hermes retirement only for a complete live catalog (available %s)', async available => {
+  const dir = await makeTempDir();
+  const apps = JSON.parse(await readFile(new URL('../../registry/v5-apps.json', import.meta.url), 'utf8'));
+  const basePath = join(dir, 'registry.json'), appsPath = join(dir, 'apps.json');
+  await writeFile(basePath, JSON.stringify(baseRegistry()));
+  await writeFile(appsPath, JSON.stringify(apps));
+  const hermes = available ? { status: 'ok', models: ['unlisted'] } : { status: 'failed', http: 503 };
+  execFileSync(process.execPath, ['--import', 'tsx', 'scripts/registry-drift-check.mjs', basePath, '--apps', appsPath,
+    '--fixtures', JSON.stringify({ hermes }), '--date', '2026-12-04'], { stdio: 'pipe' });
+  const stored = JSON.parse(await readFile(appsPath, 'utf8'));
+  expect(stored.adapters.some((a: { id: string }) => a.id === 'hermes')).toBe(!available);
+  expect(JSON.parse(await readFile(basePath, 'utf8')).retired.includes('hermes')).toBe(available);
+});
 
 describe('candidate gate screening and CAPTCHA retry backoff', () => {
   it('computes 24h -> 72h -> 7d capped CAPTCHA backoff and re-enables candidates after cooldown without setting blockedGate', async () => {
@@ -384,8 +468,9 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     )).toMatchObject({ retire: true, speed: 'quorum', reason: 'consecutive daily probe and fleet failures' });
   });
 
-  it('immediately evicts confirmed HTTP 402 / billing_ended and paid catalog transitions while preserving 0.8 / 0.2 tier weights', async () => {
+  it('immediately evicts confirmed HTTP 402 / billing_ended and paid catalog transitions while preserving surviving weights', async () => {
     const registry = baseRegistry();
+    const weights = new Map(registry.adapters.map(entry => [entry.id, entry.weight]));
     expect(registry.adapters.some(a => a.id === 'zro' && a.tier === 'stable')).toBe(true);
     expect(registry.adapters.some(a => a.id === 'beatapi' && a.tier === 'experimental')).toBe(true);
 
@@ -418,10 +503,7 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     expect(registry.adapters.some(a => a.id === 'zro' || a.id === 'beatapi')).toBe(false);
     expect(registry.retired).toEqual(expect.arrayContaining(['zro', 'beatapi']));
 
-    const stableSum = registry.adapters.filter(a => a.tier === 'stable').reduce((sum, a) => sum + a.weight, 0);
-    const experimentalSum = registry.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0);
-    expect(stableSum).toBeCloseTo(TIER_TOTALS.stable, 12);
-    expect(experimentalSum).toBeCloseTo(TIER_TOTALS.experimental, 12);
+    for (const adapter of registry.adapters) expect(adapter.weight).toBe(weights.get(adapter.id));
     expect(validateRegistry(registry)).toEqual(registry);
     // Adapters retired in this same sweep are not reported as re-entries.
     expect(result.reentries.some((r: { route: string }) => r.route === 'zro' || r.route === 'beatapi')).toBe(false);
@@ -590,7 +672,12 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     // Live endpoint change before retirement: zai has a static publicModels fallback,
     // so re-entry must probe the migrated live endpoint recorded in sweep history instead.
     const registry = baseRegistry();
-    const zai = registry.adapters.find(a => a.id === 'zai')!;
+    const zai = historicalAdapter('zai');
+    registry.modelFamilies!.push({ family: 'Historical Z.ai', aliases: [zai.model!] });
+    const peer = registry.adapters.find(entry => entry.tier === zai.tier)!;
+    zai.weight = peer.weight;
+    registry.adapters.splice(registry.adapters.indexOf(peer), 1, zai);
+    registry.retired = registry.retired?.filter(id => id !== 'zai');
     zai.declarative = {
       ...zai.declarative!,
       baseUrl: 'https://v5.z.ai',
@@ -780,7 +867,7 @@ describe('CLI compatibility and structured runner output', () => {
     const tokenharborModel = initial.adapters.find(a => a.id === 'tokenharbor')!.model!;
     await writeFile(fixturesPath, JSON.stringify({
       tokenharbor: { status: 'ok', http: 200, models: [tokenharborModel], free: [tokenharborModel] },
-      kilo: { status: 'ok', http: 200, models: ['kilo-free'], free: [] },
+      kilo: { status: 'ok', http: 200, models: ['particle-ai/particle-1:free'], free: [] },
       runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
     }));
 
@@ -827,7 +914,7 @@ describe('CLI compatibility and structured runner output', () => {
     await writeFile(fixturesPath, JSON.stringify({
       tokenharbor: { status: 'ok', http: 200, models: [], free: [] },
       livekit: { status: 'billing_ended', http: 402 },
-      kilo: { status: 'ok', http: 200, models: ['kilo-free'], free: [] },
+      kilo: { status: 'ok', http: 200, models: ['particle-ai/particle-1:free'], free: [] },
       runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
     }));
     const day3 = runCli([
@@ -877,7 +964,7 @@ describe('CLI compatibility and structured runner output', () => {
     await writeFile(overlapRegistryPath, `${JSON.stringify(initial, null, 2)}\n`);
     await writeFile(rerunRegistryPath, `${JSON.stringify(initial, null, 2)}\n`);
     await writeFile(fixturesPath, JSON.stringify({
-      kilo: { status: 'ok', http: 200, models: ['kilo-free'], free: [] },
+      kilo: { status: 'ok', http: 200, models: ['particle-ai/particle-1:free'], free: [] },
       runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
     }));
 

@@ -1641,7 +1641,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         recordReuse(provider, result);
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAdapter(declarative) && declarative.declarative.anonymousGateway === 'kilo') {
-        await verifyKiloAccess({ pinned: declarative, ...signalOpt });
+        await verifyKiloAccess({ registry: () => currentRegistry, pinned: declarative, ...signalOpt });
         notify(`${declarative.declarative.name ?? provider}: exact free access verified; no account or API key required`);
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAdapter(declarative) && declarative.declarative.compatibleApi?.accountPath) {
@@ -1649,7 +1649,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
         providers = providers.filter(id => id !== provider);
       } else if (isDeclarativeAdapter(declarative) && !declarative.declarative.compatibleApi) {
         recordReuse(provider, await setupDeclarativeApi(declarative, {
-          directory: location, squire, notify, background: options.background ?? false,
+          directory: location, squire, notify, registry: () => currentRegistry, background: options.background ?? false,
           connect: ensureConnected, ...signalOpt
         }));
         providers = providers.filter(id => id !== provider);
@@ -1668,8 +1668,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     const standaloneHandlers: [string, () => Promise<unknown>][] = [
       ['antseed-vikey', () => setupAntseedVikey({ directory: location, dataSharingApproved: approved, notify, ...signalOpt })],
       ['kilo', async () => {
-        const models = currentRegistry.adapters.find(adapter => adapter.id === 'kilo')?.models;
-        await verifyKiloAccess({ ...(models ? { models } : {}), ...signalOpt });
+        await verifyKiloAccess({ registry: () => currentRegistry, ...signalOpt });
         notify('Kilo: free model access verified; no account or API key required');
       }],
       ['ifm', () => setupIfm({ directory: location, squire, notify, background: options.background ?? false, connect: ensureConnected, ...signalOpt })],

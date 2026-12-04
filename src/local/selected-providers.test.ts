@@ -1,4 +1,4 @@
-import { legacyFikraRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
+import { historicalRegistry, legacyFikraRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -145,6 +145,7 @@ it('uses a validated Kilo model pool in setup and inference when Particle is abs
   const kilo = feed.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
   kilo.models = [promoted];
+  feed.modelFamilies!.push({ family: 'Test model', aliases: [promoted] });
   const registry = validateRegistry(feed);
   const directory = await mkdtemp(join(tmpdir(), 'grunt-promoted-kilo-'));
   const pool = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'kilo' }, () => registry);
@@ -177,7 +178,7 @@ it('gates Beam on the exact live $0 offer and never uses a Kilo grant', async ()
         usage: { prompt_tokens: 3, completion_tokens: 1, cost: 0, cost_details: {
           upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0,
         } } }));
-    const source = new Kilo({ directory, fetcher, pinned: migratedAdapter('reflection-beam') });
+    const source = new Kilo({ directory, registry: historicalRegistry, fetcher, pinned: migratedAdapter('reflection-beam') });
     await expect(source.complete(req, signal)).rejects.toMatchObject({ code: 'refused' });
     expect(fetcher).not.toHaveBeenCalled();
     await recordDataSharingConsent(directory, ['reflection-beam']);

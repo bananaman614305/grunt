@@ -1,3 +1,4 @@
+import { registryWithPool } from './fixtures/model-registry.js';
 import { claudeCodeRequest } from './fixtures/claude-code-tools.js';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -29,7 +30,7 @@ it('bounds ordinary denied account checks and rediscovers restored access at the
   vi.useFakeTimers({ toFake: ['Date'] });
   const start = Date.now(), restoredAt = start + 10_000;
   const fetcher = vi.fn(async () => Date.now() < restoredAt ? new Response(null, { status: 403 }) : Response.json(usage()));
-  const beat = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher: withModels(fetcher) });
+  const beat = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher: withModels(fetcher) });
   const store = await DiagnosticsStore.open({ directory: join(await realpath(directory), 'diagnostics'), runtimeVersion: '0.10.9' });
   const status = new SourceStatus([beat.id]), admission = new SourceAvailability(status);
   try {
@@ -55,7 +56,7 @@ it('bounds ordinary denied account checks and rediscovers restored access at the
 function fixture(answer: unknown = completion(), balances = [usage(), usage()]) {
   const calls: { url: string; init?: RequestInit }[] = [];
   const fetcher = vi.fn(async (url: unknown, init?: RequestInit) => { calls.push({ url: String(url), ...(init ? { init } : {}) }); return new Response(JSON.stringify(String(url).endsWith('/usage') ? balances.shift() ?? usage() : answer), { status: 200 }); }) as unknown as typeof fetch;
-  const source = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher: withModels(fetcher) });
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher: withModels(fetcher) });
   return { source, fetcher, calls };
 }
 function rotatingFixture(respond: (model: string) => Response | Promise<Response> = model => Response.json(completion({ model })), timeout = 5000) {
@@ -68,7 +69,7 @@ function rotatingFixture(respond: (model: string) => Response | Promise<Response
     dispatched.push(model);
     return respond(model);
   });
-  const source = new BeatAPI({ directory, fetcher, now: () => now, timeout });
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, fetcher, now: () => now, timeout });
   return { source, dispatched, advance: (ms: number) => { now += ms; } };
 }
 it('routes only the explicit free model through Grunt with provider-default output without spending signup credit', async () => {
@@ -186,7 +187,7 @@ it.each([
 });
 it('availability performs nonbillable checks only and zero balance is supported', async () => {
   const fetcher = vi.fn(async () => new Response(JSON.stringify(usage(0))));
-  const source = new BeatAPI({ directory, loadGrant: async () => ({ ...grant(), baseline_balance: 0, credit_provenance: 'zero' }), fetcher: withModels(fetcher) });
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => ({ ...grant(), baseline_balance: 0, credit_provenance: 'zero' }), fetcher: withModels(fetcher) });
   expect(await source.available()).toBe(true); expect(fetcher).toHaveBeenCalledTimes(1); expect(String(fetcher.mock.calls[0]?.[0] ?? '')).not.toContain('completions');
 });
 it.each([{ settled: 1 }, { balance: 3 }, { extra: { lifetime_paid: 10 } }, { extra: { payment_method_present: true } }, { extra: { auto_recharge: true } }])('rejects paid or billed account metadata %j before inference', async ({ balance, settled, extra }) => {
@@ -201,7 +202,7 @@ it.each(['deepseek-v4.1-flash', 'deepseek-flash', 'glm-5.3-flash-free'])('reject
 });
 it('returns rate failures immediately, honors cooldown, and allows router fallback', async () => {
   const fetcher = vi.fn(async (url: unknown) => String(url).endsWith('/usage') ? new Response(JSON.stringify(usage())) : new Response('upstream-secret-never-echo', { status: 429, headers: { 'Retry-After': '91' } }));
-  const source = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher });
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher });
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 91 });
   const next = { id: 'next', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
   expect(await new Sources([source, next]).complete({ ...request(), model: 'grunt' }, new AbortController().signal)).toEqual({ text: 'fallback' }); expect(fetcher).toHaveBeenCalledTimes(2);
@@ -223,20 +224,20 @@ it('requires current consent before metadata or inference', async () => {
 it('cancels stalled body reads and sanitizes upstream failures', async () => {
   const controller = new AbortController();
   const fetcher = vi.fn(async () => new Response(new ReadableStream({ start() {} })));
-  const source = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher });
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher });
   const pending = source.complete(request(), controller.signal); await vi.waitFor(() => expect(fetcher).toHaveBeenCalled()); controller.abort(); await expect(pending).rejects.toBeDefined(); await source.close();
-  const broken = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher: async () => { throw new Error('sk-secret private payload'); } });
+  const broken = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher: async () => { throw new Error('sk-secret private payload'); } });
   await expect(broken.complete(request(), new AbortController().signal)).rejects.toThrow('BeatAPI account check failed');
 });
 it('enforces shutdown and request timeouts during metadata fetch', async () => {
   const fetcher = vi.fn(async () => new Promise<Response>(() => {}));
-  const source = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher });
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher });
   const pending = source.complete(request(), new AbortController().signal); await vi.waitFor(() => expect(fetcher).toHaveBeenCalled()); await source.close(); await expect(pending).rejects.toMatchObject({ code: 'cancelled' });
-  const timed = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher, timeout: 5 }); await expect(timed.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
+  const timed = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher, timeout: 5 }); await expect(timed.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
 });
 it('bounds upstream response size', async () => {
   const fetcher = vi.fn(async () => new Response('sk-secret', { headers: { 'Content-Length': '999999999' } }));
-  const source = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher }); await expect(source.complete(request(), new AbortController().signal)).rejects.toThrow('supported size');
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher }); await expect(source.complete(request(), new AbortController().signal)).rejects.toThrow('supported size');
 });
 it('writes private receipts and rejects links, modes, stale billing and arbitrary grant hosts', async () => {
   const saved = grant(); await writeBeatAPIGrant(saved, directory); expect(await readBeatAPIGrant(directory)).toEqual(saved); expect((await readFile(beatapiGrantPath(directory), 'utf8'))).toContain('synthetic-private-grant');
@@ -262,7 +263,7 @@ it('accepts direct verified HTTPS origin api.beatapi.io without copying the raw 
     if (String(url).endsWith('/models')) return modelsReply();
     return Response.json(String(url).endsWith('/usage') ? usage() : completion());
   });
-  const source = new BeatAPI({ directory, fetcher });
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, fetcher });
   try {
     const reply = await source.complete(request(), AbortSignal.timeout(1000));
     expect(reply.text).toBe('hello');
@@ -287,12 +288,12 @@ it('sanitizes cancellation reasons and times out a stalled inference fetch', asy
   const cancelled = new AbortController(); cancelled.abort('sk-cancel-secret'); const f = fixture();
   await expect(f.source.complete(request(), cancelled.signal)).rejects.toThrow('BeatAPI request cancelled'); expect(f.calls).toHaveLength(0);
   const fetcher = vi.fn(async (url: unknown) => String(url).endsWith('/usage') ? new Response(JSON.stringify(usage())) : new Promise<Response>(() => {}));
-  const source = new BeatAPI({ directory, loadGrant: async () => grant(), fetcher, timeout: 20 });
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher, timeout: 20 });
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
 });
 it('rejects expired account verification before inference', async () => {
   const fetcher = vi.fn(async () => new Response(JSON.stringify(usage())));
-  const source = new BeatAPI({ directory, fetcher: withModels(fetcher), loadGrant: async () => ({ ...grant(), verified_at: '2020-01-01T00:00:00.000Z' }) });
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, fetcher: withModels(fetcher), loadGrant: async () => ({ ...grant(), verified_at: '2020-01-01T00:00:00.000Z' }) });
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'logged_out' }); expect(fetcher).not.toHaveBeenCalled();
 });
 
@@ -309,7 +310,7 @@ it('configures tighter first-output cutoff, slowUpstream escalation, and HTTP 20
 it.skipIf(process.platform === 'win32')('rejects FIFO grants promptly so availability, cancellation and shutdown cannot block', async () => {
   execFileSync('mkfifo', ['-m', '600', beatapiGrantPath(directory)]);
   await expect(readBeatAPIGrant(directory)).rejects.toMatchObject({ code: 'logged_out' });
-  const fetcher = vi.fn(async () => new Response(JSON.stringify(usage()))), source = new BeatAPI({ directory, fetcher });
+  const fetcher = vi.fn(async () => new Response(JSON.stringify(usage()))), source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, fetcher });
   expect(await source.available()).toBe(false);
   const controller = new AbortController(), pending = source.complete(request(), controller.signal);
   const cancelled = expect(pending).rejects.toMatchObject({ code: 'cancelled' }); controller.abort('synthetic cancellation');

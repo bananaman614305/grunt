@@ -1,10 +1,10 @@
+import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { CLOUDFLARE_GEMMA, readCloudflareGrant, writeCloudflareGrant, setupCloudflare } from './fixtures/compatible-api.js';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { configure } from './main.js';
@@ -37,23 +37,15 @@ const toolStream = (model = CLOUDFLARE_GEMMA) => new Response([
   'data: [DONE]\n\n'
 ].join(''), { headers: { 'Content-Type': 'text/event-stream' } });
 
-it('ships Cloudflare Workers AI Gemma 4 as an image and function-tool route', () => {
-  const adapter = bundledRegistry.adapters.find(entry => entry.id === 'cloudflare')!;
-  expect(adapter).toMatchObject({ kind: 'model', install: 'builtin:cloudflare', model: CLOUDFLARE_GEMMA, modalities: ['text', 'image'] });
-  expect(configure({}).sources.some(source => source.id === 'cloudflare')).toBe(true);
+it('omits retired Cloudflare from the configured pool', () => {
+  expect(configure({}).sources.some(source => source.id === 'cloudflare')).toBe(false);
 });
 
-it('routes an explicit image+tool request to the account Workers AI endpoint and skips it for automatic tool coding draws', async () => {
+it('routes an explicit image and tool request through the historical Workers AI adapter', async () => {
   const path = await directory(); await writeCloudflareGrant(grant, path);
   const fetcher = vi.fn<typeof fetch>(async () => toolStream());
-  const sources = new Sources([new DeclarativeApi('cloudflare', { directory: path, fetcher })], { registry: () => bundledRegistry });
+  const sources = new Sources([new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: path, fetcher })], { registry: historicalRegistry });
   try {
-    const auto = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
-    });
-    expect(auto.status).toBe(402);
-    expect(fetcher).not.toHaveBeenCalled();
-
     const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, model: 'cloudflare' })
     });
@@ -72,7 +64,7 @@ it('routes an explicit image+tool request to the account Workers AI endpoint and
 
 it('does not credit a different model to the pinned Gemma route', async () => {
   const path = await directory(); await writeCloudflareGrant(grant, path);
-  const source = new DeclarativeApi('cloudflare', { directory: path, fetcher: async () => toolStream('@cf/qwen/qwen3-30b-a3b-fp8') });
+  const source = new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: path, fetcher: async () => toolStream('@cf/qwen/qwen3-30b-a3b-fp8') });
   await expect(source.complete({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000)))
     .rejects.toMatchObject({ code: 'upstream' });
 });
@@ -80,12 +72,12 @@ it('does not credit a different model to the pinned Gemma route', async () => {
 it('refuses without data-sharing approval and stays unavailable without an account receipt', async () => {
   const unapproved = await directory(false); await writeCloudflareGrant(grant, unapproved);
   const fetcher = vi.fn<typeof fetch>();
-  const source = new DeclarativeApi('cloudflare', { directory: unapproved, fetcher });
+  const source = new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: unapproved, fetcher });
   expect(await source.available()).toBe(false);
   await expect(source.complete({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: unapproved, stream: false }, AbortSignal.timeout(1000)))
     .rejects.toMatchObject({ code: 'refused' });
   expect(fetcher).not.toHaveBeenCalled();
-  expect(await new DeclarativeApi('cloudflare', { directory: await directory() }).available()).toBe(false);
+  expect(await new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: await directory() }).available()).toBe(false);
 });
 
 it('keeps a private receipt and rejects an account ID that is not a valid cloudflare account ID', async () => {
@@ -102,9 +94,9 @@ it('rests until 00:00 UTC after the daily free Neuron allocation is used, but no
   const path = await directory(); await writeCloudflareGrant(grant, path);
   const limited = (code: number) => async () => Response.json({ success: false, errors: [{ code, message: 'limited' }] }, { status: 429 });
   const request = { model: 'grunt', messages: [{ role: 'user' as const, content: 'hi' }], tools: [], cwd: path, stream: false };
-  await expect(new DeclarativeApi('cloudflare', { directory: path, fetcher: limited(3036) }).complete(request, AbortSignal.timeout(1000)))
+  await expect(new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: path, fetcher: limited(3036) }).complete(request, AbortSignal.timeout(1000)))
     .rejects.toMatchObject({ code: 'quota', retryAfter: 2 * 3600 });
-  const busy = await new DeclarativeApi('cloudflare', { directory: path, fetcher: limited(3040) }).complete(request, AbortSignal.timeout(1000)).catch(error => error);
+  const busy = await new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: path, fetcher: limited(3040) }).complete(request, AbortSignal.timeout(1000)).catch(error => error);
   expect(busy).toMatchObject({ code: 'quota' });
   expect(busy.retryAfter).not.toBe(2 * 3600);
 });

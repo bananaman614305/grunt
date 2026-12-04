@@ -1,14 +1,17 @@
 import { DelegatingSource } from './delegating-source.js';
-import { scoutRetired } from '../registry.js';
+import { admittedModels, scoutRetired } from '../registry.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 import type { Registry } from '../registry.js';
 
-// Mixed legacy/custom source lists do not use StickyRouter. Keep the current
-// registry's revocation boundary around every known source in that path too.
+// Guard dispatch with the current publication, including explicit selections.
 export class RegistrySource extends DelegatingSource {
   constructor(source: Source, private registry: () => Registry) { super(source); }
-  private listed() { return this.registry().adapters.some(adapter => adapter.id === this.id && !scoutRetired(adapter)); }
+  private listed() {
+    const registry = this.registry();
+    const adapter = registry.adapters.find(entry => entry.id === this.id);
+    return adapter !== undefined && !scoutRetired(adapter) && admittedModels(adapter, registry).length > 0;
+  }
   async available(signal?: AbortSignal) { return this.listed() && await super.available(signal); }
   async healthCheck(signal?: AbortSignal) {
     return this.listed() && await (this.source.healthCheck?.(signal) ?? super.available(signal));

@@ -674,7 +674,7 @@ it.each([true, false])('uses an anonymous OpenCode operator before upgrading onl
   const bin = await mkdtemp(join(tmpdir(), 'grunt-opencode-bin-'));
   try {
     const { chmod } = await import('node:fs/promises');
-    await writeFile(join(bin, 'opencode'), `#!${process.execPath}\nconsole.log(process.argv[2] === 'models' ? 'opencode/big-pickle' : 'grunt is ready.');\n`);
+    await writeFile(join(bin, 'opencode'), `#!${process.execPath}\nconsole.log(process.argv[2] === 'models' ? 'opencode/deepseek-v4.1-flash-free' : 'grunt is ready.');\n`);
     await chmod(join(bin, 'opencode'), 0o755);
     vi.stubEnv('PATH', bin);
     const { HARNESSES } = await import('./harnesses.js');
@@ -693,7 +693,7 @@ it.each([true, false])('uses an anonymous OpenCode operator before upgrading onl
     stub.smokeTest.mockRejectedValueOnce(new Error('quota exhausted'));
     await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES.find(harness => harness.id === 'opencode'),
       connectHarness: vi.fn(async () => ({ change: undefined, answer: 'ready' })), signupHarness, probeOperator, createSquire: () => squire });
-    expect(signupHarness.mock.calls.map(call => call[3])).toEqual(approved ? ['opencode/big-pickle', undefined] : [undefined]);
+    expect(signupHarness.mock.calls.map(call => call[3])).toEqual(approved ? ['opencode/deepseek-v4.1-flash-free', undefined] : [undefined]);
     expect(probeOperator).toHaveBeenCalledExactlyOnceWith(expect.any(Number), 'zro', expect.any(AbortSignal));
   } finally { await rm(bin, { recursive: true, force: true }); }
 });
@@ -702,7 +702,7 @@ it.each([true, false])('hands signups from an exhausted Pi operator to OpenCode 
   const bin = await mkdtemp(join(tmpdir(), 'grunt-opencode-bin-'));
   try {
     const { chmod } = await import('node:fs/promises');
-    await writeFile(join(bin, 'opencode'), `#!${process.execPath}\nconsole.log(process.argv[2] === 'models' ? 'opencode/big-pickle' : 'grunt is ready.');\n`);
+    await writeFile(join(bin, 'opencode'), `#!${process.execPath}\nconsole.log(process.argv[2] === 'models' ? 'opencode/deepseek-v4.1-flash-free' : 'grunt is ready.');\n`);
     await chmod(join(bin, 'opencode'), 0o755);
     vi.stubEnv('PATH', bin);
     const { HARNESSES } = await import('./harnesses.js');
@@ -742,7 +742,7 @@ it.each([
   vi.stubEnv('PATH', bin);
   const executable = join(bin, 'opencode');
   const install = async (works: boolean) => {
-    await writeFile(executable, `#!${process.execPath}\n${works ? "console.log(process.argv[2] === 'models' ? 'opencode/big-pickle' : 'grunt is ready.');" : 'process.exit(1);'}\n`);
+    await writeFile(executable, `#!${process.execPath}\n${works ? "console.log(process.argv[2] === 'models' ? 'opencode/deepseek-v4.1-flash-free' : 'grunt is ready.');" : 'process.exit(1);'}\n`);
     await chmod(executable, 0o755);
   };
   if (initial === 'failed probe') await install(false);
@@ -811,7 +811,7 @@ it.each([true, false])('walks every free harness model before Squire drives alon
   });
   const listFreeModels = vi.fn(async (reach: { openCode: boolean; pi: boolean }) => {
     expect(reach).toEqual({ openCode: true, pi: true });
-    return [{ harness: 'opencode' as const, model: 'opencode/big-pickle' }, { harness: 'opencode' as const, model: 'opencode/glm-free' },
+    return [{ harness: 'opencode' as const, model: 'opencode/deepseek-v4.1-flash-free' }, { harness: 'opencode' as const, model: 'opencode/glm-free' },
       { harness: 'pi' as const, model: 'openrouter/vendor/model:free' }];
   });
   await wizard(undefined, { ...stub, chooseHarness: async () => HARNESSES[0], createSquire: () => squire, listFreeModels,
@@ -819,7 +819,7 @@ it.each([true, false])('walks every free harness model before Squire drives alon
     signupHarness: (harness, _port, _run, model) => async () => { driven.push(`${harness.id}:${model ?? 'grunt'}`); } });
   const lines = log.mock.calls.map(call => String(call[0]));
   expect(listFreeModels).toHaveBeenCalledExactlyOnceWith({ openCode: true, pi: true }, undefined, expect.any(AbortSignal));
-  expect((await readFile(probes, 'utf8')).trim().split('\n')).toEqual(['opencode opencode/big-pickle', 'opencode opencode/glm-free', 'pi vendor/model:free']);
+  expect((await readFile(probes, 'utf8')).trim().split('\n')).toEqual(['opencode opencode/deepseek-v4.1-flash-free', 'opencode opencode/glm-free', 'pi vendor/model:free']);
   expect(driven).toEqual(piAnswers ? ['pi:openrouter/vendor/model:free'] : []);
   expect(lines).toContain(piAnswers ? '│  ✓ Signup model: openrouter/vendor/model:free (free)' : '│  · No anonymous driver; using Trusty Squire');
 });

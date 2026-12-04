@@ -12,7 +12,6 @@ import { createLocalApp } from './api.js';
 import { configure } from './main.js';
 import { bundledRegistry } from '../registry.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { RefusalSource } from './provider-refusal.js';
 import { setupFallbacks } from './fallback-setup.js';
 
 const directories: string[] = [];
@@ -26,8 +25,7 @@ it('ships Zro by default and keeps unvetted NVIDIA out of fresh signup', async (
   expect(bundledRegistry.adapters.map(a => a.id)).toContain('zro');
   expect(bundledRegistry.adapters.map(a => a.id)).not.toContain('nvidia');
   const shipped = configure({}).sources.find(s => s.id === 'zro');
-  expect(shipped).toBeInstanceOf(RefusalSource);
-  expect((shipped as RefusalSource).source).toBeInstanceOf(DeclarativeApi);
+  expect(shipped?.id).toBe('zro');
   const calls: string[] = [];
   const squire = { signup: vi.fn(), runs: { start: vi.fn(), get: vi.fn() }, credentials: { list: vi.fn(), grant: vi.fn() } };
   await setupFallbacks({ directory: await directory(), adapters: ['zro'], squire, run: async () => {}, notify: () => {}, setupProvider: async (_notify, ids) => { calls.push(...ids); return {}; } });

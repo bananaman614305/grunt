@@ -1,6 +1,7 @@
 import { chmod, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection, migrateAutomaticPool, writeAutomaticPool } from './automatic-pool.js';
 import { configure } from './main.js';
@@ -9,7 +10,7 @@ import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.j
 
 const directories: string[] = [];
 const configured = ['opencode', 'kilo'];
-const curated = ['opencode', 'kilo', 'reflection-beam'];
+const curated = ['opencode', 'kilo', 'beatapi'];
 async function directory() {
   const path = await mkdtemp(join(tmpdir(), 'grunt-automatic-pool-'));
   directories.push(path); return path;
@@ -28,7 +29,7 @@ it('adds newly curated sources only for the matching managed service anchor', as
 it('preserves supported explicit additions on an older managed service', async () => {
   const path = await directory();
   await writeAutomaticPool(path, configured, ['kilo', 'antseed-vikey']);
-  expect(automaticPoolSelection(path, configured, curated, true).sources).toEqual(['opencode', 'kilo', 'antseed-vikey', 'reflection-beam']);
+  expect(automaticPoolSelection(path, configured, curated, true).sources).toEqual(['opencode', 'kilo', 'antseed-vikey', 'beatapi']);
   expect(automaticPoolSelection(path, ['opencode'], curated, true).sources).toEqual(['opencode']);
   await expect(writeAutomaticPool(path, configured, ['https://example.test/v1'])).rejects.toThrow('Invalid managed');
 });
@@ -77,7 +78,7 @@ it('ignores removed sources recorded by an older managed service and keeps its s
   const sources = configure({ GRUNT_CONFIG_DIR: path, GRUNT_DAEMON: '1', GRUNT_SOURCES: serviceSources.join(',') },
     () => ({ ...legacyReflectionBeamRegistry, adapters: legacyReflectionBeamRegistry.adapters.filter(adapter => curated.includes(adapter.id)) }));
   try {
-    expect(sources.sources.map(source => source.id)).toEqual(['opencode', 'antseed-vikey', 'kilo', 'reflection-beam']);
+    expect(sources.sources.map(source => source.id)).toEqual(['opencode', 'antseed-vikey', 'kilo', 'beatapi']);
   } finally { await sources.close(); }
 });
 
@@ -137,20 +138,21 @@ it('accepts and preserves a declarative:app provider arriving only through cache
   const path = await directory();
   const synced = structuredClone(bundledRegistry);
   synced.published = new Date(Date.parse(bundledRegistry.published) + 60_000).toISOString();
-  const syncedApp = structuredClone(synced.adapters.find(adapter => adapter.id === 'omi')!);
+  const syncedApp = historicalAdapter('omi');
   syncedApp.id = 'omi-synced';
+  syncedApp.model = 'deepseek-v4.1-flash-free';
   synced.adapters.push(syncedApp);
   const experimental = synced.adapters.filter(adapter => adapter.tier === 'experimental');
   for (const adapter of experimental) adapter.weight = 0.2 / experimental.length;
 
   await writeFile(join(path, 'registry.json'), JSON.stringify({ registry: synced, etag: '"synced-pool"' }), { mode: 0o600 });
   await writeAutomaticPool(path, configured, [...configured, 'omi-synced']);
-  expect(automaticPoolSelection(path, configured, curated, true).sources).toEqual([...configured, 'omi-synced', 'reflection-beam']);
+  expect(automaticPoolSelection(path, configured, curated, true).sources).toEqual([...configured, 'omi-synced', 'beatapi']);
 
   const migrateDir = await directory();
   await writeFile(join(migrateDir, 'registry.json'), JSON.stringify({ registry: synced, etag: '"synced-pool"' }), { mode: 0o600 });
   await writeFile(join(migrateDir, 'installed-sources.json'), JSON.stringify([...configured, 'omi-synced']), { mode: 0o600 });
   const rollback = await migrateAutomaticPool(migrateDir, [...configured, 'omi-synced']);
   expect(rollback).toBeDefined();
-  expect(automaticPoolSelection(migrateDir, [...configured, 'omi-synced'], curated, true).sources).toEqual([...configured, 'omi-synced', 'reflection-beam']);
+  expect(automaticPoolSelection(migrateDir, [...configured, 'omi-synced'], curated, true).sources).toEqual([...configured, 'omi-synced', 'beatapi']);
 });

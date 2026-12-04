@@ -1,6 +1,7 @@
 import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
@@ -20,7 +21,7 @@ async function bundleDaemon(outfile) {
       '@libsql/client': fileURLToPath(new URL('../src/local/bundled-sqlite.ts', import.meta.url)),
       'jsonc-parser': fileURLToPath(import.meta.resolve('jsonc-parser/lib/esm/main.js')),
     },
-    define: { GRUNT_DAEMON_BUNDLE: 'true', GRUNT_BUNDLED_VERSION: JSON.stringify(version), GRUNT_POSTHOG_KEY: JSON.stringify(posthogKey) },
+    define: { GRUNT_MODEL_FAMILIES: await readFile('registry/models.json', 'utf8'), GRUNT_DAEMON_BUNDLE: 'true', GRUNT_BUNDLED_VERSION: JSON.stringify(version), GRUNT_POSTHOG_KEY: JSON.stringify(posthogKey) },
     banner: { js: "import { createRequire as gruntCreateRequire } from 'node:module'; const require = gruntCreateRequire(import.meta.url);" },
   });
 }
@@ -39,9 +40,11 @@ if (posthogKey) await writeFile('dist/local/telemetry-key.js', `export const POS
 await bundleDaemon('dist/local/daemon.mjs');
 
 await mkdir('dist/registry', { recursive: true });
+await copyFile('registry/models.json', 'dist/registry/models.json');
 // The packaged registry leaves out offers whose end date has passed (src/registry.ts publishedRegistry).
-const { bundledRegistry, publishedRegistry, validateRegistry } = await import('../dist/registry.js');
-await writeFile('dist/registry/adapters.json', `${JSON.stringify(validateRegistry(publishedRegistry(bundledRegistry)), null, 2)}\n`);
+const { bundledRegistry, publishedRegistry, registryForRelease, validateRegistry } = await import('../dist/registry.js');
+const admitted = await registryForRelease(bundledRegistry, resolve('registry/scouting'));
+await writeFile('dist/registry/adapters.json', `${JSON.stringify(validateRegistry(publishedRegistry(admitted)), null, 2)}\n`);
 
 await mkdir('dist/skills/grunt-status', { recursive: true });
 await copyFile('skills/grunt-status/SKILL.md', 'dist/skills/grunt-status/SKILL.md');

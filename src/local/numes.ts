@@ -1,3 +1,4 @@
+import { admittedModels, type Registry } from '../registry.js';
 import { configRoot } from '../brand.js';
 import { createHash } from 'node:crypto';
 import { NUMES_DEEPSEEK_FLASH_CONSENT, readDataSharingConsent } from './data-sharing.js';
@@ -33,6 +34,7 @@ const freeOffer = (entry: Offer) => Number(entry.context_length) >= 200_000
   && Array.isArray(entry.supported_parameters) && entry.supported_parameters.includes('tools');
 
 interface NumesOptions {
+  registry?: () => Registry;
   directory?: string;
   fetcher?: typeof fetch;
   loadGrant?: () => Promise<FreeApiGrant>;
@@ -148,11 +150,12 @@ export class Numes implements Source {
       const headers = new Headers({ Authorization: `Bearer ${grant.token}` });
       const key = await this.usableKey(base, headers, signal);
       if (!key) return false;
-      if (this.options.deepSeekFlash) return deepSeekKey(key) && await this.hasDeepSeekOffer(base, headers, signal);
+      const admitted = admittedModels(this.id, this.options.registry?.());
+      if (this.options.deepSeekFlash) return admitted.includes(NUMES_DEEPSEEK_FLASH_MODEL) && deepSeekKey(key) && await this.hasDeepSeekOffer(base, headers, signal);
       const data = await this.offers(base, headers, signal);
       if (!data) return false;
-      return data.some(entry => entry.id === model && freeOffer(entry))
-        || (deepSeekKey(key) && await this.deepSeekAvailable(base, headers, signal));
+      return admitted.includes(model) && data.some(entry => entry.id === model && freeOffer(entry))
+        || (admitted.includes(NUMES_DEEPSEEK_FLASH_MODEL) && deepSeekKey(key) && await this.deepSeekAvailable(base, headers, signal));
     } catch { return false; }
   }
 
@@ -163,7 +166,8 @@ export class Numes implements Source {
     const headers = new Headers(init.headers);
     const key = await this.usableKey(base, headers, init.signal);
     if (!key || (this.options.deepSeekFlash && !deepSeekKey(key))) return new Response(null, { status: 403 });
-    const deepSeekFlash = deepSeekKey(key) && (this.options.deepSeekFlash
+    const admitted = admittedModels(this.id, this.options.registry?.());
+    const deepSeekFlash = admitted.includes(NUMES_DEEPSEEK_FLASH_MODEL) && deepSeekKey(key) && (this.options.deepSeekFlash
       ? await this.hasDeepSeekOffer(base, headers, init.signal)
       : await this.deepSeekAvailable(base, headers, init.signal));
     if (this.options.deepSeekFlash && !deepSeekFlash) return new Response(null, { status: 503 });
@@ -171,7 +175,7 @@ export class Numes implements Source {
     const body = JSON.parse(init.body) as Record<string, unknown>;
     if (!deepSeekFlash) {
       const offered = await this.offers(base, headers, init.signal);
-      if (!offered?.some(entry => entry.id === model && freeOffer(entry))) return new Response(null, { status: 503 });
+      if (!admitted.includes(model) || !offered?.some(entry => entry.id === model && freeOffer(entry))) throw new SourceError('refused', 'Numes has no admitted free model');
     }
     const selectedModel = deepSeekFlash ? NUMES_DEEPSEEK_FLASH_MODEL : model;
     const routing = deepSeekFlash ? { only: [preferredFreeEndpoint], allow_fallbacks: false } : { order: [preferredFreeEndpoint] };

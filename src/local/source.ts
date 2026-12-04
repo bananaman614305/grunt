@@ -1,3 +1,4 @@
+import { qualificationFingerprint, resolveRegistryMigrations } from '../registry.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -12,7 +13,7 @@ import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, toolHold, wit
 import { MetadataFlights } from './metadata-flight.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
-import { fitRank, StickyRouter } from './routing.js';
+import { StickyRouter } from './routing.js';
 import type { RoutingOptions } from './routing.js';
 import { SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
@@ -211,6 +212,11 @@ export class Sources {
   }
   private safeModel(model: string) { return ['grunt', ...this.sources.map(source => source.id)].includes(model) ? model : 'grunt'; }
   healthy(id: string) { this.registeredRouter?.healthy(id); this.observation.healthy(id); }
+  qualificationConfig(id: string): string | undefined {
+    const registry = this.routing?.registry();
+    const adapter = registry && resolveRegistryMigrations(registry).adapters.find(entry => entry.id === id);
+    return adapter && qualificationFingerprint(adapter);
+  }
   available(source: Source) {
     return this.metadata.run(source.id, signal => this.observation.available(source, false, undefined, signal), undefined, source.availabilityTimeoutMs);
   }
@@ -606,16 +612,12 @@ export class Sources {
     const workload = currentRoutingWorkload(request);
     const nativePeerAfter = (source: Source, index: number) => {
       if (!toolsRequired || !router || !bridgedTools(source)) return -1;
-      const fit = fitRank(router.adapter(source.id)?.fit);
       for (let position = index + 1; position < candidates.length; position++) {
         const peer = candidates[position]!;
         const adapter = router.adapter(peer.id);
-        const peerFit = fitRank(adapter?.fit);
-        if (peerFit > fit || toolRouteBlockReason(peer, adapter) || router.trialBusy(peer.id)) continue;
+        if (toolRouteBlockReason(peer, adapter) || router.trialBusy(peer.id)) continue;
         const payload = textRequest !== request && !router.supportsInput(peer.id, true) ? textRequest : request;
         if (!payload || !this.dispatchEligible(peer.id, payload)) continue;
-        // Keep an eligible higher-fit route ahead of any peer later in the chain.
-        if (peerFit < fit) break;
         if (!bridgedTools(peer) && this.readyRoute(peer.id) && this.observation.routeHealth(peer.id, workload).state === 'healthy') return position;
       }
       return -1;
@@ -632,7 +634,7 @@ export class Sources {
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const toolBlock = toolsRequired ? this.observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, router?.adapter(source.id)) : undefined;
-      const blocked = automatic && router?.adapter(source.id)?.fit === 'poor' ? 'quality_tier_preferred' : toolBlock ?? (this.pending.has(source.id) ? 'pending_setup'
+      const blocked = toolBlock ?? (this.pending.has(source.id) ? 'pending_setup'
         : this.retired(source.id) ? 'retired' : this.registeredRouter?.trialBusy(source.id) ? 'trial_in_progress'
         : imageUnsupported && !textRequest ? 'input_unsupported'
         : this.chainRouter && this.chainRouter.registered(source.id) && !this.dispatchEligible(source.id)

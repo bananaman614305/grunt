@@ -1,3 +1,4 @@
+import { admittedModels, type Registry } from '../registry.js';
 import { hasOwnerMode } from './private-file.js';
 import { observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
 import { tmpdir } from 'node:os';
@@ -81,7 +82,7 @@ export class OpenCode implements Source {
   private quotaUntil = 0;
   private pending = new Set<Promise<unknown>>();
   private shutdown = new AbortController();
-  constructor(private options: { url?: string; fetcher?: typeof fetch; catalogFetcher?: typeof fetch; model?: string | (() => string); models?: readonly string[] | (() => readonly string[]); timeout?: number; configFile?: string } = {}) {
+  constructor(private options: { registry?: () => Registry; url?: string; fetcher?: typeof fetch; catalogFetcher?: typeof fetch; model?: string | (() => string); models?: readonly string[] | (() => readonly string[]); timeout?: number; configFile?: string } = {}) {
     if (options.url) {
       const url = new URL(options.url);
       if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname) || url.username || url.password || url.search || url.hash) {
@@ -93,10 +94,11 @@ export class OpenCode implements Source {
   private preferredModels() {
     const scalar = typeof this.options.model === 'function' ? this.options.model() : this.options.model;
     const configured = typeof this.options.models === 'function' ? this.options.models() : this.options.models;
-    return scalar === undefined ? configured ?? DEFAULT_OPENCODE_MODELS : [scalar];
+    const admitted = admittedModels(this.id, this.options.registry?.());
+    return (scalar === undefined ? configured ?? admitted : [scalar]).filter(id => admitted.includes(id));
   }
   private selectedModel(catalog: OpenCodeCatalog) {
-    return preferredLiveModel(this.id, this.preferredModels(), Object.keys(catalog.models).filter(id => !this.rejectedModels.has(id)));
+    return preferredLiveModel(this.id, this.preferredModels(), Object.keys(catalog.models).filter(id => !this.rejectedModels.has(id)), this.options.registry?.());
   }
   private async liveModels(signal?: AbortSignal, stale?: OpenCodeCatalog) {
     if (stale && this.catalog === stale) this.catalog = undefined;
@@ -161,7 +163,7 @@ export class OpenCode implements Source {
     // Adapter tests can supply a loopback worker without an OpenCode installation.
     if (this.options.url && !this.options.catalogFetcher) {
       const model = this.preferredModels()[0];
-      if (!model) throw new SourceError('upstream', 'OpenCode model pool is empty');
+      if (!model) throw new SourceError('refused', 'OpenCode model pool is empty');
       return this.completeModel(request, caller, model, signal, bridge);
     }
     const catalog = await this.liveModels(signal);
@@ -174,7 +176,7 @@ export class OpenCode implements Source {
       if (signal.aborted) throw error;
       const refreshed = await this.liveModels(signal, catalog);
       const replacement = this.selectedModel(refreshed);
-      if (!replacement) throw error;
+      if (!replacement) throw new SourceError('refused', 'OpenCode currently offers no allowlisted free models');
       try { return await this.completeModel(request, caller, replacement, signal, bridge, refreshed); }
       catch (retryError) {
         if (retryError instanceof ModelNotFound) {

@@ -3,6 +3,7 @@ import { FleetSignals } from './signals.js';
 import { drawPosterior, evidence, update, HALF_LIFE } from './bandit.js';
 import { buildSignals } from '../../scripts/build-signals.mjs';
 import { bundledRegistry } from '../registry.js';
+import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { classify, endpoint, frontierOffer } from '../../scripts/registry-drift-check.mjs';
 
 const now = new Date('2026-12-03T12:00:00Z');
@@ -78,7 +79,7 @@ it('distinguishes a catalog outage from confirmed disappearance, sustained failu
 });
 
 it('resolves live, poor and candidate catalogs from API metadata and leaves unsupported adapters unprobed', () => {
-  const rows = [...bundledRegistry.adapters, ...(bundledRegistry.candidates ?? [])];
+  const rows = [...historicalRegistry().adapters, ...(bundledRegistry.candidates ?? [])];
   for (const [id, url] of Object.entries({
     kilo: 'https://ai-gateway.kilo.ai/api/v1/models', orcarouter: 'https://api.orcarouter.ai/v1/models',
     gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/models',
@@ -86,11 +87,11 @@ it('resolves live, poor and candidate catalogs from API metadata and leaves unsu
   })) {
     const adapter = rows.find(row => row.id === id);
     expect(adapter).toBeDefined();
-    expect(endpoint(bundledRegistry, adapter)).toBe(url);
+    expect(endpoint(historicalRegistry(), adapter)).toBe(url);
   }
 });
 it('requires explicit zero price and generation capability for a frontier promotion', () => {
-  const offer = { id: 'deepseek/deepseek-v4.1-flash-free', endpoint_capabilities: ['chat_completions'], pricing: { prompt: '0', completion: '0' } };
+  const offer = { id: 'deepseek-v4.1-flash-free', endpoint_capabilities: ['chat_completions'], pricing: { prompt: '0', completion: '0' } };
   expect(frontierOffer(offer)).toBe(true);
   expect(frontierOffer({ ...offer, endpoint_capabilities: [] })).toBe(false);
   for (const id of ['Qwen3Guard-Gen-8B', 'Qwen3Guard-Stream-8B', 'gpt-5-moderation', 'deepseek-v4-classifier', 'qwen3-0.6b']) {

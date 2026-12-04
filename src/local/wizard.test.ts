@@ -1,3 +1,4 @@
+import { historicalAdapter } from './fixtures/declarative-transport.js';
 import * as childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { stripVTControlCharacters } from 'node:util';
@@ -14,7 +15,6 @@ import { chooseSetupHarness, configurePi, connectSquire, formatEmbeddedSignInOpe
 import { createLocalApp } from './api.js';
 import { Sources, SourceError } from './source.js';
 import { bundledRegistry, publishedRegistry, scoutRetired } from '../registry.js';
-import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.js';
 import type { Source } from './source.js';
 import { approveDataSharing, dataSharingPolicies, readDataSharingConsent, recordDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
 
@@ -41,7 +41,7 @@ let dir: string;
 let consentDir: string;
 beforeEach(async () => { consentDir = await mkdtemp(join(tmpdir(), 'grunt-wizard-consent-')); vi.stubEnv('GRUNT_CONFIG_DIR', consentDir); });
 afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); if (dir) await rm(dir, { recursive: true, force: true }); await rm(consentDir, { recursive: true, force: true }); });
-const defaultIds = () => bundledRegistry.adapters.filter(adapter => adapter.fit !== 'poor' && !scoutRetired(adapter)).map(adapter => adapter.id);
+const defaultIds = () => bundledRegistry.adapters.filter(adapter => !scoutRetired(adapter)).map(adapter => adapter.id);
 const sharingIds = () => dataSharingPolicies(defaultIds()).map(policy => policy.provider);
 const approvedBatch = async ({ providers }: { providers: readonly string[] }) => ({ approved: dataSharingPolicies(providers).map(policy => policy.provider), skipped: [] });
 it('adds the Pi provider without removing user providers and preserves it on repeat setup', async () => {
@@ -448,16 +448,10 @@ it('connects Kilo and restarts the daemon before reporting success', async () =>
   expect(actions.setupFallbacks).not.toHaveBeenCalled();
   expect(actions.connectHarnesses).not.toHaveBeenCalled();
 });
-it('adds the anonymous Reflection route without asking for a Squire login', async () => {
-  const legacyLoad = vi.fn(async () => ({ registry: legacyReflectionBeamRegistry, origin: 'remote' as const }));
-  const actions = stubActions([], { loadRegistry: legacyLoad });
-  const defaults = stubActions([], { loadRegistry: legacyLoad });
-  await wizard(undefined, defaults);
-  expect(defaults.setupFallbacks.mock.calls.flatMap(([options]) => options.adapters)).not.toContain('reflection-beam');
-  await wizard('reflection-beam', actions);
-  expect(actions.connectSquire).not.toHaveBeenCalled();
-  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['reflection-beam'], expect.objectContaining({ dataSharingApproved: expect.arrayContaining(['reflection-beam']) }));
-  expect(actions.checkFallbackServices).toHaveBeenCalledWith(expect.any(Array), expect.any(Number), expect.any(Function), ['reflection-beam']);
+it.each(['reflection-beam', 'gemini'])('refuses setup for retired %s', async id => {
+  const actions = stubActions([]);
+  await expect(wizard(id, actions)).rejects.toThrow('retired');
+  expect(actions.setup).not.toHaveBeenCalled();
 });
 it('adds the portable Antseed source without an unrelated browser sign-in', async () => {
   const actions = stubActions([]);
@@ -501,21 +495,13 @@ it('does not add unselected adapters when explicitly adding Kilo', async () => {
   await wizard('kilo', actions);
   expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo']);
 });
-it('uses Grunt signup and enrolls Gemini when explicitly added', async () => {
-  const id = 'gemini';
-  const actions = stubActions([], { installedSources: async () => 'opencode' });
-  await wizard(id, actions);
-  expect(actions.connectSquire).toHaveBeenCalledOnce();
-  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), [id], expect.objectContaining({ directory: consentDir }));
-  expect(actions.installService).toHaveBeenCalledWith(['opencode', id]);
-});
 it('pulls the registry from the RegistrySync URL and silently falls back to the bundled list', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-registry-test-'));
   vi.stubEnv('GRUNT_CONFIG_DIR', dir);
   const fresh = { ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString() };
   const fetcher = vi.fn(async () => new Response(JSON.stringify(fresh), { status: 200 }));
   expect(await loadRegistry({ fetcher })).toEqual({ registry: publishedRegistry(fresh), origin: 'remote' });
-  expect(fetcher).toHaveBeenCalledWith('https://grunt.run/v6/registry.json', expect.anything());
+  expect(fetcher).toHaveBeenCalledWith('https://grunt.run/v7/registry.json', expect.anything());
   expect((await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).origin).toBe('cache');
   await rm(dir, { recursive: true, force: true });
   expect(await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).toEqual({ registry: bundledRegistry, origin: 'bundled' });
@@ -676,21 +662,11 @@ it('discloses required usage telemetry and queues setup_completed without waitin
   } finally { posthog.closeAllConnections(); await new Promise(resolve => posthog.close(resolve)); }
 });
 
-it('allows explicitly adding a bundled declarative:app provider and records its data-sharing consent', async () => {
-  const actions = stubActions([], { installedSources: async () => 'opencode,kilo', approveDataSharing });
-  await wizard('omi', actions);
-  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['omi'], expect.objectContaining({
-    dataSharingApproved: expect.arrayContaining(['omi'])
-  }));
-  expect(actions.installService).toHaveBeenCalledWith(['opencode', 'kilo', 'omi']);
-  expect(await readDataSharingConsent(consentDir, ['omi'], registryDataSharingPolicies(bundledRegistry))).toEqual(['omi']);
-});
-
 it('allows adding and preserving a declarative:app provider arriving only through registry sync', async () => {
   const synced = structuredClone(bundledRegistry);
   synced.published = new Date(Date.parse(bundledRegistry.published) + 60_000).toISOString();
-  const omiEntry = synced.adapters.find(adapter => adapter.id === 'omi')!;
-  const syncedApp = structuredClone(omiEntry);
+  const syncedApp = historicalAdapter('omi');
+  syncedApp.model = 'deepseek-v4.1-flash-free';
   syncedApp.id = 'omi-synced';
   synced.adapters.push(syncedApp);
   const experimental = synced.adapters.filter(adapter => adapter.tier === 'experimental');

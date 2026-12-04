@@ -592,7 +592,11 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const controller = new AbortController();
       const signal = AbortSignal.any([c.req.raw.signal, controller.signal]);
       const context = currentDiagnosticContext();
+      const qualification = c.req.header('X-Grunt-Qualify') === '1' ? sources.qualificationConfig(request.model) : undefined;
       const replyHeaders = (source?: string, model?: string) => {
+        if (qualification && source === request.model && sources.qualificationConfig(source) === qualification) {
+          c.header('X-Grunt-Adapter-SHA256', qualification);
+        }
         if (source) c.header('X-Grunt-Source', source);
         if (model) c.header('X-Grunt-Model', model);
         c.header('X-Grunt-Pool-State', sources.poolState());

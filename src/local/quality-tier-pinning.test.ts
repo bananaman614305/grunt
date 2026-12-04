@@ -5,14 +5,12 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bundledRegistry } from '../registry.js';
-import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.js';
 import type { Adapter } from '../registry.js';
 import { createLocalApp, decode } from './api.js';
 import { configurePi, onPath } from './harnesses.js';
-import { RegistrySync } from './registry.js';
-import { SESSION_IDLE_TTL_MS, StickyRouter, fitRank } from './routing.js';
-import { AVAILABILITY_NEGATIVE_MS, DEGRADED_MIN_SAMPLES, DEGRADED_TRIAL_COOLDOWN_MS, SourceStatus, ZERO_TOOL_ANOMALY_THRESHOLD } from './source-status.js';
-import { PoolExhaustedError, RequestError, SourceError, Sources } from './source.js';
+import { SESSION_IDLE_TTL_MS, StickyRouter } from './routing.js';
+import { DEGRADED_MIN_SAMPLES, DEGRADED_TRIAL_COOLDOWN_MS, SourceStatus, ZERO_TOOL_ANOMALY_THRESHOLD } from './source-status.js';
+import { SourceError, Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 import { serve } from '@hono/node-server';
 
@@ -48,280 +46,7 @@ function ask(content: string, patch: Partial<ModelRequest> = {}): ModelRequest {
   return { model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: [readTool], stream: false, ...patch };
 }
 
-it('never draws weak/fast last-resort models (fit: poor) while any slower primary route is eligible', async () => {
-  let now = 10_000;
-  const primary = makeSource('zro', { complete: async () => { now += 55_000; return { text: 'zro' }; } });
-  const weakFast = makeSource('gemini', { complete: async () => { now += 400; return { text: 'gemini' }; } });
-  const weakCf = makeSource('cloudflare', { complete: async () => { now += 400; return { text: 'cloudflare' }; } });
-  const observation = new SourceStatus([primary.id, weakFast.id, weakCf.id], () => now);
-  // Seed latency history: weak routes are >100x faster (max 4x routingWeight) and primary is slow (0.25x).
-  for (let i = 0; i < 5; i++) {
-    await observation.complete(primary, ask(`seed-p-${i}`, { publicContext: true }), AbortSignal.timeout(1000));
-    await observation.complete(weakFast, ask(`seed-g-${i}`, { publicContext: true }), AbortSignal.timeout(1000));
-    await observation.complete(weakCf, ask(`seed-c-${i}`, { publicContext: true }), AbortSignal.timeout(1000));
-  }
-  expect(observation.routingWeight(weakFast.id, false, 'interactive-tools')).toBeGreaterThan(observation.routingWeight(primary.id, false, 'interactive-tools') * 10);
-  primary.complete.mockClear();
-  weakFast.complete.mockClear();
-  weakCf.complete.mockClear();
-
-  const skipped: Array<{ source: string; reason: string }> = [];
-  for (const draw of [0, 0.25, 0.5, 0.75, 0.99]) {
-    const router = new StickyRouter([weakFast, weakCf, primary], {
-      observation,
-      registry: () => ({ ...bundledRegistry, adapters: [adapterOf('gemini'), adapterOf('cloudflare'), adapterOf('zro')] }),
-      random: () => draw,
-      now: () => now,
-      observe: (source, reason, isSkipped) => { if (isSkipped) skipped.push({ source, reason }); }
-    });
-    routers.push(router);
-    const result = await router.complete(ask(`coding turn ${draw}`), AbortSignal.timeout(2000));
-    expect(result.text).toBe('zro');
-  }
-  expect(weakFast.complete).not.toHaveBeenCalled();
-  expect(weakCf.complete).not.toHaveBeenCalled();
-  expect(skipped.some(entry => entry.source === 'gemini' && entry.reason === 'quality_tier_preferred')).toBe(true);
-});
-
-it('forbids fit: poor routes on automatic tool-calling draws even when all primary routes are down or unconfigured', async () => {
-  const primary = makeSource('zro');
-  const lastResort = makeSource('gemini');
-  primary.complete.mockRejectedValue(new SourceError('quota', 'zro quota exhausted', 3600));
-  const router = new StickyRouter([primary, lastResort], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro'), adapterOf('gemini')] }),
-    random: () => 0
-  });
-  routers.push(router);
-
-  const err = await router.complete(ask('all primary down with tools'), AbortSignal.timeout(2000)).catch(e => e);
-  expect(err).toBeInstanceOf(PoolExhaustedError);
-  expect(err).not.toBeInstanceOf(RequestError);
-  expect(primary.complete).toHaveBeenCalledOnce();
-  expect(lastResort.complete).not.toHaveBeenCalled();
-
-  await expect(router.complete(ask('all primary down text only', { tools: [] }), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(PoolExhaustedError);
-  expect(lastResort.available).not.toHaveBeenCalled();
-  expect(lastResort.complete).not.toHaveBeenCalled();
-});
-
-it('resumes a text-only session when a primary route recovers on a follow-up in the same session', async () => {
-  let now = 50_000;
-  const primary = makeSource('zro');
-  const lastResort = makeSource('gemini');
-  primary.complete.mockRejectedValueOnce(new SourceError('quota', 'zro quota exhausted', 60));
-  const skipped: Array<{ source: string; reason: string }> = [];
-  const router = new StickyRouter([primary, lastResort], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro'), adapterOf('gemini')] }),
-    random: () => 0,
-    now: () => now,
-    observe: (source, reason, isSkipped) => { if (isSkipped) skipped.push({ source, reason }); }
-  });
-  routers.push(router);
-
-  await expect(router.complete(ask('outage turn 1', { sessionId: 'recover-sess-1', tools: [] }), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(PoolExhaustedError);
-
-  // Primary cooldown expires while session is still well within its 30-min idle TTL.
-  now += 61_000;
-  const turn2 = await router.complete(ask('follow up after recovery', { sessionId: 'recover-sess-1', tools: [] }), AbortSignal.timeout(2000));
-  expect(turn2.text).toBe('zro');
-  expect(skipped.some(entry => entry.source === 'gemini' && entry.reason === 'quality_tier_preferred')).toBe(true);
-
-  // Turn 3 stays pinned on the recovered primary route.
-  const turn3 = await router.complete(ask('follow up 3', { sessionId: 'recover-sess-1', tools: [] }), AbortSignal.timeout(2000));
-  expect(turn3.text).toBe('zro');
-  expect(lastResort.complete).not.toHaveBeenCalled();
-});
-
-it('waits within the cold settle window for a probing primary route after text-only pool exhaustion', async () => {
-  let now = 100_000;
-  let primaryUp = false;
-  const primary = makeSource('zro', {
-    available: async () => {
-      if (!primaryUp) return false;
-      await new Promise(r => setTimeout(r, 50));
-      return true;
-    }
-  });
-  const lastResort = makeSource('gemini');
-  const router = new StickyRouter([primary, lastResort], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro'), adapterOf('gemini')] }),
-    random: () => 0,
-    now: () => now
-  });
-  routers.push(router);
-
-  await expect(router.complete(ask('probe outage turn 1', { sessionId: 'recover-probe-1', tools: [] }), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(PoolExhaustedError);
-
-  // Primary comes back online after negative availability cache expires, with an async probe (< COLD_PROBE_SETTLE_MS).
-  primaryUp = true;
-  now += AVAILABILITY_NEGATIVE_MS + 1;
-  const turn2 = await router.complete(ask('probe recovery turn 2', { sessionId: 'recover-probe-1', tools: [] }), AbortSignal.timeout(3000));
-  expect(turn2.text).toBe('zro');
-  expect(lastResort.complete).not.toHaveBeenCalled();
-});
-
-it('moves a session already pinned to reflection-beam onto a primary route after a live registry downgrade to fit poor', async () => {
-  const syncDir = await mkdtemp(join(tmpdir(), 'grunt-live-downgrade-'));
-  dirs.push(syncDir);
-  const previousPublished = '2026-11-30T03:25:00.000Z';
-  expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(Date.parse(previousPublished));
-
-  // Start with a 0.10.34-era registry snapshot where reflection-beam and primary routes had no fit rating (possible).
-  const preFixRegistry = {
-    ...structuredClone(legacyReflectionBeamRegistry),
-    published: previousPublished,
-    adapters: legacyReflectionBeamRegistry.adapters.map(adapter => {
-      if (!['reflection-beam', 'beatapi', 'tokenharbor'].includes(adapter.id)) return adapter;
-      const { fit: _fit, ...withoutFit } = adapter;
-      return withoutFit;
-    })
-  };
-  let liveRegistry = preFixRegistry;
-  const sync = new RegistrySync({
-    directory: syncDir,
-    fetcher: async () => Response.json(legacyReflectionBeamRegistry, { headers: { ETag: '"quarantine-unproven"' } }),
-    changed: updated => { liveRegistry = updated; }
-  });
-  // Seed RegistrySync with the pre-fix floor as a running 0.10.34 daemon would have before the live pull.
-  sync.current = preFixRegistry;
-
-  try {
-    // Case 1: primary route (beatapi) is already ready when the live registry downgrade lands.
-    const beamReady = makeSource('reflection-beam');
-    const beatapi = makeSource('beatapi');
-    const skipped: Array<{ source: string; reason: string }> = [];
-    const readyRouter = new StickyRouter([beamReady, beatapi], {
-      registry: () => liveRegistry,
-      random: () => 0,
-      observe: (source, reason, isSkipped) => { if (isSkipped) skipped.push({ source, reason }); }
-    });
-    routers.push(readyRouter);
-
-    // Turn 1 pins the session to reflection-beam while fit is still possible.
-    const readyTurn1 = await readyRouter.complete(ask('apm turn 1', { sessionId: 'apm-pinned-ready' }), AbortSignal.timeout(2000));
-    expect(readyTurn1.text).toBe('reflection-beam');
-
-    // Case 2: primary route (tokenharbor) is unprobed/cold and resolves asynchronously within COLD_PROBE_SETTLE_MS.
-    const beamProbe = makeSource('reflection-beam');
-    let probePrimary = false;
-    const tokenharbor = makeSource('tokenharbor', {
-      available: async () => {
-        if (!probePrimary) return false;
-        await new Promise(r => setTimeout(r, 50));
-        return true;
-      }
-    });
-    let now = 200_000;
-    const probeRouter = new StickyRouter([beamProbe, tokenharbor], {
-      registry: () => liveRegistry,
-      random: () => 0,
-      now: () => now
-    });
-    routers.push(probeRouter);
-
-    const probeTurn1 = await probeRouter.complete(ask('apm cold turn 1', { sessionId: 'apm-pinned-probe' }), AbortSignal.timeout(2000));
-    expect(probeTurn1.text).toBe('reflection-beam');
-
-    // Live RegistrySync refresh pulls the updated registry marking reflection-beam fit: 'poor'.
-    await sync.sync();
-    expect(Date.parse(liveRegistry.published)).toBeGreaterThan(Date.parse(previousPublished));
-    expect(liveRegistry.adapters.find(a => a.id === 'reflection-beam')?.fit).toBe('poor');
-
-    // Next turn on Case 1 immediately leaves reflection-beam for already-ready primary beatapi and stays pinned there.
-    const readyTurn2 = await readyRouter.complete(ask('apm turn 2', { sessionId: 'apm-pinned-ready' }), AbortSignal.timeout(2000));
-    expect(readyTurn2.text).toBe('beatapi');
-    expect(skipped.some(entry => entry.source === 'reflection-beam' && entry.reason === 'quality_tier_preferred')).toBe(true);
-    const readyTurn3 = await readyRouter.complete(ask('apm turn 3', { sessionId: 'apm-pinned-ready' }), AbortSignal.timeout(2000));
-    expect(readyTurn3.text).toBe('beatapi');
-    expect(beamReady.complete).toHaveBeenCalledOnce();
-
-    // Next turn on Case 2 waits within COLD_PROBE_SETTLE_MS for tokenharbor's probe and moves off reflection-beam.
-    probePrimary = true;
-    now += AVAILABILITY_NEGATIVE_MS + 1;
-    const probeTurn2 = await probeRouter.complete(ask('apm cold turn 2', { sessionId: 'apm-pinned-probe' }), AbortSignal.timeout(3000));
-    expect(probeTurn2.text).toBe('tokenharbor');
-    const probeTurn3 = await probeRouter.complete(ask('apm cold turn 3', { sessionId: 'apm-pinned-probe' }), AbortSignal.timeout(2000));
-    expect(probeTurn3.text).toBe('tokenharbor');
-    expect(beamProbe.complete).toHaveBeenCalledOnce();
-  } finally {
-    await sync.close();
-  }
-});
-
-it('waits within the cold settle window so a fast last-resort probe never beats a probing primary route', async () => {
-  const weakFast = makeSource('gemini', { available: async () => { await new Promise(r => setTimeout(r, 10)); return true; } });
-  const primarySlow = makeSource('zro', { available: async () => { await new Promise(r => setTimeout(r, 80)); return true; } });
-  const router = new StickyRouter([weakFast, primarySlow], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('gemini'), adapterOf('zro')] }),
-    random: () => 0
-  });
-  routers.push(router);
-
-  const result = await router.complete(ask('cold start'), AbortSignal.timeout(3000));
-  expect(result.text).toBe('zro');
-  expect(weakFast.complete).not.toHaveBeenCalled();
-});
-
-it('shares a busy primary route rather than leaking a turn to an idle last-resort route', async () => {
-  let release!: () => void;
-  const primary = makeSource('zro');
-  primary.complete.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ text: 'zro-1' }); }));
-  const weakIdle = makeSource('gemini');
-  const router = new StickyRouter([primary, weakIdle], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro'), adapterOf('gemini')] }),
-    random: () => 0
-  });
-  routers.push(router);
-
-  const first = router.complete(ask('chat 1', { sessionId: 's1' }), AbortSignal.timeout(3000));
-  await vi.waitFor(() => expect(primary.complete).toHaveBeenCalledOnce());
-  const second = router.complete(ask('chat 2', { sessionId: 's2' }), AbortSignal.timeout(3000));
-  expect((await second).text).toBe('zro');
-  expect(weakIdle.complete).not.toHaveBeenCalled();
-  release();
-  expect((await first).text).toBe('zro-1');
-});
-
-it('never lets latency promote a possible route over a slower great route, and never hedges onto a lower quality tier', async () => {
-  expect(fitRank('great')).toBe(0);
-  expect(fitRank('possible')).toBe(1);
-  expect(fitRank(undefined)).toBe(1);
-  expect(fitRank('poor')).toBe(2);
-
-  let now = 10_000;
-  const greatSlow = makeSource('zro', { complete: async () => { now += 55_000; return { text: 'zro' }; } });
-  const possibleFast = makeSource('kilo', { complete: async () => { now += 400; return { text: 'kilo' }; } });
-  const observation = new SourceStatus([greatSlow.id, possibleFast.id], () => now);
-  for (let i = 0; i < 5; i++) {
-    await observation.complete(greatSlow, ask(`g-${i}`), AbortSignal.timeout(1000));
-    await observation.complete(possibleFast, ask(`p-${i}`), AbortSignal.timeout(1000));
-  }
-  greatSlow.complete.mockClear();
-  possibleFast.complete.mockClear();
-
-  const router = new StickyRouter([possibleFast, greatSlow], {
-    observation,
-    registry: () => ({
-      ...bundledRegistry,
-      adapters: [adapterOf('kilo', { fit: 'possible', weight: 0.9 }), adapterOf('zro', { fit: 'great', weight: 0.1 })]
-    }),
-    random: () => 0,
-    now: () => now,
-    hedgeAfterMs: 10
-  });
-  routers.push(router);
-
-  // Even when greatSlow takes > hedgeAfterMs before answering, possibleFast must NEVER be hedged into the race.
-  greatSlow.complete.mockImplementationOnce(async () => {
-    await new Promise(r => setTimeout(r, 40));
-    return { text: 'zro-slow-win' };
-  });
-  const result = await router.complete(ask('tier check'), AbortSignal.timeout(3000));
-  expect(result.text).toBe('zro-slow-win');
-  expect(possibleFast.complete).not.toHaveBeenCalled();
-});
-
-it('demotes a degraded great route behind healthy peers, unpins a degraded session, and recovers via a bounded half-open trial', async () => {
+it('demotes a degraded route behind healthy peers, unpins a degraded session, and recovers via a bounded half-open trial', async () => {
   let now = 100_000;
   const degradedGreat = makeSource('beatapi', { complete: async () => ({ text: 'beatapi' }) });
   const healthyPossible = makeSource('kilo', { complete: async () => ({ text: 'kilo' }) });
@@ -330,14 +55,14 @@ it('demotes a degraded great route behind healthy peers, unpins a degraded sessi
     observation,
     registry: () => ({
       ...bundledRegistry,
-      adapters: [adapterOf('beatapi', { fit: 'great', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })]
+      adapters: [adapterOf('beatapi', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })]
     }),
     random: () => 0,
     now: () => now
   });
   routers.push(router);
 
-  // Turn 1 binds the session to healthy beatapi (great > possible).
+  // Turn 1 binds the session to healthy beatapi.
   expect((await router.complete(ask('turn 1', { sessionId: 'degrade-sess' }), AbortSignal.timeout(2000))).text).toBe('beatapi');
   expect(observation.routeHealth('beatapi', 'interactive-tools').state).toBe('healthy');
 
@@ -352,7 +77,7 @@ it('demotes a degraded great route behind healthy peers, unpins a degraded sessi
   // Clear beatapi's availability mark (simulating cooldown expiry) while its rolling health remains degraded.
   degradedGreat.complete.mockResolvedValue({ text: 'beatapi-healed' });
   observation.healthy('beatapi');
-  // Even though beatapi is fit: great and the session was pinned to it, healthy possible (kilo) now wins!
+  // A healthy peer takes over a degraded pin.
   expect((await router.complete(ask('turn 2', { sessionId: 'degrade-sess' }), AbortSignal.timeout(2000))).text).toBe('kilo');
   expect((await router.complete(ask('fresh turn'), AbortSignal.timeout(2000))).text).toBe('kilo');
 
@@ -361,7 +86,7 @@ it('demotes a degraded great route behind healthy peers, unpins a degraded sessi
   expect(observation.routeHealth('beatapi', 'interactive-tools')).toMatchObject({ state: 'degraded', trialDue: true });
   expect((await router.complete(ask('half-open trial'), AbortSignal.timeout(2000))).text).toBe('beatapi-healed');
   expect(observation.routeHealth('beatapi', 'interactive-tools').state).toBe('healthy');
-  // Subsequent turns stay on recovered great route beatapi.
+  // Subsequent turns stay on recovered beatapi route.
   expect((await router.complete(ask('post-recovery'), AbortSignal.timeout(2000))).text).toBe('beatapi-healed');
 });
 
@@ -371,7 +96,7 @@ it('keeps legitimate tool_choice auto text finishes passing while flagging susta
   const observation = new SourceStatus([silent.id], () => now);
   const router = new StickyRouter([silent], {
     observation,
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('kilo', { fit: 'possible', weight: 1 })] }),
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('kilo', { weight: 1 })] }),
     now: () => now
   });
   routers.push(router);
@@ -398,7 +123,7 @@ it('does not hedge a healthy already-pinned session continuation onto another pr
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const router = new StickyRouter([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { fit: 'possible', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })] }),
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => 0,
     hedgeAfterMs: 10
   });
@@ -434,7 +159,7 @@ it('pins multi-turn sessions across Claude Code (/v1/messages), Codex (/v1/respo
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { fit: 'possible', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })] }),
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);
@@ -539,7 +264,7 @@ it('preserves scratch cwd and session pin under daemon defaults (no cwd option) 
   const a = makeSource('zro', { complete: async req => { observedCwds.push(req.cwd); return { text: 'zro' }; } });
   const b = makeSource('kilo', { complete: async req => { observedCwds.push(req.cwd); return { text: 'kilo' }; } });
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { fit: 'possible', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })] }),
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);
@@ -618,7 +343,7 @@ it('pins multi-turn HTTP conversations by X-Grunt-Session-Id and native headers,
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { fit: 'possible', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })] }),
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw,
     now: () => now
   });
@@ -699,7 +424,7 @@ it('end-to-end with real Pi CLI: pins follow-up turns in the same Pi session and
   const a = makeSource('zro', { complete: async () => ({ text: 'reply-from-zro' }) });
   const b = makeSource('kilo', { complete: async () => ({ text: 'reply-from-kilo' }) });
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { fit: 'possible', weight: 0.5 }), adapterOf('kilo', { fit: 'possible', weight: 0.5 })] }),
+    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);

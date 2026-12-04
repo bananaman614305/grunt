@@ -1,0 +1,49 @@
+[
+  {
+    "family": "DeepSeek V4.1 Flash",
+    "aliases": [
+      "deepseek-v4.1-flash-free",
+      "deepseek-v4.1-flash",
+      "deepseek-v4.1-flash:free",
+      "deepseek-ai/DeepSeek-V4.1-Flash",
+      "deepseek-ai/deepseek-v4.1-flash",
+      "deepseek-flash-starter",
+      "deepseek-v4-1-flash-economy-free",
+      "DeepSeek-V4.1-Flash-1017-Free",
+      "darus/deepseek-v4.1-flash-1017-FREE",
+      "gtw/deepseek-v4.1-flash-1017-FREE"
+    ]
+  },
+  {
+    "family": "Particle 1",
+    "aliases": [
+      "particle-ai/particle-1:free"
+    ]
+  },
+  {
+    "family": "GLM 5.3 Flash",
+    "aliases": [
+      "zai-glm-5-3-flash-vibe-free",
+      "community/morriszdweck/glm-5.3-flash-free",
+      "z-ai/glm-5.3-flash:free"
+    ]
+  },
+  {
+    "family": "Qwen4 Max",
+    "aliases": [
+      "qwen/qwen4-max:free"
+    ]
+  },
+  {
+    "family": "Step 3.7 Flash",
+    "aliases": [
+      "stepfun/step-3.7-flash:free"
+    ]
+  },
+  {
+    "family": "Big Pickle",
+    "aliases": [
+      "big-pickle"
+    ]
+  }
+]

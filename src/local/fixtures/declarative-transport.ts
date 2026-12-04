@@ -1,9 +1,17 @@
+import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { vi } from 'vitest';
-import { bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../../registry.js';
-import type { Adapter, Registry } from '../../registry.js';
+import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../../registry.js';
+import type { Adapter, DeclarativeAdapter, Registry } from '../../registry.js';
 import { declarativeTransport } from '../declarative-api.js';
+
+export const retiredAdapters: Adapter[] = JSON.parse(readFileSync(new URL('./retired-adapters.json', import.meta.url), 'utf8'));
+export function historicalAdapter(id: string) {
+  const adapter = retiredAdapters.find(entry => entry.id === id);
+  if (!adapter) throw new Error(`Missing historical adapter ${id}`);
+  return structuredClone(adapter);
+}
 
 // Keep exercising older wire-format compatibility feeds for retired routes.
 const legacyGoedel: Adapter = {
@@ -18,7 +26,7 @@ const legacyFikra: Adapter = {
 };
 const legacyReflectionBeam: Adapter = {
   id: 'reflection-beam', kind: 'model', tier: 'experimental', weight: 1 / 120, modalities: ['text'],
-  install: 'builtin:reflection-beam', model: 'reflection/beam-free', fit: 'poor'
+  install: 'builtin:reflection-beam', model: 'reflection/beam-free'
 };
 export const legacyPollinations: Adapter = {
   id: 'pollinations', kind: 'model', tier: 'experimental', weight: 1 / 120, modalities: ['text'],
@@ -42,6 +50,7 @@ export function withLegacyAdapters(ids: ('goedel' | 'fikra' | 'pollinations' | '
   return {
     ...bundledRegistry,
     adapters,
+    modelFamilies: [...bundledRegistry.modelFamilies!, ...added.filter(a => a.model && !bundledRegistry.modelFamilies!.some(f => f.aliases.includes(a.model!))).map(a => ({ family: a.id, aliases: [a.model!] }))],
     retired: (bundledRegistry.retired ?? []).filter(id => !idSet.has(id as never))
   };
 }
@@ -53,12 +62,35 @@ export const legacyReflectionBeamRegistry: Registry = withLegacyAdapters(['refle
 export const legacyPoolRegistry: Registry = withLegacyAdapters(['pollinations', 'reflection-beam']);
 
 export function migratedAdapter(id: string) {
-  const sourceRegistry = id === 'goedel' || id === 'fikra' || id === 'reflection-beam'
-    ? withLegacyAdapters([id])
-    : bundledRegistry;
-  const adapter = resolveRegistryMigrations(sourceRegistry).adapters.find(entry => entry.id === id);
+  if (id === 'goedel' || id === 'fikra' || id === 'reflection-beam') {
+    const adapter = resolveRegistryMigrations(withLegacyAdapters([id])).adapters.find(entry => entry.id === id);
+    if (isDeclarativeAdapter(adapter)) return adapter;
+  }
+  const original = retiredAdapters.find(entry => entry.id === id);
+  if (original) {
+    const declarative = bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id];
+    if (declarative && original.model) return { ...original, install: DECLARATIVE_OPENAI_INSTALL, declarative } as DeclarativeAdapter;
+  }
+  const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
   if (!isDeclarativeAdapter(adapter)) throw new Error(`Missing declarative adapter ${id}`);
   return adapter;
+}
+
+// Historical provider tests install their own registry. Production never reads these entries.
+export function historicalRegistry(): Registry {
+  const registry = structuredClone(bundledRegistry);
+  const historical = [...retiredAdapters, legacyPollinations, legacyFikra].map(adapter => {
+    const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
+    return migration ? migratedAdapter(adapter.id) : structuredClone(adapter);
+  });
+  registry.adapters.push(...historical);
+  registry.retired = (registry.retired ?? []).filter(id => !historical.some(entry => entry.id === id));
+  const extraAliases = historical.flatMap(adapter => adapter.model && !registry.modelFamilies!.some(f => f.aliases.includes(adapter.model!)) ? [adapter.model] : []);
+  registry.modelFamilies = [...registry.modelFamilies!, { family: 'Historical fixtures', aliases: extraAliases }];
+  const experimental = registry.adapters.filter(adapter => adapter.tier === 'experimental');
+  const total = experimental.reduce((sum, adapter) => sum + adapter.weight, 0);
+  for (const adapter of experimental) adapter.weight *= 0.2 / total;
+  return registry;
 }
 
 // Exercise the production HTTPS path without connecting to a provider.

@@ -2,6 +2,7 @@ import type { Prior } from './bandit.js';
 import { join } from 'node:path';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
 import {
+  admittedModels,
   bundledRegistry,
   disabledAdapters,
   isDeclarativeAdapter,
@@ -23,17 +24,16 @@ import { CrowLLM } from './crowllm.js';
 import { requiresDataSharing } from './data-sharing.js';
 import { bundledDeclarativeEntry, DeclarativeApi } from './declarative-api.js';
 import { DeclarativeApp } from './declarative-app.js';
-import { FREE_API_PROVIDERS } from './free-api.js';
 import { FreePi } from './freepi.js';
 import { GeminiApi } from './gemini.js';
 import { Ifm } from './ifm.js';
-import { Kilo, KILO_ALLOWED_MODELS } from './kilo.js';
+import { Kilo } from './kilo.js';
 import { LiveKit } from './livekit.js';
 import { MistralVibe } from './mistral-vibe.js';
 import { Nous } from './nous.js';
 import { Numes, NUMES_DEEPSEEK_FLASH_MODEL } from './numes.js';
 import { Nvidia } from './nvidia.js';
-import { DEFAULT_OPENCODE_MODELS, OpenCode } from './opencode.js';
+import { OpenCode } from './opencode.js';
 import { Perch } from './perch.js';
 import { Pollinations } from './pollinations.js';
 import { RefusalSource } from './provider-refusal.js';
@@ -50,11 +50,8 @@ export function configure(
   const registry = () => resolveRegistryMigrations(registryFeed());
   const opencodeModels = () => {
     const override = gruntEnv('OPENCODE_MODEL', env);
-    if (override) return [override];
-    const adapter = registry().adapters.find(a => a.id === 'opencode');
-    // Older published registries pinned the original default. Upgrade that
-    // default while retaining explicit environment and custom-model overrides.
-    return adapter?.models ?? (adapter?.model && adapter.model !== 'big-pickle' ? [adapter.model] : DEFAULT_OPENCODE_MODELS);
+    const models = admittedModels('opencode', registry());
+    return override ? models.filter(model => model === override) : models;
   };
   const codexModel = gruntEnv('CODEX_MODEL', env);
   const numesModel = gruntEnv('NUMES_MODEL', env);
@@ -62,20 +59,20 @@ export function configure(
   const directory = configDir(env);
   const registered: Source[] = [
     new Codex(codexModel ? { model: codexModel } : {}),
-    new Kilo({ directory, anonymous: anonymousKilo, models: () => registry().adapters.find(a => a.id === 'kilo')?.models ?? KILO_ALLOWED_MODELS }),
+    new Kilo({ directory, anonymous: anonymousKilo, registry }),
     new Nvidia({ directory }),
     new MistralVibe({ directory }),
     new LiveKit({ directory }),
     new Pollinations({ directory }),
-    new BeatAPI({ directory }),
+    new BeatAPI({ directory, registry }),
     new Perch({ directory }),
     new Nous({ directory, env }),
-    new Numes({ directory, deepSeekFlash }),
+    new Numes({ directory, deepSeekFlash, registry }),
     new CrowLLM({ directory }),
     new Ifm({ directory }),
     new GeminiApi(directory),
     new FreePi({ directory }),
-    new OpenCode({ models: opencodeModels, configFile: join(directory, 'opencode-free.json') })
+    new OpenCode({ registry, models: opencodeModels, configFile: join(directory, 'opencode-free.json') })
   ];
   const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);
   const managed = gruntEnv('DAEMON', env) === '1';
@@ -107,13 +104,7 @@ export function configure(
   updateOptIns(selection);
   const routingRegistry = () => {
     const current = registry();
-    const adapters = current.adapters.filter(adapter => !localOptIns.has(adapter.id)).map(adapter => {
-      if (adapter.id !== 'numes') return adapter;
-      if (deepSeekFlash) return { ...adapter, model: NUMES_DEEPSEEK_FLASH_MODEL };
-      const numes = { ...adapter, models: [NUMES_DEEPSEEK_FLASH_MODEL, FREE_API_PROVIDERS.numes.model] };
-      delete numes.model;
-      return numes;
-    });
+    const adapters = current.adapters.filter(adapter => !localOptIns.has(adapter.id));
     return {
       ...current,
       adapters: [
@@ -122,7 +113,6 @@ export function configure(
           const published = current.adapters.find(item => item.id === adapter.id);
           return {
             ...adapter,
-            ...(published?.fit !== undefined ? { fit: published.fit } : {}),
             ...(current.retired?.includes(adapter.id) ? { status: 'inactive' as const }
               : published?.status !== undefined ? { status: published.status } : {}),
             ...(published?.expires !== undefined ? { expires: published.expires } : {})
@@ -154,7 +144,7 @@ export function configure(
     }
     const entry = current.adapters.find(adapter => adapter.id === id) ?? bundledDeclarativeEntry(id);
     if (!source && isDeclarativeAdapter(entry) && entry.declarative.anonymousGateway === 'kilo') {
-      source = new Kilo({ directory, pinned: entry });
+      source = new Kilo({ directory, registry, pinned: entry });
     }
     const declarative = isDeclarative(id, current) || retiredMigration(id, current);
     const declarativeApp = isDeclarativeApp(id, current);
@@ -165,7 +155,7 @@ export function configure(
     const consent = !declarative && requiresDataSharing(id) && !['nous', 'crowllm'].includes(id) ? new ConsentSource(source, directory) : source;
     // A provider that refused this account stays off until `usegrunt add <id> --force` clears it.
     const guarded = new RefusalSource(consent, directory);
-    return !routing && (knownAdapters.has(id) || localOptIns.has(id) || declarative || declarativeApp) ? new RegistrySource(guarded, routingRegistry) : guarded;
+    return new RegistrySource(guarded, registry);
   };
   const sources = new Sources(ids.map(id => build(id)), routing, disabledAdapters);
   sources.setChainRegistry(routingRegistry, localOptIns);

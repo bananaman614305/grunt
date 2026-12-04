@@ -129,6 +129,7 @@ it('standalone daemon hot-adds a declarative:app from a synced registry without 
   const payload = JSON.stringify({
     version: 1,
     published: nextPublished,
+    modelFamilies: JSON.parse(await readFile(join(repoRoot, 'registry/models.json'), 'utf8')),
     adapters: [
       { ...bundled.adapters[0], weight: 0.8 },
       {

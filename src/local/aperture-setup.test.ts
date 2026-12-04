@@ -1,3 +1,4 @@
+import { historicalRegistry } from './fixtures/declarative-transport.js';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,7 +25,7 @@ beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'aperture-setu
 afterEach(async () => { vi.restoreAllMocks(); vi.restoreAllMocks(); notify.mockClear(); await rm(directory, { recursive: true, force: true }); });
 it('requires current provider consent before vault or browser access', async () => {
   const squire = browser();
-  await expect(setupDeclarativeApi(adapter, { directory, squire, notify, background: false })).rejects.toThrow('approval');
+  await expect(setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false })).rejects.toThrow('approval');
   expect(squire.call).not.toHaveBeenCalled();
   expect(squire.signup).not.toHaveBeenCalled();
 });
@@ -32,7 +33,7 @@ it('reuses the scoped vault key and saves only a private verified grant', async 
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   mockDeclarativeFetch(transport());
   const squire = browser();
-  await setupDeclarativeApi(adapter, { directory, squire, notify, background: false });
+  await setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false });
   expect(squire.call).toHaveBeenCalledWith('list_credentials', { service: APERTURE_ID, fields: 'summary' });
   expect(squire.signup).not.toHaveBeenCalled();
   expect((await stat(join(directory, `${APERTURE_ID}.json`))).mode & 0o777).toBe(0o600);
@@ -43,7 +44,7 @@ it('looks up the vault in background mode as in foreground', async () => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   mockDeclarativeFetch(transport());
   const squire = browser();
-  await setupDeclarativeApi(adapter, { directory, squire, notify, background: true });
+  await setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: true });
   expect(squire.call).toHaveBeenCalledWith('list_credentials', { service: APERTURE_ID, fields: 'summary' });
   expect(squire.credentials.grant).toHaveBeenCalledWith('vault://synthetic-aperture');
 });
@@ -51,7 +52,7 @@ it('routes default onboarding through guarded setup rather than throwing Unsuppo
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   mockDeclarativeFetch(transport());
   const squire = browser(), settled = vi.fn(), connect = vi.fn(async () => {});
-  await expect(setupFallbacks({ directory, squire, adapters: [APERTURE_ID], notify, connect, onSettled: settled, run: vi.fn() })).resolves.toEqual({ unavailable: [] });
+  await expect(setupFallbacks({ registry: historicalRegistry, directory, squire, adapters: [APERTURE_ID], notify, connect, onSettled: settled, run: vi.fn() })).resolves.toEqual({ unavailable: [] });
   expect(settled).toHaveBeenCalledWith(APERTURE_ID, true, undefined);
   expect(squire.credentials.grant).toHaveBeenCalledWith('vault://synthetic-aperture');
   expect(connect).toHaveBeenCalledTimes(1);
@@ -60,17 +61,17 @@ it('keeps a working grant without reconnecting Squire during repeated setup', as
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   mockDeclarativeFetch(transport());
   const squire = browser();
-  await setupDeclarativeApi(adapter, { directory, squire, notify, background: false });
+  await setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false });
   squire.call.mockClear();
   const connect = vi.fn(async () => { throw new Error('Squire offline'); });
-  await expect(setupFallbacks({ directory, squire, adapters: [APERTURE_ID], notify, connect, run: vi.fn() })).resolves.toEqual({ unavailable: [] });
+  await expect(setupFallbacks({ registry: historicalRegistry, directory, squire, adapters: [APERTURE_ID], notify, connect, run: vi.fn() })).resolves.toEqual({ unavailable: [] });
   expect(squire.call).not.toHaveBeenCalled();
   expect(connect).not.toHaveBeenCalled();
 });
 it('uses the ordinary chat Dashboard capture path and stops if no scoped key results', async () => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   const squire = browser([]);
-  await expect(setupDeclarativeApi(adapter, { directory, squire, notify, background: false })).rejects.toThrow('unambiguous');
+  await expect(setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false })).rejects.toThrow('unambiguous');
   expect(squire.signup).toHaveBeenCalledWith(APERTURE_ID, 'https://www.aperture-ai.run/login.html', expect.stringContaining('open /chat.html'));
   expect(squire.signup.mock.calls[0]![2]).toContain('complete any verification the account requests');
   expect(squire.credentials.grant).not.toHaveBeenCalled();
@@ -78,6 +79,6 @@ it('uses the ordinary chat Dashboard capture path and stops if no scoped key res
 it('does not save an unverifiable or paid account grant', async () => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   mockDeclarativeFetch(transport('pro'));
-  await expect(setupDeclarativeApi(adapter, { directory, squire: browser(), notify, background: false })).rejects.toThrow('could not be verified');
+  await expect(setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire: browser(), notify, background: false })).rejects.toThrow('could not be verified');
   await expect(stat(join(directory, `${APERTURE_ID}.json`))).rejects.toThrow();
 });

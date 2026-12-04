@@ -567,9 +567,8 @@ export const unsupportedToolTypes = (request: ModelRequest) =>
   [...new Set(request.tools.filter(tool => tool.type !== 'function').map(tool => /^[\w.-]{1,64}$/.test(String(tool.type)) ? String(tool.type) : 'unknown'))].slice(0, 5);
 export const toolCapable = (source: Source) => source.supportsFunctionTools === true;
 export const bridgedTools = (source: Source) => source.jsonToolBridge === true;
-export function toolRouteBlockReason(source: Source, adapter?: Pick<Adapter, 'fit' | 'toolQualified'>) {
+export function toolRouteBlockReason(source: Source, adapter?: Pick<Adapter, 'toolQualified'>) {
   if (!toolCapable(source)) return 'tools_unsupported';
-  if (adapter?.fit === 'poor') return 'quality_tier_preferred';
   if (bridgedTools(source) && adapter?.toolQualified !== true) return 'tool_qualification_required';
 }
 export const NO_TOOL_SOURCE = 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets';

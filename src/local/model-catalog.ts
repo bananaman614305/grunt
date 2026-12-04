@@ -1,3 +1,4 @@
+import { admittedModels, type Adapter, type Registry } from '../registry.js';
 import { SourceError } from './source-contract.js';
 
 export class ModelNotFound extends SourceError {
@@ -9,9 +10,10 @@ export function modelNotFound(error: unknown) {
     || error instanceof SourceError && error.replay !== 'unsafe' && error.diagnostics?.httpStatus === 404;
 }
 
-export const DEFAULT_OPENCODE_MODELS = ['deepseek-v4.1-flash-free', 'big-pickle'] as const;
+export const DEFAULT_OPENCODE_MODELS = admittedModels('opencode');
 export const KILO_PARTICLE = 'particle-ai/particle-1:free';
 
-export function preferredLiveModel(_source: string, preferred: readonly string[], live: readonly string[]) {
-  return preferred.find(model => live.includes(model));
+export function preferredLiveModel(source: string | Adapter, preferred: readonly string[], live: readonly string[], registry?: Registry) {
+  const admitted = new Set(admittedModels(source, registry));
+  return preferred.find(model => admitted.has(model) && live.includes(model));
 }

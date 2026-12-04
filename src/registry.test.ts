@@ -1,9 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { preparePages, finishPages } from '../scripts/registry-pages.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, adapterFit, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isLastResortAdapter, isSupportedAdapter, knownAdapters, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
-import type { Adapter } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
+import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
 
@@ -19,39 +20,10 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(isSupportedAdapter(adapter)).toBe(true);
     expect(disabledAdapters.has(adapter.id)).toBe(false);
   }
-  const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
-  expect(isDeclarativeAppAdapter(omi)).toBe(true);
-  expect(omi?.declarativeApp?.installer).toEqual({ type: 'npm', package: '@builditomi/cli', bin: 'omi' });
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
-  expect(bundledRegistry.adapters.some(a => /qwen|freebuff|apinex/.test(a.id))).toBe(false);
-  // The owner excludes Cloudflare Qwen; the Cloudflare route pins Gemma 4.
-  expect(bundledRegistry.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
-  // Weak/tiny and unmeasured non-DeepSeek routes stay configured in the registry strictly as last-resort (`fit: 'poor'`).
-  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot'];
-  for (const id of lastResortIds) {
-    const adapter = bundledRegistry.adapters.find(a => a.id === id);
-    expect(adapter, id).toBeDefined();
-    expect(adapter?.fit, id).toBe('poor');
-    expect(adapterFit(adapter!), id).toBe('poor');
-    expect(isLastResortAdapter(adapter!), id).toBe(true);
-  }
-  // Active native-tool DeepSeek V4.1 Flash routes carry `fit: 'great'` so routing prefers them over `possible`/unset peers.
-  const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
-  for (const id of greatIds) {
-    const adapter = bundledRegistry.adapters.find(a => a.id === id);
-    expect(adapter, id).toBeDefined();
-    expect(adapter?.kind, id).toBe('model');
-    expect(adapter?.fit, id).toBe('great');
-    expect(adapterFit(adapter!), id).toBe('great');
-    expect(isLastResortAdapter(adapter!), id).toBe(false);
-    expect(scoutRetired(adapter!, Date.parse('2026-12-01T19:00:00Z')), id).toBe(false);
-  }
-  // Non-DeepSeek, JSON-bridged CLI wrappers, and retired/inactive routes stay `possible` (unset `fit`).
-  for (const id of ['opencode', 'kilo', 'perch', 'numes', 'nous', 'mistral-vibe']) {
-    const adapter = bundledRegistry.adapters.find(a => a.id === id)!;
-    expect(adapter.fit, id).toBeUndefined();
-    expect(isLastResortAdapter(adapter), id).toBe(false);
-    expect(adapterFit(adapter), id).toBe('possible');
+  for (const id of ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot']) {
+    expect(ids).not.toContain(id);
+    expect(bundledRegistry.retired).toContain(id);
   }
   expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').map(a => [a.id, a.weight])).toEqual([
     ['opencode', 0.12], ['kilo', 0.10], ['zro', 0.16], ['tokenharbor', 0.24], ['runcrate', 0.18]
@@ -59,9 +31,9 @@ it('preserves the established vetted sources while allowing reviewed pool additi
   const experimental = bundledRegistry.adapters.filter(a => a.tier === 'experimental');
   expect(experimental.length).toBeGreaterThanOrEqual(established.length - 5);
   const publishedExperimental = publishedRegistry(bundledRegistry).adapters.filter(adapter => adapter.tier === 'experimental');
-  for (const adapter of publishedExperimental) expect(adapter.weight).toBeCloseTo(0.2 / publishedExperimental.length, 12);
+  for (const adapter of publishedExperimental) expect(adapter.weight).toBeCloseTo(0.2 / 22, 12);
   expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(0.8);
-  expect(bundledRegistry.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(0.2);
+  for (const adapter of experimental) expect(adapter.weight).toBeCloseTo(0.2 / 22, 12);
   expect(() => validateRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(a => a.id === 'tokenharbor' ? { ...a, weight: 0.3 } : a) })).toThrow();
 });
 it.each([
@@ -75,23 +47,22 @@ it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar
   const registry = structuredClone(bundledRegistry);
   const adapter = registry.adapters.find(a => a.id === id)!;
   delete adapter.model;
-  adapter.models = id === 'kilo' ? ['example/promoted:free'] : ['big-pickle'];
+  adapter.models = id === 'kilo' ? ['particle-ai/particle-1:free'] : ['deepseek-v4.1-flash-free'];
   expect(validateRegistry(registry).adapters.find(a => a.id === id)?.models).toEqual(adapter.models);
-  for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null]]) {
+  for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null], ['unlisted:free']]) {
     expect(adapterErrors({ ...adapter, models: invalid })).toContainEqual(expect.objectContaining({ field: 'models' }));
   }
-  expect(adapterErrors({ ...adapter, model: adapter.models[0] })).toContainEqual(expect.objectContaining({ field: 'models' }));
+  expect(adapterErrors({ ...adapter, model: 'unlisted' })).toContainEqual(expect.objectContaining({ field: 'model' }));
 });
 
 it('publishes Kilo model pools only to feeds supporting them', () => {
   const registry = structuredClone(bundledRegistry);
   const kilo = registry.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
-  kilo.models = ['example/promoted:free'];
-  expect(() => validateLegacyRegistry(registry)).toThrow('v6-kilo');
-  expect(() => publishedV5Registry(registry, { adapters: [] })).toThrow('v6-kilo');
+  kilo.models = ['particle-ai/particle-1:free'];
+  expect(validateRegistry(registry).adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
   const v5 = publishedV5Registry(bundledRegistry, { adapters: [] });
-  const v6 = publishedV6Registry(v5, { published: registry.published, models: kilo.models });
+  const v6 = publishedV6Registry(publishedV5Registry(registry, { adapters: [] }));
   expect(v6.adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
   expect(v5.adapters.find(a => a.id === 'kilo')).not.toHaveProperty('models');
   expect(Date.parse(v6.published)).toBeGreaterThan(Date.parse(v5.published));
@@ -100,13 +71,6 @@ it('publishes Kilo model pools only to feeds supporting them', () => {
     expect(legacy.adapters.find(a => a.id === 'kilo')).toBeDefined();
     expect(legacy.adapters.find(a => a.id === 'kilo')).not.toHaveProperty('models');
   }
-});
-
-it('retires Reflection Beam in the canonical registry while keeping its known adapter and migration metadata', () => {
-  expect(knownAdapters.has('reflection-beam')).toBe(true);
-  expect(bundledRegistry.retired ?? []).toContain('reflection-beam');
-  expect(bundledRegistry.adapters.some(adapter => adapter.id === 'reflection-beam')).toBe(false);
-  expect(bundledRegistry.openAiMigrations?.['reflection-beam']?.anonymousGateway).toBe('kilo');
 });
 
 it('supports explicit Antseed setup while withholding automatic enrollment until context qualifies', () => {
@@ -168,28 +132,11 @@ it('ignores unknown adapter code and starts a route pass after every sync, chang
   expect(sync.enabled.map(adapter => adapter.id)).toEqual(['opencode']);
   await sync.sync(); expect(sync.enabled.map(adapter => adapter.id)).toEqual(['kilo']);
 });
-it('keeps the four compatibility feeds synced byte-for-byte with registry/adapters.json', async () => {
-  const [adaptersBytes, siteV1Bytes, siteV2Bytes, siteV3Bytes, siteV4Bytes] = await Promise.all([
-    readFile(new URL('../registry/adapters.json', import.meta.url)),
-    readFile(new URL('../site/registry.json', import.meta.url)),
-    readFile(new URL('../site/v2/registry.json', import.meta.url)),
-    readFile(new URL('../site/v3/registry.json', import.meta.url)),
-    readFile(new URL('../site/v4/registry.json', import.meta.url)),
-  ]);
-  const source = validateLegacyRegistry(JSON.parse(adaptersBytes.toString('utf8')));
-  const publishedV1 = publishedV1Registry(source);
-  const publishedV2 = publishedV2Registry(source);
-  const publishedV3 = publishedV3Registry(source);
-  const publishedV4 = publishedV4Registry(source);
-  expect(siteV1Bytes.equals(Buffer.from(`${JSON.stringify(publishedV1, null, 2)}\n`))).toBe(true);
-  expect(siteV2Bytes.equals(Buffer.from(`${JSON.stringify(publishedV2, null, 2)}\n`))).toBe(true);
-  expect(siteV3Bytes.equals(Buffer.from(`${JSON.stringify(publishedV3, null, 2)}\n`))).toBe(true);
-  expect(siteV4Bytes.equals(Buffer.from(`${JSON.stringify(publishedV4, null, 2)}\n`))).toBe(true);
+it('preserves released model pools, labels and retirements when projecting an eligible registry', () => {
+  const [publishedV1, publishedV2, publishedV3, publishedV4] = [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]
+    .map(project => project(bundledRegistry)) as [Registry, Registry, Registry, Registry];
   expect(publishedV1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
   expect(validateRegistry(publishedV1)).toEqual(publishedV1);
-  expect(publishedV2.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
-  expect(publishedV3.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
-  expect(publishedV4.adapters.some(adapter => adapter.id === 'copilot' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
   for (const feed of [publishedV1, publishedV2, publishedV3, publishedV4]) {
     expect(feed.adapters.some(adapter => adapter.id === 'opper')).toBe(false);
@@ -198,33 +145,33 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
       expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBe('great');
     }
     for (const id of ['opencode', 'kilo', 'perch', 'numes', 'mistral-vibe']) {
-      expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBeUndefined();
+      expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBe('possible');
     }
     const opencode = feed.adapters.find(adapter => adapter.id === 'opencode');
-    expect(opencode?.models).toEqual(['deepseek-v4.1-flash-free']);
+    expect(opencode?.models).toEqual(['deepseek-v4.1-flash-free', 'big-pickle']);
     expect(Date.parse(feed.published)).toBeGreaterThan(Date.parse('2026-12-01T15:47:00.000Z'));
   }
 });
 
-it('keeps boolean tool qualification in the current feed and strips it from compatibility feeds', () => {
-  const adapters = bundledRegistry.adapters.map(adapter => adapter.id === 'copilot' || adapter.id === 'zro'
-    ? { ...adapter, toolQualified: adapter.id === 'copilot' }
+it('keeps boolean tool qualification in the current feed and preserves it in compatibility feeds', () => {
+  const adapters = bundledRegistry.adapters.map(adapter => adapter.id === 'opencode' || adapter.id === 'zro'
+    ? { ...adapter, toolQualified: adapter.id === 'opencode' }
     : adapter);
   const registry = { ...bundledRegistry, adapters };
   const current = publishedRegistry(validateRegistry(registry));
-  expect(current.adapters.find(adapter => adapter.id === 'copilot')?.toolQualified).toBe(true);
+  expect(current.adapters.find(adapter => adapter.id === 'opencode')?.toolQualified).toBe(true);
   expect(current.adapters.find(adapter => adapter.id === 'zro')?.toolQualified).toBe(false);
-  expect(adapterErrors({ ...adapters.find(adapter => adapter.id === 'copilot'), toolQualified: 'true' }))
+  expect(adapterErrors({ ...adapters.find(adapter => adapter.id === 'opencode'), toolQualified: 'true' }))
     .toContainEqual(expect.objectContaining({ field: 'toolQualified' }));
   for (const publish of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
     const feed = validateRegistry(publish(registry));
     expect(feed.adapters.find(adapter => adapter.id === 'zro')).toBeDefined();
-    expect(feed.adapters.every(adapter => !Object.hasOwn(adapter, 'toolQualified'))).toBe(true);
+    expect(feed.adapters.find(adapter => adapter.id === 'opencode')).toMatchObject({ fit: 'possible', toolQualified: true });
   }
 });
 
 it('runs migrated providers with the same model and tier from canonical and legacy feeds', () => {
-  const ids = ['kenari', 'aperture-ai', 'openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor', 'cloudflare'];
+  const ids = ['openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor'];
   const previousFeed = publishedV4Registry(bundledRegistry, Date.parse('2026-11-29'));
   expect(previousFeed.declarativeMigrations).toBeUndefined();
   expect(previousFeed.openAiMigrations).toBeUndefined();
@@ -292,6 +239,7 @@ it('retires Goedel, Fikra, Pollinations, and Reflection Beam in the canonical re
   const olderFeed = validateRegistry({
     ...bundledRegistry,
     adapters: olderAdapters,
+    modelFamilies: [...bundledRegistry.modelFamilies!, { family: 'Legacy Beam', aliases: ['reflection/beam-free'] }],
     retired: (bundledRegistry.retired ?? []).filter(id => id !== 'reflection-beam' && id !== 'fikra')
   });
   const resolved = resolveRegistryMigrations(olderFeed);
@@ -329,8 +277,8 @@ it('incorporates live Fly registry updates and advances published past legacy da
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper', 'zai']) {
-    const promoted = bundledRegistry.adapters.find(adapter => adapter.id === id);
-    expect(isDeclarativeAdapter(promoted)).toBe(true);
+    expect(bundledRegistry.retired).toContain(id);
+    expect(bundledRegistry.adapters.some(adapter => adapter.id === id)).toBe(false);
   }
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'perch')?.hints).toContain("On this walk Privacy showed 'Your plan is protected'");
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'nous')?.hints).toContain('The free tier does not give a usable API key.');
@@ -345,16 +293,7 @@ it('incorporates live Fly registry updates and advances published past legacy da
   await sync.sync();
   expect(sync.current).toEqual(publishedRegistry(bundledRegistry));
 });
-it('publishes Opper and Z.ai as verified declarative OpenAI-compatible adapters', () => {
-  const opper = bundledRegistry.adapters.find(adapter => adapter.id === 'opper');
-  const zai = bundledRegistry.adapters.find(adapter => adapter.id === 'zai');
-  expect(isDeclarativeAdapter(opper) && isDeclarativeAdapter(zai)).toBe(true);
-  if (!isDeclarativeAdapter(opper) || !isDeclarativeAdapter(zai)) return;
-  expect([opper.declarative.baseUrl, opper.declarative.apiPath, opper.declarative.modelsEndpoint]).toEqual(['https://api.opper.ai', '/v3/compat/chat/completions', '/v3/compat/models']);
-  expect([zai.declarative.baseUrl, zai.declarative.apiPath, zai.declarative.modelsEndpoint]).toEqual(['https://api.z.ai', '/api/paas/v4/chat/completions', undefined]);
-  expect(opper.signup).toBe('https://platform.opper.ai/auth/new-user');
-  expect(opper.hints).toContain('6-digit code');
-  expect(zai.hints).toContain('Aliyun drag-slider');
+it('preserves signup hints for a candidate awaiting promotion', () => {
   const axforge = (bundledRegistry.candidates ?? []).find(candidate => candidate.id === 'axforge');
   expect(axforge?.hints).toContain('id.atom9.com');
   expect(axforge?.hints).toContain('Unlock your free tokens, or pay');
@@ -368,39 +307,19 @@ it('never sends an explicit registry override to another host', async () => {
   expect(fetcher.mock.calls[0]![0]).toBe('https://custom.test/v1/registry');
 });
 
-it('accepts the scout fields and ranks great before possible before weight, never poor or retired', () => {
+it('ranks active routes by weight and excludes retired routes', () => {
   const base = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
-  const unrated = (adapter: Adapter): Adapter => {
-    if (adapter.fit !== 'great') return adapter;
-    const { fit: _fit, ...rest } = adapter;
-    return rest;
-  };
-  const at = (id: string, extra: Record<string, unknown>) => ({ ...unrated(bundledRegistry.adapters.find(adapter => adapter.id === id)!), ...extra });
-  const registry = validateRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(adapter =>
-    adapter.id === 'tokenharbor' ? at('tokenharbor', { fit: 'great', status: 'active', expires: '2027-01-31' })
-      : adapter.id === 'runcrate' ? at('runcrate', { fit: 'poor' })
-        : adapter.id === 'kilo' ? at('kilo', { status: 'expiring' })
-          : adapter.id === 'beatapi' ? at('beatapi', { status: 'inactive' }) : unrated(adapter)) });
-  const ranked = recommendedAdapters(registry, Date.parse('2026-11-20T00:00:00Z')).map(adapter => adapter.id);
-  expect(ranked[0]).toBe('tokenharbor');
-  // Unrated routes count as possible and follow by weight; Kilo is expiring.
-  expect(ranked.slice(1, 3)).toEqual(['zro', 'opencode']);
-  expect(ranked).not.toContain('runcrate');
-  expect(ranked).not.toContain('kilo');
-  expect(ranked).not.toContain('beatapi');
-  // Bundled registry ranks all nine active native DeepSeek V4.1 Flash (`fit: 'great'`) routes ahead of `possible`/unset peers.
-  const bundledRanked = recommendedAdapters(bundledRegistry, Date.parse('2026-12-01T19:00:00Z')).map(adapter => adapter.id);
-  expect(bundledRanked.slice(0, 3)).toEqual(['tokenharbor', 'runcrate', 'zro']);
-  expect(new Set(bundledRanked.slice(0, 9))).toEqual(new Set(['tokenharbor', 'runcrate', 'zro', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi']));
-  expect(bundledRanked.slice(9, 11)).toEqual(['opencode', 'kilo']);
+  const ranked = recommendedAdapters(bundledRegistry, Date.parse('2026-12-01T19:00:00Z'));
+  expect(ranked.slice(0, 5).map(adapter => adapter.id)).toEqual(['tokenharbor', 'runcrate', 'zro', 'opencode', 'kilo']);
+  expect(ranked.map(adapter => adapter.id)).not.toContain('reflection-beam');
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-19T23:59:59Z'))).toBe(false);
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-20T00:00:00Z'))).toBe(true);
-  for (const bad of [{ fit: 'ok' }, { status: 'soon' }, { expires: '19 Nov' }, { expires: 20261119 }]) {
+  for (const bad of [{ status: 'soon' }, { expires: '19 Nov' }, { expires: 20261119 }]) {
     expect(() => validateRegistry({ ...bundledRegistry, adapters: [{ ...base, ...bad }] })).toThrow('Invalid adapter registry');
   }
 });
 
-it.each([{ fit: ['poor'] }, { status: ['inactive'] }, { fit: {} }, { status: 1 }])('rejects non-string scout enums: %j', fields => {
+it.each([{ status: ['inactive'] }, { status: 1 }])('rejects non-string scout enums: %j', fields => {
   const registry = structuredClone(bundledRegistry);
   Object.assign(registry.adapters[0]!, fields);
   expect(() => validateRegistry(registry)).toThrow('Invalid adapter registry');
@@ -442,16 +361,16 @@ it('keeps no active bundled promotional adapter past its configured expiry', () 
 });
 
 it('reads shipped adapter modalities from the registry', () => {
-  const textSample = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
-  const image = ['kilo', 'tokenharbor', 'runcrate', 'cloudflare', 'gemini'];
+  const textOnly = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
+  const image = ['kilo', 'tokenharbor', 'runcrate'];
   for (const id of image) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id)!;
     expect(adapter.modalities).toEqual(['text', 'image']);
     expect(adapterErrors(adapter)).toEqual([]);
   }
-  expect(textSample.modalities).toEqual(['text']);
-  expect(adapterErrors({ ...textSample, modalities: ['text', 'image'] })).toEqual([]);
-  expect(adapterErrors({ ...textSample, modalities: ['image'] })).toEqual([expect.objectContaining({ field: 'modalities' })]);
+  expect(textOnly.modalities).toEqual(['text']);
+  expect(adapterErrors({ ...textOnly, modalities: ['text', 'image'] })).toEqual([]);
+  expect(adapterErrors({ ...textOnly, modalities: ['image'] })).toEqual([expect.objectContaining({ field: 'modalities' })]);
   for (const adapter of bundledRegistry.adapters) {
     if (!image.includes(adapter.id)) expect(adapter.modalities).toEqual(['text']);
   }
@@ -459,7 +378,7 @@ it('reads shipped adapter modalities from the registry', () => {
 
 it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 feeds that usegrunt <= 0.10.25 validates', () => {
   const imageIds = (registry: { adapters: Adapter[] }) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
-  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'gemini', 'kilo', 'runcrate', 'tokenharbor']);
+  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['kilo', 'runcrate', 'tokenharbor']);
   for (const legacy of [publishedV2Registry(bundledRegistry), publishedV1Registry(bundledRegistry)]) {
     expect(imageIds(legacy)).toEqual(['kilo']);
     const unknownBuiltins = ['cloudflare', 'gemini'];
@@ -700,7 +619,10 @@ it('validates and publishes the shipped v5-apps overlay with Hermes CLI only in 
   expect(hermes?.declarativeApp?.installer).toEqual({ type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' });
   expect(hermes?.declarativeApp?.transport.type).toBe('pty-tui');
   expect(hermes?.declarativeApp?.auth.type).toBe('device-code');
-  expect(v5.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(0.2);
+  expect(hermes?.weight).toBe(overlay.adapters[0].weight);
+  for (const entry of publishedRegistry(bundledRegistry).adapters) {
+    expect(v5.adapters.find(a => a.id === entry.id)?.weight).toBe(entry.weight);
+  }
   for (const feed of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
     expect(feed(v5).adapters.some(adapter => adapter.id === 'hermes')).toBe(false);
   }
@@ -755,28 +677,15 @@ it('accepts seedFiles, logoutArgs, and codeQueryParam in v4 while keeping v1/v2/
   };
   expect(adapterErrors(withSeedAndLogout)).toEqual([]);
 
-  const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
-  const copilot = bundledRegistry.adapters.find(adapter => adapter.id === 'copilot');
-  expect(omi?.install).toBe(DECLARATIVE_APP_INSTALL);
-  expect(omi?.declarativeApp?.auth.type === 'device-code' ? omi.declarativeApp.auth.logoutArgs : undefined).toEqual(['logout']);
-  expect(omi?.declarativeApp?.auth.type === 'device-code' ? omi.declarativeApp.auth.codeQueryParam : undefined).toBe('code');
-  expect(copilot?.install).toBe(DECLARATIVE_APP_INSTALL);
-  expect(copilot?.declarativeApp?.execution).toBe('inference');
-  expect(copilot?.declarativeApp?.seedFiles?.['.copilot/settings.json']).toContain('storeTokenPlaintext');
-
-  const v1 = validateRegistry(JSON.parse(await readFile(new URL('../site/registry.json', import.meta.url), 'utf8')));
-  const v2 = validateRegistry(JSON.parse(await readFile(new URL('../site/v2/registry.json', import.meta.url), 'utf8')));
-  const v3 = validateRegistry(JSON.parse(await readFile(new URL('../site/v3/registry.json', import.meta.url), 'utf8')));
-  const v4 = validateRegistry(JSON.parse(await readFile(new URL('../site/v4/registry.json', import.meta.url), 'utf8')));
+  const [v1, v2, v3, v4] = [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]
+    .map(project => validateRegistry(project(bundledRegistry))) as [Registry, Registry, Registry, Registry];
 
   expect(v1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
   expect(v2.adapters.some(adapter => adapter.id === 'copilot' || adapter.id === 'cloudflare')).toBe(false);
   expect(v2.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id)).toEqual(['kilo']);
-  expect(v2.adapters.map(adapter => adapter.id)).toContain('omi');
-
-  expect(v3.adapters.some(adapter => adapter.id === 'copilot')).toBe(false);
-  expect(v3.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['omi', 'cloudflare']));
-  expect(v4.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['omi', 'copilot', 'cloudflare']));
+  for (const feed of [v2, v3, v4]) {
+    expect(feed.adapters.some(adapter => ['omi', 'copilot', 'cloudflare'].includes(adapter.id))).toBe(false);
+  }
 
   // Exact schema guard matching released 0.10.25 (v2) and 0.10.26-0.10.27 (v3) validators:
   // neither may contain seedFiles, auth.logoutArgs, or auth.codeQueryParam.
@@ -828,12 +737,38 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
   execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', join(path, 'in.json'), '--publish', join(path, 'out.json')]);
   const written = JSON.parse(await readFile(join(path, 'out.json'), 'utf8')) as { adapters: Adapter[] };
   expect(written.adapters.map(adapter => adapter.id)).not.toContain('zro');
-  expect(written.adapters.map(adapter => adapter.id)).toContain('tokenharbor');
+  // Neither route has a scout record next to this input.
+  expect(written.adapters).toEqual([]);
+});
+
+it('restores the legacy publication floor from Pages after withdrawal with the clock behind the cached feed', async () => {
+  const site = await directory();
+  for (let version = 1; version <= 7; version++) await mkdir(join(site, `v${version}`));
+  const published = '2099-01-01T00:00:00.950Z';
+  const retired = { published, adapters: [] };
+  for (const path of ['registry.json', 'v1/registry', ...[2, 3, 4, 5, 6].map(v => `v${v}/registry.json`)]) {
+    await writeFile(join(site, path), JSON.stringify(retired));
+  }
+  await finishPages(site);
+  await expect(stat(join(site, 'registry.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  const headers = new Headers();
+  for (const line of (await readFile(join(site, '_headers'), 'utf8')).split('\n').filter(line => line.startsWith('  '))) {
+    const split = line.indexOf(':');
+    headers.set(line.slice(0, split).trim(), line.slice(split + 1).trim());
+  }
+  await preparePages(site, async (path: string) => {
+    expect(path).toBe('v7/registry.json');
+    return Response.json(bundledRegistry, { headers });
+  });
+  const { execFileSync } = await import('node:child_process');
+  const output = join(site, 'registry.json');
+  execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', 'registry/adapters.json', '--publish-v1', output]);
+  expect(JSON.parse(await readFile(output, 'utf8')).published).toBe('2099-01-01T00:00:00.951Z');
 });
 
 it('publishes the versioned feed after Copilot is explicitly retired', async () => {
   const registry = structuredClone(bundledRegistry);
-  registry.adapters.find(a => a.id === 'copilot')!.status = 'inactive';
+  expect(registry.retired).toContain('copilot');
   const retired = publishedRegistry(registry);
   const path = await directory();
   await writeFile(join(path, 'in.json'), JSON.stringify(retired));
@@ -859,7 +794,7 @@ it('keeps native MCP opt-in on inference oneshot adapters and strips it from leg
   expect(publishedV1Registry(registry).adapters).toEqual([]);
 });
 
-it('validates structural candidate blockedGate walls, explicitly forbids captcha gates, and strips blockedGate from v1-v4 feeds', async () => {
+it('validates structural candidate blockedGate walls, explicitly forbids captcha gates, and strips blockedGate from v1-v5 feeds', async () => {
   const cardBlocked = {
     ...validCandidate,
     id: 'card-wall',
@@ -915,12 +850,13 @@ it('validates structural candidate blockedGate walls, explicitly forbids captcha
   const { execFileSync } = await import('node:child_process');
   for (const [flag, file] of [['--publish-v1', 'v1.json'], ['--publish-v2', 'v2.json'], ['--publish-v3', 'v3.json'], ['--publish', 'v4.json'], ['--publish-v5', 'v5.json']] as const) {
     const outPath = join(path, file);
+    // A previously admitted route can disappear solely because its receipt was removed.
+    const priorTime = '2099-01-01T00:00:00.000Z';
+    await writeFile(outPath, JSON.stringify({ ...publishedV1Registry(registry), published: priorTime }));
     execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inputPath, flag, outPath], { stdio: 'pipe' });
     const written = validateRegistry(JSON.parse(await readFile(outPath, 'utf8')));
-    if (flag === '--publish-v5') {
-      expect(written.candidates?.find(c => c.id === 'phone-wall')?.blockedGate).toEqual(phoneBlocked.blockedGate);
-    } else {
-      expect(written.candidates?.every(c => !Object.hasOwn(c, 'blockedGate'))).toBe(true);
-    }
+    expect(Date.parse(written.published)).toBe(Date.parse(priorTime) + 1);
+    expect(written.candidates?.some(c => c.id === 'phone-wall')).toBe(true);
+    expect(written.candidates?.every(c => !Object.hasOwn(c, 'blockedGate'))).toBe(true);
   }
 });

@@ -12,7 +12,6 @@
       "install": "declarative:app",
       "signup": "https://portal.nousresearch.com/manage-subscription",
       "model": "stepfun/step-3.7-flash:free",
-      "fit": "possible",
       "hints": "On portal.nousresearch.com/manage-subscription?user_code=..., sign in with Google using the Squire-connected Google account (or Squire email + 6-digit code from no-reply@auth-mail.nousresearch.com) and press 'Connect as ...' to approve the Hermes device code shown in user_code. Leave the optional 'Use your ChatGPT plan' banner unused. Never press Buy credits, top-up, upgrade, or add a payment method.",
       "declarativeApp": {
         "execution": "inference",

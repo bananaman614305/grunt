@@ -1078,8 +1078,8 @@ your configuration files and saved login are preserved. Trusty Squire still
 handles provider signup separately during setup. A server supplied through
 `GRUNT_OPENCODE_URL` keeps its own MCP connections.
 
-The live registry pins the primary-tier `opencode` route to
-`deepseek-v4.1-flash-free` rather than rotating `big-pickle`. Follow-ups stay
+The primary-tier `opencode` route lists `deepseek-v4.1-flash-free` first
+and `big-pickle` second. Each is eligible when OpenCode lists it. Follow-ups stay
 with their session and active pool model; when the live registry narrows the
 pool, sessions move onto the remaining configured model on their next turn. When
 a multi-model pool is configured, a model that returns a quota error cools down
@@ -1442,10 +1442,11 @@ to use the raw base registry or the v1 through v4 projections.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
-If-None-Match. Daemons supporting Kilo model pools fetch
-`https://grunt.run/v6/registry.json`. To change the vetted Kilo pool, edit
-`registry/v6-kilo.json` and advance its publication timestamp. The site adds
-the pool to the v5 projection when generating v6.
+If-None-Match. Admission-aware daemons fetch the adapter list and model families
+together from `https://grunt.run/v7/registry.json`. Humans maintain the provider
+aliases in `registry/models.json` through pull requests. Update affected adapter
+pools in the same change when removing an alias. Earlier pool-aware daemons fetch
+`https://grunt.run/v6/registry.json`. Both projections use the pool from Kilo's adapter entry.
 An explicit `GRUNT_REGISTRY_URL` overrides this URL. It writes the
 valid registry and ETag atomically in a private `registry.json` in its existing
 config directory. A fetch or cache failure keeps the last good list, falling back

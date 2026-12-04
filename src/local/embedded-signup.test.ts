@@ -13,7 +13,7 @@ import { setupBeatAPI } from './beatapi-setup.js';
 import { POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, pollinationsGrantPath, readPollinationsGrant } from './pollinations.js';
 import { setupPollinations } from './pollinations-setup.js';
 import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
-import { legacyGoedelRegistry, legacyPollinationsRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
+import { historicalRegistry, legacyGoedelRegistry, legacyPollinationsRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 
 let directory: string;
 
@@ -470,12 +470,12 @@ it('wires embedded capture into local Grunt vault for BeatAPI, Pollinations, and
       return Response.json({ data: { tier: 'free' } }, { headers: { 'X-Data-Policy': 'retained' } });
     });
     const adapter = migratedAdapter('goedel'), goedelNotes: string[] = [];
-    await setupDeclarativeApi(adapter, { directory, squire, fetcher, notify: line => goedelNotes.push(line), background: false });
+    await setupDeclarativeApi(adapter, { directory, squire, fetcher, registry: () => legacyGoedelRegistry, notify: line => goedelNotes.push(line), background: false });
     expect(await readVaultEntry('goedel', directory)).toMatchObject({ api_key: keys.goedel, origin: 'https://api.goedelmachines.com' });
     await expect(readFile(join(directory, 'goedel.json'), 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
     expect(goedelNotes.join('\n')).toContain('local Grunt vault');
     expect(goedelNotes.join('\n')).not.toContain(keys.goedel);
-    expect(await new DeclarativeApi('goedel', { directory, fetcher, adapter: () => adapter }).available()).toBe(true);
+    expect(await new DeclarativeApi('goedel', { directory, fetcher, registry: () => legacyGoedelRegistry }).available()).toBe(true);
   } finally {
     await squire.close();
   }
@@ -556,7 +556,7 @@ it('returns a staged free-account key from the broker without writing it to the 
     providers: ['google' as const],
     browserLocation: { kind: 'none' as const }
   }));
-  const squire = new BrowserSquire({ directory, embeddedRuntime: { ensureSession, signupRuntime } });
+  const squire = new BrowserSquire({ directory, registry: historicalRegistry, embeddedRuntime: { ensureSession, signupRuntime } });
   try {
     await squire.connect();
     await expect(squire.captureGeminiKey(url, 'Verify Free and capture the key')).resolves.toMatchObject({
