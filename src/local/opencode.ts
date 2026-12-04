@@ -13,7 +13,7 @@ import { DEFAULT_OPENCODE_MODELS, ModelNotFound, preferredLiveModel } from './mo
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import type { OpenCodeCatalog } from './opencode-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { noModelRefusal, lengthLimited, needsFunctionTools, preventReplay, replayTimeout, stripReasoningHistory, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
+import { noModelRefusal, rateLimit, lengthLimited, needsFunctionTools, preventReplay, replayTimeout, stripReasoningHistory, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
 export { DEFAULT_OPENCODE_MODELS };
@@ -79,7 +79,6 @@ export class OpenCode implements Source {
   private catalog: OpenCodeCatalog | undefined;
   private rejectedModels = new Set<string>();
   private catalogReads = new MetadataFlights(15000);
-  private quotaUntil = 0;
   private pending = new Set<Promise<unknown>>();
   private shutdown = new AbortController();
   constructor(private options: { registry?: () => Registry; url?: string; fetcher?: typeof fetch; catalogFetcher?: typeof fetch; model?: string | (() => string); models?: readonly string[] | (() => readonly string[]); timeout?: number; configFile?: string } = {}) {
@@ -146,17 +145,10 @@ export class OpenCode implements Source {
   async complete(request: ModelRequest, caller: AbortSignal) {
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? REQUEST_TIMEOUT_MS)]);
     signal.throwIfAborted();
-    if (Date.now() < this.quotaUntil) throw new SourceError('quota', 'OpenCode free usage limit reached', Math.ceil((this.quotaUntil - Date.now()) / 1000));
     const bridge = callerToolBridge(request);
     const task = this.completeOnce(request, caller, signal, bridge);
     this.pending.add(task);
     try { return await task; }
-    catch (error) {
-      if (error instanceof SourceError && error.code === 'quota') {
-        this.quotaUntil = Math.max(this.quotaUntil, Date.now() + (error.retryAfter ?? 60) * 1000);
-      }
-      throw error;
-    }
     finally { this.pending.delete(task); }
   }
   private async completeOnce(request: ModelRequest, caller: AbortSignal, signal: AbortSignal, bridge?: JsonToolBridge) {
@@ -250,7 +242,7 @@ export class OpenCode implements Source {
         if (upstream) throw upstream;
         if (error.name === 'ProviderAuthError' || error.data?.statusCode === 401) throw new SourceError('logged_out', 'OpenCode free model requires sign-in. Run: usegrunt add opencode');
         if (error.data?.statusCode === 429) throw new SourceError('quota', 'OpenCode free model quota exhausted',
-          quotaRetryAfter(error.data.responseHeaders?.['retry-after'] ?? null), bridge ? undefined : text);
+          quotaRetryAfter(error.data.responseHeaders?.['retry-after'] ?? null), bridge ? undefined : text, { httpStatus: 429 });
         throw new SourceError('refused', 'OpenCode provider refused the request');
       }
       const finish = reply.info?.finish ?? parts.findLast(part => part.type === 'step-finish')?.reason;
@@ -317,7 +309,7 @@ async function watchEvents(reader: ReadableStreamDefaultReader<Uint8Array>, sess
       if (status?.type === 'retry') {
         if (status.action?.reason === 'free_tier_limit' || status.action?.reason === 'account_rate_limit') {
           const retry = typeof status.next === 'number' && Number.isFinite(status.next) ? Math.max(1, Math.ceil((status.next - Date.now()) / 1000)) : undefined;
-          throw new SourceError('quota', 'OpenCode free usage limit reached', retry);
+          throw rateLimit(new SourceError('quota', 'OpenCode free usage limit reached', retry));
         }
         throw new SourceError('upstream', 'OpenCode upstream failed before retry');
       }

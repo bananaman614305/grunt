@@ -59,7 +59,6 @@ function status(response: Response) {
   const error = new SourceError(response.status === 429 ? 'quota' : response.status === 401 ? 'logged_out' : [402, 403].includes(response.status) ? 'refused' : 'upstream',
     `Kilo returned HTTP ${response.status}`, response.status === 429 ? retry : undefined, undefined,
     { httpStatus: response.status, transport: 'http' });
-  // Routing escalates a 429 without Retry-After from a short pause; it stays a transient wait.
   if (response.status === 429 && retry === undefined) rateLimit(error);
   throw error;
 }

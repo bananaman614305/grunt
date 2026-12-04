@@ -3,7 +3,7 @@ import { expect, it } from 'vitest';
 import { OpenCode } from './opencode.js';
 import { SourceError } from './source.js';
 
-it('fails fast on the free-limit retry event and cools down the whole model pool', async () => {
+it('fails fast on the free-limit retry event and lets the next direct call reach the provider', async () => {
   let events: ServerResponse | undefined, aborted = false, messages = 0;
   const next = Date.now() + 3600_000;
   const server = createServer((req, res) => {
@@ -31,9 +31,8 @@ it('fails fast on the free-limit retry event and cools down the whole model pool
     expect(Date.now() - started).toBeLessThan(3000);
     expect(aborted).toBe(true);
     expect(messages).toBe(1);
-    // The second model shares the same per-IP limit, so it is not tried.
     await expect(driver.complete(request, AbortSignal.timeout(10000))).rejects.toMatchObject({ code: 'quota' });
-    expect(messages).toBe(1);
+    expect(messages).toBe(2);
   } finally {
     await driver.close();
     server.closeAllConnections();

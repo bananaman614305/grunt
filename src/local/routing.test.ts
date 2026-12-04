@@ -121,7 +121,7 @@ it.each([false, true])('reports a clear error when no tool-capable source exists
   const unmarked = source('kilo');
   const sources = new Sources([nativeAgent, unmarked], sticky ? { registry: () => launchRegistry, random: () => 0 } : undefined);
   await expect(sources.complete({ ...request, tools: piTools }, AbortSignal.timeout(1000))).rejects.toMatchObject({
-    message: sticky ? `Grunt pool globally exhausted: ${NO_TOOL_SOURCE}.` : `Grunt pool globally exhausted: ${NO_TOOL_SOURCE} (unconfigured).`
+    message: `Grunt pool globally exhausted: ${NO_TOOL_SOURCE}.`
   });
   expect(nativeAgent.complete).not.toHaveBeenCalled();
   expect(unmarked.complete).not.toHaveBeenCalled();

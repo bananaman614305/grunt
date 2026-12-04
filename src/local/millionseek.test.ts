@@ -68,18 +68,12 @@ it.each([
   const fetcher = transport({ response: () => Response.json({ error: { code } }, { status: 429, ...(hint ? { headers: { 'Retry-After': hint } } : {}) }) });
   const sources = new Sources([source(fetcher)]);
   try {
-    // A provider hint wins; a daily-quota error without one waits for the midnight reset.
     const response = await createLocalApp(sources).request('http://localhost:8788/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'millionseek', messages: req().messages })
     });
-    if (hint) {
-      expect(response.status).toBe(429);
-      expect(response.headers.get('retry-after')).toBe(hint);
-    } else {
-      // An exhausted pool is a wait: Grunt answers 429, never 402.
-      expect(response.status).toBe(429);
-      expect((await response.json()).error.message).toContain('earliest reset in 9h');
-    }
+    expect(response.status).toBe(429);
+    if (hint) expect(response.headers.get('retry-after')).toBe(hint);
+    else expect((await response.json()).error.message).not.toContain('earliest reset');
   } finally { await sources.close(); }
 });
 it.each([{ ...answer(), model: 'unverified' }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 129 } }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 2, cost: 1 } }])('rejects model, output-budget and charge attestation failures', async completion => {

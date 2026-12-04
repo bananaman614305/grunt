@@ -125,7 +125,7 @@ it.each([
   else await expect(reply).rejects.toMatchObject({ code: 'upstream' });
 });
 it.each([
-  [{ error: { code: 'daily_quota_exceeded' } }, undefined, 70200],
+  [{ error: { code: 'daily_quota_exceeded' } }, undefined, undefined],
   [{ error: { code: 'daily_quota_exceeded', resets_at: '2026-11-21T00:00:00Z' } }, undefined, 70200],
   [{ error: { code: 'upstream_rate_limit' } }, '90', 90],
   [{ error: { code: 'rate_limit' } }, undefined, undefined],

@@ -19,7 +19,7 @@ import { dispatchLane, findModelRecord, type DispatchLane, type LaneContext } fr
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, bareRateLimit, RATE_LIMIT_BASE_SECONDS, QUOTA_BACKOFF_SECONDS, withRoutingWorkload } from './routing-history.js';
+import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 import type { RoutingWorkload } from './routing-history.js';
 
 const exec = promisify(execFile);
@@ -139,13 +139,13 @@ export class StickyRouter {
   retired(id: string) {
     return this.sources.find(source => source.id === id)?.accountRefused?.() === true;
   }
-  // When a quota or refusal bench ends without a success clearing it, one automatic request tests the route
+  // When a refusal bench ends without a success clearing it, one automatic request tests the route
   // and the rest wait until it settles. Named requests and other benches (overload, timeouts) are not gated.
   private trials = new Set<string>();
   private dueTrial(id: string) {
     const now = this.now();
     const general = generalHold(this.observation.routingBackoff(id));
-    if (general !== undefined && (general.code === 'quota' || general.code === 'refused') && general.until <= now) return true;
+    if (general?.code === 'refused' && general.until <= now) return true;
     // A refused routed request leaves a refusal record rather than a hold; its deadline gates recovery the same way.
     const refusal = this.sources.find(source => source.id === id)?.refusalDeadline?.();
     return refusal !== undefined && refusal <= now;
@@ -200,15 +200,13 @@ export class StickyRouter {
   // Consecutive slow upstream failures per source (SlowUpstreamPolicy). A success since the last one resets the
   // count; a failure inside the cooldown it earned (a parallel straggler) is the same episode and does not escalate.
   private slow = new Map<string, { count: number; at: number; until: number }>();
-  // Bare HTTP 429 rate limits escalate the same way, from a short pause up to the quota backoff.
-  private rateLimited = new Map<string, { count: number; at: number; until: number }>();
-  private slowUpstreamSeconds(id: string, policy: SlowUpstreamPolicy, admittedAt = this.now(), episodes = this.slow) {
-    const at = this.now(), previous = episodes.get(id);
+  private slowUpstreamSeconds(id: string, policy: SlowUpstreamPolicy, admittedAt = this.now()) {
+    const at = this.now(), previous = this.slow.get(id);
     const fresh = !previous || (this.observation.routingRecoveryAt(id) ?? 0) > previous.at;
     if (previous && !fresh && Math.min(at, admittedAt) < previous.until) return Math.max(1, Math.ceil((previous.until - at) / 1000));
     const count = fresh ? 1 : previous.count + 1;
     const seconds = Math.min(policy.maxSeconds, policy.baseSeconds * 2 ** Math.min(count - 1, 20));
-    episodes.set(id, { count, at, until: at + seconds * 1000 });
+    this.slow.set(id, { count, at, until: at + seconds * 1000 });
     return seconds;
   }
   async recordFailure(id: string, failure: SourceError, toolProbe = false, admittedAt = this.now()) {
@@ -220,13 +218,8 @@ export class StickyRouter {
     if (this.sources.find(source => source.id === id)?.accountRefused?.()) return;
     const wasBenched = this.benched(id);
     if (failure.code === 'quota') {
-      // A bare rate limit (no retry time) starts at one minute and doubles per repeat. A provider's own quota
-      // reply honors its reset hint. Anything else, including a reset the source derived itself, benches for at
-      // most MAX_BENCH_SECONDS and the next real request tests the route again.
-      const hinted = quotaHintSeconds(failure);
-      const seconds = bareRateLimit(failure)
-        ? this.slowUpstreamSeconds(id, { baseSeconds: RATE_LIMIT_BASE_SECONDS, maxSeconds: Math.min(QUOTA_BACKOFF_SECONDS, MAX_BENCH_SECONDS) }, admittedAt, this.rateLimited)
-        : hinted ?? MAX_BENCH_SECONDS;
+      const seconds = quotaHintSeconds(failure);
+      if (!seconds) return;
       await this.observation.failureBackoff(id, failure, seconds, false, toolProbe, admittedAt);
     }
     else if (failure.code === 'logged_out' || failure.code === 'not_installed') {
