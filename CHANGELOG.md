@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## 0.10.44 — 2026-12-03
+
+- Detect stalled or failed requests faster, move unhealthy routes down the live routing order, improve recovery when routes degrade, and make route counts in `usegrunt status` more accurate (#357, `00b951e`).
+- Use fleet health from the last 15 minutes as an extra routing signal and check provider catalogs daily for model changes (#358, `8f5158a`).
+- Add `scripts/qualify-tool-route.mjs` to verify that bridged routes can handle coding tool calls before enabling them for tool traffic (#360, `6769b82`).
+- Resume sandboxed Copilot sessions through Grunt after the client returns tool results (#361, `37c212d`).
+- Add sandboxed local HTTP (`local-http`) and terminal (`pty-tui`) transports for declarative CLI apps in `registry/v5-apps.json` (#359, `d1bcd2b`).
+- Restore the daily PostHog fleet audit with `scripts/fleet-report.mjs` (#362, `7cd72be`).
+- Use Discounted Thompson Sampling to favor routes with recent reliable, fast results. Quarantine tool routes that return broken tool responses even with `HTTP 200` and require a successful probe before restoring tool traffic. Add a Cloudflare Worker collector in `workers/fleet-signals/` (#363, `2f754e0`).
+
 ## 0.10.43 — 2026-12-03
 
 - Upgrade `@trusty-squire/mcp` to `^1.2.6` and wire manual signup capture (`operate_click` clipboard/DOM capture, `operate_extract`, `operate_type`, and `operate_navigate`) in embedded Trusty Squire signup sessions (#354, `0e9ffa7`).
