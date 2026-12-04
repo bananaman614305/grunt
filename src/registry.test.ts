@@ -161,7 +161,7 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
       expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBe('possible');
     }
     const opencode = feed.adapters.find(adapter => adapter.id === 'opencode');
-    expect(opencode?.models).toEqual(['deepseek-v4.1-flash-free']);
+    expect(opencode?.models).toEqual(['deepseek-v4.1-flash-free', 'big-pickle']);
     expect(Date.parse(feed.published)).toBeGreaterThan(Date.parse('2026-12-01T15:47:00.000Z'));
   }
 });

@@ -1078,8 +1078,8 @@ your configuration files and saved login are preserved. Trusty Squire still
 handles provider signup separately during setup. A server supplied through
 `GRUNT_OPENCODE_URL` keeps its own MCP connections.
 
-The live registry pins the primary-tier `opencode` route to
-`deepseek-v4.1-flash-free` rather than rotating `big-pickle`. Follow-ups stay
+The primary-tier `opencode` route lists `deepseek-v4.1-flash-free` first
+and `big-pickle` second. Each is eligible when OpenCode lists it. Follow-ups stay
 with their session and active pool model; when the live registry narrows the
 pool, sessions move onto the remaining configured model on their next turn. When
 a multi-model pool is configured, a model that returns a quota error cools down

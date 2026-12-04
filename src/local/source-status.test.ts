@@ -164,7 +164,7 @@ it('reflects failover cooldown, sanitizes raw errors, and reports expiry without
   vi.mocked(a.complete).mockRejectedValue(new SourceError('quota', 'synthetic-secret-error https://private.invalid', 120, 'synthetic-secret-output'));
   await sources.complete(request, new AbortController().signal);
   expect(sources.status().sources).toEqual([
-    expect.objectContaining({ id: 'opencode', state: 'limited', errorCode: 'quota', retryAt: 121000, active: 0, model: 'deepseek-v4.1-flash-free' }),
+    expect.objectContaining({ id: 'opencode', state: 'limited', errorCode: 'quota', retryAt: 121000, active: 0, model: 'Free model rotation' }),
     expect.objectContaining({ id: 'kilo', state: 'ready', active: 0 })
   ]);
   const calls = vi.mocked(a.available).mock.calls.length;

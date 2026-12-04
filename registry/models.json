@@ -39,5 +39,11 @@
     "aliases": [
       "stepfun/step-3.7-flash:free"
     ]
+  },
+  {
+    "family": "Big Pickle",
+    "aliases": [
+      "big-pickle"
+    ]
   }
 ]

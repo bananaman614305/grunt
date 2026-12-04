@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-04T04:45:00Z",
+  "published": "2026-12-04T12:56:51Z",
   "adapters": [
     {
       "id": "opencode",
@@ -12,7 +12,8 @@
       ],
       "install": "npm:opencode-ai",
       "models": [
-        "deepseek-v4.1-flash-free"
+        "deepseek-v4.1-flash-free",
+        "big-pickle"
       ]
     },
     {
