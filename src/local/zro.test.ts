@@ -186,7 +186,9 @@ it('fails closed for Token Harbor without a receipt, including existing grants a
   expect(await source.available()).toBe(false);
   await expect(source.complete({ ...payload, tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
   expect(fetcher).not.toHaveBeenCalled();
-  await setup(() => {}, ['tokenharbor'], { directory: path }).catch(() => {});
+  const squire = { signup: vi.fn(async () => { throw new Error('stub'); }), call: vi.fn(async () => { throw new Error('stub'); }),
+    runs: { start: vi.fn(async () => { throw new Error('stub'); }), get: vi.fn() }, credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => { throw new Error('stub'); }) } };
+  await setup(() => {}, ['tokenharbor'], { directory: path, squire }).catch(() => {});
   expect(await readDataSharingConsent(path, ['tokenharbor'])).toEqual(['tokenharbor']);
 });
 
