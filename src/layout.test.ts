@@ -59,6 +59,8 @@ it("packs a release archive accepted by vetArchive with the skill inside dist/",
     expect(paths.some((path) => path.startsWith("package/skills/"))).toBe(false);
     expect(execFileSync("tar", ["-xOf", archive, "package/dist/skills/grunt-status/SKILL.md"], { encoding: "utf8" }))
       .toBe(readFileSync("skills/grunt-status/SKILL.md", "utf8"));
+    const registry = JSON.parse(execFileSync("tar", ["-xOf", archive, "package/dist/registry/adapters.json"], { encoding: "utf8" })) as { adapters: { id: string }[] };
+    expect(registry.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(["opencode", "perch", "mistral-vibe"]));
 
     expect(() => vetArchive(
       `${names}package/skills/grunt-status/SKILL.md\n`,

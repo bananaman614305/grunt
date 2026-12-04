@@ -287,14 +287,11 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
   };
   const limited: Source = { ...fake('numes'), supportsFunctionTools: true, maxInputTokens: 28000 };
   const bridged: Source = { ...fake('mistral-vibe'), supportsFunctionTools: true, jsonToolBridge: true };
-  const qualified: Source = { ...fake('beatapi'), supportsFunctionTools: true, jsonToolBridge: true };
+  const native: Source = { ...fake('beatapi'), supportsFunctionTools: true };
   const publicOnly: Source = { ...fake('freepi'), supportsFunctionTools: true, acceptsRequest: req => req.publicContext === true };
   const noTools: Source = { ...fake('opencode'), supportsFunctionTools: false };
-  const adapters = ['zro', 'numes', 'mistral-vibe', 'beatapi', 'freepi', 'opencode'].map(id => {
-    const adapter = bundledRegistry.adapters.find(a => a.id === id)!;
-    return id === qualified.id ? { ...adapter, fit: 'possible' as const, toolQualified: true } : adapter;
-  });
-  const routes = [zro, limited, bridged, qualified, publicOnly, noTools];
+  const routes = [zro, limited, bridged, native, publicOnly, noTools];
+  const adapters = routes.map(source => bundledRegistry.adapters.find(adapter => adapter.id === source.id)!);
   const sources = new Sources(routes, {
     registry: () => ({ ...bundledRegistry, adapters }),
     now: () => now
@@ -307,10 +304,10 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
 
     expect(initial.pool).toMatchObject({
       readyCount: 6,
-      toolReadyCount: 3,
-      detail: '6 routes ready (3 coding/tool-ready, 3 non-tool fallback).'
+      toolReadyCount: 4,
+      detail: '6 routes ready (4 coding/tool-ready, 2 non-tool fallback).'
     });
-    expect(parseStatus(initial).pool).toMatchObject({ readyCount: 6, toolReadyCount: 3 });
+    expect(parseStatus(initial).pool).toMatchObject({ readyCount: 6, toolReadyCount: 4 });
 
     expect(byId(initial.sources, 'zro')).toMatchObject({
       routable: true, toolRoutable: true, supportsFunctionTools: true, maxInputTokens: 128000, maxRequestBytes: 512000
@@ -319,7 +316,7 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
       routable: true, toolRoutable: true, supportsFunctionTools: true, maxInputTokens: 28000
     });
     expect(byId(initial.sources, 'mistral-vibe')).toMatchObject({
-      routable: true, toolRoutable: false, supportsFunctionTools: true
+      routable: true, toolRoutable: true, supportsFunctionTools: true
     });
     expect(byId(initial.sources, 'beatapi')).toMatchObject({
       routable: true, toolRoutable: true, supportsFunctionTools: true

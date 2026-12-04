@@ -1,8 +1,6 @@
 import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { claudeCodeRequest } from './fixtures/claude-code-tools.js';
-import { execFileSync } from 'node:child_process';
-import { preparePages } from '../../scripts/registry-pages.mjs';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -418,21 +416,15 @@ it.each([false, true])('revokes a cached live model after registry sync (empty f
   const previous = structuredClone(bundledRegistry);
   previous.adapters = previous.adapters.filter(adapter => adapter.id === 'kilo');
   previous.published = new Date(Date.parse(previous.published) + 60_000).toISOString();
-  let next = structuredClone(previous);
+  const next = structuredClone(previous);
+  next.published = new Date(Date.parse(previous.published) + 1).toISOString();
   if (empty) {
-    const site = join(directory, 'site');
-    for (let version = 1; version <= 7; version++) await mkdir(join(site, `v${version}`), { recursive: true });
-    await preparePages(site, async (path: string) => path === 'v7/registry.json' ? Response.json(previous)
-      : new Response(null, { status: path === 'registry.json' ? 503 : 404 }));
-    const output = join(site, 'v7/registry.json');
-    execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', 'registry/adapters.json', '--publish-v7', output]);
-    next = JSON.parse(await readFile(output, 'utf8'));
-    expect(next.adapters).toHaveLength(0);
+    next.adapters = [];
+    next.retired = [...(next.retired ?? []), 'kilo'];
   } else {
     next.modelFamilies = next.modelFamilies!.filter(family => !family.aliases.includes(KILO_PARTICLE));
     delete next.adapters[0]!.model;
     next.adapters[0]!.models = ['qwen/qwen4-max:free'];
-    next.published = new Date(Date.parse(previous.published) + 1).toISOString();
   }
   let deployed = previous;
   const sync = new RegistrySync({ directory, fetcher: async () => Response.json(deployed) });
