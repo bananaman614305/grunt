@@ -35,7 +35,7 @@ export interface RoutingPerformance {
 export type RoutingFailureKind = 'deadline' | 'tool_fault' | 'other';
 interface Hold { streak: number; at: number; until: number; trials?: number }
 export interface RoutingBackoff extends Hold { code: ErrorCode; signature: string; quotaUntil?: number; tool?: Hold }
-export interface RoutingHistorySnapshot { gates?: { source: string; strikes: number }[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
+export interface RoutingHistorySnapshot { inputLimits?: { source: string; ceiling: number }[]; gates?: { source: string; strikes: number }[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
 const workloads = new AsyncLocalStorage<RoutingWorkload>();
 export const activeRoutingWorkload = () => workloads.getStore();
 export function badToolReply(error: SourceError) {
@@ -88,9 +88,13 @@ export function nextRoutingPerformance(
     ...(nextDeadlineRate !== undefined && nextDeadlineRate > 1e-6 ? { deadlineRate: nextDeadlineRate } : {}),
     ...(nextToolFaultRate !== undefined && nextToolFaultRate > 1e-6 ? { toolFaultRate: nextToolFaultRate } : {}) };
 }
-// A request-shape refusal never reached the provider: the request or Grunt is at fault, not the route.
+// An adapter can reject an input before dispatch or report an empty truncation upstream.
+export function sizeRefusal(error: SourceError) {
+  const reason = error.diagnostics?.failureReason;
+  return reason === 'request_size' || reason === 'length';
+}
 export function localRequestRefusal(error: SourceError) {
-  return sanitizeSafeDiagnosticMetadata(error.diagnostics).failureReason?.startsWith('request_') === true;
+  return sizeRefusal(error) || sanitizeSafeDiagnosticMetadata(error.diagnostics).failureReason?.startsWith('request_') === true;
 }
 // A valid server retry hint supplies the delay independently of the failure class.
 export function upstreamRetryHint(error: SourceError) {
@@ -320,6 +324,7 @@ export class RoutingHistory {
         'PRAGMA user_version=2'
       ], 'write');
       await client.execute('CREATE TABLE IF NOT EXISTS routing_tool_gate (source TEXT PRIMARY KEY, strikes INTEGER NOT NULL)');
+      await client.execute('CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL)');
       return new RoutingHistory(client, path);
     } catch (error) { client.close(); throw error; }
   }
@@ -368,6 +373,13 @@ export class RoutingHistory {
       finally { tx.close(); }
     }
   }
+  recordSizeRefusal(source: string, tokens: number) {
+    if (!identifier.test(source) || !Number.isSafeInteger(tokens) || tokens < 0) return Promise.reject(unsafe());
+    return this.run(() => this.transaction(async tx => {
+      await tx.execute({ sql: `INSERT INTO routing_input_limit VALUES (?,?) ON CONFLICT(source) DO UPDATE SET
+        ceiling=min(ceiling,excluded.ceiling)`, args: [source, tokens - 1] });
+    }));
+  }
   toolOutcome(source: string, bad: boolean): Promise<number> {
     return this.run(() => this.transaction(async tx => {
       const result = await tx.execute({ sql: `INSERT INTO routing_tool_gate VALUES (?,?) ON CONFLICT(source) DO UPDATE SET strikes =
@@ -382,6 +394,11 @@ export class RoutingHistory {
     return this.run(async () => {
       const cutoff = now - ROUTING_HISTORY_TTL_MS;
       const result: RoutingHistorySnapshot = { performance: [], backoff: [] };
+      for (const row of (await this.client.execute('SELECT source,ceiling FROM routing_input_limit LIMIT 500')).rows) {
+        if (typeof row.source === 'string' && identifier.test(row.source) && typeof row.ceiling === 'number' && Number.isSafeInteger(row.ceiling) && row.ceiling >= -1) {
+          (result.inputLimits ??= []).push({ source: row.source, ceiling: row.ceiling });
+        }
+      }
       for (const row of (await this.client.execute('SELECT source,strikes FROM routing_tool_gate LIMIT 500')).rows) {
         if (typeof row.source === 'string' && identifier.test(row.source)) (result.gates ??= []).push({ source: row.source, strikes: Number(row.strikes) });
       }
@@ -402,7 +419,7 @@ export class RoutingHistory {
       return result;
     });
   }
-  record(source: string, profile: RoutingWorkload, success: boolean, durationMs: number, now: number, failureKind?: RoutingFailureKind, speed?: Speed): Promise<RoutingHistorySnapshot['performance']> {
+  record(source: string, profile: RoutingWorkload, success: boolean, durationMs: number, now: number, failureKind?: RoutingFailureKind, speed?: Speed, acceptedInputTokens?: number): Promise<RoutingHistorySnapshot['performance']> {
     if (!identifier.test(source) || !(routingWorkloads as readonly string[]).includes(profile) || !validTime(now)) return Promise.reject(unsafe());
     return this.run(() => this.transaction(async tx => {
       const result: RoutingHistorySnapshot['performance'] = [];
@@ -412,6 +429,9 @@ export class RoutingHistory {
         const value = nextRoutingPerformance(old, success, durationMs, now, failureKind, speed);
         await tx.execute({ sql: 'INSERT INTO routing_performance(source,profile,value,at) VALUES (?,?,?,?) ON CONFLICT(source,profile) DO UPDATE SET value=excluded.value,at=excluded.at', args: [source, key, JSON.stringify(value), value.at] });
         result.push({ source, profile: key, value });
+      }
+      if (acceptedInputTokens !== undefined) {
+        await tx.execute({ sql: 'DELETE FROM routing_input_limit WHERE source=? AND ceiling<?', args: [source, acceptedInputTokens] });
       }
       if (success) await this.recover(tx, source, now, profile.endsWith('-tools'));
       await tx.execute({ sql: 'DELETE FROM routing_performance WHERE rowid NOT IN (SELECT rowid FROM routing_performance ORDER BY at DESC LIMIT 500)', args: [] });

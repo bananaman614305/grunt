@@ -39,6 +39,29 @@ it('restores completed-call weights across restart without granting availability
   expect(JSON.stringify(restarted.snapshot({ ids: ['kilo'], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }))).not.toContain('lastSuccessAt');
 });
 
+it('persists the tightest refusal until a larger input succeeds', async () => {
+  const path = await directory(), store = await open(path);
+  await Promise.all([30, 20, 40].map(tokens => store.recordSizeRefusal('kilo', tokens)));
+  await store.close();
+
+  const restarted = await open(path);
+  const limit = [{ source: 'kilo', ceiling: 19 }];
+  expect((await restarted.snapshot()).inputLimits).toEqual(limit);
+  const status = new SourceStatus(['kilo']);
+  await status.setRoutingHistory(restarted);
+  const kilo = source('kilo');
+  expect(status.inputLimit(kilo)).toBe(19);
+  expect(status.inputLimit({ ...kilo, maxInputTokens: 10 })).toBe(10);
+  const complete = (words: number) => status.complete(kilo, {
+    ...request, messages: [{ role: 'user', content: 'alpha '.repeat(words) }]
+  }, AbortSignal.timeout(1000));
+  await complete(19);
+  expect((await restarted.snapshot()).inputLimits).toEqual(limit);
+  await complete(20);
+  expect(status.inputLimit(kilo)).toBe(Infinity);
+  expect((await restarted.snapshot()).inputLimits).toBeUndefined();
+});
+
 it.each(['quota', 'upstream'] as const)('migrates legacy Kilo %s holds once and preserves subsequent pool exhaustion', async code => {
   const path = await directory(), now = 10000, store = await open(path);
   await store.record('kilo', 'interactive-tools', true, 1000, now);

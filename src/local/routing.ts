@@ -17,7 +17,7 @@ import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { badToolReply, RETIRE_AFTER_FAILURES, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
+import { badToolReply, RETIRE_AFTER_FAILURES, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 import type { RoutingWorkload } from './routing-history.js';
 
 const exec = promisify(execFile);
@@ -524,9 +524,11 @@ export class StickyRouter {
     // Hard wire-body byte limits apply everywhere. Conservative token-window estimates
     // skip doomed routes during automatic routing only, never blocking an explicit caller
     // whose token-efficient prompt or higher-tier account may fit upstream.
-    const exceedsSizeLimit = (source: Source, input: ModelRequest) =>
-      source.maxRequestBytes !== undefined && requestBytes(input) > source.maxRequestBytes
-      || !explicit && source.maxInputTokens !== undefined && requestMinTokens(input) > source.maxInputTokens;
+    const exceedsSizeLimit = (source: Source, input: ModelRequest) => {
+      const limit = this.observation.inputLimit(source);
+      return source.maxRequestBytes !== undefined && requestBytes(input) > source.maxRequestBytes
+        || !explicit && Number.isFinite(limit) && requestMinTokens(input) > limit;
+    };
     const attempted = new Set<string>(), refused = new Set<string>(), sizeRefused = new Set<string>();
     let imageRefusal: SourceError | undefined;
     const observedEligible = new Set<string>();
@@ -892,7 +894,7 @@ export class StickyRouter {
             if (failure.code === 'cancelled') return;
             if (localRequestRefusal(failure)) {
               refused.add(source.id);
-              if (failure.diagnostics?.failureReason === 'request_size') {
+              if (sizeRefusal(failure)) {
                 sizeRefused.add(source.id);
                 skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });
               } else if (textRequest !== request && failure.diagnostics?.failureReason === 'request_body' && this.supportsInput(source.id, true)) {

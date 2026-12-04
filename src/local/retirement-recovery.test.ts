@@ -37,8 +37,8 @@ it.each(['request_tools', 'request_tool_schema', 'request_body', 'request_size']
       await expect(turn(routes)).resolves.toEqual({ text: 'kilo done' });
       expect(routes.sources.retired('opencode')).toBe(false);
     }
-    // Still drawn every time: a refusal never benched it.
-    expect(routes.a.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES * 2);
+    // Only size refusals prevent a repeat attempt with the same input.
+    expect(routes.a.complete).toHaveBeenCalledTimes(failureReason === 'request_size' ? 1 : RETIRE_AFTER_FAILURES * 2);
     expect(routes.sources.status().sources.find(row => row.id === 'opencode')!.state).not.toBe('error');
   } finally { await routes.sources.close(); }
 });

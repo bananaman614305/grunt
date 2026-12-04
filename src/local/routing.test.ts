@@ -1,3 +1,4 @@
+import { estimatedMinInputTokens } from './source-contract.js';
 import { FleetSignals } from './signals.js';
 import { idleEvents } from './fixtures/opencode-events.js';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -780,6 +781,33 @@ it('treats an elapsed cold-probe budget with pending probes as transient rather 
   } finally {
     await deadRouter.close();
   }
+});
+
+it.each(['request_size', 'empty truncation'] as const)('learns a route input ceiling after %s and clears it on larger success', async mode => {
+  const primary = source('opencode'), backup = source('kilo');
+  let limit = 10;
+  vi.mocked(primary.complete).mockImplementation(async input => {
+    if (estimatedMinInputTokens(input) <= limit) return { text: 'primary' };
+    if (mode === 'empty truncation') throw new SourceError('upstream', 'Empty truncation', undefined, undefined, { failureReason: 'length', httpStatus: 200 });
+    throw requestRefusal('too large', 'request_size');
+  });
+  const observe = vi.fn();
+  const router = new StickyRouter([primary, backup], { registry: () => launchRegistry, random: () => 0, observe });
+  const send = (sessionId: string, words: number, model = 'grunt') => router.complete({
+    ...request, model, sessionId, messages: [{ role: 'user', content: 'alpha '.repeat(words) }]
+  }, AbortSignal.timeout(2000));
+  try {
+    expect(await send('first', 20)).toEqual({ text: 'kilo done' });
+    expect(primary.complete).toHaveBeenCalledOnce();
+    expect(await send('second', 20)).toEqual({ text: 'kilo done' });
+    expect(primary.complete).toHaveBeenCalledOnce();
+    expect(observe).toHaveBeenCalledWith(primary.id, 'request_too_large', true);
+    expect(router.cooldown(primary.id)).toBeUndefined();
+    expect(await send('small', 5)).toEqual({ text: 'primary' });
+    limit = 30;
+    expect(await send('explicit', 25, primary.id)).toEqual({ text: 'primary' });
+    expect(await send('recovered', 25)).toEqual({ text: 'primary' });
+  } finally { await router.close(); }
 });
 
 it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt pre-flight while routing large prompts known to fit', async () => {
