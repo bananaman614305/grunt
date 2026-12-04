@@ -489,9 +489,10 @@ it.each([
 });
 
 it.each([
-  [{ maxRequestBytes: 1 }, false],
-  [{ acceptsRequest: () => false }, true]
-] as const)('preserves a compatible route’s cooldown through HTTP (%j, reversed=%s)', async (limits, reverse) => {
+  ['size', { maxRequestBytes: 1 }, false],
+  ['approval', { acceptsRequest: () => false }, true],
+  ['system image', {}, false]
+] as const)('preserves a compatible route’s cooldown through HTTP for %s', async (scenario, limits, reverse) => {
   const now = vi.spyOn(Date, 'now');
   const start = Date.now();
   now.mockReturnValue(start);
@@ -500,10 +501,21 @@ it.each([
   vi.mocked(kilo.complete).mockRejectedValueOnce(new SourceError('upstream', 'temporarily unavailable', 30, undefined, { httpStatus: 503 }));
   const pool = new Sources(reverse ? [kilo, incompatible] : [incompatible, kilo]);
   pools.push(pool);
-  pool.setChainRegistry(() => twoRouteRegistry);
+  const image = scenario === 'system image';
+  if (image) pool.pending.add('opencode');
+  pool.setChainRegistry(() => ({
+    ...twoRouteRegistry,
+    adapters: twoRouteRegistry.adapters.map(adapter => ({
+      ...adapter, modalities: adapter.id === 'kilo' ? ['text', 'image'] : ['text']
+    }))
+  }));
+  const messages = image ? [
+    { role: 'system', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] },
+    ...request.messages
+  ] : request.messages;
   const app = createLocalApp(pool);
   const send = (model: string) => app.request('http://localhost:8788/v1/chat/completions', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request, model })
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request, messages, model })
   });
   expect((await send('kilo')).status).toBe(503);
   const waiting = await send('grunt');

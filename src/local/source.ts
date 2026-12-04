@@ -724,12 +724,10 @@ export class Sources {
       answeredBy.set(completion, source.id);
       return completion;
     }
-    if (!attempted && imageBlocked && !routedFailure) {
-      throw new RequestError('This conversation contains an image, but no source on this route accepts image input; remove the image or continue in text');
-    }
-    if (requestSkip && !attempted && !routedFailure && !quota) {
-      if (!temporarySkip) throw requestSkip;
-      last = temporarySkip;
+    if (!attempted && !routedFailure && !quota) {
+      if (temporarySkip) last = temporarySkip;
+      else if (imageBlocked) throw new RequestError('This conversation contains an image, but no source on this route accepts image input; remove the image or continue in text');
+      else if (requestSkip) throw requestSkip;
     }
     const finalError = quota ?? last;
     if (finalError instanceof PoolExhaustedError || finalError instanceof RequestError || finalError.replay === 'unsafe') throw finalError;
