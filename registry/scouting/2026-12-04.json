@@ -1,0 +1,173 @@
+{
+  "date": "2026-12-04",
+  "findings": [
+    {
+      "route": "runcrate",
+      "status": "ok",
+      "http": 200,
+      "failures": 0,
+      "deadDays": 0,
+      "failureDays": 0,
+      "signupDays": 0,
+      "toolDays": 0,
+      "promotions": [],
+      "missing": [],
+      "retirement": "configured models became paid",
+      "evictionSpeed": "immediate",
+      "evidence": [
+        {
+          "date": "2026-12-04",
+          "endpoint": "https://api.runcrate.ai/v1/models",
+          "status": "ok",
+          "http": 200,
+          "fleet": null,
+          "expected": [
+            "deepseek-ai/DeepSeek-V4.1-Flash"
+          ],
+          "present": [
+            "deepseek-ai/DeepSeek-V4.1-Flash"
+          ],
+          "expiredModels": []
+        }
+      ],
+      "endpoint": "https://api.runcrate.ai/v1/models"
+    },
+    {
+      "route": "fikra",
+      "status": "ok",
+      "http": 200,
+      "failures": 0,
+      "deadDays": 0,
+      "failureDays": 0,
+      "signupDays": 0,
+      "toolDays": 0,
+      "promotions": [],
+      "missing": [],
+      "retirement": "expired offer",
+      "evictionSpeed": "immediate",
+      "evidence": [
+        {
+          "date": "2026-12-04",
+          "endpoint": "https://api.fikraapi.co.ke/v1/models",
+          "status": "ok",
+          "http": 200,
+          "fleet": null,
+          "expected": [
+            "deepseek-v4-1-flash-economy-free"
+          ],
+          "present": [],
+          "expires": "2026-11-24",
+          "expiredModels": []
+        }
+      ],
+      "endpoint": "https://api.fikraapi.co.ke/v1/models"
+    },
+    {
+      "route": "openference",
+      "status": "ok",
+      "http": 200,
+      "failures": 0,
+      "deadDays": 0,
+      "failureDays": 0,
+      "signupDays": 0,
+      "toolDays": 0,
+      "promotions": [
+        "GLM-5.3-Flash-Free"
+      ],
+      "missing": [],
+      "evidence": [
+        {
+          "date": "2026-12-04",
+          "endpoint": "https://api.openference.com/v1/models",
+          "status": "ok",
+          "http": 200,
+          "fleet": null,
+          "expected": [
+            "DeepSeek-V4.1-Flash-1017-Free"
+          ],
+          "present": [
+            "DeepSeek-V4.1-Flash-1017-Free"
+          ],
+          "expires": "2026-12-31",
+          "expiredModels": []
+        }
+      ],
+      "endpoint": "https://api.openference.com/v1/models"
+    },
+    {
+      "route": "orcarouter",
+      "status": "ok",
+      "http": 200,
+      "failures": 0,
+      "deadDays": 0,
+      "failureDays": 0,
+      "signupDays": 0,
+      "toolDays": 0,
+      "promotions": [
+        "deepseek/deepseek-v4-flash-free",
+        "deepseek/deepseek-v4.1-flash-free",
+        "z-ai/glm-5.3-flash-free"
+      ],
+      "missing": [],
+      "evidence": [
+        {
+          "date": "2026-12-04",
+          "endpoint": "https://api.orcarouter.ai/v1/models",
+          "status": "ok",
+          "http": 200,
+          "fleet": null,
+          "expected": [
+            "tencent/hy4-preview-free"
+          ],
+          "present": [
+            "tencent/hy4-preview-free"
+          ],
+          "expires": "2027-02-28",
+          "expiredModels": []
+        }
+      ],
+      "endpoint": "https://api.orcarouter.ai/v1/models"
+    }
+  ],
+  "retirements": [
+    {
+      "route": "runcrate",
+      "tier": "stable",
+      "reason": "configured models became paid",
+      "speed": "immediate",
+      "http": 200,
+      "endpoint": "https://api.runcrate.ai/v1/models"
+    },
+    {
+      "route": "fikra",
+      "tier": "experimental",
+      "reason": "expired offer",
+      "speed": "immediate",
+      "http": 200,
+      "endpoint": "https://api.fikraapi.co.ke/v1/models"
+    }
+  ],
+  "probations": [],
+  "promotions": [
+    {
+      "route": "openference",
+      "candidate": false,
+      "models": [
+        "GLM-5.3-Flash-Free"
+      ],
+      "endpoint": "https://api.openference.com/v1/models"
+    },
+    {
+      "route": "orcarouter",
+      "candidate": false,
+      "models": [
+        "deepseek/deepseek-v4-flash-free",
+        "deepseek/deepseek-v4.1-flash-free",
+        "z-ai/glm-5.3-flash-free"
+      ],
+      "endpoint": "https://api.orcarouter.ai/v1/models"
+    }
+  ],
+  "reentries": [],
+  "blockedGateCandidates": []
+}
