@@ -133,14 +133,20 @@ outcomes. The other 95% draw among routes with a full-lane model. A dispatch can
 serve only models in its lane. A pool whose live catalog has none refuses that
 dispatch locally (`request_model`) without benching the route; the same request
 can then use the route's other lane, and the route is not offered the missing
-lane for a minute. Hedges and backups are full-lane only. A full-lane session
-keeps its route; a session on a trial route gets the same 5% roll on every turn
+lane for a minute. A route that lists models but has none in
+either lane (a catalog miss, or every model below the context floor its
+provider now serves) is skipped, so no automatic dispatch runs without a lane.
+Hedges and backups are full-lane only. A full-lane session keeps its route, and
+stays on full-lane routes if that route misses; a session on a trial route gets the same 5% roll on every turn
 and moves to a full-lane route when the roll lands there. Explicit requests
 ignore lanes.
 
 Live evidence is kept per route and model, and only outcomes from the last six
-hours count. Each outcome is charged to the model the provider was last asked
-for in that dispatch; a failure before any provider request is charged to none.
+hours count. A success is charged to the model the adapter verified (a wire name
+such as Perch's `deepseek/deepseek-v4.1-flash` maps to the configured model of
+the same record), else the model the provider was last asked for. A failure is
+charged only to a model the provider was asked for, and only for a provider
+error; a failure before any provider request is charged to none.
 Peers are benchmark-admitted models with at least 20 fresh outcomes that are not
 themselves demoted; demotion is repeated against the remaining peers until no
 further model drops. A trial model is promoted to the full

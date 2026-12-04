@@ -173,5 +173,7 @@ export interface LaneContext {
   laneOf: (route: string, model: string) => DispatchLane | undefined;
   // Called for every provider request the dispatch makes, with the model it asked for.
   dispatched?: (model: string) => void;
+  // Called when an adapter verifies the model that actually answered.
+  served?: (model: string) => void;
 }
 export const dispatchLane = new AsyncLocalStorage<LaneContext>();

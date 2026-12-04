@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { admittedModels, bundledRegistry, type Adapter, type Registry } from '../registry.js';
 import { noteServedContext } from '../model-gate.js';
 import { ADMISSION_REASON_MAX, DEMOTE_GAP, LIVE_MIN_SAMPLES, LIVE_WINDOW_MS, ModelEvidence, PROMOTE_GAP, routeLanes, TRIAL_SHARE } from './live-admission.js';
-import { observeAttemptDispatch } from './diagnostic-types.js';
+import { observeAttemptDispatch, observeServedModel } from './diagnostic-types.js';
 import { Sources, SourceError, type ModelRequest, type Source } from './source.js';
 import { StickyRouter } from './routing.js';
 import { SourceStatus, type RouteHealth } from './source-status.js';
@@ -201,6 +201,57 @@ describe('routing with the model gate', () => {
     const router = new StickyRouter([mixed], { registry: () => alone, random: () => 0.97 });
     await expect(router.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
     expect(vi.mocked(mixed.complete)).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a sticky full-lane turn on full-weight routes after its route misses', async () => {
+    const opencode = bundledRegistry.adapters.find(entry => entry.id === 'opencode')!;
+    let catalog = ['big-pickle', 'deepseek-v4.1-flash-free'];
+    const mixed: Source = { id: 'opencode', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => {
+      const model = admittedModels('opencode', current()).find(id => catalog.includes(id));
+      if (!model) throw new SourceError('refused', 'no model in lane', undefined, undefined, { failureReason: 'request_model' });
+      return { text: model, servedModel: model };
+    }) };
+    const pool = { ...opencode, weight: 0.4, models: ['big-pickle', 'deepseek-v4.1-flash-free'] };
+    let current = (): Registry => ({ ...bundledRegistry, adapters: [pool] });
+    const draws = [0.5, 0.99, 0.99];
+    const router = new StickyRouter([mixed, source('zro')], { registry: () => current(), random: () => draws.shift() ?? 0.99 });
+    const turn = () => router.complete({ ...request, sessionId: 'pinned' }, AbortSignal.timeout(2000));
+    await expect(turn()).resolves.toMatchObject({ text: 'deepseek-v4.1-flash-free' });
+    // The next turn's route loses its scored model while a full-weight peer is ready.
+    catalog = ['big-pickle'];
+    current = () => ({ ...bundledRegistry, adapters: [pool, live.adapters[0]!] });
+    await expect(turn()).resolves.toEqual({ text: 'zro' });
+  });
+
+  it('sends a route whose models all fall below the context floor to exhaustion', async () => {
+    const shrinking: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => {
+      // The catalog read during dispatch now publishes a limit below the floor.
+      noteServedContext('zro', 'deepseek/deepseek-v4.1-flash-free', 64000);
+      throw new SourceError('refused', 'no model in lane', undefined, undefined, { failureReason: 'request_model' });
+    }) };
+    const router = new StickyRouter([shrinking], { registry: () => only('zro'), random: () => 0.5 });
+    await expect(router.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
+    await expect(router.complete({ ...request, sessionId: 'next' }, AbortSignal.timeout(2000))).rejects.toThrow();
+    expect(vi.mocked(shrinking.complete)).toHaveBeenCalledTimes(1);
+    expect(router.lanes().get('zro')).toMatchObject({ full: false, trial: false, listed: 1, models: [] });
+  });
+
+  it('counts a success the adapter verified under its wire model name', async () => {
+    let ok = true;
+    const perch: Source = { id: 'perch', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => {
+      observeAttemptDispatch({ account: 'local_session' });
+      if (!ok) throw new SourceError('upstream', 'perch failed', undefined, undefined, { httpStatus: 502 });
+      observeServedModel('deepseek/deepseek-v4.1-flash');
+      return { text: 'perch' };
+    }) };
+    const registry: Registry = { ...bundledRegistry, adapters: [bundledRegistry.adapters.find(entry => entry.id === 'perch')!] };
+    const router = new StickyRouter([perch], { registry: () => registry, random: () => 0.5 });
+    await expect(router.complete(request, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'perch' });
+    expect(router.modelEvidence.stats('perch', 'deepseek-flash-starter')).toEqual({ samples: 1, success: 1, toolFaultRate: 0 });
+    // A failure whose dispatch named no model is still charged to none.
+    ok = false;
+    await expect(router.complete({ ...request, sessionId: 'failed' }, AbortSignal.timeout(2000))).rejects.toThrow();
+    expect(router.modelEvidence.stats('perch', 'deepseek-flash-starter').samples).toBe(1);
   });
 
   it('charges nothing for a failure before the provider was asked', async () => {

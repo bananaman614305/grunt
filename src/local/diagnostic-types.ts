@@ -181,6 +181,7 @@ export function observeAttemptDispatch({ maxOutputTokens, constrained = false, .
 }
 
 export function observeServedModel(value: unknown) {
+  if (typeof value === 'string' && value) dispatchLane.getStore()?.served?.(value);
   const model = currentDiagnosticContext()?.attemptModel;
   if (model && model.served === undefined && isDiagnosticModel(value)) model.served = value;
 }

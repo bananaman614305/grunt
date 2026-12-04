@@ -46,7 +46,8 @@ export class ModelEvidence {
 }
 
 export interface ModelAdmission { model: string; lane: DispatchLane; basis: 'benchmark' | 'live' | 'unscored'; reason: string }
-export interface RouteLanes { full: boolean; trial: boolean; models: ModelAdmission[] }
+// `listed` counts the adapter's configured models, including ones the gate rejects.
+export interface RouteLanes { full: boolean; trial: boolean; listed: number; models: ModelAdmission[] }
 
 const median = (values: number[]) => {
   const sorted = [...values].sort((a, b) => a - b), middle = Math.floor(sorted.length / 2);
@@ -57,7 +58,8 @@ const percent = (value: number) => `${Math.round(value * 100)}%`;
 interface Pair { route: string; model: string; verdict: ModelVerdict; stats: LiveStats; context: number | undefined }
 
 export function routeLanes(ids: readonly string[], registry: Registry, evidence: ModelEvidence): Map<string, RouteLanes> {
-  const pairs: Pair[] = ids.flatMap(route => modelGrades(route, registry)
+  const graded = new Map(ids.map(route => [route, modelGrades(route, registry)]));
+  const pairs: Pair[] = ids.flatMap(route => graded.get(route)!
     .filter(({ verdict }) => verdict.grade !== 'rejected')
     .map(({ model, verdict }) => ({ route, model, verdict, stats: evidence.stats(route, model),
       context: servedContext(route, model) ?? verdict.record?.context?.tokens })));
@@ -85,7 +87,7 @@ export function routeLanes(ids: readonly string[], registry: Registry, evidence:
     }
   }
   const excluded = new Set(demoted.keys());
-  const result = new Map<string, RouteLanes>(ids.map(id => [id, { full: false, trial: false, models: [] }]));
+  const result = new Map<string, RouteLanes>(ids.map(id => [id, { full: false, trial: false, listed: graded.get(id)!.length, models: [] }]));
   for (const pair of pairs) {
     let admission: ModelAdmission;
     if (pair.verdict.grade === 'admitted') {

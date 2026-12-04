@@ -12,10 +12,10 @@ import { textOnlyImageHistory } from './image-input.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { formatResetCountdown } from './provider-error.js';
 import type { Adapter, Registry } from '../registry.js';
-import { isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, scoutRetired, TIER_TOTALS } from '../registry.js';
+import { bundledModels, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, scoutRetired, TIER_TOTALS } from '../registry.js';
 import { SourceStatus } from './source-status.js';
 import { ModelEvidence, routeLanes, TRIAL_SHARE, type RouteLanes } from './live-admission.js';
-import { dispatchLane, type DispatchLane, type LaneContext } from '../model-gate.js';
+import { dispatchLane, findModelRecord, type DispatchLane, type LaneContext } from '../model-gate.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
@@ -289,16 +289,29 @@ export class StickyRouter {
   private async dispatchInLane(id: string, lane: DispatchLane, lanes: Map<string, RouteLanes>, dispatch: () => Promise<Completion>) {
     const models = lanes.get(id)?.models ?? [];
     const known = (model: string | undefined) => model !== undefined && models.some(entry => entry.model === model) ? model : undefined;
-    let requested: string | undefined;
+    let requested: string | undefined, verified: string | undefined;
     const context: LaneContext = {
       lane, laneOf: (route, model) => lanes.get(route)?.models.find(entry => entry.model === model)?.lane,
       // A pool that rotates records each model it asks; the outcome belongs to the last one.
-      dispatched: model => { requested = model; }
+      dispatched: model => { requested = model; },
+      served: model => { verified = model; }
+    };
+    // An adapter can verify the wire name of the model that answered (Perch reports
+    // deepseek/deepseek-v4.1-flash for its deepseek-flash-starter). Map it to the
+    // configured model in this lane that names the same record.
+    const records = this.options.registry().modelFamilies ?? bundledModels;
+    const configured = (wire: string | undefined) => {
+      if (wire === undefined) return undefined;
+      const exact = known(wire);
+      if (exact) return exact;
+      const record = findModelRecord(wire, records);
+      const matches = record ? models.filter(entry => entry.lane === lane && findModelRecord(entry.model, records) === record) : [];
+      return matches.length === 1 ? matches[0]!.model : undefined;
     };
     const key = `${id}\n${lane}`;
     try {
       const result = await dispatchLane.run(context, dispatch);
-      const model = known(requested) ?? known(result.servedModel);
+      const model = configured(verified) ?? known(requested) ?? configured(result.servedModel);
       if (model) this.modelEvidence.record(id, model, true);
       this.laneMisses.delete(key);
       return result;
@@ -617,6 +630,8 @@ export class StickyRouter {
     let yieldedMetadata = false, idleWaitEnds: number | undefined, coldProbeEnds: number | undefined, coldSettleEnds: number | undefined;
     // One trial-share roll per automatic dispatch; a failed attempt rolls again.
     let laneRoll: number | undefined;
+    // A sticky full-lane turn stays full-lane through any fallback in this request.
+    let lockedFull = false;
     const observation = this.observation;
     const skip = (source: string, reason: NonNullable<DiagnosticEvent['reason']>) => {
       this.options.observe?.(source, reason, true);
@@ -726,13 +741,13 @@ export class StickyRouter {
             skip(source.id, refused.has(source.id) ? (sizeRefused.has(source.id) ? 'request_too_large' : 'request_refused') : 'already_attempted');
             continue;
           }
-          // An automatic dispatch always runs in a model gate lane. A route whose
-          // live catalog just had no model in either lane cannot take one until a
-          // miss expires; it never gets an ungated dispatch.
+          // An automatic dispatch always runs in a model gate lane. A route that lists
+          // models but has none in either lane (a fresh catalog miss, or every model
+          // rejected by the context its provider now serves) never gets an ungated dispatch.
           const routeLanes = lanes?.get(source.id);
-          if (routeLanes?.models.length && !routeLanes.full && !routeLanes.trial) {
-            retryTimes.push(this.now() + LANE_MISS_MS);
-            transient = true;
+          if (routeLanes?.listed && !routeLanes.full && !routeLanes.trial) {
+            const missUntil = Math.max(0, ...(['full', 'trial'] as const).map(lane => this.laneMisses.get(`${source.id}\n${lane}`) ?? 0));
+            if (missUntil > this.now()) { retryTimes.push(missUntil); transient = true; }
             counts.errored++;
             skip(source.id, 'request_refused');
             continue;
@@ -842,11 +857,14 @@ export class StickyRouter {
           const bound = eligible.find(candidate => candidate.source.id === task.source);
           // A full-lane session keeps its route. A trial session gets the same
           // allocation on every turn: it stays only when the roll lands on trial.
-          if (bound && task.lane === 'full' && has(bound.source.id, 'full')) lane = 'full';
+          if (bound && task.lane === 'full' && has(bound.source.id, 'full')) { lane = 'full'; lockedFull = true; }
           else {
             const full = eligible.filter(candidate => has(candidate.source.id, 'full'));
             const trials = eligible.filter(candidate => has(candidate.source.id, 'trial'));
-            if (full.length && trials.length) {
+            if (lockedFull && full.length) {
+              lane = 'full';
+              eligible = full;
+            } else if (full.length && trials.length) {
               laneRoll ??= (this.options.random ?? Math.random)();
               const cut = 1 - TRIAL_SHARE;
               if (laneRoll >= cut) {
