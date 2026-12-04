@@ -1,3 +1,96 @@
 {
-  "adapters": []
+  "published": "2026-12-04T02:20:01Z",
+  "adapters": [
+    {
+      "id": "hermes",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.007692307692307693,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:app",
+      "signup": "https://portal.nousresearch.com/manage-subscription",
+      "model": "stepfun/step-3.7-flash:free",
+      "fit": "possible",
+      "hints": "On portal.nousresearch.com/manage-subscription?user_code=..., sign in with Google using the Squire-connected Google account (or Squire email + 6-digit code from no-reply@auth-mail.nousresearch.com) and press 'Connect as ...' to approve the Hermes device code shown in user_code. Leave the optional 'Use your ChatGPT plan' banner unused. Never press Buy credits, top-up, upgrade, or add a payment method.",
+      "declarativeApp": {
+        "execution": "inference",
+        "installer": {
+          "type": "uv",
+          "package": "hermes-agent",
+          "bin": "hermes",
+          "version": "0.19.0"
+        },
+        "auth": {
+          "type": "device-code",
+          "command": [
+            "auth",
+            "add",
+            "nous",
+            "--type",
+            "oauth",
+            "--no-browser"
+          ],
+          "allowedOrigins": [
+            "https://portal.nousresearch.com"
+          ],
+          "urlPattern": "^https://portal\\.nousresearch\\.com/manage-subscription",
+          "codePattern": "enter code:\\s*([A-Z0-9]{4}-[A-Z0-9]{4})",
+          "authFile": ".hermes/auth.json",
+          "statusArgs": [
+            "auth",
+            "status",
+            "nous"
+          ],
+          "statusMatch": "nous:\\s*logged in",
+          "logoutArgs": [
+            "auth",
+            "logout",
+            "nous"
+          ]
+        },
+        "transport": {
+          "type": "pty-tui",
+          "args": [
+            "chat",
+            "--cli",
+            "--ignore-rules",
+            "--provider",
+            "nous",
+            "-m",
+            "stepfun/step-3.7-flash:free",
+            "--toolsets",
+            "none"
+          ],
+          "readyPattern": "Hermes Agent",
+          "promptPattern": "^❯\\s*$",
+          "settleMs": 1200,
+          "submit": "bracketed-paste",
+          "output": {
+            "type": "screen-idle",
+            "textPattern": "^╭─ ⚕ Hermes ─+╮\\s*\\n([\\s\\S]+)\\n╰─{40,}╯\\s*$"
+          },
+          "errors": {
+            "quota": "429|rate[_ ]limit|quota|fair-share",
+            "loggedOut": "not configured|Not logged in|auth add nous|Unauthorized|401",
+            "refused": "403|forbidden|refused"
+          }
+        },
+        "seedFiles": {
+          ".hermes/config.yaml": "model:\n  provider: nous\n  default: stepfun/step-3.7-flash:free\nsecurity:\n  tirith_enabled: false\n  allow_lazy_installs: false\nauxiliary:\n  title_generation:\n    enabled: false\ndisplay:\n  show_reasoning: false\n  compact: true\n"
+        },
+        "env": {
+          "NO_COLOR": "1",
+          "TIRITH_ENABLED": "false",
+          "PYTHONUNBUFFERED": "1"
+        },
+        "disclosure": "Prompts and responses go to Nous Research (Nous Portal) via Hermes Agent CLI pinned to the $0 free model stepfun/step-3.7-flash:free. Nous Research states prompts, outputs and tool context may be retained, shared with model providers and partners, and used for training, product improvement and support unless Privacy Mode applies; upstream retention and training limits are unverified.",
+        "policyVersion": "2026-12-03",
+        "policyUrl": "https://portal.nousresearch.com/privacy",
+        "name": "Hermes Agent CLI",
+        "timeoutMs": 90000
+      }
+    }
+  ]
 }

@@ -266,7 +266,7 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'inferbase', 'kyrune', 'tokenrouter', 'axforge'
+    'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab'
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper', 'zai']) {
@@ -627,6 +627,23 @@ it('publishes the new app transports only in v5 and skips future transports duri
   }
   expect(validateRegistry(publishedV1Registry(registry)).adapters.map(adapter => adapter.id)).toEqual([stable.id]);
   expect(validateRegistry(validateRegistry({ ...bundledRegistry, adapters: [future] })).adapters).toEqual([]);
+});
+
+it('validates and publishes the shipped v5-apps overlay with Hermes CLI only in v5', async () => {
+  const overlay = JSON.parse(await readFile(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
+  const v5 = publishedV5Registry(bundledRegistry, overlay);
+  expect(validateRegistry(v5)).toEqual(v5);
+  expect(Date.parse(v5.published)).toBeGreaterThan(Date.parse(bundledRegistry.published));
+  const hermes = v5.adapters.find(adapter => adapter.id === 'hermes');
+  expect(isDeclarativeAppAdapter(hermes)).toBe(true);
+  expect(hermes?.model).toBe('stepfun/step-3.7-flash:free');
+  expect(hermes?.declarativeApp?.installer).toEqual({ type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' });
+  expect(hermes?.declarativeApp?.transport.type).toBe('pty-tui');
+  expect(hermes?.declarativeApp?.auth.type).toBe('device-code');
+  expect(v5.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(0.2);
+  for (const feed of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
+    expect(feed(v5).adapters.some(adapter => adapter.id === 'hermes')).toBe(false);
+  }
 });
 
 it.each([

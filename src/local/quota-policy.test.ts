@@ -1,10 +1,12 @@
+import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
-import { bundledRegistry, localOptInAdapterIds } from '../registry.js';
+import { bundledRegistry, localOptInAdapterIds, publishedV5Registry } from '../registry.js';
 import { calendarQuotaDelay, providerQuotaPolicy } from './quota-policy.js';
 import { nousQuotaDelay, quotaRetryAfter, readQuotaError } from './quota-timing.js';
 
 it('covers each default and optional free route with first-party quota documentation', () => {
-  const ids = [...bundledRegistry.adapters.map(adapter => adapter.id), ...localOptInAdapterIds];
+  const v5 = publishedV5Registry(bundledRegistry, JSON.parse(readFileSync(new URL('../../registry/v5-apps.json', import.meta.url), 'utf8')));
+  const ids = [...new Set([...v5.adapters.map(adapter => adapter.id), ...localOptInAdapterIds])];
   for (const id of ids) expect(providerQuotaPolicy(id), id).toMatchObject({
     refill: expect.any(String), detail: expect.any(String), documentation: expect.stringMatching(/^https:\/\//)
   });

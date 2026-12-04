@@ -151,10 +151,14 @@ async function runTui(
       const state = await pane.state();
       const idle = performance.now() - Math.max(lastChange, state.activity);
       diagnostics = stripAnsi(state.output);
-      const lastOutputLine = diagnostics.split('\n').findLast(line => line.trim()) ?? '';
+      const recentOutputLines = diagnostics.split('\n')
+        .map(line => line.replaceAll('\r', '').trimEnd())
+        .filter(Boolean)
+        .slice(-2);
       // A prompt regex can match the echoed input. Require the same idle line
-      // observed before submission, freshly printed and visible again.
-      const freshPrompt = idlePrompt !== undefined && lastOutputLine.trimEnd() === idlePrompt
+      // observed before submission, freshly printed near the end (allowing a
+      // single bottom border/footer line in boxed TUIs) and visible again.
+      const freshPrompt = idlePrompt !== undefined && recentOutputLines.includes(idlePrompt)
         && screen.split('\n').some(line => line.trimEnd() === idlePrompt);
       const completed = state.exited ? state.succeeded : freshPrompt;
       if (idle >= settle || state.exited) {
