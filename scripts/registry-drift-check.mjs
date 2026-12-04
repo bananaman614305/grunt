@@ -250,7 +250,7 @@ export function nextCaptchaBackoffMs(attempts) {
 function latestCandidateGate(candidate, previous) {
   const listed = candidate?.blockedGate;
   const observed = previous?.blockedGate;
-  const gate = observed && (!listed || parseTimestampMs(observed.checkedAt) >= parseTimestampMs(listed.checkedAt))
+  const gate = observed && (!listed || parseTimestampMs(observed.checkedAt) > parseTimestampMs(listed.checkedAt))
     ? observed : listed;
   return gate && parseTimestampMs(gate.checkedAt) <= parseTimestampMs(previous?.gateClearedAt) ? undefined : gate;
 }
