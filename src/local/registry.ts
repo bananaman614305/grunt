@@ -10,7 +10,7 @@ import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
 // Only transport-aware clients fetch this projection. Released clients keep
 // using the strict raw registry or one of the earlier Pages projections.
-export const REGISTRY_URL = 'https://grunt.run/v5/registry.json';
+export const REGISTRY_URL = 'https://grunt.run/v6/registry.json';
 // Synchronous read of the private cached registry when newer than the bundle,
 // so synced adapters are recognized before they ship in a release bundle.
 export function readEffectiveRegistry(directory: string): Registry {
@@ -72,10 +72,10 @@ export class RegistrySync {
       const registry = validateRegistry(saved.registry);
       if (this.accepts(registry)) {
         this.current = registry;
-        if (this.options.url || saved.feed === 5) this.legacyFeed = undefined;
+        if (this.options.url || saved.feed === 6 || saved.feed === 5) this.legacyFeed = undefined;
         else if (saved.feed === 'canonical' || saved.feed === 4 || saved.feed === 3 || saved.feed === 2) this.legacyFeed = saved.feed;
         else this.legacyFeed = 1;
-        this.etag = this.legacyFeed === undefined && typeof saved.etag === 'string' ? saved.etag : undefined;
+        this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 6) && typeof saved.etag === 'string' ? saved.etag : undefined;
       }
     } catch { /* A missing or damaged cache uses the packaged registry. */ }
     this.options.changed?.(this.current);
@@ -95,7 +95,7 @@ export class RegistrySync {
         const registry = this.options.url ? source : publishedRegistry(source);
         if (!this.accepts(registry, true)) throw new Error('Registry unavailable');
         const etag = response.headers.get('ETag') ?? undefined;
-        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: this.options.url ? 'canonical' : 5 }));
+        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: this.options.url ? 'canonical' : 6 }));
         this.current = registry; this.etag = etag; this.legacyFeed = undefined;
         this.options.changed?.(registry);
       } else if (response.status !== 304) {

@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, adapterFit, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isLastResortAdapter, isSupportedAdapter, knownAdapters, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, adapterFit, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isLastResortAdapter, isSupportedAdapter, knownAdapters, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
 import type { Adapter } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
@@ -88,7 +88,13 @@ it('publishes Kilo model pools only to feeds supporting them', () => {
   const kilo = registry.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
   kilo.models = ['example/promoted:free'];
-  expect(publishedV5Registry(registry, { adapters: [] }).adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
+  expect(() => validateLegacyRegistry(registry)).toThrow('v6-kilo');
+  expect(() => publishedV5Registry(registry, { adapters: [] })).toThrow('v6-kilo');
+  const v5 = publishedV5Registry(bundledRegistry, { adapters: [] });
+  const v6 = publishedV6Registry(v5, { published: registry.published, models: kilo.models });
+  expect(v6.adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
+  expect(v5.adapters.find(a => a.id === 'kilo')).not.toHaveProperty('models');
+  expect(Date.parse(v6.published)).toBeGreaterThan(Date.parse(v5.published));
   for (const publish of [previousCanonicalRegistry, publishedV4Registry, publishedV3Registry, publishedV2Registry, publishedV1Registry]) {
     const legacy = publish(registry);
     expect(legacy.adapters.find(a => a.id === 'kilo')).toBeDefined();

@@ -1442,8 +1442,10 @@ to use the raw base registry or the v1 through v4 projections.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
-If-None-Match. Transport-aware daemons fetch
-`https://grunt.run/v5/registry.json`.
+If-None-Match. Daemons supporting Kilo model pools fetch
+`https://grunt.run/v6/registry.json`. To change the vetted Kilo pool, edit
+`registry/v6-kilo.json` and advance its publication timestamp. The site adds
+the pool to the v5 projection when generating v6.
 An explicit `GRUNT_REGISTRY_URL` overrides this URL. It writes the
 valid registry and ETag atomically in a private `registry.json` in its existing
 config directory. A fetch or cache failure keeps the last good list, falling back

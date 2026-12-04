@@ -745,7 +745,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       .filter(id => id && !disabledAdapters.has(id) && !isRegistryRetired(registry, id));
     squire?.useRegistry?.(() => registry);
     const defaults = registry.adapters.filter(adapter =>
-      adapter.id !== 'reflection-beam' && isSupportedAdapter(adapter) && !isRegistryRetired(registry, adapter.id)
+      adapter.fit !== 'poor' && isSupportedAdapter(adapter) && !isRegistryRetired(registry, adapter.id)
     ).map(adapter => adapter.id);
     const requested = add ? [add] : (await Promise.all(defaults.map(async id => {
       if (!await readProviderRefusal(installedConfigRoot(), id)) return id;

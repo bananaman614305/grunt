@@ -1182,6 +1182,7 @@ const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapte
 // The raw file is still fetched by released clients with a strict schema.
 export function validateLegacyRegistry(value: unknown): Registry {
   const registry = validateRegistry(value);
+  if (registry.adapters.some(adapter => adapter.id === 'kilo' && adapter.models)) throw new Error('Put Kilo model pools in registry/v6-kilo.json');
   if (registry.adapters.length !== (value as Registry).adapters.length || registry.adapters.some(requiresV5Transport)) {
     throw new Error('Add new app transports to registry/v5-apps.json');
   }
@@ -1189,6 +1190,7 @@ export function validateLegacyRegistry(value: unknown): Registry {
 }
 
 export function publishedV5Registry(base: Registry, value: unknown, now = Date.now()): Registry {
+  if (base.adapters.some(adapter => adapter.id === 'kilo' && adapter.models)) throw new Error('Put Kilo model pools in registry/v6-kilo.json');
   const overlay = record(value);
   if (!overlay || !Array.isArray(overlay.adapters) || Object.keys(overlay).some(key => !['published', 'adapters'].includes(key))) {
     throw new Error('Invalid v5 app registry');
@@ -1210,6 +1212,20 @@ export function publishedV5Registry(base: Registry, value: unknown, now = Date.n
   // extended feed a newer timestamp so it can replace that strict subset.
   const result = { ...base, adapters, published: new Date(Math.max(Date.parse(base.published), Date.parse(overlay.published)) + 1).toISOString() };
   return publishedRegistry(validateRegistry(result), now);
+}
+
+// Promote a model pool only on the feed fetched by pool-aware clients.
+export function publishedV6Registry(v5: Registry, value: unknown): Registry {
+  const overlay = record(value);
+  if (!overlay || typeof overlay.published !== 'string' || !PUBLISHED_PATTERN.test(overlay.published)
+    || !Number.isFinite(Date.parse(overlay.published)) || !Array.isArray(overlay.models)
+    || Object.keys(overlay).some(key => !['published', 'models'].includes(key))) throw new Error('Invalid Kilo pool overlay');
+  const adapters = v5.adapters.map(adapter => {
+    if (adapter.id !== 'kilo') return adapter;
+    const { model: _model, ...kilo } = adapter;
+    return { ...kilo, models: overlay.models };
+  });
+  return validateRegistry({ ...v5, adapters, published: new Date(Math.max(Date.parse(v5.published), Date.parse(overlay.published)) + 1).toISOString() });
 }
 
 // v4 clients require their original installer and modality declarations.
@@ -1329,13 +1345,15 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
   // `tsx src/registry.ts <input> --publish-v3 <output>` omits v4 declarativeApp fields (seedFiles, logoutArgs) for 0.10.26.
   // `tsx src/registry.ts <input> --publish-v2 <output>` also restricts image/cloudflare to what 0.10.22 to 0.10.25 accept.
   // `tsx src/registry.ts <input> --publish-v1 <output>` also omits `declarative:app` entries for <= 0.10.21 daemons.
-  const publishV5 = process.argv.indexOf('--publish-v5');
-  if (publishV5 > 0) {
-    const output = process.argv[publishV5 + 1];
+  const poolFeed = process.argv.includes('--publish-v6');
+  const publishExtended = process.argv.indexOf(poolFeed ? '--publish-v6' : '--publish-v5');
+  if (publishExtended > 0) {
+    const output = process.argv[publishExtended + 1];
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v5 <output>');
     const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
-    const extended = publishedV5Registry(withMcpToolProxies(validateLegacyRegistry(data)), apps);
-    writeFileSync(output, `${JSON.stringify(extended, null, 2)}\n`);
+    const v5 = publishedV5Registry(withMcpToolProxies(validateLegacyRegistry(data)), apps);
+    const feed = poolFeed ? publishedV6Registry(v5, JSON.parse(readFileSync(new URL('../registry/v6-kilo.json', import.meta.url), 'utf8'))) : v5;
+    writeFileSync(output, `${JSON.stringify(feed, null, 2)}\n`);
   }
   const publish = process.argv.indexOf('--publish');
   if (publish > 0) {

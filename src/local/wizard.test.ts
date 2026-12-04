@@ -40,7 +40,7 @@ let dir: string;
 let consentDir: string;
 beforeEach(async () => { consentDir = await mkdtemp(join(tmpdir(), 'grunt-wizard-consent-')); vi.stubEnv('GRUNT_CONFIG_DIR', consentDir); });
 afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); if (dir) await rm(dir, { recursive: true, force: true }); await rm(consentDir, { recursive: true, force: true }); });
-const defaultIds = () => bundledRegistry.adapters.filter(adapter => adapter.id !== 'reflection-beam' && !scoutRetired(adapter)).map(adapter => adapter.id);
+const defaultIds = () => bundledRegistry.adapters.filter(adapter => adapter.fit !== 'poor' && !scoutRetired(adapter)).map(adapter => adapter.id);
 const sharingIds = () => dataSharingPolicies(defaultIds()).map(policy => policy.provider);
 const approvedBatch = async ({ providers }: { providers: readonly string[] }) => ({ approved: dataSharingPolicies(providers).map(policy => policy.provider), skipped: [] });
 it('adds the Pi provider without removing user providers and preserves it on repeat setup', async () => {
@@ -370,7 +370,7 @@ it('enables active sources in unattended default setup without asking and skips 
   const actions = stubActions([], { approveDataSharing });
   await wizard(undefined, actions);
   expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: defaultIds() }));
-  expect(await readDataSharingConsent(consentDir, ['nous', 'kenari'])).toEqual(['kenari']);
+  expect(await readDataSharingConsent(consentDir, ['nous', 'kenari'])).toEqual([]);
   const add = stubActions([]);
   await expect(wizard('nous', add, { force: true })).rejects.toThrow('free offer is retired');
   expect(add.connectSquire).not.toHaveBeenCalled();
@@ -428,9 +428,9 @@ it('groups consent for active providers and excludes retired Gödel from setup',
   const actions = stubActions([], { approveDataSharing: approve });
   await wizard(undefined, actions);
   expect(approve).toHaveBeenCalledTimes(1);
-  expect(approve.mock.calls[0]?.[0].providers).toContain('kenari');
-  expect(await readDataSharingConsent(consentDir, ['kenari', 'goedel'])).toEqual(['kenari']);
-  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: expect.arrayContaining(['kenari']) }));
+  expect(approve.mock.calls[0]?.[0].providers).not.toContain('kenari');
+  expect(await readDataSharingConsent(consentDir, ['kenari', 'goedel'])).toEqual([]);
+  expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).not.toContain('kenari');
   expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).not.toContain('goedel');
   const add = stubActions([]);
   await expect(wizard('goedel', add)).rejects.toThrow('goedel: free offer is retired');
@@ -513,7 +513,7 @@ it('pulls the registry from the RegistrySync URL and silently falls back to the 
   const fresh = { ...bundledRegistry, published: new Date(Date.parse(bundledRegistry.published) + 1000).toISOString() };
   const fetcher = vi.fn(async () => new Response(JSON.stringify(fresh), { status: 200 }));
   expect(await loadRegistry({ fetcher })).toEqual({ registry: publishedRegistry(fresh), origin: 'remote' });
-  expect(fetcher).toHaveBeenCalledWith('https://grunt.run/v5/registry.json', expect.anything());
+  expect(fetcher).toHaveBeenCalledWith('https://grunt.run/v6/registry.json', expect.anything());
   expect((await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).origin).toBe('cache');
   await rm(dir, { recursive: true, force: true });
   expect(await loadRegistry({ fetcher: async () => { throw new Error('offline'); } })).toEqual({ registry: bundledRegistry, origin: 'bundled' });
