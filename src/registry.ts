@@ -169,8 +169,32 @@ export interface DeclarativeAppExpectStep {
   send: string;
 }
 
+export interface DeclarativeAppTerminalStep {
+  waitFor: string;
+  type?: { text: string } | { vault: string };
+  submit?: boolean;
+  openBrowser?: boolean;
+}
+
+interface DeclarativeAppBrowserTarget {
+  allowedOrigins: string[];
+  urlPattern?: string;
+}
+
 export type DeclarativeAppAuth =
   | { type: 'none'; statusArgs?: string[]; statusMatch?: string; authFile?: string }
+  | {
+      type: 'terminal';
+      command: string[];
+      steps: DeclarativeAppTerminalStep[];
+      errorPattern?: string;
+      stepTimeoutMs?: number;
+      browser?: DeclarativeAppBrowserTarget;
+      logoutArgs?: string[];
+      statusArgs?: string[];
+      statusMatch?: string;
+      authFile?: string;
+    }
   | {
       type: 'browser-url';
       command: string[];
@@ -819,7 +843,7 @@ export function declarativeErrors(value: unknown): RegistryError[] {
     && (reasoning.param === undefined || DECLARATIVE_REASONING_PARAMS.includes(reasoning.param as never)), 'reasoning');
   return errors;
 }
-export function declarativeAppErrors(value: unknown): RegistryError[] {
+export function declarativeAppErrors(value: unknown, id?: string): RegistryError[] {
   const d = record(value);
   if (!d) return [{ field: 'declarativeApp', rule: ADAPTER_RULES.declarativeApp }];
   const errors: RegistryError[] = [];
@@ -875,6 +899,61 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
     if (auth.authFile !== undefined && !safeRelFilePath(auth.authFile)) push('auth.authFile', 'must be a safe relative path inside app home');
     if (auth.type === 'none') {
       for (const key of Object.keys(auth)) if (!commonAuth.includes(key)) push(`auth.${key}`, 'unknown auth field');
+    } else if (auth.type === 'terminal') {
+      const allowed = [...commonAuth, 'command', 'steps', 'errorPattern', 'stepTimeoutMs', 'browser', 'logoutArgs'];
+      for (const key of Object.keys(auth)) if (!allowed.includes(key)) push(`auth.${key}`, 'unknown auth field');
+      if (record(d.transport)?.type !== 'pty-tui') push('auth.type', 'terminal sign-in requires a pty-tui transport');
+      if (!safeAppTransportArgs(auth.command)) push('auth.command', 'must be a list of safe CLI arguments');
+      if (!auth.statusArgs && !auth.authFile) push('auth', 'terminal sign-in requires an auth file or status command');
+      if (auth.logoutArgs !== undefined && (!safeAppTransportArgs(auth.logoutArgs) || !auth.logoutArgs.length)) {
+        push('auth.logoutArgs', 'must be a non-empty list of safe CLI arguments');
+      }
+      if (auth.errorPattern !== undefined && !safeRegexPattern(auth.errorPattern)) push('auth.errorPattern', 'must be a safe regular expression');
+      if (auth.stepTimeoutMs !== undefined && (typeof auth.stepTimeoutMs !== 'number' || !Number.isSafeInteger(auth.stepTimeoutMs)
+        || auth.stepTimeoutMs < 100 || auth.stepTimeoutMs > 600000)) {
+        push('auth.stepTimeoutMs', 'must be an integer between 100 and 600000');
+      }
+      const browser = record(auth.browser);
+      if (auth.browser !== undefined && (!browser || Object.keys(browser).some(key => !['allowedOrigins', 'urlPattern'].includes(key))
+        || !Array.isArray(browser.allowedOrigins) || !browser.allowedOrigins.length || browser.allowedOrigins.length > 8
+        || !browser.allowedOrigins.every(origin => safePublicHttpsOrigin(origin) !== undefined)
+        || browser.urlPattern !== undefined && !safeRegexPattern(browser.urlPattern))) {
+        push('auth.browser', 'must list 1 to 8 public https origins and an optional safe URL pattern');
+      }
+      if (!Array.isArray(auth.steps) || !auth.steps.length || auth.steps.length > 8) {
+        push('auth.steps', 'must list 1 to 8 terminal sign-in steps');
+      } else {
+        let browserStep = false;
+        let typedKey = false;
+        for (const [index, value] of auth.steps.entries()) {
+          const field = `auth.steps[${index}]`;
+          const step = record(value);
+          if (!step || Object.keys(step).some(key => !['waitFor', 'type', 'submit', 'openBrowser'].includes(key))
+            || !safeRegexPattern(step.waitFor) || step.submit !== undefined && typeof step.submit !== 'boolean'
+            || step.openBrowser !== undefined && step.openBrowser !== true) {
+            push(field, 'must have a safe screen pattern and supported actions');
+            continue;
+          }
+          if (step.type !== undefined) {
+            const input = record(step.type);
+            if (!input || Object.keys(input).length !== 1 || !(typeof input.text === 'string' && input.text.length <= 256 && !CONTROL_CHARS.test(input.text)
+              || typeof input.vault === 'string' && ID_PATTERN.test(input.vault) && (id === undefined || input.vault === id))) {
+              push(`${field}.type`, 'must be short literal text or the app’s own vault key');
+            }
+          }
+          if (step.openBrowser) {
+            if (!browser || browserStep || typedKey || step.type !== undefined || step.submit !== undefined) {
+              push(field, 'must open one configured browser before typing a vault key');
+            }
+            browserStep = true;
+          }
+          typedKey ||= record(step.type)?.vault !== undefined;
+          if (index === auth.steps.length - 1 && (step.type !== undefined || step.submit !== undefined || step.openBrowser)) {
+            push(field, 'the last step must wait for terminal sign-in confirmation');
+          }
+        }
+        if (browser && !browserStep) push('auth.browser', 'requires an openBrowser step');
+      }
     } else if (auth.type === 'browser-url' || auth.type === 'device-code') {
       const allowed = auth.type === 'browser-url'
         ? [...commonAuth, 'command', 'allowedOrigins', 'urlPattern', 'pty', 'expect', 'logoutArgs']
@@ -908,7 +987,7 @@ export function declarativeAppErrors(value: unknown): RegistryError[] {
         }
       }
     } else {
-      push('auth.type', 'must be none, browser-url, or device-code');
+      push('auth.type', 'must be none, terminal, browser-url, or device-code');
     }
   }
   // Validate transport
@@ -1085,7 +1164,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
     check(!modalities || modalities.every(m => m === 'text'), 'modalities');
     check(a.signup === undefined || safePublicHttpsUrl(a.signup), 'signup');
     check(a.declarative === undefined, 'declarative');
-    errors.push(...declarativeAppErrors(a.declarativeApp));
+    errors.push(...declarativeAppErrors(a.declarativeApp, id));
   } else {
     check(a.declarative === undefined, 'declarative');
     check(a.declarativeApp === undefined, 'declarativeApp');

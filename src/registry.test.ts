@@ -274,7 +274,7 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab', 'telnyx', 'vectoree'
+    'freebuff', 'ccode', 'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab', 'telnyx', 'vectoree'
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper', 'zai']) {
@@ -579,6 +579,32 @@ const tuiTransport = {
 } as const;
 const sampleTransport = (transport: unknown, id = 'sample-cli', weight = 0.05) => ({
   ...validDeclarativeApp, id, weight, declarativeApp: { ...validDeclarativeApp.declarativeApp, transport }
+});
+
+it('validates terminal setup steps and keeps browser capture ahead of vault input', () => {
+  const app = sampleTransport(tuiTransport);
+  const browser = { allowedOrigins: ['https://login.example'] };
+  const open = { waitFor: 'https://login[.]example/pair', openBrowser: true };
+  const type = { waitFor: '^Key:', type: { vault: app.id } };
+  const done = { waitFor: '^Connected$' };
+  const auth = { type: 'terminal', command: [], authFile: 'local-state', browser, steps: [open, type, done] };
+  const candidate = (config: Record<string, unknown>) => ({
+    ...app, declarativeApp: { ...app.declarativeApp, auth: { ...auth, ...config } }
+  });
+  expect(adapterErrors(candidate({}))).toEqual([]);
+  for (const [config, field] of [
+    [{ steps: [open, { ...type, type: { vault: 'nvidia' } }, done] }, 'auth.steps[1].type'],
+    [{ browser: { allowedOrigins: ['https://127.0.0.1'] } }, 'auth.browser'],
+    [{ steps: [type, open, done] }, 'auth.steps[1]'],
+    [{ steps: [open, type] }, 'auth.steps[1]'],
+    [{ steps: [open, { ...type, waitFor: '(x+)+' }, done] }, 'auth.steps[1]'],
+    [{ authFile: undefined }, 'auth']
+  ] as const) {
+    expect(adapterErrors(candidate(config))).toContainEqual(expect.objectContaining({ field: `declarativeApp.${field}` }));
+  }
+  const withSetup = candidate({});
+  expect(adapterErrors({ ...withSetup, declarativeApp: { ...withSetup.declarativeApp, transport: httpTransport } }))
+    .toContainEqual(expect.objectContaining({ field: 'declarativeApp.auth.type' }));
 });
 
 it('requires an identifiable screen reply and a prompt or explicit exit signal', () => {
