@@ -198,10 +198,12 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured
   Grunt route. Set `QUALIFY_TOOL_API_KEY` for an endpoint that requires a bearer
   key. The probe sends identical messages and tools under `auto`, `required`,
-  and two named choices to verify that selection changes with `tool_choice`.
-  It also checks schema-valid arguments and correlated tool-result continuation
-  in a coding sequence. Every turn must stream its first content, reasoning or tool
-  delta in under ten seconds. Use the report for the exact model and adapter
+  and two named choices. Grunt's tool pipe owns tool selection, so each turn passes
+  on well-formed text or on tool calls whose names were supplied and whose arguments
+  match the schema; it does not check which tool or wording the model chose.
+  It also checks correlated tool-result continuation in a coding sequence.
+  Every turn must stream its first content, reasoning or tool delta in under
+  ten seconds. Use the report for the exact model and adapter
   that were tested.
 - **Images.** A request with an image in the newest user message or a tool
   result that the assistant has yet to act on requires an adapter that supports
