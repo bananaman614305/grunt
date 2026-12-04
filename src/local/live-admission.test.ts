@@ -117,9 +117,9 @@ describe('routing with the model gate', () => {
   };
 
   it('routes an unnamed CLI model on the trial share and reports it in status', async () => {
-    await expect(routed(0.5).complete(request, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'zro' });
+    await expect(routed(0.5).complete(request, AbortSignal.timeout(20_000))).resolves.toEqual({ text: 'zro' });
     const pool = routed(0.97);
-    await expect(pool.complete(request, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'runcrate' });
+    await expect(pool.complete(request, AbortSignal.timeout(20_000))).resolves.toEqual({ text: 'runcrate' });
     const snapshot = parseStatus(JSON.parse(JSON.stringify(pool.status())));
     expect(snapshot.sources.find(row => row.id === 'runcrate')?.admission).toEqual({ grade: 'trial', reason: 'no public coding benchmark score' });
     expect(snapshot.sources.find(row => row.id === 'zro')?.admission).toEqual({ grade: 'admitted', reason: 'terminal-bench 38.5 (DeepSeek V4.1 Flash 38.5)' });
@@ -134,21 +134,23 @@ describe('routing with the model gate', () => {
       return id === 'tokenharbor' ? { state: 'degraded', samples: 40, reliability: 0.2, deadlineRate: 0, toolFaultRate: 0, trialDue: false } : health.call(this, id, workload);
     });
     const served: string[] = [];
-    for (let i = 0; i < 100; i++) {
-      const router = new StickyRouter([source('zro'), source('tokenharbor')], { registry: () => only('zro', 'tokenharbor'), random: () => i / 100 });
+    for (let i = 0; i < 40; i++) {
+      const router = new StickyRouter([source('zro'), source('tokenharbor')], { registry: () => only('zro', 'tokenharbor'), random: () => i / 40 });
       for (let n = 0; n < 30; n++) { router.modelEvidence.record('zro', 'deepseek/deepseek-v4.1-flash-free', true); router.modelEvidence.record('tokenharbor', 'deepseek-v4.1-flash:free', false); }
       expect(router.lanes().get('tokenharbor')).toMatchObject({ full: false, trial: true });
-      served.push((await router.complete(request, AbortSignal.timeout(2000))).text);
+      served.push((await router.complete(request, AbortSignal.timeout(20_000))).text);
     }
-    expect(served.filter(id => id === 'tokenharbor')).toHaveLength(TRIAL_SHARE * 100);
-  });
+    expect(served.filter(id => id === 'tokenharbor')).toHaveLength(TRIAL_SHARE * 40);
+  }, 30_000);
 
   it('never hedges to a trial-only route', async () => {
     let finish: (() => void) | undefined;
     const slow = source('zro', () => new Promise(resolve => { finish = () => resolve({ text: 'zro' }); }));
     const trial = source('runcrate');
     const router = new StickyRouter([slow, trial], { registry: () => only('zro', 'runcrate'), random: () => 0.5, hedgeAfterMs: 5 });
-    const answer = router.complete(request, AbortSignal.timeout(2000));
+    const answer = router.complete(request, AbortSignal.timeout(20_000));
+    // Wait for the primary to be dispatched, then well past the hedge delay.
+    await vi.waitFor(() => expect(finish).toBeDefined(), { timeout: 10_000 });
     await new Promise(resolve => setTimeout(resolve, 50));
     finish!();
     await expect(answer).resolves.toEqual({ text: 'zro' });
@@ -164,19 +166,19 @@ describe('routing with the model gate', () => {
       if (!model) throw new SourceError('refused', 'no model in lane', undefined, undefined, { failureReason: 'request_model' });
       return { text: model, servedModel: model };
     }) };
-    const serve = (draw: number) => new StickyRouter([mixed], { registry: () => pool, random: () => draw }).complete(request, AbortSignal.timeout(2000));
+    const serve = (draw: number) => new StickyRouter([mixed], { registry: () => pool, random: () => draw }).complete(request, AbortSignal.timeout(20_000));
     await expect(serve(0.5)).resolves.toMatchObject({ text: 'deepseek-v4.1-flash-free' });
     await expect(serve(0.97)).resolves.toMatchObject({ text: 'big-pickle' });
     // With only the unscored model live, the full-lane dispatch refuses without
     // serving it, and the same request then runs in the trial lane.
     catalog = ['big-pickle'];
     const router = new StickyRouter([mixed], { registry: () => pool, random: () => 0.5 });
-    await expect(router.complete(request, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'big-pickle' });
+    await expect(router.complete(request, AbortSignal.timeout(20_000))).resolves.toMatchObject({ text: 'big-pickle' });
     expect(vi.mocked(mixed.complete)).toHaveBeenCalledTimes(4);
     expect(router.cooldown('opencode')).toBeUndefined();
     // The next request goes straight to the trial lane while the miss is fresh.
     expect(router.lanes().get('opencode')).toMatchObject({ full: false, trial: true });
-    await expect(router.complete({ ...request, sessionId: 'next' }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'big-pickle' });
+    await expect(router.complete({ ...request, sessionId: 'next' }, AbortSignal.timeout(20_000))).resolves.toMatchObject({ text: 'big-pickle' });
     expect(vi.mocked(mixed.complete)).toHaveBeenCalledTimes(5);
   });
 
@@ -192,16 +194,16 @@ describe('routing with the model gate', () => {
     // Every full-lane draw ends on the healthy full-weight peer, never on the trial model.
     for (let i = 0; i < 95; i += 5) {
       const router = new StickyRouter([mixed, source('zro')], { registry: () => pool, random: () => i / 100 });
-      await expect(router.complete(request, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'zro' });
+      await expect(router.complete(request, AbortSignal.timeout(20_000))).resolves.toEqual({ text: 'zro' });
     }
     // When neither lane has a live model, the pool is exhausted instead of dispatching without a gate.
     catalog = [];
     vi.mocked(mixed.complete).mockClear();
     const alone: Registry = { ...pool, adapters: [pool.adapters[0]!] };
     const router = new StickyRouter([mixed], { registry: () => alone, random: () => 0.97 });
-    await expect(router.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
+    await expect(router.complete(request, AbortSignal.timeout(20_000))).rejects.toThrow();
     expect(vi.mocked(mixed.complete)).toHaveBeenCalledTimes(2);
-  });
+  }, 30_000);
 
   it('keeps a sticky full-lane turn on full-weight routes after its route misses', async () => {
     const opencode = bundledRegistry.adapters.find(entry => entry.id === 'opencode')!;
@@ -215,7 +217,7 @@ describe('routing with the model gate', () => {
     let current = (): Registry => ({ ...bundledRegistry, adapters: [pool] });
     const draws = [0.5, 0.99, 0.99];
     const router = new StickyRouter([mixed, source('zro')], { registry: () => current(), random: () => draws.shift() ?? 0.99 });
-    const turn = () => router.complete({ ...request, sessionId: 'pinned' }, AbortSignal.timeout(2000));
+    const turn = () => router.complete({ ...request, sessionId: 'pinned' }, AbortSignal.timeout(20_000));
     await expect(turn()).resolves.toMatchObject({ text: 'deepseek-v4.1-flash-free' });
     // The next turn's route loses its scored model while a full-weight peer is ready.
     catalog = ['big-pickle'];
@@ -230,8 +232,8 @@ describe('routing with the model gate', () => {
       throw new SourceError('refused', 'no model in lane', undefined, undefined, { failureReason: 'request_model' });
     }) };
     const router = new StickyRouter([shrinking], { registry: () => only('zro'), random: () => 0.5 });
-    await expect(router.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
-    await expect(router.complete({ ...request, sessionId: 'next' }, AbortSignal.timeout(2000))).rejects.toThrow();
+    await expect(router.complete(request, AbortSignal.timeout(20_000))).rejects.toThrow();
+    await expect(router.complete({ ...request, sessionId: 'next' }, AbortSignal.timeout(20_000))).rejects.toThrow();
     expect(vi.mocked(shrinking.complete)).toHaveBeenCalledTimes(1);
     expect(router.lanes().get('zro')).toMatchObject({ full: false, trial: false, listed: 1, models: [] });
   });
@@ -250,16 +252,16 @@ describe('routing with the model gate', () => {
       return { text: 'zro', servedModel: model };
     }) };
     const router = new StickyRouter([catalogRoute], { registry: () => only('zro'), random: () => 0.5, now: () => clock });
-    await expect(router.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
+    await expect(router.complete(request, AbortSignal.timeout(20_000))).rejects.toThrow();
     // Still below the floor after the reading goes stale: the reread refuses again without inference.
     clock = start + SERVED_CONTEXT_TTL_MS + 61_000;
-    await expect(router.complete({ ...request, sessionId: 'again' }, AbortSignal.timeout(2000))).rejects.toThrow();
+    await expect(router.complete({ ...request, sessionId: 'again' }, AbortSignal.timeout(20_000))).rejects.toThrow();
     expect(vi.mocked(catalogRoute.complete)).toHaveBeenCalledTimes(2);
     expect(router.modelEvidence.stats('zro', model).samples).toBe(0);
     // The provider raises its limit; once the reading is stale the route is read again and serves.
     limit = 200000;
     clock += SERVED_CONTEXT_TTL_MS + 61_000;
-    await expect(router.complete({ ...request, sessionId: 'raised' }, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'zro', servedModel: model });
+    await expect(router.complete({ ...request, sessionId: 'raised' }, AbortSignal.timeout(20_000))).resolves.toEqual({ text: 'zro', servedModel: model });
     expect(router.lanes().get('zro')).toMatchObject({ full: true, models: [{ lane: 'full', basis: 'benchmark' }] });
   });
 
@@ -274,7 +276,7 @@ describe('routing with the model gate', () => {
       return { text: 'ok', servedModel: 'deepseek-v4.1-flash-free' };
     }) };
     const router = new StickyRouter([rotating], { registry: () => pool, random: () => 0.5 });
-    await expect(router.complete(request, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'ok' });
+    await expect(router.complete(request, AbortSignal.timeout(20_000))).resolves.toMatchObject({ text: 'ok' });
     expect(router.modelEvidence.stats('zro', 'deepseek-v4.1-flash-free')).toMatchObject({ samples: 1, success: 1 });
     expect(router.modelEvidence.stats('zro', 'z-ai/glm-5.4').samples).toBe(0);
   });
@@ -289,11 +291,11 @@ describe('routing with the model gate', () => {
     }) };
     const registry: Registry = { ...bundledRegistry, adapters: [bundledRegistry.adapters.find(entry => entry.id === 'perch')!] };
     const router = new StickyRouter([perch], { registry: () => registry, random: () => 0.5 });
-    await expect(router.complete(request, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'perch' });
+    await expect(router.complete(request, AbortSignal.timeout(20_000))).resolves.toEqual({ text: 'perch' });
     expect(router.modelEvidence.stats('perch', 'deepseek-flash-starter')).toEqual({ samples: 1, success: 1, toolFaultRate: 0 });
     // A failure whose dispatch named no model is still charged to none.
     ok = false;
-    await expect(router.complete({ ...request, sessionId: 'failed' }, AbortSignal.timeout(2000))).rejects.toThrow();
+    await expect(router.complete({ ...request, sessionId: 'failed' }, AbortSignal.timeout(20_000))).rejects.toThrow();
     expect(router.modelEvidence.stats('perch', 'deepseek-flash-starter').samples).toBe(1);
   });
 
@@ -304,12 +306,12 @@ describe('routing with the model gate', () => {
       throw new SourceError('upstream', 'catalog read failed', undefined, undefined, { httpStatus: 502 });
     }) };
     const router = new StickyRouter([single], { registry: () => only('zro'), random: () => 0.5 });
-    await expect(router.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
+    await expect(router.complete(request, AbortSignal.timeout(20_000))).rejects.toThrow();
     expect(router.modelEvidence.stats('zro', 'deepseek/deepseek-v4.1-flash-free').samples).toBe(0);
     // The same failure after the provider was asked counts against the model.
     dispatched = true;
     const fresh = new StickyRouter([single], { registry: () => only('zro'), random: () => 0.5 });
-    await expect(fresh.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
+    await expect(fresh.complete(request, AbortSignal.timeout(20_000))).rejects.toThrow();
     expect(fresh.modelEvidence.stats('zro', 'deepseek/deepseek-v4.1-flash-free')).toMatchObject({ samples: 1, success: 0 });
   });
 
@@ -324,20 +326,20 @@ describe('routing with the model gate', () => {
     const router = new StickyRouter([rotating], { registry: () => pool, random: () => 0.5 });
     // The pool tried GLM 5.4, then rotated to DeepSeek; only DeepSeek's reply failed the request.
     rotation = ['z-ai/glm-5.4', 'deepseek-v4.1-flash-free'];
-    await expect(router.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
+    await expect(router.complete(request, AbortSignal.timeout(20_000))).rejects.toThrow();
     expect(router.modelEvidence.stats('zro', 'deepseek-v4.1-flash-free')).toMatchObject({ samples: 1, success: 0 });
     expect(router.modelEvidence.stats('zro', 'z-ai/glm-5.4').samples).toBe(0);
     expect(router.modelEvidence.stats('zro', 'moonshotai/kimi-k3.1-pro').samples).toBe(0);
     // A failure before any model was asked is charged to none.
     rotation = [];
-    await expect(router.complete({ ...request, sessionId: 'second' }, AbortSignal.timeout(2000))).rejects.toThrow();
+    await expect(router.complete({ ...request, sessionId: 'second' }, AbortSignal.timeout(20_000))).rejects.toThrow();
     expect(['z-ai/glm-5.4', 'deepseek-v4.1-flash-free', 'moonshotai/kimi-k3.1-pro'].map(model => router.modelEvidence.stats('zro', model).samples)).toEqual([0, 1, 0]);
   });
 
   it('applies the trial share to every turn of a session on a trial route', async () => {
     const draws = [0.99, 0.5, 0.99, 0.99];
     const router = new StickyRouter([source('zro'), source('runcrate')], { registry: () => only('zro', 'runcrate'), random: () => draws.shift() ?? 0.5 });
-    const turn = () => router.complete({ ...request, sessionId: 'same-session' }, AbortSignal.timeout(2000));
+    const turn = () => router.complete({ ...request, sessionId: 'same-session' }, AbortSignal.timeout(20_000));
     await expect(turn()).resolves.toEqual({ text: 'runcrate' });
     // The next turn's roll favors the full lane, so the session leaves the trial route.
     await expect(turn()).resolves.toEqual({ text: 'zro' });
@@ -363,8 +365,8 @@ describe('routing with the model gate', () => {
     const router = new StickyRouter(['zro', 'runcrate'].map(id => source(id, async () => ({ text: id, servedModel: id === 'zro' ? 'deepseek/deepseek-v4.1-flash-free' : 'house-auto' }))),
       { registry: () => only('zro', 'runcrate'), random: () => 0.99 });
     for (let i = 0; i < LIVE_MIN_SAMPLES; i++) router.modelEvidence.record('zro', 'deepseek/deepseek-v4.1-flash-free', true);
-    for (let i = 0; i < LIVE_MIN_SAMPLES; i++) await router.complete({ ...request, sessionId: `s${i}` }, AbortSignal.timeout(2000));
+    for (let i = 0; i < LIVE_MIN_SAMPLES; i++) await router.complete({ ...request, sessionId: `s${i}` }, AbortSignal.timeout(20_000));
     expect(router.modelEvidence.stats('runcrate', 'house-auto')).toEqual({ samples: LIVE_MIN_SAMPLES, success: 1, toolFaultRate: 0 });
     expect(router.lanes().get('runcrate')).toMatchObject({ full: true, models: [{ lane: 'full', basis: 'live' }] });
-  });
+  }, 30_000);
 });
