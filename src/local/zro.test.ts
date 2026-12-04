@@ -13,6 +13,8 @@ import { configure } from './main.js';
 import { bundledRegistry } from '../registry.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
+import { legacyPoolRegistry } from './fixtures/declarative-transport.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const directories: string[] = [];
 const grant = { base_url: 'https://grant.test/zro', token: 'synthetic-grant' };
@@ -355,6 +357,26 @@ it('passes grouped sharing approval to custom Freebuff and OpenCode browser goal
   const goals = call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => String(args.goal));
   expect(goals).toHaveLength(2);
   for (const goal of goals) expect(goal).toContain('Grunt setup enables this free source by default');
+});
+
+it('rechecks the current policy for each signup after fallback setup shares its accepted list', async () => {
+  const squire = new BrowserSquire({});
+  const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', session_id: 'signup-session' });
+  const adapters = ['kilo', 'pollinations', 'reflection-beam'];
+  await setupFallbacks({ directory: await directory(), adapters, squire, run: vi.fn(), notify: () => {}, connect: async () => {},
+    setupProvider: vi.fn(async () => ({})), registry: () => legacyPoolRegistry });
+  const goals = async () => {
+    call.mockClear();
+    for (const provider of adapters) await squire.signup(provider, `https://${provider}.test/login`, 'Complete this free login.');
+    return call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => String(args.goal));
+  };
+  for (const goal of await goals()) expect(goal).toContain('Grunt setup enables this free source by default');
+  await withDataSharingOptOut(async () => {
+    const [kilo, pollinations, beam] = await goals();
+    expect(kilo).not.toContain('Grunt setup enables this free source by default');
+    expect(beam).not.toContain('Grunt setup enables this free source by default');
+    expect(pollinations).toContain('Grunt setup enables this free source by default');
+  });
 });
 
 it('admits a Zro health check that answers after six seconds and cancels an unfinished check on abort', async () => {
