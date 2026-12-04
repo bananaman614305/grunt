@@ -680,4 +680,111 @@ describe('CLI compatibility and structured runner output', () => {
     expect(await readFile(registryPath, 'utf8')).toBe(savedRegistryBytes);
     await expect(stat(badHistoryPath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
+
+  it('enforces fresh failure buckets, complete model inventories, strict gate-clear proof, and independent 402 eviction through the CLI', async () => {
+    const dir = await makeTempDir();
+    const registryPath = join(dir, 'adapters.json');
+    const historyPath = join(dir, 'history.json');
+    const fixturesPath = join(dir, 'fixtures.json');
+
+    const initial = baseRegistry();
+    for (const adapter of initial.adapters) {
+      if (adapter.expires) adapter.expires = '2099-12-31';
+    }
+    const kyrune = initial.candidates!.find(c => c.id === 'kyrune')!;
+    kyrune.blockedGate = { reason: 'card', checkedAt: '2026-12-01', notes: 'Requires card upfront.' };
+    await writeFile(registryPath, `${JSON.stringify(initial, null, 2)}\n`);
+
+    const runCli = (args: string[]) => JSON.parse(execFileSync(
+      process.execPath,
+      ['--import', 'tsx', 'scripts/registry-drift-check.mjs', '--registry', registryPath, '--history', historyPath, '--fixtures', fixturesPath, ...args],
+      { encoding: 'utf8' }
+    ));
+
+    // Seed day 1 with a complete catalog for tokenharbor and a fixed failure bucket on kilo + overlapping signup window on runcrate.
+    const fixedBucketSec = Math.floor(Date.parse('2026-12-01T11:00:00.000Z') / 1000);
+    const tokenharborModel = initial.adapters.find(a => a.id === 'tokenharbor')!.model!;
+    await writeFile(fixturesPath, JSON.stringify({
+      tokenharbor: { status: 'ok', http: 200, models: [tokenharborModel], free: [tokenharborModel] },
+      kilo: { status: 'ok', http: 200, models: ['kilo-free'], free: [] },
+      runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
+    }));
+
+    const day1 = runCli([
+      '--date', '2026-12-01',
+      '--now', '2026-12-01T23:00:00.000Z',
+      '--signals', JSON.stringify({
+        generatedAt: '2026-12-01T23:00:00.000Z',
+        routes: {
+          kilo: { fast: { transientInstalls: 4, transientFail: 25, ok: 0, transientBucket: fixedBucketSec } },
+          runcrate: { fast: { signupInstalls: 4, signupFailed: 12, signupOk: 0 } }
+        }
+      }),
+      // Catalog-only ok on card-blocked kyrune must NOT lift its structural gate.
+      '--probes', JSON.stringify({ kyrune: { status: 'ok', free: ['kyrune-free'] } })
+    ]);
+    expect(day1.retirements).toEqual([]);
+    expect(day1.blockedGateCandidates.map((c: { id: string }) => c.id)).toContain('kyrune');
+    expect((JSON.parse(await readFile(registryPath, 'utf8')) as Registry).candidates?.find(c => c.id === 'kyrune')?.blockedGate?.reason).toBe('card');
+
+    // Day 2: kilo replays the SAME transientBucket with a newer generatedAt; runcrate uses an overlapping (<24h) generatedAt window;
+    // tokenharbor receives a catalog override with ONLY status: "ok" (models omitted -> incomplete inventory, must NOT retire!).
+    const day2 = runCli([
+      '--date', '2026-12-02',
+      '--now', '2026-12-02T12:00:00.000Z',
+      '--signals', JSON.stringify({
+        generatedAt: '2026-12-02T12:00:00.000Z',
+        routes: {
+          kilo: { fast: { transientInstalls: 4, transientFail: 25, ok: 0, transientBucket: fixedBucketSec } },
+          runcrate: { fast: { signupInstalls: 4, signupFailed: 12, signupOk: 0 } }
+        }
+      }),
+      '--probes', JSON.stringify({
+        tokenharbor: { catalog: { status: 'ok' } },
+        kyrune: { status: 'ok' }
+      })
+    ]);
+    expect(day2.retirements).toEqual([]);
+    expect(day2.blockedGateCandidates.map((c: { id: string }) => c.id)).toContain('kyrune');
+
+    // Day 3: kilo still replays fixedBucketSec + local 502 probe (must NOT retire);
+    // livekit's catalog confirms HTTP 402 billing_ended while its signup probe hits CAPTCHA (MUST retire livekit immediately!);
+    // tokenharbor now returns an explicit empty models: [] inventory (MUST retire tokenharbor immediately!).
+    await writeFile(fixturesPath, JSON.stringify({
+      tokenharbor: { status: 'ok', http: 200, models: [], free: [] },
+      livekit: { status: 'billing_ended', http: 402 },
+      kilo: { status: 'ok', http: 200, models: ['kilo-free'], free: [] },
+      runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
+    }));
+    const day3 = runCli([
+      '--date', '2026-12-03',
+      '--now', '2026-12-03T12:00:00.000Z',
+      '--signals', JSON.stringify({
+        generatedAt: '2026-12-03T12:00:00.000Z',
+        routes: {
+          kilo: { fast: { transientInstalls: 4, transientFail: 25, ok: 0, transientBucket: fixedBucketSec } },
+          runcrate: { fast: { signupInstalls: 4, signupFailed: 12, signupOk: 0 } }
+        }
+      }),
+      '--probes', JSON.stringify({
+        kilo: { status: 'failed', http: 502 },
+        runcrate: { status: 'signup_failed' },
+        livekit: { gate: 'captcha' },
+        // Ambiguous billing+CAPTCHA on the same probe object is still disregarded:
+        pollinations: { http: 402, gate: 'captcha' }
+      })
+    ]);
+
+    const retiredIds = day3.retirements.map((r: { route: string }) => r.route).sort();
+    expect(retiredIds).toEqual(['livekit', 'tokenharbor']);
+    expect(day3.retirements).toEqual(expect.arrayContaining([
+      expect.objectContaining({ route: 'livekit', speed: 'immediate', http: 402, reason: 'confirmed billing wall or ended free tier' }),
+      expect.objectContaining({ route: 'tokenharbor', speed: 'immediate', reason: 'previously listed models disappeared' })
+    ]));
+    const finalRegistry = validateRegistry(JSON.parse(await readFile(registryPath, 'utf8')));
+    expect(finalRegistry.adapters.some(a => a.id === 'kilo')).toBe(true);
+    expect(finalRegistry.adapters.some(a => a.id === 'runcrate')).toBe(true);
+    expect(finalRegistry.adapters.some(a => a.id === 'pollinations')).toBe(true);
+    expect(finalRegistry.candidates?.find(c => c.id === 'kyrune')?.blockedGate?.reason).toBe('card');
+  });
 });
