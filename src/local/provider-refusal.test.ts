@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createLocalApp } from './api.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -154,6 +155,54 @@ it('keeps a completed clearance of a newer refusal when an older clearance is wr
   expect(route.accountRefused()).toBe(false);
   // The older request resumes and writes its clearance last.
   await clearRefusalById(directory, 'kilo', 'older-refusal');
+  expect(route.accountRefused()).toBe(false);
+  await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
+});
+
+it('never removes a completed clearance when another writer records a refusal afterwards', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  const refusal = () => new SourceError('refused', 'forbidden', undefined, undefined, { httpStatus: 403 });
+  const route = new RefusalSource({ id: 'kilo', available: async () => true, complete: async () => ({ text: '' }) }, directory);
+  const marker = join(directory, 'refused-providers', 'kilo.json');
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'newer-refusal');
+  const newer = await readFile(marker, 'utf8');
+  await clearRefusalById(directory, 'kilo', 'newer-refusal');
+  expect(route.accountRefused()).toBe(false);
+  // A paused writer finishes afterwards: its record lands, then the newer record's write lands last again.
+  await recordProviderRefusal(directory, 'kilo', refusal(), true, 'older-writer');
+  await writeFile(marker, newer, { mode: 0o600 });
+  expect(route.accountRefused()).toBe(false);
+});
+
+it.each([{ nested: true }, 42])('treats a marker with a malformed id (%j) as damaged: routing still answers over HTTP and signup stays blocked', async badId => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  await mkdir(join(directory, 'refused-providers'), { recursive: true, mode: 0o700 });
+  await writeFile(join(directory, 'refused-providers', 'kilo.json'),
+    JSON.stringify({ id: badId, reason: 'HTTP 403', refused_at: new Date().toISOString(), routed: true }), { mode: 0o600 });
+  const inner: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'served' })) };
+  const route = new RefusalSource(inner, directory);
+  const sources = new Sources([route], { registry: () => ({ ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }) });
+  try {
+    expect(route.accountRefused()).toBe(false);
+    expect(route.refusalRecorded()).toBe(true);
+    const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(response.status).toBe(200);
+    expect(inner.complete).toHaveBeenCalledOnce();
+    await expect(readProviderRefusal(directory, 'kilo')).resolves.toMatchObject({ reason: 'unreadable refusal record' });
+  } finally { await sources.close(); }
+});
+
+it('still clears a legacy refusal record that has no id', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  await mkdir(join(directory, 'refused-providers'), { recursive: true, mode: 0o700 });
+  const refusedAt = Date.now() - 1000;
+  await writeFile(join(directory, 'refused-providers', 'kilo.json'),
+    JSON.stringify({ reason: 'HTTP 403', refused_at: new Date(refusedAt).toISOString(), routed: true }), { mode: 0o600 });
+  const route = new RefusalSource({ id: 'kilo', available: async () => true, complete: async () => ({ text: 'served' }) }, directory);
+  expect(route.accountRefused()).toBe(true);
+  await expect(route.complete(request, new AbortController().signal)).resolves.toEqual({ text: 'served' });
   expect(route.accountRefused()).toBe(false);
   await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
 });
