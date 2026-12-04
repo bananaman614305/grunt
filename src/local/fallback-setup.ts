@@ -9,7 +9,7 @@ import type { Registry } from '../registry.js';
 import { OpenCode } from './opencode.js';
 import { Sources } from './source.js';
 import { SourceError } from './source-contract.js';
-import { DATA_SHARING_POLICIES, readDataSharingConsent, registryDataSharingPolicies, requiresDataSharing, requiresExplicitDataSharing } from './data-sharing.js';
+import { DATA_SHARING_POLICIES, readDataSharingConsent, refreshDataSharingConsent, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
 import type { Source } from './source-contract.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { setupFailureReason } from './setup-failure.js';
@@ -168,7 +168,8 @@ export async function setupFallbacks(options: {
   const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
   const extraPolicies = registryDataSharingPolicies(currentRegistry);
   const allPolicies = [...DATA_SHARING_POLICIES, ...extraPolicies];
-  const approved = [...new Set([...(options.dataSharingApproved ?? []).filter(id => !requiresExplicitDataSharing(id, extraPolicies)),
+  await refreshDataSharingConsent(options.directory, process.env, extraPolicies, requested);
+  const approved = [...new Set([...(options.dataSharingApproved ?? []),
     ...await readDataSharingConsent(options.directory, allPolicies.map(policy => policy.provider), extraPolicies)])];
   if (squire instanceof BrowserSquire) squire.approveDataSharing(approved);
   // Reuse a grant created by an earlier setup before probing the free model.

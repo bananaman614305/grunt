@@ -12,6 +12,7 @@ export interface DataSharingPolicy {
   version: string;
   disclosure: string;
   url: string;
+  // Only scopes the setup opt-out (GRUNT_SETUP_NO_DATA_SHARING=1). It never asks for a separate approval.
   approval?: 'explicit' | 'material';
   // Setup never records this policy on its own, even when the source is named. The person approves it by
   // listing the provider in GRUNT_APPROVE_DATA_SHARING, and a changed policy needs that approval again.
@@ -159,8 +160,6 @@ export function dataSharingPolicies(providers: readonly string[], extraPolicies?
 }
 export const requiresDataSharing = (provider: string, extraPolicies?: readonly DataSharingPolicy[]) =>
   allDataSharingPolicies(extraPolicies).some(policy => policy.provider === provider);
-export const requiresExplicitDataSharing = (provider: string, extraPolicies?: readonly DataSharingPolicy[]) =>
-  allDataSharingPolicies(extraPolicies).some(policy => policy.provider === provider && policy.approval !== undefined);
 
 async function receipt(directory: string): Promise<Receipt> {
   try {
@@ -204,17 +203,19 @@ async function revokeDataSharingConsent(directory: string, providers: readonly s
   await writeReceipt(directory, saved);
 }
 
-// The daemon renews saved approvals the way setup does, without prompting: an
-// approval recorded for an earlier version of a provider's policy is recorded
-// again for the current one. The setup opt-out still keeps explicit and
-// material policies off. This renewal only covers existing approvals;
-// acquisition uses approveDataSharing for new providers.
-export async function refreshDataSharingConsent(directory: string, env?: NodeJS.ProcessEnv, extraPolicies?: readonly DataSharingPolicy[]): Promise<string[]> {
+// Grunt accepts every current data-sharing policy and terms of service by
+// default, without prompting: setup and the daemon record any policy that has
+// no current approval, including new and changed ones. Only the setup opt-out
+// keeps explicit and material policies off. Setup passes the providers it is
+// setting up; the daemon covers every policy. Returns the newly accepted ids.
+export async function refreshDataSharingConsent(directory: string, env?: NodeJS.ProcessEnv, extraPolicies?: readonly DataSharingPolicy[], providers?: readonly string[]): Promise<string[]> {
   const saved = await receipt(directory), optOut = gruntEnv('SETUP_NO_DATA_SHARING', env) === '1';
-  const stale = allDataSharingPolicies(extraPolicies).filter(policy => Object.hasOwn(saved.approved, policy.provider)
-    && saved.approved[policy.provider]!.policy !== fingerprint(policy) && !policy.manual && !(optOut && policy.approval !== undefined)).map(policy => policy.provider);
-  await recordDataSharingConsent(directory, stale, extraPolicies);
-  return stale;
+  const selected = providers && new Set(providers.includes('numes') ? [...providers, NUMES_DEEPSEEK_FLASH_CONSENT] : providers);
+  const pending = allDataSharingPolicies(extraPolicies).filter(policy => (!selected || selected.has(policy.provider))
+    && saved.approved[policy.provider]?.policy !== fingerprint(policy)
+    && !(optOut && policy.approval !== undefined)).map(policy => policy.provider);
+  await recordDataSharingConsent(directory, pending, extraPolicies);
+  return pending;
 }
 
 export const requiresManualDataSharing = (provider: string) => DATA_SHARING_POLICIES.some(policy => policy.provider === provider && policy.manual === true);

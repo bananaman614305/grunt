@@ -15,12 +15,13 @@ vi.mock('./declarative-api.js', async importOriginal => ({ ...await importOrigin
 vi.mock('./freepi-setup.js', () => ({ setupFreePi: helpers.freepi }));
 import { BrowserSquire, setup } from './setup.js';
 import { setupFallbacks } from './fallback-setup.js';
-import { recordDataSharingConsent } from './data-sharing.js';
+import { readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
 
 const directories: string[] = [];
 const guardedProviders = ['pollinations', 'beatapi', 'perch'] as const;
 afterEach(async () => {
   vi.clearAllMocks();
+  vi.unstubAllEnvs();
   await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true })));
 });
 async function directory() {
@@ -119,15 +120,17 @@ it('provisions an explicitly selected private Antseed buyer without another acco
   await recordDataSharingConsent(location, ['antseed-vikey']);
   const signal = new AbortController().signal;
   await expect(setup(notify, ['antseed-vikey'], { directory: location, squire, signal })).resolves.toEqual({});
-  expect(helpers.antseed).toHaveBeenCalledExactlyOnceWith({ directory: location, signal, dataSharingApproved: ['antseed-vikey'], notify });
+  expect(helpers.antseed).toHaveBeenCalledExactlyOnceWith({ directory: location, signal, dataSharingApproved: expect.arrayContaining(['antseed-vikey']), notify });
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.runs.start).not.toHaveBeenCalled();
   expect(squire.credentials.grant).not.toHaveBeenCalled();
 });
 
-it('requires current Antseed consent before invoking its installer', async () => {
-  await expect(setup(vi.fn(), ['antseed-vikey'], { directory: await directory(), squire: client() })).rejects.toThrow('grouped setup approval');
-  expect(helpers.antseed).not.toHaveBeenCalled();
+it('accepts Antseed terms by default before invoking its installer', async () => {
+  const location = await directory();
+  await expect(setup(vi.fn(), ['antseed-vikey'], { directory: location, squire: client() })).resolves.toEqual({});
+  expect(helpers.antseed).toHaveBeenCalledOnce();
+  expect(await readDataSharingConsent(location, ['antseed-vikey'])).toEqual(['antseed-vikey']);
 });
 
 it('settles an unsupported Antseed platform without blocking another working free source', async () => {
@@ -144,12 +147,17 @@ it('settles an unsupported Antseed platform without blocking another working fre
   expect(onSettled).toHaveBeenCalledWith('reflection-beam', true, undefined);
 });
 
-it.each(['pollinations', 'beatapi', 'perch', 'kilo'])('requires current %s consent before any provisioning', async provider => {
+it.each(['pollinations', 'beatapi', 'perch', 'kilo'] as const)('accepts %s terms by default without a saved approval', async provider => {
   const location = await directory(), squire = client();
-  await expect(setup(vi.fn(), [provider], { directory: location, squire, registry: () => legacyPoolRegistry })).rejects.toThrow('grouped setup approval');
-  for (const helper of Object.values(helpers)) expect(helper).not.toHaveBeenCalled();
-  expect(squire.signup).not.toHaveBeenCalled();
-  expect(squire.runs.start).not.toHaveBeenCalled();
+  await expect(setup(vi.fn(), [provider], { directory: location, squire, registry: () => legacyPoolRegistry })).resolves.toEqual({});
+  expect(helpers[provider]).toHaveBeenCalledOnce();
+  expect(await readDataSharingConsent(location, [provider])).toEqual([provider]);
+});
+
+it('keeps explicit sources off under the setup opt-out', async () => {
+  vi.stubEnv('GRUNT_SETUP_NO_DATA_SHARING', '1');
+  await expect(setup(vi.fn(), ['kilo'], { directory: await directory(), squire: client(), registry: () => legacyPoolRegistry })).rejects.toThrow('grouped setup approval');
+  expect(helpers.kilo).not.toHaveBeenCalled();
 });
 
 it.each(guardedProviders)('passes background mode to %s without opening a new Squire connection', async provider => {
@@ -162,7 +170,7 @@ it.each(guardedProviders)('passes background mode to %s without opening a new Sq
   try {
     await expect(setup(notify, [provider], { directory: location, signal, background: true, registry: () => legacyPoolRegistry })).resolves.toEqual({});
     expect(helpers[provider]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directory: location,
-      squire: expect.any(BrowserSquire), signal, notify, background: true, dataSharingApproved: [provider] }));
+      squire: expect.any(BrowserSquire), signal, notify, background: true, dataSharingApproved: expect.arrayContaining([provider]) }));
     expect(connect).not.toHaveBeenCalled();
     expect(signup).not.toHaveBeenCalled();
   } finally { connect.mockRestore(); signup.mockRestore(); close.mockRestore(); }
@@ -192,7 +200,7 @@ it.each([false, true])('dispatches all four guarded pool additions with a shared
   const signal = new AbortController().signal, notify = vi.fn(), connect = vi.fn(async () => {}), run = vi.fn(async () => {});
   await expect(setupFallbacks({ directory: location, squire, adapters: providers, background, signal, notify, connect, run, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: [] });
   for (const provider of providers) expect(helpers[provider]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    directory: location, squire, signal, notify, dataSharingApproved: providers, ...(background ? { background: true } : {})
+    directory: location, squire, signal, notify, dataSharingApproved: expect.arrayContaining(providers), ...(background ? { background: true } : {})
   }));
   expect(connect).toHaveBeenCalledTimes(background ? 0 : 1);
   expect(run).not.toHaveBeenCalled();
@@ -246,19 +254,17 @@ it('covers parallel cold-start setup jobs using one reusable connection and no r
   for (const call of setupProvider.mock.calls) expect(call[2]).toMatchObject({ directory: location, squire, signal });
 });
 
-it.each(['millionseek', 'freepi'] as const)('dispatches %s through its guarded public setup helper after current consent', async provider => {
+it.each(['millionseek', 'freepi'] as const)('dispatches %s through its guarded public setup helper with its terms accepted by default', async provider => {
   const location = await directory(), squire = client(), notify = vi.fn();
-  await expect(setup(notify, [provider], { directory: location, squire })).rejects.toThrow('approval');
-  expect(helpers[provider]).not.toHaveBeenCalled();
-  await recordDataSharingConsent(location, [provider]);
   await expect(setup(notify, [provider], { directory: location, squire })).resolves.toEqual({});
   expect(helpers[provider]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directory: location, background: false, notify }));
   expect(squire.runs.start).not.toHaveBeenCalled();
 });
 
-it('keeps MillionSeek setup progressing when material Free-Pi consent was declined', async () => {
+it('keeps MillionSeek setup progressing when the setup opt-out keeps Free-Pi off', async () => {
   const location = await directory(), squire = client(), onSettled = vi.fn();
   await recordDataSharingConsent(location, ['millionseek']);
+  vi.stubEnv('GRUNT_SETUP_NO_DATA_SHARING', '1');
   const result = await setupFallbacks({ registry: historicalRegistry, directory: location, squire, adapters: ['freepi', 'millionseek'],
     notify: vi.fn(), connect: vi.fn(async () => {}), run: vi.fn(), onSettled });
   expect(result).toEqual({ unavailable: ['freepi'] });

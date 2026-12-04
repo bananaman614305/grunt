@@ -804,7 +804,7 @@ describe('confirmed exhaustion and demand checks', () => {
   });
 });
 
-it('counts only healthy, unexhausted coding routes and excludes public-only and low-quota routes', async () => {
+it('counts only healthy, unexhausted coding routes, including Free-Pi and Gödel, and excludes low-quota routes', async () => {
   expect(RESERVE_CODING_ROUTES).toBe(4);
   expect(MAX_OPEN_ROUTES).toBe(4);
   expect(LOW_OPEN_ROUTES).toBe(4);
@@ -812,8 +812,8 @@ it('counts only healthy, unexhausted coding routes and excludes public-only and 
   const listed = (id: string) => bundledRegistry.adapters.find(entry => entry.id === id);
   expect(countsTowardRecovery(new OpenCode(), dir, listed('opencode'))).toBe(true);
   expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, listed('kilo'))).toBe(true);
-  expect(countsTowardRecovery(new FreePi({ directory: dir }), dir, listed('freepi'))).toBe(false);
-  expect(countsTowardRecovery(new DeclarativeApi('goedel', { registry: () => legacyGoedelRegistry, directory: dir }), dir, adapter)).toBe(false);
+  expect(countsTowardRecovery(new FreePi({ directory: dir }), dir, listed('freepi'))).toBe(true);
+  expect(countsTowardRecovery(new DeclarativeApi('goedel', { registry: () => legacyGoedelRegistry, directory: dir }), dir, adapter)).toBe(true);
   // Non-tool-capable great route does not count.
   const noTools: Source = { id: 'zro', supportsFunctionTools: false, available: async () => true, complete: async () => ({ text: 'ok' }) };
   expect(countsTowardRecovery(noTools, dir, listed('zro'))).toBe(false);

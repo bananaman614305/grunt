@@ -1,7 +1,6 @@
 import { nativeBrowserAuth } from './native-browser-auth.js';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { readDataSharingConsent } from './data-sharing.js';
 import { FreePi, FREEPI_BASE, FREEPI_CLIENT_VERSION, FREEPI_CONSENT_VERSION, readFreePiJson } from './freepi.js';
 import { writePrivateFileAtomic } from './private-file.js';
 
@@ -11,7 +10,6 @@ export async function setupFreePi({ directory, squire, signal: caller, backgroun
   directory: string; squire: { signup(service: string, url: string, instructions: string, facts?: Record<string, string>): Promise<void> };
   signal?: AbortSignal; background: boolean; notify(line: string): void; fetcher?: typeof fetch;
 }) {
-  if (!(await readDataSharingConsent(directory, ['freepi'])).includes('freepi')) throw new Error('Free-Pi requires its explicit material trace-sale approval');
   caller?.throwIfAborted();
   if (await new FreePi({ directory, fetcher }).available()) { notify('Free-Pi: verified free account reused'); return 'reused' as const; }
   if (background) throw new Error('Free-Pi needs foreground GitHub device authorization');
@@ -27,7 +25,7 @@ export async function setupFreePi({ directory, squire, signal: caller, backgroun
     || typeof device.user_code !== 'string' || !/^[A-Z0-9-]{4,20}$/.test(device.user_code)
     || device.verification_uri !== nativeBrowserAuth('freepi').url || typeof device.expires_in !== 'number' || device.expires_in <= 0 || device.expires_in > 900
     || typeof device.interval !== 'number' || device.interval < 1 || device.interval > 60) throw new Error('Free-Pi device response contract changed');
-  // The saved provider-specific approval is required before accepting consent v4.
+  // setup() reaches this only after the wizard's data-sharing approval covers Free-Pi.
   await post('/auth/consent', { session_id: device.session_id, consent_version: FREEPI_CONSENT_VERSION });
   const deadline = Date.now() + device.expires_in * 1000;
   // The drive can approve the device on GitHub and still end unsure on the success

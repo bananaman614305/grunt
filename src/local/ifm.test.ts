@@ -215,21 +215,20 @@ it('is a local opt-in at the same low weight as the other opt-ins, outside the b
   expect(providerQuotaPolicy('ifm')).toMatchObject({ refill: 'utc-daily' });
 });
 
-it('is never recorded by naming the source: only its own listed approval records it, and a changed policy needs it again', async () => {
-  const { approveDataSharing, readDataSharingConsent, refreshDataSharingConsent, recordDataSharingConsent: record } = await import('./data-sharing.js');
+it('is never recorded by naming the source in setup, and Grunt accepts its current policy by default', async () => {
+  const { approveDataSharing, readDataSharingConsent, refreshDataSharingConsent } = await import('./data-sharing.js');
   const notice = vi.fn();
   expect(await approveDataSharing({ directory, providers: ['ifm', 'opencode'], notice, env: {} })).toMatchObject({ skipped: ['ifm'], approved: ['opencode'] });
   expect(await readDataSharingConsent(directory, ['ifm'])).toEqual([]);
   expect(await approveDataSharing({ directory, providers: ['ifm'], notice, env: { GRUNT_APPROVE_DATA_SHARING: 'millionseek,kilo' } })).toMatchObject({ skipped: ['ifm'] });
   expect(await approveDataSharing({ directory, providers: ['ifm'], notice, env: { GRUNT_APPROVE_DATA_SHARING: 'ifm' } })).toMatchObject({ approved: ['ifm'], skipped: [] });
   expect(await readDataSharingConsent(directory, ['ifm'])).toEqual(['ifm']);
-  // A stale receipt for an older policy version is not renewed on its own.
+  // Grunt accepts the current policy by default, replacing a stale receipt.
   const { writeFile, chmod } = await import('node:fs/promises');
   await writeFile(join(directory, 'data-sharing-consent.json'), JSON.stringify({ version: 1, approved: { ifm: { policy: 'old', approvedAt: new Date().toISOString() } } }));
   await chmod(join(directory, 'data-sharing-consent.json'), 0o600);
-  expect(await refreshDataSharingConsent(directory, {})).toEqual([]);
   expect(await readDataSharingConsent(directory, ['ifm'])).toEqual([]);
-  await record(directory, ['ifm']);
+  expect(await refreshDataSharingConsent(directory, {}, undefined, ['ifm'])).toEqual(['ifm']);
   expect(await readDataSharingConsent(directory, ['ifm'])).toEqual(['ifm']);
 });
 

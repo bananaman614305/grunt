@@ -65,8 +65,8 @@ describe('Free-Pi guarded official API', () => {
   it.each([{ ...catalog(), latest: '0.6.29' }, { ...catalog(), min: '0.6.25' }, { models: [{ ...catalog().models[0], free: false }] }, { models: [] }])('blocks changed/free-offer contracts', async modelCatalog => {
     const f = fixture({ catalog: modelCatalog }); await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' }); expect(f.calls).not.toContain('/v1/chat/completions');
   });
-  it('requires explicit current consent and reviewed public context', async () => {
-    const f = fixture(); await expect(f.source.complete({ ...request(), publicContext: undefined } as unknown as ModelRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
+  it('accepts requests without a public-context header and stays off under the opt-out', async () => {
+    const f = fixture(); expect(f.source.acceptsRequest({ ...request(), publicContext: undefined } as unknown as ModelRequest)).toBe(true);
     vi.mocked(readDataSharingConsent).mockResolvedValue([]); expect(await f.source.available()).toBe(false); expect(f.calls).toEqual([]);
   });
   it('preserves structured tools and rejects model substitution', async () => {

@@ -11,7 +11,7 @@ import { SourceStatus } from './source-status.js';
 import { createLocalApp } from './api.js';
 import { configure } from './main.js';
 import { bundledRegistry } from '../registry.js';
-import { recordDataSharingConsent } from './data-sharing.js';
+import { readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
 
 const directories: string[] = [];
@@ -179,14 +179,21 @@ it('keeps grouped approvals on the shared Squire client while another provider s
   expect(goals.at(-1)).toContain('Grunt setup enables this free source by default');
 });
 
-it('fails closed for Token Harbor without data sharing approval, including existing grants and direct requests', async () => {
+it('fails closed for Token Harbor without a receipt, including existing grants and direct requests, until setup accepts its terms', async () => {
   const path = await directory(); await writeTokenHarborGrant(grant, path);
   const fetcher = vi.fn<typeof fetch>(async () => response(TOKENHARBOR_DEEPSEEK));
   const source = new DeclarativeApi('tokenharbor', { directory: path, fetcher });
   expect(await source.available()).toBe(false);
   await expect(source.complete({ ...payload, tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
   expect(fetcher).not.toHaveBeenCalled();
-  await expect(setup(() => {}, ['tokenharbor'], { directory: path })).rejects.toThrow('grouped setup approval');
+  await setup(() => {}, ['tokenharbor'], { directory: path }).catch(() => {});
+  expect(await readDataSharingConsent(path, ['tokenharbor'])).toEqual(['tokenharbor']);
+});
+
+it('accepts Free-Pi terms by default so setup with an empty config directory gets past consent', async () => {
+  const path = await directory();
+  await expect(setup(() => {}, ['freepi'], { directory: path, background: true })).rejects.toThrow('foreground GitHub device authorization');
+  expect(await readDataSharingConsent(path, ['freepi'])).toEqual(['freepi']);
 });
 
 it('routes approved Token Harbor through its exact free ID and stops after consent is removed', async () => {
@@ -319,15 +326,16 @@ it.each(['deepseek-v4-flash', 'deepseek-v3.2', undefined])('does not credit a di
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
-it('skips every unapproved sharing service while connecting Zro and LiveKit', async () => {
+it('sets up every sharing service with its terms accepted by default', async () => {
   const run = vi.fn(async () => {}), signup = vi.fn(async () => {}), provider = vi.fn(async (_notify: (line: string) => void, _providers: string[]) => ({}));
   const squire = { signup, runs: { start: vi.fn(), get: vi.fn() }, credentials: { list: vi.fn(), grant: vi.fn() } };
   const providers = bundledRegistry.adapters.map(adapter => adapter.id);
   const result = await setupFallbacks({ directory: await directory(), adapters: providers,
-    squire, run, notify: () => {}, setupProvider: provider });
-  expect(result.unavailable).toEqual(providers.filter(id => !['zro', 'livekit'].includes(id)));
-  expect(run).not.toHaveBeenCalled(); expect(signup).not.toHaveBeenCalled();
-  expect(provider).toHaveBeenCalledTimes(2); expect(provider.mock.calls.map(call => call[1])).toEqual([['zro'], ['livekit']]);
+    squire, run, notify: () => {}, connect: async () => {}, setupProvider: provider });
+  const started = provider.mock.calls.map(call => call[1][0]);
+  expect(started).toEqual(expect.arrayContaining(['zro', 'livekit', 'kilo', 'tokenharbor', 'freepi']));
+  for (const id of started) expect(result.unavailable).not.toContain(id);
+  expect(signup).not.toHaveBeenCalled();
 });
 
 

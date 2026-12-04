@@ -3,11 +3,10 @@ import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 vi.mock('./data-sharing.js', () => ({ readDataSharingConsent: vi.fn(async () => ['freepi']) }));
-import { readDataSharingConsent } from './data-sharing.js';
 import { setupFreePi } from './freepi-setup.js';
 import { readFreePiToken } from './freepi.js';
 let directory: string;
-beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'freepi-setup-')); vi.mocked(readDataSharingConsent).mockResolvedValue(['freepi']); });
+beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'freepi-setup-')); });
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
 function fixture() {
   const signup = vi.fn(async () => {}), notify = vi.fn();
@@ -23,10 +22,6 @@ function fixture() {
   });
   return { directory, squire: { signup }, notify, fetcher, background: false };
 }
-it('requires saved material approval before any activation or browser operation', async () => {
-  const f = fixture(); vi.mocked(readDataSharingConsent).mockResolvedValue([]);
-  await expect(setupFreePi(f)).rejects.toThrow('trace-sale approval'); expect(f.fetcher).not.toHaveBeenCalled(); expect(f.squire.signup).not.toHaveBeenCalled();
-});
 it('does not begin new device authentication in background', async () => {
   const f = fixture(); await expect(setupFreePi({ ...f, background: true })).rejects.toThrow('foreground'); expect(f.fetcher).not.toHaveBeenCalled();
 });

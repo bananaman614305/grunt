@@ -217,11 +217,12 @@ it('serves the first ready source while another signup remains pending, then adm
   }
 });
 
-it('maintains only currently approved curated sources using exact replies and never provider provisioning', async () => {
+it('maintains curated sources with their terms accepted by default using exact replies and never provider provisioning', async () => {
   const path = await directory(); await recordDataSharingConsent(path, ['kilo']);
   const kiloComplete = vi.spyOn(Kilo.prototype, 'complete').mockResolvedValue({ text: 'maintenance hello' });
   const kiloAvailable = vi.spyOn(Kilo.prototype, 'available').mockResolvedValue(true);
-  const perchComplete = vi.spyOn(Perch.prototype, 'complete').mockResolvedValue({ text: 'must not call' });
+  const perchComplete = vi.spyOn(Perch.prototype, 'complete').mockResolvedValue({ text: 'maintenance hello' });
+  vi.spyOn(Perch.prototype, 'available').mockResolvedValue(true);
   const connect = vi.spyOn(BrowserSquire.prototype, 'connect').mockRejectedValue(new Error('Maintenance must not connect Squire'));
   const signup = vi.spyOn(BrowserSquire.prototype, 'signup').mockRejectedValue(new Error('Maintenance must not sign up'));
   let handler!: (request: Request) => Promise<Response>;
@@ -232,10 +233,10 @@ it('maintains only currently approved curated sources using exact replies and ne
   try {
     await handler(new Request('http://localhost:18792/v1/status'));
     expect(daemon.maintenance?.providers()).toEqual(['kilo', 'perch']);
-    expect(await daemon.maintenance!.check('perch', new AbortController().signal)).toEqual({ outcome: 'deferred', code: 'consent' });
+    expect(await daemon.maintenance!.check('perch', new AbortController().signal)).toMatchObject({ outcome: 'passed', evidence: 'reply' });
     expect(await daemon.maintenance!.check('kilo', new AbortController().signal)).toMatchObject({ outcome: 'passed', evidence: 'reply' });
     expect(await daemon.maintenance!.check('kilo', new AbortController().signal)).toMatchObject({ outcome: 'passed', evidence: 'reply' });
-    expect(kiloComplete).toHaveBeenCalledOnce(); expect(kiloAvailable).toHaveBeenCalledOnce(); expect(perchComplete).not.toHaveBeenCalled();
+    expect(kiloComplete).toHaveBeenCalledOnce(); expect(kiloAvailable).toHaveBeenCalledOnce(); expect(perchComplete).toHaveBeenCalledOnce();
     expect(connect).not.toHaveBeenCalled(); expect(signup).not.toHaveBeenCalled();
   } finally {
     await running.close();
