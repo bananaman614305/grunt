@@ -412,7 +412,7 @@ it('admits only Particle by default and refuses a retired pinned route', async (
   expect(await verifyKiloAccess({ fetcher })).toEqual([KILO_PARTICLE]);
   await expect(verifyKiloAccess({ fetcher, pinned: migratedAdapter('reflection-beam') })).rejects.toMatchObject({ code: 'refused' });
 });
-it('revokes a cached live model after the next registry sync', async () => {
+it.each([false, true])('revokes a cached live model after registry sync (empty feed %s)', async empty => {
   const next = structuredClone(bundledRegistry);
   next.modelFamilies = next.modelFamilies!.filter(family => !family.aliases.includes(KILO_PARTICLE));
   const kilo = next.adapters.find(adapter => adapter.id === 'kilo')!;
@@ -420,6 +420,12 @@ it('revokes a cached live model after the next registry sync', async () => {
   kilo.models = ['qwen/qwen4-max:free'];
   // Keep this single-tier fixture independent of production tier normalization.
   next.adapters = next.adapters.filter(adapter => adapter.tier === 'stable');
+  if (empty) {
+    next.adapters = [];
+    next.modelFamilies = [];
+    next.retired = [...(next.retired ?? []), 'kilo'];
+    next.candidates = [];
+  }
   next.published = new Date(Date.parse(next.published) + 60_000).toISOString();
   const sync = new RegistrySync({ directory, fetcher: async () => Response.json(next) });
   const fetcher = vi.fn<typeof fetch>(async (url) => String(url).endsWith('/models')

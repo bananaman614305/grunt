@@ -824,8 +824,12 @@ it('validates structural candidate blockedGate walls, explicitly forbids captcha
   const { execFileSync } = await import('node:child_process');
   for (const [flag, file] of [['--publish-v1', 'v1.json'], ['--publish-v2', 'v2.json'], ['--publish-v3', 'v3.json'], ['--publish', 'v4.json'], ['--publish-v5', 'v5.json']] as const) {
     const outPath = join(path, file);
+    // A previously admitted route can disappear solely because its receipt was removed.
+    const priorTime = '2099-01-01T00:00:00.000Z';
+    await writeFile(outPath, JSON.stringify({ ...publishedV1Registry(registry), published: priorTime }));
     execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inputPath, flag, outPath], { stdio: 'pipe' });
     const written = validateRegistry(JSON.parse(await readFile(outPath, 'utf8')));
+    expect(Date.parse(written.published)).toBe(Date.parse(priorTime) + 1);
     expect(written.candidates?.some(c => c.id === 'phone-wall')).toBe(true);
     expect(written.candidates?.every(c => !Object.hasOwn(c, 'blockedGate'))).toBe(true);
   }

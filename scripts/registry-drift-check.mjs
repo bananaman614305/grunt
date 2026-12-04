@@ -3,8 +3,9 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
-import { passedInstalledQualification } from './qualify-tool-route.mjs';
-import { adapterErrors, bundledModels, candidateErrors, publishedV5Registry, qualificationFingerprint, TIER_TOTALS, validateRegistry } from '../src/registry.ts';
+export { endpoint } from './qualify-tool-route.mjs';
+import { endpoint, hasCompleteCatalog, passedInstalledQualification } from './qualify-tool-route.mjs';
+import { adapterErrors, bundledModels, candidateErrors, publishedV5Registry, qualificationFingerprint, validateRegistry } from '../src/registry.ts';
 
 const publicFetch = createPublicHttpsFetcher({});
 const DAY = 86_400_000;
@@ -14,19 +15,6 @@ const observedSnapshotDate = new WeakMap();
 
 // Transient CAPTCHA cooldowns: 24h on attempt 1, 72h on attempt 2, capped at 7d on attempt 3+.
 export const CAPTCHA_BACKOFF_SCHEDULE_MS = [24 * 3_600_000, 72 * 3_600_000, 7 * 24 * 3_600_000];
-
-const publicModels = {
-  opencode: 'https://opencode.ai/zen/v1/models', kilo: 'https://ai-gateway.kilo.ai/api/v1/models',
-  'mistral-vibe': 'https://api.mistral.ai/v1/models', livekit: 'https://agent-gateway.livekit.cloud/v1/models',
-  pollinations: 'https://gen.pollinations.ai/v1/models', beatapi: 'https://api.beatapi.io/v1/models',
-  hermes: 'https://inference-api.nousresearch.com/v1/models',
-  nous: 'https://inference-api.nousresearch.com/v1/models', numes: 'https://api.numes.ai/api/v1/models',
-  inferbase: 'https://api.inferbase.ai/v1/models', tokenrouter: 'https://api.tokenrouter.com/v1/models',
-  kyrune: 'https://kyrune.com/api/v1/models', axforge: 'https://api.axforge.ai/v1/models',
-  zro: 'https://zro.moonmath.ai/v1/models', tokenharbor: 'https://tokenharbor.ai/v1/models',
-  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/models',
-  zai: 'https://api.z.ai/api/paas/v4/models'
-};
 
 function parseTimestampMs(value) {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -104,22 +92,6 @@ function isGateClearedProbe(probe) {
     || probe.status === 'signup_ok'
     || probe.status === 'qualified'
   );
-}
-
-function hasCompleteCatalog(catalogProbe) {
-  if (!catalogProbe || typeof catalogProbe !== 'object' || catalogProbe.status !== 'ok') return false;
-  if (
-    catalogProbe.incomplete === true
-    || catalogProbe.complete === false
-    || catalogProbe.has_more
-    || catalogProbe.next
-    || catalogProbe.nextPageToken
-    || catalogProbe.next_page_token
-  ) {
-    return false;
-  }
-  return Array.isArray(catalogProbe.models)
-    && catalogProbe.models.every(id => typeof id === 'string' && id.length > 0);
 }
 
 function confirmsBillingEnded(probeResult) {
@@ -394,16 +366,6 @@ function zeroPriceCheckMode(registry, adapter) {
   return api?.zeroPriceCheck;
 }
 
-export function endpoint(registry, adapter) {
-  const id = typeof adapter === 'string' ? adapter : adapter.id;
-  const api = (typeof adapter === 'object' && adapter ? adapter.declarative : undefined)
-    ?? registry.openAiMigrations?.[id]
-    ?? registry.declarativeMigrations?.[id];
-  const path = api?.modelsEndpoint ?? api?.compatibleApi?.catalogAvailabilityPath;
-  if (api?.baseUrl && path && !path.includes('{')) return new URL(path, api.baseUrl).href;
-  return publicModels[id];
-}
-
 function retiredEndpoint(registry, id, previous, liveProbe) {
   if (typeof liveProbe?.endpoint === 'string') return liveProbe.endpoint;
   // Prefer the last verified endpoint recorded while the adapter was live over static defaults.
@@ -441,7 +403,7 @@ async function probe(url) {
     if (!response.ok) {
       await response.body?.cancel();
       // Google's documented model list requires a bearer key. Its anonymous response can be 404.
-      if (url === publicModels.gemini && response.status === 404) return { status: 'auth-gated', http: response.status };
+      if (url === endpoint({}, 'gemini') && response.status === 404) return { status: 'auth-gated', http: response.status };
       if (response.status === 402) return { status: 'billing_ended', http: 402 };
       return { status: response.status >= 500 ? 'failed' : [401, 403].includes(response.status) ? 'auth-gated' : response.status === 404 ? 'unsupported catalog' : 'unavailable', http: response.status };
     }
@@ -880,7 +842,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
           && liveProbe.qualifications.some(report => passedInstalledQualification(report, candidate.id, model, fingerprint)))
         && !adapterErrors(entry, families).length) {
         admitted.push(entry);
-        admissions.push({ adapter: entry, signupOk: true, catalog: { endpoint: url, adapterSha256: fingerprint, models: result.models },
+        admissions.push({ adapter: entry, signupOk: true, catalog: { ...result, complete: true, endpoint: url, adapterSha256: fingerprint },
           qualifications: liveProbe.qualifications.filter(report => expected.some(model => passedInstalledQualification(report, candidate.id, model, fingerprint))) });
       }
     }
@@ -909,13 +871,6 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
   const retiredReportById = new Map(reports.filter(r => !r.candidate && r.retirement).map(r => [r.route, r]));
   const kept = registry.adapters.filter(a => !retiredReportById.has(a.id)).map(a => structuredClone(a));
   kept.push(...admitted);
-  for (const tier of ['stable', 'experimental']) {
-    const before = registry.adapters.filter(a => a.tier === tier).reduce((s, a) => s + a.weight, 0);
-    const remaining = kept.filter(a => a.tier === tier);
-    const after = remaining.reduce((s, a) => s + a.weight, 0);
-    const target = before || TIER_TOTALS[tier];
-    if (after && after !== target) for (const a of remaining) a.weight = Math.min(1, a.weight * target / after);
-  }
   const retiredAdapters = allAdapters.filter(a => retiredReportById.has(a.id));
   const changed = Boolean(retiredAdapters.length || candidatesChanged || admitted.length);
   if (changed) {

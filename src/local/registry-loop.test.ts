@@ -11,7 +11,7 @@ import {
   scan,
   screenCandidate
 } from '../../scripts/registry-drift-check.mjs';
-import { TIER_TOTALS, bundledRegistry, qualificationFingerprint, publishedRegistry, validateRegistry } from '../registry.js';
+import { registryForRelease, bundledRegistry, qualificationFingerprint, publishedRegistry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 
 const DAY_MS = 24 * 3_600_000;
@@ -38,6 +38,7 @@ function healthyAdapterCatalog(target: { model?: string; models?: string[] }) {
 
 it.each(['signup', 'qualification', 'catalog', 'changed endpoint', 'all'])('promotes only with complete scout evidence (%s)', async gate => {
   const registry = baseRegistry();
+  const originalWeights = new Map(registry.adapters.map(entry => [entry.id, entry.weight]));
   const model = 'deepseek-v4.1-flash-free';
   const id = 'scout-probe';
   const candidate = { id, signup: 'https://example.org/signup', hints: 'Complete signup.', models: [model] };
@@ -64,6 +65,21 @@ it.each(['signup', 'qualification', 'catalog', 'changed endpoint', 'all'])('prom
   expect(result.admissions.length).toBe(gate === 'all' ? 1 : 0);
   expect(registry.adapters.some(entry => entry.id === id)).toBe(gate === 'all');
   expect(registry.candidates.some(entry => entry.id === id)).toBe(gate !== 'all');
+  if (gate === 'all') {
+    for (const adapter of registry.adapters) expect(adapter.weight).toBe(originalWeights.get(adapter.id) ?? entry.weight);
+    const directory = await makeTempDir();
+    const [admission] = result.admissions;
+    for (const [change, publish] of [
+      [{}, true], [{ endpoint: 'https://different.example/models' }, false],
+      [{ complete: false }, false], [{ complete: undefined }, false], [{ next_page_token: 'page2' }, false]
+    ] as const) {
+      await writeFile(join(directory, '2026-12-04.json'), JSON.stringify({ admissions: [
+        { ...admission, catalog: { ...admission.catalog, ...change } }
+      ] }));
+      const released = await registryForRelease(registry, directory);
+      expect(released.adapters.some(adapter => adapter.id === id)).toBe(publish);
+    }
+  }
 });
 
 it.each([
@@ -439,9 +455,9 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     )).toMatchObject({ retire: true, speed: 'quorum', reason: 'consecutive daily probe and fleet failures' });
   });
 
-  it('immediately evicts confirmed HTTP 402 / billing_ended and paid catalog transitions while preserving existing tier totals', async () => {
+  it('immediately evicts confirmed HTTP 402 / billing_ended and paid catalog transitions while preserving surviving weights', async () => {
     const registry = baseRegistry();
-    const experimentalBefore = registry.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0);
+    const weights = new Map(registry.adapters.map(entry => [entry.id, entry.weight]));
     expect(registry.adapters.some(a => a.id === 'zro' && a.tier === 'stable')).toBe(true);
     expect(registry.adapters.some(a => a.id === 'beatapi' && a.tier === 'experimental')).toBe(true);
 
@@ -474,10 +490,7 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     expect(registry.adapters.some(a => a.id === 'zro' || a.id === 'beatapi')).toBe(false);
     expect(registry.retired).toEqual(expect.arrayContaining(['zro', 'beatapi']));
 
-    const stableSum = registry.adapters.filter(a => a.tier === 'stable').reduce((sum, a) => sum + a.weight, 0);
-    const experimentalSum = registry.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0);
-    expect(stableSum).toBeCloseTo(TIER_TOTALS.stable, 12);
-    expect(experimentalSum).toBeCloseTo(experimentalBefore, 12);
+    for (const adapter of registry.adapters) expect(adapter.weight).toBe(weights.get(adapter.id));
     expect(validateRegistry(registry)).toEqual(registry);
     // Adapters retired in this same sweep are not reported as re-entries.
     expect(result.reentries.some((r: { route: string }) => r.route === 'zro' || r.route === 'beatapi')).toBe(false);

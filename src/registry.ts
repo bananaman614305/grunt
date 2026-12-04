@@ -1404,6 +1404,19 @@ export async function registryForRelease(registry: Registry, directory: string):
     ...(withheld.length ? { retired: [...new Set([...(registry.retired ?? []), ...withheld.map(entry => entry.id)])] } : {}) });
 }
 
+function writePublication(output: string, feed: Registry) {
+  if (existsSync(output)) {
+    const previous = JSON.parse(readFileSync(output, 'utf8'));
+    const floor = Date.parse(previous.published);
+    if (!Number.isFinite(floor)) throw new Error('Invalid previous publication');
+    if (floor >= Date.parse(feed.published)) {
+      const sameTime = JSON.parse(JSON.stringify({ ...feed, published: previous.published }));
+      feed.published = isDeepStrictEqual(sameTime, previous) ? previous.published : new Date(floor + 1).toISOString();
+    }
+  }
+  writeFileSync(output, `${JSON.stringify(feed, null, 2)}\n`);
+}
+
 if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const input = process.argv[2] ?? 'registry/adapters.json';
   const data: unknown = JSON.parse(readFileSync(input, 'utf8'));
@@ -1426,39 +1439,19 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     const base = withMcpToolProxies(validateLegacyRegistry(data));
     const extended = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
     const v5 = await registryForRelease(extended, receipts);
-    const previous = poolFeed && existsSync(output) ? JSON.parse(readFileSync(output, 'utf8')) : undefined;
-    if (previous && !Number.isFinite(Date.parse(previous.published))) throw new Error('Invalid previous publication');
     const feed = poolFeed ? publishedV6Registry(v5) : v5;
     const projected = admissionFeed ? validateRegistry({ ...feed, modelFamilies: bundledModels }) : legacyLabels(feed, poolFeed);
-    if (previous && Date.parse(previous.published) >= Date.parse(projected.published)) {
-      const sameTime = { ...projected, published: previous.published };
-      projected.published = isDeepStrictEqual(sameTime, previous) ? previous.published : new Date(Date.parse(previous.published) + 1).toISOString();
-    }
-    writeFileSync(output, `${JSON.stringify(projected, null, 2)}\n`);
+    writePublication(output, projected);
   }
-  const publish = process.argv.indexOf('--publish');
-  if (publish > 0) {
-    const output = process.argv[publish + 1];
-    if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish <output>');
-    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedV4Registry(registry)), null, 2)}\n`);
-  }
-  const publishV3 = process.argv.indexOf('--publish-v3');
-  if (publishV3 > 0) {
-    const output = process.argv[publishV3 + 1];
-    if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v3 <output>');
-    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedV3Registry(registry)), null, 2)}\n`);
-  }
-  const publishV2 = process.argv.indexOf('--publish-v2');
-  if (publishV2 > 0) {
-    const output = process.argv[publishV2 + 1];
-    if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v2 <output>');
-    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedV2Registry(registry)), null, 2)}\n`);
-  }
-  const publishV1 = process.argv.indexOf('--publish-v1');
-  if (publishV1 > 0) {
-    const output = process.argv[publishV1 + 1];
-    if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v1 <output>');
-    writeFileSync(output, `${JSON.stringify(validateRegistry(publishedV1Registry(registry)), null, 2)}\n`);
+  for (const [flag, project] of [
+    ['--publish', publishedV4Registry], ['--publish-v3', publishedV3Registry],
+    ['--publish-v2', publishedV2Registry], ['--publish-v1', publishedV1Registry]
+  ] as const) {
+    const index = process.argv.indexOf(flag);
+    if (index < 0) continue;
+    const output = process.argv[index + 1];
+    if (!output) throw new Error(`Missing output for ${flag}`);
+    writePublication(output, validateRegistry(project(registry)));
   }
   console.log('Adapter registry is valid');
 }
