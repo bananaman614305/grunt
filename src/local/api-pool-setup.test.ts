@@ -1,4 +1,4 @@
-import { legacyPoolRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
+import { legacyFikraRegistry, legacyPoolRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -64,15 +64,30 @@ it('checks anonymous Particle access without provisioning an account or a legacy
 });
 
 it('sets up the curated Reflection route without an account, key, or legacy router', async () => {
+  expect(legacyReflectionBeamRegistry.adapters.find(a => a.id === 'reflection-beam')?.install).toBe('builtin:reflection-beam');
   const location = await directory(), squire = client();
   await recordDataSharingConsent(location, ['reflection-beam']);
   const signal = new AbortController().signal, notify = vi.fn();
-  await expect(setup(notify, ['reflection-beam'], { directory: location, squire, signal, registry: () => legacyPoolRegistry })).resolves.toEqual({});
+  await expect(setup(notify, ['reflection-beam'], { directory: location, squire, signal, registry: () => legacyReflectionBeamRegistry })).resolves.toEqual({});
   expect(helpers.kilo).toHaveBeenCalledExactlyOnceWith({ pinned: migratedAdapter('reflection-beam'), signal });
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.call).not.toHaveBeenCalled();
   expect(squire.runs.start).not.toHaveBeenCalled();
   expect(squire.credentials.grant).not.toHaveBeenCalled();
+});
+
+it('migrates older wire-format Fikra entries through setup while rejecting retired canonical Fikra', async () => {
+  expect(legacyFikraRegistry.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
+  const activeFikraFeed = {
+    ...legacyFikraRegistry,
+    adapters: legacyFikraRegistry.adapters.map(a => a.id === 'fikra' ? { ...a, status: 'active' as const, expires: '2099-12-31' } : a)
+  };
+  const location = await directory(), squire = client();
+  await recordDataSharingConsent(location, ['fikra']);
+  const signal = new AbortController().signal, notify = vi.fn();
+  await expect(setup(notify, ['fikra'], { directory: location, squire, signal, registry: () => activeFikraFeed })).resolves.toEqual({});
+  expect(helpers.millionseek).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directory: location, squire, signal }));
+  await expect(setup(notify, ['fikra'], { directory: location, squire, signal })).rejects.toThrow('free offer is retired');
 });
 
 it('settles anonymous Reflection setup independently of a failed account signup', async () => {

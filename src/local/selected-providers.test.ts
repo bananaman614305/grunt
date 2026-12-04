@@ -1,4 +1,4 @@
-import { legacyReflectionBeamCatalogRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
+import { legacyFikraRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -67,9 +67,33 @@ it('keeps normal sticky routing when opt-in sources are configured', async () =>
 });
 
 it('rejects registry entries that replace the vetted Beam implementation or model', () => {
-  const beam = legacyReflectionBeamCatalogRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')!;
+  const beam = legacyReflectionBeamRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')!;
   for (const patch of [{ kind: 'agent' }, { modalities: ['image'] }, { install: 'npm:fake-beam' }, { model: 'paid-beam' }]) {
-    expect(() => validateRegistry({ ...legacyReflectionBeamCatalogRegistry, adapters: [{ ...beam, ...patch }] })).toThrow();
+    expect(() => validateRegistry({ ...legacyReflectionBeamRegistry, adapters: [{ ...beam, ...patch }] })).toThrow();
+  }
+});
+
+it('resolves older wire-format Reflection Beam and Fikra feeds through configure while honoring canonical retirement', async () => {
+  expect(legacyReflectionBeamRegistry.adapters.find(a => a.id === 'reflection-beam')?.install).toBe('builtin:reflection-beam');
+  expect(legacyFikraRegistry.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
+  const activeFikraFeed = {
+    ...legacyFikraRegistry,
+    adapters: legacyFikraRegistry.adapters.map(a => a.id === 'fikra' ? { ...a, status: 'active' as const, expires: '2099-12-31' } : a)
+  };
+  const beamPool = configure({ GRUNT_SOURCES: 'reflection-beam' }, () => legacyReflectionBeamRegistry);
+  const fikraPool = configure({ GRUNT_SOURCES: 'fikra' }, () => activeFikraFeed);
+  const retiredBeam = configure({ GRUNT_SOURCES: 'reflection-beam' }, () => bundledRegistry);
+  const retiredFikra = configure({ GRUNT_SOURCES: 'fikra' }, () => bundledRegistry);
+  try {
+    expect(beamPool.sources.map(s => s.id)).toEqual(['reflection-beam']);
+    expect(fikraPool.sources.map(s => s.id)).toEqual(['fikra']);
+    expect(retiredBeam.status().sources.find(s => s.id === 'reflection-beam')).toMatchObject({ state: 'disabled' });
+    expect(retiredFikra.status().sources.find(s => s.id === 'fikra')).toMatchObject({ state: 'disabled' });
+  } finally {
+    await beamPool.close();
+    await fikraPool.close();
+    await retiredBeam.close();
+    await retiredFikra.close();
   }
 });
 

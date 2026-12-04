@@ -1,28 +1,22 @@
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { vi } from 'vitest';
-import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../../registry.js';
-import type { Adapter, DeclarativeAdapter, Registry } from '../../registry.js';
+import { bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../../registry.js';
+import type { Adapter, Registry } from '../../registry.js';
 import { declarativeTransport } from '../declarative-api.js';
 
-// Keep exercising the old transport and consent checks with pre-retirement routes.
-const legacyGoedel: DeclarativeAdapter = {
+// Keep exercising older wire-format compatibility feeds for retired routes.
+const legacyGoedel: Adapter = {
   id: 'goedel', kind: 'model', tier: 'experimental', weight: 1 / 120, modalities: ['text'],
-  install: DECLARATIVE_OPENAI_INSTALL, signup: 'https://inference.goedelmachines.com/keys',
-  model: 'deepseek/deepseek-v4.1-flash', expires: '2026-11-30', declarative: bundledRegistry.declarativeMigrations!.goedel!
+  install: 'builtin:goedel', signup: 'https://inference.goedelmachines.com/keys',
+  model: 'deepseek/deepseek-v4.1-flash', expires: '2026-11-30'
 };
-const legacyFikra: DeclarativeAdapter = {
+const legacyFikra: Adapter = {
   id: 'fikra', kind: 'model', tier: 'experimental', weight: 1 / 120, modalities: ['text'],
-  install: DECLARATIVE_OPENAI_INSTALL, signup: 'https://fikraapi.co.ke/account/signup',
-  model: 'deepseek-v4-1-flash-economy-free', status: 'inactive', expires: '2026-11-24',
-  declarative: bundledRegistry.openAiMigrations!.fikra!
+  install: 'builtin:fikra', signup: 'https://fikraapi.co.ke/account/signup',
+  model: 'deepseek-v4-1-flash-economy-free', status: 'inactive', expires: '2026-11-24'
 };
-const legacyReflectionBeam: DeclarativeAdapter = {
-  id: 'reflection-beam', kind: 'model', tier: 'experimental', weight: 1 / 120, modalities: ['text'],
-  install: DECLARATIVE_OPENAI_INSTALL, signup: bundledRegistry.openAiMigrations!['reflection-beam']!.policyUrl,
-  model: 'reflection/beam-free', fit: 'poor', declarative: bundledRegistry.openAiMigrations!['reflection-beam']!
-};
-const legacyReflectionBeamCatalog: Adapter = {
+const legacyReflectionBeam: Adapter = {
   id: 'reflection-beam', kind: 'model', tier: 'experimental', weight: 1 / 120, modalities: ['text'],
   install: 'builtin:reflection-beam', model: 'reflection/beam-free', fit: 'poor'
 };
@@ -52,27 +46,17 @@ export function withLegacyAdapters(ids: ('goedel' | 'fikra' | 'pollinations' | '
   };
 }
 
-export const legacyReflectionBeamCatalogRegistry: Registry = (() => {
-  const adapters = [...bundledRegistry.adapters.map(a => ({ ...a })), { ...legacyReflectionBeamCatalog }];
-  const experimental = adapters.filter(a => a.tier === 'experimental');
-  for (const a of experimental) a.weight = 0.2 / experimental.length;
-  return {
-    ...bundledRegistry,
-    adapters,
-    retired: (bundledRegistry.retired ?? []).filter(id => id !== 'reflection-beam')
-  };
-})();
-
 export const legacyGoedelRegistry: Registry = withLegacyAdapters(['goedel']);
+export const legacyFikraRegistry: Registry = withLegacyAdapters(['fikra']);
 export const legacyPollinationsRegistry: Registry = withLegacyAdapters(['pollinations']);
 export const legacyReflectionBeamRegistry: Registry = withLegacyAdapters(['reflection-beam']);
 export const legacyPoolRegistry: Registry = withLegacyAdapters(['pollinations', 'reflection-beam']);
 
 export function migratedAdapter(id: string) {
-  if (id === legacyGoedel.id) return legacyGoedel;
-  if (id === legacyFikra.id) return legacyFikra;
-  if (id === legacyReflectionBeam.id) return legacyReflectionBeam;
-  const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
+  const sourceRegistry = id === 'goedel' || id === 'fikra' || id === 'reflection-beam'
+    ? withLegacyAdapters([id])
+    : bundledRegistry;
+  const adapter = resolveRegistryMigrations(sourceRegistry).adapters.find(entry => entry.id === id);
   if (!isDeclarativeAdapter(adapter)) throw new Error(`Missing declarative adapter ${id}`);
   return adapter;
 }

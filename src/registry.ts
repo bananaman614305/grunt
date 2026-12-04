@@ -1319,27 +1319,31 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
   let changed = false;
   const adapters = registry.adapters.map(adapter => {
     if (!migratedAdapters.has(adapter.id) || adapter.install !== installers[adapter.id]) return adapter;
+    if (registry.retired?.includes(adapter.id)) return adapter;
     const migration = registry.declarativeMigrations?.[adapter.id];
     const bundled = bundledRegistry.adapters.find(entry => entry.id === adapter.id);
     const fallback = bundledRegistry.declarativeMigrations?.[adapter.id] ?? bundledRegistry.openAiMigrations?.[adapter.id];
-    const signup = bundled?.signup ?? (fallback?.anonymousGateway ? fallback.policyUrl : undefined);
-    if (!fallback || !bundled?.model || !signup) return adapter;
+    const model = bundled?.model ?? pinnedModels[adapter.id] ?? adapter.model;
+    const signup = bundled?.signup
+      ?? (safePublicHttpsUrl(adapter.signup) ? adapter.signup : undefined)
+      ?? (fallback?.anonymousGateway ? fallback.policyUrl : undefined);
+    if (!fallback || !model || !signup) return adapter;
     changed = true;
     // Legacy clients only understand their original migration map. The newer
     // transport and login contracts ship with the executable that implements them.
     let declarative = migration ?? fallback;
-    let model = bundled.model;
+    let resolvedModel = model;
     if (adapter.id === 'darus') {
       // Older feeds pin the wire alias and may still carry the old gateway.
       const catalogModel = fallback.catalog?.equals?.id;
       if (typeof catalogModel === 'string') {
-        model = catalogModel;
-        if (declarative.catalog?.equals?.id !== model) declarative = fallback;
+        resolvedModel = catalogModel;
+        if (declarative.catalog?.equals?.id !== resolvedModel) declarative = fallback;
       }
     }
     // A legacy feed cannot extend the promotion baked into the client.
-    const expires = [adapter.expires, bundled.expires].filter((day): day is string => day !== undefined).sort()[0];
-    return { ...adapter, model, signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
+    const expires = [adapter.expires, bundled?.expires].filter((day): day is string => day !== undefined).sort()[0];
+    return { ...adapter, model: resolvedModel, signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
   });
   return changed ? { ...registry, adapters } : registry;
 }

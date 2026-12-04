@@ -279,6 +279,40 @@ it('retires Goedel, Fikra, Pollinations, and Reflection Beam in the canonical re
     expect(bundledRegistry.retired ?? [], id).toContain(id);
     expect(bundledRegistry.adapters.map(adapter => adapter.id), id).not.toContain(id);
   }
+  // Older compatibility feeds carrying builtin:reflection-beam and builtin:fikra still migrate cleanly
+  // while honoring explicit retirement when retired lists those IDs.
+  const olderAdapters = [
+    ...bundledRegistry.adapters.map(a => ({ ...a })),
+    { id: 'reflection-beam', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:reflection-beam', model: 'reflection/beam-free', fit: 'poor' as const },
+    { id: 'fikra', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:fikra', signup: 'https://fikraapi.co.ke/account/signup', model: 'deepseek-v4-1-flash-economy-free', expires: '2026-11-24' }
+  ];
+  const exp = olderAdapters.filter(a => a.tier === 'experimental');
+  for (const a of exp) a.weight = 0.2 / exp.length;
+  const olderFeed = validateRegistry({
+    ...bundledRegistry,
+    adapters: olderAdapters,
+    retired: (bundledRegistry.retired ?? []).filter(id => id !== 'reflection-beam' && id !== 'fikra')
+  });
+  const resolved = resolveRegistryMigrations(olderFeed);
+  expect(resolved.adapters.find(a => a.id === 'reflection-beam')).toMatchObject({
+    install: DECLARATIVE_OPENAI_INSTALL,
+    model: 'reflection/beam-free',
+    signup: bundledRegistry.openAiMigrations!['reflection-beam']!.policyUrl,
+    declarative: bundledRegistry.openAiMigrations!['reflection-beam']
+  });
+  expect(resolved.adapters.find(a => a.id === 'fikra')).toMatchObject({
+    install: DECLARATIVE_OPENAI_INSTALL,
+    model: 'deepseek-v4-1-flash-economy-free',
+    signup: 'https://fikraapi.co.ke/account/signup',
+    expires: '2026-11-24',
+    declarative: bundledRegistry.openAiMigrations!.fikra
+  });
+  const explicitlyRetired = resolveRegistryMigrations({
+    ...olderFeed,
+    retired: [...(olderFeed.retired ?? []), 'reflection-beam', 'fikra']
+  });
+  expect(explicitlyRetired.adapters.find(a => a.id === 'reflection-beam')?.install).toBe('builtin:reflection-beam');
+  expect(explicitlyRetired.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
 });
 
 it('incorporates live Fly registry updates and advances published past legacy daemon caches', async () => {

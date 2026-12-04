@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry, localOptInAdapters, publishedRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
+import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.js';
 import { configure } from './main.js';
 import { recordDataSharingConsent, requiresDataSharing } from './data-sharing.js';
 import { MAX_OPEN_ROUTES, SourceRecovery } from './recovery.js';
@@ -343,7 +343,7 @@ it.each(['automatic', 'managed custom', 'manual'] as const)('matches restart enr
   const sources = configure(env, () => current);
   const additions = [
     ...localOptInAdapters,
-    migratedAdapter('reflection-beam')
+    { id: 'reflection-beam', kind: 'model' as const, tier: 'experimental' as const, weight: 0.01, modalities: ['text' as const], install: 'builtin:reflection-beam', model: 'reflection/beam-free' }
   ];
   current = { ...current, adapters: [...current.adapters, ...additions] };
   const restarted = configure(env, () => current);
