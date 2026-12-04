@@ -1,4 +1,4 @@
-import { readFile, rm } from 'node:fs/promises';
+import { mkdir, open, readFile, rm, stat } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DelegatingSource } from './delegating-source.js';
@@ -86,8 +86,45 @@ export async function recordProviderRefusal(directory: string, provider: string,
     refused_at: new Date().toISOString(),
     ...(routed ? { routed: true } : {})
   };
-  await writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(refusal));
+  await withRefusalLock(directory, provider, () => writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(refusal)));
   return new ProviderRefusedError(provider, refusal);
+}
+
+// Refusal writes and conditional removals for one provider run one at a time, across every process sharing the
+// directory, through an exclusive lock file. A lock older than REFUSAL_LOCK_STALE_MS belongs to a process that
+// died holding it and is broken.
+const REFUSAL_LOCK_WAIT_MS = 5000;
+const REFUSAL_LOCK_STALE_MS = 10000;
+export async function withRefusalLock<T>(directory: string, provider: string, work: () => Promise<T>): Promise<T> {
+  const path = `${markerPath(directory, provider)}.lock`;
+  await mkdir(join(directory, DIRECTORY), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + REFUSAL_LOCK_WAIT_MS;
+  for (;;) {
+    try { await (await open(path, 'wx', 0o600)).close(); break; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      const held = await stat(path).then(info => Date.now() - info.mtimeMs, () => 0);
+      if (held > REFUSAL_LOCK_STALE_MS) { await rm(path, { force: true }); continue; }
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for the ${provider} refusal record`);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+  try { return await work(); }
+  finally { await rm(path, { force: true }); }
+}
+
+// Removes the refusal record only when it was written before `startedAt` (the successful request's start), and
+// `allowed()` still holds, as one step under the refusal lock: a refusal recorded for a newer request is never
+// erased. `afterRead` is a test seam that runs between the read and the removal.
+export async function clearRefusalRecordedBefore(directory: string, provider: string, startedAt: number,
+  allowed: () => boolean = () => true, afterRead?: () => Promise<void>) {
+  return withRefusalLock(directory, provider, async () => {
+    const refusal = await readProviderRefusal(directory, provider);
+    await afterRead?.();
+    if (!refusal || !allowed() || Date.parse(refusal.refused_at) >= startedAt) return false;
+    await rm(markerPath(directory, provider), { force: true });
+    return true;
+  });
 }
 export async function clearProviderRefusal(directory: string, provider: string): Promise<boolean> {
   try { await rm(markerPath(directory, provider)); return true; }
@@ -149,13 +186,12 @@ export class RefusalSource extends DelegatingSource {
     signal.throwIfAborted();
     // A maintenance check is not a routed request: its refusal is advisory for routing.
     const routed = currentDiagnosticContext()?.kind !== 'maintenance';
-    const startedSequence = ++this.sequence, startedAt = Date.now();
+    const startedSequence = ++this.sequence, startedAt = this.now();
     const result = await this.run(() => super.complete(request, signal, output, beforeNativeWork), routed);
     // The provider served this account, so a refusal recorded before this request started no longer holds.
     // A refusal of a newer request stays.
-    if (startedSequence > this.refusalSequence) {
-      const refusal = await readProviderRefusal(this.directory, this.id);
-      if (refusal && Date.parse(refusal.refused_at) <= startedAt) await clearProviderRefusal(this.directory, this.id).catch(() => false);
+    if (startedSequence > this.refusalSequence && existsSync(markerPath(this.directory, this.id))) {
+      await clearRefusalRecordedBefore(this.directory, this.id, startedAt, () => startedSequence > this.refusalSequence).catch(() => false);
     }
     return result;
   }
