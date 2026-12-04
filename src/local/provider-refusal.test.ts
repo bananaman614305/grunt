@@ -174,11 +174,11 @@ it('never removes a completed clearance when another writer records a refusal af
   expect(route.accountRefused()).toBe(false);
 });
 
-it('treats a marker with a malformed id as damaged: routing still answers over HTTP and signup stays blocked', async () => {
+it.each([{ nested: true }, 42])('treats a marker with a malformed id (%j) as damaged: routing still answers over HTTP and signup stays blocked', async badId => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
   await mkdir(join(directory, 'refused-providers'), { recursive: true, mode: 0o700 });
   await writeFile(join(directory, 'refused-providers', 'kilo.json'),
-    JSON.stringify({ id: { nested: true }, reason: 'HTTP 403', refused_at: new Date().toISOString(), routed: true }), { mode: 0o600 });
+    JSON.stringify({ id: badId, reason: 'HTTP 403', refused_at: new Date().toISOString(), routed: true }), { mode: 0o600 });
   const inner: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'served' })) };
   const route = new RefusalSource(inner, directory);
   const sources = new Sources([route], { registry: () => ({ ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] }) });
@@ -192,4 +192,17 @@ it('treats a marker with a malformed id as damaged: routing still answers over H
     expect(inner.complete).toHaveBeenCalledOnce();
     await expect(readProviderRefusal(directory, 'kilo')).resolves.toMatchObject({ reason: 'unreadable refusal record' });
   } finally { await sources.close(); }
+});
+
+it('still clears a legacy refusal record that has no id', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  await mkdir(join(directory, 'refused-providers'), { recursive: true, mode: 0o700 });
+  const refusedAt = Date.now() - 1000;
+  await writeFile(join(directory, 'refused-providers', 'kilo.json'),
+    JSON.stringify({ reason: 'HTTP 403', refused_at: new Date(refusedAt).toISOString(), routed: true }), { mode: 0o600 });
+  const route = new RefusalSource({ id: 'kilo', available: async () => true, complete: async () => ({ text: 'served' }) }, directory);
+  expect(route.accountRefused()).toBe(true);
+  await expect(route.complete(request, new AbortController().signal)).resolves.toEqual({ text: 'served' });
+  expect(route.accountRefused()).toBe(false);
+  await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
 });
