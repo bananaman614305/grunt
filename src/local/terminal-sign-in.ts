@@ -6,6 +6,7 @@ import { stripAnsi } from './process-utils.js';
 
 type TerminalAuth = Extract<DeclarativeAppAuth, { type: 'terminal' }>;
 type SignInPane = Pick<Awaited<ReturnType<typeof openSandboxPane>>, 'screen' | 'state' | 'submit'>;
+export const DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS = 30000;
 
 export async function runTerminalSignIn(
   id: string,
@@ -13,7 +14,7 @@ export async function runTerminalSignIn(
   pane: SignInPane,
   signal: AbortSignal,
   readKey: (key: string) => Promise<string | undefined>,
-  openBrowser: (screen: string) => boolean
+  openBrowser: (screen: string, match: RegExpExecArray) => boolean
 ): Promise<void> {
   const errorPattern = auth.errorPattern && new RegExp(auth.errorPattern, 'im');
   const unreadable = () => {
@@ -22,18 +23,19 @@ export async function runTerminalSignIn(
   };
   for (const [index, step] of auth.steps.entries()) {
     const pattern = new RegExp(step.waitFor, 'm');
-    const deadline = performance.now() + (auth.stepTimeoutMs ?? 30000);
+    const deadline = performance.now() + (auth.stepTimeoutMs ?? DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS);
     const { type, submit } = step;
     while (true) {
       signal.throwIfAborted();
       const state = await pane.state().catch(unreadable);
-      const sample = await pane.screen().catch(unreadable);
+      const sample = await pane.screen({ scrollback: false }).catch(unreadable);
       const screen = stripAnsi(sample).replaceAll('\r', '');
       // A CLI may echo what was pasted. Only report fixed messages and step numbers.
       if (errorPattern && errorPattern.test(screen)) throw new Error(`${id} terminal rejected sign-in`);
-      if (pattern.test(screen)) {
+      const match = pattern.exec(screen);
+      if (match) {
         if (step.openBrowser) {
-          if (openBrowser(screen)) break;
+          if (openBrowser(screen, match)) break;
         } else if (!type && submit !== true) {
           break;
         } else if (!state.exited) {

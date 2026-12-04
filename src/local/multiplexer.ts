@@ -153,8 +153,8 @@ export async function openSandboxPane(
     await runActive(['set-option', '-s', 'exit-unattached', 'on']);
     control.stdin.write('refresh-client -C 180x50\n');
     return {
-      async screen() {
-        const { stdout } = await runActive(['capture-pane', '-p', '-J', '-S', '-', '-t', pane]);
+      async screen({ scrollback = true } = {}) {
+        const { stdout } = await runActive(['capture-pane', '-p', '-J', ...(scrollback ? ['-S', '-'] : []), '-t', pane]);
         return stdout.trimEnd();
       },
       async state() {

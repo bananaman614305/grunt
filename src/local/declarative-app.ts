@@ -48,7 +48,7 @@ import { SourceError, completionEnding, messageText, preventReplay, replayTimeou
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { compileToolSchemas } from './tool-schema.js';
-import { runTerminalSignIn } from './terminal-sign-in.js';
+import { DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS, runTerminalSignIn } from './terminal-sign-in.js';
 import { readTerminalVaultKey } from './vault.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -696,8 +696,12 @@ export async function setupDeclarativeApp(
   // Hold the per-app lock across auth recheck, backoff check, pre-login attempt
   // persistence, browser login, post-login verification, and final state update.
   return await withAppLock(`${resolve(directory)}:${adapter.id}`, async () => {
-    await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
     const state = (await readAppState(adapter.id, directory)) ?? installedState;
+    const auth = adapter.declarativeApp.auth;
+    if (auth.type === 'terminal' && state.installerFingerprint !== installedState.installerFingerprint) {
+      throw new Error(`${adapter.id} CLI installation changed during setup. Run: usegrunt add ${adapter.id}`);
+    }
+    await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
 
     // Strict single-login reuse: recheck under the lock so concurrent setup calls
     // never launch a second login.
@@ -706,7 +710,6 @@ export async function setupDeclarativeApp(
       return 'reused';
     }
 
-    const auth = adapter.declarativeApp.auth;
     if (auth.type === 'none') {
       notify(`${adapter.id}: sandboxed app ready (no login required)`);
       return;
@@ -811,11 +814,16 @@ export async function setupDeclarativeApp(
         extraRuntimeMounts: mounts,
         ...(adapter.declarativeApp.env ? { env: adapter.declarativeApp.env } : {})
       };
-      const handleUrls = (sample: string) => {
-        const urls = sample.match(/https:\/\/[^\s"'<>\x60]+/g) ?? [];
-        for (const url of urls) handleCandidateUrl(url);
+      const handleUrls = (sample: string, match?: RegExpExecArray) => {
+        for (const url of sample.matchAll(/https:\/\/[^\s"'<>\x60]+/g)) {
+          // A screen match must contain the complete URL unless a separate URL pattern selects it.
+          if (match && !browser?.urlPattern
+            && (url.index < match.index || url.index + url[0].length > match.index + match[0].length)) continue;
+          handleCandidateUrl(url[0]);
+        }
         return pairing !== undefined;
       };
+      let authed = false;
       if (auth.type === 'terminal') {
         const command = await sandboxInvocation(binInSandbox, auth.command, {
           ...spec, privateTerminal: true, env: { ...spec.env, TERM: 'xterm-256color' }
@@ -824,6 +832,16 @@ export async function setupDeclarativeApp(
         try {
           await runTerminalSignIn(adapter.id, auth, pane, loginSignal, key =>
             readTerminalVaultKey(adapter.id, key, adapter.declarativeApp.installer, directory), handleUrls);
+          // Some CLIs display success before saving the login to their sandbox home.
+          const confirmation = AbortSignal.any([
+            loginSignal, AbortSignal.timeout(auth.stepTimeoutMs ?? DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS)
+          ]);
+          while (!confirmation.aborted) {
+            authed = await checkAppAuth(adapter, directory, state.binaryRelPath, confirmation, backend);
+            if (authed) break;
+            await delay(250, undefined, { signal: confirmation }).catch(() => {});
+          }
+          loginSignal.throwIfAborted();
         } finally {
           await pane.close();
         }
@@ -849,8 +867,6 @@ export async function setupDeclarativeApp(
         if (result.code !== 0 || !pairing) throw failure ?? new Error(`${adapter.id} CLI login did not complete. Run: usegrunt add ${adapter.id}`);
       }
       if (failure) throw failure;
-      let authed = auth.type === 'terminal'
-        && await checkAppAuth(adapter, directory, state.binaryRelPath, signal, backend);
       if (auth.type !== 'terminal') {
         if (!pairingSettled && squire.cancelSignup
           && await checkAppAuth(adapter, directory, state.binaryRelPath, signal, backend)) {

@@ -45,10 +45,10 @@ export const PROVIDER_DIRECT_ORIGINS = {
   ccode: ['https://api.ccode.si']
 } as const satisfies Record<string, readonly string[]>;
 
-// Keep CLI recipients pinned locally. A downloaded registry can describe the
-// sign-in screen but cannot redirect an existing vault key to another package.
-const terminalVaultPackages: Readonly<Partial<Record<VaultProvider, { package: string; bin: string }>>> = {
-  ccode: { package: '@ccode-si/cli', bin: 'ccode' }
+// A downloaded registry can describe the sign-in screen. These local pins
+// control which exact CLI package versions can receive an existing vault key.
+const terminalVaultPackages: Readonly<Partial<Record<VaultProvider, { package: string; bin: string; version: string }>>> = {
+  ccode: { package: '@ccode-si/cli', bin: 'ccode', version: '1.12.3' }
 };
 
 const LEGACY_DARUS_ORIGIN = 'https://gateway.darusalfatah.id';
@@ -486,7 +486,7 @@ export async function readTerminalVaultKey(
 ): Promise<string | undefined> {
   const trusted = isVaultProvider(id) ? terminalVaultPackages[id] : undefined;
   if (key !== id || !trusted || installer.type !== 'npm' || installer.package !== trusted.package
-    || installer.bin !== trusted.bin || installer.allowPostinstall) {
+    || installer.bin !== trusted.bin || installer.version !== trusted.version || installer.allowPostinstall) {
     throw new Error(`${id} is not authorized to use a local vault key in its terminal`);
   }
   return (await readVaultEntry(assertVaultProvider(id), directory))?.api_key;

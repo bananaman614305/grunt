@@ -78,9 +78,11 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
   return { source, chat, complete, directory, paths, adapter };
 }
 
-it.skipIf(!realBwrap || !hasTmux)('pairs through the browser and types in a private terminal before serving chat over HTTP', async () => {
+it.skipIf(!realBwrap || !hasTmux).each([
+  'delayed save', 'delayed status', 'missing save', 'stale prompt', 'competing URLs', 'explicit URL pattern'
+])('pairs and serves chat over HTTP with %s', async scenario => {
   const signup = vi.fn(async (_id: string, _url: string) => {});
-  const { source, chat } = await setupTransport({
+  const setup = setupTransport({
     type: 'pty-tui', args: [], readyPattern: '^>', promptPattern: '^>', settleMs: 100,
     output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
   }, `#!/usr/bin/env node
@@ -88,13 +90,26 @@ const fs = require('node:fs');
 const path = require('node:path');
 const state = name => path.join(process.env.HOME, name);
 const login = process.argv[2] === 'login';
+const scenario = ${JSON.stringify(scenario)};
+if (process.argv[2] === 'status') process.exit(fs.existsSync(state('login-done')) ? 0 : 1);
+let ready = false;
 process.stdin.setRawMode(true);
 if (login) {
+  if (scenario === 'stale prompt') {
+    console.log('Confirmation:');
+    for (let i = 0; i < 60; i++) console.log('Starting');
+  }
+  if (scenario === 'competing URLs' || scenario === 'explicit URL pattern') {
+    console.log('Help: https://login.example/old-pair');
+  }
   console.log('Open https://other.example/pair or https://login.example/pair');
   const interval = setInterval(() => {
     if (!fs.existsSync(state('browser-done'))) return;
     clearInterval(interval);
-    console.log('Confirmation:');
+    setTimeout(() => {
+      ready = true;
+      console.log('Confirmation:');
+    }, scenario === 'stale prompt' ? 400 : 0);
   }, 20);
 } else {
   if (!fs.existsSync(state('login-done'))) process.exit(1);
@@ -106,10 +121,21 @@ process.stdin.on('data', chunk => {
   if (!input.includes('\\r')) return;
   input = input.replaceAll('\\x1b[200~', '').replaceAll('\\x1b[201~', '').trim();
   if (login) {
-    if (input !== 'confirm') process.exit(1);
-    fs.writeFileSync(state('login-done'), '1');
-    console.log('Connected');
-    process.exit(0);
+    if (!ready || input !== 'confirm') process.exit(1);
+    const save = () => {
+      fs.writeFileSync(state('login-done'), '1');
+    };
+    if (scenario === 'missing save') {
+      console.log('Connected');
+    } else if (scenario === 'delayed save' || scenario === 'delayed status') {
+      console.log('Connected');
+      setTimeout(() => { save(); process.exit(0); }, 400);
+    } else {
+      save();
+      console.log('Connected');
+      process.exit(0);
+    }
+    return;
   }
   const color = input.includes('azure') ? 'azure' : 'amber';
   const answer = input.includes('lookup_color')
@@ -119,10 +145,14 @@ process.stdin.on('data', chunk => {
 });
 `, realBwrap!, 5000, {
     auth: {
-      type: 'terminal', command: ['login'], authFile: 'login-done',
-      browser: { allowedOrigins: ['https://login.example'], urlPattern: '^https://login[.]example/pair$' },
+      type: 'terminal', command: ['login'], stepTimeoutMs: scenario === 'missing save' ? 1000 : 2000,
+      ...(scenario === 'delayed status' ? { statusArgs: ['status'] } : { authFile: 'login-done' }),
+      browser: {
+        allowedOrigins: ['https://login.example'],
+        ...(scenario === 'explicit URL pattern' ? { urlPattern: '^https://login[.]example/pair$' } : {})
+      },
       steps: [
-        { waitFor: '^Open ', openBrowser: true },
+        { waitFor: scenario === 'explicit URL pattern' ? '^Open ' : '^Open https://other[.]example/pair or https://login[.]example/pair$', openBrowser: true },
         { waitFor: '^Confirmation:', type: { text: 'confirm' } },
         { waitFor: '^Connected$' }
       ]
@@ -134,6 +164,11 @@ process.stdin.on('data', chunk => {
       }
     })
   });
+  if (scenario === 'missing save') {
+    await expect(setup).rejects.toThrow('login completed but status check still reports signed out');
+    return;
+  }
+  const { source, chat } = await setup;
   try {
     expect(signup.mock.calls).toEqual([['phase-two-fixture', 'https://login.example/pair']]);
     const response = await chat('signed in');

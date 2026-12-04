@@ -1443,20 +1443,21 @@ to use the raw base registry or the v1 through v4 projections.
 
 Foreground setup for a `pty-tui` adapter can use `auth.type: "terminal"`.
 `auth.command` supplies the login arguments. Each entry in `auth.steps` waits
-for a screen regex in `waitFor` and can paste `type: { "text": "..." }` or
-`type: { "vault": "<adapter-id>" }`. Vault input requires the app's pinned CLI
-package and a key saved with `usegrunt vault set <adapter-id>`. Paste presses
+for a `waitFor` regex in the current viewport and can paste `type: { "text": "..." }`
+or `type: { "vault": "<adapter-id>" }`. Vault input requires the app's locally
+approved exact CLI package version and a key saved with `usegrunt vault set <adapter-id>`. Paste presses
 Enter by default. Set `submit: false` to paste only, or use `submit: true`
 without `type` to press Enter. A step with `openBrowser: true` passes an HTTPS
-URL matching `auth.browser.allowedOrigins` and the optional
-`auth.browser.urlPattern` to Trusty Squire. Place that step before any vault
-input.
+URL from the `waitFor` match to Trusty Squire. With an explicit
+`auth.browser.urlPattern`, Grunt searches the current viewport for a URL
+matching that pattern. Every URL must match `auth.browser.allowedOrigins`.
+Place the browser step before any vault input.
 
-The final step waits for the CLI's success screen. Grunt then verifies
-`authFile` or `statusArgs` before marking setup ready. `errorPattern` can
-stop the flow on a provider error. Each step defaults to a 30-second wait,
-configurable via `stepTimeoutMs`. Terminal output and pasted values stay out
-of setup errors.
+The final step waits for the CLI's success screen. Grunt then keeps the pane
+open while it verifies `authFile` or `statusArgs`. `stepTimeoutMs` bounds each
+step and the final verification separately, with a default of 30 seconds.
+`errorPattern` can stop the steps on a provider error. Terminal output and
+pasted values stay out of setup errors.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
