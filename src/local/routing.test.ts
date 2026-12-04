@@ -355,7 +355,7 @@ it.each([false, true])('skips an oversized handoff before dispatch (hedged=%s)',
   const observe = vi.fn((id, reason, skipped) => {
     if (id === backup.id && skipped && reason === 'request_too_large') finishSlow?.();
   });
-  const router = new StickyRouter(providers, { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, observe, hedgeAfterMs: 10 });
+  const router = new StickyRouter(providers, { registry: () => admitListed({ ...bundledRegistry, adapters }), random: () => 0, observe, hedgeAfterMs: 10 });
   try {
     vi.mocked(backup.complete).mockRejectedValueOnce(requestRefusal('too large', 'request_context'));
     await expect(router.complete({ ...request, model: backup.id, messages: [{ role: 'user', content: 'abc'.repeat(30) }] },
@@ -1049,7 +1049,7 @@ it.each([true, false])('prefers a native peer for the first stalled-request hedg
   const adapters = providers.map(provider => ({
     ...bundledRegistry.adapters.find(a => a.id === provider.id)!, fit: 'possible' as const
   }));
-  const pool = new Sources(providers, { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, hedgeAfterMs: 10 });
+  const pool = new Sources(providers, { registry: () => admitListed({ ...bundledRegistry, adapters }), random: () => 0, hedgeAfterMs: 10 });
   const app = createLocalApp(pool);
   vi.mocked(primary.complete).mockImplementationOnce((_input, signal) => new Promise((_, reject) => {
     signal.addEventListener('abort', () => reject(signal.reason), { once: true });

@@ -101,40 +101,56 @@ enables acquisition.
 ## Model gate
 
 Grunt admits a model by measured quality, not by name. Each row of
-`registry/models.json` records one model: its aliases, a public coding score
-(Terminal-Bench first, SWE-bench Verified when the model is not on it), the
-DeepSeek V4.1 Flash score on the same board, the context it serves, and the
-source URL and check date of each number. Registry validation rejects a score
-without its source, date or reference, and warns when a check is more than 60
-days old.
+`registry/models.json` records one model: its aliases, the owner prefixes it is
+published under, a public coding score (Terminal-Bench first, SWE-bench Verified
+when the model is not on it), the DeepSeek V4.1 Flash score on the same board,
+the context it serves, and the source URL and check date of each number.
+Registry validation rejects a score without its source, date or reference, and
+warns when a check is more than 60 days old.
 
-A provider spelling of a recorded model matches its record without a new alias:
-owner prefixes, separators, case, `:free`-style tiers and four-digit build dates
-are ignored (`deepseek/deepseek-v4.1-flash-free` is DeepSeek V4.1 Flash). Each
-model gets one grade (`src/model-gate.ts`):
+A provider spelling matches a record without a new alias when only separators,
+case or a `:free`-style tier differ and its owner prefix (if any) is one of the
+record's publishers: `deepseek/deepseek-v4.1-flash-free` is DeepSeek V4.1 Flash.
+A different build date or revision is a different model, and an unknown owner
+prefix matches nothing; both stay on trial until scored. Each model gets one
+grade (`src/model-gate.ts`):
 
-- **Rejected** when it serves less than 128K tokens of context, or its score is
-  more than 10 points below DeepSeek V4.1 Flash. It never routes, and the
-  registry may not list it. A provider model list that publishes a smaller
-  context than the record (`context_length` or equivalent) wins.
+- **Rejected** when its score is more than 10 points below DeepSeek V4.1 Flash
+  (the registry may not list it), or when the context it serves is under 128K.
+  The context a provider publishes in its own model list (`context_length`,
+  OpenCode's `limit.context`, or equivalent) wins over the record's value, so a
+  provider can lift a model over the floor or drop it below.
 - **Admitted** when its score is within the margin and its served context is
-  known and at least 128K. It routes at its registry weight.
-- **Trial** otherwise: an unnamed CLI house model, a model on neither board, or
-  one whose context is unknown. It routes, but only on the trial share.
+  known and at least 128K.
+- **Trial** otherwise: an unnamed CLI house model, a model on neither board, an
+  unverified revision, or one whose context is unknown.
 
-A route is admitted when any of its models is admitted; admitted models are
-tried before trial ones. When a fresh draw has both trial and full-weight routes
-ready, 5% of draws go to the trial routes and the rest to the normal weighted
-draw. That bounds the cost of a bad model and keeps a trial route from starving.
-Sticky sessions and explicit requests are unchanged.
+Every automatic dispatch runs in a lane (`src/local/live-admission.ts`). A route
+can have models in both lanes. When a dispatch has eligible routes in both
+lanes, one roll sends 5% of dispatches to the trial lane, picked evenly among
+its routes before health ranking, so a degraded or demoted route still collects
+outcomes. The other 95% draw among routes with a full-lane model. A dispatch can
+serve only models in its lane; a pool whose live catalog has none refuses that
+dispatch locally (`request_model`) without benching the route. Hedges and
+backups are full-lane only. A sticky session keeps the lane it was drawn in.
+Explicit requests ignore lanes.
 
-Real requests then move routes (`src/local/live-admission.ts`). After 20 real
-requests, a trial route whose success rate is within 5 points of the median of
-admitted routes, and whose tool-fault rate is no more than 5 points above it, is
-promoted to full weight; it returns to the trial share if it falls below. Any
-admitted route that is more than 20 points worse on either rate drops to the
-trial share, which catches a weaker model served under a good label.
-`usegrunt status` shows each route's grade and the reason.
+Live evidence is kept per route and served model, and only outcomes from the
+last six hours count. Peers are benchmark-admitted models with at least 20 fresh
+outcomes that are not themselves demoted. A trial model is promoted to the full
+lane when its success rate is within 5 points of the peers' median, it succeeds
+at least 80% of the time, its tool-fault rate is no more than 5 points above the
+peers', and its served context is known and at least 128K; it returns to trial
+if it falls below. A benchmark-admitted model more than 20 points worse on
+either rate drops to the trial lane, which catches a weaker model served under a
+good label. Live evidence is kept in memory and starts over when the daemon
+restarts. `usegrunt status` shows each route's lanes and the reasons.
+
+Gate-aware clients read `https://grunt.run/v8/registry.json`, which carries the
+records and every adapter. The v7 and older feeds go to released clients, which
+give every listed model full weight, so they list only the aliases those clients
+already had plus provider spellings of benchmark-admitted models, and leave
+other models out of adapter pools.
 
 The registry tool-call check (`scripts/qualify-tool-route.mjs`) still runs before
 a route is listed. Grunt runs no synthetic coding tasks.
@@ -535,7 +551,7 @@ observations in Actions. A draft PR carries the evidence for newly free models,
 probation, or suggested retirement, including dated probe results, fleet fault counts,
 and distinct-install counts for each observed day (up to 14 days). A missing
 fleet sample is recorded as null. Protected and unsupported catalogs remain
-inconclusive. A complete catalog with neither a listed nor an admitted model is evidence for
+inconclusive. A complete catalog with no model from the route's pool is evidence for
 retirement. A disappearing model must have appeared in a previous catalog, and
 only a complete catalog can establish that it disappeared. The scout owns
 registry changes, and CI validates the registry schema.

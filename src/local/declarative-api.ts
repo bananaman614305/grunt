@@ -21,7 +21,7 @@ import {
   safePublicHttpsOrigin
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
-import { gradeModel, MIN_SERVED_CONTEXT } from '../model-gate.js';
+import { benchmarkRejects, dispatchLane, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
 import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -53,7 +53,7 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
+import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
@@ -239,8 +239,9 @@ export function isUsageZeroCost(record: Record<string, unknown>): boolean {
 
 // A model list row that publishes a context size below the shared floor cannot
 // route, whatever the model's card says. Rows that publish none fall back to the registry.
-export function servesEnoughContext(offer: Record<string, unknown>): boolean {
+export function servesEnoughContext(offer: Record<string, unknown>, route?: string): boolean {
   const served = extractCatalogTokenLimits(offer)?.contextWindow;
+  if (route && typeof offer.id === 'string') noteServedContext(route, offer.id, served);
   return served === undefined || served >= MIN_SERVED_CONTEXT;
 }
 // Verify a single /models catalog entry carries positive zero-price proof and no paid pricing fields.
@@ -591,9 +592,10 @@ export class DeclarativeApi implements Source {
   private assertActiveEntry(expected: DeclarativeAdapter, model?: string): void {
     const current = this.entry();
     if (!current || declarativeRetired(current, this.now) || !sameDeclarativeEntry(expected, current)
-      || model !== undefined && !admittedModels(current, this.options.registry?.()).includes(model)) {
+      || model !== undefined && !dispatchLane.exit(() => admittedModels(current, this.options.registry?.())).includes(model)) {
       throw new SourceError('refused', `${this.id} declarative free offer expired or changed before connection`);
     }
+    if (model !== undefined && !admittedModels(current, this.options.registry?.()).includes(model)) throw noModelRefusal(`${this.id} has no admitted live model`);
   }
 
   private entry(): DeclarativeAdapter | undefined {
@@ -601,7 +603,8 @@ export class DeclarativeApi implements Source {
     const candidate = adapter ? adapter() : registry ? resolveRegistryMigrations(registry()).adapters.find(entry => entry.id === this.id) : bundledDeclarativeEntry(this.id);
     if (!isDeclarativeAdapter(candidate) || candidate.id !== this.id) return undefined;
     const families = registry?.().modelFamilies ?? bundledModels;
-    if (gradeModel(candidate.model, families).grade === 'rejected') return undefined;
+    // Context is checked against the provider's own catalog when a model is selected.
+    if (benchmarkRejects(candidate.model, families)) return undefined;
     if (!safePublicHttpsOrigin(candidate.declarative.baseUrl) || !safeApiPath(candidate.declarative.apiPath)) return undefined;
     if (candidate.declarative.zeroPriceCheck === 'models_catalog' && !safeApiPath(candidate.declarative.modelsEndpoint)) return undefined;
     return structuredClone(candidate);
@@ -696,13 +699,13 @@ export class DeclarativeApi implements Source {
       if (typeof row.id !== 'string' || row.id === rejected) return false;
       if (config.modelAttestation === 'deepseek-v4.1' && !isDeepSeekV41Model(row.id)) return false;
       // Runcrate publishes list prices. Its verified account grant determines which requests are free.
-      if (!servesEnoughContext(row)) return false;
+      if (!servesEnoughContext(row, this.id)) return false;
       if (config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none') return true;
       return adapter.declarative.zeroPriceCheck === 'none' && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row)
         || isCatalogOfferZeroPrice(row, adapter.declarative.minContextLength, this.now);
     });
     const selected = preferredLiveModel(adapter, adapter.models ?? [adapter.model], liveRows.map(row => String(row.id)), this.options.registry?.());
-    if (!selected) throw new SourceError('refused', `${this.id} has no admitted live model`);
+    if (!selected) throw noModelRefusal(`${this.id} has no admitted live model`);
     const limits = extractCatalogTokenLimits(liveRows.find(row => String(row.id) === selected));
     this.assertActiveEntry(adapter);
     this.observeCatalogCeiling(adapter, inputCeiling(limits?.contextWindow), body);
@@ -918,7 +921,7 @@ export class DeclarativeApi implements Source {
         // Provider-specific offer gates and consent can bind a route to an exact alias.
         if (publicOffer && id !== publicOffer.model) return false;
         if (config.catalog && !matchesMetadata(config.catalog, row, headers, this.now)) return false;
-        if (!servesEnoughContext(row)) return false;
+        if (!servesEnoughContext(row, this.id)) return false;
         if (quota?.from === 'modelsHeaders') {
           const { quota_multiplier: _multiplier, ...priceFields } = row;
           if (typeof row.price_label === 'string' && /^\d+(?:\.\d+)?x\s+price$/i.test(row.price_label.trim())) {
@@ -930,7 +933,7 @@ export class DeclarativeApi implements Source {
           || isCatalogOfferZeroPrice(row, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true);
       });
       const selected = preferredLiveModel(adapter, adapter.models ?? [adapter.model], offers.map(offer => String(offer.id)), this.options.registry?.());
-      if (!selected) throw new SourceError('refused', `${this.id} has no admitted live model`);
+      if (!selected) throw noModelRefusal(`${this.id} has no admitted live model`);
       model = selected;
       catalogLimits = extractCatalogTokenLimits(offers.find(offer => String(offer.id) === selected));
       if (quota?.from === 'modelsHeaders') allowance = this.observeDailyQuota(quota, catalog, headers);

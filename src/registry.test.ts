@@ -49,11 +49,13 @@ it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar
   delete adapter.model;
   adapter.models = id === 'kilo' ? ['particle-ai/particle-1:free'] : ['deepseek-v4.1-flash-free'];
   expect(validateRegistry(registry).adapters.find(a => a.id === id)?.models).toEqual(adapter.models);
-  for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null], ['deepseek/deepseek-v4-pro-0813'], ['minimax/minimax-m2.5']]) {
+  for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null], ['deepseek/deepseek-v4-pro-0813'], ['nvidia/nemotron-3.5-super-vl:free']]) {
     expect(adapterErrors({ ...adapter, models: invalid })).toContainEqual(expect.objectContaining({ field: 'models' }));
   }
   expect(adapterErrors({ ...adapter, model: 'nvidia/nemotron-3.5-super-vl:free' })).toContainEqual(expect.objectContaining({ field: 'model' }));
-  // An unscored model is valid; it routes on the trial share.
+  // An unscored model is valid; it routes on the trial share. Context is checked
+  // at dispatch against the provider's own value, so a small registry context is not a schema error.
+  expect(adapterErrors({ ...adapter, models: ['minimax/minimax-m2.5'] })).toEqual([]);
   expect(adapterErrors({ ...adapter, models: ['unlisted:free'] })).toEqual([]);
 });
 
@@ -749,10 +751,10 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
 
 it('restores the legacy publication floor from Pages after withdrawal with the clock behind the cached feed', async () => {
   const site = await directory();
-  for (let version = 1; version <= 7; version++) await mkdir(join(site, `v${version}`));
+  for (let version = 1; version <= 8; version++) await mkdir(join(site, `v${version}`));
   const published = '2099-01-01T00:00:00.950Z';
   const retired = { published, adapters: [] };
-  for (const path of ['registry.json', 'v1/registry', ...[2, 3, 4, 5, 6].map(v => `v${v}/registry.json`)]) {
+  for (const path of ['registry.json', 'v1/registry', ...[2, 3, 4, 5, 6, 7].map(v => `v${v}/registry.json`)]) {
     await writeFile(join(site, path), JSON.stringify(retired));
   }
   await finishPages(site);
@@ -763,7 +765,7 @@ it('restores the legacy publication floor from Pages after withdrawal with the c
     headers.set(line.slice(0, split).trim(), line.slice(split + 1).trim());
   }
   await preparePages(site, async (path: string) => {
-    expect(path).toBe('v7/registry.json');
+    expect(path).toBe('v8/registry.json');
     return Response.json(bundledRegistry, { headers });
   });
   const { execFileSync } = await import('node:child_process');

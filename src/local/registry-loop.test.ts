@@ -49,12 +49,15 @@ it('publishes listed adapters without scout receipts', async () => {
 it.each([
   { status: 'ok', models: ['unlisted:free'], retired: true },
   { status: 'ok', models: [], incomplete: true, retired: false },
-  { status: 'failed', retired: false }
-])('reports retirement only on a complete catalog with no allowlisted alias (%j)', async fixture => {
+  { status: 'failed', retired: false },
+  // A benchmark-admitted model outside the route's pool cannot be served by it.
+  { status: 'ok', models: ['z-ai/glm-5.4'], retired: true, route: 'runcrate' },
+  { status: 'ok', models: ['z-ai/glm-5.4', 'deepseek-ai/DeepSeek-V4.1-Flash'], retired: false, route: 'runcrate' }
+])('reports retirement only on a complete catalog with no model from the route pool (%j)', async ({ route = 'kilo', ...fixture }) => {
   const registry = baseRegistry();
   const before = structuredClone(registry);
-  const result = await scan(registry, {}, {}, '2026-12-04', async (_url, target) => target.id === 'kilo' ? fixture : { status: 'failed' });
-  expect(result.retirements.some(item => item.route === 'kilo')).toBe(fixture.retired);
+  const result = await scan(registry, {}, {}, '2026-12-04', async (_url, target) => target.id === route ? fixture : { status: 'failed' });
+  expect(result.retirements.some(item => item.route === route)).toBe(fixture.retired);
   expect(registry).toEqual(before);
 });
 

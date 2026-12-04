@@ -16,7 +16,7 @@ export const diagnosticErrors = ['not_installed', 'logged_out', 'quota', 'timeou
 export const diagnosticEndpoints = ['chat.completions', 'models', 'account', 'local.opencode', 'cli'] as const;
 export const diagnosticNetworks = ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'] as const;
 export const diagnosticFailureReasons = [
-  'request_body', 'request_tools', 'request_tool_schema', 'request_size', 'request_context',
+  'request_body', 'request_tools', 'request_tool_schema', 'request_size', 'request_context', 'request_model',
   'response_body', 'response_json', 'response_choices', 'response_content', 'response_empty', 'response_tools',
   'completion_model', 'completion_billing', 'completion_usage', 'completion_attestation', 'completion_protocol',
   'stream_read', 'stream_format', 'stream_incomplete', 'stream_cleanup',

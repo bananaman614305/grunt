@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { gradeModel, MIN_SERVED_CONTEXT, modelRecordErrors, modelRecordWarnings, readModelRecords, type ModelRecord } from './model-gate.js';
-import { adapterErrors, admittedModels, bundledModels, bundledRegistry, compatibleModelRecords, routeGrade, validateRegistry, type Adapter } from './registry.js';
+import { dispatchLane, findModelRecord, gradeModel, MIN_SERVED_CONTEXT, modelRecordErrors, modelRecordWarnings, noteServedContext, readModelRecords, type ModelRecord } from './model-gate.js';
+import { adapterErrors, admittedModels, bundledModels, bundledRegistry, modelGrades, releasedModelFeed, validateRegistry, type Adapter } from './registry.js';
+
+const routeGrade = (adapter: Adapter, registry = bundledRegistry) => modelGrades(adapter, registry)[0]!.verdict;
 
 const scored = (family: string, score: number, extra: Partial<ModelRecord> = {}): ModelRecord => ({
   family, aliases: [family.toLowerCase().replaceAll(' ', '-')],
@@ -18,7 +20,19 @@ describe('model gate', () => {
     expect(adapterErrors(orca)).toEqual([]);
     expect(admittedModels(orca)).toEqual([orca.model]);
     expect(routeGrade(orca).grade).toBe('admitted');
-    for (const model of ['z-ai/glm-5.4', 'moonshotai/kimi-k3.1-pro:free', 'DeepSeek-V4.1-Flash-1017-Free']) expect(gradeModel(model, bundledModels).grade).toBe('admitted');
+    for (const model of ['z-ai/glm-5.4', 'moonshotai/kimi-k3.1-pro:free', 'DeepSeek-V4.1-Flash-1017-Free', 'deepseek-ai/DeepSeek-V4.1-Flash-1017']) expect(gradeModel(model, bundledModels).grade).toBe('admitted');
+  });
+
+  it('keeps unverified revisions and unknown publishers on trial', () => {
+    // An invented build of DeepSeek V4.1 Flash is not the build the leaderboard scored.
+    for (const model of ['deepseek-v4.1-flash-9999', 'deepseek/deepseek-v4.1-flash-0101-free', 'DeepSeek-V4.1-Flash-Turbo']) {
+      expect(findModelRecord(model, bundledModels)).toBeUndefined();
+      expect(gradeModel(model, bundledModels).grade).toBe('trial');
+    }
+    // A known model name under an owner prefix that is not one of its publishers.
+    expect(gradeModel('someone/deepseek-v4.1-flash-free', bundledModels)).toEqual({ grade: 'trial', reason: 'no public coding benchmark score' });
+    // A dated build of a rejected model does not cover the undated one.
+    expect(gradeModel('deepseek/deepseek-v4-pro', bundledModels).grade).toBe('trial');
   });
 
   it('admits at the margin and rejects below it', () => {
@@ -37,11 +51,27 @@ describe('model gate', () => {
     expect(gradeModel('nocontext', [{ ...scored('Nocontext', 40), context: undefined }]).grade).toBe('trial');
   });
 
-  it('lets the served context win over the model card', () => {
+  it('lets the served context win over the model card on both sides of the floor', () => {
     expect(gradeModel(orca.model!, bundledModels, MIN_SERVED_CONTEXT - 1)).toMatchObject({ grade: 'rejected', reason: expect.stringContaining('needs 128000') });
     expect(gradeModel(orca.model!, bundledModels, MIN_SERVED_CONTEXT).grade).toBe('admitted');
-    expect(gradeModel('minimax/minimax-m2.5', bundledModels).grade).toBe('rejected');
-    expect(adapterErrors({ ...orca, model: 'minimax/minimax-m2.5' })).toContainEqual(expect.objectContaining({ field: 'model' }));
+    // MiniMax M2.5's card says 65,536 tokens: rejected until a provider publishes more.
+    const minimax = { ...orca, model: 'minimax/minimax-m2.5' };
+    expect(adapterErrors(minimax)).toEqual([]);
+    expect(admittedModels(minimax)).toEqual([]);
+    noteServedContext(minimax.id, minimax.model, 200000);
+    expect(modelGrades(minimax)[0]!.verdict).toMatchObject({ grade: 'trial', reason: 'no public coding benchmark score' });
+    expect(admittedModels(minimax)).toEqual(['minimax/minimax-m2.5']);
+    // And a provider serving less than the card turns an admitted model away.
+    noteServedContext(orca.id, orca.model!, 64000);
+    expect(admittedModels(orca)).toEqual([]);
+  });
+
+  it('offers a pool only the models in the dispatch lane', () => {
+    const pool = { ...orca, model: undefined, models: ['qoder-auto', 'deepseek-v4.1-flash-free'] };
+    const laneOf = (_route: string, model: string) => model === 'qoder-auto' ? 'trial' as const : 'full' as const;
+    expect(dispatchLane.run({ lane: 'full', laneOf }, () => admittedModels(pool))).toEqual(['deepseek-v4.1-flash-free']);
+    expect(dispatchLane.run({ lane: 'trial', laneOf }, () => admittedModels(pool))).toEqual(['qoder-auto']);
+    expect(dispatchLane.run({ lane: 'full', laneOf: () => 'trial' }, () => admittedModels(pool))).toEqual([]);
   });
 
   it('orders admitted models before trial models and drops rejected ones', () => {
@@ -73,15 +103,23 @@ describe('model gate', () => {
     ]);
   });
 
-  it('keeps the published feed readable by clients that require listed aliases', () => {
-    const records = compatibleModelRecords(bundledModels, [orca, houseCli]);
-    expect(records.find(record => record.family === 'DeepSeek V4.1 Flash')?.aliases).toContain(orca.model);
-    expect(records.find(record => record.family === 'qoder-auto')).toEqual({ family: 'qoder-auto', aliases: ['qoder-auto'] });
-    // Released clients admit every alias; new clients grade both routes as before.
-    const aliases = new Set(records.flatMap(record => record.aliases));
-    expect([orca.model, houseCli.model].every(model => aliases.has(model!))).toBe(true);
-    const feed = validateRegistry({ ...bundledRegistry, modelFamilies: records, adapters: [...bundledRegistry.adapters, orca, houseCli] });
-    expect(routeGrade(orca, feed).grade).toBe('admitted');
-    expect(routeGrade(houseCli, feed).grade).toBe('trial');
+  it('keeps trial models out of feeds for clients that give every listed model full weight', () => {
+    const kilo = bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!;
+    const mixed = { ...kilo, model: undefined, models: ['particle-ai/particle-1:free', 'z-ai/glm-5.4:free', 'house-auto:free'] };
+    const full = validateRegistry({ ...bundledRegistry, adapters: [...bundledRegistry.adapters.filter(adapter => adapter.id !== 'kilo'), mixed, orca, houseCli] });
+    const released = validateRegistry(releasedModelFeed(full));
+    const aliases = new Set(released.modelFamilies!.flatMap(record => record.aliases));
+    // The admitted provider spelling is added; the unscored ones are not.
+    expect(aliases.has(orca.model!)).toBe(true);
+    expect(aliases.has('z-ai/glm-5.4:free')).toBe(true);
+    expect(aliases.has('qoder-auto')).toBe(false);
+    expect(aliases.has('house-auto:free')).toBe(false);
+    expect(released.adapters.map(adapter => adapter.id)).not.toContain(houseCli.id);
+    // Models released clients already listed stay; new trial models leave the pool.
+    expect(released.adapters.find(adapter => adapter.id === 'kilo')?.models).toEqual(['particle-ai/particle-1:free', 'z-ai/glm-5.4:free']);
+    // Records with a failing score never reach released clients as aliases.
+    expect(aliases.has('deepseek/deepseek-v4-pro-0813')).toBe(false);
+    // Released records carry only the fields those clients read.
+    expect(released.modelFamilies!.every(record => Object.keys(record).join() === 'family,aliases')).toBe(true);
   });
 });

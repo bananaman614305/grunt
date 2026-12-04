@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { findModelRecord, gradeModel, modelRecordWarnings, readModelRecords, type ModelRecord, type ModelVerdict } from './model-gate.js';
+import { benchmarkRejects, dispatchLane, findModelRecord, gradeModel, modelRecordWarnings, readModelRecords, servedContext, type ModelRecord, type ModelVerdict } from './model-gate.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
 export const DECLARATIVE_APP_INSTALL = 'declarative:app';
@@ -357,36 +357,45 @@ export function qualificationFingerprint(adapter: Adapter): string {
 function adapterModels(adapter: Adapter | undefined): string[] {
   return adapter?.models ?? (adapter?.model ? [adapter.model] : []);
 }
+// Every model the adapter lists, graded with the context its provider serves
+// when that is known, else the registry's value.
+export function modelGrades(source: string | Adapter, registry: Registry = bundledRegistry): { model: string; verdict: ModelVerdict }[] {
+  const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
+  const records = registry.modelFamilies ?? bundledModels;
+  return adapterModels(adapter).map(model => ({ model, verdict: gradeModel(model, records, adapter ? servedContext(adapter.id, model) : undefined) }));
+}
 // The adapter's routable models: benchmark-admitted ones first, then trial ones.
-// Rejected models never route.
+// Rejected models never route. Inside an automatic dispatch only the models in
+// that dispatch's lane are offered (model-gate.ts, dispatchLane).
 export function admittedModels(source: string | Adapter, registry: Registry = bundledRegistry): string[] {
-  const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
-  const records = registry.modelFamilies ?? bundledModels;
-  const graded = adapterModels(adapter).map(model => ({ model, grade: gradeModel(model, records).grade }));
-  return [...graded.filter(entry => entry.grade === 'admitted'), ...graded.filter(entry => entry.grade === 'trial')].map(entry => entry.model);
+  const id = typeof source === 'string' ? source : source.id;
+  const graded = modelGrades(source, registry);
+  const ordered = [...graded.filter(entry => entry.verdict.grade === 'admitted'), ...graded.filter(entry => entry.verdict.grade === 'trial')].map(entry => entry.model);
+  const lane = dispatchLane.getStore();
+  return lane ? ordered.filter(model => lane.laneOf(id, model) === lane.lane) : ordered;
 }
-// A route's registry grade: admitted when any of its models is benchmark-admitted,
-// trial when it can serve only trial models, rejected when it can serve none.
-export function routeGrade(source: string | Adapter, registry: Registry = bundledRegistry): ModelVerdict {
-  const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
+// Released clients (v7 and earlier feeds) give every listed alias full weight.
+// Their projection lists only the aliases those clients already had, plus provider
+// spellings of benchmark-admitted models, and leaves out adapter models outside
+// that set; an adapter left with no model is left out.
+export function releasedModelFeed(registry: Registry): Registry {
   const records = registry.modelFamilies ?? bundledModels;
-  const verdicts = adapterModels(adapter).map(model => gradeModel(model, records));
-  return verdicts.find(verdict => verdict.grade === 'admitted') ?? verdicts.find(verdict => verdict.grade === 'trial')
-    ?? verdicts[0] ?? { grade: 'rejected', reason: 'no model' };
-}
-// Released clients require every adapter model to be a listed alias. Add the
-// provider spelling to the record it matches, or an unscored record of its own,
-// so the feed stays readable by them; new clients grade both the same way.
-export function compatibleModelRecords(records: readonly ModelRecord[], adapters: readonly Adapter[]): ModelRecord[] {
-  const result = records.map(record => ({ ...record, aliases: [...record.aliases] }));
-  for (const model of new Set(adapters.flatMap(adapterModels))) {
-    if (result.some(record => record.aliases.includes(model))) continue;
-    const matched = findModelRecord(model, records);
-    const target = matched && result[records.indexOf(matched)];
-    if (target) target.aliases.push(model);
-    else result.push({ family: model, aliases: [model] });
+  const families = records.filter(record => !record.aliases.some(alias => benchmarkRejects(alias, records)))
+    .map(({ family, aliases }) => ({ family, aliases: [...aliases] }));
+  const listed = new Set(families.flatMap(record => record.aliases));
+  for (const model of new Set(registry.adapters.flatMap(adapterModels))) {
+    if (listed.has(model) || gradeModel(model, records).grade !== 'admitted') continue;
+    const matched = findModelRecord(model, records)!;
+    const target = families.find(record => record.family === matched.family);
+    if (target) { target.aliases.push(model); listed.add(model); }
   }
-  return result;
+  const adapters = registry.adapters.flatMap(adapter => {
+    const models = adapterModels(adapter).filter(model => listed.has(model));
+    if (!models.length) return [];
+    if (adapter.models) return [{ ...adapter, models, ...(adapter.model !== undefined ? { model: models.includes(adapter.model) ? adapter.model : models[0]! } : {}) }];
+    return [adapter];
+  });
+  return { ...registry, modelFamilies: families, adapters };
 }
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
 export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
@@ -1024,8 +1033,9 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   check(modalities && modalities.length && modalities.every(m => MODALITIES.includes(m as never)) && new Set(modalities).size === modalities.length, 'modalities');
   check(typeof a.install === 'string' && (NPM_INSTALL.test(a.install) || known && a.install === installers[id as string] || !known && !disabled && (declarativeInstall || declarativeAppInstall || futureDeclarative)), 'install');
   const primary = a.model ?? (Array.isArray(a.models) ? a.models[0] : undefined);
-  // Any model may be listed; the model gate grades it. A model the gate rejects may not.
-  const routable = (id: unknown) => nonBlank(id) && id.length <= MODEL_MAX && !CONTROL_CHARS.test(id) && gradeModel(id, families).grade !== 'rejected';
+  // Any model may be listed; the model gate grades it. A model scored below the
+  // margin may not. Context is checked at dispatch against the provider's own value.
+  const routable = (id: unknown) => nonBlank(id) && id.length <= MODEL_MAX && !CONTROL_CHARS.test(id) && !benchmarkRejects(id, families);
   check(a.model === undefined || routable(a.model), 'model');
   check(a.models === undefined || Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
     && a.models.every(routable) && (a.model === undefined || a.models.includes(a.model)) && new Set(a.models).size === a.models.length, 'models');
@@ -1411,6 +1421,10 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
   return changed ? { ...registry, adapters } : registry;
 }
 
+function withoutRecords(registry: Registry): Registry {
+  const { modelFamilies: _records, ...feed } = registry;
+  return feed;
+}
 function writePublication(output: string, feed: Registry) {
   if (existsSync(output)) {
     const previous = JSON.parse(readFileSync(output, 'utf8'));
@@ -1436,9 +1450,13 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
   // `tsx src/registry.ts <input> --publish-v3 <output>` omits v4 declarativeApp fields (seedFiles, logoutArgs) for 0.10.26.
   // `tsx src/registry.ts <input> --publish-v2 <output>` also restricts image/cloudflare to what 0.10.22 to 0.10.25 accept.
   // `tsx src/registry.ts <input> --publish-v1 <output>` also omits `declarative:app` entries for <= 0.10.21 daemons.
-  const admissionFeed = process.argv.includes('--publish-v7');
+  // `--publish-v8` writes the full feed for gate-aware clients (model records, every adapter).
+  // `--publish-v7` and earlier feeds go to clients that give every listed model full weight,
+  // so they carry only releasedModelFeed's models.
+  const gateFeed = process.argv.includes('--publish-v8');
+  const admissionFeed = gateFeed || process.argv.includes('--publish-v7');
   const poolFeed = admissionFeed || process.argv.includes('--publish-v6');
-  const publishExtended = process.argv.indexOf(admissionFeed ? '--publish-v7' : poolFeed ? '--publish-v6' : '--publish-v5');
+  const publishExtended = process.argv.indexOf(gateFeed ? '--publish-v8' : admissionFeed ? '--publish-v7' : poolFeed ? '--publish-v6' : '--publish-v5');
   if (publishExtended > 0) {
     const output = process.argv[publishExtended + 1];
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v5 <output>');
@@ -1446,7 +1464,10 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     const base = withMcpToolProxies(validateLegacyRegistry(data));
     const v5 = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
     const feed = poolFeed ? publishedV6Registry(v5) : v5;
-    const projected = admissionFeed ? validateRegistry({ ...feed, modelFamilies: compatibleModelRecords(bundledModels, feed.adapters) }) : legacyLabels(feed, poolFeed);
+    // A v7 cache upgrades to the v8 feed of the same publication.
+    const projected = gateFeed ? validateRegistry({ ...feed, modelFamilies: bundledModels, published: new Date(Date.parse(feed.published) + 1).toISOString() })
+      : admissionFeed ? validateRegistry(releasedModelFeed({ ...feed, modelFamilies: bundledModels }))
+      : legacyLabels(withoutRecords(releasedModelFeed(feed)), poolFeed);
     writePublication(output, projected);
   }
   for (const [flag, project] of [
@@ -1457,7 +1478,7 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     if (index < 0) continue;
     const output = process.argv[index + 1];
     if (!output) throw new Error(`Missing output for ${flag}`);
-    writePublication(output, validateRegistry(project(registry)));
+    writePublication(output, validateRegistry(project(withoutRecords(releasedModelFeed(registry)))));
   }
   for (const warning of modelRecordWarnings(bundledModels)) console.warn(`Recheck registry/models.json: ${warning}`);
   console.log('Adapter registry is valid');

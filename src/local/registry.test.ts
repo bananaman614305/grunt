@@ -75,7 +75,7 @@ it('upgrades the previous default URL cache at the same publication time', async
 
 it('retains the last good newer pool, private cache and ETag after a stale response', async () => {
   const path = await directory(), cache = join(path, 'registry.json'), fresh = published(2000), changed = vi.fn();
-  const saved = JSON.stringify({ registry: fresh, etag: '"last-good"', feed: 7 });
+  const saved = JSON.stringify({ registry: fresh, etag: '"last-good"', feed: 8 });
   await writeFile(cache, saved, { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(published(1000), { headers: { ETag: '"older"' } }));
   const sync = new RegistrySync({ directory: path, fetcher, changed });
@@ -129,7 +129,7 @@ it('accepts a later revocation and persists it through an offline restart', asyn
 });
 
 it('syncs the canonical registry with ETags', async () => {
-  expect(REGISTRY_URL).toBe('https://grunt.run/v7/registry.json');
+  expect(REGISTRY_URL).toBe('https://grunt.run/v8/registry.json');
   const path = await directory(), fresh = published(1000);
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json(fresh, { headers: { ETag: '"github-raw"' } }))
@@ -158,7 +158,7 @@ it('upgrades the previous pool cache to the admission feed without sending its E
   expect(fetcher.mock.calls[0]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
   expect(sync.current).toEqual(extended);
   expect(sync.enabled.find(adapter => adapter.id === 'kilo')?.models).toEqual(models);
-  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 7, etag: '"v6"' });
+  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 8, etag: '"v6"' });
 });
 
 it('applies successive Kilo promotions when the input timestamp is unchanged', async () => {
@@ -195,6 +195,6 @@ it.each([publishedV1Registry, publishedV2Registry, publishedV3Registry, publishe
     await sync.sync();
     expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
     expect(sync.current).toEqual(canonical);
-    expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 7, etag: '"current"' });
+    expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 8, etag: '"current"' });
   }
 );

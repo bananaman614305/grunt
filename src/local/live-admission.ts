@@ -1,28 +1,52 @@
-import { routeGrade, type Registry } from '../registry.js';
-import type { RouteHealth } from './source-status.js';
+import { modelGrades, type Registry } from '../registry.js';
+import { MIN_SERVED_CONTEXT, servedContext, type DispatchLane, type ModelVerdict } from '../model-gate.js';
 
-// Live half of the model gate (docs/router.md, "Model gate"). Real request
-// outcomes move a route between full weight and the trial share.
+// Live half of the model gate (docs/router.md, "Model gate"). Real automatic
+// requests move each (route, model) pair between the full lane and the trial lane.
 //
-// Peers are the routes whose registry grade is admitted (benchmark-qualified,
-// DeepSeek V4.1 Flash class) with at least LIVE_MIN_SAMPLES real requests. A
-// trial route is promoted when its success rate is within PROMOTE_GAP of the
-// peers' median and its tool-fault rate is no more than PROMOTE_GAP above
-// theirs. Any route, including a benchmark-admitted one, drops to the trial
-// share when it is more than DEMOTE_GAP worse on either rate.
+// Evidence is kept per route and served model, and only outcomes from the last
+// LIVE_WINDOW_MS count. Peers are benchmark-admitted pairs with at least
+// LIVE_MIN_SAMPLES fresh outcomes that are not themselves demoted. A pair more
+// than DEMOTE_GAP below the peers' median success rate, or above their median
+// tool-fault rate, is demoted to the trial lane. A trial pair is promoted when
+// it is within PROMOTE_GAP of the peers on both rates, succeeds at least
+// PROMOTE_MIN_SUCCESS of the time, and serves a known context of at least 128K.
 export const LIVE_MIN_SAMPLES = 20;
+export const LIVE_WINDOW_MS = 6 * 60 * 60 * 1000;
+export const LIVE_HISTORY = 50;
 export const PROMOTE_GAP = 0.05;
+export const PROMOTE_MIN_SUCCESS = 0.8;
 export const DEMOTE_GAP = 0.2;
-// Fresh draws that go to a trial route whenever one and a full-weight route are
-// both ready: small enough to bound the cost of a bad model, and a floor so a
-// trial route cannot starve behind the bandit.
+// Share of automatic dispatches that go to the trial lane whenever both lanes
+// have an eligible route: small enough to bound the cost of a bad model, and a
+// floor so a trial or demoted route keeps collecting outcomes.
 export const TRIAL_SHARE = 0.05;
 
-export interface RouteAdmission {
-  grade: 'admitted' | 'trial';
-  basis: 'benchmark' | 'live' | 'unscored';
-  reason: string;
+interface Outcome { at: number; ok: boolean; toolFault: boolean }
+export interface LiveStats { samples: number; success: number; toolFaultRate: number }
+
+export class ModelEvidence {
+  private outcomes = new Map<string, Outcome[]>();
+  constructor(private now: () => number = Date.now) {}
+  record(route: string, model: string, ok: boolean, toolFault = false) {
+    const key = `${route}\n${model}`;
+    const list = this.outcomes.get(key) ?? [];
+    list.push({ at: this.now(), ok, toolFault: !ok && toolFault });
+    if (list.length > LIVE_HISTORY) list.splice(0, list.length - LIVE_HISTORY);
+    this.outcomes.set(key, list);
+  }
+  stats(route: string, model: string): LiveStats {
+    const since = this.now() - LIVE_WINDOW_MS;
+    const fresh = (this.outcomes.get(`${route}\n${model}`) ?? []).filter(outcome => outcome.at >= since);
+    const count = (test: (outcome: Outcome) => boolean) => fresh.filter(test).length;
+    return fresh.length
+      ? { samples: fresh.length, success: count(outcome => outcome.ok) / fresh.length, toolFaultRate: count(outcome => outcome.toolFault) / fresh.length }
+      : { samples: 0, success: 0, toolFaultRate: 0 };
+  }
 }
+
+export interface ModelAdmission { model: string; lane: DispatchLane; basis: 'benchmark' | 'live' | 'unscored'; reason: string }
+export interface RouteLanes { full: boolean; trial: boolean; models: ModelAdmission[] }
 
 const median = (values: number[]) => {
   const sorted = [...values].sort((a, b) => a - b), middle = Math.floor(sorted.length / 2);
@@ -30,39 +54,57 @@ const median = (values: number[]) => {
 };
 const percent = (value: number) => `${Math.round(value * 100)}%`;
 
-export function routeAdmissions(ids: readonly string[], registry: Registry, health: (id: string) => RouteHealth): Map<string, RouteAdmission> {
-  const grades = new Map(ids.map(id => [id, routeGrade(id, registry)]));
-  const samples = new Map(ids.map(id => [id, health(id)]));
-  const measured = (id: string) => samples.get(id)!.samples >= LIVE_MIN_SAMPLES;
-  const result = new Map<string, RouteAdmission>();
-  for (const id of ids) {
-    const verdict = grades.get(id)!;
-    if (verdict.grade === 'rejected') continue;
-    const peers = ids.filter(peer => peer !== id && grades.get(peer)!.grade === 'admitted' && measured(peer)).map(peer => samples.get(peer)!);
-    const own = samples.get(id)!;
-    const base = peers.length && measured(id)
-      ? { reliability: median(peers.map(peer => peer.reliability)), toolFaultRate: median(peers.map(peer => peer.toolFaultRate)) } : undefined;
-    const compared = base && `success ${percent(own.reliability)} vs ${percent(base.reliability)}, tool faults ${percent(own.toolFaultRate)} vs ${percent(base.toolFaultRate)} over ${own.samples} requests`;
-    if (verdict.grade === 'admitted') {
-      const below = base && (own.reliability < base.reliability - DEMOTE_GAP || own.toolFaultRate > base.toolFaultRate + DEMOTE_GAP);
-      result.set(id, below ? { grade: 'trial', basis: 'live', reason: `demoted: ${compared}` } : { grade: 'admitted', basis: 'benchmark', reason: verdict.reason });
-      continue;
+interface Pair { route: string; model: string; verdict: ModelVerdict; stats: LiveStats; context: number | undefined }
+
+export function routeLanes(ids: readonly string[], registry: Registry, evidence: ModelEvidence): Map<string, RouteLanes> {
+  const pairs: Pair[] = ids.flatMap(route => modelGrades(route, registry)
+    .filter(({ verdict }) => verdict.grade !== 'rejected')
+    .map(({ model, verdict }) => ({ route, model, verdict, stats: evidence.stats(route, model),
+      context: servedContext(route, model) ?? verdict.record?.context?.tokens })));
+  const measured = (pair: Pair) => pair.stats.samples >= LIVE_MIN_SAMPLES;
+  const benchmarked = pairs.filter(pair => pair.verdict.grade === 'admitted');
+  const baseline = (self: Pair, excluded: ReadonlySet<Pair>) => {
+    const peers = benchmarked.filter(peer => peer !== self && measured(peer) && !excluded.has(peer));
+    return peers.length ? { success: median(peers.map(peer => peer.stats.success)), toolFaultRate: median(peers.map(peer => peer.stats.toolFaultRate)) } : undefined;
+  };
+  const compare = (pair: Pair, base: { success: number; toolFaultRate: number }) =>
+    `success ${percent(pair.stats.success)} vs ${percent(base.success)}, tool faults ${percent(pair.stats.toolFaultRate)} vs ${percent(base.toolFaultRate)} over ${pair.stats.samples} requests`;
+  // Demotions are judged against every measured benchmark peer; promotions only
+  // against the peers that kept their place.
+  const demoted = new Map<Pair, string>();
+  for (const pair of benchmarked) {
+    const base = measured(pair) ? baseline(pair, new Set()) : undefined;
+    if (base && (pair.stats.success < base.success - DEMOTE_GAP || pair.stats.toolFaultRate > base.toolFaultRate + DEMOTE_GAP)) demoted.set(pair, `demoted: ${compare(pair, base)}`);
+  }
+  const excluded = new Set(demoted.keys());
+  const result = new Map<string, RouteLanes>(ids.map(id => [id, { full: false, trial: false, models: [] }]));
+  for (const pair of pairs) {
+    let admission: ModelAdmission;
+    if (pair.verdict.grade === 'admitted') {
+      const demotion = demoted.get(pair);
+      admission = demotion ? { model: pair.model, lane: 'trial', basis: 'live', reason: demotion }
+        : { model: pair.model, lane: 'full', basis: 'benchmark', reason: pair.verdict.reason };
+    } else {
+      const base = measured(pair) ? baseline(pair, excluded) : undefined;
+      const contextKnown = pair.context !== undefined && pair.context >= MIN_SERVED_CONTEXT;
+      const matches = base && contextKnown && pair.stats.success >= PROMOTE_MIN_SUCCESS
+        && pair.stats.success >= base.success - PROMOTE_GAP && pair.stats.toolFaultRate <= base.toolFaultRate + PROMOTE_GAP;
+      admission = matches ? { model: pair.model, lane: 'full', basis: 'live', reason: `promoted: ${compare(pair, base)}` }
+        : base ? { model: pair.model, lane: 'trial', basis: 'live', reason: contextKnown ? `below admitted routes: ${compare(pair, base)}` : `${pair.verdict.reason}; ${compare(pair, base)}` }
+          : { model: pair.model, lane: 'trial', basis: 'unscored', reason: pair.verdict.reason };
     }
-    const matches = base && own.reliability >= base.reliability - PROMOTE_GAP && own.toolFaultRate <= base.toolFaultRate + PROMOTE_GAP;
-    result.set(id, matches ? { grade: 'admitted', basis: 'live', reason: `promoted: ${compared}` }
-      : { grade: 'trial', basis: compared ? 'live' : 'unscored', reason: compared ? `below admitted routes: ${compared}` : verdict.reason });
+    const lanes = result.get(pair.route)!;
+    lanes.models.push(admission);
+    lanes[admission.lane] = true;
   }
   return result;
 }
 
-// Split one uniform variate between the trial routes and the full-weight draw
-// so a routing decision stays replayable from a single logged number.
-export function splitTrialDraw<T>(ready: readonly T[], trial: (route: T) => boolean, draw: number):
-  { route: T; rest?: undefined; draw?: undefined } | { route?: undefined; rest: T[]; draw: number } {
-  const trials = ready.filter(trial), full = ready.filter(route => !trial(route));
-  if (!trials.length || !full.length) return { rest: [...ready], draw };
-  // The top slice of the variate goes to the trial routes.
-  const cut = 1 - TRIAL_SHARE;
-  if (draw >= cut) return { route: trials[Math.min(trials.length - 1, Math.floor((draw - cut) / TRIAL_SHARE * trials.length))]! };
-  return { rest: full, draw: draw / cut };
+// Status line for one route: its full-lane and trial-lane models with reasons.
+export function describeLanes(lanes: RouteLanes): { grade: 'admitted' | 'trial'; reason: string } | undefined {
+  if (!lanes.models.length) return undefined;
+  const single = lanes.models.length === 1;
+  const text = (lane: DispatchLane) => lanes.models.filter(entry => entry.lane === lane).map(entry => single ? entry.reason : `${entry.model}: ${entry.reason}`).join('; ');
+  if (!lanes.full) return { grade: 'trial', reason: text('trial') };
+  return { grade: 'admitted', reason: lanes.trial ? `${text('full')}; trial share for ${text('trial')}` : text('full') };
 }

@@ -13,6 +13,10 @@
       "darus/deepseek-v4.1-flash-1017-FREE",
       "gtw/deepseek-v4.1-flash-1017-FREE"
     ],
+    "publishers": [
+      "deepseek",
+      "deepseek-ai"
+    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 38.5,
@@ -31,6 +35,9 @@
     "aliases": [
       "particle-ai/particle-1:free"
     ],
+    "publishers": [
+      "particle-ai"
+    ],
     "context": {
       "tokens": 1048576,
       "url": "https://api.kilo.ai/api/openrouter/models",
@@ -43,6 +50,10 @@
       "zai-glm-5-3-flash-vibe-free",
       "community/morriszdweck/glm-5.3-flash-free",
       "z-ai/glm-5.3-flash:free"
+    ],
+    "publishers": [
+      "z-ai",
+      "zai-org"
     ],
     "benchmark": {
       "board": "terminal-bench",
@@ -62,6 +73,9 @@
     "aliases": [
       "qwen/qwen4-max:free"
     ],
+    "publishers": [
+      "qwen"
+    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 45.2,
@@ -80,6 +94,9 @@
     "aliases": [
       "stepfun/step-3.7-flash:free"
     ],
+    "publishers": [
+      "stepfun"
+    ],
     "context": {
       "tokens": 256000,
       "url": "https://openrouter.ai/api/v1/models",
@@ -96,6 +113,10 @@
     "family": "GLM 5.3",
     "aliases": [
       "z-ai/glm-5.3"
+    ],
+    "publishers": [
+      "z-ai",
+      "zai-org"
     ],
     "benchmark": {
       "board": "terminal-bench",
@@ -115,6 +136,10 @@
     "aliases": [
       "z-ai/glm-5.4"
     ],
+    "publishers": [
+      "z-ai",
+      "zai-org"
+    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 44.2,
@@ -132,6 +157,9 @@
     "family": "Kimi K3.1 Pro",
     "aliases": [
       "moonshotai/kimi-k3.1-pro"
+    ],
+    "publishers": [
+      "moonshotai"
     ],
     "benchmark": {
       "board": "terminal-bench",
@@ -151,6 +179,9 @@
     "aliases": [
       "deepseek/deepseek-v4-pro-0813"
     ],
+    "publishers": [
+      "deepseek"
+    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 6.7,
@@ -169,6 +200,9 @@
     "aliases": [
       "nvidia/nemotron-3.5-super-vl:free"
     ],
+    "publishers": [
+      "nvidia"
+    ],
     "benchmark": {
       "board": "terminal-bench",
       "score": 0.3,
@@ -186,6 +220,9 @@
     "family": "MiniMax M2.5",
     "aliases": [
       "minimax/minimax-m2.5"
+    ],
+    "publishers": [
+      "minimax"
     ],
     "context": {
       "tokens": 65536,

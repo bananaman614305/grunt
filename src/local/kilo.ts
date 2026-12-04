@@ -1,5 +1,5 @@
 import { admittedModels, type Registry } from '../registry.js';
-import { MIN_SERVED_CONTEXT } from '../model-gate.js';
+import { dispatchLane, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { dataSharingAccepted } from './data-sharing.js';
@@ -9,7 +9,7 @@ import { abortable, createActivityTimeout } from './http-transport.js';
 import { KILO_PARTICLE, modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
+import { noModelRefusal, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { observeAvailabilityFailure } from './provider-error.js';
 import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
@@ -96,6 +96,8 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
       const modalities = object(model.architecture).input_modalities;
       return Array.isArray(modalities) && modalities.includes('image');
     };
+    // The served context decides admission before the pool is graded.
+    for (const row of rows) if (typeof row.id === 'string') noteServedContext(name, row.id, Number(row.context_length));
     const pool = admittedModels(name, options.registry?.());
     const allowed = pool.filter(id => !options.models || options.models.includes(id));
     const eligible = (id: unknown): id is string => typeof id === 'string' && (allowed.includes(id) && (pinned ? id === pinned.model : id.endsWith(':free')));
@@ -195,14 +197,16 @@ export class Kilo implements Source {
   }
   private get now() { return (this.options.now ?? Date.now)(); }
   private async verify(signal: AbortSignal): Promise<KiloCatalog> {
-    const models = typeof this.options.models === 'function' ? this.options.models() : this.options.models ?? admittedModels(this.id, this.options.registry?.());
-    const modelsKey = JSON.stringify([models, admittedModels(this.id, this.options.registry?.())]);
+    // The catalog check covers every routable model; each dispatch then keeps to its lane.
+    const routable = dispatchLane.exit(() => admittedModels(this.id, this.options.registry?.()));
+    const models = typeof this.options.models === 'function' ? this.options.models() : this.options.models ?? routable;
+    const modelsKey = JSON.stringify([models, routable]);
     const now = this.now;
     if (this.cachedModels?.modelsKey === modelsKey && now >= this.cachedModels.at && now - this.cachedModels.at < KILO_CATALOG_CACHE_MS) {
       return this.cachedModels.catalog;
     }
     this.cachedModels = undefined;
-    const catalog = await verifyKiloCatalog({ ...this.options, models, signal });
+    const catalog = await dispatchLane.exit(() => verifyKiloCatalog({ ...this.options, models, signal }));
     this.cachedModels = { catalog, modelsKey, at: this.now };
     return catalog;
   }
@@ -282,7 +286,7 @@ export class Kilo implements Source {
       const ordered = (current: KiloCatalog) => {
         const admitted = admittedModels(this.id, this.options.registry?.());
         const live = (wantsImage ? current.imageModels : current.models).filter(id => admitted.includes(id));
-        if (!live.length) throw new SourceError('refused', 'No admitted Kilo model is available for inference');
+        if (!live.length) throw noModelRefusal('No admitted Kilo model is available for inference');
         const candidates = !pinned && request.expectedFunctionCall
           ? (() => {
             const constrained = live.filter(id => current.toolChoiceModels.includes(id));
@@ -302,7 +306,7 @@ export class Kilo implements Source {
       for (let index = 0; index < order.length; index++) {
         const model = order[index]!;
         if (!admittedModels(this.id, this.options.registry?.()).includes(model)) {
-          if (index + 1 === order.length) throw new SourceError('refused', 'No remaining Kilo model is admitted');
+          if (index + 1 === order.length) throw noModelRefusal('No remaining Kilo model is admitted');
           continue;
         }
         try {

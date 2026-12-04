@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 // Model admission by measured quality (docs/router.md, "Model gate").
 // A model routes at full weight only when a public coding leaderboard scores it
 // within BENCHMARK_MARGIN points of DeepSeek V4.1 Flash on the same board and
@@ -23,7 +25,15 @@ export interface ModelBenchmark {
   checkedAt: string;
 }
 export interface ModelContext { tokens: number; url: string; checkedAt: string }
-export interface ModelRecord { family: string; aliases: string[]; benchmark?: ModelBenchmark; context?: ModelContext }
+export interface ModelRecord {
+  family: string;
+  aliases: string[];
+  // Owner prefixes under which a provider spelling of this model may match it,
+  // for example `deepseek` in `deepseek/deepseek-v4.1-flash-free`.
+  publishers?: string[];
+  benchmark?: ModelBenchmark;
+  context?: ModelContext;
+}
 export type ModelGrade = 'admitted' | 'trial' | 'rejected';
 export interface ModelVerdict { grade: ModelGrade; reason: string; record?: ModelRecord }
 
@@ -67,7 +77,11 @@ export function modelRecordErrors(value: unknown): string[] {
       if (!httpsUrl(c.url)) errors.push(`${index}.context.url: must be the HTTPS source`);
       if (!day(c.checkedAt)) errors.push(`${index}.context.checkedAt: must be a YYYY-MM-DD day`);
     }
-    for (const key of Object.keys(r)) if (!['family', 'aliases', 'benchmark', 'context'].includes(key)) errors.push(`${index}.${key}: is not a model record field`);
+    if (r.publishers !== undefined && (!Array.isArray(r.publishers) || !r.publishers.length
+      || r.publishers.some(publisher => typeof publisher !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(publisher)))) {
+      errors.push(`${index}.publishers: must be a non-empty array of lowercase owner prefixes`);
+    }
+    for (const key of Object.keys(r)) if (!['family', 'aliases', 'publishers', 'benchmark', 'context'].includes(key)) errors.push(`${index}.${key}: is not a model record field`);
   });
   return errors;
 }
@@ -87,40 +101,72 @@ export function modelRecordWarnings(records: readonly ModelRecord[], now = Date.
   }));
 }
 
-// Provider spellings of one model differ in owner prefix, separators, case,
-// `:free`-style tiers and build dates (deepseek/deepseek-v4.1-flash-free,
-// DeepSeek-V4.1-Flash-1017-Free). Those parts do not change the model.
+// Provider spellings of one model differ in separators, case and `:free`-style
+// tiers (deepseek-v4.1-flash:free, DeepSeek-V4.1-Flash-Free). Those parts do not
+// change the model. Build dates and other revision tags do, so they stay in the
+// key: a revision the leaderboard did not score is not the scored model.
 const tierTokens = new Set(['free', 'tee', 'batch']);
 export function modelKey(id: string): string {
   const name = id.slice(id.lastIndexOf('/') + 1).toLowerCase();
-  return name.split(/[^a-z0-9]+/).filter(token => token && !tierTokens.has(token) && !/^\d{4}$/.test(token)).join('-');
+  return name.split(/[^a-z0-9]+/).filter(token => token && !tierTokens.has(token)).join('-');
 }
+const ownerOf = (id: string) => id.includes('/') ? id.slice(0, id.lastIndexOf('/')).toLowerCase() : undefined;
 
 // The exact alias wins. Otherwise the single record whose family name or an
-// alias has the same key; an ambiguous key matches nothing.
+// alias has the same key, when the spelling has no owner prefix or its prefix is
+// one of the record's publishers. An unknown owner or an ambiguous key matches nothing.
 export function findModelRecord(model: string, records: readonly ModelRecord[]): ModelRecord | undefined {
   const exact = records.find(record => record.aliases.includes(model));
   if (exact) return exact;
-  const key = modelKey(model);
+  const key = modelKey(model), owner = ownerOf(model);
   if (!key) return undefined;
-  const matches = records.filter(record => [record.family, ...record.aliases].some(name => modelKey(name) === key));
+  const matches = records.filter(record => (owner === undefined || record.publishers?.includes(owner))
+    && [record.family, ...record.aliases].some(name => modelKey(name) === key));
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-// `servedContext` is the provider's own published limit for this model. It wins
-// over the record's value because a free tier can serve less than the model card.
-export function gradeModel(model: string, records: readonly ModelRecord[], servedContext?: number): ModelVerdict {
+// A score more than BENCHMARK_MARGIN points below DeepSeek V4.1 Flash rejects a
+// model whatever its context. Registry validation uses only this check, because
+// the served context is known only once a provider's model list is read.
+export function benchmarkRejects(model: string, records: readonly ModelRecord[]): string | undefined {
+  const benchmark = findModelRecord(model, records)?.benchmark;
+  return benchmark && benchmark.score < benchmark.reference - BENCHMARK_MARGIN
+    ? `${benchmark.board} ${benchmark.score} is more than ${BENCHMARK_MARGIN} points below DeepSeek V4.1 Flash (${benchmark.reference})` : undefined;
+}
+
+// Context sizes providers publish in their own model lists, by route and model.
+// A provider value wins over the record because a free tier can serve less (or
+// more) than the model card says.
+const servedContexts = new Map<string, number>();
+const servedKey = (route: string, model: string) => `${route}\n${model}`;
+export function noteServedContext(route: string, model: string, tokens: number | undefined) {
+  if (typeof tokens === 'number' && Number.isSafeInteger(tokens) && tokens > 0) servedContexts.set(servedKey(route, model), tokens);
+}
+export function servedContext(route: string, model: string): number | undefined {
+  return servedContexts.get(servedKey(route, model));
+}
+export function forgetServedContexts() { servedContexts.clear(); }
+
+// `context` is the provider's published limit when known, else the record's.
+export function gradeModel(model: string, records: readonly ModelRecord[], served?: number): ModelVerdict {
   const record = findModelRecord(model, records);
-  const context = servedContext ?? record?.context?.tokens;
+  const context = served ?? record?.context?.tokens;
   const withRecord = (verdict: Omit<ModelVerdict, 'record'>): ModelVerdict => record ? { ...verdict, record } : verdict;
+  const below = benchmarkRejects(model, records);
+  if (below) return withRecord({ grade: 'rejected', reason: below });
   if (context !== undefined && context < MIN_SERVED_CONTEXT) {
     return withRecord({ grade: 'rejected', reason: `serves ${context} tokens of context; needs ${MIN_SERVED_CONTEXT}` });
   }
   const benchmark = record?.benchmark;
   if (!benchmark) return withRecord({ grade: 'trial', reason: 'no public coding benchmark score' });
-  if (benchmark.score < benchmark.reference - BENCHMARK_MARGIN) {
-    return withRecord({ grade: 'rejected', reason: `${benchmark.board} ${benchmark.score} is more than ${BENCHMARK_MARGIN} points below DeepSeek V4.1 Flash (${benchmark.reference})` });
-  }
   if (context === undefined) return withRecord({ grade: 'trial', reason: 'served context unknown' });
   return withRecord({ grade: 'admitted', reason: `${benchmark.board} ${benchmark.score} (DeepSeek V4.1 Flash ${benchmark.reference})` });
 }
+
+// The lane an automatic dispatch runs in. A full-weight dispatch may serve only
+// models in the full lane, a trial dispatch only trial models, so a route never
+// serves an unscored model on full-weight traffic. Explicit requests, probes and
+// setup run outside any lane and may use every routable model.
+export type DispatchLane = 'full' | 'trial';
+export interface LaneContext { lane: DispatchLane; laneOf: (route: string, model: string) => DispatchLane | undefined }
+export const dispatchLane = new AsyncLocalStorage<LaneContext>();

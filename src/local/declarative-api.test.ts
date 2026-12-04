@@ -19,8 +19,10 @@ import {
   isPublicResolvedAddress,
   isUsageZeroCost,
   matchesDeclarativeModel,
+  servesEnoughContext,
   setupDeclarativeApi
 } from './declarative-api.js';
+import { servedContext } from '../model-gate.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { configure } from './main.js';
 import { readDeclarativeProviderGrant, writeDeclarativeProviderGrant } from './provider-grant.js';
@@ -1463,4 +1465,14 @@ it('accepts millionseek quota-multiplier price_label ("1x price") on modelsHeade
   expect(await runCheck({ ...liveOffer, price_label: '$0.10/1M' })).toBe(false);
   expect(await runCheck({ ...liveOffer, price_label: '1x price ($0.10)' })).toBe(false);
   expect(await runCheck({ ...liveOffer, price_per_token: 0.001 })).toBe(false);
+});
+
+it('reads the provider catalog context on both sides of the 128K floor and records it for the gate', () => {
+  for (const [field, value, serves] of [['context_length', 127999, false], ['context_length', 128000, true], ['context_window', 127999, false], ['max_model_len', 262144, true]] as const) {
+    expect(servesEnoughContext({ id: 'example/model:free', [field]: value }, 'promo-free')).toBe(serves);
+    expect(servedContext('promo-free', 'example/model:free')).toBe(value);
+  }
+  // A row without a published size falls back to the registry record.
+  expect(servesEnoughContext({ id: 'other/model:free' }, 'promo-free')).toBe(true);
+  expect(servedContext('promo-free', 'other/model:free')).toBeUndefined();
 });

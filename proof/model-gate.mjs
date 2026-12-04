@@ -12,7 +12,9 @@ import { serve } from '@hono/node-server';
 
 const root = resolve(process.argv[2] || '.');
 const load = name => import(pathToFileURL(join(root, 'dist', `${name}.js`)).href);
-const { admittedModels, bundledModels, bundledRegistry, routeGrade, validateRegistry } = await load('registry');
+const { admittedModels, bundledModels, bundledRegistry, modelGrades, validateRegistry } = await load('registry');
+const { noteServedContext } = await load('model-gate');
+const routeGrade = (adapter, registry) => modelGrades(adapter, registry)[0].verdict;
 const { Sources } = await load('local/source');
 const { createLocalApp } = await load('local/api');
 
@@ -24,6 +26,8 @@ const registry = validateRegistry({ ...bundledRegistry, adapters: [orca, house] 
 console.log(JSON.stringify({ orca: { admittedModels: admittedModels(orca, registry), grade: routeGrade(orca, registry).grade },
   house: { admittedModels: admittedModels(house, registry), grade: routeGrade(house, registry).grade } }));
 
+// Runcrate's model list would publish the house model's context; promotion needs it.
+noteServedContext('runcrate', house.model, 262144);
 const stub = id => ({ id, available: async () => true, complete: async () => ({ text: `${id} ok` }) });
 const sources = new Sources([stub('zro'), stub('runcrate')], { registry: () => registry });
 let app;

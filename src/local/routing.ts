@@ -14,7 +14,8 @@ import { formatResetCountdown } from './provider-error.js';
 import type { Adapter, Registry } from '../registry.js';
 import { isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, scoutRetired, TIER_TOTALS } from '../registry.js';
 import { SourceStatus } from './source-status.js';
-import { routeAdmissions, splitTrialDraw, TRIAL_SHARE, type RouteAdmission } from './live-admission.js';
+import { ModelEvidence, routeLanes, TRIAL_SHARE, type RouteLanes } from './live-admission.js';
+import { dispatchLane, type DispatchLane, type LaneContext } from '../model-gate.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
@@ -56,7 +57,7 @@ const recoveryBudgetFailures = new WeakSet<SourceError>();
 
 export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; fleetWeight?: (id: string, tools: boolean) => number; hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
-  source?: string; original: string; output: string; checkpoint?: string; switched: boolean; busy: boolean;
+  source?: string; lane?: DispatchLane | undefined; original: string; output: string; checkpoint?: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
 }
 interface Candidate { source: Source; adapter: Adapter; weight: number; healthRank: number }
@@ -244,9 +245,31 @@ export class StickyRouter {
     return isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter);
   }
   listed(id: string) { return this.registered(id) && this.options.registry().adapters.some(a => a.id === id && !scoutRetired(a, this.now())); }
-  // Model gate grade of every configured route: full weight or trial share.
-  admissions(): Map<string, RouteAdmission> {
-    return routeAdmissions(this.sources.map(source => source.id), this.options.registry(), id => this.observation.routeHealth(id));
+  // Live outcomes of automatic dispatches, by route and served model (live-admission.ts).
+  readonly modelEvidence = new ModelEvidence(() => this.now());
+  // Model gate lanes of every configured route and model.
+  lanes(): Map<string, RouteLanes> {
+    return routeLanes(this.sources.map(source => source.id), this.options.registry(), this.modelEvidence);
+  }
+  // Runs one automatic dispatch so the source can choose only models in its lane,
+  // and records the outcome against the model that served (or would have served) it.
+  private async dispatchInLane(id: string, lane: DispatchLane, lanes: Map<string, RouteLanes>, dispatch: () => Promise<Completion>) {
+    const context: LaneContext = { lane, laneOf: (route, model) => lanes.get(route)?.models.find(entry => entry.model === model)?.lane };
+    const candidates = lanes.get(id)?.models.filter(entry => entry.lane === lane).map(entry => entry.model) ?? [];
+    const attribute = (served?: string) => served && candidates.includes(served) ? served : candidates[0];
+    try {
+      const result = await dispatchLane.run(context, dispatch);
+      const model = attribute(result.servedModel);
+      if (model) this.modelEvidence.record(id, model, true);
+      return result;
+    } catch (error) {
+      const failure = error instanceof SourceError ? error : undefined;
+      const model = attribute();
+      if (model && failure && failure.code !== 'cancelled' && failure.code !== 'quota' && !localRequestRefusal(failure)) {
+        this.modelEvidence.record(id, model, false, failure.diagnostics?.failureReason === 'response_tools' || badToolReply(failure));
+      }
+      throw error;
+    }
   }
   offerRetired(id: string) { return isRegistryRetired(this.options.registry(), id, this.now()); }
   supportsInput(id: string, imageInput = false) {
@@ -548,6 +571,8 @@ export class StickyRouter {
     let failedAttemptMs = 0;
     const failedAttemptBudgetMs = this.options.failedAttemptBudgetMs ?? MAX_FAILED_ATTEMPT_BUDGET_MS;
     let yieldedMetadata = false, idleWaitEnds: number | undefined, coldProbeEnds: number | undefined, coldSettleEnds: number | undefined;
+    // One trial-share roll per automatic dispatch; a failed attempt rolls again.
+    let laneRoll: number | undefined;
     const observation = this.observation;
     const skip = (source: string, reason: NonNullable<DiagnosticEvent['reason']>) => {
       this.options.observe?.(source, reason, true);
@@ -592,8 +617,8 @@ export class StickyRouter {
         }
         // Trial routes rank below full-weight routes so a pending full-weight probe
         // is worth its short settle wait, and share a bounded slice of fresh draws.
-        const admissions = explicit ? undefined : this.admissions();
-        const trial = (id: string) => admissions?.get(id)?.grade === 'trial';
+        const lanes = explicit ? undefined : this.lanes();
+        const trialOnly = (id: string) => lanes !== undefined && !lanes.get(id)?.full;
         for (const source of this.sources) {
           signal.throwIfAborted();
           // Sources outside the registry are never drawn or reported as skipped;
@@ -661,7 +686,7 @@ export class StickyRouter {
           const candidate: Candidate = {
             source,
             adapter,
-            weight: adapter.weight * (this.options.fleetWeight?.(source.id, toolsRequired) ?? 1) * (trial(source.id) ? TRIAL_SHARE : 1),
+            weight: adapter.weight * (this.options.fleetWeight?.(source.id, toolsRequired) ?? 1) * (trialOnly(source.id) ? TRIAL_SHARE : 1),
             healthRank: this.healthRank(source.id, workload)
           };
           if (source.id === task.source || available === true) {
@@ -752,6 +777,37 @@ export class StickyRouter {
           await this.availability.changed(signal);
           continue;
         }
+        // Model gate lanes. A bound task keeps its lane while its route still has
+        // a model in it. Otherwise one roll per dispatch sends TRIAL_SHARE of
+        // dispatches to the trial lane when both lanes have an eligible route,
+        // before health ranking, so a demoted route still collects outcomes; the
+        // rest draw among routes with a full-lane model only.
+        let lane: DispatchLane | undefined;
+        let laneDraw: number | undefined;
+        if (lanes) {
+          const has = (id: string, wanted: DispatchLane) => lanes.get(id)?.[wanted] === true;
+          const bound = eligible.find(candidate => candidate.source.id === task.source);
+          if (bound && task.lane && has(bound.source.id, task.lane)) lane = task.lane;
+          else {
+            const full = eligible.filter(candidate => has(candidate.source.id, 'full'));
+            const trials = eligible.filter(candidate => has(candidate.source.id, 'trial'));
+            if (full.length && trials.length) {
+              laneRoll ??= (this.options.random ?? Math.random)();
+              const cut = 1 - TRIAL_SHARE;
+              if (laneRoll >= cut) {
+                lane = 'trial';
+                eligible = [trials[Math.min(trials.length - 1, Math.floor((laneRoll - cut) / TRIAL_SHARE * trials.length))]!];
+              } else {
+                lane = 'full';
+                eligible = full;
+                laneDraw = laneRoll / cut;
+              }
+            } else if (full.length || trials.length) {
+              lane = full.length ? 'full' : 'trial';
+              eligible = full.length ? full : trials;
+            }
+          }
+        }
         const boundCandidate = eligible.find(candidate => candidate.source.id === task.source);
         // A degraded pin yields to a healthy peer. A healthy pin stays bound.
         const bestRank = eligible.reduce((best, candidate) => Math.min(best, candidate.healthRank), Infinity);
@@ -818,15 +874,13 @@ export class StickyRouter {
         const bound = selected !== undefined && selected.source.id === task.source;
         if (!selected) {
           const random = this.options.random ?? Math.random;
-          const split = admissions ? splitTrialDraw(ready, route => trial(route.source.id), random()) : undefined;
-          const pool = split?.rest ?? ready;
           const totals = { stable: 0, experimental: 0 };
-          for (const route of pool) totals[route.adapter.tier] += route.weight;
-          selected = split?.route ?? drawPosterior(pool, route => {
+          for (const route of ready) totals[route.adapter.tier] += route.weight;
+          selected = drawPosterior(ready, route => {
             const tier = route.adapter.tier;
             return { weight: toolsRequired ? route.weight * TIER_TOTALS[tier] / (totals[tier] || 1) : route.weight,
               local: observation.localEvidence(route.source.id, workload), prior: this.options.fleetPrior?.(route.source.id) };
-          }, toolsRequired, split ? () => split.draw! : random);
+          }, toolsRequired, laneDraw !== undefined ? () => laneDraw! : random);
 
         }
         for (const candidate of ready) if (candidate !== selected) skip(candidate.source.id, bound ? 'sticky_binding' : 'weighted_draw');
@@ -868,6 +922,7 @@ export class StickyRouter {
           release = this.claimTrial(selected.source.id);
           releaseDegraded = this.claimDegradedTrial(selected.source.id, workload);
           task.source = selected.source.id;
+          task.lane = lane;
           task.switched = switched;
           attempted.add(selected.source.id);
           this.options.observe?.(selected.source.id, request.model === selected.source.id ? 'explicit' : task.switched ? 'fallback' : bound ? 'sticky' : 'weighted');
@@ -879,6 +934,8 @@ export class StickyRouter {
             && !dispatchBlockReason(source) && !this.awaitingProbe(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
             && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
             && !exceedsSizeLimit(source, requestFor(source.id))
+            // A hedge or backup is full-lane traffic: it never goes to a trial-only route.
+            && (!lanes || lanes.get(source.id)?.full === true)
             && backupRank(source) <= primaryRank;
           const backup = () => {
             const ready = (source: Source) => !attempted.has(source.id) && !sizeRefused.has(source.id) && !this.busy(source.id) && backupEligible(source);
@@ -905,8 +962,11 @@ export class StickyRouter {
               this.options.observe?.(source.id, 'fallback');
             }
             markAdmitted();
-            return this.options.attempt ? this.options.attempt(source, payload, child)
+            const dispatch = () => this.options.attempt ? this.options.attempt(source, payload, child)
               : observation.complete(source, payload, child);
+            const sourceLane = source === primary ? lane : lanes ? 'full' : undefined;
+            if (!sourceLane || !lanes) return dispatch();
+            return this.dispatchInLane(source.id, sourceLane, lanes, dispatch);
           };
           const fail = async (source: Source, failure: SourceError, admittedAt: number) => {
             if (failure.code === 'cancelled') return;
@@ -957,6 +1017,7 @@ export class StickyRouter {
           }
           task.switched = true;
           yieldedMetadata = false;
+          laneRoll = undefined;
           idleWaitEnds = undefined;
           coldProbeEnds = undefined;
           coldSettleEnds = undefined;

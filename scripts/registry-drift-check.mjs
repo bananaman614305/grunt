@@ -4,7 +4,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
 import { extractCatalogTokenLimits } from '../src/local/source-contract.ts';
-import { gradeModel } from '../src/model-gate.ts';
+import { benchmarkRejects, gradeModel } from '../src/model-gate.ts';
 import { bundledModels, candidateErrors, publishedV5Registry, validateRegistry } from '../src/registry.ts';
 
 const publicModels = {
@@ -816,9 +816,10 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
         zeroPriceCheck: zeroPriceCheckMode(registry, adapter)
       }
     );
-    const listed = adapter.models ?? (adapter.model ? [adapter.model] : []);
-    if (!report.retirement && hasCompleteCatalog(result) && !result.models.some(id => listed.includes(id) || gradeModel(id, families).grade === 'admitted')) {
-      report.retirement = 'complete catalog contains neither a listed nor an admitted model';
+    // The route can serve only its configured pool, so only a pool model the gate does not reject counts.
+    const pool = adapter.models ?? (adapter.model ? [adapter.model] : []);
+    if (!report.retirement && hasCompleteCatalog(result) && !pool.some(id => result.models.includes(id) && !benchmarkRejects(id, families))) {
+      report.retirement = 'complete catalog contains no model from the route\'s pool';
       report.evictionSpeed = 'immediate';
     }
     if (report.retirement) retirements.push({
