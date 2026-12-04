@@ -103,16 +103,19 @@ export async function assertProviderNotRefused(directory: string, provider: stri
 export class RefusalSource extends DelegatingSource {
   constructor(source: Source, private directory: string, private now: () => number = Date.now) { super(source); }
   override refusalRecorded() { return existsSync(markerPath(this.directory, this.id)); }
-  override accountRefused() {
+  // When a refused routed request stops keeping this route out of automatic routing.
+  override refusalDeadline() {
     const path = markerPath(this.directory, this.id);
-    if (!existsSync(path)) return false;
-    let refusedAt = NaN;
+    if (!existsSync(path)) return undefined;
     try {
       const refusal = JSON.parse(readFileSync(path, 'utf8')) as Partial<ProviderRefusal> | null;
-      if (refusal?.routed === true) refusedAt = Date.parse(String(refusal.refused_at));
-    } catch { /* A damaged record still blocks signup but not routing. */ }
-    const age = this.now() - refusedAt;
-    return Number.isFinite(age) && age < ROUTING_REFUSAL_MS;
+      const refusedAt = refusal?.routed === true ? Date.parse(String(refusal.refused_at)) : NaN;
+      return Number.isFinite(refusedAt) ? refusedAt + ROUTING_REFUSAL_MS : undefined;
+    } catch { return undefined; /* A damaged record still blocks signup but not routing. */ }
+  }
+  override accountRefused() {
+    const deadline = this.refusalDeadline();
+    return deadline !== undefined && this.now() < deadline;
   }
   private async run<T>(operation: () => Promise<T>, routed = false): Promise<T> {
     try { return await operation(); }

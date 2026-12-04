@@ -78,17 +78,31 @@ const backoffCodes = new Set<ErrorCode>(['quota', 'upstream', 'timeout', 'refuse
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const CONTENTION_RETRY_MS = 2000;
 const unsafe = () => new Error('Routing history requires bounded private local state');
+// Retries a read that a sibling process's write lock refuses, for up to CONTENTION_RETRY_MS.
+async function contended<T>(read: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + CONTENTION_RETRY_MS;
+  for (let attempt = 0; ; attempt++) {
+    try { return await read(); }
+    catch (error) {
+      if (Date.now() >= deadline || !['SQLITE_BUSY', 'SQLITE_LOCKED'].includes(String((error as { code?: unknown }).code))) throw error;
+      await new Promise(resolve => setTimeout(resolve, Math.min(25, 2 ** (attempt + 1))));
+    }
+  }
+}
 
 export function nextRoutingPerformance(
   previous: RoutingPerformance | undefined,
   success: boolean,
   durationMs: number,
   at: number,
-  failureKind?: RoutingFailureKind, speed?: Speed
+  failureKind?: RoutingFailureKind, speed?: Speed,
+  // When the successful request started. Recovery compares holds against this, so a reply to a request that
+  // started before a failure never clears the hold that failure set.
+  successAt = at
 ): RoutingPerformance {
   // Completions can queue behind a sibling captured a few milliseconds later.
   if (previous && previous.at - at > 5000) return success
-    ? { ...previous, lastSuccessAt: Math.max(at, previous.lastSuccessAt ?? 0) } : previous;
+    ? { ...previous, lastSuccessAt: Math.max(Math.min(successAt, previous.at), previous.lastSuccessAt ?? 0) } : previous;
   const old = previous && at - previous.at <= ROUTING_HISTORY_TTL_MS ? previous : undefined;
   const observedAt = Math.max(at, old?.at ?? at);
   const duration = Math.max(250, Math.min(30 * 60 * 1000, Number.isFinite(durationMs) ? durationMs : 10000));
@@ -106,7 +120,7 @@ export function nextRoutingPerformance(
     latencyMs: success ? old ? old.latencyMs * .7 + duration * .3 : duration : old?.latencyMs ?? 10000,
     failureCostMs: old ? old.failureCostMs * (1 - alpha) + (success ? 0 : duration * alpha) : success ? 0 : duration,
     at: observedAt,
-    ...(success ? { lastSuccessAt: Math.max(at, old?.lastSuccessAt ?? 0) } : old?.lastSuccessAt !== undefined ? { lastSuccessAt: old.lastSuccessAt } : {}),
+    ...(success ? { lastSuccessAt: Math.max(Math.min(successAt, observedAt), old?.lastSuccessAt ?? 0) } : old?.lastSuccessAt !== undefined ? { lastSuccessAt: old.lastSuccessAt } : {}),
     ...(nextDeadlineRate !== undefined && nextDeadlineRate > 1e-6 ? { deadlineRate: nextDeadlineRate } : {}),
     ...(nextToolFaultRate !== undefined && nextToolFaultRate > 1e-6 ? { toolFaultRate: nextToolFaultRate } : {}) };
 }
@@ -135,12 +149,14 @@ export function localRequestRefusal(error: SourceError) {
 // A provider's rate-limit reply (HTTP 429) may bench for as long as its retry hint says. Any other quota hint,
 // including one a source derived itself (an account allowance, a daily counter, a busy lock), benches for at most
 // MAX_BENCH_SECONDS.
-export const MAX_PROVIDER_HINT_SECONDS = 24 * 60 * 60;
+// A provider's 429 retry deadline is honored as sent. This bound only keeps stored holds within the
+// routing-history row limit (32 days).
+export const MAX_PROVIDER_HINT_SECONDS = 30 * 24 * 60 * 60;
 export function providerQuotaHint(error: SourceError) {
   return error.code === 'quota' && (error.diagnostics?.httpStatus === 429 || error.rateLimited === true);
 }
 // The one deadline a quota failure's retry hint sets, for routing and status alike: a provider rate-limit
-// (HTTP 429) hint up to a day, any other hint up to MAX_BENCH_SECONDS. Undefined without a usable hint.
+// (HTTP 429) hint as sent, any other hint up to MAX_BENCH_SECONDS. Undefined without a usable hint.
 export function quotaHintSeconds(error: SourceError) {
   const hint = error.retryAfter;
   if (hint === undefined || !Number.isFinite(hint) || hint < 0) return undefined;
@@ -377,13 +393,14 @@ export class RoutingHistory {
         "DELETE FROM routing_backoff WHERE source='kilo' AND json_valid(value) AND json_extract(value,'$.code')='quota' AND (SELECT user_version FROM pragma_user_version)<2",
         'PRAGMA user_version=2'
       ], 'write');
-      await client.execute('CREATE TABLE IF NOT EXISTS routing_tool_gate (source TEXT PRIMARY KEY, strikes INTEGER NOT NULL)');
-      await client.execute("CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '')");
+      // A sibling process can hold the write lock briefly; these schema statements retry like the reads above.
+      await contended(() => client.execute('CREATE TABLE IF NOT EXISTS routing_tool_gate (source TEXT PRIMARY KEY, strikes INTEGER NOT NULL)'));
+      await contended(() => client.execute("CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '')"));
     } catch (error) { client.close(); throw error; }
     const history = new RoutingHistory(client, path);
     try {
       const columns = 'PRAGMA table_info(routing_input_limit)';
-      if (!(await client.execute(columns)).rows.some(row => row.name === 'revision')) {
+      if (!(await contended(() => client.execute(columns))).rows.some(row => row.name === 'revision')) {
         await history.run(() => history.transaction(async tx => {
           // Another connection may have migrated the table while we waited for the write lock.
           if (!(await tx.execute(columns)).rows.some(row => row.name === 'revision')) {
@@ -392,16 +409,18 @@ export class RoutingHistory {
         }));
       }
       const gateColumns = 'PRAGMA table_info(routing_tool_gate)';
-      if (!(await client.execute(gateColumns)).rows.some(row => row.name === 'at')) {
+      // A sibling process can hold the database briefly: retry the schema read, and migrate only when the
+      // column is missing (rechecked inside the write transaction). Older rows get time 0, so strikes recorded
+      // before fault windows existed have already expired.
+      if (!(await contended(() => client.execute(gateColumns))).rows.some(row => row.name === 'at')) {
         await history.run(() => history.transaction(async tx => {
-          // Older rows get time 0, so strikes recorded before fault windows existed have already expired.
           if (!(await tx.execute(gateColumns)).rows.some(row => row.name === 'at')) {
             await tx.execute('ALTER TABLE routing_tool_gate ADD COLUMN at REAL NOT NULL DEFAULT 0');
           }
         }));
       }
-      await client.execute('CREATE TABLE IF NOT EXISTS routing_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-      if (!(await client.execute({ sql: 'SELECT 1 FROM routing_meta WHERE key=?', args: [INPUT_LIMIT_RESET] })).rows.length) {
+      await contended(() => client.execute('CREATE TABLE IF NOT EXISTS routing_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'));
+      if (!(await contended(() => client.execute({ sql: 'SELECT 1 FROM routing_meta WHERE key=?', args: [INPUT_LIMIT_RESET] }))).rows.length) {
         await history.run(() => history.transaction(async tx => {
           // Earlier versions also learned limits from replies cut at the output
           // limit. Those rows cannot be told apart, so drop them all once; an
@@ -507,19 +526,19 @@ export class RoutingHistory {
       return result;
     });
   }
-  record(source: string, profile: RoutingWorkload, success: boolean, durationMs: number, now: number, failureKind?: RoutingFailureKind, speed?: Speed, limitChange?: InputLimitChange): Promise<RoutingHistorySnapshot['performance']> {
+  record(source: string, profile: RoutingWorkload, success: boolean, durationMs: number, now: number, failureKind?: RoutingFailureKind, speed?: Speed, limitChange?: InputLimitChange, successAt = now): Promise<RoutingHistorySnapshot['performance']> {
     if (!identifier.test(source) || !(routingWorkloads as readonly string[]).includes(profile) || !validTime(now)) return Promise.reject(unsafe());
     return this.run(() => this.transaction(async tx => {
       const result: RoutingHistorySnapshot['performance'] = [];
       for (const key of ['all', profile] as const) {
         const row = (await tx.execute({ sql: 'SELECT value FROM routing_performance WHERE source=? AND profile=?', args: [source, key] })).rows[0];
         let old; try { old = performanceValue(JSON.parse(String(row?.value))); } catch { /* Corrupt observations are not routing authority. */ }
-        const value = nextRoutingPerformance(old, success, durationMs, now, failureKind, speed);
+        const value = nextRoutingPerformance(old, success, durationMs, now, failureKind, speed, successAt);
         await tx.execute({ sql: 'INSERT INTO routing_performance(source,profile,value,at) VALUES (?,?,?,?) ON CONFLICT(source,profile) DO UPDATE SET value=excluded.value,at=excluded.at', args: [source, key, JSON.stringify(value), value.at] });
         result.push({ source, profile: key, value });
       }
       if (limitChange) await writeInputLimit(tx, source, limitChange);
-      if (success) await this.recover(tx, source, now, profile.endsWith('-tools'));
+      if (success) await this.recover(tx, source, Math.min(successAt, now), profile.endsWith('-tools'));
       await tx.execute({ sql: 'DELETE FROM routing_performance WHERE rowid NOT IN (SELECT rowid FROM routing_performance ORDER BY at DESC LIMIT 500)', args: [] });
       return result;
     }));

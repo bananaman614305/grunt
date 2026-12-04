@@ -202,7 +202,7 @@ it('clears a quota bench when a named request succeeds in the same clock tick', 
 });
 
 it.each([
-  ['a provider 429', { httpStatus: 429 }, 24 * 3600],
+  ['a provider 429', { httpStatus: 429 }, 48 * 3600],
   ['a hint without HTTP 429', { httpStatus: 503 }, MAX_BENCH_SECONDS]
 ] as const)('keeps one deadline for a 48-hour retry hint from %s in routing and status', async (_label, diagnostics, seconds) => {
   const routes = pool(() => new SourceError('quota', 'Slow down', 48 * 3600, undefined, diagnostics));

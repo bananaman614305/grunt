@@ -51,3 +51,37 @@ it('keeps a refusal seen only by an availability read advisory: automatic routin
     expect(inner.complete).toHaveBeenCalledOnce();
   } finally { await sources.close(); }
 });
+
+it('lets one automatic request test a route when a routed refusal expires, through the refusal wrapper', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  let offset = 0;
+  const now = () => Date.now() + offset;
+  let finish!: () => void;
+  const held = new Promise<void>(resolve => { finish = resolve; });
+  const inner: Source = {
+    id: 'kilo',
+    available: vi.fn(async () => true),
+    complete: vi.fn()
+      .mockRejectedValueOnce(new SourceError('refused', 'forbidden', undefined, undefined, { httpStatus: 403 }))
+      .mockImplementation(async () => { await held; return { text: 'served' }; })
+  };
+  const other: Source = { id: 'opencode', available: vi.fn(async () => false), complete: vi.fn(async () => ({ text: 'other' })) };
+  const route = new RefusalSource(inner, directory, now);
+  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'opencode'].includes(adapter.id)) };
+  const sources = new Sources([route, other], { registry: () => registry, now, random: () => 0 });
+  const ask = (content: string) => sources.complete({ ...request, model: 'grunt', messages: [{ role: 'user', content }] }, AbortSignal.timeout(2000));
+  try {
+    await ask('refused').catch(() => {});
+    expect(route.accountRefused()).toBe(true);
+    offset += ROUTING_REFUSAL_MS + 1000;
+    expect(route.accountRefused()).toBe(false);
+    const first = ask('recovery');
+    await vi.waitFor(() => expect(inner.complete).toHaveBeenCalledTimes(2));
+    const others = await Promise.allSettled([1, 2, 3, 4].map(n => ask(`concurrent ${n}`)));
+    expect(inner.complete).toHaveBeenCalledTimes(2);
+    expect(others.every(result => result.status === 'rejected')).toBe(true);
+    finish();
+    await expect(first).resolves.toEqual({ text: 'served' });
+    await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
+  } finally { finish(); await sources.close(); }
+});

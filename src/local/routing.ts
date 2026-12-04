@@ -71,9 +71,9 @@ interface Candidate { source: Source; adapter: Adapter; weight: number; healthRa
 export class StickyRouter {
   private tasks = new Map<string, Task>();
   private barFailures = new Map<string, ErrorCode>();
-  // Consecutive sign-in failures (logged_out, not_installed) per route. The RETIRE_AFTER_FAILURES-th bars the
-  // route until a health check or a successful routed request.
-  private authFailures = new Map<string, number>();
+  // The current streak of identical sign-in failures (logged_out or not_installed) per route. Any other outcome
+  // resets it. The RETIRE_AFTER_FAILURES-th bars the route until a health check or a successful routed request.
+  private authFailures = new Map<string, { code: ErrorCode; count: number }>();
   private observation: SourceStatus;
   private availability: SourceAvailability;
   private shutdown = new AbortController();
@@ -139,8 +139,12 @@ export class StickyRouter {
   // and the rest wait until it settles. Named requests and other benches (overload, timeouts) are not gated.
   private trials = new Set<string>();
   private dueTrial(id: string) {
+    const now = this.now();
     const general = generalHold(this.observation.routingBackoff(id));
-    return general !== undefined && (general.code === 'quota' || general.code === 'refused') && general.until <= this.now();
+    if (general !== undefined && (general.code === 'quota' || general.code === 'refused') && general.until <= now) return true;
+    // A refused routed request leaves a refusal record rather than a hold; its deadline gates recovery the same way.
+    const refusal = this.sources.find(source => source.id === id)?.refusalDeadline?.();
+    return refusal !== undefined && refusal <= now;
   }
   trialBusy(id: string) { return this.trials.has(id) && this.dueTrial(id); }
   // Claim the single recovery request synchronously, right before dispatch. Returns its release.
@@ -209,6 +213,7 @@ export class StickyRouter {
     // Our own bug or the request's shape, never provider health: no retirement count, no cooldown.
     if (localRequestRefusal(failure)) return;
     const wasBenched = this.benched(id);
+    if (failure.code !== 'logged_out' && failure.code !== 'not_installed') this.authFailures.delete(id);
     if (failure.code === 'quota') {
       // A bare rate limit (no retry time) starts at one minute and doubles per repeat. A provider's own quota
       // reply honors its reset hint. Anything else, including a reset the source derived itself, benches for at
@@ -220,9 +225,10 @@ export class StickyRouter {
       await this.observation.failureBackoff(id, failure, seconds, false, toolProbe, admittedAt);
     }
     else if (failure.code === 'logged_out' || failure.code === 'not_installed') {
-      const strikes = (this.authFailures.get(id) ?? 0) + 1;
-      this.authFailures.set(id, strikes);
-      if (strikes >= RETIRE_AFTER_FAILURES) this.barFailures.set(id, failure.code);
+      const previous = this.authFailures.get(id);
+      const count = previous?.code === failure.code ? previous.count + 1 : 1;
+      this.authFailures.set(id, { code: failure.code, count });
+      if (count >= RETIRE_AFTER_FAILURES) this.barFailures.set(id, failure.code);
     }
     else {
       const status = failure.diagnostics?.httpStatus, retry = failure.retryAfter;

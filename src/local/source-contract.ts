@@ -556,6 +556,8 @@ export interface Source {
   available(signal?: AbortSignal): Promise<boolean>;
   // A routed request was refused for this account within the last few minutes: automatic routing skips it.
   accountRefused?(): boolean;
+  // When that refusal stops keeping the route out (undefined when no routed refusal is on record).
+  refusalDeadline?(): number | undefined;
   // Any refusal is on record (from setup, an availability read or a request): no new signup starts.
   refusalRecorded?(): boolean;
   acceptsRequest?(request: ModelRequest): boolean;
