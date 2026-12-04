@@ -247,8 +247,16 @@ export function nextCaptchaBackoffMs(attempts) {
   return CAPTCHA_BACKOFF_SCHEDULE_MS[Math.min(count - 1, CAPTCHA_BACKOFF_SCHEDULE_MS.length - 1)];
 }
 
+function latestCandidateGate(candidate, previous) {
+  const listed = candidate?.blockedGate;
+  const observed = previous?.blockedGate;
+  const gate = observed && (!listed || parseTimestampMs(observed.checkedAt) >= parseTimestampMs(listed.checkedAt))
+    ? observed : listed;
+  return gate && parseTimestampMs(gate.checkedAt) <= parseTimestampMs(previous?.gateClearedAt) ? undefined : gate;
+}
+
 export function screenCandidate(candidate, previous = undefined, liveProbe = undefined, now = Date.now()) {
-  const savedGate = candidate?.blockedGate ?? previous?.blockedGate;
+  const savedGate = latestCandidateGate(candidate, previous);
   if (savedGate !== undefined) {
     assertValidBlockedGate(savedGate);
   }
@@ -264,14 +272,15 @@ export function screenCandidate(candidate, previous = undefined, liveProbe = und
 
   // A successful signup or explicit gate-clear report clears the recorded gate.
   if (isGateClearedProbe(liveProbe)) {
-    return { id: candidate.id, eligible: true, status: 'eligible' };
+    return { id: candidate.id, eligible: true, status: 'eligible', ...(savedGate ? { gateClearedAt: nowIso } : {}) };
   }
 
   const captchaObserved = isCaptchaProbe(liveProbe);
   const structuralWall = captchaObserved ? undefined : structuralGateReason(liveProbe);
 
   if (savedGate) {
-    if (structuralWall && structuralWall !== savedGate.reason) {
+    const notes = liveProbe?.blockedGate?.notes ?? liveProbe?.notes;
+    if (structuralWall && (structuralWall !== savedGate.reason || notes !== undefined && notes !== savedGate.notes)) {
       const updatedGate = liveProbe?.blockedGate && typeof liveProbe.blockedGate === 'object'
         ? { ...liveProbe.blockedGate, reason: structuralWall }
         : {
@@ -830,11 +839,14 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
       continue;
     }
     if (screened.status === 'blocked_gate') {
-      const nextState = { ...(history[candidate.id] ?? {}), date, status: 'blocked_gate', blockedGate: screened.blockedGate };
+      const priorGate = prev ? prev.blockedGate : candidate.blockedGate;
+      const gateChanged = screened.blockedGate.reason !== priorGate?.reason || screened.blockedGate.notes !== priorGate?.notes;
+      const nextState = { ...prev, date, status: 'blocked_gate', blockedGate: screened.blockedGate };
       delete nextState.captchaBackoff;
       state[candidate.id] = nextState;
       blockedGateCandidates.push({ id: candidate.id, signup: candidate.signup, blockedGate: screened.blockedGate });
-      reports.push({ route: candidate.id, candidate: true, status: 'blocked_gate', blockedGate: screened.blockedGate, promotions: [], missing: [] });
+      reports.push({ route: candidate.id, candidate: true, status: 'blocked_gate', blockedGate: screened.blockedGate,
+        ...(gateChanged ? { gateChanged } : {}), promotions: [], missing: [] });
       continue;
     }
     if (screened.status === 'deferred_captcha') {
@@ -849,6 +861,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     const completeCatalog = hasCompleteCatalog(result);
     const expected = candidate.models ?? [];
     const promotions = (result.free ?? []).filter(id => !expected.includes(id) && !prev?.free?.includes(id));
+    const gateClearedAt = screened.gateClearedAt ?? prev?.gateClearedAt;
     state[candidate.id] = {
       date,
       ...(url ? { endpoint: url } : {}),
@@ -856,6 +869,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
       status: result.status,
       models: completeCatalog ? result.models : prev?.models,
       free: Array.isArray(result.free) ? result.free : prev?.free,
+      ...(gateClearedAt ? { gateClearedAt } : {}),
       ...(screened.captchaBackoff ? { captchaBackoff: screened.captchaBackoff } : {})
     };
     eligibleCandidates.push({
@@ -866,7 +880,8 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
       promotions,
       ...(screened.captchaBackoff ? { captchaBackoff: screened.captchaBackoff } : {})
     });
-    reports.push({ route: candidate.id, candidate: true, status: result.status, http: result.http, endpoint: url, promotions, missing: [] });
+    reports.push({ route: candidate.id, candidate: true, status: result.status, http: result.http, endpoint: url, promotions, missing: [],
+      ...(screened.gateClearedAt ? { gateChanged: true, gateClearedAt: screened.gateClearedAt } : {}) });
   }
 
   const reentries = [];
@@ -1005,8 +1020,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 
   if (cli.historyPath && !cli.dryRun) await writeFile(cli.historyPath, JSON.stringify(result.state));
 
-  const leads = result.reports.filter(r => r.retirement || r.probation || r.reentry || r.promotions.length || r.missing.length);
-  if (cli.reportPath && !cli.dryRun && (leads.length || result.blockedGateCandidates.length)) {
+  const leads = result.reports.filter(r => r.retirement || r.probation || r.reentry || r.promotions.length || r.missing.length || r.gateChanged);
+  if (cli.reportPath && !cli.dryRun && leads.length) {
     await writeFile(cli.reportPath, JSON.stringify({
       date: result.date,
       findings: leads,
