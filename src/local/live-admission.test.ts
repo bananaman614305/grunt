@@ -180,6 +180,45 @@ describe('routing with the model gate', () => {
     expect(vi.mocked(mixed.complete)).toHaveBeenCalledTimes(5);
   });
 
+  it('keeps a full-lane draw on full-weight routes after a catalog miss, and never dispatches ungated', async () => {
+    const opencode = bundledRegistry.adapters.find(entry => entry.id === 'opencode')!;
+    let catalog = ['big-pickle'];
+    const mixed: Source = { id: 'opencode', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => {
+      const model = admittedModels('opencode', pool).find(id => catalog.includes(id));
+      if (!model) throw new SourceError('refused', 'no model in lane', undefined, undefined, { failureReason: 'request_model' });
+      return { text: model, servedModel: model };
+    }) };
+    const pool: Registry = { ...bundledRegistry, adapters: [{ ...opencode, weight: 0.4, models: ['big-pickle', 'deepseek-v4.1-flash-free'] }, live.adapters[0]!] };
+    // Every full-lane draw ends on the healthy full-weight peer, never on the trial model.
+    for (let i = 0; i < 95; i += 5) {
+      const router = new StickyRouter([mixed, source('zro')], { registry: () => pool, random: () => i / 100 });
+      await expect(router.complete(request, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'zro' });
+    }
+    // When neither lane has a live model, the pool is exhausted instead of dispatching without a gate.
+    catalog = [];
+    vi.mocked(mixed.complete).mockClear();
+    const alone: Registry = { ...pool, adapters: [pool.adapters[0]!] };
+    const router = new StickyRouter([mixed], { registry: () => alone, random: () => 0.97 });
+    await expect(router.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
+    expect(vi.mocked(mixed.complete)).toHaveBeenCalledTimes(2);
+  });
+
+  it('charges nothing for a failure before the provider was asked', async () => {
+    let dispatched = false;
+    const single: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => {
+      if (dispatched) observeAttemptDispatch({ model: 'deepseek/deepseek-v4.1-flash-free' });
+      throw new SourceError('upstream', 'catalog read failed', undefined, undefined, { httpStatus: 502 });
+    }) };
+    const router = new StickyRouter([single], { registry: () => only('zro'), random: () => 0.5 });
+    await expect(router.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
+    expect(router.modelEvidence.stats('zro', 'deepseek/deepseek-v4.1-flash-free').samples).toBe(0);
+    // The same failure after the provider was asked counts against the model.
+    dispatched = true;
+    const fresh = new StickyRouter([single], { registry: () => only('zro'), random: () => 0.5 });
+    await expect(fresh.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
+    expect(fresh.modelEvidence.stats('zro', 'deepseek/deepseek-v4.1-flash-free')).toMatchObject({ samples: 1, success: 0 });
+  });
+
   it('charges a failure only to the model the provider was asked for', async () => {
     const zro = bundledRegistry.adapters.find(entry => entry.id === 'zro')!;
     const pool: Registry = { ...bundledRegistry, adapters: [{ ...zro, model: 'z-ai/glm-5.4', models: ['z-ai/glm-5.4', 'deepseek-v4.1-flash-free', 'moonshotai/kimi-k3.1-pro'] }] };

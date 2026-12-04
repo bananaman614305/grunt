@@ -28,7 +28,9 @@ console.log(JSON.stringify({ orca: { admittedModels: admittedModels(orca, regist
 
 // Runcrate's model list would publish the house model's context; promotion needs it.
 noteServedContext('runcrate', house.model, 262144);
-const stub = id => ({ id, available: async () => true, complete: async () => ({ text: `${id} ok` }) });
+// Like real adapters, the stubs report the model each reply came from.
+const servedBy = { zro: orca.model, runcrate: house.model };
+const stub = id => ({ id, available: async () => true, complete: async () => ({ text: `${id} ok`, servedModel: servedBy[id] }) });
 const sources = new Sources([stub('zro'), stub('runcrate')], { registry: () => registry });
 let app;
 const server = serve({ fetch: (request, env) => app.fetch(request, env), port: 0, hostname: '127.0.0.1' });

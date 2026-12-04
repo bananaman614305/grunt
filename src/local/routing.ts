@@ -283,7 +283,6 @@ export class StickyRouter {
   private async dispatchInLane(id: string, lane: DispatchLane, lanes: Map<string, RouteLanes>, dispatch: () => Promise<Completion>) {
     const models = lanes.get(id)?.models ?? [];
     const known = (model: string | undefined) => model !== undefined && models.some(entry => entry.model === model) ? model : undefined;
-    const inLane = models.filter(entry => entry.lane === lane).map(entry => entry.model);
     let requested: string | undefined;
     const context: LaneContext = {
       lane, laneOf: (route, model) => lanes.get(route)?.models.find(entry => entry.model === model)?.lane,
@@ -293,18 +292,18 @@ export class StickyRouter {
     const key = `${id}\n${lane}`;
     try {
       const result = await dispatchLane.run(context, dispatch);
-      const model = known(requested) ?? known(result.servedModel) ?? (inLane.length === 1 ? inLane[0] : undefined);
+      const model = known(requested) ?? known(result.servedModel);
       if (model) this.modelEvidence.record(id, model, true);
       this.laneMisses.delete(key);
       return result;
     } catch (error) {
       const failure = error instanceof SourceError ? error : undefined;
       if (failure?.diagnostics?.failureReason === 'request_model') this.laneMisses.set(key, this.now() + LANE_MISS_MS);
-      // Only a model that received the request can fail it. A single-model route
-      // whose source does not report dispatches is charged for provider failures.
+      // Only a model the provider was asked for can fail the request, and only with
+      // a provider outcome; preflight, account and catalog failures are charged to none.
       const providerFailure = failure && (failure.code === 'upstream' || failure.code === 'timeout') && !localRequestRefusal(failure);
-      const model = known(requested) ?? (providerFailure && inLane.length === 1 ? inLane[0] : undefined);
-      if (model && failure && failure.code !== 'cancelled' && failure.code !== 'quota' && !localRequestRefusal(failure)) {
+      const model = known(requested);
+      if (model && failure && providerFailure) {
         this.modelEvidence.record(id, model, false, failure.diagnostics?.failureReason === 'response_tools' || badToolReply(failure));
       }
       throw error;
@@ -721,6 +720,17 @@ export class StickyRouter {
             skip(source.id, refused.has(source.id) ? (sizeRefused.has(source.id) ? 'request_too_large' : 'request_refused') : 'already_attempted');
             continue;
           }
+          // An automatic dispatch always runs in a model gate lane. A route whose
+          // live catalog just had no model in either lane cannot take one until a
+          // miss expires; it never gets an ungated dispatch.
+          const routeLanes = lanes?.get(source.id);
+          if (routeLanes?.models.length && !routeLanes.full && !routeLanes.trial) {
+            retryTimes.push(this.now() + LANE_MISS_MS);
+            transient = true;
+            counts.errored++;
+            skip(source.id, 'request_refused');
+            continue;
+          }
           const available = this.availability.peek(source.id);
           const candidate: Candidate = {
             source,
@@ -1064,7 +1074,9 @@ export class StickyRouter {
           }
           task.switched = true;
           yieldedMetadata = false;
-          laneRoll = undefined;
+          // A lane miss keeps this dispatch's allocation: a full-lane draw moves to
+          // another full-lane route and reaches the trial lane only when none is left.
+          if (failure.diagnostics?.failureReason !== 'request_model') laneRoll = undefined;
           idleWaitEnds = undefined;
           coldProbeEnds = undefined;
           coldSettleEnds = undefined;
