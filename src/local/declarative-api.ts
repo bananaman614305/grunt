@@ -50,7 +50,7 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
+import { CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
@@ -725,7 +725,7 @@ export class DeclarativeApi implements Source {
     this.assertActiveEntry(adapter);
     const ceiling = inputCeiling(limits?.contextWindow);
     if (request.model === 'grunt' && ceiling !== undefined && estimatedInputTokens(request) > ceiling) {
-      throw requestRefusal(`${this.id} request exceeds its model context limit`, 'request_size');
+      throw new CatalogSizeRefusal(`${this.id} request exceeds its model context limit`);
     }
     const attested = config.modelAttestation === 'deepseek-v4.1';
     const clientKey = JSON.stringify([declarativeFingerprint(adapter), model]);
@@ -1046,7 +1046,7 @@ export class DeclarativeApi implements Source {
     const model = migratedAdapters.has(this.id) ? undefined : selected;
     const messages = coalesceParallelToolCalls(config.reasoning?.history ? request.messages : stripReasoningHistory(request.messages));
     if (request.model === 'grunt' && catalogInputCeiling !== undefined && estimatedInputTokens({ messages, tools: request.tools }) > catalogInputCeiling) {
-      throw requestRefusal(`${this.id} request exceeds its model context limit`, 'request_size');
+      throw new CatalogSizeRefusal(`${this.id} request exceeds its model context limit`);
     }
     const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, limits);
     const checkedCalls = (calls: ToolCall[]) => {

@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
+import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -17,7 +17,7 @@ import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { badToolReply, RETIRE_AFTER_FAILURES, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
+import { badToolReply, RETIRE_AFTER_FAILURES, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 import type { RoutingWorkload } from './routing-history.js';
 
 const exec = promisify(execFile);
@@ -526,8 +526,8 @@ export class StickyRouter {
     // whose token-efficient prompt or higher-tier account may fit upstream.
     const exceedsSizeLimit = (source: Source, input: ModelRequest) => {
       if (source.maxRequestBytes !== undefined && requestBytes(input) > source.maxRequestBytes) return true;
-      const maxInputTokens = explicit ? undefined : source.maxInputTokens;
-      return maxInputTokens !== undefined && requestTokens(input) > maxInputTokens;
+      const maxInputTokens = explicit ? Infinity : this.observation.inputLimit(source);
+      return Number.isFinite(maxInputTokens) && requestTokens(input) > maxInputTokens;
     };
     const attempted = new Set<string>(), refused = new Set<string>(), sizeRefused = new Set<string>();
     let imageRefusal: SourceError | undefined;
@@ -604,7 +604,7 @@ export class StickyRouter {
             if (source.id === request.model) throw new SourceError('refused', `${source.id} requires approved request context`);
             continue;
           }
-          if (exceedsSizeLimit(source, requestFor(source.id))) {
+          if (sizeRefused.has(source.id) || exceedsSizeLimit(source, requestFor(source.id))) {
             sizeRefused.add(source.id);
             skip(source.id, 'request_too_large');
             if (source.id === request.model) throw new RequestError(`${source.id} request exceeds its context or size limit`);
@@ -848,6 +848,16 @@ export class StickyRouter {
           // Keep this check and attempt dispatch synchronous.
           const blocked = dispatchBlockReason(selected.source);
           if (blocked) { skip(selected.source.id, blocked); continue; }
+          const payloadFor = (source: Source, continuation?: string) => {
+            const input = requestFor(source.id);
+            const payload: ModelRequest = continuation === undefined ? { ...input, cwd }
+              : { ...input, cwd, messages: [...input.messages, { role: 'user', content: continuation }], handoffPrompt: continuation };
+            if (!exceedsSizeLimit(source, continuation === undefined ? input : payload)) return payload;
+            sizeRefused.add(source.id);
+            skip(source.id, 'request_too_large');
+          };
+          const primaryPayload = payloadFor(selected.source, handoffPrompt);
+          if (!primaryPayload) continue;
           release = this.claimTrial(selected.source.id);
           releaseDegraded = this.claimDegradedTrial(selected.source.id, workload);
           task.source = selected.source.id;
@@ -864,7 +874,7 @@ export class StickyRouter {
             && !exceedsSizeLimit(source, requestFor(source.id))
             && backupFitRank(source) <= primaryFitRank;
           const backup = () => {
-            const ready = (source: Source) => !attempted.has(source.id) && !this.busy(source.id) && backupEligible(source);
+            const ready = (source: Source) => !attempted.has(source.id) && !sizeRefused.has(source.id) && !this.busy(source.id) && backupEligible(source);
             let source = this.sources.find(ready);
             if (toolsRequired && source && bridgedTools(source)) {
               const fit = backupFitRank(source);
@@ -875,18 +885,19 @@ export class StickyRouter {
             return source;
           };
           const run = async (source: Source, child: AbortSignal, markAdmitted: () => void) => {
-            let continuation = handoffPrompt;
+            let payload = primaryPayload;
             if (source !== primary) {
+              let continuation = handoffPrompt;
               if (source.acceptsRequest) continuation = undefined;
               else if (!handoff && (switched || bound)) continuation = await this.handoff(cwd, task, child);
               child.throwIfAborted();
               if (!backupEligible(source) || this.busy(source.id, 1)) throw backupUnavailable;
+              const backupPayload = payloadFor(source, continuation);
+              if (!backupPayload) throw requestRefusal('Request exceeds the route context or size limit', 'request_size');
+              payload = backupPayload;
               this.options.observe?.(source.id, 'fallback');
             }
             markAdmitted();
-            const input = requestFor(source.id);
-            const payload: ModelRequest = continuation === undefined ? { ...input, cwd }
-              : { ...input, cwd, messages: [...input.messages, { role: 'user', content: continuation }], handoffPrompt: continuation };
             return this.options.attempt ? this.options.attempt(source, payload, child)
               : observation.complete(source, payload, child);
           };
@@ -894,7 +905,7 @@ export class StickyRouter {
             if (failure.code === 'cancelled') return;
             if (localRequestRefusal(failure)) {
               refused.add(source.id);
-              if (failure.diagnostics?.failureReason === 'request_size') {
+              if (sizeRefusal(failure)) {
                 sizeRefused.add(source.id);
                 skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });
               } else if (textRequest !== request && failure.diagnostics?.failureReason === 'request_body' && this.supportsInput(source.id, true)) {

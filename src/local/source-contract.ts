@@ -83,6 +83,11 @@ export function preventReplay(error: unknown, message: string): SourceError {
 export const requestRefusal = (message: string, failureReason: 'request_tools' | 'request_tool_schema' | 'request_size' = 'request_tools') =>
   new SourceError('refused', message, undefined, undefined, { failureReason });
 
+// Catalog gates are refreshed per model and grant. Only an observed refusal should become a learned route limit.
+export class CatalogSizeRefusal extends SourceError {
+  constructor(message: string) { super('refused', message, undefined, undefined, { failureReason: 'request_size' }); }
+}
+
 // The client sent something grunt cannot translate. This is a request problem,
 // not a source failure: it is raised before routing, so no source is tried and
 // none gets a cooldown. The API answers it with HTTP 400.

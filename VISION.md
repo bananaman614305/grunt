@@ -58,6 +58,8 @@ A harness that runs subagents sends each as its own task, so parallel subagents 
 The orchestrator keeps its own source when a subagent finishes.
 Parallel work spends free quota faster; the answer is more sources, which the scout adds, and not throttling.
 
+The runtime owns individual route health through cooldown, demotion, learned input limits and eviction. Engineering work addresses failure classes that escape those policies.
+
 ## Work stays on the person's machine
 
 The daemon serves the model endpoint on localhost and binds loopback only.

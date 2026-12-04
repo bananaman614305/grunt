@@ -31,6 +31,15 @@ it('revalidates by ETag and drops missing, expired, malformed or unreachable sig
   status = 304;
   await signals.refresh();
   expect(tags).toEqual([null, '"one"']);
+  status = 200;
+  const populated = body;
+  body = JSON.stringify({ generatedAt: now.toISOString(), routes: {} });
+  await signals.refresh();
+  expect(signals.prior('kilo')).toBeUndefined();
+  expect(signals.weight('kilo', true)).toBe(1);
+  expect(signals.signup('kilo')).toBe(1);
+  body = populated;
+  await signals.refresh();
   clock += 2 * 60 * 60000 + 1;
   expect(signals.weight('kilo', false)).toBe(1);
   clock = +now;

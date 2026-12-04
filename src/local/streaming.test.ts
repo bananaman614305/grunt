@@ -203,8 +203,9 @@ it.each([
   if (finish === 'length') {
     const saved = await history.snapshot();
     expect(saved.gates?.find(gate => gate.source === 'zro')?.strikes ?? 0).toBe(0);
-    expect(saved.performance.find(row => row.source === 'zro' && row.profile === 'interactive-tools')?.value)
-      .toMatchObject({ samples: 1, reliability: 0, bandit: { wins: 0, losses: 1 } });
+    expect(saved.inputLimits).toContainEqual({ source: 'zro', ceiling: expect.any(Number), revision: expect.any(String) });
+    expect(saved.performance.some(row => row.source === 'zro')).toBe(false);
+    expect(saved.backoff.some(row => row.source === 'zro')).toBe(false);
   }
   expect(complete).toHaveBeenCalledOnce();
 });

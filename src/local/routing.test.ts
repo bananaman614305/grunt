@@ -1,3 +1,4 @@
+import { estimatedInputTokens } from './source-contract.js';
 import { FleetSignals } from './signals.js';
 import { idleEvents } from './fixtures/opencode-events.js';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -343,6 +344,29 @@ it('substitutes fresh user images on text-only routes while keeping pixels for v
     expect(textOnly2.complete).not.toHaveBeenCalled();
   } finally { await textSources.close(); }
 });
+it.each([false, true])('skips an oversized handoff before dispatch (hedged=%s)', async hedged => {
+  const primary = source('opencode'), backup = source('kilo'), slow = source('runcrate');
+  const providers = (hedged ? [primary, slow, backup] : [primary, backup]).map(s => ({ ...s, inferenceOnly: true }));
+  const adapters = providers.map(s => ({ ...bundledRegistry.adapters.find(a => a.id === s.id)!, fit: 'possible' as const, weight: 1 }));
+  let finishSlow: (() => void) | undefined;
+  vi.mocked(slow.complete).mockImplementation(() => new Promise(resolve => { finishSlow = () => resolve({ text: 'slow answered' }); }));
+  const observe = vi.fn((id, reason, skipped) => {
+    if (id === backup.id && skipped && reason === 'request_too_large') finishSlow?.();
+  });
+  const router = new StickyRouter(providers, { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, observe, hedgeAfterMs: 10 });
+  try {
+    vi.mocked(backup.complete).mockRejectedValueOnce(requestRefusal('too large', 'request_size'));
+    await expect(router.complete({ ...request, model: backup.id, messages: [{ role: 'user', content: 'abc'.repeat(30) }] },
+      AbortSignal.timeout(2000))).rejects.toThrow();
+    vi.mocked(primary.complete).mockRejectedValue(new SourceError('upstream', 'primary failed', undefined, 'partial output '.repeat(50)));
+    const answer = router.complete(request, AbortSignal.timeout(2000));
+    if (hedged) await expect(answer).resolves.toEqual({ text: 'slow answered' });
+    else await expect(answer).rejects.toThrow();
+    expect(backup.complete).toHaveBeenCalledOnce();
+    expect(observe).toHaveBeenCalledWith(backup.id, 'request_too_large', true);
+  } finally { finishSlow?.(); await router.close(); }
+});
+
 it('hands off the live working tree against a dirty task-start checkpoint', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'grunt-handoff-'));
   try {
@@ -780,6 +804,33 @@ it('treats an elapsed cold-probe budget with pending probes as transient rather 
   } finally {
     await deadRouter.close();
   }
+});
+
+it.each(['request_size', 'empty truncation'] as const)('learns a route input ceiling after %s and clears it on larger success', async mode => {
+  const primary = source('opencode'), backup = source('kilo');
+  let limit = 20;
+  vi.mocked(primary.complete).mockImplementation(async input => {
+    if (estimatedInputTokens(input) <= limit) return { text: 'primary' };
+    if (mode === 'empty truncation') return { text: '', finishReason: 'length' };
+    throw requestRefusal('too large', 'request_size');
+  });
+  const observe = vi.fn();
+  const router = new StickyRouter([primary, backup], { registry: () => launchRegistry, random: () => 0, observe });
+  const send = (sessionId: string, words: number, model = 'grunt') => router.complete({
+    ...request, model, sessionId, messages: [{ role: 'user', content: 'alpha '.repeat(words) }]
+  }, AbortSignal.timeout(2000));
+  try {
+    expect(await send('first', 20)).toEqual({ text: 'kilo done' });
+    expect(primary.complete).toHaveBeenCalledOnce();
+    expect(await send('second', 20)).toEqual({ text: 'kilo done' });
+    expect(primary.complete).toHaveBeenCalledOnce();
+    expect(observe).toHaveBeenCalledWith(primary.id, 'request_too_large', true);
+    expect(router.cooldown(primary.id)).toBeUndefined();
+    expect(await send('small', 5)).toEqual({ text: 'primary' });
+    limit = 60;
+    expect(await send('explicit', 25, primary.id)).toEqual({ text: 'primary' });
+    expect(await send('recovered', 25)).toEqual({ text: 'primary' });
+  } finally { await router.close(); }
 });
 
 it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt pre-flight while routing large prompts known to fit', async () => {
