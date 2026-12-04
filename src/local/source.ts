@@ -8,7 +8,7 @@ import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-ty
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
-import { currentRoutingWorkload, localRequestRefusal, toolHold, withRoutingWorkload } from './routing-history.js';
+import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, toolHold, withRoutingWorkload } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -29,7 +29,7 @@ import {
   bridgedTools,
   canReplay,
   effectiveReasoningEffort,
-  estimatedMinInputTokens,
+  estimatedInputTokens,
   estimatedRequestBytes,
   extractCachedInputTokens,
   extractReasoningText,
@@ -243,9 +243,10 @@ export class Sources {
   dispatchEligible(id: string, request?: ModelRequest) {
     const router = this.registeredRouter;
     const source = this.sources.find(source => source.id === id);
+    const maxInputTokens = source && request && request.model !== id ? this.observation.inputLimit(source) : Infinity;
     return source !== undefined && !(request && needsFunctionTools(request) && this.observation.hasToolAnomaly(id)) && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
-      && (!request || request.model === id || source.maxInputTokens === undefined || estimatedMinInputTokens(request) <= source.maxInputTokens)
+      && (!request || maxInputTokens === Infinity || estimatedInputTokens(request) <= maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
       && !router.retired(id) && (router.cooldown(id)?.until ?? 0) <= (this.routing?.now ?? Date.now)();
   }
@@ -651,8 +652,9 @@ export class Sources {
         skipped.set(source.id, { detail: 'request context needs approval' });
         continue;
       }
+      const maxInputTokens = automatic ? this.observation.inputLimit(source) : Infinity;
       if (source.maxRequestBytes !== undefined && estimatedRequestBytes(payload) > source.maxRequestBytes
-        || automatic && source.maxInputTokens !== undefined && estimatedMinInputTokens(payload) > source.maxInputTokens) {
+        || Number.isFinite(maxInputTokens) && estimatedInputTokens(payload) > maxInputTokens) {
         this.observeRoute(source.id, 'request_too_large', true);
         if (!automatic) throw new RequestError(`${source.id} request exceeds its context or size limit`);
         skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });
@@ -679,7 +681,7 @@ export class Sources {
         }
         const failure = error instanceof SourceError ? error : new SourceError('upstream', `Source ${source.id} failed`);
         skipped.set(source.id, localRequestRefusal(failure) ? {
-          detail: failure.diagnostics?.failureReason === 'request_size' ? 'prompt exceeds route context or size limit' : 'rejected the tool definitions or tool history',
+          detail: sizeRefusal(failure) ? 'prompt exceeds route context or size limit' : 'rejected the tool definitions or tool history',
           refusedRequest: true
         } : { detail: this.observation.routeFailure(source.id, failure.code) ?? 'request failed' });
         await this.chainRouter?.recordFailure(source.id, failure, false, admittedAt);

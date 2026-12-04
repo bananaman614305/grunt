@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
-import { mergeRoutingBackoff, RoutingHistory, MAX_ADAPTIVE_BACKOFF_SECONDS, RETIRED_REOPEN_MS, ROUTING_HISTORY_TTL_MS, withRoutingWorkload } from './routing-history.js';
+import { inputRefusal, mergeRoutingBackoff, RoutingHistory, MAX_ADAPTIVE_BACKOFF_SECONDS, RETIRED_REOPEN_MS, ROUTING_HISTORY_TTL_MS, withRoutingWorkload } from './routing-history.js';
 import { SourceStatus } from './source-status.js';
 import { RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { SourceError } from './source.js';
@@ -37,6 +37,77 @@ it('restores completed-call weights across restart without granting availability
   expect(restarted.routingAvailability('kilo', 30000, 5000)).toBeUndefined();
   expect(restarted.snapshot({ ids: ['kilo'], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }).sources[0]).toMatchObject({ state: 'unknown', active: 0 });
   expect(JSON.stringify(restarted.snapshot({ ids: ['kilo'], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }))).not.toContain('lastSuccessAt');
+});
+
+it('skips a repeat oversized request when the first limit write fails and retries persistence', async () => {
+  const store = await open(await directory()), primary = source('opencode'), backup = source('kilo');
+  const status = new SourceStatus([primary.id, backup.id]);
+  await status.setRoutingHistory(store);
+  const dispatch = router([primary, backup], status, Date.now);
+  primary.complete.mockRejectedValue(new SourceError('refused', 'too large', undefined, undefined, { failureReason: 'request_size' }));
+  vi.spyOn(store, 'updateInputLimit').mockRejectedValueOnce(new Error('disk busy'));
+  for (const sessionId of ['first', 'repeat']) {
+    await dispatch.complete({ ...request, sessionId }, AbortSignal.timeout(2000));
+    expect(primary.complete).toHaveBeenCalledOnce();
+  }
+  expect(backup.complete).toHaveBeenCalledTimes(2);
+  expect((await store.snapshot()).inputLimits).toContainEqual({ source: primary.id, ceiling: expect.any(Number), revision: expect.any(String) });
+});
+
+it.each([19, 15])('preserves a sibling refusal at %i when retrying an older pinned success', async ceiling => {
+  const path = await directory(), file = join(path, 'routing-history.db');
+  const { createClient } = await import('@libsql/client');
+  await writeFile(file, '', { mode: 0o600 });
+  const legacy = createClient({ url: pathToFileURL(file).href });
+  try {
+    await legacy.batch(['CREATE TABLE routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL)',
+      "INSERT INTO routing_input_limit VALUES ('opencode',19)"], 'write');
+  } finally { legacy.close(); }
+  const first = await open(path), sibling = await open(path);
+  const primary = source('opencode'), backup = source('kilo');
+  const status = new SourceStatus([primary.id, backup.id]);
+  await status.setRoutingHistory(first);
+  const dispatch = router([primary, backup], status, Date.now);
+  const large = { ...request, messages: [{ role: 'user', content: 'abc'.repeat(40) }] };
+  vi.spyOn(first, 'record').mockRejectedValueOnce(new Error('disk busy'));
+  await dispatch.complete({ ...large, model: primary.id }, AbortSignal.timeout(2000));
+  await sibling.updateInputLimit(primary.id, { refusal: inputRefusal(ceiling) });
+  vi.spyOn(first, 'updateInputLimit').mockRejectedValueOnce(new Error('still busy'));
+  await dispatch.complete({ ...large, sessionId: 'during-retry' }, AbortSignal.timeout(2000));
+  await dispatch.complete({ ...large, sessionId: 'after-retry' }, AbortSignal.timeout(2000));
+  expect(primary.complete).toHaveBeenCalledOnce();
+  expect(backup.complete).toHaveBeenCalledTimes(2);
+  expect((await sibling.snapshot()).inputLimits).toContainEqual(expect.objectContaining({ source: primary.id, ceiling }));
+});
+
+it('persists the tightest refusal until a larger input succeeds', async () => {
+  const path = await directory(), store = await open(path);
+  await Promise.all([30, 20, 40].map(tokens => store.updateInputLimit('kilo', { refusal: inputRefusal(tokens - 1) })));
+  await store.close();
+
+  const restarted = await open(path);
+  const limit = [{ source: 'kilo', ceiling: 19, revision: expect.any(String) }];
+  expect((await restarted.snapshot()).inputLimits).toEqual(limit);
+  const status = new SourceStatus(['kilo']);
+  await status.setRoutingHistory(restarted);
+  const kilo = source('kilo');
+  expect(status.inputLimit(kilo)).toBe(19);
+  expect(status.inputLimit({ ...kilo, maxInputTokens: 10 })).toBe(10);
+  const complete = (text: string) => status.complete(kilo, {
+    ...request, messages: [{ role: 'user', content: text }]
+  }, AbortSignal.timeout(1000));
+  // The estimator includes six tokens of framing and one token per three bytes.
+  await complete('abc'.repeat(13));
+  expect((await restarted.snapshot()).inputLimits).toEqual(limit);
+  vi.spyOn(restarted, 'record').mockRejectedValueOnce(new Error('disk busy'));
+  await complete('abc'.repeat(14));
+  expect((await restarted.snapshot()).inputLimits).toEqual(limit);
+  vi.spyOn(restarted, 'updateInputLimit').mockRejectedValueOnce(new Error('still busy'));
+  await status.refreshRoutingHistory();
+  expect(status.inputLimit(kilo)).toBe(Infinity);
+  await status.refreshRoutingHistory();
+  expect(status.inputLimit(kilo)).toBe(Infinity);
+  expect((await restarted.snapshot()).inputLimits).toBeUndefined();
 });
 
 it.each(['quota', 'upstream'] as const)('migrates legacy Kilo %s holds once and preserves subsequent pool exhaustion', async code => {

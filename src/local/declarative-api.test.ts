@@ -950,7 +950,34 @@ it('lets an active compatibleApi stream finish on the old client when a registry
   }
 });
 
-it('exposes maxRequestBytes/maxInputTokens and classifies body caps and upstream context-limit 400/413 responses as request_size', async () => {
+it.each(['orcarouter', 'darus', 'zro'])('has no routing input ceiling for %s without verified catalog evidence', async id => {
+  const source = new DeclarativeApi(id, { directory });
+  try {
+    expect(source.maxInputTokens).toBeUndefined();
+  } finally {
+    await source.close();
+  }
+});
+
+it('uses account metadata to clamp output without turning it into a catalog input ceiling', async () => {
+  const entry = promoAdapter({ declarative: withoutCatalog({ stream: false, account: { path: '/v1/account', equals: { status: 'free' } } }) });
+  await approve(entry);
+  const fetcher = vi.fn<typeof fetch>(async input => String(input).endsWith('/v1/account')
+    ? Response.json({ status: 'free', model: { context_length: 32768, max_output_tokens: 4096 } })
+    : Response.json({ model: entry.model, choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }));
+  const source = new DeclarativeApi(entry.id, {
+    directory, adapter: () => entry, loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-token' }), fetcher
+  });
+  try {
+    await expect(source.complete({ ...sampleRequest('grunt'), maxTokens: 8192 }, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'ok' });
+    expect(source.maxInputTokens).toBeUndefined();
+    expect(JSON.parse(String(fetcher.mock.calls.at(-1)?.[1]?.body))).toMatchObject({ max_tokens: 4096 });
+  } finally {
+    await source.close();
+  }
+});
+
+it('exposes maxRequestBytes and classifies body caps and upstream context-limit 400/413 responses as request_size', async () => {
   const entry = promoAdapter({
     declarative: {
       ...promoAdapter().declarative,
@@ -971,11 +998,8 @@ it('exposes maxRequestBytes/maxInputTokens and classifies body caps and upstream
     fetcher,
     now: () => NOW
   });
-  const orca = new DeclarativeApi('orcarouter', { directory });
   try {
     expect(source.maxRequestBytes).toBe(2048);
-    expect(orca.maxInputTokens).toBe(28000);
-    expect(orca.maxRequestBytes).toBeUndefined();
     // Exceeding maxRequestBytes fails locally with failureReason 'request_size' before hitting chat.completions.
     await expect(source.complete({
       model: entry.id, cwd: directory, tools: [], stream: false,
@@ -1004,7 +1028,6 @@ it('exposes maxRequestBytes/maxInputTokens and classifies body caps and upstream
     });
   } finally {
     await source.close();
-    await orca.close();
   }
 });
 
@@ -1153,7 +1176,7 @@ it('clamps outgoing max_tokens against catalog context_length and max_output_tok
     // 1) Small prompt with maxTokens 65536 clamps to catalog max_output_tokens (32768).
     await source.complete({ ...sampleRequest('grunt'), maxTokens: 65536 }, AbortSignal.timeout(2000));
     expect(sentBodies.at(-1)?.max_tokens).toBe(32768);
-    expect(source.maxInputTokens).toBeUndefined();
+    expect(source.maxInputTokens).toBe(123904);
 
     // 2) Large ~105k-token prompt with maxTokens 65536 clamps to remaining context headroom (~23k < 32768).
     const largePrompt = 'export function step(x: number) { return x + 1; }\n'.repeat(6300); // 315,000 bytes
@@ -1175,7 +1198,7 @@ it('clamps outgoing max_tokens against catalog context_length and max_output_tok
     // 4) Near-boundary positive headroom (100 tokens left) is preserved verbatim, never overridden up to 256.
     const nearBoundaryPrompt = 'a'.repeat((128000 - 106) * 3); // estimatedInputTokens = 127900 -> remaining = 100
     const nearBoundaryReq: ModelRequest = {
-      ...sampleRequest('grunt'),
+      ...sampleRequest(capped.id),
       messages: [{ role: 'user', content: nearBoundaryPrompt }],
       maxTokens: 65536
     };
@@ -1185,7 +1208,7 @@ it('clamps outgoing max_tokens against catalog context_length and max_output_tok
 
     // 5) Prompt whose conservative estimate exceeds context_length falls back to the safe floor, never <= 0.
     const nearFullPrompt = 'const line = "abcdefghij";\n'.repeat(16000); // 432,000 bytes -> > 128k estimated
-    await source.complete({ ...sampleRequest('grunt'), messages: [{ role: 'user', content: nearFullPrompt }], maxTokens: 65536 }, AbortSignal.timeout(2000));
+    await source.complete({ ...sampleRequest(capped.id), messages: [{ role: 'user', content: nearFullPrompt }], maxTokens: 65536 }, AbortSignal.timeout(2000));
     expect(sentBodies.at(-1)?.max_tokens).toBe(MIN_CLAMPED_MAX_TOKENS);
   } finally {
     await source.close();
@@ -1269,7 +1292,7 @@ it('clamps compatibleApi routes using /v1/models headroom and honors raised cont
   ]);
   try {
     expect(await runcrate.available()).toBe(true);
-    expect(runcrate.maxInputTokens).toBeUndefined();
+    expect(runcrate.maxInputTokens).toBe(61440);
 
     // 1) Medium prompt (~40k estimated tokens) fits the 65536 context window and clamps max_tokens: 65536 to ~25.5k.
     const mediumPrompt = 'const item = "abc123";\n'.repeat(5200); // 119,600 bytes -> ~39,873 estimated tokens
@@ -1304,13 +1327,14 @@ it('re-evaluates dynamic context limits on catalog refresh and grant change for 
   const adapter = promoAdapter({
     declarative: {
       ...promoAdapter().declarative,
-      stream: false
+      stream: false,
+      minContextLength: 32768
     }
   });
   await approve(adapter);
   let clock = NOW;
   let currentToken = 'grant-small';
-  let smallContext = 65536;
+  let smallContext = 32768;
   const sentMaxTokens: Array<number | undefined> = [];
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input);
@@ -1342,18 +1366,26 @@ it('re-evaluates dynamic context limits on catalog refresh and grant change for 
     { id: 'backup', supportsFunctionTools: true, available: async () => true, complete: backupComplete }
   ]);
   try {
-    const largePrompt = Array.from({ length: 45_000 }, (_, i) => `word_${i.toString(36)} `).join('');
+    const largePrompt = 'const route = routes.find(route => route.active);\n'.repeat(2200);
     const req: ModelRequest = { ...sampleRequest('grunt'), messages: [{ role: 'user', content: largePrompt }], maxTokens: 65536 };
 
-    // Initially fails over to backup without posting to /chat/completions because /v1/models reports 65536.
+    // The first request learns the provider's context from its catalog and only posts to the backup.
     await expect(pool.complete(req, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'backup ok' });
+    expect(promo.maxInputTokens).toBe(28672);
     expect(backupComplete).toHaveBeenCalledTimes(1);
     expect(sentMaxTokens).toHaveLength(0);
 
-    // Switching to a different grant (even before TTL expiry) immediately refreshes and succeeds with 200000 context.
+    // Warm routing skips the provider before attempting completion.
+    const complete = vi.spyOn(promo, 'complete');
+    await expect(pool.complete(req, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'backup ok' });
+    expect(complete).not.toHaveBeenCalled();
+
+    // An explicit request can refresh the catalog immediately after a grant change.
     currentToken = 'grant-large';
+    await expect(pool.complete({ ...req, model: adapter.id }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'promo ok' });
+    expect(promo.maxInputTokens).toBe(195904);
     await expect(pool.complete(req, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'promo ok' });
-    expect(sentMaxTokens).toHaveLength(1);
+    expect(sentMaxTokens).toHaveLength(2);
     expect(sentMaxTokens.at(-1)).toBe(Math.min(32768, 200000 - estimatedInputTokens(req)));
 
     // Switching back to grant-small and advancing past the 60s catalog TTL picks up the raised 200000 context.
@@ -1361,7 +1393,7 @@ it('re-evaluates dynamic context limits on catalog refresh and grant change for 
     smallContext = 200000;
     clock += 61_000;
     await expect(pool.complete(req, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'promo ok' });
-    expect(sentMaxTokens).toHaveLength(2);
+    expect(sentMaxTokens).toHaveLength(3);
     expect(sentMaxTokens.at(-1)).toBe(Math.min(32768, 200000 - estimatedInputTokens(req)));
   } finally {
     await pool.close();

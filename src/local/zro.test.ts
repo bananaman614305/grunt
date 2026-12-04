@@ -157,9 +157,12 @@ it('overlaps all three API signup jobs on one Squire connection', async () => {
   const work = setupFallbacks({ directory: path, adapters: ['kilo', 'zro', 'tokenharbor'], squire, connect,
     run: async () => {}, notify: () => {}, dataSharingApproved: ['kilo', 'tokenharbor'],
     setupProvider: async (_notify, ids) => { started.push(...ids); await held; return {}; } });
-  await vi.waitFor(() => expect(started).toEqual(['kilo', 'zro', 'tokenharbor']));
-  expect(connect).toHaveBeenCalledOnce(); release();
-  expect(await work).toEqual({ unavailable: [] });
+  const [result] = await Promise.all([
+    work,
+    vi.waitFor(() => expect(started.toSorted()).toEqual(['kilo', 'tokenharbor', 'zro'])).finally(release)
+  ]);
+  expect(connect).toHaveBeenCalledOnce();
+  expect(result).toEqual({ unavailable: [] });
 });
 
 it('keeps grouped approvals on the shared Squire client while another provider sets up', async () => {

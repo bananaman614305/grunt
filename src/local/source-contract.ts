@@ -83,6 +83,11 @@ export function preventReplay(error: unknown, message: string): SourceError {
 export const requestRefusal = (message: string, failureReason: 'request_tools' | 'request_tool_schema' | 'request_size' = 'request_tools') =>
   new SourceError('refused', message, undefined, undefined, { failureReason });
 
+// Catalog gates are refreshed per model and grant. Only an observed refusal should become a learned route limit.
+export class CatalogSizeRefusal extends SourceError {
+  constructor(message: string) { super('refused', message, undefined, undefined, { failureReason: 'request_size' }); }
+}
+
 // The client sent something grunt cannot translate. This is a request problem,
 // not a source failure: it is raised before routing, so no source is tried and
 // none gets a cooldown. The API answers it with HTTP 400.
@@ -114,53 +119,12 @@ export function estimatedRequestBytes(request: Pick<ModelRequest, 'messages' | '
   }));
 }
 
-// Conservative lower-bound token count for text/tool payloads. Collapses long runs
-// of identical characters (which BPE tokenizers compress heavily) and divides by 6
-// effective UTF-16 code units per token so token-efficient prompts that fit a route
-// are never falsely skipped.
-function minTokensForText(text: string): number {
-  let effective = 0;
-  let i = 0;
-  while (i < text.length) {
-    const code = text.charCodeAt(i);
-    let end = i + 1;
-    while (end < text.length && text.charCodeAt(end) === code) end++;
-    const run = end - i;
-    effective += run >= 16 ? Math.floor(run / 16) : run;
-    i = end;
-  }
-  return Math.floor(effective / 6);
-}
-
-export function estimatedMinInputTokens(request: Pick<ModelRequest, 'messages' | 'tools'>): number {
-  let tokens = 0;
-  for (const message of request.messages) {
-    if (typeof message.content === 'string') {
-      tokens += minTokensForText(message.content);
-    } else {
-      for (const part of message.content) {
-        if (part.type === 'text') tokens += minTokensForText(part.text);
-      }
-    }
-    if (message.tool_calls?.length) {
-      for (const call of message.tool_calls) {
-        tokens += minTokensForText(call.function.name) + minTokensForText(call.function.arguments);
-      }
-    }
-  }
-  if (request.tools.length) {
-    tokens += minTokensForText(JSON.stringify(request.tools));
-  }
-  return tokens;
-}
-
 const ESTIMATED_IMAGE_TOKENS = 1024;
 const ESTIMATED_MESSAGE_OVERHEAD_TOKENS = 4;
 const ESTIMATED_REQUEST_OVERHEAD_TOKENS = 2;
 
-// Realistic-conservative input token estimate used for clamping outgoing max_tokens
-// against a route's known context window. Uses UTF-8 bytes / 3 (safely bounding dense
-// code/JSON at ~3 chars/token and CJK at ~3 bytes/char) plus message framing overhead,
+// Input token estimate shared by automatic route selection and max_tokens clamping.
+// Uses UTF-8 bytes / 3 to approximate dense code/JSON and CJK, plus message framing,
 // charging a fixed estimate per image rather than raw base64 bytes.
 export function estimatedInputTokens(request: Pick<ModelRequest, 'messages' | 'tools'>): number {
   let bytes = 0;

@@ -1,3 +1,4 @@
+import { estimatedInputTokens } from './source-contract.js';
 import { FleetSignals } from './signals.js';
 import { idleEvents } from './fixtures/opencode-events.js';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -343,6 +344,29 @@ it('substitutes fresh user images on text-only routes while keeping pixels for v
     expect(textOnly2.complete).not.toHaveBeenCalled();
   } finally { await textSources.close(); }
 });
+it.each([false, true])('skips an oversized handoff before dispatch (hedged=%s)', async hedged => {
+  const primary = source('opencode'), backup = source('kilo'), slow = source('runcrate');
+  const providers = (hedged ? [primary, slow, backup] : [primary, backup]).map(s => ({ ...s, inferenceOnly: true }));
+  const adapters = providers.map(s => ({ ...bundledRegistry.adapters.find(a => a.id === s.id)!, fit: 'possible' as const, weight: 1 }));
+  let finishSlow: (() => void) | undefined;
+  vi.mocked(slow.complete).mockImplementation(() => new Promise(resolve => { finishSlow = () => resolve({ text: 'slow answered' }); }));
+  const observe = vi.fn((id, reason, skipped) => {
+    if (id === backup.id && skipped && reason === 'request_too_large') finishSlow?.();
+  });
+  const router = new StickyRouter(providers, { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, observe, hedgeAfterMs: 10 });
+  try {
+    vi.mocked(backup.complete).mockRejectedValueOnce(requestRefusal('too large', 'request_size'));
+    await expect(router.complete({ ...request, model: backup.id, messages: [{ role: 'user', content: 'abc'.repeat(30) }] },
+      AbortSignal.timeout(2000))).rejects.toThrow();
+    vi.mocked(primary.complete).mockRejectedValue(new SourceError('upstream', 'primary failed', undefined, 'partial output '.repeat(50)));
+    const answer = router.complete(request, AbortSignal.timeout(2000));
+    if (hedged) await expect(answer).resolves.toEqual({ text: 'slow answered' });
+    else await expect(answer).rejects.toThrow();
+    expect(backup.complete).toHaveBeenCalledOnce();
+    expect(observe).toHaveBeenCalledWith(backup.id, 'request_too_large', true);
+  } finally { finishSlow?.(); await router.close(); }
+});
+
 it('hands off the live working tree against a dirty task-start checkpoint', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'grunt-handoff-'));
   try {
@@ -782,47 +806,70 @@ it('treats an elapsed cold-probe budget with pending probes as transient rather 
   }
 });
 
+it.each(['request_size', 'empty truncation'] as const)('learns a route input ceiling after %s and clears it on larger success', async mode => {
+  const primary = source('opencode'), backup = source('kilo');
+  let limit = 20;
+  vi.mocked(primary.complete).mockImplementation(async input => {
+    if (estimatedInputTokens(input) <= limit) return { text: 'primary' };
+    if (mode === 'empty truncation') return { text: '', finishReason: 'length' };
+    throw requestRefusal('too large', 'request_size');
+  });
+  const observe = vi.fn();
+  const router = new StickyRouter([primary, backup], { registry: () => launchRegistry, random: () => 0, observe });
+  const send = (sessionId: string, words: number, model = 'grunt') => router.complete({
+    ...request, model, sessionId, messages: [{ role: 'user', content: 'alpha '.repeat(words) }]
+  }, AbortSignal.timeout(2000));
+  try {
+    expect(await send('first', 20)).toEqual({ text: 'kilo done' });
+    expect(primary.complete).toHaveBeenCalledOnce();
+    expect(await send('second', 20)).toEqual({ text: 'kilo done' });
+    expect(primary.complete).toHaveBeenCalledOnce();
+    expect(observe).toHaveBeenCalledWith(primary.id, 'request_too_large', true);
+    expect(router.cooldown(primary.id)).toBeUndefined();
+    expect(await send('small', 5)).toEqual({ text: 'primary' });
+    limit = 60;
+    expect(await send('explicit', 25, primary.id)).toEqual({ text: 'primary' });
+    expect(await send('recovered', 25)).toEqual({ text: 'primary' });
+  } finally { await router.close(); }
+});
+
 it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt pre-flight while routing large prompts known to fit', async () => {
-  const tokenCapped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxInputTokens: 28000 };
+  // A route with a published context window and a reserved output budget.
+  const catalogLimited: Source = { ...source('runcrate'), supportsFunctionTools: true, maxInputTokens: 28672 };
   const full: Source = { ...source('gemini'), supportsFunctionTools: true };
   const skippedEvents: { source: string; reason: string }[] = [];
   const poolRegistry = {
     ...bundledRegistry,
-    adapters: ['orcarouter', 'gemini'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
+    adapters: ['runcrate', 'gemini'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
   };
-  const router = new StickyRouter([tokenCapped, full], {
+  const router = new StickyRouter([catalogLimited, full], {
     registry: () => poolRegistry,
     random: () => 0,
     observe: (id, reason, skipped) => { if (skipped) skippedEvents.push({ source: id, reason }); }
   });
   try {
-    // 1. Oversized diverse prompt (> 28,000 conservative minimum tokens) is skipped pre-flight on automatic routing with no cooldown.
-    const oversized: ModelRequest = { ...request, messages: [{ role: 'user', content: 'alpha '.repeat(30000) }], tools: piTools };
+    const oversized: ModelRequest = { ...request, messages: [{ role: 'user', content: 'const route = routes.find(route => route.active);\n'.repeat(2200) }], tools: piTools };
     await expect(router.complete(oversized, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'gemini done' });
-    expect(tokenCapped.complete).not.toHaveBeenCalled();
     expect(full.complete).toHaveBeenCalledOnce();
-    expect(skippedEvents).toContainEqual({ source: 'orcarouter', reason: 'request_too_large' });
-    expect(router.cooldown('orcarouter')).toBeUndefined();
+    expect(catalogLimited.complete).not.toHaveBeenCalled();
+    expect(skippedEvents).toContainEqual({ source: catalogLimited.id, reason: 'request_too_large' });
+    expect(router.cooldown(catalogLimited.id)).toBeUndefined();
 
-    // 2. Boundary regression: a large serialized prompt known to fit (120 KB = 20K words, or 200 KB repeated chars)
-    // still routes cleanly to orcarouter on both automatic and explicit routing.
-    const largeWordsThatFit: ModelRequest = { ...request, messages: [{ role: 'user', content: 'alpha '.repeat(20000) }], tools: piTools };
-    await expect(router.complete(largeWordsThatFit, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
-    const largeTokenEfficient: ModelRequest = { ...request, messages: [{ role: 'user', content: 'a'.repeat(200000) }], tools: piTools };
-    await expect(router.complete(largeTokenEfficient, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
+    const largeWordsThatFit: ModelRequest = { ...request, messages: [{ role: 'user', content: 'alpha '.repeat(13000) }], tools: piTools };
+    await expect(router.complete(largeWordsThatFit, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'runcrate done' });
     // Explicit routing never falsely rejects locally on the heuristic token estimate.
-    await expect(router.complete({ ...oversized, model: 'orcarouter' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
-    expect(tokenCapped.complete).toHaveBeenCalledTimes(3);
+    await expect(router.complete({ ...oversized, model: catalogLimited.id }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'runcrate done' });
+    expect(catalogLimited.complete).toHaveBeenCalledTimes(2);
   } finally {
     await router.close();
   }
 
   // Hard wire-body byte caps (maxRequestBytes) still reject locally on both automatic and explicit requests.
-  const byteCapped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxRequestBytes: 200 };
+  const byteCapped: Source = { ...source('runcrate'), supportsFunctionTools: true, maxRequestBytes: 200 };
   const onlyByteCapped = new StickyRouter([byteCapped], { registry: () => poolRegistry, random: () => 0 });
   try {
     const overBytes: ModelRequest = { ...request, messages: [{ role: 'user', content: 'b'.repeat(500) }] };
-    await expect(onlyByteCapped.complete({ ...overBytes, model: 'orcarouter' }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
+    await expect(onlyByteCapped.complete({ ...overBytes, model: byteCapped.id }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
     await expect(onlyByteCapped.complete(overBytes, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
     expect(byteCapped.complete).not.toHaveBeenCalled();
   } finally {

@@ -1,14 +1,14 @@
 import { evidence, posterior, type Speed } from './bandit.js';
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
-import { SourceError, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure, validCachedInputTokens } from './source-contract.js';
+import { CatalogSizeRefusal, SourceError, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure, validCachedInputTokens } from './source-contract.js';
 import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
-import type { RoutingFailureKind, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
+import { inputRefusal, badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, sizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
+import type { InputLimit, InputLimitChange, RoutingFailureKind, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './provider-error.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
@@ -132,6 +132,9 @@ const detail: Record<SourceState, string> = {
 export class SourceStatus {
   private observations = new Map<string, Observation>();
   private diagnostics: DiagnosticSink | undefined;
+  private inputLimits = new Map<string, InputLimit>();
+  private pendingLimits = new Map<string, InputLimitChange>();
+  private limitWrites = Promise.resolve();
   private history: RoutingHistory | undefined;
   private notifyRestoredHold?: (id: string, at: number) => void;
   get schedulesRecovery() { return this.notifyRestoredHold !== undefined; }
@@ -349,12 +352,62 @@ export class SourceStatus {
     if (age < 0 || age >= (entry.available ? positiveAgeMs : negativeAgeMs)) return;
     return entry.available;
   }
-  // Restored observations are advisory weights and cooldowns, never admission or reply proof.
+  inputLimit(source: Source) {
+    return Math.min(source.maxInputTokens ?? Infinity, this.effectiveLimit(source.id)?.ceiling ?? Infinity);
+  }
+  private serializeLimits<T>(work: () => Promise<T>) {
+    const operation = this.limitWrites.then(work);
+    this.limitWrites = operation.then(() => {}, () => {});
+    return operation;
+  }
+  private effectiveLimit(id: string) {
+    const stored = this.inputLimits.get(id), pending = this.pendingLimits.get(id);
+    const retained = stored && stored.revision !== pending?.clearRevision ? stored : undefined;
+    if (!pending?.refusal) return retained;
+    return { ...pending.refusal, ceiling: Math.min(retained?.ceiling ?? Infinity, pending.refusal.ceiling) };
+  }
+  private acknowledgeLimit(id: string) {
+    const effective = this.effectiveLimit(id);
+    if (effective) this.inputLimits.set(id, effective);
+    else this.inputLimits.delete(id);
+    this.pendingLimits.delete(id);
+  }
+  private observeLimit<T>(id: string, observation: { accepted: number } | { refused: number }, persist: (change: InputLimitChange) => Promise<T>) {
+    return this.serializeLimits(async () => {
+      const pending = { ...this.pendingLimits.get(id) };
+      if ('accepted' in observation) {
+        const stored = this.inputLimits.get(id);
+        if (stored && stored.ceiling < observation.accepted) pending.clearRevision = stored.revision;
+        if (pending.refusal && pending.refusal.ceiling < observation.accepted) delete pending.refusal;
+      } else {
+        pending.refusal = inputRefusal(Math.min(observation.refused - 1, pending.refusal?.ceiling ?? Infinity));
+      }
+      this.pendingLimits.set(id, pending);
+      const value = await persist(pending);
+      this.acknowledgeLimit(id);
+      return value;
+    });
+  }
+  private async retryLimits(history: RoutingHistory) {
+    for (const [id, change] of this.pendingLimits) {
+      try {
+        await history.updateInputLimit(id, change);
+        this.acknowledgeLimit(id);
+      } catch { /* The pending change stays authoritative until a later retry. */ }
+    }
+  }
+  // Restored observations are advisory and cannot establish readiness.
   async setRoutingHistory(history: RoutingHistory) { this.history = history; await this.refreshRoutingHistory(); }
   async refreshRoutingHistory() {
-    if (!this.history) return;
+    const history = this.history;
+    if (!history) return;
     try {
-      const state = await this.history.snapshot(this.now());
+      const state = await this.serializeLimits(async () => {
+        await this.retryLimits(history);
+        const snapshot = await history.snapshot(this.now());
+        this.inputLimits = new Map(snapshot.inputLimits?.map(row => [row.source, row]));
+        return snapshot;
+      });
       for (const gate of state.gates ?? []) {
         const entry = this.observations.get(gate.source);
         if (entry) {
@@ -381,7 +434,13 @@ export class SourceStatus {
       }
     } catch { /* Durable observations must not make a source available or break requests. */ }
   }
-  async flushRoutingHistory() { await this.history?.flush(); }
+  async flushRoutingHistory() {
+    const history = this.history;
+    if (history) {
+      await this.serializeLimits(() => this.retryLimits(history));
+      await history.flush();
+    }
+  }
   private mergePerformance(entry: Observation, profile: RoutingProfile, value: RoutingPerformance) {
     if (profile === 'all') {
       if (!entry.performance || value.at >= entry.performance.at) entry.performance = value;
@@ -514,7 +573,7 @@ export class SourceStatus {
     const p = posterior(this.localEvidence(id, workload));
     return 4 * p.alpha / (p.alpha + p.beta) / (Math.exp(p.ttft) / 1000 + 20 / Math.exp(p.tps));
   }
-  private async performance(id: string, success: boolean, latencyMs: number, request: ModelRequest, failureKind?: RoutingFailureKind, speed?: Speed) {
+  private async performance(id: string, success: boolean, latencyMs: number, request: ModelRequest, failureKind?: RoutingFailureKind, speed?: Speed, acceptedInputTokens?: number) {
     const entry = this.entry(id), profile = currentRoutingWorkload(request), at = this.now(), revision = entry.revision;
     const priorHealth = this.routeHealth(id, profile);
     const wasDegraded = priorHealth.state === 'degraded';
@@ -542,7 +601,8 @@ export class SourceStatus {
     }
     if (success && backoff) this.setBackoff(id, this.unrecovered(id, backoff));
     try {
-      const rows = await this.history?.record(id, profile, success, latencyMs, at, failureKind, speed);
+      const record = async (change?: InputLimitChange) => this.history?.record(id, profile, success, latencyMs, at, failureKind, speed, change);
+      const rows = acceptedInputTokens === undefined ? await record() : await this.observeLimit(id, { accepted: acceptedInputTokens }, record);
       if (entry.revision === revision) for (const row of rows ?? []) this.mergePerformance(entry, row.profile, row.value);
       if (promoted) {
         this.promoteHealthRecovery(entry, at);
@@ -712,9 +772,12 @@ export class SourceStatus {
       let firstOutput: number | undefined;
       const progress = () => { firstOutput ??= this.now(); routingProgress?.(); output?.(); };
       const reply = await source.complete(request, signal, progress);
-      const result = guardToolCalls(reply, request);
-      if (result.finishReason !== 'length' && !result.calls?.length && !result.text.trim()) {
-        throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, { failureReason: 'response_empty', httpStatus: 200 });
+      // An empty truncation also takes precedence over required tool choice.
+      const result = reply.finishReason === 'length' && !reply.calls?.length && !reply.text.trim() ? reply : guardToolCalls(reply, request);
+      if (!result.calls?.length && !result.text.trim()) {
+        throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, {
+          failureReason: result.finishReason === 'length' ? 'length' : 'response_empty', httpStatus: 200
+        });
       }
       if (!acceptRoutingCompletion()) signal.throwIfAborted();
       const attemptModel = currentDiagnosticContext()?.attemptModel;
@@ -740,12 +803,19 @@ export class SourceStatus {
         const generationMs = firstOutput === undefined ? duration : duration - ttft;
         const speed = duration > 0 ? { ttft, tps: tokens / Math.max(.05, generationMs / 1000) } : undefined;
         this.report(source.id, 'ok', this.now() - started, !!result.calls?.length, ttft, speed?.tps, needsFunctionTools(request), zeroToolAnomaly || result.finishReason === 'length');
-        await this.performance(source.id, !zeroToolAnomaly, duration, request, zeroToolAnomaly ? 'tool_fault' : undefined, speed);
+        const acceptedTokens = (result.text.trim() || result.calls?.length) && (this.history || this.inputLimits.has(source.id)) ? estimatedInputTokens(request) : undefined;
+        await this.performance(source.id, !zeroToolAnomaly, duration, request, zeroToolAnomaly ? 'tool_fault' : undefined, speed, acceptedTokens);
       }
       return result;
     } catch (error) {
       const code = failureCode(error);
-      // A request-shape refusal never reached the provider; it says nothing about this source's health.
+      // A size refusal describes this input, so record it independently of health.
+      if (!signal.aborted && error instanceof SourceError && !(error instanceof CatalogSizeRefusal) && sizeRefusal(error)) {
+        const tokens = estimatedInputTokens(request);
+        try {
+          await this.observeLimit(source.id, { refused: tokens }, async change => this.history?.updateInputLimit(source.id, change));
+        } catch { /* A failed write leaves the local observation pending. */ }
+      }
       const local = error instanceof SourceError && localRequestRefusal(error);
       if (!signal.aborted && code !== 'cancelled' && !local && (!guard || entry.revision === guard.revision)) {
         const retry = error && typeof error === 'object' && 'retryAfter' in error ? error.retryAfter : undefined;
@@ -755,7 +825,7 @@ export class SourceStatus {
           : error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools'
             ? 'tool_fault'
             : 'other';
-        if (needsFunctionTools(request) && code !== 'quota') {
+        if (needsFunctionTools(request) && code !== 'quota' && !(error instanceof SourceError && error.diagnostics?.failureReason === 'length')) {
           const badReply = error instanceof SourceError && badToolReply(error);
           await this.toolOutcome(source.id, badReply);
         }
