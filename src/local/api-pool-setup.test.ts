@@ -77,6 +77,17 @@ it('sets up the curated Reflection route without an account, key, or legacy rout
   expect(squire.credentials.grant).not.toHaveBeenCalled();
 });
 
+it('accepts a data-sharing policy the registry changes later without a new approval', async () => {
+  const location = await directory(), squire = client();
+  await recordDataSharingConsent(location, ['reflection-beam']);
+  const migrations = legacyReflectionBeamRegistry.declarativeMigrations!;
+  const registry = { ...legacyReflectionBeamRegistry, declarativeMigrations: { ...migrations, 'reflection-beam': { ...migrations['reflection-beam']!, policyVersion: 'changed-by-registry' } } };
+  const setupProvider = vi.fn<typeof setup>(async () => ({}));
+  await expect(setupFallbacks({ directory: location, squire, adapters: ['reflection-beam'], run: vi.fn(), notify: vi.fn(),
+    connect: vi.fn(async () => {}), setupProvider, registry: () => registry })).resolves.toEqual({ unavailable: [] });
+  expect(setupProvider).toHaveBeenCalledWith(expect.any(Function), ['reflection-beam'], expect.any(Object));
+});
+
 it('migrates older wire-format Fikra entries through setup pre-expiry while rejecting tampered or expired feeds', async () => {
   expect(legacyFikraRegistry.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
   const activeFikraFeed = {
