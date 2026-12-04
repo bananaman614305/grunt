@@ -28,6 +28,7 @@ import { squireStore } from './setup.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Tool } from './source.js';
 import { MIN_CLAMPED_MAX_TOKENS, estimatedInputTokens } from './source-contract.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const NOW = Date.parse('2026-11-25T12:00:00Z');
 const PROMO_HOST = 'api.promo.example';
@@ -328,7 +329,7 @@ it('rejects substituted model names and non-zero usage cost fields in JSON compl
   await source.close();
 });
 
-it('enforces hard stop at expires cutoff, status retirement, hostile grant hosts, and changed policy versions', async () => {
+it('enforces hard stop at expires cutoff, status retirement, hostile grant hosts, and the setup opt-out', async () => {
   let currentAdapter = promoAdapter({ expires: '2026-12-31' });
   let clock = Date.parse('2026-12-31T23:59:59Z');
   await approve(currentAdapter);
@@ -366,10 +367,12 @@ it('enforces hard stop at expires cutoff, status retirement, hostile grant hosts
   }
   expect(fetcher).not.toHaveBeenCalled();
 
-  // Policy version change invalidates older consent receipt.
-  currentAdapter = promoAdapter({ declarative: { ...promoAdapter().declarative, policyVersion: '2026-12-01' } });
-  expect(await source.available()).toBe(false);
-  await expect(source.complete(sampleRequest(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused', message: expect.stringContaining('data sharing is not approved') });
+  // The setup opt-out keeps the route off before any provider contact.
+  currentAdapter = promoAdapter();
+  await withDataSharingOptOut(async () => {
+    expect(await source.available()).toBe(false);
+    await expect(source.complete(sampleRequest(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused', message: expect.stringContaining('data sharing is not approved') });
+  });
   expect(fetcher).not.toHaveBeenCalled();
 
   // Hostile grant host never receives the Bearer token.

@@ -7,6 +7,7 @@ import { setupFallbacks } from './fallback-setup.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { setupDeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const adapter = migratedAdapter('aperture-ai');
 const APERTURE_ID = adapter.id, APERTURE_MODEL = adapter.model, APERTURE_HOST = new URL(adapter.declarative.baseUrl).hostname;
@@ -23,11 +24,13 @@ const transport = (plan = 'free') => vi.fn<typeof fetch>(async url => String(url
   context_length: 1024000, supported_parameters: ['tools'], pricing: { prompt: '0', completion: '0' }, expiration_date: null }] }));
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'aperture-setup-')); });
 afterEach(async () => { vi.restoreAllMocks(); vi.restoreAllMocks(); notify.mockClear(); await rm(directory, { recursive: true, force: true }); });
-it('requires current provider consent before vault or browser access', async () => {
-  const squire = browser();
-  await expect(setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false })).rejects.toThrow('approval');
-  expect(squire.call).not.toHaveBeenCalled();
-  expect(squire.signup).not.toHaveBeenCalled();
+it('stays off under the setup opt-out before vault or browser access', async () => {
+  await withDataSharingOptOut(async () => {
+    const squire = browser();
+    await expect(setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false })).rejects.toThrow('approval');
+    expect(squire.call).not.toHaveBeenCalled();
+    expect(squire.signup).not.toHaveBeenCalled();
+  });
 });
 it('reuses the scoped vault key and saves only a private verified grant', async () => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);

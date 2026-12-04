@@ -9,7 +9,7 @@ import { constants } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { acquireFreePiAccountLease } from './freepi-lock.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
@@ -95,7 +95,7 @@ export class FreePi implements Source {
   acceptsRequest(request: ModelRequest) { return request.publicContext === true && !request.handoffPrompt && !request.imageInput; }
   private get directory() { return this.options.directory ?? configRoot(); }
   private async token() {
-    if (!(await readDataSharingConsent(this.directory, [this.id])).includes(this.id)) throw new SourceError('refused', 'Free-Pi requires explicit current trace-sale consent');
+    if (!dataSharingAccepted(this.id)) throw new SourceError('refused', 'Free-Pi requires explicit current trace-sale consent');
     try { return await (this.options.loadToken?.() ?? readFreePiToken(this.directory)); }
     catch { throw new SourceError('logged_out', 'Free-Pi native login is required'); }
   }

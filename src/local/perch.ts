@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { compileToolSchemas } from './tool-schema.js';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { completionEnding, preventReplay, replayTimeout, SourceError, requestRefusal, validCachedInputTokens, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
@@ -285,7 +285,7 @@ export class Perch implements Source {
   private async ready(signal: AbortSignal) {
     signal.throwIfAborted();
     if (!['linux', 'darwin'].includes(process.platform)) throw new SourceError('not_installed', 'Perch requires the vetted Linux or macOS CLI. Inspect other routes with: usegrunt status');
-    if (!(await readDataSharingConsent(this.directory, ['perch'])).includes('perch')) throw new SourceError('refused', 'Perch data sharing is not approved; rerun usegrunt setup');
+    if (!dataSharingAccepted('perch')) throw new SourceError('refused', 'Perch data sharing is not approved; rerun usegrunt setup');
     await verifyPerchInstallation(this.directory, signal);
     try { await assertPerchPrivateAuth(this.directory); }
     catch (error) {

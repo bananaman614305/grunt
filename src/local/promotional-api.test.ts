@@ -13,6 +13,7 @@ import { withDiagnosticContext } from './diagnostics.js';
 import type { DiagnosticEvent, DiagnosticsStore } from './diagnostics.js';
 import { Sources, SourceError, canReplay, endingOf } from './source.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const openference = migratedAdapter('openference');
 const fikra = { ...migratedAdapter('fikra'), status: 'active' as const };
@@ -67,9 +68,11 @@ it('reports a locally expired Fikra promotion before connecting to Squire', asyn
 });
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); });
 
-it.each(['fikra', 'openference'] as const)('%s sends nothing without provider-specific approval', async id => {
+it.each(['fikra', 'openference'] as const)('%s sends nothing under the setup opt-out', async id => {
   const fetcher = transport(id);
-  await expect(source(id, fetcher).complete(request(id), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
+  await withDataSharingOptOut(async () => {
+    await expect(source(id, fetcher).complete(request(id), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
+  });
   expect(fetcher).not.toHaveBeenCalled();
 });
 it.each(['fikra', 'openference'] as const)('%s pins free alias, records usage, and never calls paid quote APIs', async id => {

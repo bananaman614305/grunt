@@ -6,7 +6,7 @@ import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { providerGrantDirectory } from './provider-grant.js';
 import {
   credentialFingerprint,
@@ -237,7 +237,7 @@ export class BeatAPI implements Source {
   private now() { return (this.options.now ?? Date.now)(); }
   private grant() { return (this.options.loadGrant?.() ?? readBeatAPIGrant(this.options.directory)).then(validate); }
   hasConfiguredAccess() { return this.grant().then(() => true, () => false); }
-  private async approved() { return (await readDataSharingConsent(this.options.directory ?? providerGrantDirectory(), [this.id])).includes(this.id); }
+  private async approved() { return dataSharingAccepted(this.id); }
   private async track<T>(task: Promise<T>) { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
   private preflightUsage(grant: BeatAPIGrant, signal: AbortSignal) {
     const key = createHash('sha256').update(JSON.stringify([grant.base_url, grant.token])).digest('hex');

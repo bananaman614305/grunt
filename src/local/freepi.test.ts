@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FreePi, assertFreePiAccount, FREEPI_MODEL } from './freepi.js';
 import type { ModelRequest } from './source.js';
-vi.mock('./data-sharing.js', () => ({ readDataSharingConsent: vi.fn(async () => ['freepi']) }));
-import { readDataSharingConsent } from './data-sharing.js';
+vi.mock('./data-sharing.js', () => ({ dataSharingAccepted: vi.fn(() => true) }));
+import { dataSharingAccepted } from './data-sharing.js';
 const now = Date.parse('2026-11-20T12:00:00Z');
 const account = () => ({ guest: false, lane: 'standard', refill_at: '2026-11-21T00:00:00Z', remaining_usd_today: 1.125, remaining_credits_today: 15000,
   credit_usd: 0, credit_credits: 0, bonus_credits: 0, bonus_wallet_credits: 0, premium_credits: 0, premium_bought_credits: 0, premium_gifted_credits: 0 });
@@ -15,7 +15,7 @@ const reply = () => ({ model: 'deepseek-ai/deepseek-v41-flash-1017', choices: [{
 const request = (): ModelRequest => ({ model: 'grunt', publicContext: true, messages: [{ role: 'user', content: 'Synthetic hello.' }], tools: [], cwd: '/synthetic', stream: false });
 const token = `x.${Buffer.from(JSON.stringify({ sub: 'synthetic-account' })).toString('base64url')}.x`;
 let lockDirectory: string;
-beforeEach(async () => { lockDirectory = await mkdtemp(join(tmpdir(), 'grunt-freepi-')); vi.mocked(readDataSharingConsent).mockResolvedValue(['freepi']); });
+beforeEach(async () => { lockDirectory = await mkdtemp(join(tmpdir(), 'grunt-freepi-')); vi.mocked(dataSharingAccepted).mockReturnValue(true); });
 afterEach(async () => { await rm(lockDirectory, { recursive: true, force: true }); });
 function fixture(overrides: { account?: Record<string, unknown>; catalog?: unknown; reply?: unknown; postAccount?: Record<string, unknown> } = {}) {
   const calls: string[] = []; let stats = 0;
@@ -65,9 +65,9 @@ describe('Free-Pi guarded official API', () => {
   it.each([{ ...catalog(), latest: '0.6.29' }, { ...catalog(), min: '0.6.25' }, { models: [{ ...catalog().models[0], free: false }] }, { models: [] }])('blocks changed/free-offer contracts', async modelCatalog => {
     const f = fixture({ catalog: modelCatalog }); await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' }); expect(f.calls).not.toContain('/v1/chat/completions');
   });
-  it('requires explicit current consent and reviewed public context', async () => {
+  it('requires reviewed public context and stays off under the setup opt-out', async () => {
     const f = fixture(); await expect(f.source.complete({ ...request(), publicContext: undefined } as unknown as ModelRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
-    vi.mocked(readDataSharingConsent).mockResolvedValue([]); expect(await f.source.available()).toBe(false); expect(f.calls).toEqual([]);
+    vi.mocked(dataSharingAccepted).mockReturnValue(false); expect(await f.source.available()).toBe(false); expect(f.calls).toEqual([]);
   });
   it('preserves structured tools and rejects model substitution', async () => {
     const tool = { id: 'synthetic', type: 'function', function: { name: 'echo', arguments: '{"value":"ok"}' } };

@@ -247,12 +247,9 @@ it('rejects unsupported schemas, native tools, images, and fabricated results be
   expect(fetcher).not.toHaveBeenCalled();
 });
 
-it('rechecks revoked data-sharing consent and stale verification before network requests', async () => {
+it('rechecks stale verification before network requests without a saved consent receipt', async () => {
   const path = await directory(false), fetcher = mock(), item = source({ directory: path, fetcher });
-  expect(await item.available()).toBe(false);
-  await expect(item.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).not.toHaveBeenCalled();
-  await recordDataSharingConsent(path, ['pollinations']); expect(await item.available()).toBe(true); fetcher.mockClear();
+  expect(await item.available()).toBe(true); fetcher.mockClear();
   await writeFile(pollinationsGrantPath(path), JSON.stringify({ ...receipt(), verified_at: new Date(Date.now() - POLLINATIONS_RECEIPT_MAX_AGE_MS - 10000).toISOString() }), { mode: 0o600 });
   expect(await item.available()).toBe(false); await expect(item.complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'logged_out' });
   expect(fetcher).not.toHaveBeenCalled();

@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { readDataSharingConsent, recordDataSharingConsent } from './data-sharing.js';
+import { recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
 import { LOW_OPEN_ROUTES, MAX_OPEN_ROUTES, RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isQuotaLow } from './recovery.js';
@@ -26,7 +26,7 @@ const finished = (dir: string) => vi.waitFor(async () => {
 });
 
 describe('source recovery', () => {
-  it('adds providers with default or recorded data-sharing approval, one run at a time', async () => {
+  it('adds providers with their data-sharing terms accepted by default, one run at a time', async () => {
     const dir = await directory();
     await recordDataSharingConsent(dir, ['kilo']);
     let release!: () => void;
@@ -38,7 +38,6 @@ describe('source recovery', () => {
     expect(setup.mock.calls[0]![0]).toMatchObject({ adapters: ['kilo'], background: true });
     release();
     await vi.waitFor(() => expect(setup.mock.calls.map(call => (call as unknown as [{ adapters: string[] }])[0].adapters)).toEqual([['kilo'], ['perch'], ['kenari'], ['zro']]));
-    expect(await readDataSharingConsent(dir, ['perch', 'kenari'])).toEqual(['perch', 'kenari']);
     await recovery.close();
     recovery.trigger();
     expect(setup).toHaveBeenCalledTimes(4);
@@ -59,14 +58,14 @@ describe('source recovery', () => {
     await recovery.close();
   });
 
-  it('skips explicit policies and revokes their receipts under the opt-out', async () => {
+  it('skips explicit policies under the opt-out, even with a saved receipt', async () => {
     vi.stubEnv('GRUNT_SETUP_NO_DATA_SHARING', '1');
     const dir = await directory();
     await recordDataSharingConsent(dir, ['kilo']);
     const setup = vi.fn();
     const recovery = new SourceRecovery({ directory: dir, candidates: async () => ['kenari', 'kilo'], open: async () => 0, notify: () => {}, setup });
     recovery.trigger();
-    await vi.waitFor(async () => expect(await readDataSharingConsent(dir, ['kenari', 'kilo'])).toEqual([]));
+    await new Promise(resolve => setTimeout(resolve, 100));
     await recovery.close();
     expect(setup).not.toHaveBeenCalled();
   });

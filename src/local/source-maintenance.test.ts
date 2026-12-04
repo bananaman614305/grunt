@@ -7,6 +7,7 @@ import { bundledRegistry } from '../registry.js';
 import { ConsentSource } from './consent-source.js';
 import { Sources, SourceError } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const directories: string[] = [];
 afterEach(async () => { vi.restoreAllMocks(); await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
@@ -144,11 +145,13 @@ it.each(['removed', 'foreground'] as const)('rechecks %s eligibility after async
   expect(source.complete).not.toHaveBeenCalled();
 });
 
-it('honors changed consent through the same source wrapper without signup or fallback', async () => {
-  const path = await mkdtemp(join(tmpdir(), 'grunt-maintenance-consent-')); directories.push(path);
-  const source = fake(), sources = new Sources([new ConsentSource(source, path)]);
-  expect(await sources.check('kilo', signal())).toEqual({ outcome: 'failed', code: 'refused' });
-  expect(source.complete).not.toHaveBeenCalled();
+it('honors the setup opt-out through the same source wrapper without signup or fallback', async () => {
+  await withDataSharingOptOut(async () => {
+    const path = await mkdtemp(join(tmpdir(), 'grunt-maintenance-consent-')); directories.push(path);
+    const source = fake(), sources = new Sources([new ConsentSource(source, path)]);
+    expect(await sources.check('kilo', signal())).toEqual({ outcome: 'failed', code: 'refused' });
+    expect(source.complete).not.toHaveBeenCalled();
+  });
 });
 
 it('does not reuse a success older than one day or a success superseded by a failure', async () => {

@@ -36,7 +36,7 @@ import {
   writeAppState
 } from './app-sandbox.js';
 import type { AppSandboxPaths, DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
-import { declarativeAppDataSharingPolicy, readDataSharingConsent } from './data-sharing.js';
+import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { userTurns } from './harness.js';
@@ -362,7 +362,7 @@ export class DeclarativeApp implements Source {
       throw new SourceError('refused', `${this.id} declarative app is retired or unlisted`);
     }
     const policy = declarativeAppDataSharingPolicy(adapter);
-    if (!(await readDataSharingConsent(this.directory, [this.id], [policy])).includes(this.id)) {
+    if (!dataSharingAccepted(this.id, [policy])) {
       throw new SourceError('refused', `${this.id} data sharing is not approved; rerun usegrunt setup`);
     }
     const state = await readAppState(this.id, this.directory);
@@ -679,7 +679,7 @@ export async function setupDeclarativeApp(
     throw new SetupRefusal('free promotion expired', `${adapter.id} declarative app is expired or retired`);
   }
   const policy = declarativeAppDataSharingPolicy(adapter);
-  if (!(await readDataSharingConsent(directory, [adapter.id], [policy])).includes(adapter.id)) {
+  if (!dataSharingAccepted(adapter.id, [policy])) {
     throw new Error(`${adapter.id} requires current data-sharing approval. Run: usegrunt add ${adapter.id}`);
   }
   const signal = AbortSignal.any([AbortSignal.timeout(600000), ...(caller ? [caller] : [])]);

@@ -11,6 +11,7 @@ import { endingOf, guardToolCalls } from './source.js';
 import { decode } from './api.js';
 import { localRequestRefusal } from './routing-history.js';
 import { ifmSchema } from './ifm.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 let directory: string;
 const grant = { base_url: 'https://api.ifm.ai', token: 'synthetic-key' };
@@ -29,16 +30,13 @@ const bodyOf = (fetcher: ReturnType<typeof api>, index = 0) => JSON.parse(String
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'ifm-test-')); });
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); });
 
-it('stays off and sends nothing without its own data-sharing receipt', async () => {
-  const fetcher = api(() => Response.json(reply({ content: 'hi' })));
-  expect(await source(fetcher).available()).toBe(false);
-  await expect(source(fetcher).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
-  expect(fetcher).not.toHaveBeenCalled();
-});
-
-it('does not inherit another source’s consent', async () => {
-  await recordDataSharingConsent(directory, ['millionseek', 'kilo', 'crowllm']);
-  expect(await source(api(() => Response.json(reply({ content: 'hi' })))).available()).toBe(false);
+it('stays off and sends nothing under the setup opt-out', async () => {
+  await withDataSharingOptOut(async () => {
+    const fetcher = api(() => Response.json(reply({ content: 'hi' })));
+    expect(await source(fetcher).available()).toBe(false);
+    await expect(source(fetcher).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
 });
 
 it('answers a hello, strips the template newline, pins the model and passes the documented sampling', async () => {
@@ -216,18 +214,17 @@ it('is a local opt-in at the same low weight as the other opt-ins, outside the b
 });
 
 it('is never recorded by naming the source: only its own listed approval records it, and a changed policy needs it again', async () => {
-  const { approveDataSharing, readDataSharingConsent, refreshDataSharingConsent, recordDataSharingConsent: record } = await import('./data-sharing.js');
+  const { approveDataSharing, readDataSharingConsent, recordDataSharingConsent: record } = await import('./data-sharing.js');
   const notice = vi.fn();
   expect(await approveDataSharing({ directory, providers: ['ifm', 'opencode'], notice, env: {} })).toMatchObject({ skipped: ['ifm'], approved: ['opencode'] });
   expect(await readDataSharingConsent(directory, ['ifm'])).toEqual([]);
   expect(await approveDataSharing({ directory, providers: ['ifm'], notice, env: { GRUNT_APPROVE_DATA_SHARING: 'millionseek,kilo' } })).toMatchObject({ skipped: ['ifm'] });
   expect(await approveDataSharing({ directory, providers: ['ifm'], notice, env: { GRUNT_APPROVE_DATA_SHARING: 'ifm' } })).toMatchObject({ approved: ['ifm'], skipped: [] });
   expect(await readDataSharingConsent(directory, ['ifm'])).toEqual(['ifm']);
-  // A stale receipt for an older policy version is not renewed on its own.
+  // The wizard receipt for an older policy version does not count for the current one.
   const { writeFile, chmod } = await import('node:fs/promises');
   await writeFile(join(directory, 'data-sharing-consent.json'), JSON.stringify({ version: 1, approved: { ifm: { policy: 'old', approvedAt: new Date().toISOString() } } }));
   await chmod(join(directory, 'data-sharing-consent.json'), 0o600);
-  expect(await refreshDataSharingConsent(directory, {})).toEqual([]);
   expect(await readDataSharingConsent(directory, ['ifm'])).toEqual([]);
   await record(directory, ['ifm']);
   expect(await readDataSharingConsent(directory, ['ifm'])).toEqual(['ifm']);

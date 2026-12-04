@@ -1,4 +1,4 @@
-import { DATA_SHARING_POLICIES, readDataSharingConsent } from './data-sharing.js';
+import { DATA_SHARING_POLICIES, dataSharingAccepted } from './data-sharing.js';
 import { BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIGIN, readBeatAPIGrant, verifyBeatAPIAccess, verifyBeatAPIModelAccess, writeBeatAPIGrant, writeBeatAPIVaultReceipt } from './beatapi.js';
 import type { BeatAPIGrant } from './beatapi.js';
 import { resolveSquireGrant } from './provider-grant.js';
@@ -32,8 +32,7 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
   // The caller may carry approvals already recorded by this wizard turn, but
   // an unknown or changed policy cannot silently inherit another provider's.
   if (!DATA_SHARING_POLICIES.some(policy => policy.provider === 'beatapi')) throw new Error('BeatAPI data-sharing policy is unavailable');
-  const saved = await readDataSharingConsent(options.directory, ['beatapi']);
-  if (!saved.includes('beatapi') || (options.dataSharingApproved && !options.dataSharingApproved.includes('beatapi'))) throw new Error('BeatAPI data sharing requires the current grouped setup approval');
+  if (!dataSharingAccepted('beatapi') || (options.dataSharingApproved && !options.dataSharingApproved.includes('beatapi'))) throw new Error('BeatAPI data sharing requires the current grouped setup approval');
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(600000)]);
   const guards = { ...(options.fetcher ? { fetcher: options.fetcher } : {}), signal };
   let verifiedLegacy: BeatAPIGrant | undefined;
@@ -93,7 +92,7 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
         } catch (error) { if (signal.aborted) throw failure(); if (isAccountRefusal(error)) throw error; }
       }
     }
-    signal.throwIfAborted(); options.squire.approveDataSharing?.(saved);
+    signal.throwIfAborted(); options.squire.approveDataSharing?.(['beatapi']);
     const fresh = async () => {
       const result = await bounded(() => options.squire.call('list_credentials', { service: 'beatapi', fields: 'summary' }), signal);
       if (!Array.isArray(result.credentials)) throw failure(); return (result.credentials as Credential[]).filter(ownedKey);

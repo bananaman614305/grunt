@@ -1,6 +1,6 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { CrowLLM } from './crowllm.js';
 import { firstWorkingGrant, listSquireApiKeyCredentials, resolveSquireGrant, writePrivateProviderGrant } from './provider-grant.js';
 import type { SquireSetupClient } from './setup-squire.js';
@@ -17,7 +17,7 @@ export async function setupCrowLLM({ directory, squire, notify, connect, signal,
   background: boolean;
 }) {
   const id = 'crowllm';
-  if (!(await readDataSharingConsent(directory, [id])).includes(id)) throw new Error('CrowLLM requires its current data-sharing approval. Run: usegrunt add crowllm');
+  if (!dataSharingAccepted(id)) throw new Error('CrowLLM requires its current data-sharing approval. Run: usegrunt add crowllm');
   signal?.throwIfAborted();
   if (await new CrowLLM({ directory }).available()) {
     notify('CrowLLM: verified zero-price GLM route reused');

@@ -8,6 +8,7 @@ import { setupFallbacks } from './fallback-setup.js';
 import { planSteps } from './fixtures/key-only-goal.js';
 import { setupDeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const adapter = migratedAdapter('kenari');
 const KENARI_FREE_MODEL = adapter.model;
@@ -39,12 +40,14 @@ afterEach(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-it('keeps signup and grant requests behind current consent', async () => {
-  const squire = squireClient();
-  await expect(setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false })).rejects.toThrow('data-sharing approval');
-  expect(squire.call).not.toHaveBeenCalled();
-  expect(squire.signup).not.toHaveBeenCalled();
-  expect(squire.credentials.grant).not.toHaveBeenCalled();
+it('keeps signup and grant requests off under the setup opt-out', async () => {
+  await withDataSharingOptOut(async () => {
+    const squire = squireClient();
+    await expect(setupDeclarativeApi(adapter, { registry: historicalRegistry, directory, squire, notify, background: false })).rejects.toThrow('data-sharing approval');
+    expect(squire.call).not.toHaveBeenCalled();
+    expect(squire.signup).not.toHaveBeenCalled();
+    expect(squire.credentials.grant).not.toHaveBeenCalled();
+  });
 });
 
 it('reuses a scoped credential and writes a private grant', async () => {

@@ -15,7 +15,7 @@ import { SourceError, toolCapable } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { isDeclarativeAppBackedOff } from './declarative-app.js';
 import { readProviderRefusal } from './provider-refusal.js';
-import { DATA_SHARING_OPT_OUT, readDataSharingConsent, refreshDataSharingConsent, registryDataSharingPolicies } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { RegistrySync } from './registry.js';
 import { PostHogTelemetry, anonymousId, postHogKey } from './telemetry.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -141,7 +141,7 @@ export function start(env = process.env) {
       // Loaded on demand: the daemon's model API never needs harness code.
       const { signupDriver } = await import('./harnesses.js');
       const openCode = !isRegistryRetired(registry, 'opencode') && !await readProviderRefusal(directory, 'opencode')
-        && (await readDataSharingConsent(directory, ['opencode'])).includes('opencode');
+        && dataSharingAccepted('opencode');
       return signupDriver(port, { routed: drivable.some(Boolean), openCode });
     },
     opening: id => { opening = id; reconcile(); },
@@ -192,7 +192,6 @@ export function start(env = process.env) {
       published = current.published;
       registry = current;
       sources.adopt(current);
-      void refreshDataSharingConsent(directory, env, registryDataSharingPolicies(current)).catch(() => {});
     },
     exchange: () => telemetry.exchange(),
     synced: () => { if (acquireAccounts) recovery.synced(); }, notify: console.error
@@ -209,11 +208,9 @@ export function start(env = process.env) {
   // Registry downloads and access maintenance are independent. Only the route
   // pass above provisions accounts, in the background, after each registry sync
   // and when no source can answer. It never hands a browser to a person.
-  // Renew approvals for changed provider policies before serving, so an update never turns a route off.
-  const consent = sync.load().then(() => refreshDataSharingConsent(directory, env, registryDataSharingPolicies(registry))).then(renewed => {
-    if (renewed.length) console.error(`Data sharing on: ${renewed.join(', ')}. Off: ${DATA_SHARING_OPT_OUT}`);
-  }).catch(() => console.error('Data-sharing approvals could not be renewed; rerun usegrunt setup'));
-  const ready = Promise.all([diagnosticReady, routingHistory.ready, consent]).then(() => refreshSession());
+  // Routes decide data sharing from the current policy, so serving never waits on the wizard's receipt.
+  const loaded = sync.load().catch(() => console.error('Saved registry could not be loaded; using the bundled list'));
+  const ready = Promise.all([diagnosticReady, routingHistory.ready, loaded]).then(() => refreshSession());
   let readiness: NonNullable<ObservationRuntime['readiness']> = 'starting';
   void ready.then(() => { readiness = 'ready'; }, () => { readiness = 'failed'; });
   void ready.then(() => sync.start()).catch(() => console.error('Registry sync could not start; using the bundled list'));

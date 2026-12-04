@@ -1,6 +1,6 @@
 import { configRoot } from '../brand.js';
 import { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
@@ -72,7 +72,7 @@ export class CrowLLM implements Source {
   }
 
   private async verifyFreeGrant(signal?: AbortSignal): Promise<FreeApiGrant> {
-    if (!(await readDataSharingConsent(this.directory, [this.id])).includes(this.id)) throw unconfiguredRefusal();
+    if (!dataSharingAccepted(this.id)) throw unconfiguredRefusal();
     let grant: FreeApiGrant;
     try { grant = validateProviderGrant(await (this.options.loadGrant?.() ?? readFreeApiGrant(this.id, this.directory))); }
     catch (error) {

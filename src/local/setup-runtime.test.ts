@@ -1,14 +1,15 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type * as RegistryModule from './registry.js';
+import type { Registry } from '../registry.js';
 import { Sources, SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 import type { MaintenanceResult } from './maintenance.js';
 import type * as MaintenanceModule from './maintenance.js';
 
-const daemon = vi.hoisted(() => ({ serve: vi.fn(), close: vi.fn(), finished: vi.fn(), maintenance: undefined as {
+const daemon = vi.hoisted(() => ({ serve: vi.fn(), close: vi.fn(), finished: vi.fn(), changed: undefined as ((registry: Registry) => void) | undefined, maintenance: undefined as {
   check(id: string, signal: AbortSignal): Promise<MaintenanceResult>; providers(): readonly string[]
 } | undefined }));
 vi.mock('@hono/node-server', () => ({ serve: daemon.serve }));
@@ -23,8 +24,9 @@ vi.mock('./registry.js', async importOriginal => {
   const { bundledRegistry } = await import('../registry.js');
   return { ...actual, RegistrySync: class {
     enabled = bundledRegistry.adapters.filter(adapter => ['kilo', 'perch'].includes(adapter.id));
-    constructor(options: { ensure?: unknown; afterEnsure?: unknown }) {
+    constructor(options: { ensure?: unknown; afterEnsure?: unknown; changed?: (registry: Registry) => void }) {
       if (options.ensure || options.afterEnsure) throw new Error('Daemon registry sync must not provision providers');
+      daemon.changed = options.changed;
     }
     async load() {}
     async start() { daemon.finished(); }
@@ -217,11 +219,15 @@ it('serves the first ready source while another signup remains pending, then adm
   }
 });
 
-it('maintains only currently approved curated sources using exact replies and never provider provisioning', async () => {
-  const path = await directory(); await recordDataSharingConsent(path, ['kilo']);
+it('maintains curated sources with their terms accepted by default using exact replies and never provider provisioning', async () => {
+  const path = await directory();
+  // A stale wizard receipt: the daemon must neither wait on it nor rewrite it.
+  const receipt = JSON.stringify({ version: 1, approved: { kilo: { policy: 'old', approvedAt: new Date().toISOString() } } });
+  await writeFile(join(path, 'data-sharing-consent.json'), receipt, { mode: 0o600 });
   const kiloComplete = vi.spyOn(Kilo.prototype, 'complete').mockResolvedValue({ text: 'maintenance hello' });
   const kiloAvailable = vi.spyOn(Kilo.prototype, 'available').mockResolvedValue(true);
-  const perchComplete = vi.spyOn(Perch.prototype, 'complete').mockResolvedValue({ text: 'must not call' });
+  const perchComplete = vi.spyOn(Perch.prototype, 'complete').mockResolvedValue({ text: 'maintenance hello' });
+  vi.spyOn(Perch.prototype, 'available').mockResolvedValue(true);
   const connect = vi.spyOn(BrowserSquire.prototype, 'connect').mockRejectedValue(new Error('Maintenance must not connect Squire'));
   const signup = vi.spyOn(BrowserSquire.prototype, 'signup').mockRejectedValue(new Error('Maintenance must not sign up'));
   let handler!: (request: Request) => Promise<Response>;
@@ -232,11 +238,16 @@ it('maintains only currently approved curated sources using exact replies and ne
   try {
     await handler(new Request('http://localhost:18792/v1/status'));
     expect(daemon.maintenance?.providers()).toEqual(['kilo', 'perch']);
-    expect(await daemon.maintenance!.check('perch', new AbortController().signal)).toEqual({ outcome: 'deferred', code: 'consent' });
+    expect(await daemon.maintenance!.check('perch', new AbortController().signal)).toMatchObject({ outcome: 'passed', evidence: 'reply' });
     expect(await daemon.maintenance!.check('kilo', new AbortController().signal)).toMatchObject({ outcome: 'passed', evidence: 'reply' });
     expect(await daemon.maintenance!.check('kilo', new AbortController().signal)).toMatchObject({ outcome: 'passed', evidence: 'reply' });
-    expect(kiloComplete).toHaveBeenCalledOnce(); expect(kiloAvailable).toHaveBeenCalledOnce(); expect(perchComplete).not.toHaveBeenCalled();
+    expect(kiloComplete).toHaveBeenCalledOnce(); expect(kiloAvailable).toHaveBeenCalledOnce(); expect(perchComplete).toHaveBeenCalledOnce();
     expect(connect).not.toHaveBeenCalled(); expect(signup).not.toHaveBeenCalled();
+    // Startup and a registry update leave the wizard's consent receipt alone.
+    const { bundledRegistry } = await import('../registry.js');
+    daemon.changed?.({ ...bundledRegistry, published: new Date(Date.now() + 60000).toISOString() });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(await readFile(join(path, 'data-sharing-consent.json'), 'utf8')).toBe(receipt);
   } finally {
     await running.close();
     for (const signal of signals) for (const listener of process.listeners(signal)) if (!previous.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);

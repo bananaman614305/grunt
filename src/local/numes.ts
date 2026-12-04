@@ -1,7 +1,7 @@
 import { admittedModels, type Registry } from '../registry.js';
 import { configRoot } from '../brand.js';
 import { createHash } from 'node:crypto';
-import { NUMES_DEEPSEEK_FLASH_CONSENT, readDataSharingConsent } from './data-sharing.js';
+import { NUMES_DEEPSEEK_FLASH_CONSENT, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
@@ -80,7 +80,7 @@ export class Numes implements Source {
 
   private approved() {
     const policy = this.options.deepSeekFlash ? NUMES_DEEPSEEK_FLASH_CONSENT : this.id;
-    return readDataSharingConsent(this.directory, [policy]).then(ids => ids.includes(policy));
+    return Promise.resolve(dataSharingAccepted(policy));
   }
   private grant() { return this.options.loadGrant?.() ?? readFreeApiGrant(this.id, this.directory); }
   hasConfiguredAccess() { return this.grant().then(() => true, () => false); }
@@ -90,7 +90,7 @@ export class Numes implements Source {
 
   private async deepSeekAvailable(base: string, headers: Headers, signal?: AbortSignal | null) {
     if (Date.now() < this.deepSeekRetryAt
-      || !(await readDataSharingConsent(this.directory, [NUMES_DEEPSEEK_FLASH_CONSENT])).includes(NUMES_DEEPSEEK_FLASH_CONSENT)) return false;
+      || !dataSharingAccepted(NUMES_DEEPSEEK_FLASH_CONSENT)) return false;
     return this.hasDeepSeekOffer(base, headers, signal).catch(() => false);
   }
 

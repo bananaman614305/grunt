@@ -112,12 +112,6 @@ it.each(['runcrate'] as const)('does not keep %s access when the browser refuses
   await expect(stat(join(directory, `${provider}.json`))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-it.each(['runcrate'] as const)('requires grouped approval before connecting Squire for %s', async provider => {
-  const connect = vi.spyOn(BrowserSquire.prototype, 'connect');
-  await expect(setup(() => {}, [provider], { directory })).rejects.toThrow('grouped setup approval');
-  expect(connect).not.toHaveBeenCalled();
-});
-
 it('preserves existing APInex state while refusing new provisioning even with saved sharing approval', async () => {
   const saved = JSON.stringify({ base_url: 'https://synthetic.test/apinex', token: 'synthetic-private-grant', free_account_verified: true });
   const path = join(directory, 'apinex.json');
@@ -153,13 +147,12 @@ it('starts Runcrate and Zro concurrently, rejects retired APInex, and isolates a
   expect(connect).toHaveBeenCalledOnce();
 });
 
-it('skips unapproved free API providers before any browser or setup work while allowing Zro', async () => {
+it('accepts free API terms by default and sets up every active provider without a saved approval', async () => {
   const squire = { signup: vi.fn(), credentials: { list: vi.fn(), grant: vi.fn() }, runs: { start: vi.fn(), get: vi.fn() } };
   const setupProvider = vi.fn<typeof setup>(async () => ({}));
-  const result = await setupFallbacks({ directory, adapters: ['runcrate', 'apinex', 'zro'], run: vi.fn(), notify: vi.fn(), squire, setupProvider });
-  expect(result).toEqual({ unavailable: ['runcrate', 'apinex'] });
-  expect(setupProvider).toHaveBeenCalledTimes(1);
-  expect(setupProvider).toHaveBeenCalledWith(expect.any(Function), ['zro'], expect.any(Object));
+  const result = await setupFallbacks({ directory, adapters: ['runcrate', 'apinex', 'zro'], run: vi.fn(), notify: vi.fn(), squire, connect: vi.fn(async () => {}), setupProvider });
+  expect(result).toEqual({ unavailable: ['apinex'] });
+  expect(setupProvider.mock.calls.map(call => call[1]).sort()).toEqual([['runcrate'], ['zro']]);
   expect(squire.signup).not.toHaveBeenCalled();
 });
 

@@ -113,7 +113,7 @@ it('does not occupy a provider worker while an observer verifies a ready route',
   await expect(pending).resolves.toEqual({ unavailable: [] });
 });
 
-it('settles retired, unapproved and failed providers once without claiming readiness', async () => {
+it('settles retired and failed providers once without claiming readiness', async () => {
   const events: [string, boolean][] = [], setupProvider = vi.fn<NonNullable<Options['setupProvider']>>(async (_notify, providers) => {
     if (providers?.includes('zro')) throw new Error('Provider refused free access');
     return {};
@@ -121,11 +121,11 @@ it('settles retired, unapproved and failed providers once without claiming readi
   const options = await fixture({ adapters: ['kilo', 'kilo', 'zro', 'freebuff', 'apinex', 'beatapi', 'opencode'],
     dataSharingApproved: ['kilo'], setupProvider, onSettled: (id, available) => { events.push([id, available]); }
   });
-  await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: ['zro', 'freebuff', 'apinex', 'beatapi', 'opencode'] });
+  await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: ['zro', 'freebuff', 'apinex'] });
   expect(events.sort()).toEqual([
-    ['apinex', false], ['beatapi', false], ['freebuff', false], ['kilo', true], ['opencode', false], ['zro', false]
+    ['apinex', false], ['beatapi', true], ['freebuff', false], ['kilo', true], ['opencode', true], ['zro', false]
   ]);
-  expect(setupProvider.mock.calls.map(([, providers]) => providers?.[0]).sort()).toEqual(['kilo', 'zro']);
+  expect(setupProvider.mock.calls.map(([, providers]) => providers?.[0]).sort()).toEqual(['beatapi', 'kilo', 'zro']);
 });
 
 it('waits for other providers and observers before surfacing a callback failure and closing Squire', async () => {

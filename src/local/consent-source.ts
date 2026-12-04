@@ -1,5 +1,5 @@
 import { DelegatingSource } from './delegating-source.js';
-import { readDataSharingConsent } from './data-sharing.js';
+import { dataSharingAccepted } from './data-sharing.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
@@ -7,7 +7,7 @@ import type { ModelRequest, Source } from './source-contract.js';
 // existing grant. A daemon cannot silently keep sharing after approval changes.
 export class ConsentSource extends DelegatingSource {
   constructor(source: Source, private directory: string) { super(source); }
-  private async approved() { return (await readDataSharingConsent(this.directory, [this.id])).includes(this.id); }
+  private async approved() { return dataSharingAccepted(this.id); }
   async available(signal?: AbortSignal) { return await this.approved() && await super.available(signal); }
   async healthCheck(signal?: AbortSignal) {
     if (!await this.approved()) return false;

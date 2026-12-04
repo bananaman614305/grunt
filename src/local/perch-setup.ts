@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import * as Perch from './perch.js';
 import { runPerchCommand, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcesses } from './perch-process.js';
-import { DATA_SHARING_POLICIES, readDataSharingConsent } from './data-sharing.js';
+import { acceptedDataSharing, DATA_SHARING_POLICIES, dataSharingAccepted } from './data-sharing.js';
 import { removeGroupWrite } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
 import { npmInstallCommand, privateDirFixCommand, tarInstallCommand } from './dependency-hints.js';
@@ -175,8 +175,7 @@ async function nativeLogin(options: PerchSetupOptions, signal: AbortSignal, expe
 
 /** Foreground verifies normal Starter activation; background only reuses verified native state. */
 export async function setupPerch(options: PerchSetupOptions): Promise<'reused' | void> {
-  const approved = [...new Set([...(options.dataSharingApproved ?? []), ...await readDataSharingConsent(options.directory, DATA_SHARING_POLICIES.map(policy => policy.provider))])];
-  if (!approved.includes('perch')) throw new Error('Perch data sharing requires the grouped setup approval. Run: usegrunt add perch');
+  if (!dataSharingAccepted('perch')) throw new Error('Perch data sharing requires the grouped setup approval. Run: usegrunt add perch');
   const deadline = new AbortController(), signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
   const timer = setTimeout(() => deadline.abort(), 600000);
   const paths = Perch.perchPaths(options.directory);
@@ -188,7 +187,8 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
     if (signal.aborted) throw setupFailure();
     if (options.background) await Perch.verifyPerchInstallation(options.directory, signal);
     else {
-      options.squire.approveDataSharing?.(approved);
+      // Keep the registry-aware list from setup so a parallel registry-only signup keeps its acceptance.
+      options.squire.approveDataSharing?.([...new Set([...(options.dataSharingApproved ?? []), ...acceptedDataSharing(DATA_SHARING_POLICIES.map(policy => policy.provider))])]);
       await (options.install ?? installPerch)(options.directory, { signal, ...(options.fetcher ? { fetcher: options.fetcher } : {}), ...(options.processes ? { command: options.processes.command } : {}) });
     }
     stage = 'startup isolation check';

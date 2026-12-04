@@ -91,11 +91,6 @@ it('rejects a FIFO receipt without blocking or reading it', async () => {
   await expect(readPerchFreePlanReceipt(directory)).rejects.toMatchObject({ code: 'logged_out' });
 });
 async function renameForTest(from: string, to: string) { const bytes = await readFile(from); await writeFile(to, bytes, { mode: 0o600 }); await rm(from); }
-it('requires stored current provider consent before any native process', async () => {
-  await rm(join(directory, 'data-sharing-consent.json')); const f = fake(), s = source(f.processes);
-  expect(await s.available()).toBe(false); await expect(s.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
-  expect(f.acp).not.toHaveBeenCalled(); expect(f.command).not.toHaveBeenCalled();
-});
 it('checks core installation hashes and refuses unsafe native-auth file metadata', async () => {
   await verifyPerchInstallation(directory); expect(verifyPerchCoreFiles).toHaveBeenCalledWith(perchPaths(directory).package, PERCH_CORE_SHA256, expect.any(AbortSignal));
   await chmod(perchPaths(directory).authFile, 0o644); const f = fake(); expect(await source(f.processes).available()).toBe(false); expect(f.acp).not.toHaveBeenCalled();

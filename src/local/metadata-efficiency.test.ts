@@ -9,6 +9,7 @@ import { measureCurrentMetadata } from '../../scripts/metadata-benchmark.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
 import { MetadataFlights } from './metadata-flight.js';
+import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const darusAdapter = migratedAdapter('darus');
 const DARUS_HOST = new URL(darusAdapter.declarative.baseUrl).hostname;
@@ -138,12 +139,13 @@ it('retains Darus protected-balance and exact-offer validation for shared checks
   }
 });
 
-it.each(['beatapi', 'darus'] as const)('rechecks source-specific consent before joining %s metadata', async kind => {
+it.each(['darus'] as const)('rechecks the setup opt-out before joining %s metadata', async kind => {
   const held = gate(), f = fixture(kind, async url => { await held.pending; return reply(url); });
   const first = f.source.available(); await vi.waitFor(() => expect(f.fetcher).toHaveBeenCalledTimes(1));
-  await rm(join(directory, 'data-sharing-consent.json'));
-  expect(await f.source.available()).toBe(false);
-  await expect(f.source.complete(request(kind), new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
+  await withDataSharingOptOut(async () => {
+    expect(await f.source.available()).toBe(false);
+    await expect(f.source.complete(request(kind), new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
+  });
   expect(f.fetcher).toHaveBeenCalledTimes(1); held.release(); await first; await f.source.close();
 });
 
