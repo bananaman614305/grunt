@@ -1,4 +1,5 @@
-import { mkdir, open, readFile, rm, stat } from 'node:fs/promises';
+import { readFile, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DelegatingSource } from './delegating-source.js';
@@ -16,13 +17,13 @@ import { currentDiagnosticContext } from './diagnostic-types.js';
 // person clears it with `usegrunt add <provider> --force`. Routing treats a refusal as a short bench
 // only: automatic routing skips the source for ROUTING_REFUSAL_MS after the refusal, then sends one
 // real request again, and a request that names the source always reaches it. A success clears the record.
-// Each provider has its own marker file, written by atomic rename and cleared by
-// removal, so concurrent setup runs never rewrite another provider's record.
+// Each provider has its own marker file, written by atomic rename; a success clears it by id (below), and
+// `usegrunt add <provider> --force` removes it. Concurrent setup runs never rewrite another provider's record.
 const DIRECTORY = 'refused-providers';
 export const ROUTING_REFUSAL_MS = 15 * 60 * 1000;
 // `routed` marks a refusal of a real routed request. Only those keep a route out of automatic routing;
 // a refusal seen by an availability read or a maintenance check is recorded for setup and status only.
-export interface ProviderRefusal { reason: string; http_status?: number; refused_at: string; routed?: boolean }
+export interface ProviderRefusal { id?: string; reason: string; http_status?: number; refused_at: string; routed?: boolean }
 const markerPath = (directory: string, provider: string) => {
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(provider) || provider.includes('..')) throw new Error('Invalid provider id');
   return join(directory, DIRECTORY, `${provider}.json`);
@@ -64,11 +65,32 @@ export async function bannedResponse(response: Response): Promise<boolean> {
   return isAccountRefusalText(Buffer.concat(chunks).toString('utf8'));
 }
 
+// Every refusal record carries a unique id. A success never deletes a record: it writes a clearance naming the
+// id of the record it may clear. A record is active while no clearance names it, so a clearance written late
+// (by a paused or slow process) can only clear the record it saw, never a newer one written meanwhile.
+const clearancePath = (directory: string, provider: string) => markerPath(directory, provider).replace(/\.json$/, '.cleared.json');
+const refusalIdentity = (refusal: Partial<ProviderRefusal>) => refusal.id ?? `at:${String(refusal.refused_at)}`;
+function clearedId(directory: string, provider: string) {
+  try { return (JSON.parse(readFileSync(clearancePath(directory, provider), 'utf8')) as { id?: unknown } | null)?.id; }
+  catch { return undefined; }
+}
+// The active refusal record, read synchronously for routing decisions. A damaged record counts as present.
+export function activeProviderRefusal(directory: string, provider: string): Partial<ProviderRefusal> | undefined {
+  const path = markerPath(directory, provider);
+  if (!existsSync(path)) return undefined;
+  let refusal: Partial<ProviderRefusal>;
+  try { refusal = (JSON.parse(readFileSync(path, 'utf8')) as Partial<ProviderRefusal> | null) ?? {}; }
+  catch { return { reason: 'unreadable refusal record' }; }
+  return clearedId(directory, provider) === refusalIdentity(refusal) ? undefined : refusal;
+}
+
 export async function readProviderRefusal(directory: string, provider: string): Promise<ProviderRefusal | undefined> {
   const path = markerPath(directory, provider);
   try {
     const refusal = JSON.parse(await readFile(path, 'utf8')) as Partial<ProviderRefusal> | null;
-    if (refusal && typeof refusal.reason === 'string' && typeof refusal.refused_at === 'string') return refusal as ProviderRefusal;
+    if (refusal && typeof refusal.reason === 'string' && typeof refusal.refused_at === 'string') {
+      return clearedId(directory, provider) === refusalIdentity(refusal) ? undefined : refusal as ProviderRefusal;
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     // An unreadable or damaged marker still blocks signup until the person clears it.
@@ -77,56 +99,25 @@ export async function readProviderRefusal(directory: string, provider: string): 
   return { reason: 'unreadable refusal record', refused_at: new Date(0).toISOString() };
 }
 // Records the refusal and returns the error that stops setup for this provider.
-export async function recordProviderRefusal(directory: string, provider: string, error: unknown, routed = false): Promise<ProviderRefusedError> {
+export async function recordProviderRefusal(directory: string, provider: string, error: unknown, routed = false, id: string = randomUUID()): Promise<ProviderRefusedError> {
   if (error instanceof ProviderRefusedError && error.provider === provider) return error;
   const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
   const refusal: ProviderRefusal = {
+    id,
     reason: status === 403 ? 'HTTP 403' : 'account banned',
     ...(status !== undefined ? { http_status: status } : {}),
     refused_at: new Date().toISOString(),
     ...(routed ? { routed: true } : {})
   };
-  await withRefusalLock(directory, provider, () => writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(refusal)));
+  await writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(refusal));
   return new ProviderRefusedError(provider, refusal);
 }
-
-// Refusal writes and conditional removals for one provider run one at a time, across every process sharing the
-// directory, through an exclusive lock file. A lock older than REFUSAL_LOCK_STALE_MS belongs to a process that
-// died holding it and is broken.
-const REFUSAL_LOCK_WAIT_MS = 5000;
-const REFUSAL_LOCK_STALE_MS = 10000;
-export async function withRefusalLock<T>(directory: string, provider: string, work: () => Promise<T>): Promise<T> {
-  const path = `${markerPath(directory, provider)}.lock`;
-  await mkdir(join(directory, DIRECTORY), { recursive: true, mode: 0o700 });
-  const deadline = Date.now() + REFUSAL_LOCK_WAIT_MS;
-  for (;;) {
-    try { await (await open(path, 'wx', 0o600)).close(); break; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const held = await stat(path).then(info => Date.now() - info.mtimeMs, () => 0);
-      if (held > REFUSAL_LOCK_STALE_MS) { await rm(path, { force: true }); continue; }
-      if (Date.now() >= deadline) throw new Error(`Timed out waiting for the ${provider} refusal record`);
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-  }
-  try { return await work(); }
-  finally { await rm(path, { force: true }); }
-}
-
-// Removes the refusal record only when it was written before `startedAt` (the successful request's start), and
-// `allowed()` still holds, as one step under the refusal lock: a refusal recorded for a newer request is never
-// erased. `afterRead` is a test seam that runs between the read and the removal.
-export async function clearRefusalRecordedBefore(directory: string, provider: string, startedAt: number,
-  allowed: () => boolean = () => true, afterRead?: () => Promise<void>) {
-  return withRefusalLock(directory, provider, async () => {
-    const refusal = await readProviderRefusal(directory, provider);
-    await afterRead?.();
-    if (!refusal || !allowed() || Date.parse(refusal.refused_at) >= startedAt) return false;
-    await rm(markerPath(directory, provider), { force: true });
-    return true;
-  });
+// Clears exactly the refusal record with this id. A newer record, whatever its timestamp, stays active.
+export async function clearRefusalById(directory: string, provider: string, id: string) {
+  await writePrivateFileAtomic(clearancePath(directory, provider), JSON.stringify({ id }));
 }
 export async function clearProviderRefusal(directory: string, provider: string): Promise<boolean> {
+  await rm(clearancePath(directory, provider), { force: true });
   try { await rm(markerPath(directory, provider)); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
 }
@@ -139,31 +130,28 @@ export async function assertProviderNotRefused(directory: string, provider: stri
 // Switches a refused source off in the daemon until the refusal is cleared.
 export class RefusalSource extends DelegatingSource {
   constructor(source: Source, private directory: string, private now: () => number = Date.now) { super(source); }
-  override refusalRecorded() { return existsSync(markerPath(this.directory, this.id)); }
+  override refusalRecorded() { return activeProviderRefusal(this.directory, this.id) !== undefined; }
   // When a refused routed request stops keeping this route out of automatic routing.
   override refusalDeadline() {
-    const path = markerPath(this.directory, this.id);
-    if (!existsSync(path)) return undefined;
-    try {
-      const refusal = JSON.parse(readFileSync(path, 'utf8')) as Partial<ProviderRefusal> | null;
-      const refusedAt = refusal?.routed === true ? Date.parse(String(refusal.refused_at)) : NaN;
-      return Number.isFinite(refusedAt) ? refusedAt + ROUTING_REFUSAL_MS : undefined;
-    } catch { return undefined; /* A damaged record still blocks signup but not routing. */ }
+    const refusal = activeProviderRefusal(this.directory, this.id);
+    const refusedAt = refusal?.routed === true ? Date.parse(String(refusal.refused_at)) : NaN;
+    return Number.isFinite(refusedAt) ? refusedAt + ROUTING_REFUSAL_MS : undefined;
   }
   override accountRefused() {
     const deadline = this.refusalDeadline();
     return deadline !== undefined && this.now() < deadline;
   }
-  // Request order within this process: a success clears the refusal record only when its request started
-  // after the last refusal this wrapper recorded (and, across processes, after the record's time).
+  // Request order within this process: refusals this wrapper recorded, by the order their requests started.
   private sequence = 0;
-  private refusalSequence = 0;
-  private async run<T>(operation: () => Promise<T>, routed = false): Promise<T> {
+  private recorded = new Map<string, number>();
+  private async run<T>(operation: () => Promise<T>, routed = false, startedSequence = ++this.sequence): Promise<T> {
     try { return await operation(); }
     catch (error) {
       if (isAccountRefusal(error)) {
-        this.refusalSequence = ++this.sequence;
-        await recordProviderRefusal(this.directory, this.id, error, routed);
+        const id = randomUUID();
+        this.recorded.set(id, startedSequence);
+        if (this.recorded.size > 64) this.recorded.delete(this.recorded.keys().next().value!);
+        await recordProviderRefusal(this.directory, this.id, error, routed, id);
       }
       throw error;
     }
@@ -186,12 +174,17 @@ export class RefusalSource extends DelegatingSource {
     signal.throwIfAborted();
     // A maintenance check is not a routed request: its refusal is advisory for routing.
     const routed = currentDiagnosticContext()?.kind !== 'maintenance';
-    const startedSequence = ++this.sequence, startedAt = this.now();
-    const result = await this.run(() => super.complete(request, signal, output, beforeNativeWork), routed);
-    // The provider served this account, so a refusal recorded before this request started no longer holds.
-    // A refusal of a newer request stays.
-    if (startedSequence > this.refusalSequence && existsSync(markerPath(this.directory, this.id))) {
-      await clearRefusalRecordedBefore(this.directory, this.id, startedAt, () => startedSequence > this.refusalSequence).catch(() => false);
+    const startedSequence = ++this.sequence;
+    const atStart = activeProviderRefusal(this.directory, this.id);
+    const result = await this.run(() => super.complete(request, signal, output, beforeNativeWork), routed, startedSequence);
+    // The provider served this account. Clear the refusal that was active when this request started (even one
+    // written in the same clock tick), or one this process recorded for a request that started earlier. A
+    // refusal recorded for a newer request, here or in another process, stays.
+    const current = activeProviderRefusal(this.directory, this.id);
+    if (current) {
+      const id = refusalIdentity(current);
+      const earlier = (atStart && refusalIdentity(atStart) === id) || (this.recorded.get(id) ?? Infinity) < startedSequence;
+      if (earlier) await clearRefusalById(this.directory, this.id, id).catch(() => {});
     }
     return result;
   }
