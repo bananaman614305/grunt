@@ -304,6 +304,41 @@ process.stdin.on('data', part => {
   } finally { await source.close(); }
 }, 10000);
 
+it.skipIf(!realBwrap || !hasTmux)('matches a boxed TUI idle prompt followed by a bottom border rule', async () => {
+  const rule = '─'.repeat(50);
+  const fixture = `#!/usr/bin/env node
+process.stdin.setRawMode(true);
+const rule = ${JSON.stringify(rule)};
+const drawPrompt = () => process.stdout.write(rule + '\\n❯ \\r\\r\\n' + rule.slice(0, -1) + '\\r─\\r\\r\\n');
+process.stdout.write('\\x1b[?2004hHermes Agent\\n');
+drawPrompt();
+let input = '';
+process.stdin.on('data', part => {
+  input += part;
+  const match = /\\x1b\\[200~([\\s\\S]*)\\x1b\\[201~\\r/.exec(input);
+  if (!match) return;
+  input = '';
+  process.stdout.write('\\nWorking...\\n');
+  setTimeout(() => {
+    process.stdout.write('╭─ ⚕ Hermes ' + '─'.repeat(30) + '╮\\n    ' + match[1].trim() + '\\n╰' + '─'.repeat(42) + '╯\\n');
+    drawPrompt();
+  }, 150);
+});
+`;
+  const { source, chat, paths } = await setupTransport({
+    type: 'pty-tui', args: [], readyPattern: 'Hermes Agent', promptPattern: '^❯\\s*$', settleMs: 100,
+    submit: 'bracketed-paste',
+    output: { type: 'screen-idle', textPattern: '^╭─ ⚕ Hermes ─+╮\\s*\\n([\\s\\S]+)\\n╰─{40,}╯\\s*$' }
+  }, fixture, realBwrap!, 5000);
+  try {
+    const response = await chat('const double = x => x * 2;');
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(200);
+    expect(body.choices[0].message.content).toBe('const double = x => x * 2;');
+    expect(await readdir(paths.tmp)).toEqual([]);
+  } finally { await source.close(); }
+}, 10000);
+
 it.skipIf(!realBwrap || !hasTmux)('reads a screen reply on clean exit when the CLI has no ready prompt', async () => {
   const fixture = `#!/usr/bin/env node
 process.stdin.setRawMode(true);

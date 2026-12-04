@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, adapterFit, bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isLastResortAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, adapterFit, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isLastResortAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
 import type { Adapter } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
@@ -266,7 +266,7 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'inferbase', 'kyrune', 'tokenrouter', 'axforge'
+    'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab'
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper', 'zai']) {
@@ -629,6 +629,23 @@ it('publishes the new app transports only in v5 and skips future transports duri
   expect(validateRegistry(validateRegistry({ ...bundledRegistry, adapters: [future] })).adapters).toEqual([]);
 });
 
+it('validates and publishes the shipped v5-apps overlay with Hermes CLI only in v5', async () => {
+  const overlay = JSON.parse(await readFile(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
+  const v5 = publishedV5Registry(bundledRegistry, overlay);
+  expect(validateRegistry(v5)).toEqual(v5);
+  expect(Date.parse(v5.published)).toBeGreaterThan(Date.parse(bundledRegistry.published));
+  const hermes = v5.adapters.find(adapter => adapter.id === 'hermes');
+  expect(isDeclarativeAppAdapter(hermes)).toBe(true);
+  expect(hermes?.model).toBe('stepfun/step-3.7-flash:free');
+  expect(hermes?.declarativeApp?.installer).toEqual({ type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' });
+  expect(hermes?.declarativeApp?.transport.type).toBe('pty-tui');
+  expect(hermes?.declarativeApp?.auth.type).toBe('device-code');
+  expect(v5.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0)).toBeCloseTo(0.2);
+  for (const feed of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
+    expect(feed(v5).adapters.some(adapter => adapter.id === 'hermes')).toBe(false);
+  }
+});
+
 it.each([
   { ...httpTransport, apiPath: '//other.example/chat' },
   { ...httpTransport, healthPath: '/health/../admin' },
@@ -780,4 +797,70 @@ it('keeps native MCP opt-in on inference oneshot adapters and strips it from leg
     expect(project(registry).adapters[0]?.declarativeApp).toEqual(validDeclarativeApp.declarativeApp);
   }
   expect(publishedV1Registry(registry).adapters).toEqual([]);
+});
+
+it('validates structural candidate blockedGate walls, explicitly forbids captcha gates, and strips blockedGate from v1-v4 feeds', async () => {
+  const cardBlocked = {
+    ...validCandidate,
+    id: 'card-wall',
+    blockedGate: { reason: 'card' as const, checkedAt: '2026-12-03', notes: 'Requires upfront payment method.' }
+  };
+  const phoneBlocked = {
+    ...validCandidate,
+    id: 'phone-wall',
+    blockedGate: { reason: 'phone' as const, checkedAt: '2026-12-03T18:30:00.000Z' }
+  };
+  expect(candidateErrors(cardBlocked)).toEqual([]);
+  expect(candidateErrors(phoneBlocked)).toEqual([]);
+
+  const captchaError = candidateErrors({ ...validCandidate, blockedGate: { reason: 'captcha', checkedAt: '2026-12-03' } });
+  expect(captchaError).toContainEqual(expect.objectContaining({
+    field: 'blockedGate.reason',
+    rule: expect.stringContaining('captcha')
+  }));
+
+  for (const badGate of [
+    null,
+    'card',
+    [],
+    { reason: 'captcha', checkedAt: '2026-12-03T00:00:00Z' },
+    { reason: 'email', checkedAt: '2026-12-03' },
+    { reason: 'card', checkedAt: 'not-a-date' },
+    { reason: 'card', checkedAt: '2026-02-30' },
+    { reason: 'phone', checkedAt: '2026-13-01T00:00:00Z' },
+    { reason: 'card', checkedAt: '2026-12-03', notes: 'x'.repeat(501) },
+    { reason: 'card', checkedAt: '2026-12-03', notes: 'bad\u0000note' },
+    { reason: 'card', checkedAt: '2026-12-03', extra: true }
+  ]) {
+    expect(() => validateRegistry({ ...bundledRegistry, candidates: [{ ...validCandidate, blockedGate: badGate }] }))
+      .toThrow('Invalid adapter registry');
+  }
+
+  const registry = validateLegacyRegistry({
+    ...structuredClone(bundledRegistry),
+    candidates: [...(bundledRegistry.candidates ?? []), cardBlocked, phoneBlocked]
+  });
+  expect(publishedRegistry(registry).candidates?.find(c => c.id === 'card-wall')?.blockedGate)
+    .toEqual(cardBlocked.blockedGate);
+
+  for (const publish of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
+    const feed = validateRegistry(publish(registry));
+    expect(feed.candidates?.find(c => c.id === 'card-wall')).toBeDefined();
+    expect(feed.candidates?.every(c => !Object.hasOwn(c, 'blockedGate'))).toBe(true);
+  }
+
+  const path = await directory();
+  const inputPath = join(path, 'in.json');
+  await writeFile(inputPath, JSON.stringify(registry));
+  const { execFileSync } = await import('node:child_process');
+  for (const [flag, file] of [['--publish-v1', 'v1.json'], ['--publish-v2', 'v2.json'], ['--publish-v3', 'v3.json'], ['--publish', 'v4.json'], ['--publish-v5', 'v5.json']] as const) {
+    const outPath = join(path, file);
+    execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inputPath, flag, outPath], { stdio: 'pipe' });
+    const written = validateRegistry(JSON.parse(await readFile(outPath, 'utf8')));
+    if (flag === '--publish-v5') {
+      expect(written.candidates?.find(c => c.id === 'phone-wall')?.blockedGate).toEqual(phoneBlocked.blockedGate);
+    } else {
+      expect(written.candidates?.every(c => !Object.hasOwn(c, 'blockedGate'))).toBe(true);
+    }
+  }
 });

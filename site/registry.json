@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-03T18:42:00.002Z",
+  "published": "2026-12-04T02:20:00.002Z",
   "adapters": [
     {
       "id": "opencode",
@@ -414,6 +414,30 @@
       "name": "AxForge",
       "docs": "https://axforge.ai/pricing",
       "notes": "Verified Dec 2: account creation needs email code only (no captcha, no phone), but the console is gated: Add a card (free-token card check, nothing charged) or pay. /keys redirects to the card page, so no key without a card. Offer: 3M free serverless tokens every 30 days. Hosted in Stockholm / Malaga; no end date stated."
+    },
+    {
+      "id": "regolo",
+      "name": "Regolo.ai",
+      "signup": "https://dashboard.regolo.ai",
+      "models": [
+        "deepseek-v4.1-flash",
+        "glm5.3"
+      ],
+      "docs": "https://regolo.ai/privacy-policy/",
+      "hints": "Open https://dashboard.regolo.ai (redirects to sso.regolo.ai Keycloak registration). Dismiss the cookie banner, enter Email and Birth Date, complete the ALTCHA check (never bypass), verify email, and open Virtual Keys in the dashboard. Create one key named grunt with all models enabled and copy it so it is stored. Stay strictly on the 30-day free trial (1M tokens/day, EU ZDR, no card); never add a payment method. Base URL https://api.regolo.ai/v1.",
+      "notes": "30-day free trial (1M tokens/day, EU ZDR, no card). Live Dec 3 /v1/models verified deepseek-v4.1-flash (3x) and glm5.3 (5x). Hands-free Squire signup deferred at sso.regolo.ai registration by ALTCHA anti-bot check and Birth Date field; retryable via human browser handoff."
+    },
+    {
+      "id": "amd-tokenlab",
+      "name": "AMD Token Lab",
+      "signup": "https://notebooks.amd.com/",
+      "models": [
+        "DeepSeek-V4.1-Flash-1017",
+        "GLM-5.3"
+      ],
+      "docs": "https://developer.amd.com/ai-developer-program/",
+      "hints": "Open https://notebooks.amd.com/, reject optional cookies, and choose 'AMD AI Developer Program (Global) Login' -> 'Create Account' to join the free AMD AI Developer Program (no card). After email verification, sign back in to notebooks.amd.com / Token Lab, generate a free API key named grunt, and copy it so it is stored. Base URL https://api.tokenlab.amd.com/v1. Benchmark decode speed before promoting as fit: great.",
+      "notes": "Free AMD AI Developer Program (~10 points/key, 20 RPM, 30d + 15d ext, no card). Live Dec 3 api.tokenlab.amd.com/v1/models returned 401 invalid_api_key. Hands-free Squire signup deferred on ai-dev-program-sign-up-form.html by Akamai anti-bot block (Reference ID 0.45abd617.1796346801.8bda677a); retryable via human browser."
     }
   ],
   "retired": [
