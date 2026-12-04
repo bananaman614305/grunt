@@ -562,7 +562,7 @@ export const ADAPTER_RULES = {
   install: `must be the shipped installer for a shipped adapter id, ${DECLARATIVE_OPENAI_INSTALL}, ${DECLARATIVE_APP_INSTALL}, another declarative:<type>, or npm:<package>`,
   signup: 'must be an https URL without credentials; required and public DNS only for a declarative adapter',
   model: `must be a non-blank string; required (at most ${MODEL_MAX} characters) for a declarative adapter; a single-model shipped adapter keeps its shipped model`,
-  models: `only opencode may list models: 1 to ${MODELS_MAX} distinct non-blank strings, without model`,
+  models: `only opencode and kilo may list models: 1 to ${MODELS_MAX} distinct non-blank strings, without model`,
   fit: `must be one of ${FITS.join(', ')}`,
   toolQualified: 'must be a boolean based on the coding tool-call qualification probe',
   status: `must be one of ${STATUSES.join(', ')}`,
@@ -979,7 +979,7 @@ export function adapterErrors(value: unknown): RegistryError[] {
   check(modalities && modalities.length && modalities.every(m => MODALITIES.includes(m as never)) && new Set(modalities).size === modalities.length, 'modalities');
   check(typeof a.install === 'string' && (NPM_INSTALL.test(a.install) || known && a.install === installers[id as string] || !known && !disabled && (declarativeInstall || declarativeAppInstall || futureDeclarative)), 'install');
   check(a.model === undefined || nonBlank(a.model), 'model');
-  check(a.models === undefined || a.id === 'opencode' && a.model === undefined && Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
+  check(a.models === undefined || (a.id === 'opencode' || a.id === 'kilo') && a.model === undefined && Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
     && a.models.every(nonBlank) && new Set(a.models).size === a.models.length, 'models');
   check(a.fit === undefined || FITS.includes(a.fit as never), 'fit');
   check(a.toolQualified === undefined || typeof a.toolQualified === 'boolean', 'toolQualified');
@@ -1230,6 +1230,10 @@ function legacyFeed(registry: Registry): Registry {
 
 export function previousCanonicalRegistry(registry: Registry): Registry {
   return { ...registry, adapters: registry.adapters.map(adapter => {
+    if (adapter.id === 'kilo' && adapter.models) {
+      const { models: _models, ...legacy } = adapter;
+      return legacy;
+    }
     if (!adapter.declarativeApp?.mcpToolProxy) return adapter;
     const { mcpToolProxy: _proxy, ...declarativeApp } = adapter.declarativeApp;
     return { ...adapter, declarativeApp };

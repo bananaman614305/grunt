@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, adapterFit, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isLastResortAdapter, isSupportedAdapter, knownAdapters, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, adapterFit, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isLastResortAdapter, isSupportedAdapter, knownAdapters, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
 import type { Adapter } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
@@ -71,15 +71,29 @@ it.each([
   { adapters: [bundledRegistry.adapters[0], bundledRegistry.adapters[0]] }
 ])('rejects invalid registries: %j', invalid => { expect(() => validateRegistry({ ...bundledRegistry, ...invalid })).toThrow(); });
 
-it('validates OpenCode model pools without ambiguous scalar settings', () => {
-  const opencode = bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!;
-  expect(opencode.models).toEqual(['deepseek-v4.1-flash-free']);
-  expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(Date.parse('2026-11-30T15:27:00.000Z'));
-  for (const invalid of [[], [''], ['big-pickle', 'big-pickle'], [123], ['valid', null]]) {
-    expect(() => validateRegistry({ ...bundledRegistry, adapters: [{ ...opencode, models: invalid }] })).toThrow();
+it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar settings', id => {
+  const registry = structuredClone(bundledRegistry);
+  const adapter = registry.adapters.find(a => a.id === id)!;
+  delete adapter.model;
+  adapter.models = id === 'kilo' ? ['example/promoted:free'] : ['big-pickle'];
+  expect(validateRegistry(registry).adapters.find(a => a.id === id)?.models).toEqual(adapter.models);
+  for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null]]) {
+    expect(adapterErrors({ ...adapter, models: invalid })).toContainEqual(expect.objectContaining({ field: 'models' }));
   }
-  expect(() => validateRegistry({ ...bundledRegistry, adapters: [{ ...opencode, model: 'big-pickle' }] })).toThrow();
-  expect(() => validateRegistry({ ...bundledRegistry, adapters: [{ ...bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!, models: ['big-pickle'] }] })).toThrow();
+  expect(adapterErrors({ ...adapter, model: adapter.models[0] })).toContainEqual(expect.objectContaining({ field: 'models' }));
+});
+
+it('publishes Kilo model pools only to feeds supporting them', () => {
+  const registry = structuredClone(bundledRegistry);
+  const kilo = registry.adapters.find(adapter => adapter.id === 'kilo')!;
+  delete kilo.model;
+  kilo.models = ['example/promoted:free'];
+  expect(publishedV5Registry(registry, { adapters: [] }).adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
+  for (const publish of [previousCanonicalRegistry, publishedV4Registry, publishedV3Registry, publishedV2Registry, publishedV1Registry]) {
+    const legacy = publish(registry);
+    expect(legacy.adapters.find(a => a.id === 'kilo')).toBeDefined();
+    expect(legacy.adapters.find(a => a.id === 'kilo')).not.toHaveProperty('models');
+  }
 });
 
 it('publishes the anonymous Reflection route as an ordinary curated source', () => {
