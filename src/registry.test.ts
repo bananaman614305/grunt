@@ -273,7 +273,7 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab'
+    'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab', 'telnyx', 'vectoree'
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper', 'zai']) {
@@ -298,6 +298,13 @@ it('preserves signup hints for a candidate awaiting promotion', () => {
   expect(axforge?.hints).toContain('id.atom9.com');
   expect(axforge?.hints).toContain('Unlock your free tokens, or pay');
   expect(axforge?.blockedGate).toMatchObject({ reason: 'card', checkedAt: '2026-12-02' });
+  const telnyx = (bundledRegistry.candidates ?? []).find(candidate => candidate.id === 'telnyx');
+  const vectoree = (bundledRegistry.candidates ?? []).find(candidate => candidate.id === 'vectoree');
+  expect(telnyx?.blockedGate).toBeUndefined();
+  expect(telnyx?.notes).toContain('10038');
+  expect(vectoree?.blockedGate).toBeUndefined();
+  expect(vectoree?.notes).toContain('HTTP 429');
+  expect(bundledRegistry.adapters.some(adapter => adapter.id === 'telnyx' || adapter.id === 'vectoree')).toBe(false);
 });
 it('never sends an explicit registry override to another host', async () => {
   const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new Error('offline'));
