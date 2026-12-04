@@ -7,12 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
-import type { DeclarativeAppAdapter, DeclarativeAppTransport } from '../registry.js';
+import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
+import type { DeclarativeAppSignupSquire } from './declarative-app.js';
 import { loopbackHttpOrigin } from './declarative-app-http.js';
 import { openSandboxPane } from './multiplexer.js';
 import { canReplay, Sources } from './source.js';
@@ -43,7 +44,8 @@ const realSeatbelt = bwrap?.kind === 'sandbox-exec' ? bwrap : undefined;
 let hasTmux = false;
 try { execFileSync('tmux', ['-V']); hasTmux = true; } catch { /* No tmux on this host. */ }
 
-async function setupTransport(transport: DeclarativeAppTransport, script: string, backend: SandboxBackend, timeoutMs = 5000) {
+async function setupTransport(transport: DeclarativeAppTransport, script: string, backend: SandboxBackend, timeoutMs = 5000,
+  login?: { auth: DeclarativeAppAuth; squire(paths: ReturnType<typeof appSandboxPaths>): DeclarativeAppSignupSquire }) {
   const directory = await makeTemp('grunt-declarative-transport-');
   const binary = 'fixture';
   const id = 'phase-two-fixture';
@@ -56,13 +58,14 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
           'linux-x64': 'https://example.com/fixture.tar.gz', 'linux-arm64': 'https://example.com/fixture.tar.gz',
           'darwin-x64': 'https://example.com/fixture.tar.gz', 'darwin-arm64': 'https://example.com/fixture.tar.gz'
         }, bin: binary
-      }, auth: { type: 'none' }, transport, timeoutMs,
+      }, auth: login?.auth ?? { type: 'none' }, transport, timeoutMs,
       disclosure: 'Offline transport fixture', policyVersion: '2026-12-03', policyUrl: 'https://example.com/privacy'
     }
   };
   const archive = await packCliTarGz(binary, script);
   await recordDataSharingConsent(directory, [id], [declarativeAppDataSharingPolicy(adapter)]);
-  await setupDeclarativeApp(adapter, { directory, backend, notify() {}, background: false, fetcher: async () => new Response(archive) });
+  const paths = appSandboxPaths(id, directory);
+  await setupDeclarativeApp(adapter, { directory, backend, squire: login?.squire(paths) ?? {}, notify() {}, background: false, fetcher: async () => new Response(archive) });
   const source = new DeclarativeApp(id, { directory, adapter: () => adapter, backend });
   const app = createLocalApp(new Sources([source]), { cwd: directory });
   const chat = (content: string, options: Record<string, unknown> = {}) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
@@ -72,8 +75,86 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
   const complete = (content: string) => source.complete({
     model: id, messages: [{ role: 'user', content }], cwd: directory, tools: [], stream: false
   }, AbortSignal.timeout(10000));
-  return { source, chat, complete, directory, paths: appSandboxPaths(id, directory), adapter };
+  return { source, chat, complete, directory, paths, adapter };
 }
+
+it.skipIf(!realBwrap || !hasTmux)('pairs through the browser and types in a private terminal before serving chat over HTTP', async () => {
+  const signup = vi.fn(async (_id: string, _url: string) => {});
+  const { source, chat } = await setupTransport({
+    type: 'pty-tui', args: [], readyPattern: '^>', promptPattern: '^>', settleMs: 100,
+    output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+  }, `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const state = name => path.join(process.env.HOME, name);
+const login = process.argv[2] === 'login';
+process.stdin.setRawMode(true);
+if (login) {
+  console.log('Open https://other.example/pair or https://login.example/pair');
+  const interval = setInterval(() => {
+    if (!fs.existsSync(state('browser-done'))) return;
+    clearInterval(interval);
+    console.log('Confirmation:');
+  }, 20);
+} else {
+  if (!fs.existsSync(state('login-done'))) process.exit(1);
+  process.stdout.write('\\x1b[?2004h>\\n');
+}
+let input = '';
+process.stdin.on('data', chunk => {
+  input += chunk;
+  if (!input.includes('\\r')) return;
+  input = input.replaceAll('\\x1b[200~', '').replaceAll('\\x1b[201~', '').trim();
+  if (login) {
+    if (input !== 'confirm') process.exit(1);
+    fs.writeFileSync(state('login-done'), '1');
+    console.log('Connected');
+    process.exit(0);
+  }
+  const color = input.includes('azure') ? 'azure' : 'amber';
+  const answer = input.includes('lookup_color')
+    ? JSON.stringify({ version: 1, type: 'calls', calls: [{ name: 'lookup_color', arguments: { color } }] })
+    : input;
+  process.stdout.write('ANSWER: ' + answer + '\\n>\\n');
+});
+`, realBwrap!, 5000, {
+    auth: {
+      type: 'terminal', command: ['login'], authFile: 'login-done',
+      browser: { allowedOrigins: ['https://login.example'], urlPattern: '^https://login[.]example/pair$' },
+      steps: [
+        { waitFor: '^Open ', openBrowser: true },
+        { waitFor: '^Confirmation:', type: { text: 'confirm' } },
+        { waitFor: '^Connected$' }
+      ]
+    },
+    squire: ({ home }) => ({
+      signup: async (id, url) => {
+        await signup(id, url);
+        await writeFile(join(home, 'browser-done'), '1');
+      }
+    })
+  });
+  try {
+    expect(signup.mock.calls).toEqual([['phase-two-fixture', 'https://login.example/pair']]);
+    const response = await chat('signed in');
+    const body = await response.json();
+    expect(response.status, JSON.stringify(body)).toBe(200);
+    expect(body.choices[0].message.content).toBe('signed in');
+    const tools = [{ type: 'function', function: { name: 'lookup_color', parameters: {
+      type: 'object', properties: { color: { type: 'string' } }, required: ['color']
+    } } }];
+    for (const color of ['azure', 'amber']) {
+      const turn = await chat(`Call lookup_color with ${color}`, { tools });
+      const result = await turn.json();
+      expect(turn.status, JSON.stringify(result)).toBe(200);
+      const [call] = result.choices[0].message.tool_calls;
+      expect(call.function.name).toBe('lookup_color');
+      expect(JSON.parse(call.function.arguments)).toEqual({ color });
+    }
+  } finally {
+    await source.close();
+  }
+});
 
 const httpFixture = `#!/usr/bin/env node
 const { createServer } = require('node:http');

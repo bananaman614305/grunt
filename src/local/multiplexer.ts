@@ -162,15 +162,17 @@ export async function openSandboxPane(
         const [dead, status] = stdout.trim().split(':');
         return { exited: dead === '1', succeeded: dead === '1' && status === '0', pasteReady, activity, output };
       },
-      async submit(prompt: string) {
+      async submit(prompt: string, enter = true) {
         active.throwIfAborted();
-        const load = run(['load-buffer', '-b', 'prompt', '-'], active);
-        load.child.stdin?.on('error', () => {});
-        load.child.stdin?.end(prompt);
-        await load;
-        await runActive(['paste-buffer', '-d', '-p', '-r', '-b', 'prompt', '-t', pane]);
+        if (prompt) {
+          const load = run(['load-buffer', '-b', 'prompt', '-'], active);
+          load.child.stdin?.on('error', () => {});
+          load.child.stdin?.end(prompt);
+          await load;
+          await runActive(['paste-buffer', '-d', '-p', '-r', '-b', 'prompt', '-t', pane]);
+        }
         submitted = true;
-        await runActive(['send-keys', '-t', pane, 'Enter']);
+        if (enter) await runActive(['send-keys', '-t', pane, 'Enter']);
       },
       close
     };
@@ -178,4 +180,9 @@ export async function openSandboxPane(
     await close();
     throw error;
   }
+}
+
+export function terminalPasteText(text: string, singleLine = false): string {
+  const controls = singleLine ? /[\u0000-\u001f\u007f-\u009f]/gu : /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu;
+  return text.replace(/\r\n?/g, '\n').replace(controls, '');
 }

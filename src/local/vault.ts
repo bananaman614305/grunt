@@ -7,6 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { isSquireEgressEndpoint, SQUIRE_EGRESS_ORIGIN } from '../registry.js';
+import type { DeclarativeAppInstaller } from '../registry.js';
 
 export { SQUIRE_EGRESS_ORIGIN } from '../registry.js';
 const MAX_VAULT_BYTES = 512 * 1024;
@@ -40,8 +41,15 @@ export const PROVIDER_DIRECT_ORIGINS = {
   cloudflare: ['https://api.cloudflare.com'],
   gemini: ['https://generativelanguage.googleapis.com'],
   groq: ['https://api.groq.com'],
-  cerebras: ['https://api.cerebras.ai']
+  cerebras: ['https://api.cerebras.ai'],
+  ccode: ['https://api.ccode.si']
 } as const satisfies Record<string, readonly string[]>;
+
+// Keep CLI recipients pinned locally. A downloaded registry can describe the
+// sign-in screen but cannot redirect an existing vault key to another package.
+const terminalVaultPackages: Readonly<Partial<Record<VaultProvider, { package: string; bin: string }>>> = {
+  ccode: { package: '@ccode-si/cli', bin: 'ccode' }
+};
 
 const LEGACY_DARUS_ORIGIN = 'https://gateway.darusalfatah.id';
 
@@ -471,6 +479,17 @@ export async function readVaultEntry(
   const id = assertVaultProvider(provider);
   const store = await readVaultStore(directory);
   return store?.providers[id];
+}
+
+export async function readTerminalVaultKey(
+  id: string, key: string, installer: DeclarativeAppInstaller, directory: string
+): Promise<string | undefined> {
+  const trusted = isVaultProvider(id) ? terminalVaultPackages[id] : undefined;
+  if (key !== id || !trusted || installer.type !== 'npm' || installer.package !== trusted.package
+    || installer.bin !== trusted.bin || installer.allowPostinstall) {
+    throw new Error(`${id} is not authorized to use a local vault key in its terminal`);
+  }
+  return (await readVaultEntry(assertVaultProvider(id), directory))?.api_key;
 }
 
 /**

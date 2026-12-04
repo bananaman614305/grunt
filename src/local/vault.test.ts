@@ -37,6 +37,7 @@ import {
   deleteVaultEntry,
   listVaultEntries,
   providerAllowedRequestOrigins,
+  readTerminalVaultKey,
   readVaultEntry,
   readVaultEnvGrant,
   readVaultGrant,
@@ -65,6 +66,17 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await rm(directory, { recursive: true, force: true });
+});
+
+it('releases a stored terminal key only to the matching app and pinned package', async () => {
+  const installer = { type: 'npm', package: '@ccode-si/cli', bin: 'ccode', version: '1.12.3' } as const;
+  const api_key = 'local-terminal-fixture-key';
+  vi.stubEnv('GRUNT_VAULT_CCODE_KEY', 'environment-fixture-key');
+  await expect(readTerminalVaultKey('ccode', 'ccode', installer, directory)).resolves.toBeUndefined();
+  await writeVaultEntry('ccode', { api_key }, directory);
+  await expect(readTerminalVaultKey('ccode', 'ccode', installer, directory)).resolves.toBe(api_key);
+  await expect(readTerminalVaultKey('other', 'ccode', installer, directory)).rejects.toThrow('is not authorized');
+  await expect(readTerminalVaultKey('ccode', 'ccode', { ...installer, package: 'other' }, directory)).rejects.toThrow('is not authorized');
 });
 
 async function startFakeUpstream(

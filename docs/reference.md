@@ -1441,6 +1441,23 @@ to use the raw base registry or the v1 through v4 projections.
   modes bound output size and wait time. Either transport can declare
   `errors.quota`, `errors.loggedOut`, and `errors.refused` for CLI diagnostics.
 
+Foreground setup for a `pty-tui` adapter can use `auth.type: "terminal"`.
+`auth.command` supplies the login arguments. Each entry in `auth.steps` waits
+for a screen regex in `waitFor` and can paste `type: { "text": "..." }` or
+`type: { "vault": "<adapter-id>" }`. Vault input requires the app's pinned CLI
+package and a key saved with `usegrunt vault set <adapter-id>`. Paste presses
+Enter by default. Set `submit: false` to paste only, or use `submit: true`
+without `type` to press Enter. A step with `openBrowser: true` passes an HTTPS
+URL matching `auth.browser.allowedOrigins` and the optional
+`auth.browser.urlPattern` to Trusty Squire. Place that step before any vault
+input.
+
+The final step waits for the CLI's success screen. Grunt then verifies
+`authFile` or `statusArgs` before marking setup ready. `errorPattern` can
+stop the flow on a provider error. Each step defaults to a 30-second wait,
+configurable via `stepTimeoutMs`. Terminal output and pasted values stay out
+of setup errors.
+
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
 If-None-Match. Current daemons fetch the adapter list and model records
