@@ -85,3 +85,34 @@ it('lets one automatic request test a route when a routed refusal expires, throu
     await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
   } finally { finish(); await sources.close(); }
 });
+
+it('does not let a reply to an older request remove a refusal recorded for a newer request', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const inner: Source = {
+    id: 'kilo',
+    available: vi.fn(async () => true),
+    complete: vi.fn()
+      .mockImplementationOnce(async () => { await held; return { text: 'older reply' }; })
+      .mockRejectedValueOnce(new SourceError('refused', 'forbidden', undefined, undefined, { httpStatus: 403 }))
+      .mockResolvedValue({ text: 'served' })
+  };
+  const other: Source = { id: 'opencode', available: vi.fn(async () => false), complete: vi.fn(async () => ({ text: 'other' })) };
+  const route = new RefusalSource(inner, directory);
+  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'opencode'].includes(adapter.id)) };
+  const sources = new Sources([route, other], { registry: () => registry, random: () => 0 });
+  const ask = (content: string, model = 'grunt') => sources.complete({ ...request, model, messages: [{ role: 'user', content }] }, AbortSignal.timeout(2000));
+  try {
+    const older = ask('older', 'kilo');
+    await vi.waitFor(() => expect(inner.complete).toHaveBeenCalledTimes(1));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await expect(ask('newer', 'kilo')).rejects.toMatchObject({ code: 'refused' });
+    expect(route.accountRefused()).toBe(true);
+    release();
+    await expect(older).resolves.toEqual({ text: 'older reply' });
+    expect(route.accountRefused()).toBe(true);
+    await expect(ask('automatic')).rejects.toBeDefined();
+    expect(inner.complete).toHaveBeenCalledTimes(2);
+  } finally { release(); await sources.close(); }
+});

@@ -226,7 +226,7 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 - **Back-off (benches).** Only a real routed request can bench a route. A
   bench never lasts longer than `MAX_BENCH_SECONDS` (15 minutes) unless the
   provider answered with a rate limit (HTTP 429) and a retry hint; that
-  deadline is honored as sent. The router's bench is the one deadline: status
+  deadline is honored as sent (the parsers accept up to 31 days). The router's bench is the one deadline: status
   shows the same time. When the bench ends, the next real request tests the
   route; a failure starts a new short bench. After a quota or refusal bench,
   only one automatic request at a time tests the route until it settles;
@@ -288,7 +288,8 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 - **No retirement.** Failure streaks never retire a route. A routed request
   that the provider refuses for the account (HTTP 403 or a banned account)
   keeps the route out of automatic routing for 15 minutes, then one request
-  tests it; a success clears the refusal record. A refusal seen only by an
+  tests it; a success clears the refusal record if its request started
+  after the refusal (a reply to an older request leaves a newer refusal in place). A refusal seen only by an
   availability read, setup or a maintenance check is recorded but advisory
   for routing. Any recorded refusal stops new signups until a success or
   `usegrunt add <provider> --force`.

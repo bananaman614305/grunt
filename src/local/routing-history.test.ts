@@ -7,8 +7,9 @@ import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
-import { inputRefusal, RoutingHistory, MAX_BENCH_SECONDS, ROUTING_HISTORY_TTL_MS, TOOL_FAULT_WINDOW_MS, withRoutingWorkload } from './routing-history.js';
-import { SourceStatus } from './source-status.js';
+import { inputRefusal, quotaHintSeconds, RoutingHistory, MAX_BENCH_SECONDS, ROUTING_HISTORY_TTL_MS, TOOL_FAULT_WINDOW_MS, withRoutingWorkload } from './routing-history.js';
+import { MAX_QUOTA_DELAY_SECONDS } from './quota-timing.js';
+import { DEGRADED_MIN_SAMPLES, DEGRADED_TRIAL_COOLDOWN_MS, SourceStatus } from './source-status.js';
 import { RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -914,4 +915,44 @@ it('does not let a reply to an older request clear a newer quota bench, in memor
   expect(router([one], restarted, () => now).cooldown('kilo')?.until).toBe(until);
   await expect(value.complete({ ...request, userMessages: ['automatic'] }, AbortSignal.timeout(2000))).rejects.toBeDefined();
   expect(one.complete).toHaveBeenCalledTimes(2);
+});
+
+it('keeps a provider 429 retry deadline at the parser limit in routing, status and history', async () => {
+  const now = 10_000, seconds = MAX_QUOTA_DELAY_SECONDS;
+  const path = await directory(), history = await open(path);
+  const status = new SourceStatus(['kilo'], () => now);
+  await status.setRoutingHistory(history);
+  const value = router([source('kilo')], status, () => now);
+  const failure = new SourceError('quota', 'Too many requests', seconds, undefined, { httpStatus: 429 });
+  await value.recordFailure('kilo', failure);
+  status.failed('kilo', 'quota', quotaHintSeconds(failure));
+  expect(value.cooldown('kilo')).toEqual({ until: now + seconds * 1000, code: 'quota' });
+  expect(status.snapshot({ ids: ['kilo'], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }).sources[0]).toMatchObject({ retryAt: now + seconds * 1000 });
+  const restarted = new SourceStatus(['kilo'], () => now);
+  await restarted.setRoutingHistory(await open(path));
+  expect(router([source('kilo')], restarted, () => now).cooldown('kilo')?.until).toBe(now + seconds * 1000);
+});
+
+it('does not let a health promotion from an older request clear a newer hold on disk', async () => {
+  let now = 100_000;
+  const path = await directory(), history = await open(path);
+  const status = new SourceStatus(['kilo'], () => now);
+  await status.setRoutingHistory(history);
+  const one = source('kilo');
+  one.complete.mockRejectedValue(new SourceError('timeout', 'deadline'));
+  for (let i = 0; i < DEGRADED_MIN_SAMPLES; i++) { now += 1000; await status.complete(one, request, AbortSignal.timeout(1000)).catch(() => {}); }
+  expect(status.routeHealth('kilo').state).toBe('degraded');
+  now += DEGRADED_TRIAL_COOLDOWN_MS + 1;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  one.complete.mockImplementationOnce(async () => { await held; return { text: 'older reply' }; });
+  const older = status.complete(one, request, AbortSignal.timeout(2000));
+  await vi.waitFor(() => expect(one.complete).toHaveBeenCalledTimes(DEGRADED_MIN_SAMPLES + 1));
+  now += 1000;
+  await status.failureBackoff('kilo', new SourceError('quota', 'Out of quota'), 900, false);
+  now += 1000;
+  release();
+  await older;
+  expect(status.routeHealth('kilo').state).toBe('healthy');
+  expect((await history.snapshot(now)).backoff.find(row => row.source === 'kilo')?.value).toMatchObject({ code: 'quota' });
 });

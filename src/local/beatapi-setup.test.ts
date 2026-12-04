@@ -216,7 +216,8 @@ it.each(['availability', 'inference'] as const)('persists a BeatAPI ban discover
     expect(restarted.needsSignup('beatapi')).toBe(false);
     await expect(restarted.check('beatapi', signal)).resolves.toMatchObject({ outcome: 'deferred', code: 'refused' });
     if (operation === 'inference') {
-      await expect(restarted.complete(request, signal)).rejects.toThrow();
+      // Automatic routing keeps away; a request that names the source would still reach it.
+      await expect(restarted.complete({ ...request, model: 'grunt' }, signal)).rejects.toThrow();
       expect(f.fetcher).not.toHaveBeenCalled();
     }
   } finally { await restarted.close(); }

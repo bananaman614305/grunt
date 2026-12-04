@@ -117,10 +117,17 @@ export class RefusalSource extends DelegatingSource {
     const deadline = this.refusalDeadline();
     return deadline !== undefined && this.now() < deadline;
   }
+  // Request order within this process: a success clears the refusal record only when its request started
+  // after the last refusal this wrapper recorded (and, across processes, after the record's time).
+  private sequence = 0;
+  private refusalSequence = 0;
   private async run<T>(operation: () => Promise<T>, routed = false): Promise<T> {
     try { return await operation(); }
     catch (error) {
-      if (isAccountRefusal(error)) await recordProviderRefusal(this.directory, this.id, error, routed);
+      if (isAccountRefusal(error)) {
+        this.refusalSequence = ++this.sequence;
+        await recordProviderRefusal(this.directory, this.id, error, routed);
+      }
       throw error;
     }
   }
@@ -142,9 +149,14 @@ export class RefusalSource extends DelegatingSource {
     signal.throwIfAborted();
     // A maintenance check is not a routed request: its refusal is advisory for routing.
     const routed = currentDiagnosticContext()?.kind !== 'maintenance';
+    const startedSequence = ++this.sequence, startedAt = Date.now();
     const result = await this.run(() => super.complete(request, signal, output, beforeNativeWork), routed);
-    // The provider just served this account, so the refusal no longer holds.
-    if (existsSync(markerPath(this.directory, this.id))) await clearProviderRefusal(this.directory, this.id).catch(() => false);
+    // The provider served this account, so a refusal recorded before this request started no longer holds.
+    // A refusal of a newer request stays.
+    if (startedSequence > this.refusalSequence) {
+      const refusal = await readProviderRefusal(this.directory, this.id);
+      if (refusal && Date.parse(refusal.refused_at) <= startedAt) await clearProviderRefusal(this.directory, this.id).catch(() => false);
+    }
     return result;
   }
 }

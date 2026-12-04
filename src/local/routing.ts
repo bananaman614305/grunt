@@ -209,11 +209,12 @@ export class StickyRouter {
   }
   async recordFailure(id: string, failure: SourceError, toolProbe = false, admittedAt = this.now()) {
     if (!this.registered(id) || failure.code === 'cancelled') return;
-    if (this.sources.find(source => source.id === id)?.accountRefused?.()) return;
     // Our own bug or the request's shape, never provider health: no retirement count, no cooldown.
     if (localRequestRefusal(failure)) return;
-    const wasBenched = this.benched(id);
+    // Any other provider outcome, a refusal included, ends a sign-in streak.
     if (failure.code !== 'logged_out' && failure.code !== 'not_installed') this.authFailures.delete(id);
+    if (this.sources.find(source => source.id === id)?.accountRefused?.()) return;
+    const wasBenched = this.benched(id);
     if (failure.code === 'quota') {
       // A bare rate limit (no retry time) starts at one minute and doubles per repeat. A provider's own quota
       // reply honors its reset hint. Anything else, including a reset the source derived itself, benches for at

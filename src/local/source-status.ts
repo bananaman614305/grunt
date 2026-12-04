@@ -629,7 +629,9 @@ export class SourceStatus {
       if (newerThanHold) await this.history?.recoverHolds(id, successAt, tools);
       if (promoted) {
         this.promoteHealthRecovery(entry, at);
-        await this.history?.clear(id, at, profile.endsWith('-tools'));
+        // Durable recovery follows the same request order: an older request never clears a newer hold.
+        const clearAt = newerThanHold ? successAt : successAt - 1;
+        await this.history?.clear(id, clearAt, profile.endsWith('-tools'));
       }
     } catch { /* Local routing stays functional during contention, corruption or disk failure. */ }
   }
