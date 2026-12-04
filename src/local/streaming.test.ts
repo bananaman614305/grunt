@@ -211,6 +211,30 @@ it.each([
   expect(complete).toHaveBeenCalledOnce();
 });
 
+it('reports an output-limit cut on a named model as an output limit, not a context refusal', async () => {
+  const grant = { base_url: 'https://grant.test/zro', token: 'synthetic-grant', free_account_verified: true as const, verified_at: '2026-11-24T00:00:00Z' };
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json({ model: ZRO_DEEPSEEK,
+    choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'Private reasoning' } }],
+    usage: { prompt_tokens: 7, completion_tokens: 20, completion_tokens_details: { reasoning_tokens: 20 } } }));
+  const primary = new DeclarativeApi('zro', { loadGrant: async () => grant, fetcher });
+  vi.spyOn(primary, 'available').mockResolvedValue(true);
+  const complete = vi.fn(async () => ({ text: 'other route' }));
+  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['zro', 'runcrate'].includes(adapter.id)) };
+  const pool = new Sources([primary, { id: 'runcrate', supportsFunctionTools: true, available: async () => true, complete }],
+    { registry: () => registry, random: () => 0 });
+  const local = await startLocal(pool);
+  // Reproduction size-refusal: a reasoning model spends max_tokens 20 on reasoning for "say hi".
+  const response = await fetch(local.url('chat/completions'), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'zro', max_tokens: 20, messages: [{ role: 'user', content: 'say hi' }] })
+  });
+  const wire = await response.text();
+  expect(wire).not.toContain('context or size limit');
+  expect(JSON.parse(wire).error.code).toBe('upstream');
+  expect(wire).not.toContain('Private reasoning');
+  expect(complete).not.toHaveBeenCalled();
+});
+
 it('buffers streamed tool-call arguments until validated by guardToolCalls, and rejects malformed tool calls before committing headers', async () => {
   const grant = { base_url: 'https://grant.test/p', token: 'synthetic-grant' };
   const badTool = new FreeApi('zro', {

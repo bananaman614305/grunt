@@ -928,6 +928,9 @@ export class StickyRouter {
           signal.throwIfAborted();
           if (recoveryBudgetFailures.has(failure)) throw failure;
           if (!canReplay(failure)) throw failure;
+          // A named route that spent its whole output budget without a reply
+          // reports that cut, not a context refusal on the next pass.
+          if (explicit && failure.diagnostics?.failureReason === 'length') throw failure;
           const elapsed = Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
           failedAttemptMs += elapsed;
           if (!explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0 && failedAttemptMs >= failedAttemptBudgetMs) {
