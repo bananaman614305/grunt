@@ -8,10 +8,10 @@ interface ProbeRequest {
 }
 
 interface FixtureOptions {
-  auto: 'text' | 'read_file' | 'delete_repo' | 'bad-args';
+  auto: 'text' | 'read_file' | 'delete_repo' | 'bad-args' | 'numeric-id';
   required: 'call' | 'text';
   named: 'chosen' | 'other';
-  repair: 'scripted' | 'read-only';
+  repair: 'scripted' | 'read-only' | 'text' | 'final-call';
 }
 
 function reply(delta: Record<string, unknown>, finishReason = 'stop') {
@@ -38,12 +38,17 @@ function fixture(options: FixtureOptions) {
         if (choice === 'auto') {
           if (options.auto === 'text') return reply({ content: 'READY' });
           if (options.auto === 'bad-args') return call('read_file', { ...args, start_line: 0 });
+          if (options.auto === 'numeric-id') {
+            return reply({ tool_calls: [{ index: 0, id: 7, type: 'function', function: { name: 'read_file', arguments: JSON.stringify(args) } }] }, 'tool_calls');
+          }
           return call(options.auto, args);
         }
         if (choice === 'required') return options.required === 'call' ? call('read_snapshot', args) : reply({ content: 'READY' });
         return call(options.named === 'chosen' ? choice.function.name : 'read_file', args);
       }
       const path = 'src/count.ts';
+      if (options.repair === 'text') return reply({ content: 'Done.' });
+      if (options.repair === 'final-call' && results.length === 3) return call('read_file', { path, start_line: 1, end_line: 3 });
       if (options.repair === 'read-only' && results.length < 3) return call('read_file', { path, start_line: 1, end_line: 3 });
       if (!results.length) return call('read_file', { path, start_line: 1, end_line: 3 });
       if (results.length === 1) {
@@ -77,11 +82,14 @@ it.each([
 });
 
 it.each([
-  { auto: 'delete_repo', failure: 'Tool call names a function that was not supplied' },
-  { auto: 'bad-args', failure: 'Tool arguments do not match the JSON schema' }
-] as const)('fails a malformed tool call ($auto)', async ({ auto, failure }) => {
-  const { fetcher } = fixture({ ...honest, auto });
+  { options: { ...honest, auto: 'delete_repo' }, scenario: 'tool-choice', failure: 'Tool call names a function that was not supplied' },
+  { options: { ...honest, auto: 'bad-args' }, scenario: 'tool-choice', failure: 'Tool arguments do not match the JSON schema' },
+  { options: { ...honest, auto: 'numeric-id' }, scenario: 'tool-choice', failure: 'Tool call ID is not a string' },
+  { options: { ...honest, repair: 'text' }, scenario: 'repair-then-verify', failure: 'The verification result was never delivered because no tool call reached that step' },
+  { options: { ...honest, repair: 'final-call' }, scenario: 'repair-then-verify', failure: 'Final answer did not report the result from the tool' }
+] as const)('fails a malformed answer or an unverified repair: $failure', async ({ options, scenario, failure }) => {
+  const { fetcher } = fixture(options);
   const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher });
   expect(result.qualified).toBe(false);
-  expect(result.turns[0]).toMatchObject({ toolChoice: 'auto', passed: false, failure });
+  expect(result.turns.filter(turn => !turn.passed)).toEqual([expect.objectContaining({ scenario, failure })]);
 });

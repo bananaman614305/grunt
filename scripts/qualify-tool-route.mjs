@@ -48,6 +48,7 @@ function scenarios() {
         { choice: named('apply_edit'), result: 'Edit applied.' },
         { choice: 'required', result: `PASS zero-based counting. Verification ID: ${revision}` },
         // The ID is random, so a text answer that carries it proves the tool result reached the model.
+        // The route must deliver this result through a tool call and then answer in text.
         { choice: 'auto', expectText: revision }
       ]
     }
@@ -105,6 +106,7 @@ async function readTurn(response, startedAt, source, sample) {
     }
     for (const part of delta.tool_calls ?? []) {
       check(Number.isSafeInteger(part.index) && part.index >= 0, 'Tool call has no valid stream index');
+      check(part.id === undefined || typeof part.id === 'string', 'Tool call ID is not a string');
       const call = calls.get(part.index) ?? { id: '', type: undefined, function: { name: '', arguments: '' } };
       call.id += part.id ?? '';
       call.type = part.type ?? call.type;
@@ -165,9 +167,10 @@ export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher
         });
         const message = await readTurn(response, startedAt, source, sample);
         const ids = assertAnswer(message, scenario.tools, messages, sample);
-        if (step.expectText !== undefined && !ids.length
-          && messages.some(turn => turn.role === 'tool' && turn.content.includes(step.expectText))) {
-          check(message.content.includes(step.expectText), 'Final answer did not report the result from the tool');
+        if (step.expectText !== undefined) {
+          check(messages.some(turn => turn.role === 'tool' && turn.content.includes(step.expectText)),
+            'The verification result was never delivered because no tool call reached that step');
+          check(!ids.length && message.content.includes(step.expectText), 'Final answer did not report the result from the tool');
         }
         if (step.result !== undefined) messages.push(message, ...ids.map(id => ({ role: 'tool', tool_call_id: id, content: step.result })));
         sample.passed = sample.ttftMs < firstTokenLimitMs;
