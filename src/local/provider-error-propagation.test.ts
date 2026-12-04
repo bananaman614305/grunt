@@ -10,6 +10,7 @@ import { DeclarativeApi } from './declarative-api.js';
 import { RETIRE_AFTER_FAILURES } from './routing.js';
 import { SourceStatus } from './source-status.js';
 import { bundledRegistry } from '../registry.js';
+import { withLegacyAdapters } from './fixtures/declarative-transport.js';
 import { Sources, SourceError, requestRefusal } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -178,8 +179,9 @@ it('classifies HTTP provider failures consistently and preserves BeatAPI 403 ban
     directory: dir,
     fetcher: async () => new Response('banned', { status: 403 })
   });
-  const expired = new DeclarativeApi('fikra', { directory: dir, now: () => Date.parse('2026-12-01T00:00:00Z') });
-  const sources = new Sources([beatapi, expired], { registry: () => bundledRegistry });
+  const expiredRegistry = withLegacyAdapters(['fikra']);
+  const expired = new DeclarativeApi('fikra', { directory: dir, registry: () => expiredRegistry, now: () => Date.parse('2026-12-01T00:00:00Z') });
+  const sources = new Sources([beatapi, expired], { registry: () => expiredRegistry });
   pools.push(sources);
 
   expect(await sources.available(beatapi)).toBe(false);

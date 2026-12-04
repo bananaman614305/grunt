@@ -385,6 +385,14 @@ export function screenCandidate(candidate, previous = undefined, liveProbe = und
   return { id: candidate.id, eligible: true, status: 'eligible', mutatedCandidate: false };
 }
 
+function zeroPriceCheckMode(registry, adapter) {
+  const id = typeof adapter === 'string' ? adapter : adapter?.id;
+  const api = (typeof adapter === 'object' && adapter ? adapter.declarative : undefined)
+    ?? registry?.openAiMigrations?.[id]
+    ?? registry?.declarativeMigrations?.[id];
+  return api?.zeroPriceCheck;
+}
+
 export function endpoint(registry, adapter) {
   const id = typeof adapter === 'string' ? adapter : adapter.id;
   const api = (typeof adapter === 'object' && adapter ? adapter.declarative : undefined)
@@ -458,7 +466,8 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
         date: dateArg,
         liveProbe: liveProbeArg,
         fleetGeneratedAt: optionsArg?.fleetGeneratedAt,
-        requireGeneratedAt: optionsArg?.requireGeneratedAt
+        requireGeneratedAt: optionsArg?.requireGeneratedAt,
+        zeroPriceCheck: optionsArg?.zeroPriceCheck
       };
   const adapter = bag.adapter;
   const catalogProbe = bag.probe ?? {};
@@ -541,7 +550,8 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
   const missing = completeCatalog && priorSeen.size > 0
     ? expected.filter(id => priorSeen.has(id) && !catalogProbe.models.includes(id))
     : [];
-  const paid = completeCatalog && Array.isArray(catalogProbe.paid)
+  const skipCatalogPriceCheck = (bag.zeroPriceCheck ?? adapter?.declarative?.zeroPriceCheck) === 'none';
+  const paid = !skipCatalogPriceCheck && completeCatalog && Array.isArray(catalogProbe.paid)
     ? expected.filter(id => catalogProbe.paid.includes(id))
     : [];
   const presentFree = completeCatalog
@@ -556,7 +566,7 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
   // Evaluate each probe source independently so a signup CAPTCHA never suppresses an independent HTTP 402 confirmation.
   const billingSource = [catalogProbe, liveProbe, liveProbe?.completion, liveProbe?.inference].find(confirmsBillingEnded);
   const billingEnded = Boolean(billingSource);
-  const allPaidOrGone = completeCatalog && expected.length > 0 && presentFree.length === 0 && paid.length > 0
+  const allPaidOrGone = !skipCatalogPriceCheck && completeCatalog && expected.length > 0 && presentFree.length === 0 && paid.length > 0
     && expected.every(id => paid.includes(id) || !catalogProbe.models.includes(id));
   const allDisappeared = !allPaidOrGone && completeCatalog && expected.length > 0 && presentFree.length === 0 && missing.length > 0;
 
@@ -799,7 +809,11 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
       routeSignal?.fast,
       date,
       liveProbe,
-      { fleetGeneratedAt: routeSignal?.generatedAt ?? fleetGeneratedAt, requireGeneratedAt: true }
+      {
+        fleetGeneratedAt: routeSignal?.generatedAt ?? fleetGeneratedAt,
+        requireGeneratedAt: true,
+        zeroPriceCheck: zeroPriceCheckMode(registry, adapter)
+      }
     );
     if (!report.retirement && hasCompleteCatalog(result) && !result.models.some(id => aliases.has(id))) {
       report.retirement = 'complete catalog contains no allowlisted model';

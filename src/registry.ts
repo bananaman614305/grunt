@@ -389,6 +389,12 @@ const postV4Adapters = new Set<string>(['gemini']);
 const postLegacyAdapters = new Set<string>(['cloudflare', ...postV4Adapters]);
 // Shipped adapters whose code serves exactly one model.
 export const pinnedModels: Readonly<Record<string, string>> = { 'aperture-ai': 'baidu/ernie-5.5-flash-preview:free', darus: 'darus/deepseek-v4.1-flash-1017-FREE', fikra: 'deepseek-v4-1-flash-economy-free', openference: 'DeepSeek-V4.1-Flash-1017-Free', crowllm: 'glm-5.3-flash:free', 'reflection-beam': 'reflection/beam-free', millionseek: 'deepseek-v4.1-flash-free', freepi: 'deepseek-v4.1-flash', ifm: 'IFM/K2-Horizon-375B-A23B', cloudflare: '@cf/google/gemma-4-26b-a4b-it', gemini: 'gemini-3.5-flash-lite', 'antseed-vikey': 'deepseek/deepseek-v4.1-flash-free', goedel: 'deepseek/deepseek-v4.1-flash', nous: 'qwen/qwen4-max:free' };
+// Trusted signup URLs and expiry ceilings baked into the client for retired migrated adapters
+// so an older compatibility feed cannot redirect signup or extend an ended offer.
+const retiredMigrationDefaults: Readonly<Record<string, { signup?: string; expires?: string }>> = {
+  goedel: { signup: 'https://inference.goedelmachines.com/keys', expires: '2026-11-30' },
+  fikra: { signup: 'https://fikraapi.co.ke/account/signup', expires: '2026-11-24' }
+};
 // Explicit fallback descriptors do not enroll sources in the bundled registry.
 export const localOptInAdapters: readonly Adapter[] = [
   { id: 'crowllm', kind: 'model', tier: 'experimental', weight: 0.005, modalities: ['text'], install: 'builtin:crowllm', model: 'glm-5.3-flash:free' },
@@ -1137,7 +1143,7 @@ export function validateRegistry(value: unknown): Registry {
       ids.add(id);
     }
   }
-  if (weights.stable && weights.experimental && (Math.abs(weights.stable - TIER_TOTALS.stable) > 1e-9 || Math.abs(weights.experimental - TIER_TOTALS.experimental) > 1e-9)) return fail();
+  if (weights.stable && weights.experimental && (weights.stable > TIER_TOTALS.stable + 1e-9 || weights.experimental > TIER_TOTALS.experimental + 1e-9)) return fail();
   if ('candidates' in registry) {
     if (!Array.isArray(registry.candidates) || registry.candidates.length > CANDIDATES_MAX) return fail();
     for (const item of registry.candidates as unknown[]) {
@@ -1161,6 +1167,7 @@ export function validateRegistry(value: unknown): Registry {
 // The rest of its tier is scaled up so the tier keeps its total weight.
 function projectPublishedRegistry(registry: Registry, keep: (adapter: Adapter) => boolean): Registry {
   const kept = registry.adapters.filter(keep).map(adapter => structuredClone(adapter));
+  if (registry.modelFamilies) return { ...structuredClone(registry), adapters: kept };
   for (const tier of ['stable', 'experimental'] as const) {
     const before = registry.adapters.filter(adapter => adapter.tier === tier).reduce((sum, adapter) => sum + adapter.weight, 0);
     const remaining = kept.filter(adapter => adapter.tier === tier);
@@ -1220,6 +1227,7 @@ export function publishedV5Registry(base: Registry, value: unknown, now = Date.n
   for (const tier of ['stable', 'experimental'] as const) {
     const group = adapters.filter(adapter => adapter.tier === tier);
     const original = group.reduce((sum, adapter) => sum + adapter.weight, 0);
+    if (base.modelFamilies && original <= TIER_TOTALS[tier] + 1e-9) continue;
     for (const adapter of group) adapter.weight *= TIER_TOTALS[tier] / original;
   }
   // An older client may have cached the same base publication. Give the
@@ -1248,12 +1256,17 @@ export function publishedV6Registry(base: Registry, previous?: Registry): Regist
 const legacyGreat = new Set(['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi']);
 function legacyLabels(registry: Registry, kiloPool = false): Registry {
   const { modelFamilies: _families, ...feed } = registry;
-  return { ...feed, adapters: feed.adapters.map(adapter => {
+  const totals = { stable: 0, experimental: 0 };
+  for (const adapter of feed.adapters) totals[adapter.tier] += adapter.weight;
+  const candidates = feed.candidates?.map(({ blockedGate: _blockedGate, ...candidate }) => candidate);
+  return { ...feed, ...(candidates ? { candidates } : {}), adapters: feed.adapters.map(adapter => {
     const { models, ...scalar } = adapter;
     const { model: _primary, ...pool } = adapter;
     const supportsPool = adapter.id === 'opencode' || kiloPool && adapter.id === 'kilo';
     const entry = !models ? adapter : supportsPool ? pool : { ...scalar, model: models[0]! };
-    return { ...entry, fit: legacyGreat.has(adapter.id) ? 'great' : 'possible', toolQualified: adapter.toolQualified === true };
+    const weight = Math.abs(totals[entry.tier] - TIER_TOTALS[entry.tier]) < 1e-9 ? entry.weight
+      : entry.weight * TIER_TOTALS[entry.tier] / totals[entry.tier];
+    return { ...entry, weight, fit: legacyGreat.has(adapter.id) ? 'great' : 'possible', toolQualified: adapter.toolQualified === true };
   }) };
 }
 
@@ -1268,9 +1281,7 @@ function legacyFeed(registry: Registry): Registry {
   // catalog and credential checks intact in the feeds that support them.
   const compatible = projectPublishedRegistry(legacy, adapter => !isDeclarativeAdapter(adapter)
     || adapter.declarative.catalog === undefined && adapter.declarative.vaultHosts === undefined);
-  const labelled = legacyLabels(compatible);
-  const candidates = compatible.candidates?.map(({ blockedGate: _blockedGate, ...candidate }) => candidate);
-  return previousCanonicalRegistry({ ...labelled, ...(candidates !== undefined ? { candidates } : {}) });
+  return previousCanonicalRegistry(legacyLabels(compatible));
 }
 
 export function previousCanonicalRegistry(registry: Registry): Registry {
@@ -1341,28 +1352,33 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
   let changed = false;
   const adapters = registry.adapters.map(adapter => {
     if (!migratedAdapters.has(adapter.id) || adapter.install !== installers[adapter.id]) return adapter;
+    if (registry.retired?.includes(adapter.id)) return adapter;
     const migration = registry.declarativeMigrations?.[adapter.id];
     const bundled = bundledRegistry.adapters.find(entry => entry.id === adapter.id);
+    const retiredDefaults = retiredMigrationDefaults[adapter.id];
     const fallback = bundledRegistry.declarativeMigrations?.[adapter.id] ?? bundledRegistry.openAiMigrations?.[adapter.id];
-    const signup = bundled?.signup ?? (fallback?.anonymousGateway ? fallback.policyUrl : undefined);
-    if (!fallback || !bundled?.model || !signup) return adapter;
+    const model = adapter.model ?? adapter.models?.[0] ?? pinnedModels[adapter.id];
+    const signup = bundled?.signup
+      ?? retiredDefaults?.signup
+      ?? (fallback?.anonymousGateway ? fallback.policyUrl : undefined);
+    if (!fallback || !model || !signup) return adapter;
     changed = true;
     // Legacy clients only understand their original migration map. The newer
     // transport and login contracts ship with the executable that implements them.
     let declarative = migration ?? fallback;
-    let model = adapter.model ?? adapter.models?.[0];
-    if (!model) return adapter;
-    if (adapter.id === 'darus' && model === bundled.model) {
+    let resolvedModel = model;
+    if (adapter.id === 'darus' && model === bundled?.model) {
       // Older feeds pin the wire alias and may still carry the old gateway.
       const catalogModel = fallback.catalog?.equals?.id;
       if (typeof catalogModel === 'string') {
-        model = catalogModel;
-        if (declarative.catalog?.equals?.id !== model) declarative = fallback;
+        resolvedModel = catalogModel;
+        if (declarative.catalog?.equals?.id !== resolvedModel) declarative = fallback;
       }
     }
     // A legacy feed cannot extend the promotion baked into the client.
-    const expires = [adapter.expires, bundled.expires].filter((day): day is string => day !== undefined).sort()[0];
-    return { ...adapter, model, signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
+    const expires = [adapter.expires, bundled?.expires ?? retiredDefaults?.expires]
+      .filter((day): day is string => day !== undefined).sort()[0];
+    return { ...adapter, model: resolvedModel, signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
   });
   return changed ? { ...registry, adapters } : registry;
 }
@@ -1382,7 +1398,8 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     const output = process.argv[publishExtended + 1];
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v5 <output>');
     const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
-    const v5 = publishedV5Registry(withMcpToolProxies(validateLegacyRegistry(data)), apps);
+    const base = withMcpToolProxies(validateLegacyRegistry(data));
+    const v5 = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
     const previous = poolFeed && existsSync(output) ? JSON.parse(readFileSync(output, 'utf8')) : undefined;
     if (previous && !Number.isFinite(Date.parse(previous.published))) throw new Error('Invalid previous publication');
     const feed = poolFeed ? publishedV6Registry(v5) : v5;

@@ -284,7 +284,7 @@ describe('low open routes', () => {
   it.each([[0, 5, 1], [120001, 6, 0]])('counts fresh access after a quota hold advances %i ms', async (elapsed, expectedOpen, expectedSignups) => {
     const dir = await directory();
     let now = 1000;
-    const providers: Source[] = ['zro', 'kilo', 'opencode', 'runcrate', 'tokenharbor', 'pollinations'].map(id => ({
+    const providers: Source[] = ['zro', 'kilo', 'opencode', 'runcrate', 'tokenharbor', 'beatapi'].map(id => ({
       id, supportsFunctionTools: true, available: async () => true,
       complete: async () => { if (id === 'zro') throw new SourceError('quota', 'Quota exhausted', 120); return { text: 'ok' }; },
     }));

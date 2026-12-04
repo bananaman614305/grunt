@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection, migrateAutomaticPool, writeAutomaticPool } from './automatic-pool.js';
 import { configure } from './main.js';
 import { bundledRegistry } from '../registry.js';
+import { legacyReflectionBeamRegistry } from './fixtures/declarative-transport.js';
 
 const directories: string[] = [];
 const configured = ['opencode', 'kilo'];
@@ -57,7 +58,7 @@ it.each([
     sources: [...new Set([...receipt.serviceSources, ...receipt.selectedSources, ...curated])],
     explicit: [...new Set([...receipt.serviceSources, ...receipt.selectedSources])] });
   const sources = configure({ GRUNT_CONFIG_DIR: path, GRUNT_DAEMON: '1', GRUNT_SOURCES: receipt.serviceSources.join(',') },
-    () => ({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => curated.includes(adapter.id)) }));
+    () => ({ ...legacyReflectionBeamRegistry, adapters: legacyReflectionBeamRegistry.adapters.filter(adapter => curated.includes(adapter.id)) }));
   try {
     expect(sources.sources.map(source => source.id)).toEqual(selection.sources.filter(id => id !== 'clixad'));
     expect(sources.sources.map(source => source.id)).not.toContain('clixad');
@@ -75,7 +76,7 @@ it('ignores removed sources recorded by an older managed service and keeps its s
     selectedSources: ['opencode', 'freellmapi', 'dots', 'antseed-vikey']
   }), { mode: 0o600 });
   const sources = configure({ GRUNT_CONFIG_DIR: path, GRUNT_DAEMON: '1', GRUNT_SOURCES: serviceSources.join(',') },
-    () => ({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => curated.includes(adapter.id)) }));
+    () => ({ ...legacyReflectionBeamRegistry, adapters: legacyReflectionBeamRegistry.adapters.filter(adapter => curated.includes(adapter.id)) }));
   try {
     expect(sources.sources.map(source => source.id)).toEqual(['opencode', 'antseed-vikey', 'kilo', 'beatapi']);
   } finally { await sources.close(); }

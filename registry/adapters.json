@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-04T12:56:51Z",
+  "published": "2026-12-04T13:05:00Z",
   "adapters": [
     {
       "id": "opencode",
@@ -72,7 +72,7 @@
       "id": "mistral-vibe",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.015384615384615385,
+      "weight": 0.009090909090909092,
       "modalities": [
         "text"
       ],
@@ -85,7 +85,7 @@
       "id": "livekit",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.015384615384615385,
+      "weight": 0.009090909090909092,
       "modalities": [
         "text"
       ],
@@ -95,23 +95,10 @@
       "hints": "Open the grunt project (use 'Switch project' if another project is open), then 'Settings' in the project sidebar, then 'Observability settings' (/settings/observability). There the 'Agent observability' switch must be off: turn it off if it is on. Leave 'PII redaction' and 'Data region' unchanged, then finish. On /cli/confirm-auth ('Link project to LiveKit CLI'): press 'Project', choose grunt, then press 'Allow access'. After 'Allow access' is pressed it stays disabled while the CLI links: choose WAIT until the page shows 'Access granted'; never press it again. Once that page shows 'Access granted', the CLI pairing is complete: choose DONE now."
     },
     {
-      "id": "pollinations",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.015384615384615385,
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:pollinations",
-      "signup": "https://enter.pollinations.ai/",
-      "model": "community/morriszdweck/glm-5.3-flash-free",
-      "hints": "On /keys keep 'Secret' selected and press 'Create'. In the 'Create secret key' dialog type the supplied key_name in 'Name', type 0 in 'Budget', check the 'Quest balance only' checkbox (not its information button), leave 'Expiry' empty, check 'See balance, usage, earnings and quests', leave the other permissions as they are ('Generate' stays on), and only when both checkboxes show checked press the dialog's 'Create'. The new key is shown once as the 'Copy secret key' button: press 'Copy secret key', then finish with the dialog still open. Never press 'Copy and close', 'Edit secret key' or 'Delete secret key', and never change a listed key."
-    },
-    {
       "id": "beatapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.015384615384615385,
+      "weight": 0.009090909090909092,
       "modalities": [
         "text"
       ],
@@ -124,7 +111,7 @@
       "id": "perch",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.015384615384615385,
+      "weight": 0.009090909090909092,
       "modalities": [
         "text"
       ],
@@ -137,7 +124,7 @@
       "id": "nous",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.015384615384615385,
+      "weight": 0.009090909090909092,
       "modalities": [
         "text"
       ],
@@ -151,7 +138,7 @@
       "id": "numes",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.015384615384615385,
+      "weight": 0.009090909090909092,
       "modalities": [
         "text"
       ],
@@ -160,25 +147,10 @@
       "model": "z-ai/glm-5.3-flash:free"
     },
     {
-      "id": "fikra",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.03076923076923077,
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:fikra",
-      "signup": "https://fikraapi.co.ke/account/signup",
-      "model": "deepseek-v4-1-flash-economy-free",
-      "status": "inactive",
-      "hints": "On /account/signup type the Squire email in the email field and a new password in the password field, choose 'Google Search' in the 'Select an option' list, press 'Create Account with $0.50 free-model credit', then complete the emailed verification and create one key named grunt; press its copy button so it is stored.",
-      "expires": "2026-11-24"
-    },
-    {
       "id": "openference",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.015384615384615385,
+      "weight": 0.009090909090909092,
       "modalities": [
         "text"
       ],
@@ -191,7 +163,7 @@
       "id": "darus",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.015384615384615385,
+      "weight": 0.009090909090909092,
       "modalities": [
         "text"
       ],
@@ -204,7 +176,7 @@
       "id": "millionseek",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.015384615384615385,
+      "weight": 0.009090909090909092,
       "modalities": [
         "text"
       ],
@@ -217,7 +189,7 @@
       "id": "freepi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.015384615384615385,
+      "weight": 0.009090909090909092,
       "modalities": [
         "text"
       ],
@@ -248,7 +220,7 @@
         "kyrune-mini-1.0-free"
       ],
       "docs": "https://kyrune.com/docs",
-      "notes": "Free plan, no card. The pinned tool probe (180 s deadline) ended in Grunt pool exhaustion (14.2 s) without a model response. Kyrune’s upstream HTTP status was not captured."
+      "notes": "Free plan, no card. Live Dec 4 probe of kyrune-mini-1.0-free returned HTTP 200 for plain chat but ignored tools and tool_choice: \"required\", replying with roleplay text (finish_reason: \"stop\", no tool_calls); not qualified for coding tool routes."
     },
     {
       "id": "tokenrouter",
@@ -267,7 +239,12 @@
       "hints": "Card required before any key. Verified signup: https://console.axforge.ai redirects to id.atom9.com (Atom9 ID). Click Create an account, enter email, password and confirm password, tick I accept the AxForge Terms and Conditions, click Create account. A 9-digit code arrives by email; enter it and click Continue. On Finish setting up tick I understand and agree and click Continue. In the console click Reject optional tracking, choose Personal, Continue, then Continue on How paying works. On Our rules click the More below button until the tick box unlocks, tick it and click I agree, save my acceptance. You then reach Unlock your free tokens, or pay: Check a card (Add a card link) gives 3M free tokens every 30 days and charges nothing but needs a bank-confirmed card, once per card; the other options are top-ups from $10.86 or a monthly plan. Until a card is checked, https://console.axforge.ai/keys redirects back to that page, so no API key can be created. Stop there unless a saved card is explicitly released. Never top up or pick a plan. Base URL https://api.axforge.ai/v1 (POST /v1/chat/completions); after the card check create a key named grunt at https://console.axforge.ai/keys.",
       "name": "AxForge",
       "docs": "https://axforge.ai/pricing",
-      "notes": "Verified Dec 2: account creation needs email code only (no captcha, no phone), but the console is gated: Add a card (free-token card check, nothing charged) or pay. /keys redirects to the card page, so no key without a card. Offer: 3M free serverless tokens every 30 days. Hosted in Stockholm / Malaga; no end date stated."
+      "notes": "Verified Dec 2: account creation needs email code only (no captcha, no phone), but the console is gated: Add a card (free-token card check, nothing charged) or pay. /keys redirects to the card page, so no key without a card. Offer: 3M free serverless tokens every 30 days. Hosted in Stockholm / Malaga; no end date stated.",
+      "blockedGate": {
+        "reason": "card",
+        "checkedAt": "2026-12-02",
+        "notes": "Console /keys redirects to card check ('Check a card' for 3M free tokens/30d); no API key can be created without adding a card."
+      }
     },
     {
       "id": "regolo",
@@ -807,6 +784,8 @@
     "opper",
     "zai",
     "cloudflare",
-    "gemini"
+    "gemini",
+    "fikra",
+    "pollinations"
   ]
 }

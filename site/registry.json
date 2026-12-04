@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-04T12:56:51.002Z",
+  "published": "2026-12-04T13:05:00.001Z",
   "adapters": [
     {
       "id": "opencode",
@@ -80,7 +80,7 @@
       "id": "mistral-vibe",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.02,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
@@ -95,7 +95,7 @@
       "id": "livekit",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.02,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
@@ -107,25 +107,10 @@
       "toolQualified": false
     },
     {
-      "id": "pollinations",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.02,
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:pollinations",
-      "signup": "https://enter.pollinations.ai/",
-      "model": "community/morriszdweck/glm-5.3-flash-free",
-      "hints": "On /keys keep 'Secret' selected and press 'Create'. In the 'Create secret key' dialog type the supplied key_name in 'Name', type 0 in 'Budget', check the 'Quest balance only' checkbox (not its information button), leave 'Expiry' empty, check 'See balance, usage, earnings and quests', leave the other permissions as they are ('Generate' stays on), and only when both checkboxes show checked press the dialog's 'Create'. The new key is shown once as the 'Copy secret key' button: press 'Copy secret key', then finish with the dialog still open. Never press 'Copy and close', 'Edit secret key' or 'Delete secret key', and never change a listed key.",
-      "fit": "possible",
-      "toolQualified": false
-    },
-    {
       "id": "beatapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.02,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
@@ -140,7 +125,7 @@
       "id": "perch",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.02,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
@@ -155,7 +140,7 @@
       "id": "numes",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.02,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
@@ -169,7 +154,7 @@
       "id": "openference",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.02,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
@@ -184,7 +169,7 @@
       "id": "darus",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.02,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
@@ -199,7 +184,7 @@
       "id": "millionseek",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.02,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
@@ -214,7 +199,7 @@
       "id": "freepi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.02,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
@@ -247,7 +232,7 @@
         "kyrune-mini-1.0-free"
       ],
       "docs": "https://kyrune.com/docs",
-      "notes": "Free plan, no card. The pinned tool probe (180 s deadline) ended in Grunt pool exhaustion (14.2 s) without a model response. Kyrune’s upstream HTTP status was not captured."
+      "notes": "Free plan, no card. Live Dec 4 probe of kyrune-mini-1.0-free returned HTTP 200 for plain chat but ignored tools and tool_choice: \"required\", replying with roleplay text (finish_reason: \"stop\", no tool_calls); not qualified for coding tool routes."
     },
     {
       "id": "tokenrouter",
@@ -309,7 +294,8 @@
     "zai",
     "cloudflare",
     "gemini",
-    "nous",
-    "fikra"
+    "fikra",
+    "pollinations",
+    "nous"
   ]
 }

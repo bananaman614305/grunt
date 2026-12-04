@@ -419,8 +419,9 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     )).toMatchObject({ retire: true, speed: 'quorum', reason: 'consecutive daily probe and fleet failures' });
   });
 
-  it('immediately evicts confirmed HTTP 402 / billing_ended and paid catalog transitions while preserving 0.8 / 0.2 tier weights', async () => {
+  it('immediately evicts confirmed HTTP 402 / billing_ended and paid catalog transitions while preserving existing tier totals', async () => {
     const registry = baseRegistry();
+    const experimentalBefore = registry.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0);
     expect(registry.adapters.some(a => a.id === 'zro' && a.tier === 'stable')).toBe(true);
     expect(registry.adapters.some(a => a.id === 'beatapi' && a.tier === 'experimental')).toBe(true);
 
@@ -456,10 +457,81 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     const stableSum = registry.adapters.filter(a => a.tier === 'stable').reduce((sum, a) => sum + a.weight, 0);
     const experimentalSum = registry.adapters.filter(a => a.tier === 'experimental').reduce((sum, a) => sum + a.weight, 0);
     expect(stableSum).toBeCloseTo(TIER_TOTALS.stable, 12);
-    expect(experimentalSum).toBeCloseTo(TIER_TOTALS.experimental, 12);
+    expect(experimentalSum).toBeCloseTo(experimentalBefore, 12);
     expect(validateRegistry(registry)).toEqual(registry);
     // Adapters retired in this same sweep are not reported as re-entries.
     expect(result.reentries.some((r: { route: string }) => r.route === 'zro' || r.route === 'beatapi')).toBe(false);
+  });
+
+  it('skips catalog paid-price eviction for zeroPriceCheck: none adapters while still enforcing 402, expiry, and disappearance', async () => {
+    const registry = baseRegistry();
+    const runcrate = registry.adapters.find(a => a.id === 'runcrate')!;
+    const runcrateModel = runcrate.model!;
+    expect(registry.openAiMigrations?.runcrate?.zeroPriceCheck).toBe('none');
+
+    // Public /v1/models lists paid list pricing for Runcrate, which uses account-level billingChecks (zeroPriceCheck: "none").
+    // Runcrate must NOT be retired as "configured models became paid", while a models_catalog adapter (openference) still is.
+    const openferenceModel = registry.adapters.find(a => a.id === 'openference')!.model!;
+    const paidCatalogSweep = await scan(
+      registry,
+      {},
+      { routes: {} },
+      '2026-12-04',
+      async (_url: string, target: { id: string; model?: string; models?: string[] }) => {
+        if (target.id === 'runcrate') {
+          return { status: 'ok', http: 200, models: [runcrateModel], free: [], paid: [runcrateModel] };
+        }
+        if (target.id === 'openference') {
+          return { status: 'ok', http: 200, models: [openferenceModel], free: [], paid: [openferenceModel] };
+        }
+        return healthyAdapterCatalog(target);
+      }
+    );
+
+    expect(paidCatalogSweep.retirements.map((r: { route: string }) => r.route)).toEqual(['openference']);
+    expect(registry.adapters.some(a => a.id === 'runcrate')).toBe(true);
+    expect(registry.retired).not.toContain('runcrate');
+
+    // Direct classifyEviction with declarative.zeroPriceCheck: "none" also skips allPaidOrGone,
+    // yet still honors confirmed 402 billing walls, expiry, and previously listed model disappearance.
+    const declarativeNone = { id: 'anyapi', model: 'nvidia/nemotron-3.5-lightning:free', declarative: { zeroPriceCheck: 'none' } };
+    const paidDirect = classifyEviction(
+      declarativeNone,
+      { status: 'ok', http: 200, models: [declarativeNone.model], free: [], paid: [declarativeNone.model] },
+      undefined,
+      undefined,
+      '2026-12-04'
+    );
+    expect(paidDirect.retire).toBe(false);
+    expect(paidDirect.paid).toEqual([]);
+
+    const billing402 = classifyEviction(
+      declarativeNone,
+      { status: 'ok', http: 200, models: [declarativeNone.model], free: [], paid: [declarativeNone.model] },
+      paidDirect.state,
+      undefined,
+      '2026-12-04',
+      { status: 'billing_ended', http: 402 }
+    );
+    expect(billing402).toMatchObject({ retire: true, speed: 'immediate', reason: 'confirmed billing wall or ended free tier' });
+
+    const disappeared = classifyEviction(
+      declarativeNone,
+      { status: 'ok', http: 200, models: [], free: [], paid: [] },
+      { ...paidDirect.state, catalogDate: '2026-12-03', models: [declarativeNone.model] },
+      undefined,
+      '2026-12-04'
+    );
+    expect(disappeared).toMatchObject({ retire: true, speed: 'immediate', reason: 'previously listed models disappeared' });
+
+    const expired = classifyEviction(
+      { ...declarativeNone, expires: '2026-12-03' },
+      { status: 'ok', http: 200, models: [declarativeNone.model], free: [], paid: [declarativeNone.model] },
+      undefined,
+      undefined,
+      '2026-12-04'
+    );
+    expect(expired).toMatchObject({ retire: true, speed: 'immediate', reason: 'expired offer' });
   });
 
   it('probes known endpoints of retired IDs and emits reentry leads without mutating adapters automatically', async () => {
@@ -628,6 +700,9 @@ describe('CLI compatibility and structured runner output', () => {
     const initial = baseRegistry();
     for (const adapter of initial.adapters) {
       if (adapter.expires) adapter.expires = '2099-12-31';
+    }
+    for (const candidate of initial.candidates ?? []) {
+      delete candidate.blockedGate;
     }
     await writeFile(registryPath, `${JSON.stringify(initial, null, 2)}\n`);
     await writeFile(signalsPath, JSON.stringify({ generatedAt: '2026-12-03T00:00:00.000Z', routes: {} }));
@@ -811,7 +886,7 @@ describe('CLI compatibility and structured runner output', () => {
         runcrate: { status: 'signup_failed' },
         livekit: { gate: 'captcha' },
         // Ambiguous billing+CAPTCHA on the same probe object is still disregarded:
-        pollinations: { http: 402, gate: 'captcha' }
+        beatapi: { http: 402, gate: 'captcha' }
       })
     ]);
 
@@ -824,7 +899,7 @@ describe('CLI compatibility and structured runner output', () => {
     const finalRegistry = validateRegistry(JSON.parse(await readFile(registryPath, 'utf8')));
     expect(finalRegistry.adapters.some(a => a.id === 'kilo')).toBe(true);
     expect(finalRegistry.adapters.some(a => a.id === 'runcrate')).toBe(true);
-    expect(finalRegistry.adapters.some(a => a.id === 'pollinations')).toBe(true);
+    expect(finalRegistry.adapters.some(a => a.id === 'beatapi')).toBe(true);
     expect(finalRegistry.candidates?.find(c => c.id === 'kyrune')?.blockedGate?.reason).toBe('card');
   }, 30_000);
 
@@ -961,7 +1036,7 @@ describe('CLI compatibility and structured runner output', () => {
     }
     await writeFile(recoveryRegistryPath, `${JSON.stringify(initial, null, 2)}\n`);
     await writeFile(fixturesPath, JSON.stringify({
-      pollinations: { status: 'failed', http: 503 }
+      beatapi: { status: 'failed', http: 503 }
     }));
 
     const runCliOn = (args: string[]) => JSON.parse(execFileSync(
@@ -977,7 +1052,7 @@ describe('CLI compatibility and structured runner output', () => {
         '--signals', JSON.stringify({
           generatedAt: `${date}T12:00:00.000Z`,
           routes: {
-            pollinations: {
+            beatapi: {
               fast: {
                 transientInstalls: 4,
                 transientFail: 20,
@@ -987,10 +1062,10 @@ describe('CLI compatibility and structured runner output', () => {
             }
           }
         }),
-        ...(day === 7 ? ['--probes', JSON.stringify({ pollinations: { gate: 'captcha' } })] : [])
+        ...(day === 7 ? ['--probes', JSON.stringify({ beatapi: { gate: 'captcha' } })] : [])
       ]);
       expect(sweep.retirements).toEqual([]);
-      expect(sweep.reports.find((r: { route: string }) => r.route === 'pollinations')?.deadDays).toBe(day);
+      expect(sweep.reports.find((r: { route: string }) => r.route === 'beatapi')?.deadDays).toBe(day);
     }
 
     const day8Healthy = runCliOn([
@@ -998,14 +1073,14 @@ describe('CLI compatibility and structured runner output', () => {
       '--signals', JSON.stringify({
         generatedAt: '2026-12-08T12:00:00.000Z',
         routes: {
-          pollinations: {
+          beatapi: {
             fast: { transientInstalls: 0, transientFail: 0, ok: 50 }
           }
         }
       })
     ]);
     expect(day8Healthy.retirements).toEqual([]);
-    expect(day8Healthy.reports.find((r: { route: string }) => r.route === 'pollinations')).toMatchObject({
+    expect(day8Healthy.reports.find((r: { route: string }) => r.route === 'beatapi')).toMatchObject({
       deadDays: 0,
       failureDays: 0
     });
@@ -1014,10 +1089,10 @@ describe('CLI compatibility and structured runner output', () => {
       '--date', '2026-12-08'
     ]);
     expect(day8OmittedFleetRerun.retirements).toEqual([]);
-    expect(day8OmittedFleetRerun.reports.find((r: { route: string }) => r.route === 'pollinations')).toMatchObject({
+    expect(day8OmittedFleetRerun.reports.find((r: { route: string }) => r.route === 'beatapi')).toMatchObject({
       deadDays: 0,
       failureDays: 0
     });
-    expect(validateRegistry(JSON.parse(await readFile(recoveryRegistryPath, 'utf8'))).adapters.some(a => a.id === 'pollinations')).toBe(true);
+    expect(validateRegistry(JSON.parse(await readFile(recoveryRegistryPath, 'utf8'))).adapters.some(a => a.id === 'beatapi')).toBe(true);
   }, 30_000);
 });

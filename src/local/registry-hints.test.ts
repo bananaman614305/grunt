@@ -3,6 +3,7 @@ import { BrowserSquire, PROVIDER_HINTS, setupProviders, squireStore } from './se
 import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
 import { historicalRegistry } from './fixtures/declarative-transport.js';
 import type { Registry } from '../registry.js';
+import { legacyPollinationsRegistry } from './fixtures/declarative-transport.js';
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -97,7 +98,7 @@ it('passes per-signup facts such as a device code to the drive, alongside the Gr
 });
 
 it('names key-name values key_name, which a provider fact can override', async () => {
-  const [first] = await driveCalls('pollinations', 'https://enter.pollinations.ai/keys', { facts: { key_name: 'grunt-free-pollinations' } });
+  const [first] = await driveCalls('pollinations', 'https://enter.pollinations.ai/keys', { facts: { key_name: 'grunt-free-pollinations' }, registry: legacyPollinationsRegistry });
   expect(first!.facts).toEqual({ key_name: 'grunt-free-pollinations', plan: 'free', project_name: 'grunt-free-pollinations' });
 });
 
@@ -168,7 +169,7 @@ it.each([
   ['aperture-ai', 'Grunt Free', 'www.aperture-ai.run'],
   ['100milionseek', 'Grunt Free', '100milionseek.top']
 ])('preserves the existing vault contract for %s', async (service, label, host) => {
-  const [drive] = await driveCalls(service, `https://${host}/`);
+  const [drive] = await driveCalls(service, `https://${host}/`, service === 'pollinations' ? { registry: legacyPollinationsRegistry } : {});
   expect(drive!.store).toEqual({ service, label, api_hosts: [host], auth_shape: 'bearer' });
 });
 

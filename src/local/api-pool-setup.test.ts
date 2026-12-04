@@ -1,4 +1,4 @@
-import { historicalRegistry } from './fixtures/declarative-transport.js';
+import { historicalRegistry, legacyFikraRegistry, legacyPoolRegistry, legacyReflectionBeamRegistry, migratedAdapter } from './fixtures/declarative-transport.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -41,7 +41,7 @@ it('provisions the new sources with their guarded helpers without entering the l
   const providers = ['pollinations', 'beatapi', 'perch'];
   await recordDataSharingConsent(location, providers);
   const signal = new AbortController().signal, notify = vi.fn();
-  await expect(setup(notify, providers, { directory: location, squire, signal })).resolves.toEqual({});
+  await expect(setup(notify, providers, { directory: location, squire, signal, registry: () => legacyPoolRegistry })).resolves.toEqual({});
   for (const helper of [helpers.pollinations, helpers.beatapi, helpers.perch]) {
     expect(helper).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directory: location, squire, signal,
       dataSharingApproved: expect.arrayContaining(providers), notify }));
@@ -64,15 +64,39 @@ it('checks anonymous Particle access without provisioning an account or a legacy
 });
 
 it('sets up the curated Reflection route without an account, key, or legacy router', async () => {
+  expect(legacyReflectionBeamRegistry.adapters.find(a => a.id === 'reflection-beam')?.install).toBe('builtin:reflection-beam');
   const location = await directory(), squire = client();
   await recordDataSharingConsent(location, ['reflection-beam']);
   const signal = new AbortController().signal, notify = vi.fn();
-  await expect(setup(notify, ['reflection-beam'], { directory: location, registry: historicalRegistry, squire, signal })).resolves.toEqual({});
-  expect(helpers.kilo).toHaveBeenCalledExactlyOnceWith({ registry: expect.any(Function), pinned: historicalRegistry().adapters.find(entry => entry.id === 'reflection-beam'), signal });
+  await expect(setup(notify, ['reflection-beam'], { directory: location, squire, signal, registry: () => legacyReflectionBeamRegistry })).resolves.toEqual({});
+  expect(helpers.kilo).toHaveBeenCalledExactlyOnceWith({ registry: expect.any(Function), pinned: migratedAdapter('reflection-beam'), signal });
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.call).not.toHaveBeenCalled();
   expect(squire.runs.start).not.toHaveBeenCalled();
   expect(squire.credentials.grant).not.toHaveBeenCalled();
+});
+
+it('migrates older wire-format Fikra entries through setup pre-expiry while rejecting tampered or expired feeds', async () => {
+  expect(legacyFikraRegistry.adapters.find(a => a.id === 'fikra')?.install).toBe('builtin:fikra');
+  const activeFikraFeed = {
+    ...legacyFikraRegistry,
+    adapters: legacyFikraRegistry.adapters.map(a => a.id === 'fikra'
+      ? { ...a, status: 'active' as const, signup: 'https://untrusted.example/signup', expires: '2099-12-31' }
+      : a)
+  };
+  const location = await directory(), squire = client();
+  await recordDataSharingConsent(location, ['fikra']);
+  const signal = new AbortController().signal, notify = vi.fn();
+  // Post-expiry (today), an older feed cannot extend Fikra past its baked-in 2026-11-24 expiry.
+  const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-04T00:00:00Z'));
+  try {
+    await expect(setup(notify, ['fikra'], { directory: location, squire, signal, registry: () => activeFikraFeed })).rejects.toThrow('free offer is retired');
+    // Pre-expiry, the older wire-format entry migrates cleanly while keeping the trusted signup URL.
+    nowSpy.mockReturnValue(Date.parse('2026-11-20T03:00:00Z'));
+    await expect(setup(notify, ['fikra'], { directory: location, squire, signal, registry: () => activeFikraFeed })).resolves.toEqual({});
+    expect(helpers.millionseek).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directory: location, squire, signal }));
+    await expect(setup(notify, ['fikra'], { directory: location, squire, signal })).rejects.toThrow('free offer is retired');
+  } finally { nowSpy.mockRestore(); }
 });
 
 it('settles anonymous Reflection setup independently of a failed account signup', async () => {
@@ -84,8 +108,8 @@ it('settles anonymous Reflection setup independently of a failed account signup'
     return {};
   });
   const onSettled = vi.fn();
-  await expect(setupFallbacks({ registry: historicalRegistry, directory: location, adapters: ['numes', 'reflection-beam'], squire,
-    run: vi.fn(), notify: vi.fn(), setupProvider, onSettled })).resolves.toEqual({ unavailable: ['numes'] });
+  await expect(setupFallbacks({ directory: location, adapters: ['numes', 'reflection-beam'], squire,
+    run: vi.fn(), notify: vi.fn(), setupProvider, onSettled, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: ['numes'] });
   expect(onSettled).toHaveBeenCalledWith('reflection-beam', true, undefined);
   expect(onSettled).toHaveBeenCalledWith('numes', false, expect.any(String));
 });
@@ -114,15 +138,15 @@ it('settles an unsupported Antseed platform without blocking another working fre
     return {};
   });
   const onSettled = vi.fn();
-  await expect(setupFallbacks({ registry: historicalRegistry, directory: location, adapters: ['antseed-vikey', 'reflection-beam'], squire,
-    run: vi.fn(), notify: vi.fn(), setupProvider, onSettled })).resolves.toEqual({ unavailable: ['antseed-vikey'] });
+  await expect(setupFallbacks({ directory: location, adapters: ['antseed-vikey', 'reflection-beam'], squire,
+    run: vi.fn(), notify: vi.fn(), setupProvider, onSettled, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: ['antseed-vikey'] });
   expect(onSettled).toHaveBeenCalledWith('antseed-vikey', false, expect.any(String));
   expect(onSettled).toHaveBeenCalledWith('reflection-beam', true, undefined);
 });
 
 it.each(['pollinations', 'beatapi', 'perch', 'kilo'])('requires current %s consent before any provisioning', async provider => {
   const location = await directory(), squire = client();
-  await expect(setup(vi.fn(), [provider], { directory: location, squire })).rejects.toThrow('grouped setup approval');
+  await expect(setup(vi.fn(), [provider], { directory: location, squire, registry: () => legacyPoolRegistry })).rejects.toThrow('grouped setup approval');
   for (const helper of Object.values(helpers)) expect(helper).not.toHaveBeenCalled();
   expect(squire.signup).not.toHaveBeenCalled();
   expect(squire.runs.start).not.toHaveBeenCalled();
@@ -136,7 +160,7 @@ it.each(guardedProviders)('passes background mode to %s without opening a new Sq
   const close = vi.spyOn(BrowserSquire.prototype, 'close').mockResolvedValue();
   const signal = new AbortController().signal, notify = vi.fn();
   try {
-    await expect(setup(notify, [provider], { directory: location, signal, background: true })).resolves.toEqual({});
+    await expect(setup(notify, [provider], { directory: location, signal, background: true, registry: () => legacyPoolRegistry })).resolves.toEqual({});
     expect(helpers[provider]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ directory: location,
       squire: expect.any(BrowserSquire), signal, notify, background: true, dataSharingApproved: [provider] }));
     expect(connect).not.toHaveBeenCalled();
@@ -166,7 +190,7 @@ it.each([false, true])('dispatches all four guarded pool additions with a shared
   const providers = [...guardedProviders];
   await recordDataSharingConsent(location, providers);
   const signal = new AbortController().signal, notify = vi.fn(), connect = vi.fn(async () => {}), run = vi.fn(async () => {});
-  await expect(setupFallbacks({ registry: historicalRegistry, directory: location, squire, adapters: providers, background, signal, notify, connect, run })).resolves.toEqual({ unavailable: [] });
+  await expect(setupFallbacks({ directory: location, squire, adapters: providers, background, signal, notify, connect, run, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: [] });
   for (const provider of providers) expect(helpers[provider]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     directory: location, squire, signal, notify, dataSharingApproved: providers, ...(background ? { background: true } : {})
   }));
@@ -181,8 +205,8 @@ it.each(guardedProviders)('leaves a failed %s background check unavailable witho
   await recordDataSharingConsent(location, [provider]);
   const signal = new AbortController().signal, notify = vi.fn(), connect = vi.fn(async () => {}), run = vi.fn(async () => {});
   helpers[provider].mockRejectedValueOnce(new Error('Saved free access needs foreground verification'));
-  await expect(setupFallbacks({ registry: historicalRegistry, directory: location, squire, adapters: [provider], background: true,
-    signal, notify, connect, run })).resolves.toEqual({ unavailable: [provider] });
+  await expect(setupFallbacks({ directory: location, squire, adapters: [provider], background: true,
+    signal, notify, connect, run, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: [provider] });
   expect(helpers[provider]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ background: true, directory: location, squire, signal }));
   for (const operation of [connect, run, squire.signup, squire.call, squire.credentials.grant, squire.runs.start]) expect(operation).not.toHaveBeenCalled();
 });
@@ -192,8 +216,8 @@ it('continues all other guarded background checks after BeatAPI needs foreground
   await recordDataSharingConsent(location, providers);
   const connect = vi.fn(async () => {}), run = vi.fn(async () => {});
   helpers.beatapi.mockRejectedValueOnce(new Error('Saved free access needs foreground verification'));
-  await expect(setupFallbacks({ registry: historicalRegistry, directory: location, squire, adapters: providers, background: true,
-    notify: vi.fn(), connect, run })).resolves.toEqual({ unavailable: ['beatapi'] });
+  await expect(setupFallbacks({ directory: location, squire, adapters: providers, background: true,
+    notify: vi.fn(), connect, run, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: ['beatapi'] });
   for (const provider of providers) expect(helpers[provider]).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ background: true }));
   for (const operation of [connect, run, squire.signup, squire.call, squire.credentials.grant, squire.runs.start]) expect(operation).not.toHaveBeenCalled();
 });
@@ -202,8 +226,8 @@ it.each([false, true])('preserves the foreground/background intent at the fallba
   const location = await directory(), squire = client(), providers = [...guardedProviders];
   await recordDataSharingConsent(location, providers);
   const setupProvider = vi.fn<typeof setup>(async () => ({}));
-  await expect(setupFallbacks({ registry: historicalRegistry, directory: location, squire, adapters: providers, background,
-    notify: vi.fn(), run: vi.fn(), connect: vi.fn(async () => {}), setupProvider })).resolves.toEqual({ unavailable: [] });
+  await expect(setupFallbacks({ directory: location, squire, adapters: providers, background,
+    notify: vi.fn(), run: vi.fn(), connect: vi.fn(async () => {}), setupProvider, registry: () => legacyPoolRegistry })).resolves.toEqual({ unavailable: [] });
   expect(setupProvider).toHaveBeenCalledTimes(providers.length);
   for (const provider of providers) expect(setupProvider).toHaveBeenCalledWith(expect.any(Function), [provider], expect.objectContaining({ background, directory: location, squire }));
 });
@@ -214,7 +238,7 @@ it('covers parallel cold-start setup jobs using one reusable connection and no r
   await recordDataSharingConsent(location, providers);
   const signal = new AbortController().signal, notify = vi.fn(), connect = vi.fn(async () => {}), run = vi.fn(async () => {}), verify = vi.fn(async () => {});
   const setupProvider = vi.fn(async (_notify: (line: string) => void, _providers: string[], _options?: Parameters<typeof setup>[2]) => ({}));
-  await expect(setupFallbacks({ registry: historicalRegistry, directory: location, squire, adapters: providers, signal, notify, connect, run, verify, setupProvider })).resolves.toEqual({ unavailable: [] });
+  await expect(setupFallbacks({ directory: location, squire, adapters: providers, signal, notify, connect, run, verify, setupProvider, registry: historicalRegistry })).resolves.toEqual({ unavailable: [] });
   expect(connect).toHaveBeenCalledOnce();
   expect(verify).toHaveBeenCalledOnce();
   expect(run).toHaveBeenCalledExactlyOnceWith('opencode', ['--version']);
