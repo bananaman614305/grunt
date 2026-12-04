@@ -566,7 +566,7 @@ export class DeclarativeApi implements Source {
 
   acceptsRequest(request: ModelRequest): boolean {
     return !this.entry()?.declarative.publicContextOnly
-      || !request.handoffPrompt && !request.imageInput;
+      || request.publicContext === true && !request.handoffPrompt && !request.imageInput;
   }
 
   private get now(): number {

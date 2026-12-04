@@ -92,8 +92,7 @@ export class FreePi implements Source {
       };
     }
   }
-  // Accepting Free-Pi's terms covers every request; callers need no per-request public-context header.
-  acceptsRequest(request: ModelRequest) { return !request.handoffPrompt && !request.imageInput; }
+  acceptsRequest(request: ModelRequest) { return request.publicContext === true && !request.handoffPrompt && !request.imageInput; }
   private get directory() { return this.options.directory ?? configRoot(); }
   private async token() {
     if (!(await readDataSharingConsent(this.directory, [this.id])).includes(this.id)) throw new SourceError('refused', 'Free-Pi requires explicit current trace-sale consent');

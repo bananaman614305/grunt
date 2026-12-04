@@ -299,7 +299,7 @@ it.each(['earlier signup', 'driver discovery', 'expiry'] as const)('rechecks rec
   } finally { await recovery.close(); }
 });
 
-it.each(['freepi', 'goedel'] as const)('routes %s signup traffic without a public-context header', async id => {
+it.each(['freepi', 'goedel'] as const)('excludes %s from private signup traffic while allowing reviewed public requests', async id => {
   vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-29T12:00:00Z'));
   const { FreePi } = await import('./freepi.js');
   const { DeclarativeApi } = await import('./declarative-api.js');
@@ -311,7 +311,8 @@ it.each(['freepi', 'goedel'] as const)('routes %s signup traffic without a publi
   const request = ask('Complete a provider signup', true);
   try {
     expect(sources.dispatchEligible(id)).toBe(true);
-    expect(sources.dispatchEligible(id, request)).toBe(true);
+    expect(sources.dispatchEligible(id, request)).toBe(false);
+    expect(sources.dispatchEligible(id, { ...request, publicContext: true })).toBe(true);
     await expect(sources.complete(request, AbortSignal.timeout(1000))).rejects.toThrow();
   } finally { await sources.close(); }
 });

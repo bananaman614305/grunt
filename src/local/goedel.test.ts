@@ -6,6 +6,7 @@ import { createLocalApp } from './api.js';
 import { approveDataSharing, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { legacyGoedelRegistry } from './fixtures/declarative-transport.js';
+import { RegistrySource } from './registry-source.js';
 import { SourceError, Sources, type ModelRequest } from './source.js';
 
 
@@ -26,7 +27,7 @@ beforeEach(async () => {
 });
 afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
 
-it('allows automatic requests without a public-context header and normalizes native tool calls', async () => {
+it('allows public-context automatic requests and normalizes native tool calls', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => String(url).endsWith('/v1/key') ? key() : reply());
   const source = new DeclarativeApi('goedel', { registry: () => legacyGoedelRegistry, directory, fetcher, loadGrant: async () => grant });
   const sources = new Sources([source], { registry: () => legacyGoedelRegistry });
@@ -35,7 +36,10 @@ it('allows automatic requests without a public-context header and normalizes nat
     method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ ...request(), ...payload })
   });
   try {
-    const allowed = await call({}, { tools: [
+    const denied = await call({}, { model: 'goedel', publicContext: true });
+    expect(await denied.json()).toMatchObject({ error: { code: 'refused' } });
+    expect(fetcher).not.toHaveBeenCalled();
+    const allowed = await call({ 'X-Grunt-Context': 'public' }, { tools: [
       { type: 'function', function: { name: 'setup_ready', parameters: { type: 'object' } } }
     ] });
     expect(allowed.status).toBe(200);
@@ -47,6 +51,21 @@ it('allows automatic requests without a public-context header and normalizes nat
     expect(init?.redirect).toBe('error');
     expect(JSON.parse(String(init?.body))).toMatchObject({ model });
     expect(allowed.headers.has('X-Grunt-Context')).toBe(false);
+  } finally { await sources.close(); }
+});
+
+it.each([false, true])('skips Gödel before provider contact on unclassified traffic (mixed=%s)', async mixed => {
+  const fetcher = vi.fn<typeof fetch>();
+  const source = new DeclarativeApi('goedel', { registry: () => legacyGoedelRegistry, directory, fetcher, loadGrant: async () => grant });
+  const complete = vi.spyOn(source, 'complete');
+  const registry = () => legacyGoedelRegistry;
+  const sources = new Sources([mixed ? new RegistrySource(source, registry) : source,
+    { id: 'kilo', available: async () => true, complete: async () => ({ text: 'other' }) }],
+  mixed ? undefined : { registry, random: () => 0 });
+  try {
+    await expect(sources.complete(request(), AbortSignal.timeout(5000))).resolves.toMatchObject({ text: 'other' });
+    expect(complete).not.toHaveBeenCalled();
+    expect(fetcher).not.toHaveBeenCalled();
   } finally { await sources.close(); }
 });
 
