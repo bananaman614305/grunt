@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-04T15:15:00Z",
+  "published": "2026-12-04T15:40:00Z",
   "adapters": [
     {
       "id": "opencode",
@@ -279,7 +279,7 @@
       ],
       "docs": "https://support.telnyx.com/en/articles/14327893-telnyx-pretrial-accounts",
       "hints": "Open https://telnyx.com/sign-up, enter the Squire email only (do not use OAuth), tick 'I agree to the Terms and Privacy Policy' (leave product updates unchecked), and submit. Read the inbox (including spam) for the single-use magic link from portal@telnyx.com and open it to sign into the Mission Control Pretrial account ($25.00 AI credit, 30 days, no card). Never add a card, never top up, and never click 'Upgrade' (which asks for LinkedIn/GitHub ID verification and cuts credit from $25 to $5). Open Account menu -> API keys -> Create API Key, tag it with key_name, press Create, and click 'Copy to clipboard' (do not read the masked textbox) to store the API v2 key. Base URL https://api.telnyx.com/v2/ai/openai.",
-      "notes": "Verified Dec 4: magic-link Pretrial signup succeeded hands-free ($25 AI credit, 30d, no card/phone/CAPTCHA) and created API v2 key. GET /v2/ai/openai/models returned 200 with 32 models including allowlisted deepseek-ai/DeepSeek-V4.1-Flash ($0 listed) and zai-org/GLM-5.3-Flash. However, POST /v2/ai/openai/chat/completions, /v2/ai/chat/completions, and /v2/ai/openai/responses all returned HTTP 403 error 10038 (not permitted on Pretrial; Upgrade needs LinkedIn/GitHub ID and cuts credit to $5)."
+      "notes": "Verified Dec 4: magic-link Pretrial signup succeeded hands-free ($25 AI credit, 30d, no card/phone/CAPTCHA) and created API v2 key. GET /v2/ai/openai/models returned 200 (32 models, incl. allowlisted deepseek-ai/DeepSeek-V4.1-Flash). qualify-tool-route (5 tool_choice scenarios) and streaming tools/tool_choice POST /v2/ai/openai/chat/completions all returned HTTP 403 error 10038 (not permitted on Pretrial; Upgrade needs LinkedIn/GitHub ID and cuts credit to $5)."
     },
     {
       "id": "vectoree",
