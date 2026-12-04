@@ -289,15 +289,17 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   image content, including images from earlier turns.
 - **Back-off (benches).** Only a real routed request can bench a route. A
   bench never lasts longer than `MAX_BENCH_SECONDS` (15 minutes) unless the
-  provider answered with a rate limit (HTTP 429) and a retry hint; that hint
-  is honored up to 24 hours. The router's bench is the one deadline: status
+  provider answered with a rate limit (HTTP 429) and a retry hint; that
+  deadline is honored as sent. The router's bench is the one deadline: status
   shows the same time. When the bench ends, the next real request tests the
   route; a failure starts a new short bench. After a quota or refusal bench,
   only one automatic request at a time tests the route until it settles;
   named requests and overload recovery are not held. Any success clears every
-  bench on the route, a quota bench included, even in the same clock tick as
-  the failure, as long as the successful request started after the failure
-  was recorded.
+  bench on the route, a quota bench included, but only when the successful
+  request started after the failure was recorded (even in the same clock
+  tick). A reply to a request that started earlier never clears a newer
+  bench, in memory or in routing history, because recovery is timed by when
+  the successful request started.
   - Upstream failures, timeouts and refusals bench for 15 minutes. An invalid
     function-call response starts at 30 seconds and doubles per repeat, up to
     15 minutes. Explicit HTTP 5xx retry hints bypass multiplication and are
@@ -331,9 +333,10 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
     (`maxInputTokens`) are skipped pre-flight when the prompt exceeds their
     limit; explicit source selections still reach token-guarded routes.
   - Invalid function calls have their own tool hold; text turns can resume while
-    tool turns wait for it. Five consecutive sign-in failures (missing
-    installation or expired login) bar the route until a successful health
-    check or a successful routed request, a named one included.
+    tool turns wait for it. Five identical sign-in failures in a row (five
+    missing installations or five expired logins, with no other outcome
+    between them) bar the route until a successful health check or a
+    successful routed request, a named one included.
   - On the first upgrade to Kilo's free-model rotation, routing history clears
     the legacy Particle-only Kilo quota hold so other free models can be tried.
   - Routing history written by older versions can hold a retirement or a bench

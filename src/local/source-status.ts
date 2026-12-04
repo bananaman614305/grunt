@@ -592,15 +592,17 @@ export class SourceStatus {
     const p = posterior(this.localEvidence(id, workload));
     return 4 * p.alpha / (p.alpha + p.beta) / (Math.exp(p.ttft) / 1000 + 20 / Math.exp(p.tps));
   }
-  private async performance(id: string, success: boolean, latencyMs: number, request: ModelRequest, failureKind?: RoutingFailureKind, speed?: Speed, acceptedInputTokens?: number, startedSequence?: number) {
+  private async performance(id: string, success: boolean, latencyMs: number, request: ModelRequest, failureKind?: RoutingFailureKind, speed?: Speed, acceptedInputTokens?: number, startedSequence?: number, startedAt?: number) {
     const entry = this.entry(id), profile = currentRoutingWorkload(request), at = this.now(), revision = entry.revision;
     const priorHealth = this.routeHealth(id, profile);
     const wasDegraded = priorHealth.state === 'degraded';
     const backoff = this.backoffs.get(id);
     const retiredTrialRecovered = success && !!backoff && (backoff.streak >= 5 || (backoff.tool?.streak ?? 0) >= 5);
-    entry.performance = nextRoutingPerformance(entry.performance, success, latencyMs, at, failureKind, speed);
+    // Recovery is ordered by when the successful request started, not when its reply arrived.
+    const successAt = Math.min(startedAt ?? at, at);
+    entry.performance = nextRoutingPerformance(entry.performance, success, latencyMs, at, failureKind, speed, successAt);
     entry.profiles ??= {};
-    entry.profiles[profile] = nextRoutingPerformance(entry.profiles[profile], success, latencyMs, at, failureKind, speed);
+    entry.profiles[profile] = nextRoutingPerformance(entry.profiles[profile], success, latencyMs, at, failureKind, speed, successAt);
     let promoted = false;
     if (success) {
       if (retiredTrialRecovered) {
@@ -620,13 +622,13 @@ export class SourceStatus {
     }
     const tools = profile.endsWith('-tools');
     const newerThanHold = success && !!backoff && startedSequence !== undefined && startedSequence > (this.holdSequence.get(id) ?? Infinity);
-    if (newerThanHold) this.setBackoff(id, afterRoutingSuccess(backoff, at, tools ? at : -1, true));
+    if (newerThanHold) this.setBackoff(id, afterRoutingSuccess(backoff, successAt, tools ? successAt : -1, true));
     else if (success && backoff) this.setBackoff(id, this.unrecovered(id, backoff));
     try {
-      const record = async (change?: InputLimitChange) => this.history?.record(id, profile, success, latencyMs, at, failureKind, speed, change);
+      const record = async (change?: InputLimitChange) => this.history?.record(id, profile, success, latencyMs, at, failureKind, speed, change, successAt);
       const rows = acceptedInputTokens === undefined ? await record() : await this.observeLimit(id, { accepted: acceptedInputTokens }, record);
       if (entry.revision === revision) for (const row of rows ?? []) this.mergePerformance(entry, row.profile, row.value);
-      if (newerThanHold) await this.history?.recoverHolds(id, at, tools);
+      if (newerThanHold) await this.history?.recoverHolds(id, successAt, tools);
       if (promoted) {
         this.promoteHealthRecovery(entry, at);
         await this.history?.clear(id, at, profile.endsWith('-tools'));
@@ -827,7 +829,7 @@ export class SourceStatus {
         const speed = duration > 0 ? { ttft, tps: tokens / Math.max(.05, generationMs / 1000) } : undefined;
         this.report(source.id, 'ok', this.now() - started, !!result.calls?.length, ttft, speed?.tps, needsFunctionTools(request), zeroToolAnomaly || result.finishReason === 'length');
         const acceptedTokens = (result.text.trim() || result.calls?.length) && (this.history || this.inputLimits.has(source.id)) ? estimatedInputTokens(request) : undefined;
-        await this.performance(source.id, !zeroToolAnomaly, duration, request, zeroToolAnomaly ? 'tool_fault' : undefined, speed, acceptedTokens, startedSequence);
+        await this.performance(source.id, !zeroToolAnomaly, duration, request, zeroToolAnomaly ? 'tool_fault' : undefined, speed, acceptedTokens, startedSequence, started);
       }
       return result;
     } catch (error) {

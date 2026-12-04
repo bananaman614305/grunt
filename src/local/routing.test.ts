@@ -1142,3 +1142,15 @@ it('keeps a route recovered after cooldown when the fleet republishes the same o
     expect(signals.weight('kilo', false)).toBe(.01);
   } finally { await pool.close(); }
 });
+it('resets the sign-in streak when the failure changes, so mixed or interrupted sign-in failures never bar a route', async () => {
+  const { a, sources } = routed();
+  const failures = ['logged_out', 'logged_out', 'logged_out', 'upstream', 'logged_out', 'not_installed', 'logged_out', 'logged_out', 'not_installed', 'logged_out', 'logged_out'] as const;
+  for (const [i, code] of failures.entries()) {
+    vi.mocked(a.complete).mockRejectedValueOnce(new SourceError(code, 'synthetic', undefined, undefined, code === 'upstream' ? { httpStatus: 500 } : undefined));
+    // Named requests reach the route whatever its bench, so every failure is counted.
+    await sources.complete({ ...request, model: 'opencode', userMessages: [`mixed ${i}`] }, AbortSignal.timeout(1000)).catch(() => {});
+  }
+  expect(a.complete).toHaveBeenCalledTimes(failures.length);
+  // A bar shows as a cooldown with no end; the upstream failure's short bench has one.
+  expect(sources.observationRoutes().find(row => row.id === 'opencode')?.cooldown?.until).not.toBeNull();
+});

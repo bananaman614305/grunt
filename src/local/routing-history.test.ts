@@ -615,7 +615,7 @@ it.each([false, true])('a successful admitted reply clears the failure streak an
   await expect(value.complete({ ...request, userMessages: ['after the success'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'PRIVATE_ANSWER' });
 });
 
-it.each([false, true])('clears both an upstream cooldown and a quota bench when a sibling reply succeeds (stored=%s)', async stored => {
+it.each([false, true])('clears an upstream cooldown and a quota bench only with a reply to a request that started after them (stored=%s)', async stored => {
   let now = 10000;
   const path = await directory();
   const status = new SourceStatus(['runcrate'], () => now);
@@ -642,16 +642,22 @@ it.each([false, true])('clears both an upstream cooldown and a quota bench when 
     now = 12000;
     admitted[2]!.resolve({ text: 'Sibling recovered' });
     expect(await turns[2]).toEqual({ text: 'Sibling recovered' });
-    expect(value.cooldown('runcrate')).toBeUndefined();
+    // That reply belongs to a request admitted before both failures, so it clears neither of them.
+    expect(value.cooldown('runcrate')?.until).toBe(71000);
     if (sibling) {
       await sibling.refreshRoutingHistory();
-      expect(router([one], sibling, () => now).cooldown('runcrate')).toBeUndefined();
+      expect(router([one], sibling, () => now).cooldown('runcrate')?.until).toBe(71000);
+    }
+    // A request that starts after the failures and succeeds clears both, in memory and on disk.
+    now = 13000;
+    one.complete.mockResolvedValueOnce({ text: 'Available after the success' });
+    await expect(value.complete({ ...request, model: 'runcrate', userMessages: ['named after the failures'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'Available after the success' });
+    expect(value.cooldown('runcrate')).toBeUndefined();
+    if (sibling) {
       const restored = new SourceStatus(['runcrate'], () => now);
       await restored.setRoutingHistory(await open(path));
       expect(router([one], restored, () => now).cooldown('runcrate')).toBeUndefined();
     }
-    one.complete.mockResolvedValueOnce({ text: 'Available after the success' });
-    await expect(value.complete({ ...request, userMessages: ['after the success'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'Available after the success' });
     expect(one.complete).toHaveBeenCalledTimes(4);
   } finally {
     for (const turn of admitted) turn.reject(new SourceError('cancelled', 'Test cleanup'));
@@ -880,4 +886,33 @@ it('hydrates legacy reliability without inferring speed and isolates repeated pe
   for (let i = 0; i < 3; i++) await expect(status.complete(one, request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota' });
   expect(status.localEvidence('kilo', 'interactive-text')).toEqual(before);
   expect((await history.snapshot(now)).performance[0]?.value.bandit).toEqual(before);
+});
+
+it('does not let a reply to an older request clear a newer quota bench, in memory or on disk, as the clock advances', async () => {
+  let now = 10_000;
+  const path = await directory(), history = await open(path);
+  const status = new SourceStatus(['kilo'], () => now);
+  await status.setRoutingHistory(history);
+  const one = source('kilo');
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  one.complete.mockImplementationOnce(async () => { await held; return { text: 'older reply' }; })
+    .mockRejectedValueOnce(new SourceError('quota', 'Out of quota'));
+  const value = router([one], status, () => now);
+  const older = value.complete({ ...request, model: 'kilo', userMessages: ['older'] }, AbortSignal.timeout(2000));
+  await vi.waitFor(() => expect(one.complete).toHaveBeenCalledTimes(1));
+  now += 1000;
+  await expect(value.complete({ ...request, model: 'kilo', userMessages: ['newer'] }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota' });
+  const until = value.cooldown('kilo')!.until;
+  now += 1000;
+  release();
+  await expect(older).resolves.toEqual({ text: 'older reply' });
+  expect(value.cooldown('kilo')?.until).toBe(until);
+  await status.refreshRoutingHistory();
+  expect(value.cooldown('kilo')?.until).toBe(until);
+  const restarted = new SourceStatus(['kilo'], () => now);
+  await restarted.setRoutingHistory(await open(path));
+  expect(router([one], restarted, () => now).cooldown('kilo')?.until).toBe(until);
+  await expect(value.complete({ ...request, userMessages: ['automatic'] }, AbortSignal.timeout(2000))).rejects.toBeDefined();
+  expect(one.complete).toHaveBeenCalledTimes(2);
 });
