@@ -131,7 +131,7 @@ export default {
     const url = new URL(request.url);
     const stub = env.FLEET.get(env.FLEET.idFromName('fleet'));
     if (url.pathname === '/v4/ping' && request.method === 'POST') return stub.fetch(request);
-    if (url.pathname !== '/v4/signals.json' || request.method !== 'GET') return new Response(null, { status: 404 });
+    if (url.pathname !== '/v4/signals.json' || !['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 404 });
     const key = new Request(url.origin + url.pathname), cache = caches.default;
     let response = await cache.match(key);
     if (!response) {
@@ -140,6 +140,6 @@ export default {
     }
     if (response.ok && request.headers.get('if-none-match') === response.headers.get('etag'))
       return new Response(null, { status: 304, headers: response.headers });
-    return response;
+    return request.method === 'HEAD' ? new Response(null, response) : response;
   }
 };

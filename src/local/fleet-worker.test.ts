@@ -35,7 +35,12 @@ it('caps each installation, requires a quorum, checkpoints and serves a conditio
     expect(alarm).toBeGreaterThan(Date.now());
     await collector.alarm();
     collector = start(); await initialized!;
+    expect((await send(new Request(new URL('/', url)))).status).toBe(404);
+    const head = await send(new Request(url, { method: 'HEAD' }));
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe('');
     const snapshot = await send(new Request(url));
+    expect(head.headers.get('etag')).toBe(snapshot.headers.get('etag'));
     const prior = (await snapshot.json()).routes.kilo.prior;
     expect(prior.distinctInstalls).toBe(3);
     expect(prior.beta).toBeGreaterThan(24);

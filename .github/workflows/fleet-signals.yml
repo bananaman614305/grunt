@@ -1,0 +1,44 @@
+name: fleet-signals
+on:
+  push:
+    branches: [main]
+    paths: ["workers/fleet-signals/**", "registry/adapters.json", ".github/workflows/fleet-signals.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fleet-signals
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.repository == 'bananaman614305/grunt'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Deploy fleet signals
+        working-directory: workers/fleet-signals
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: npx --yes wrangler@4.170.0 deploy
+      - name: Verify the public signals endpoint
+        run: |
+          snapshot=https://signals.grunt.run/v4/signals.json
+          redirect=$(curl -sSI -o /dev/null -w '%{http_code} %{redirect_url}' https://grunt.run/v4/signals.json)
+          test "$redirect" = "302 $snapshot"
+          curl -fsS --retry 8 --retry-all-errors --retry-max-time 180 "$snapshot" -o snapshot.json
+          jq -e '(.generatedAt | type == "string") and (.routes | type == "object")' snapshot.json
+          test "$(curl -sSI -o headers -w '%{http_code}' "$snapshot")" = 200
+          grep -Eiq '^cache-control:.*max-age=30([,[:space:]]|$)' headers
+          etag=$(sed -n 's/^etag: *//Ip' headers | tr -d '\r')
+          test -n "$etag"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' -H "If-None-Match: $etag" "$snapshot")" = 304
+          test "$(curl -sS -o /dev/null -w '%{http_code}' https://signals.grunt.run/)" = 404
+          batch=$(jq -nc --arg hash "$(openssl rand -hex 32)" '{installHash:$hash,outcomes:[]}')
+          test "$(curl -sS -o /dev/null -w '%{http_code}' --json "$batch" https://signals.grunt.run/v4/ping)" = 204
