@@ -417,7 +417,7 @@
       "catalog": {
         "equals": {
           "is_free": true,
-          "free_until": "2026-12-31",
+          "free_until": "2027-01-31",
           "quota_multiplier": 0,
           "capabilities.tool_calling": true
         },

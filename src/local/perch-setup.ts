@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as Perch from './perch.js';
-import { runPerchCommand, verifyPerchCoreFiles } from './perch-process.js';
+import { PerchPlanRequired, runPerchCommand, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcesses } from './perch-process.js';
 import { acceptedDataSharing, DATA_SHARING_POLICIES, dataSharingAccepted } from './data-sharing.js';
 import { removeGroupWrite } from './private-file.js';
@@ -32,7 +32,7 @@ async function bounded<T>(operation: () => Promise<T>, signal: AbortSignal): Pro
       signal.addEventListener('abort', abort, { once: true });
       if (signal.aborted) abort();
     })]);
-  } catch { throw setupFailure(); }
+  } catch (error) { if (error instanceof PerchPlanRequired) throw error; throw setupFailure(); }
   finally { if (abort) signal.removeEventListener('abort', abort); }
 }
 async function archiveBytes(response: Response, signal: AbortSignal) {
@@ -204,7 +204,7 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
       let memory: Awaited<ReturnType<typeof Perch.verifyPerchMemory>> | undefined;
       try {
         memory = await bounded(() => readMemory(options.directory, signal, options.processes), signal);
-      } catch { if (signal.aborted || options.background) throw setupFailure(); }
+      } catch (error) { if (signal.aborted || options.background) throw error; }
       if (memory) {
         if (!sameEmail(identity.email, email(memory.email))) throw setupFailure();
         completed = true; options.notify?.('Perch: existing Starter native login and memory-off settings verified'); return 'reused';
@@ -237,9 +237,10 @@ export async function setupPerch(options: PerchSetupOptions): Promise<'reused' |
     if (signal.aborted) throw setupFailure();
     completed = true;
     options.notify?.('Perch: active Starter verified with the optional Data Program and both native memory switches off');
-  } catch {
+  } catch (error) {
     // The stage names a fixed step; upstream error text never reaches the output.
     options.notify?.(`Perch: setup stopped at ${stage}`);
+    if (error instanceof PerchPlanRequired) throw new SetupRefusal('Starter selection required', error.message);
     if (stage === 'startup isolation check') throw new SetupRefusal('startup isolation check failed', 'Perch needs an isolated workspace; inspect external startup configuration and rerun usegrunt setup');
     throw setupFailure();
   } finally {

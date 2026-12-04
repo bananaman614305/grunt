@@ -11,6 +11,12 @@ import { scriptUtilInstallCommand, withRunHint } from './dependency-hints.js';
 
 export const PERCH_VERSION = '2.4.132';
 
+export class PerchPlanRequired extends SourceError {
+  constructor() {
+    super('refused', 'Perch requires a plan selection. Check account access in Perch. If free Starter is available, select it, disable the optional Starter Data Program and run usegrunt add perch.');
+  }
+}
+
 type Json = Record<string, unknown>;
 export interface PerchProcessOptions {
   cwd: string;
@@ -134,6 +140,11 @@ export async function runPerchMemorySettings(binary: string, options: PerchProce
         if (!Number.isSafeInteger(group) || group <= 1 || group === process.pid || group === child.pid) { fail(new SourceError('refused', 'Perch terminal ownership could not be verified')); return; }
         nativeGroup = group; output = output.slice(frame[0].length);
         if (failure || options.signal.aborted) { stop(); return; }
+      }
+      if (stage === 0 && output.includes("This account doesn't have a plan yet. Choose one to start using Perch.")
+        && /(?:^|\n)Choose 1, 2(?:, 3)? or q \(Enter for not now\): $/.test(output)) {
+        fail(new PerchPlanRequired());
+        return;
       }
       let marker: number;
       while ((marker = output.indexOf('you› ', scan)) !== -1) {

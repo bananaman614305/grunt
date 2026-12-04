@@ -52,7 +52,7 @@ import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js'
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant } from './vault.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
-import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
+import { classifyHttpFailure, observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
 import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
@@ -1364,35 +1364,57 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     return matched;
   };
 
-  let matches = await select();
-  if (!matches.length) {
+  const capture = async (recover: boolean) => {
     if (options.background && !migratedAdapters.has(adapter.id)) throw new Error(`${adapter.id} has no saved free API key. Run: usegrunt add ${adapter.id}`);
     if (!squire.signup) throw new Error(`${adapter.id} requires browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
     signal?.throwIfAborted();
     const account = store.service === adapter.id ? 'account' : `${store.service} account`;
+    const identity = recover ? 'Recover the key for the existing account only. Stop on account refusal, CAPTCHA, SMS or payment.'
+      : 'If no account exists, create one ordinary personal free account.';
     const key = reuseAccountKey
       ? 'Use the account’s existing key. Create one only if the account has none.'
       : `Reuse or create one key named ${setupKeyName ?? store.label}.`;
     await squire.signup(
       store.service,
       adapter.signup,
-      `Reuse this user's ${account} and connected identity. If no account exists, create one ordinary personal free account. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Pause for the user only if Squire cannot finish a required verification step. Never skip or forge verification. Do not add a card, pay, top up, activate a paid plan, or create a second account. ${key} Capture directly into Squire service ${store.service}, label ${store.label}, auth_shape bearer, api_hosts ["${apiHost}"]. Never disclose its value. If key restrictions are offered, restrict it to ${adapter.model}.${setupInstructions ? ` ${setupInstructions}` : ''}`,
+      `Reuse this user's ${account} and connected identity. ${identity} Use Squire's configured verification tools, ${recover ? 'except for CAPTCHA.' : 'including its configured CAPTCHA solver when needed.'} Pause for the user only if Squire cannot finish a required verification step. Never skip or forge verification. Do not add a card, pay, top up, activate a paid plan, or create a second account. ${key} Capture directly into Squire service ${store.service}, label ${store.label}, auth_shape bearer, api_hosts ["${apiHost}"]. Never disclose its value. If key restrictions are offered, restrict it to ${adapter.model}.${setupInstructions ? ` ${setupInstructions}` : ''}`,
       ...(setupKeyName ? [{ model: adapter.model, key_name: setupKeyName }] as const : [])
     );
+  };
+
+  let matches = await select();
+  const hadSavedKeys = matches.length > 0;
+  if (!hadSavedKeys) {
+    await capture(false);
     matches = await select();
   }
-  if (!matches.length) throw new Error(`${adapter.id} requires one unambiguous ${store.label} API key. Run: usegrunt add ${adapter.id}`);
-  signal?.throwIfAborted();
-
-  const grant = await firstWorkingGrant(
-    matches.map(item => item.reference!),
-    async reference => migratedAdapters.has(adapter.id)
-      ? resolveSquireGrant(adapter.id, reference, squire, { directory, background: options.background, ...(signal ? { signal } : {}) })
-      : { ...await squire.credentials.grant(reference), storedInVault: false },
-    candidate => probeSource(async () => candidate).available(signal),
-    signal
-  );
-  if (!grant) throw new Error(`${adapter.id} free catalog/grant could not be verified. Run: usegrunt add ${adapter.id}`);
+  const verify = async () => {
+    if (!matches.length) throw new Error(`${adapter.id} requires one unambiguous ${store.label} API key. Run: usegrunt add ${adapter.id}`);
+    let unauthorized = 0;
+    const grant = await firstWorkingGrant(
+      matches.map(item => item.reference!),
+      async reference => migratedAdapters.has(adapter.id)
+        ? resolveSquireGrant(adapter.id, reference, squire, { directory, background: options.background, ...(signal ? { signal } : {}) })
+        : { ...await squire.credentials.grant(reference), storedInVault: false },
+      candidate => withAvailabilityFailureCapture(async slot => {
+        const available = await probeSource(async () => candidate).available(signal);
+        if (!available && slot.error?.diagnostics?.httpStatus === 401) unauthorized++;
+        return available;
+      }),
+      signal
+    );
+    return { grant, keysRejected: unauthorized === matches.length };
+  };
+  let { grant, keysRejected } = await verify();
+  if (!grant && keysRejected && adapter.id === 'millionseek' && hadSavedKeys && !options.background) {
+    await capture(true);
+    matches = await select();
+    ({ grant, keysRejected } = await verify());
+  }
+  if (!grant) {
+    const reason = keysRejected ? 'returned HTTP 401 for every saved key' : 'free catalog/grant could not be verified';
+    throw new Error(`${adapter.id} ${reason}. Run: usegrunt add ${adapter.id}`);
+  }
   signal?.throwIfAborted();
   if (!grant.storedInVault) await writeDeclarativeProviderGrant(adapter.id, { base_url: grant.base_url, token: grant.token }, directory);
   notify(`${adapter.id}: declarative free route connected${grant.storedInVault ? ' through local Grunt vault' : ''}`);
