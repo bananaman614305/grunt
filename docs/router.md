@@ -295,7 +295,9 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   request started, even in the same clock tick, or one this process recorded
   for an earlier request), so a late or paused clearance can never clear a
   refusal written after it, in any process, nor undo a newer refusal's
-  completed clearance. A refusal seen only by an
+  completed clearance; recording a refusal never removes clearances. A record
+  with a malformed id or timestamp is treated as damaged: it blocks new
+  signups but never keeps a route out of routing. A refusal seen only by an
   availability read, setup or a maintenance check is recorded but advisory
   for routing. Any recorded refusal stops new signups until a success or
   `usegrunt add <provider> --force`.
