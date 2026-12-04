@@ -55,16 +55,6 @@ import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
 export const DECLARATIVE_STORE_LABEL = 'Grunt Free';
-// Verified free-tier input-token ceilings not published in /v1/models.
-// OrcaRouter documents an unpublished free-tier per-request prompt token cap
-// (https://docs.orcarouter.ai/routing/free-models -> HTTP 400 metadata.reason="err_free_prompt_cap");
-// live daemon traces passed up to 28,064 input tokens and failed from 28,401 upward.
-export const KNOWN_MAX_INPUT_TOKENS: Readonly<Record<string, number>> = {
-  orcarouter: 28000,
-  // Both routes hit a 32K context wall in live coding turns. Reserve output headroom.
-  zro: 28000,
-  darus: 28000
-};
 const MODEL_CATALOG_TTL_MS = 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
@@ -468,8 +458,13 @@ interface VerifiedAccess {
   model: string;
   grant: FreeApiGrant;
   limits?: ModelTokenLimits;
+  catalogInputCeiling?: number;
   allowance?: DailyAllowance;
   offerDeadline?: number;
+}
+
+function inputCeiling(contextWindow?: number) {
+  if (contextWindow !== undefined) return contextWindow - Math.min(4096, Math.floor(contextWindow / 4));
 }
 
 interface AccountAllowance {
@@ -508,7 +503,7 @@ export class DeclarativeApi implements Source {
   private observed?: ObservedQuota;
   private cached: { key: string; at: number; access: VerifiedAccess } | undefined;
   private catalog: { key: string; until: number; metadata: { body: Record<string, unknown>; headers: Headers } } | undefined;
-  private observedContext: { adapter: DeclarativeAdapter; window: number; until: number } | undefined;
+  private catalogCeiling: { adapter: DeclarativeAdapter; tokens: number; until: number } | undefined;
   private accountAllowance: { key: string; value: AccountAllowance } | undefined;
   private allowanceKey: string | undefined;
   private compatibleClient: { key: string; client: FreeApi; active: number } | undefined;
@@ -531,23 +526,17 @@ export class DeclarativeApi implements Source {
   get slowUpstream() { return this.entry()?.declarative.streamTiming?.slowUpstream; }
   get maxRequestBytes() { return this.entry()?.declarative.maxRequestBytes; }
   get maxInputTokens() {
-    const observed = this.observedContext;
-    const current = observed && observed.until > this.now ? this.entry() : undefined;
-    return this.inputTokenCeiling(observed && current && sameDeclarativeEntry(observed.adapter, current) ? observed.window : undefined);
+    const ceiling = this.catalogCeiling;
+    if (!ceiling || ceiling.until <= this.now) return;
+    const current = this.entry();
+    if (current && sameDeclarativeEntry(ceiling.adapter, current)) return ceiling.tokens;
   }
 
-  private inputTokenCeiling(contextWindow?: number) {
-    const known = Object.hasOwn(KNOWN_MAX_INPUT_TOKENS, this.id) ? KNOWN_MAX_INPUT_TOKENS[this.id] : undefined;
-    if (contextWindow === undefined) return known;
-    const ceiling = contextWindow - Math.min(4096, Math.floor(contextWindow / 4));
-    return known === undefined ? ceiling : Math.min(known, ceiling);
-  }
-
-  private observeContext(adapter: DeclarativeAdapter, window: number | undefined, metadata?: Record<string, unknown>) {
+  private observeCatalogCeiling(adapter: DeclarativeAdapter, tokens: number | undefined, metadata?: Record<string, unknown>) {
     // Expire this ceiling with the metadata so a route skipped for size can be checked again.
     const catalog = this.catalog;
     const until = catalog && catalog.metadata.body === metadata ? catalog.until : this.now + MODEL_CATALOG_TTL_MS;
-    this.observedContext = window === undefined ? undefined : { adapter, window, until };
+    this.catalogCeiling = tokens === undefined ? undefined : { adapter, tokens, until };
   }
 
   quotaWindow(): QuotaWindow | undefined {
@@ -695,7 +684,7 @@ export class DeclarativeApi implements Source {
     if (!selected) return;
     const limits = extractCatalogTokenLimits(liveRows.find(row => String(row.id) === selected));
     this.assertActiveEntry(adapter);
-    this.observeContext(adapter, limits?.contextWindow, body);
+    this.observeCatalogCeiling(adapter, inputCeiling(limits?.contextWindow), body);
     return { model: selected, ...(limits ? { limits } : {}) };
   }
 
@@ -734,7 +723,7 @@ export class DeclarativeApi implements Source {
     if (!selected) throw new SourceError('refused', `${this.id} currently offers no verified free model`);
     const { model, limits } = selected;
     this.assertActiveEntry(adapter);
-    const ceiling = this.inputTokenCeiling(limits?.contextWindow);
+    const ceiling = inputCeiling(limits?.contextWindow);
     if (request.model === 'grunt' && ceiling !== undefined && estimatedInputTokens(request) > ceiling) {
       throw requestRefusal(`${this.id} request exceeds its model context limit`, 'request_size');
     }
@@ -926,10 +915,9 @@ export class DeclarativeApi implements Source {
     if (!latest || declarativeRetired(latest, this.now) || this.now >= (offerDeadline ?? Infinity) || !sameDeclarativeEntry(adapter, latest)) return undefined;
     if (quota && !allowance) return undefined;
     if (allowance?.remaining === 0) throw this.exhausted(allowance);
+    const catalogInputCeiling = inputCeiling(catalogLimits?.contextWindow);
+    this.observeCatalogCeiling(adapter, catalogInputCeiling, catalogBody);
     const contextWindow = catalogLimits?.contextWindow ?? accountLimits?.contextWindow;
-    if (contextWindow !== undefined || availability || !config.account?.availabilityOnly) {
-      this.observeContext(adapter, contextWindow, catalogBody);
-    }
     const maxOutputTokens = catalogLimits?.maxOutputTokens ?? accountLimits?.maxOutputTokens;
     const limits: ModelTokenLimits | undefined = contextWindow !== undefined || maxOutputTokens !== undefined
       ? {
@@ -937,7 +925,8 @@ export class DeclarativeApi implements Source {
           ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
         }
       : undefined;
-    return { adapter, model, grant, ...(limits ? { limits } : {}), ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
+    return { adapter, model, grant, ...(limits ? { limits } : {}), ...(catalogInputCeiling === undefined ? {} : { catalogInputCeiling }),
+      ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
   }
 
   private async checkPublicOffer(adapter: DeclarativeAdapter, caller?: AbortSignal) {
@@ -1052,12 +1041,11 @@ export class DeclarativeApi implements Source {
       throw new SourceError(unverified, `${this.id} declarative free offer could not be verified`);
     }
 
-    const { adapter: current, model: selected, grant, limits, allowance, offerDeadline } = verified;
+    const { adapter: current, model: selected, grant, limits, catalogInputCeiling, allowance, offerDeadline } = verified;
     const config = current.declarative;
     const model = migratedAdapters.has(this.id) ? undefined : selected;
     const messages = coalesceParallelToolCalls(config.reasoning?.history ? request.messages : stripReasoningHistory(request.messages));
-    const ceiling = limits?.contextWindow === undefined ? this.maxInputTokens : this.inputTokenCeiling(limits.contextWindow);
-    if (request.model === 'grunt' && ceiling !== undefined && estimatedInputTokens({ messages, tools: request.tools }) > ceiling) {
+    if (request.model === 'grunt' && catalogInputCeiling !== undefined && estimatedInputTokens({ messages, tools: request.tools }) > catalogInputCeiling) {
       throw requestRefusal(`${this.id} request exceeds its model context limit`, 'request_size');
     }
     const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, limits);

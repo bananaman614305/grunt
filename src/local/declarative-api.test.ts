@@ -951,7 +951,34 @@ it('lets an active compatibleApi stream finish on the old client when a registry
   }
 });
 
-it('exposes maxRequestBytes/maxInputTokens and classifies body caps and upstream context-limit 400/413 responses as request_size', async () => {
+it.each(['orcarouter', 'darus', 'zro'])('has no routing input ceiling for %s without verified catalog evidence', async id => {
+  const source = new DeclarativeApi(id, { directory });
+  try {
+    expect(source.maxInputTokens).toBeUndefined();
+  } finally {
+    await source.close();
+  }
+});
+
+it('uses account metadata to clamp output without turning it into a catalog input ceiling', async () => {
+  const entry = promoAdapter({ declarative: withoutCatalog({ stream: false, account: { path: '/v1/account', equals: { status: 'free' } } }) });
+  await approve(entry);
+  const fetcher = vi.fn<typeof fetch>(async input => String(input).endsWith('/v1/account')
+    ? Response.json({ status: 'free', model: { context_length: 32768, max_output_tokens: 4096 } })
+    : Response.json({ model: entry.model, choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }));
+  const source = new DeclarativeApi(entry.id, {
+    directory, adapter: () => entry, loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-token' }), fetcher
+  });
+  try {
+    await expect(source.complete({ ...sampleRequest('grunt'), maxTokens: 8192 }, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'ok' });
+    expect(source.maxInputTokens).toBeUndefined();
+    expect(JSON.parse(String(fetcher.mock.calls.at(-1)?.[1]?.body))).toMatchObject({ max_tokens: 4096 });
+  } finally {
+    await source.close();
+  }
+});
+
+it('exposes maxRequestBytes and classifies body caps and upstream context-limit 400/413 responses as request_size', async () => {
   const entry = promoAdapter({
     declarative: {
       ...promoAdapter().declarative,
@@ -972,11 +999,8 @@ it('exposes maxRequestBytes/maxInputTokens and classifies body caps and upstream
     fetcher,
     now: () => NOW
   });
-  const orca = new DeclarativeApi('orcarouter', { directory });
   try {
     expect(source.maxRequestBytes).toBe(2048);
-    expect(orca.maxInputTokens).toBe(28000);
-    expect(orca.maxRequestBytes).toBeUndefined();
     // Exceeding maxRequestBytes fails locally with failureReason 'request_size' before hitting chat.completions.
     await expect(source.complete({
       model: entry.id, cwd: directory, tools: [], stream: false,
@@ -1005,7 +1029,6 @@ it('exposes maxRequestBytes/maxInputTokens and classifies body caps and upstream
     });
   } finally {
     await source.close();
-    await orca.close();
   }
 });
 

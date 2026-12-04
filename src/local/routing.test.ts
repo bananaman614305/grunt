@@ -16,7 +16,6 @@ import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
-import { DeclarativeApi } from './declarative-api.js';
 // Router behavior is tested independently of the changing published pool and weights.
 const launchRegistry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
   ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
@@ -784,19 +783,15 @@ it('treats an elapsed cold-probe budget with pending probes as transient rather 
 });
 
 it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt pre-flight while routing large prompts known to fit', async () => {
-  const tokenCapped = ['orcarouter', 'darus', 'zro'].map(id => {
-    const route = new DeclarativeApi(id);
-    vi.spyOn(route, 'available').mockResolvedValue(true);
-    vi.spyOn(route, 'complete').mockResolvedValue({ text: `${id} done` });
-    return route;
-  });
+  // A route with a published context window and a reserved output budget.
+  const catalogLimited: Source = { ...source('runcrate'), supportsFunctionTools: true, maxInputTokens: 28672 };
   const full: Source = { ...source('gemini'), supportsFunctionTools: true };
   const skippedEvents: { source: string; reason: string }[] = [];
   const poolRegistry = {
     ...bundledRegistry,
-    adapters: [...tokenCapped.map(route => route.id), 'gemini'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
+    adapters: ['runcrate', 'gemini'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5, fit: 'possible' as const }))
   };
-  const router = new StickyRouter([...tokenCapped, full], {
+  const router = new StickyRouter([catalogLimited, full], {
     registry: () => poolRegistry,
     random: () => 0,
     observe: (id, reason, skipped) => { if (skipped) skippedEvents.push({ source: id, reason }); }
@@ -805,27 +800,25 @@ it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt p
     const oversized: ModelRequest = { ...request, messages: [{ role: 'user', content: 'const route = routes.find(route => route.active);\n'.repeat(2200) }], tools: piTools };
     await expect(router.complete(oversized, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'gemini done' });
     expect(full.complete).toHaveBeenCalledOnce();
-    for (const route of tokenCapped) {
-      expect(route.complete).not.toHaveBeenCalled();
-      expect(skippedEvents).toContainEqual({ source: route.id, reason: 'request_too_large' });
-      expect(router.cooldown(route.id)).toBeUndefined();
-    }
+    expect(catalogLimited.complete).not.toHaveBeenCalled();
+    expect(skippedEvents).toContainEqual({ source: catalogLimited.id, reason: 'request_too_large' });
+    expect(router.cooldown(catalogLimited.id)).toBeUndefined();
 
     const largeWordsThatFit: ModelRequest = { ...request, messages: [{ role: 'user', content: 'alpha '.repeat(13000) }], tools: piTools };
-    await expect(router.complete(largeWordsThatFit, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'orcarouter done' });
+    await expect(router.complete(largeWordsThatFit, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'runcrate done' });
     // Explicit routing never falsely rejects locally on the heuristic token estimate.
-    await expect(router.complete({ ...oversized, model: 'zro' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'zro done' });
-    expect(tokenCapped.find(route => route.id === 'zro')!.complete).toHaveBeenCalledOnce();
+    await expect(router.complete({ ...oversized, model: catalogLimited.id }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'runcrate done' });
+    expect(catalogLimited.complete).toHaveBeenCalledTimes(2);
   } finally {
     await router.close();
   }
 
   // Hard wire-body byte caps (maxRequestBytes) still reject locally on both automatic and explicit requests.
-  const byteCapped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxRequestBytes: 200 };
+  const byteCapped: Source = { ...source('runcrate'), supportsFunctionTools: true, maxRequestBytes: 200 };
   const onlyByteCapped = new StickyRouter([byteCapped], { registry: () => poolRegistry, random: () => 0 });
   try {
     const overBytes: ModelRequest = { ...request, messages: [{ role: 'user', content: 'b'.repeat(500) }] };
-    await expect(onlyByteCapped.complete({ ...overBytes, model: 'orcarouter' }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
+    await expect(onlyByteCapped.complete({ ...overBytes, model: byteCapped.id }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
     await expect(onlyByteCapped.complete(overBytes, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(RequestError);
     expect(byteCapped.complete).not.toHaveBeenCalled();
   } finally {

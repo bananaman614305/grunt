@@ -143,12 +143,11 @@ it('fails over cleanly on pre-first-delta 429 before committing SSE headers', as
 });
 
 it.each([
-  { stream: false, finish: 'stop', capped: true },
-  { stream: true, finish: 'stop', capped: true },
-  { stream: false, finish: 'length', capped: false },
-  { stream: true, finish: 'length', capped: false },
-  { stream: true, finish: 'length', capped: true }
-])('falls back after reasoning only (finish=$finish, stream=$stream, capped=$capped)', async ({ stream, finish, capped }) => {
+  { stream: false, finish: 'stop' },
+  { stream: true, finish: 'stop' },
+  { stream: false, finish: 'length' },
+  { stream: true, finish: 'length' }
+])('falls back after reasoning only (finish=$finish, stream=$stream)', async ({ stream, finish }) => {
   const grant = { base_url: 'https://grant.test/zro', token: 'synthetic-grant', free_account_verified: true as const, verified_at: '2026-11-24T00:00:00Z' };
   const usage = { prompt_tokens: 32687, completion_tokens: 182, completion_tokens_details: { reasoning_tokens: 182 } };
   const fetcher = vi.fn<typeof fetch>(async () => stream || finish === 'stop' ? sse([
@@ -156,8 +155,7 @@ it.each([
     JSON.stringify({ model: ZRO_DEEPSEEK, choices: [{ index: 0, delta: { content: finish === 'length' ? '' : '\n\n' }, finish_reason: finish }], usage }),
     '[DONE]'
   ]) : Response.json({ model: ZRO_DEEPSEEK, choices: [{ finish_reason: finish, message: { content: '', reasoning_content: 'Private reasoning' } }], usage }));
-  const options = { loadGrant: async () => grant, fetcher };
-  const primary = capped ? new DeclarativeApi('zro', options) : new FreeApi('zro', options);
+  const primary = new DeclarativeApi('zro', { loadGrant: async () => grant, fetcher });
   vi.spyOn(primary, 'available').mockResolvedValue(true);
   const complete = vi.fn(async () => {
     if (stream) {
@@ -176,8 +174,7 @@ it.each([
   pool.setDiagnostics(store);
   await pool.setRoutingHistory(history);
   const local = await startLocal(pool);
-  // Reproduction R-empty-length-32k. Exercise the same large turn with a known
-  // cap, then with no cap so the upstream response reaches the failover check.
+  // Reproduction R-empty-length-32k. With no catalog ceiling, Zro receives the large turn.
   const coding = finish === 'length' ? {
     messages: [{ role: 'user', content: 'const route = routes.find(route => route.active);\n'.repeat(2200) }],
     tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object' } } }]
@@ -200,19 +197,14 @@ it.each([
   }
   const events = (await store.trace(response.headers.get('x-grunt-request-id')!)).events;
   const attempt = events.find(event => event.type === 'attempt.finish' && event.source === 'zro');
-  if (finish === 'length' && capped) {
-    expect(fetcher).not.toHaveBeenCalled();
-    expect(attempt).toBeUndefined();
-  } else {
-    expect(fetcher).toHaveBeenCalledOnce();
-    expect(attempt).toMatchObject({ outcome: 'failed', errorCode: 'upstream', httpStatus: 200,
-      failureReason: finish === 'length' ? 'length' : 'response_empty' });
-    if (finish === 'length') {
-      const saved = await history.snapshot();
-      expect(saved.gates?.find(gate => gate.source === 'zro')?.strikes ?? 0).toBe(0);
-      expect(saved.performance.find(row => row.source === 'zro' && row.profile === 'interactive-tools')?.value)
-        .toMatchObject({ samples: 1, reliability: 0, bandit: { wins: 0, losses: 1 } });
-    }
+  expect(fetcher).toHaveBeenCalledOnce();
+  expect(attempt).toMatchObject({ outcome: 'failed', errorCode: 'upstream', httpStatus: 200,
+    failureReason: finish === 'length' ? 'length' : 'response_empty' });
+  if (finish === 'length') {
+    const saved = await history.snapshot();
+    expect(saved.gates?.find(gate => gate.source === 'zro')?.strikes ?? 0).toBe(0);
+    expect(saved.performance.find(row => row.source === 'zro' && row.profile === 'interactive-tools')?.value)
+      .toMatchObject({ samples: 1, reliability: 0, bandit: { wins: 0, losses: 1 } });
   }
   expect(complete).toHaveBeenCalledOnce();
 });
