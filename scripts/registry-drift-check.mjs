@@ -504,7 +504,7 @@ export function classifyEviction(adapterOrInput, probeArg = {}, previousArg = un
   const failures = catalogProbe.status === 'failed' ? (prior.failures ?? 0) + 1 : 0;
   const fleetFailureQuorum = Boolean(fleetEval.allowFailure && fast && (fast.transientInstalls ?? 0) >= 3 && !fast.ok);
   const deadDays = preserveTodayFleet
-    ? (failures ? Math.max(dated.deadDays ?? 0, (prior.deadDays ?? 0)) : 0)
+    ? (failures ? (dated.deadDays ?? 0) : 0)
     : failures && fleetFailureQuorum ? (prior.deadDays ?? 0) + 1 : 0;
   const failureDays = preserveTodayFleet
     ? (dated.failureDays ?? 0)

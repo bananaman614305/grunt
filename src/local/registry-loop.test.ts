@@ -907,5 +907,64 @@ describe('CLI compatibility and structured runner output', () => {
       })
     ]);
     expect(day3Out.retirements.map((r: { route: string }) => r.route).sort()).toEqual(['kilo', 'runcrate']);
+
+    // 3. When healthy fleet evidence resets a catalog-and-fleet failure streak to zero,
+    // a same-day CLI rerun without --signals preserves zero instead of restoring prior deadDays.
+    const recoveryRegistryPath = join(dir, 'recovery-adapters.json');
+    const recoveryHistoryPath = join(dir, 'recovery-history.json');
+    await writeFile(recoveryRegistryPath, `${JSON.stringify(initial, null, 2)}\n`);
+    await writeFile(fixturesPath, JSON.stringify({
+      pollinations: { status: 'failed', http: 503 }
+    }));
+
+    for (let day = 1; day <= 7; day++) {
+      const date = `2026-12-0${day}`;
+      const sweep = runCliOn(recoveryRegistryPath, recoveryHistoryPath, [
+        '--date', date,
+        '--signals', JSON.stringify({
+          generatedAt: `${date}T12:00:00.000Z`,
+          routes: {
+            pollinations: {
+              fast: {
+                transientInstalls: 4,
+                transientFail: 20,
+                ok: 0,
+                transientBucket: Math.floor(Date.parse(`${date}T11:00:00.000Z`) / 1000)
+              }
+            }
+          }
+        }),
+        ...(day === 7 ? ['--probes', JSON.stringify({ pollinations: { gate: 'captcha' } })] : [])
+      ]);
+      expect(sweep.retirements).toEqual([]);
+      expect(sweep.reports.find((r: { route: string }) => r.route === 'pollinations')?.deadDays).toBe(day);
+    }
+
+    const day8Healthy = runCliOn(recoveryRegistryPath, recoveryHistoryPath, [
+      '--date', '2026-12-08',
+      '--signals', JSON.stringify({
+        generatedAt: '2026-12-08T12:00:00.000Z',
+        routes: {
+          pollinations: {
+            fast: { transientInstalls: 0, transientFail: 0, ok: 50 }
+          }
+        }
+      })
+    ]);
+    expect(day8Healthy.retirements).toEqual([]);
+    expect(day8Healthy.reports.find((r: { route: string }) => r.route === 'pollinations')).toMatchObject({
+      deadDays: 0,
+      failureDays: 0
+    });
+
+    const day8OmittedFleetRerun = runCliOn(recoveryRegistryPath, recoveryHistoryPath, [
+      '--date', '2026-12-08'
+    ]);
+    expect(day8OmittedFleetRerun.retirements).toEqual([]);
+    expect(day8OmittedFleetRerun.reports.find((r: { route: string }) => r.route === 'pollinations')).toMatchObject({
+      deadDays: 0,
+      failureDays: 0
+    });
+    expect(validateRegistry(JSON.parse(await readFile(recoveryRegistryPath, 'utf8'))).adapters.some(a => a.id === 'pollinations')).toBe(true);
   });
 });
