@@ -10,6 +10,7 @@ import { updateRuntime } from './update.js';
 import { AUTOMATIC_POOL_FILE, automaticPoolSelection } from './automatic-pool.js';
 import type { UpdateRun, UpdateOptions } from './update.js';
 import { beginSetupSession } from './setup-session.js';
+import { PI_MODEL_COMPAT } from './harnesses.js';
 import { writeWindowsLauncher } from './windows-service.js';
 
 const cleanup = vi.hoisted(() => ({ fail: false }));
@@ -182,13 +183,13 @@ it.each([true, false])('migrates the matching managed Pi window only after a suc
   const result = await updateRuntime({ ...f.options, notify: line => lines.push(line) });
   expect(result.active).toBe(active);
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 36864, maxTokens: 16384 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ contextWindow: 36864, maxTokens: 8192 });
   expect(written.providers.grunt.baseUrl).toBe('http://127.0.0.1:18792/v1');
   expect(written.providers.grunt.models[1]).toEqual(pi.saved.providers.grunt.models[1]);
   expect(written.providers.other).toEqual(pi.saved.providers.other);
   expect(written.defaultProvider).toBe('other');
   const settings = JSON.parse(await readFile(join(f.piDirectory, 'settings.json'), 'utf8'));
-  expect(settings.compaction.modelOverrides['grunt/grunt']).toEqual({ reserveTokens: 6144, keepRecentTokens: 12000 });
+  expect(settings.compaction.modelOverrides['grunt/grunt']).toEqual({ reserveTokens: 10240, keepRecentTokens: 12000 });
   expect(settings.retry).toEqual({ enabled: false, maxRetries: 0, provider: { maxRetries: 0 } });
   expect((await readdir(f.piDirectory)).filter(name => name.includes('.grunt-backup-'))).toHaveLength(1);
   expect(lines.at(-1)).toBe('Updated the managed Pi working context');
@@ -211,11 +212,40 @@ it('does not rewrite another Pi endpoint', async () => {
   await f.preserved();
 });
 
-it('updates the managed Pi output budget without changing a custom working context', async () => {
-  const f = await fixture(), pi = await legacyPi(f.piDirectory, 18792, 200000), lines: string[] = [];
+it.each([
+  [200000, 4096],
+  [36864, 16384]
+])('updates managed Pi budgets while preserving a %s-token working context (previous output=%s)', async (contextWindow, maxTokens) => {
+  const f = await fixture(), pi = await legacyPi(f.piDirectory, 18792, contextWindow), lines: string[] = [];
+  Object.assign(pi.saved.providers.grunt.models[0]!, { reasoning: true, maxTokens, compat: PI_MODEL_COMPAT });
+  await writeFile(pi.path, JSON.stringify(pi.saved), { mode: 0o600 });
+  const settingsPath = join(f.piDirectory, 'settings.json');
+  const previousSettings = {
+    compaction: {
+      keepRecentTokens: 20000,
+      modelOverrides: {
+        'grunt/grunt': { reserveTokens: 6144, keepRecentTokens: 12000 },
+        'other/keep': { reserveTokens: 16000, keepRecentTokens: 20000 }
+      }
+    },
+    retry: { enabled: true, maxRetries: 1 }
+  };
+  await writeFile(settingsPath, JSON.stringify(previousSettings), { mode: 0o600 });
   await updateRuntime({ ...f.options, notify: line => lines.push(line) });
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 200000, maxTokens: 16384 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow, maxTokens: 8192 });
+  expect(written.providers.grunt.models[1]).toEqual(pi.saved.providers.grunt.models[1]);
+  expect(written.providers.other).toEqual(pi.saved.providers.other);
+  expect(JSON.parse(await readFile(settingsPath, 'utf8'))).toEqual({
+    ...previousSettings,
+    compaction: {
+      ...previousSettings.compaction,
+      modelOverrides: {
+        ...previousSettings.compaction.modelOverrides,
+        'grunt/grunt': { reserveTokens: 10240, keepRecentTokens: 12000 }
+      }
+    }
+  });
   expect(lines).not.toContain('Updated the managed Pi working context');
   await f.preserved();
 });
@@ -228,7 +258,7 @@ it('migrates a managed Pi profile with legacy 128000 window and text+image input
   await writeFile(pi.path, JSON.stringify(current), { mode: 0o600 });
   await updateRuntime(f.options);
   const written = JSON.parse(await readFile(pi.path, 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 36864, maxTokens: 16384 });
+  expect(written.providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 36864, maxTokens: 8192 });
   await f.preserved();
 });
 
