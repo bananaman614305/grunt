@@ -21,7 +21,7 @@ import type { ObservedQuota } from './quota-policy.js';
 export const FREEPI_ID = 'freepi';
 export const FREEPI_BASE = 'https://api.freepi.ai';
 export const FREEPI_MODEL = 'deepseek-v4.1-flash';
-export const FREEPI_CLIENT_VERSION = '0.6.28';
+export const FREEPI_CLIENT_VERSION = '0.6.30';
 export const FREEPI_CLIENT_MIN = '0.6.28';
 export const FREEPI_CONSENT_VERSION = '4';
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};

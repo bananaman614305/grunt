@@ -160,17 +160,17 @@ it('bounds account metadata and cancels a pending completion body', async () => 
   await adapter.close();
   await expect(adapter.complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'cancelled' });
 });
-it('reaches the exact source through Grunt using a historical registry', async () => {
+it('reaches the exact source through the bundled Grunt registry', async () => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   await writePrivateProviderGrant(APERTURE_ID, grant, directory);
   mockDeclarativeFetch(transport());
-  const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: APERTURE_ID }, historicalRegistry);
+  const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: APERTURE_ID });
   try {
     const response = await createLocalApp(sources, { cwd: directory }).request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: APERTURE_ID, messages: request().messages, max_tokens: 1024 }) });
     expect(response.status).toBe(200);
     expect(response.headers.get('x-grunt-source')).toBe(APERTURE_ID);
     expect((await response.json()).choices[0].message.content).toBe('Hello');
-    expect(bundledRegistry.retired).toContain(APERTURE_ID);
+    expect(bundledRegistry.retired).not.toContain(APERTURE_ID);
   } finally { await sources.close(); }
 });

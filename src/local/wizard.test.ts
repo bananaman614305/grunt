@@ -371,7 +371,7 @@ it('enables active sources in unattended default setup without asking and skips 
   const actions = stubActions([], { approveDataSharing });
   await wizard(undefined, actions);
   expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: defaultIds() }));
-  expect(await readDataSharingConsent(consentDir, ['nous', 'kenari'])).toEqual([]);
+  expect(await readDataSharingConsent(consentDir, ['nous', 'kenari'])).toEqual(['kenari']);
   const add = stubActions([]);
   await expect(wizard('nous', add, { force: true })).rejects.toThrow('free offer is retired');
   expect(add.connectSquire).not.toHaveBeenCalled();
@@ -429,9 +429,9 @@ it('groups consent for active providers and excludes retired Gödel from setup',
   const actions = stubActions([], { approveDataSharing: approve });
   await wizard(undefined, actions);
   expect(approve).toHaveBeenCalledTimes(1);
-  expect(approve.mock.calls[0]?.[0].providers).not.toContain('kenari');
-  expect(await readDataSharingConsent(consentDir, ['kenari', 'goedel'])).toEqual([]);
-  expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).not.toContain('kenari');
+  expect(approve.mock.calls[0]?.[0].providers).toContain('kenari');
+  expect(await readDataSharingConsent(consentDir, ['kenari', 'goedel'])).toEqual(['kenari']);
+  expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).toContain('kenari');
   expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).not.toContain('goedel');
   const add = stubActions([]);
   await expect(wizard('goedel', add)).rejects.toThrow('goedel: free offer is retired');
@@ -448,7 +448,7 @@ it('connects Kilo and restarts the daemon before reporting success', async () =>
   expect(actions.setupFallbacks).not.toHaveBeenCalled();
   expect(actions.connectHarnesses).not.toHaveBeenCalled();
 });
-it.each(['reflection-beam', 'gemini'])('refuses setup for retired %s', async id => {
+it.each(['reflection-beam', 'pollinations'])('refuses setup for retired %s', async id => {
   const actions = stubActions([]);
   await expect(wizard(id, actions)).rejects.toThrow('retired');
   expect(actions.setup).not.toHaveBeenCalled();

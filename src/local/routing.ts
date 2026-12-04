@@ -330,6 +330,7 @@ export class StickyRouter {
       throw error;
     }
   }
+  isCandidate(id: string) { return this.options.registry().candidates?.some(candidate => candidate.id === id) === true; }
   offerRetired(id: string) { return isRegistryRetired(this.options.registry(), id, this.now()); }
   supportsInput(id: string, imageInput = false) {
     return this.registered(id) && this.options.registry().adapters.some(adapter => adapter.id === id && adapter.modalities.includes('text') && (!imageInput || adapter.modalities.includes('image')));

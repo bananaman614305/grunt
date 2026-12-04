@@ -8,12 +8,11 @@ The `freepi` adapter uses Free-Pi's acknowledged OpenAI-compatible API at
 Setup automatically records Free-Pi's current material trace-sale policy,
 subject to `GRUNT_SETUP_NO_DATA_SHARING=1`. Free-Pi can sell coding-session traces; redaction is not
 guaranteed and there is no ordinary opt-out. A saved approval alone does not
-make private content suitable: every request must also carry the local client's
-reviewed-public-context attestation. Worker/handoff and image requests are
+make private content suitable: Grunt accepts an explicit public-context header or verifies that the request working directory has a public GitHub origin. It caches successful GitHub visibility checks for an hour. Worker/handoff and image requests are
 excluded. The integration preserves sponsored response text.
 
 Foreground setup uses the official GitHub device flow reflected in
-`free-pi-cli@0.6.28`, consent contract `4`. Trusty Squire handles the GitHub
+`free-pi-cli@0.6.30`, consent contract `4`. Trusty Squire handles the GitHub
 confirmation with the user's identity. It does not add cards, buy credits,
 collect referral rewards, enable plans or create duplicate accounts. Credentials
 stay in a mode-0600 per-user file under Grunt's private configuration.
@@ -69,4 +68,4 @@ Sources: [models and limits](https://freepi.ai/docs/models-and-limits),
 [model](https://freepi.ai/models/deepseek-v4.1-flash),
 [terms](https://freepi.ai/terms), [privacy](https://freepi.ai/privacy),
 [credits](https://freepi.ai/credits), and the official npm package
-`free-pi-cli@0.6.28` (reviewed against 0.6.25: same device, consent, token and `/me/stats` endpoints and wallet fields; 0.6.28 adds only an optional `/me/signup-src` survey call, which Grunt does not send).
+`free-pi-cli@0.6.30` (minimum 0.6.28). The new gift-code endpoint is outside the adapter request path.

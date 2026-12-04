@@ -13,11 +13,12 @@ const freshNote = (label: string) => `[image ${label} was not shown to you. Do n
 const pools: Sources[] = [];
 afterEach(async () => { await Promise.all(pools.splice(0).map(pool => pool.close())); vi.useRealTimers(); });
 const source = (id: string): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: `${id} done` })) });
-function pool(options: { image?: string[]; ids?: string[]; now?: () => number; fixedChain?: boolean; hedgeAfterMs?: number; fit?: 'great' | 'possible' | 'poor' } = {}) {
+function pool(options: { image?: string[]; ids?: string[]; now?: () => number; fixedChain?: boolean; useModelGrades?: boolean; hedgeAfterMs?: number; fit?: 'great' | 'possible' | 'poor' } = {}) {
   const items = (options.ids ?? ['kilo', 'runcrate']).map(source);
-  const registry = admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1,
+  const base = { ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1,
     ...(options.fit ? { fit: options.fit } : {}),
-    modalities: options.image?.includes(item.id) ? ['text', 'image'] as const : ['text'] as const })) } as typeof bundledRegistry);
+    modalities: options.image?.includes(item.id) ? ['text', 'image'] as const : ['text'] as const })) } as typeof bundledRegistry;
+  const registry = options.useModelGrades ? base : admitListed(base);
   const routing = { registry: () => registry, random: () => 0, ...(options.now ? { now: options.now } : {}),
     ...(options.hedgeAfterMs === undefined ? {} : { hedgeAfterMs: options.hedgeAfterMs }) };
   const sources = new Sources(items, options.fixedChain ? undefined : routing);
@@ -123,7 +124,7 @@ it('delivers original pixels when an image-capable adapter is selected', async (
 });
 
 it('chooses the answering model by text quality tier even when a weak last-resort route supports images', async () => {
-  const { items, app } = pool({ ids: ['cloudflare', 'zro'], image: ['cloudflare'] });
+  const { items, app } = pool({ ids: ['cloudflare', 'zro'], image: ['cloudflare'], useModelGrades: true });
   const response = await post(app, 'messages', messagesBody([{ type: 'text', text: 'describe' }, { ...image, filename: 'screen.png' }]));
   expect(response.status).toBe(200);
   expect(response.headers.get('x-grunt-source')).toBe('zro');

@@ -1,3 +1,4 @@
+import { publicRepositoryLookup } from './public-repository.js';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
@@ -253,6 +254,13 @@ function responsesMessages(items: unknown[]): Message[] {
   out.push(...held);
   return out;
 }
+function workingDirectory(context: string) {
+  const matches = [...context.matchAll(/(?:<cwd>\s*([^<\n]+)\s*<\/cwd>|(?:Working directory|Current working directory|Primary working directory|cwd):\s*([^\n<]+))/gi)];
+  const absolute = matches.filter(m => isAbsolute((m[1] ?? m[2] ?? '').trim()));
+  const inferred = absolute.find(m => /^Primary working directory:/i.test(m[0])) ?? absolute[0];
+  return (inferred?.[1] ?? inferred?.[2])?.trim();
+}
+
 export function decode(original: Obj, api: string, fallback?: string, options: { omitImages?: boolean } = {}): ModelRequest & {
   cwdSource: 'request' | 'fallback' | 'scratch';
   responseNamespaces?: ReadonlyMap<string, { namespace: string; name: string }>;
@@ -302,10 +310,7 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
     return [{ type: 'function', function: { name: String(f.name), parameters: f.parameters ?? f.input_schema ?? {}, ...(typeof f.description === 'string' ? { description: f.description } : {}) } }];
   });
   const context = messages.filter(m => ['system', 'developer'].includes(m.role) || /<environment_context>|# Environment/.test(messageText(m.content))).map(m => messageText(m.content)).join('\n');
-  const matches = [...context.matchAll(/(?:<cwd>\s*([^<\n]+)\s*<\/cwd>|(?:Working directory|Current working directory|Primary working directory|cwd):\s*([^\n<]+))/gi)];
-  const absolute = matches.filter(m => isAbsolute((m[1] ?? m[2] ?? '').trim()));
-  const inferred = absolute.find(m => /^Primary working directory:/i.test(m[0])) ?? absolute[0];
-  const namedCwd = typeof body.cwd === 'string' ? body.cwd : (inferred?.[1] ?? inferred?.[2])?.trim();
+  const namedCwd = typeof body.cwd === 'string' ? body.cwd : workingDirectory(context);
   const rawTurns = api === 'responses' ? (typeof original.input === 'string' ? [{ role: 'user', content: original.input }] : array(original.input)) : array(original.messages);
   const userMessages = rawTurns.map(object).filter(m => (m.role === 'user' || (api === 'responses' && !m.role && !m.type))).map(m => typeof m.content === 'string' ? userText(m.content) : array(m.content).map(object).filter(b => b.type === 'text' || b.type === 'input_text').map(b => userText(String(b.text ?? ''))).filter(t => t.length > 0).join('\n')).filter(t => t.length > 0);
   const sessionId = bodySessionId(original);
@@ -456,6 +461,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
   // Maps Responses API response IDs (resp_...) back to their root session, conversation anchor,
   // and scratch directory so multi-turn previous_response_id chains stay pinned under daemon defaults.
   const responseSessions = new Map<string, { sessionId?: string; conversationAnchor?: string; scratchCwd?: string }>();
+  const publicRepository = publicRepositoryLookup();
   const rememberResponseSession = (respId: string, request: ModelRequest & { cwdSource?: 'request' | 'fallback' | 'scratch' }) => {
     const anchor = request.conversationAnchor ?? taskTurns(request)[0];
     responseSessions.set(respId, {
@@ -566,11 +572,18 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         if (!request.imageInput && bodyHasImage(body, api)) {
           request = decode(body, api, options.cwd, { omitImages: true });
         }
+        const contextHeader = c.req.header('x-grunt-context');
+        // Only client metadata may identify the repository for public routing.
+        const clientCwd = typeof body.cwd === 'string' ? body.cwd : request.cwdSource === 'fallback' ? options.cwd
+          : workingDirectory(request.messages.filter(m => ['system', 'developer'].includes(m.role)).map(m => messageText(m.content)).join('\n'));
+        if (contextHeader === 'public' || (contextHeader === undefined
+          && clientCwd === request.cwd && await publicRepository(request.cwd))) {
+          request.publicContext = true;
+        }
         includeUsage = api === 'chat' && object(body.stream_options).include_usage === true;
       }
       catch (e) { return c.json({ ...(api === 'messages' ? { type: 'error' } : {}), error: { type: 'invalid_request_error', message: e instanceof Error ? e.message : 'Invalid request' } }, 400); }
       observeRequestInput(request);
-      if (c.req.header('x-grunt-context') === 'public') request.publicContext = true;
       if (c.req.header('x-grunt-require-image') === '1') request.requireImage = true;
       const fromHeader = headerSessionId(c);
       if (fromHeader) {
