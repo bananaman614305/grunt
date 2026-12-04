@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { Kilo, KILO_BEAM, KILO_CATALOG_CACHE_MS, KILO_IMAGE_MAX_BYTES, KILO_NOT_FOR_TOOL_WORK, KILO_ORIGIN, KILO_PARTICLE, KILO_TEXT_MAX_BYTES, verifyKiloAccess, verifyKiloCatalog } from './kilo.js';
+import { Kilo, KILO_BEAM, KILO_CATALOG_CACHE_MS, KILO_IMAGE_MAX_BYTES, KILO_ORIGIN, KILO_PARTICLE, KILO_TEXT_MAX_BYTES, verifyKiloAccess, verifyKiloCatalog } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
@@ -24,13 +24,13 @@ const usage = () => ({ prompt_tokens: 20, completion_tokens: 5, cost: 0, cost_de
 const result = (patch: Record<string, unknown> = {}) => ({ model: KILO_PARTICLE, choices: [{ message: { role: 'assistant', content: 'Hello.' } }], usage: usage(), ...patch });
 const tool = { type: 'function', function: { name: 'nonce', parameters: { type: 'object', properties: { nonce: { type: 'string', const: 'synthetic' } }, required: ['nonce'], additionalProperties: false } } };
 const call: ToolCall = { id: 'native_call', type: 'function', function: { name: 'nonce', arguments: '{"nonce":"synthetic"}' } };
-function fixture(options: { catalog?: unknown; catalogRows?: unknown[]; reflectionBeam?: boolean; infer?: (init?: RequestInit) => Response | Promise<Response>; timeout?: number; anonymous?: () => boolean } = {}) {
+function fixture(options: { models?: string[]; catalog?: unknown; catalogRows?: unknown[]; reflectionBeam?: boolean; infer?: (init?: RequestInit) => Response | Promise<Response>; timeout?: number; anonymous?: () => boolean } = {}) {
   const fetcher = vi.fn<typeof fetch>(async (url, init) => {
     if (String(url) === `${KILO_ORIGIN}/models`) return Response.json({ data: options.catalogRows ?? [options.catalog ?? model()] });
     if (String(url) === `${KILO_ORIGIN}/chat/completions`) return options.infer?.(init) ?? Response.json(result());
     throw new Error('Unexpected endpoint');
   });
-  const source = new Kilo({ directory, fetcher, ...(options.reflectionBeam ? { pinned: migratedAdapter('reflection-beam') } : {}), ...(options.timeout ? { timeout: options.timeout } : {}), ...(options.anonymous ? { anonymous: options.anonymous } : {}) }); sources.push(source);
+  const source = new Kilo({ directory, fetcher, ...(options.models ? { models: options.models } : {}), ...(options.reflectionBeam ? { pinned: migratedAdapter('reflection-beam') } : {}), ...(options.timeout ? { timeout: options.timeout } : {}), ...(options.anonymous ? { anonymous: options.anonymous } : {}) }); sources.push(source);
   return { source, fetcher, posts: () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST') };
 }
 it.each([true, false])('scores only choices conveyed in the Kilo POST (model supports tool choice: %s)', async supported => {
@@ -308,11 +308,14 @@ it.each([null, 'partial answer'])('keeps usable truncated text and falls back on
   const backup = { id: 'backup', supportsFunctionTools: true, available: async () => true,
     complete: vi.fn(async () => ({ text: 'usable answer' })) };
   const pool = new Sources([f.source, backup]);
+  const feedback = vi.fn();
+  pool.setFeedback(feedback);
   const payload = { ...request(), model: 'grunt', maxTokens: 4096, tools: [tool], messages: [{ role: 'user', content: ' word'.repeat(35_000) }] };
   try {
     const response = await pool.complete(payload, AbortSignal.timeout(5000));
     if (text) {
       expect(response).toMatchObject({ text, finishReason: 'length' });
+      expect(feedback.mock.calls.find(([id]) => id === 'kilo')?.at(-1)).toBe(true);
       expect(response.calls).toBeUndefined();
       expect(backup.complete).not.toHaveBeenCalled();
     } else {
@@ -394,37 +397,16 @@ it('recovers when the retry after a tool-call ending without a call returns the 
   const f = fixture({ infer: () => replies.shift()!() });
   await expect(f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).resolves.toMatchObject({ calls: [call] });
 });
-const rotation = () => [model('kilo-auto/free'), model('nvidia/nemotron-3.5-lightning:free'), { ...model('vendor/paid:free'), isFree: false }, model(KILO_BEAM), model(), model('openrouter/free')];
+const rotation = () => [model('kilo-auto/free'), model('nvidia/nemotron-3.5-lightning:free'), { ...model('vendor/paid:free'), isFree: false }, model(KILO_BEAM), model('fixture/second:free'), model(), model('openrouter/free')];
 const sentModel = (init?: RequestInit) => JSON.parse(String(init?.body)).model as string;
-it('lists exact free models with Particle, then Reflection Beam, then catalog order, and no router aliases', async () => {
+it('admits only Particle by default and preserves the explicit Beam route', async () => {
   const fetcher = async () => Response.json({ data: rotation() });
-  expect(await verifyKiloAccess({ fetcher })).toEqual([KILO_PARTICLE, KILO_BEAM, 'nvidia/nemotron-3.5-lightning:free']);
-  const sized = ['liquid/lfm-3-1.7b:free', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', 'vendor/tiny-8b:free', 'nvidia/nemotron-3-ultra-550b-a55b:free', KILO_BEAM, KILO_PARTICLE];
-  expect(await verifyKiloAccess({ fetcher: async () => Response.json({ data: sized.map(id => model(id)) }) })).toEqual([KILO_PARTICLE, KILO_BEAM,
-    'liquid/lfm-3-1.7b:free', 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free', 'vendor/tiny-8b:free', 'nvidia/nemotron-3-ultra-550b-a55b:free']);
+  expect(await verifyKiloAccess({ fetcher })).toEqual([KILO_PARTICLE]);
   expect(await verifyKiloAccess({ fetcher, pinned: migratedAdapter('reflection-beam') })).toEqual([KILO_BEAM]);
-  expect(await verifyKiloAccess({ fetcher: async () => Response.json({ data: [model('nvidia/nemotron-3.5-lightning:free')] }) })).toEqual(['nvidia/nemotron-3.5-lightning:free']);
 });
-const LFM = 'liquid/lfm-3-1.7b:free';
-const FLINT = 'recursive/flint-v1.0:free';
-const ERNIE = 'baidu/ernie-5.5-flash:free';
-const ERNIE_PREVIEW = 'baidu/ernie-5.5-flash-preview:free';
-const QUARANTINED_KILO_MODELS = [LFM, KILO_BEAM, FLINT, ERNIE, ERNIE_PREVIEW] as const;
-const toolRotation = () => [model(LFM), model(FLINT), model(ERNIE), model(ERNIE_PREVIEW), model('nvidia/nemotron-3.5-lightning:free'), model(KILO_BEAM), model()];
-it('keeps excluded models out of the rotation for tool requests only, with evidence recorded', async () => {
-  expect([...KILO_NOT_FOR_TOOL_WORK]).toEqual([...QUARANTINED_KILO_MODELS]);
-  const sent = async (tools: unknown[]) => {
-    const f = fixture({ catalogRows: toolRotation(), infer: () => new Response('limited', { status: 429, headers: { 'retry-after': '60' } }) });
-    await expect(f.source.complete({ ...request(), tools: tools as ModelRequest['tools'] }, new AbortController().signal)).rejects.toMatchObject({ code: 'quota' });
-    return f.posts().map(([, init]) => sentModel(init));
-  };
-  // Every model limited: a tool request skips all quarantined models, while a text request keeps the full rotation.
-  expect(await sent([tool])).toEqual([KILO_PARTICLE, 'nvidia/nemotron-3.5-lightning:free']);
-  expect(await sent([])).toEqual([KILO_PARTICLE, KILO_BEAM, LFM, FLINT, ERNIE, ERNIE_PREVIEW, 'nvidia/nemotron-3.5-lightning:free']);
-});
-it.each(QUARANTINED_KILO_MODELS)('refuses a tool request cleanly when only excluded model %s remains', async excluded => {
-  const f = fixture({ catalogRows: [model(excluded)], infer: init => Response.json(result({ model: sentModel(init) })) });
-  await expect(f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
+it.each([true, false])('refuses an unvetted catalog before inference (tools %s)', async withTools => {
+  const f = fixture({ catalogRows: [model('recursive/flint-v1.1:free'), model('nvidia/nemotron-3.5-lightning:free')] });
+  await expect(f.source.complete({ ...request(), tools: withTools ? [tool] : [] }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
   expect(f.posts()).toHaveLength(0);
 });
 it('forwards reasoning effort on Kilo models supporting reasoning and throttles deep tool-continuation turns to low unless none', async () => {
@@ -460,35 +442,26 @@ it('forwards reasoning effort on Kilo models supporting reasoning and throttles 
   expect(JSON.parse(String(f.posts().at(-1)![1]?.body)).reasoning).toEqual({ enabled: false });
 
   // Models without 'reasoning' in supported_parameters omit reasoning on the wire.
-  const plain = fixture({ catalogRows: [plainModel], infer: init => Response.json(result({ model: sentModel(init) })) });
+  const plain = fixture({ models: [plainModel.id], catalogRows: [plainModel], infer: init => Response.json(result({ model: sentModel(init) })) });
   await plain.source.complete({ ...request(), model: 'grunt', messages: deepMessages, tools: [tool], reasoningEffort: 'high' }, new AbortController().signal);
   expect(JSON.parse(String(plain.posts().at(-1)![1]?.body))).not.toHaveProperty('reasoning');
 });
-it.each([LFM, KILO_BEAM])('does not change listed free models or availability, and never selects %s as the remembered first choice for tools', async excluded => {
-  const rows = toolRotation(), fetcher = async () => Response.json({ data: rows });
-  expect(await verifyKiloAccess({ fetcher })).toContain(excluded);
-  // A text request answered by an excluded model makes it the remembered first choice; a later tool request skips it.
-  const f = fixture({ catalogRows: [model(excluded), model(KILO_PARTICLE)], infer: init => sentModel(init) === KILO_PARTICLE ? new Response('limited', { status: 429, headers: { 'retry-after': '60' } }) : Response.json(result({ model: sentModel(init) })) });
-  await f.source.complete(request(), new AbortController().signal);
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, excluded]);
-  await expect(f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).rejects.toMatchObject({ code: 'quota' });
-  expect(f.posts().slice(2).map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE]);
-});
+const promoted = [KILO_PARTICLE, 'fixture/second:free', 'nvidia/nemotron-3.5-lightning:free'];
 it('moves to the next free Kilo model when Particle returns 429, and keeps the model that answered first', async () => {
-  const f = fixture({ catalogRows: rotation(), infer: init => sentModel(init) === KILO_PARTICLE
+  const f = fixture({ models: promoted, catalogRows: rotation(), infer: init => sentModel(init) === KILO_PARTICLE
     ? new Response('private upstream body', { status: 429, headers: { 'retry-after': '60' } }) : Response.json(result({ model: sentModel(init) })) });
   await expect(f.source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, KILO_BEAM]);
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, 'fixture/second:free']);
   await f.source.complete(request(), new AbortController().signal);
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, KILO_BEAM, KILO_BEAM]);
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, 'fixture/second:free', 'fixture/second:free']);
 });
 it('moves on when a model reports a server error or answers as another model', async () => {
   const lightning = 'nvidia/nemotron-3.5-lightning:free';
-  const f = fixture({ catalogRows: rotation(), infer: init => sentModel(init) === KILO_PARTICLE ? new Response('private upstream body', { status: 503 })
-    : sentModel(init) === KILO_BEAM ? Response.json(result()) : Response.json(result({ model: lightning })) });
+  const f = fixture({ models: promoted, catalogRows: rotation(), infer: init => sentModel(init) === KILO_PARTICLE ? new Response('private upstream body', { status: 503 })
+    : sentModel(init) === 'fixture/second:free' ? Response.json(result()) : Response.json(result({ model: lightning })) });
   await expect(f.source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, KILO_BEAM, lightning]);
-  const refused = fixture({ catalogRows: rotation(), infer: () => Response.json(result({ model: 'unverified' })) });
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, 'fixture/second:free', lightning]);
+  const refused = fixture({ models: promoted, catalogRows: rotation(), infer: () => Response.json(result({ model: 'unverified' })) });
   await expect(refused.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'refused', diagnostics: { failureReason: 'completion_model' } });
   expect(refused.posts()).toHaveLength(3);
 });
@@ -497,7 +470,7 @@ it.each([
   ['an invalid completion', () => Response.json(result({ choices: [] }))],
   ['a billed completion', () => Response.json(result({ usage: { ...usage(), cost: 1 } }))]
 ] as const)('does not move on after %s', async (_name, infer) => {
-  const f = fixture({ catalogRows: rotation(), infer });
+  const f = fixture({ models: promoted, catalogRows: rotation(), infer });
   await expect(f.source.complete(request(), new AbortController().signal)).rejects.toThrow(); expect(f.posts()).toHaveLength(1);
 });
 it('does not move on after a request timeout', async () => {
@@ -513,10 +486,10 @@ it('does not move on after a request timeout', async () => {
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
 });
 it('reports quota with the earliest refill once every free Kilo model returns 429, and the pool falls back', async () => {
-  const waits: Record<string, string> = { [KILO_PARTICLE]: '600', [KILO_BEAM]: '90', 'nvidia/nemotron-3.5-lightning:free': '300' };
-  const f = fixture({ catalogRows: rotation(), infer: init => new Response(null, { status: 429, headers: { 'retry-after': waits[sentModel(init)]! } }) });
+  const waits: Record<string, string> = { [KILO_PARTICLE]: '600', ['fixture/second:free']: '90', 'nvidia/nemotron-3.5-lightning:free': '300' };
+  const f = fixture({ models: promoted, catalogRows: rotation(), infer: init => new Response(null, { status: 429, headers: { 'retry-after': waits[sentModel(init)]! } }) });
   await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 90 });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, KILO_BEAM, 'nvidia/nemotron-3.5-lightning:free']);
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, 'fixture/second:free', 'nvidia/nemotron-3.5-lightning:free']);
   const next: Source = { id: 'next', supportsFunctionTools: true, available: async () => true, complete: async (): Promise<Completion> => ({ text: 'fallback' }) };
   const pool = new Sources([f.source, next]);
   await expect(pool.complete({ ...request(), model: 'grunt' }, new AbortController().signal)).resolves.toMatchObject({ text: 'fallback' });
@@ -530,14 +503,14 @@ it.each([
   [[200, 502, 429], 'upstream', { httpStatus: 502 }]
 ] as const)('reports the last non-quota failure for mixed rotation results %j', async (statuses, code, diagnostics) => {
   let attempt = 0;
-  const f = fixture({ catalogRows: rotation(), infer: () => {
+  const f = fixture({ models: promoted, catalogRows: rotation(), infer: () => {
     const status = statuses[attempt++]!;
     return status === 200 ? Response.json(result({ model: 'unverified' }))
       : new Response(null, { status, headers: { 'retry-after': '28800' } });
   } });
   const completion = f.source.complete(request(), new AbortController().signal);
   await expect(completion).rejects.toMatchObject({ code, diagnostics, retryAfter: undefined });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, KILO_BEAM, 'nvidia/nemotron-3.5-lightning:free']);
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, 'fixture/second:free', 'nvidia/nemotron-3.5-lightning:free']);
 });
 it('keeps the Reflection Beam route on its single model', async () => {
   await recordDataSharingConsent(directory, ['reflection-beam']);
@@ -612,10 +585,11 @@ it('discovers only verified $0 :free vision models from architecture.input_modal
     visionModel(nemotronVl, { architecture: { input_modalities: ['text', 'image', 'video'] } })
   ];
   const fetcher = async () => Response.json({ data: rows });
-  const catalog = await verifyKiloCatalog({ fetcher });
-  expect(catalog.models).toEqual([KILO_PARTICLE, KILO_BEAM, ling, 'nvidia/nemotron-3.5-lightning:free', nemotronVl]);
+  const models = [KILO_PARTICLE, ling, nemotronVl];
+  const catalog = await verifyKiloCatalog({ fetcher, models });
+  expect(catalog.models).toEqual(models);
   expect(catalog.imageModels).toEqual([KILO_PARTICLE, ling, nemotronVl]);
-  expect(await verifyKiloAccess({ fetcher, imageInput: true })).toEqual([KILO_PARTICLE, ling, nemotronVl]);
+  expect(await verifyKiloAccess({ fetcher, models, imageInput: true })).toEqual([KILO_PARTICLE, ling, nemotronVl]);
   expect((await verifyKiloCatalog({ fetcher, pinned: migratedAdapter('reflection-beam') })).imageModels).toEqual([]);
   await expect(verifyKiloAccess({ fetcher: async () => Response.json({ data: [model(KILO_PARTICLE), visionModel('vendor/paid:free', { isFree: false })] }), imageInput: true }))
     .rejects.toMatchObject({ code: 'refused' });
@@ -634,7 +608,7 @@ it('routes image requests on kilo only to verified free vision models, forwards 
   ];
   let sentBody: Record<string, unknown> = {};
   const f = fixture({
-    catalogRows: rows,
+    models: [KILO_PARTICLE, ling, textOnly], catalogRows: rows,
     infer: init => {
       sentBody = JSON.parse(String(init?.body));
       if (sentBody.model === KILO_PARTICLE) return new Response('limited', { status: 429, headers: { 'retry-after': '30' } });
@@ -683,7 +657,7 @@ it('accepts trailing empty-string content on a post-finish usage SSE chunk while
   const nemotronVl = 'nvidia/nemotron-3.5-super-vl:free';
   const sse = (frames: unknown[]) => frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n';
   const good = fixture({
-    catalogRows: [visionModel(nemotronVl)],
+    models: [nemotronVl], catalogRows: [visionModel(nemotronVl)],
     infer: () => new Response(sse([
       { model: nemotronVl, choices: [{ index: 0, delta: { content: 'Green', role: 'assistant' }, finish_reason: null }] },
       { model: nemotronVl, choices: [{ index: 0, delta: { content: '', role: 'assistant' }, finish_reason: 'stop' }] },
@@ -694,7 +668,7 @@ it('accepts trailing empty-string content on a post-finish usage SSE chunk while
     .resolves.toMatchObject({ servedModel: nemotronVl, free: true, text: 'Green' });
 
   const bad = fixture({
-    catalogRows: [visionModel(nemotronVl)],
+    models: [nemotronVl], catalogRows: [visionModel(nemotronVl)],
     infer: () => new Response(sse([
       { model: nemotronVl, choices: [{ index: 0, delta: { content: 'Green', role: 'assistant' }, finish_reason: 'stop' }] },
       { model: nemotronVl, choices: [{ index: 0, delta: { content: 'extra', role: 'assistant' }, finish_reason: 'stop' }], usage: usage() }
@@ -707,7 +681,7 @@ it('accepts trailing empty-string content on a post-finish usage SSE chunk while
 it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefers tool_choice models, and fails over', async () => {
   // 1. HTTP 200 JSON error envelope rotates away from a failing model and classifies cleanly (not completion_model).
   const errFixture = fixture({
-    catalogRows: [model(KILO_PARTICLE), model('nvidia/nemotron-3.5-lightning:free')],
+    models: promoted, catalogRows: [model(KILO_PARTICLE), model('nvidia/nemotron-3.5-lightning:free')],
     infer: init => {
       const m = sentModel(init);
       if (m === KILO_PARTICLE) return Response.json({ error: { message: 'upstream provider error', code: 502 } });
@@ -722,7 +696,7 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
   const flintNoChoice = model('recursive/flint-v1.1:free');
   const particleWithChoice = { ...model(KILO_PARTICLE), supported_parameters: ['tools', 'max_tokens', 'tool_choice'] };
   const choiceFixture = fixture({
-    catalogRows: [flintNoChoice, particleWithChoice],
+    models: [flintNoChoice.id, KILO_PARTICLE], catalogRows: [flintNoChoice, particleWithChoice],
     infer: init => Response.json(result({ model: sentModel(init), choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [call] } }] }))
   });
   await expect(choiceFixture.source.complete({ ...request(), model: 'grunt', tools: [tool], expectedFunctionCall: {} }, AbortSignal.timeout(3000)))

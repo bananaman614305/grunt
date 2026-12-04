@@ -6,6 +6,7 @@ import { it, expect, vi } from 'vitest';
 import { AntseedVikey } from './antseed-vikey.js';
 import { Kilo, KILO_BEAM, KILO_ORIGIN } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
+import { setup } from './setup.js';
 import { configure } from './main.js';
 import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
 import { writeAutomaticPool } from './automatic-pool.js';
@@ -106,6 +107,34 @@ it.each([[seller, 'address', 720], [seller, 'stake_required', undefined], ['othe
     await expect(new AntseedVikey({ fetcher }).complete(req, signal)).rejects.toMatchObject({ code: 'quota', retryAfter });
   }
 );
+
+it('uses a validated Kilo model pool in setup and inference when Particle is absent', async () => {
+  const promoted = 'example/promoted:free';
+  const feed = structuredClone(bundledRegistry);
+  const kilo = feed.adapters.find(adapter => adapter.id === 'kilo')!;
+  delete kilo.model;
+  kilo.models = [promoted];
+  const registry = validateRegistry(feed);
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-promoted-kilo-'));
+  const pool = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'kilo' }, () => registry);
+  const rows = ['unknown/unvetted:free', promoted].map(id => ({ ...billed().data[0], id }));
+  const posted: string[] = [];
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    if (String(url) === KILO_ORIGIN + '/models') return Response.json({ data: rows });
+    expect(String(url)).toBe(KILO_ORIGIN + '/chat/completions');
+    const model = JSON.parse(String(init?.body)).model;
+    posted.push(model);
+    return Response.json({ model, choices: [{ message: { content: 'hello' } }],
+      usage: { cost: 0, prompt_tokens: 3, completion_tokens: 1, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } });
+  });
+  try {
+    await recordDataSharingConsent(directory, ['kilo']);
+    await expect(setup(vi.fn(), ['kilo'], { directory, registry: () => registry })).resolves.toEqual({});
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    await expect(pool.complete(req, signal)).resolves.toMatchObject({ text: 'hello', servedModel: promoted });
+    expect(posted).toEqual([promoted]);
+  } finally { fetcher.mockRestore(); await pool.close(); await rm(directory, { recursive: true, force: true }); }
+});
 
 it('gates Beam on the exact live $0 offer and never uses a Kilo grant', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-beam-test-'));

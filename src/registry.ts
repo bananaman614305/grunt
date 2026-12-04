@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
 
@@ -562,7 +563,7 @@ export const ADAPTER_RULES = {
   install: `must be the shipped installer for a shipped adapter id, ${DECLARATIVE_OPENAI_INSTALL}, ${DECLARATIVE_APP_INSTALL}, another declarative:<type>, or npm:<package>`,
   signup: 'must be an https URL without credentials; required and public DNS only for a declarative adapter',
   model: `must be a non-blank string; required (at most ${MODEL_MAX} characters) for a declarative adapter; a single-model shipped adapter keeps its shipped model`,
-  models: `only opencode may list models: 1 to ${MODELS_MAX} distinct non-blank strings, without model`,
+  models: `only opencode and kilo may list models: 1 to ${MODELS_MAX} distinct non-blank strings, without model`,
   fit: `must be one of ${FITS.join(', ')}`,
   toolQualified: 'must be a boolean based on the coding tool-call qualification probe',
   status: `must be one of ${STATUSES.join(', ')}`,
@@ -979,7 +980,7 @@ export function adapterErrors(value: unknown): RegistryError[] {
   check(modalities && modalities.length && modalities.every(m => MODALITIES.includes(m as never)) && new Set(modalities).size === modalities.length, 'modalities');
   check(typeof a.install === 'string' && (NPM_INSTALL.test(a.install) || known && a.install === installers[id as string] || !known && !disabled && (declarativeInstall || declarativeAppInstall || futureDeclarative)), 'install');
   check(a.model === undefined || nonBlank(a.model), 'model');
-  check(a.models === undefined || a.id === 'opencode' && a.model === undefined && Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
+  check(a.models === undefined || (a.id === 'opencode' || a.id === 'kilo') && a.model === undefined && Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
     && a.models.every(nonBlank) && new Set(a.models).size === a.models.length, 'models');
   check(a.fit === undefined || FITS.includes(a.fit as never), 'fit');
   check(a.toolQualified === undefined || typeof a.toolQualified === 'boolean', 'toolQualified');
@@ -1182,6 +1183,7 @@ const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapte
 // The raw file is still fetched by released clients with a strict schema.
 export function validateLegacyRegistry(value: unknown): Registry {
   const registry = validateRegistry(value);
+  if (registry.adapters.some(adapter => adapter.id === 'kilo' && adapter.models)) throw new Error('Put Kilo model pools in registry/v6-kilo.json');
   if (registry.adapters.length !== (value as Registry).adapters.length || registry.adapters.some(requiresV5Transport)) {
     throw new Error('Add new app transports to registry/v5-apps.json');
   }
@@ -1189,6 +1191,7 @@ export function validateLegacyRegistry(value: unknown): Registry {
 }
 
 export function publishedV5Registry(base: Registry, value: unknown, now = Date.now()): Registry {
+  if (base.adapters.some(adapter => adapter.id === 'kilo' && adapter.models)) throw new Error('Put Kilo model pools in registry/v6-kilo.json');
   const overlay = record(value);
   if (!overlay || !Array.isArray(overlay.adapters) || Object.keys(overlay).some(key => !['published', 'adapters'].includes(key))) {
     throw new Error('Invalid v5 app registry');
@@ -1212,6 +1215,26 @@ export function publishedV5Registry(base: Registry, value: unknown, now = Date.n
   return publishedRegistry(validateRegistry(result), now);
 }
 
+// Promote a model pool only on the feed fetched by pool-aware clients.
+export function publishedV6Registry(v5: Registry, value: unknown, previous?: Registry): Registry {
+  const overlay = record(value);
+  if (!overlay || typeof overlay.published !== 'string' || !PUBLISHED_PATTERN.test(overlay.published)
+    || !Number.isFinite(Date.parse(overlay.published)) || !Array.isArray(overlay.models)
+    || Object.keys(overlay).some(key => !['published', 'models'].includes(key))) throw new Error('Invalid Kilo pool overlay');
+  const adapters = v5.adapters.map(adapter => {
+    if (adapter.id !== 'kilo') return adapter;
+    const { model: _model, ...kilo } = adapter;
+    return { ...kilo, models: overlay.models };
+  });
+  const timestamp = Math.max(Date.parse(v5.published), Date.parse(overlay.published)) + 1;
+  const feed = validateRegistry({ ...v5, adapters, published: new Date(timestamp).toISOString() });
+  if (!previous || timestamp > Date.parse(previous.published)) return feed;
+  // A newer v5 timestamp can mask successive changes to the Kilo overlay.
+  const sameTime = { ...feed, published: previous.published };
+  if (isDeepStrictEqual(sameTime, previous)) return sameTime;
+  return { ...feed, published: new Date(Date.parse(previous.published) + 1).toISOString() };
+}
+
 // v4 clients require their original installer and modality declarations.
 export function publishedV4Registry(registry: Registry, now = Date.now()): Registry {
   return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
@@ -1230,6 +1253,10 @@ function legacyFeed(registry: Registry): Registry {
 
 export function previousCanonicalRegistry(registry: Registry): Registry {
   return { ...registry, adapters: registry.adapters.map(adapter => {
+    if (adapter.id === 'kilo' && adapter.models) {
+      const { models: _models, ...legacy } = adapter;
+      return legacy;
+    }
     if (!adapter.declarativeApp?.mcpToolProxy) return adapter;
     const { mcpToolProxy: _proxy, ...declarativeApp } = adapter.declarativeApp;
     return { ...adapter, declarativeApp };
@@ -1325,13 +1352,16 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
   // `tsx src/registry.ts <input> --publish-v3 <output>` omits v4 declarativeApp fields (seedFiles, logoutArgs) for 0.10.26.
   // `tsx src/registry.ts <input> --publish-v2 <output>` also restricts image/cloudflare to what 0.10.22 to 0.10.25 accept.
   // `tsx src/registry.ts <input> --publish-v1 <output>` also omits `declarative:app` entries for <= 0.10.21 daemons.
-  const publishV5 = process.argv.indexOf('--publish-v5');
-  if (publishV5 > 0) {
-    const output = process.argv[publishV5 + 1];
+  const poolFeed = process.argv.includes('--publish-v6');
+  const publishExtended = process.argv.indexOf(poolFeed ? '--publish-v6' : '--publish-v5');
+  if (publishExtended > 0) {
+    const output = process.argv[publishExtended + 1];
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v5 <output>');
     const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
-    const extended = publishedV5Registry(withMcpToolProxies(validateLegacyRegistry(data)), apps);
-    writeFileSync(output, `${JSON.stringify(extended, null, 2)}\n`);
+    const v5 = publishedV5Registry(withMcpToolProxies(validateLegacyRegistry(data)), apps);
+    const previous = poolFeed && existsSync(output) ? validateRegistry(JSON.parse(readFileSync(output, 'utf8'))) : undefined;
+    const feed = poolFeed ? publishedV6Registry(v5, JSON.parse(readFileSync(new URL('../registry/v6-kilo.json', import.meta.url), 'utf8')), previous) : v5;
+    writeFileSync(output, `${JSON.stringify(feed, null, 2)}\n`);
   }
   const publish = process.argv.indexOf('--publish');
   if (publish > 0) {

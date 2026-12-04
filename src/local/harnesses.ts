@@ -1,3 +1,4 @@
+import { DEFAULT_OPENCODE_MODELS, KILO_PARTICLE } from './model-catalog.js';
 import { spawn } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -1402,6 +1403,7 @@ async function inTemporary<T>(use: (directory: string) => Promise<T>) {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-free-model-'));
   try { return await use(directory); } finally { await rm(directory, { recursive: true, force: true }); }
 }
+const VETTED_FREE_IDS = new Set<string>([...DEFAULT_OPENCODE_MODELS, KILO_PARTICLE, 'particle-1:free']);
 /**
  * Lists the free models installed harness CLIs reach on their own (docs/router.md):
  * OpenCode's anonymous free models, then the free models of the person's Pi providers.
@@ -1415,10 +1417,8 @@ export async function listFreeModels(reach: { openCode: boolean; pi: boolean }, 
       signal?.throwIfAborted();
       return run('opencode', ['models', 'opencode'], openCodeAlone(directory), 45000, { cwd: directory, ...(signal ? { signal } : {}) });
     }).catch(() => { signal?.throwIfAborted(); return ''; });
-    const models = text.split('\n').map(line => line.trim()).filter(line => /^opencode\/\S+$/.test(line) && !/google|gemini|gemma/i.test(line));
-    // Big Pickle is OpenCode's long-standing anonymous model: first, and the
-    // fallback when the CLI cannot list its catalog.
-    const ordered = ['opencode/big-pickle', ...models.filter(model => model !== 'opencode/big-pickle')];
+    const listed = new Set(text.split('\n').map(line => line.trim()));
+    const ordered = [...DEFAULT_OPENCODE_MODELS].reverse().map(id => `opencode/${id}`).filter(id => listed.has(id));
     found.push(...ordered.map(model => ({ harness: 'opencode' as const, model })));
   }
   signal?.throwIfAborted();
@@ -1429,7 +1429,7 @@ export async function listFreeModels(reach: { openCode: boolean; pi: boolean }, 
       const text = await run('pi', ['--offline', '--list-models'], { PI_CODING_AGENT_DIR: directory }, 45000, { cwd: directory, ...(signal ? { signal } : {}) });
       for (const line of text.split('\n').slice(1)) {
         const [provider, id] = line.trim().split(/\s+/);
-        if (!provider || !id || !/[:-]free$/.test(id) || /google|gemini|gemma/i.test(`${provider}/${id}`)) continue;
+        if (!provider || !id || !VETTED_FREE_IDS.has(id)) continue;
         // A provider on this machine (Grunt itself) is not a model of Pi's own.
         if (loopbackURL((providers[provider] as { baseUrl?: unknown } | undefined)?.baseUrl)) continue;
         found.push({ harness: 'pi', model: `${provider}/${id}` });

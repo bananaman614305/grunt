@@ -137,7 +137,7 @@ it('retains availability quota signals in Sources and skips requests during thei
   try {
     expect(await pool.models()).toEqual(['grunt']);
     expect(pool.status().sources).toEqual([expect.objectContaining({ id: APERTURE_ID, state: 'limited', retryAt: now + 60000 })]);
-    await expect(pool.complete({ ...request(), model: 'grunt' }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: 60 });
+    await expect(pool.complete({ ...request(), model: APERTURE_ID }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: 60 });
     expect(fetcher).toHaveBeenCalledTimes(1);
   } finally { await pool.close(); }
 });

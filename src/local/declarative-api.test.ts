@@ -255,7 +255,7 @@ it.each([
   await source.close();
 });
 
-it('refreshes a stale OpenAI-compatible model list and selects a verified free replacement', async () => {
+it('refreshes a stale OpenAI-compatible model list and refuses an unlisted replacement', async () => {
   const adapter = promoAdapter();
   await approve(adapter);
   const dispatched: string[] = [];
@@ -287,9 +287,8 @@ it('refreshes a stale OpenAI-compatible model list and selects a verified free r
     const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sampleRequest())
     });
-    expect(response.status).toBe(200);
-    expect((await response.json()).choices[0].message.content).toBe('Replacement answered');
-    expect(dispatched).toEqual([PROMO_MODEL, 'replacement:free']);
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(dispatched).toEqual([PROMO_MODEL]);
     expect(reads).toBe(2);
   } finally { await source.close(); }
 });

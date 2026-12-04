@@ -1668,7 +1668,8 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     const standaloneHandlers: [string, () => Promise<unknown>][] = [
       ['antseed-vikey', () => setupAntseedVikey({ directory: location, dataSharingApproved: approved, notify, ...signalOpt })],
       ['kilo', async () => {
-        await verifyKiloAccess({ ...signalOpt });
+        const models = currentRegistry.adapters.find(adapter => adapter.id === 'kilo')?.models;
+        await verifyKiloAccess({ ...(models ? { models } : {}), ...signalOpt });
         notify('Kilo: free model access verified; no account or API key required');
       }],
       ['ifm', () => setupIfm({ directory: location, squire, notify, background: options.background ?? false, connect: ensureConnected, ...signalOpt })],

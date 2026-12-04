@@ -632,7 +632,7 @@ export class Sources {
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const toolBlock = toolsRequired ? this.observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, router?.adapter(source.id)) : undefined;
-      const blocked = toolBlock ?? (this.pending.has(source.id) ? 'pending_setup'
+      const blocked = automatic && router?.adapter(source.id)?.fit === 'poor' ? 'quality_tier_preferred' : toolBlock ?? (this.pending.has(source.id) ? 'pending_setup'
         : this.retired(source.id) ? 'retired' : this.registeredRouter?.trialBusy(source.id) ? 'trial_in_progress'
         : imageUnsupported && !textRequest ? 'input_unsupported'
         : this.chainRouter && this.chainRouter.registered(source.id) && !this.dispatchEligible(source.id)

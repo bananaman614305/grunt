@@ -8,14 +8,14 @@ import { JsonToolBridge } from './json-tool-bridge.js';
 import { compileToolSchemas } from './tool-schema.js';
 import { denyOpenCodeTools, startOpenCodeInference } from './opencode-inference.js';
 import { MetadataFlights } from './metadata-flight.js';
-import { ModelNotFound, preferredLiveModel } from './model-catalog.js';
+import { DEFAULT_OPENCODE_MODELS, ModelNotFound, preferredLiveModel } from './model-catalog.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import type { OpenCodeCatalog } from './opencode-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { lengthLimited, needsFunctionTools, preventReplay, replayTimeout, stripReasoningHistory, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
-export const DEFAULT_OPENCODE_MODELS = ['deepseek-v4.1-flash-free', 'big-pickle'] as const;
+export { DEFAULT_OPENCODE_MODELS };
 const REQUEST_TIMEOUT_MS = 180000;
 const allowedParts = new Set(['text', 'reasoning', 'step-start', 'step-finish']);
 function missingModel(error: { name?: string; data?: { statusCode?: number; code?: string } } | undefined) {
@@ -90,12 +90,17 @@ export class OpenCode implements Source {
     }
   }
   private get fetcher() { return diagnosticFetch(this.options.fetcher ?? fetch, 'opencode', 'local.opencode'); }
-  private eligibleModels(catalog: OpenCodeCatalog) {
-    return Object.keys(catalog.models).filter(model => !this.rejectedModels.has(model));
+  private preferredModels() {
+    const scalar = typeof this.options.model === 'function' ? this.options.model() : this.options.model;
+    const configured = typeof this.options.models === 'function' ? this.options.models() : this.options.models;
+    return scalar === undefined ? configured ?? DEFAULT_OPENCODE_MODELS : [scalar];
+  }
+  private selectedModel(catalog: OpenCodeCatalog) {
+    return preferredLiveModel(this.id, this.preferredModels(), Object.keys(catalog.models).filter(id => !this.rejectedModels.has(id)));
   }
   private async liveModels(signal?: AbortSignal, stale?: OpenCodeCatalog) {
     if (stale && this.catalog === stale) this.catalog = undefined;
-    if (this.catalog && this.eligibleModels(this.catalog).length) return this.catalog;
+    if (this.catalog && this.selectedModel(this.catalog)) return this.catalog;
     return this.catalogReads.run('models', async shared => {
       const catalog = await readOpenCodeCatalog(shared, this.options.catalogFetcher);
       shared.throwIfAborted();
@@ -112,7 +117,7 @@ export class OpenCode implements Source {
     if (this.options.url && !this.options.catalogFetcher) return true;
     try {
       if (!this.options.url) await executable('opencode');
-      return this.eligibleModels(await this.liveModels(signal)).length > 0;
+      return Boolean(this.selectedModel(await this.liveModels(signal)));
     } catch { return false; }
   }
   async healthCheck(caller?: AbortSignal) {
@@ -153,25 +158,22 @@ export class OpenCode implements Source {
     finally { this.pending.delete(task); }
   }
   private async completeOnce(request: ModelRequest, caller: AbortSignal, signal: AbortSignal, bridge?: JsonToolBridge) {
-    const scalar = typeof this.options.model === 'function' ? this.options.model() : this.options.model;
-    const configured = typeof this.options.models === 'function' ? this.options.models() : this.options.models;
-    const preferred = scalar === undefined ? configured ?? DEFAULT_OPENCODE_MODELS : [scalar];
     // Adapter tests can supply a loopback worker without an OpenCode installation.
     if (this.options.url && !this.options.catalogFetcher) {
-      const model = preferred[0];
+      const model = this.preferredModels()[0];
       if (!model) throw new SourceError('upstream', 'OpenCode model pool is empty');
       return this.completeModel(request, caller, model, signal, bridge);
     }
     const catalog = await this.liveModels(signal);
-    const model = preferredLiveModel(this.id, preferred, this.eligibleModels(catalog));
-    if (!model) throw new SourceError('upstream', 'OpenCode currently offers no free models');
+    const model = this.selectedModel(catalog);
+    if (!model) throw new SourceError('refused', 'OpenCode currently offers no allowlisted free models');
     try { return await this.completeModel(request, caller, model, signal, bridge, catalog); }
     catch (error) {
       if (!(error instanceof ModelNotFound)) throw error;
       this.rejectedModels.add(model);
       if (signal.aborted) throw error;
       const refreshed = await this.liveModels(signal, catalog);
-      const replacement = preferredLiveModel(this.id, preferred, this.eligibleModels(refreshed).filter(id => id !== model));
+      const replacement = this.selectedModel(refreshed);
       if (!replacement) throw error;
       try { return await this.completeModel(request, caller, replacement, signal, bridge, refreshed); }
       catch (retryError) {

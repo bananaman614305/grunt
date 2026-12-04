@@ -161,7 +161,7 @@ export async function setupFallbacks(options: {
   const requested = [...new Set(options.adapters ?? ['opencode'])];
   // A registry may list account-based providers first. Keep their shared
   // browser login from occupying every worker before anonymous routes start.
-  const anonymous = ['kilo', 'opencode', 'reflection-beam'];
+  const anonymous = ['kilo', 'opencode'];
   const execution = [...anonymous.filter(id => requested.includes(id)), ...requested.filter(id => !anonymous.includes(id))];
   const unavailable = requested.filter(id => disabledAdapters.has(id));
   for (const id of unavailable) options.notify(`${id}: routing is disabled; other free services continue`);
@@ -268,7 +268,7 @@ export async function setupFallbacks(options: {
           await bootstrapKilo(squire as SetupSquire, options.directory, options.notify);
           return;
         }
-        await (options.setupProvider ?? setup)(options.notify, ['kilo'], { squire: squire as SetupSquire, directory: options.directory, dataSharingApproved: approved, ...(options.signal ? { signal: options.signal } : {}) });
+        await (options.setupProvider ?? setup)(options.notify, ['kilo'], { squire: squire as SetupSquire, directory: options.directory, dataSharingApproved: approved, ...(options.registry ? { registry: options.registry } : {}), ...(options.signal ? { signal: options.signal } : {}) });
         options.notify('Kilo: free model access verified without signup');
       } catch (error) {
         failedSetup('kilo', error);

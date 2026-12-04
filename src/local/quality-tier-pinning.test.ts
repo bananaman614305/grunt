@@ -82,7 +82,7 @@ it('never draws weak/fast last-resort models (fit: poor) while any slower primar
   expect(skipped.some(entry => entry.source === 'gemini' && entry.reason === 'quality_tier_preferred')).toBe(true);
 });
 
-it('forbids fit: poor routes on automatic tool-calling draws even when all primary routes are down or unconfigured, while preserving text-only fallback', async () => {
+it('forbids fit: poor routes on automatic tool-calling draws even when all primary routes are down or unconfigured', async () => {
   const primary = makeSource('zro');
   const lastResort = makeSource('gemini');
   primary.complete.mockRejectedValue(new SourceError('quota', 'zro quota exhausted', 3600));
@@ -98,13 +98,12 @@ it('forbids fit: poor routes on automatic tool-calling draws even when all prima
   expect(primary.complete).toHaveBeenCalledOnce();
   expect(lastResort.complete).not.toHaveBeenCalled();
 
-  // Plain text-only requests can still fall back to fit: poor last-resort routes.
-  const textResult = await router.complete(ask('all primary down text only', { tools: [] }), AbortSignal.timeout(2000));
-  expect(textResult.text).toBe('gemini');
-  expect(lastResort.complete).toHaveBeenCalledOnce();
+  await expect(router.complete(ask('all primary down text only', { tools: [] }), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(PoolExhaustedError);
+  expect(lastResort.available).not.toHaveBeenCalled();
+  expect(lastResort.complete).not.toHaveBeenCalled();
 });
 
-it('leaves a text-only last-resort (fit: poor) pin as soon as a primary route recovers on a follow-up in the same session', async () => {
+it('resumes a text-only session when a primary route recovers on a follow-up in the same session', async () => {
   let now = 50_000;
   const primary = makeSource('zro');
   const lastResort = makeSource('gemini');
@@ -118,9 +117,7 @@ it('leaves a text-only last-resort (fit: poor) pin as soon as a primary route re
   });
   routers.push(router);
 
-  // Turn 1: primary hits quota cooldown -> text-only session temporarily served by last-resort gemini.
-  const turn1 = await router.complete(ask('outage turn 1', { sessionId: 'recover-sess-1', tools: [] }), AbortSignal.timeout(2000));
-  expect(turn1.text).toBe('gemini');
+  await expect(router.complete(ask('outage turn 1', { sessionId: 'recover-sess-1', tools: [] }), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(PoolExhaustedError);
 
   // Primary cooldown expires while session is still well within its 30-min idle TTL.
   now += 61_000;
@@ -131,10 +128,10 @@ it('leaves a text-only last-resort (fit: poor) pin as soon as a primary route re
   // Turn 3 stays pinned on the recovered primary route.
   const turn3 = await router.complete(ask('follow up 3', { sessionId: 'recover-sess-1', tools: [] }), AbortSignal.timeout(2000));
   expect(turn3.text).toBe('zro');
-  expect(lastResort.complete).toHaveBeenCalledOnce();
+  expect(lastResort.complete).not.toHaveBeenCalled();
 });
 
-it('waits within the cold settle window for a probing primary route before honoring a text-only last-resort pin', async () => {
+it('waits within the cold settle window for a probing primary route after text-only pool exhaustion', async () => {
   let now = 100_000;
   let primaryUp = false;
   const primary = makeSource('zro', {
@@ -152,16 +149,14 @@ it('waits within the cold settle window for a probing primary route before honor
   });
   routers.push(router);
 
-  // Turn 1: primary is unavailable -> text-only session falls back to last-resort gemini.
-  const turn1 = await router.complete(ask('probe outage turn 1', { sessionId: 'recover-probe-1', tools: [] }), AbortSignal.timeout(2000));
-  expect(turn1.text).toBe('gemini');
+  await expect(router.complete(ask('probe outage turn 1', { sessionId: 'recover-probe-1', tools: [] }), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(PoolExhaustedError);
 
   // Primary comes back online after negative availability cache expires, with an async probe (< COLD_PROBE_SETTLE_MS).
   primaryUp = true;
   now += AVAILABILITY_NEGATIVE_MS + 1;
   const turn2 = await router.complete(ask('probe recovery turn 2', { sessionId: 'recover-probe-1', tools: [] }), AbortSignal.timeout(3000));
   expect(turn2.text).toBe('zro');
-  expect(lastResort.complete).toHaveBeenCalledOnce();
+  expect(lastResort.complete).not.toHaveBeenCalled();
 });
 
 it('moves a session already pinned to reflection-beam onto a primary route after a live registry downgrade to fit poor', async () => {
