@@ -956,3 +956,26 @@ it('does not let a health promotion from an older request clear a newer hold on 
   expect(status.routeHealth('kilo').state).toBe('healthy');
   expect((await history.snapshot(now)).backoff.find(row => row.source === 'kilo')?.value).toMatchObject({ code: 'quota' });
 });
+
+it('removes the quota component from mixed legacy holds on restart', async () => {
+  const path = await directory(), store = await open(path), at = Date.now();
+  await store.close();
+  stores.splice(stores.indexOf(store), 1);
+  const { createClient } = await import('@libsql/client');
+  const client = createClient({ url: pathToFileURL(join(path, 'routing-history.db')).href });
+  const quotaUntil = at + 780000;
+  const tool = { at, until: at + 20000, streak: 1 };
+  const row = { v: 2, code: 'quota', signature: 'outage:::', at, until: quotaUntil, quotaUntil, streak: 1 };
+  try {
+    for (const [id, value] of [['kilo', row], ['opencode', { ...row, until: quotaUntil + 1000, tool }]] as const) {
+      await client.execute({ sql: 'INSERT INTO routing_backoff VALUES (?,?,?)', args: [id, JSON.stringify(value), at] });
+    }
+  } finally { client.close(); }
+  const status = new SourceStatus(['kilo', 'opencode'], () => at);
+  await status.setRoutingHistory(await open(path));
+  const kilo = source('kilo');
+  await expect(router([kilo], status, () => at).complete(request, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'PRIVATE_ANSWER' });
+  expect(kilo.complete).toHaveBeenCalledOnce();
+  expect(status.routingBackoff('opencode')).toMatchObject({ code: 'upstream', until: quotaUntil + 1000, tool });
+  expect(status.routingBackoff('opencode')).not.toHaveProperty('quotaUntil');
+});

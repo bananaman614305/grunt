@@ -633,6 +633,7 @@ export class Sources {
     let quota = routedFailure?.code === 'quota' && routedFailure.retryAfter !== undefined ? routedFailure : undefined;
     let attempted = false;
     let imageBlocked = false;
+    let requestSkip: SourceError | undefined;
     for (let index = 0; index < candidates.length; index++) {
       signal.throwIfAborted();
       const source = candidates[index]!;
@@ -661,7 +662,8 @@ export class Sources {
       const payload = imageUnsupported && textRequest ? textRequest : request;
       if (source.acceptsRequest && !source.acceptsRequest(payload)) {
         this.observeRoute(source.id, 'context_not_approved', true);
-        if (!automatic) throw new SourceError('refused', `${source.id} requires approved request context`);
+        requestSkip = new SourceError('refused', `${source.id} requires approved request context`);
+        if (!automatic) throw requestSkip;
         skipped.set(source.id, { detail: 'request context needs approval' });
         continue;
       }
@@ -669,7 +671,8 @@ export class Sources {
       if (source.maxRequestBytes !== undefined && estimatedRequestBytes(payload) > source.maxRequestBytes
         || Number.isFinite(maxInputTokens) && estimatedInputTokens(payload) > maxInputTokens) {
         this.observeRoute(source.id, 'request_too_large', true);
-        if (!automatic) throw new RequestError(`${source.id} request exceeds its context or size limit`);
+        requestSkip = new RequestError(`${source.id} request exceeds its context or size limit`);
+        if (!automatic) throw requestSkip;
         skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });
         continue;
       }
@@ -715,6 +718,7 @@ export class Sources {
     if (!attempted && imageBlocked && !routedFailure) {
       throw new RequestError('This conversation contains an image, but no source on this route accepts image input; remove the image or continue in text');
     }
+    if (requestSkip && !attempted && !routedFailure && !quota) throw requestSkip;
     const finalError = quota ?? last;
     if (finalError instanceof PoolExhaustedError || finalError instanceof RequestError || finalError.replay === 'unsafe') throw finalError;
     const routedRefused = routedFailure instanceof PoolExhaustedError ? routedFailure.requestRefusedRoutes : [];

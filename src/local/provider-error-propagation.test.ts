@@ -471,3 +471,19 @@ it('preserves HTTP 400 when the only configured route refuses the request shape 
   const json = await response.json();
   expect(json.error.message).toMatch(/1 adapter refused this conversation's tool definitions or tool history locally/);
 });
+
+it.each([
+  [{ maxRequestBytes: 1 }, 400, 'invalid_request_error', 'size limit'],
+  [{ acceptsRequest: () => false }, 503, 'server_error', 'approved request context']
+] as const)('reports a fixed-chain request skip through HTTP (%j)', async (limits, status, type, reason) => {
+  const source = { ...make('opencode'), ...limits };
+  const pool = new Sources([source]);
+  pools.push(pool);
+  const response = await createLocalApp(pool).request('http://localhost:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request)
+  });
+  expect(response.status).toBe(status);
+  expect(await response.json()).toMatchObject({ error: { type, code: 'refused', message: expect.stringContaining(reason) } });
+  expect(response.headers.has('Retry-After')).toBe(false);
+  expect(source.complete).not.toHaveBeenCalled();
+});

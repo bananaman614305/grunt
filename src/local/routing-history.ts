@@ -314,8 +314,14 @@ function backoffValue(raw: unknown): RoutingBackoff | undefined {
     ? { at: nested.at, until: nested.until, streak: Number(nested.streak), ...(nested.trials === undefined ? {} : { trials: Number(nested.trials) }) } : undefined;
   const parsed: RoutingBackoff = { ...(tool ? { tool } : {}), code: value.code as ErrorCode, signature: value.signature as string, streak: Number(value.streak), at: value.at as number, until: value.until as number, ...(value.quotaUntil !== undefined ? { quotaUntil: value.quotaUntil as number } : {}), ...(Number.isSafeInteger(value.trials) && Number(value.trials) > 0 && Number(value.trials) <= 1000 ? { trials: Number(value.trials) } : {}) };
   // Earlier rows did not distinguish a provider reset from a locally invented quota delay.
-  if (value.v !== BACKOFF_VERSION && parsed.code === 'quota' && parsed.signature.startsWith('quota:')) {
-    return combineHolds(undefined, tool);
+  if (value.v !== BACKOFF_VERSION && parsed.code === 'quota') {
+    // The merged deadline is a maximum. Only a deadline beyond the quota component
+    // proves a separate general hold. A nested tool hold has its own deadline.
+    if (parsed.quotaUntil === undefined || parsed.until <= parsed.quotaUntil) return combineHolds(undefined, tool);
+    const { quotaUntil: _quotaUntil, ...rest } = parsed;
+    const kind = parsed.signature.split(':')[0];
+    const independent: RoutingBackoff = { ...rest, code: kind === 'timeout' || kind === 'refused' ? kind : 'upstream' };
+    return value.v === 2 ? independent : normalizedBackoff(independent);
   }
   // Rows from before short benches carry no version and are normalized on every read.
   return value.v === 2 || value.v === BACKOFF_VERSION ? parsed : normalizedBackoff(parsed);
