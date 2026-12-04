@@ -259,9 +259,10 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   On fresh automatic tool draws, fixed-chain selection, failover and hedges,
   Grunt prefers healthy native tools by weight. A tool-capable CLI
   can carry a healthy pinned session and keeps a reduced share otherwise. Two
-  consecutive bad tool replies (with no successful turn between them) mark a
-  tool anomaly, which lowers the route's share of tool turns; the next
-  successful turn clears it. A session pinned on an
+  bad tool replies within an hour (`TOOL_FAULT_WINDOW_MS`, with no successful
+  turn between them) mark a tool anomaly, which lowers the route's share of
+  tool turns (the fixed chain tries it after the other routes); the next
+  successful turn clears it, and it lapses an hour after its last fault. A session pinned on an
   ineligible route during a text turn switches with a handoff when tools are
   attached.
 
@@ -288,11 +289,15 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   image content, including images from earlier turns.
 - **Back-off (benches).** Only a real routed request can bench a route. A
   bench never lasts longer than `MAX_BENCH_SECONDS` (15 minutes) unless the
-  provider itself answered a quota failure with an HTTP status and a retry
-  hint; that hint is honored up to 24 hours. When the bench ends, the next
-  real request tests the route; a failure starts a new short bench, so a dead
-  provider gets at most one real request per bench. Any success clears every
-  bench on the route, a quota bench included.
+  provider answered with a rate limit (HTTP 429) and a retry hint; that hint
+  is honored up to 24 hours. The router's bench is the one deadline: status
+  shows the same time. When the bench ends, the next real request tests the
+  route; a failure starts a new short bench. After a quota or refusal bench,
+  only one automatic request at a time tests the route until it settles;
+  named requests and overload recovery are not held. Any success clears every
+  bench on the route, a quota bench included, even in the same clock tick as
+  the failure, as long as the successful request started after the failure
+  was recorded.
   - Upstream failures, timeouts and refusals bench for 15 minutes. An invalid
     function-call response starts at 30 seconds and doubles per repeat, up to
     15 minutes. Explicit HTTP 5xx retry hints bypass multiplication and are
@@ -326,8 +331,9 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
     (`maxInputTokens`) are skipped pre-flight when the prompt exceeds their
     limit; explicit source selections still reach token-guarded routes.
   - Invalid function calls have their own tool hold; text turns can resume while
-    tool turns wait for it. Missing installations and expired logins stay barred
-    until a successful health check.
+    tool turns wait for it. Five consecutive sign-in failures (missing
+    installation or expired login) bar the route until a successful health
+    check or a successful routed request, a named one included.
   - On the first upgrade to Kilo's free-model rotation, routing history clears
     the legacy Particle-only Kilo quota hold so other free models can be tried.
   - Routing history written by older versions can hold a retirement or a bench
@@ -337,12 +343,16 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   model catalogs, availability checks) and maintenance checks only order
   routes. A route whose read said no stays in the draw with a small share (see
   Score); a maintenance failure shows in status but neither benches the route
-  nor extends a bench. Missing setup or sign-in still keeps a route out.
-- **No retirement.** Failure streaks never retire a route. A provider refusal
-  of the account (HTTP 403 or a banned account) keeps the route out of
-  automatic routing for 15 minutes, then the next request tests it; a success
-  clears the refusal record. Setup still starts no new signup for a refused
-  provider until a success or `usegrunt add <provider> --force`.
+  nor extends a bench. An admission check that stalls past the probe budget
+  leaves its route in the draw with the same small share. Missing setup or
+  sign-in still keeps a route out.
+- **No retirement.** Failure streaks never retire a route. A routed request
+  that the provider refuses for the account (HTTP 403 or a banned account)
+  keeps the route out of automatic routing for 15 minutes, then one request
+  tests it; a success clears the refusal record. A refusal seen only by an
+  availability read, setup or a maintenance check is recorded but advisory
+  for routing. Any recorded refusal stops new signups until a success or
+  `usegrunt add <provider> --force`.
 - **Named sources.** A request that names a source always reaches it, even
   while it is benched or its admission read says no. Benches affect automatic
   routing only. A named source that fails reports its own error.

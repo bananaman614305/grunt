@@ -19,15 +19,13 @@ import { dispatchLane, type DispatchLane, type LaneContext } from '../model-gate
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { badToolReply, MAX_BENCH_SECONDS, providerQuotaHint, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, bareRateLimit, RATE_LIMIT_BASE_SECONDS, QUOTA_BACKOFF_SECONDS, withRoutingWorkload } from './routing-history.js';
+import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, bareRateLimit, RATE_LIMIT_BASE_SECONDS, QUOTA_BACKOFF_SECONDS, withRoutingWorkload } from './routing-history.js';
 import type { RoutingWorkload } from './routing-history.js';
 
 const exec = promisify(execFile);
 const DEFAULT_FAILURE_COOLDOWN_SECONDS = MAX_BENCH_SECONDS;
 const DEFAULT_SLOW_UPSTREAM = { baseSeconds: 60, maxSeconds: MAX_BENCH_SECONDS };
 const BAD_SAMPLE_COOLDOWN_SECONDS = 30;
-// A provider's explicit quota hint is honored up to this long.
-const MAX_UPSTREAM_RETRY_SECONDS = 24 * 60 * 60;
 // Only a real request benches a route, never for longer than MAX_BENCH_SECONDS unless the provider
 // sent an explicit quota hint, and any success clears the bench (docs/router.md).
 export { RETIRE_AFTER_FAILURES, MAX_BENCH_SECONDS } from './routing-history.js';
@@ -77,6 +75,9 @@ interface Candidate { source: Source; adapter: Adapter; weight: number; healthRa
 export class StickyRouter {
   private tasks = new Map<string, Task>();
   private barFailures = new Map<string, ErrorCode>();
+  // Consecutive sign-in failures (logged_out, not_installed) per route. The RETIRE_AFTER_FAILURES-th bars the
+  // route until a health check or a successful routed request.
+  private authFailures = new Map<string, number>();
   private observation: SourceStatus;
   private availability: SourceAvailability;
   private shutdown = new AbortController();
@@ -138,11 +139,34 @@ export class StickyRouter {
   retired(id: string) {
     return this.sources.find(source => source.id === id)?.accountRefused?.() === true;
   }
+  // When a quota or refusal bench ends without a success clearing it, one automatic request tests the route
+  // and the rest wait until it settles. Named requests and other benches (overload, timeouts) are not gated.
+  private trials = new Set<string>();
+  private dueTrial(id: string) {
+    const general = generalHold(this.observation.routingBackoff(id));
+    return general !== undefined && (general.code === 'quota' || general.code === 'refused') && general.until <= this.now();
+  }
+  trialBusy(id: string) { return this.trials.has(id) && this.dueTrial(id); }
+  // Claim the single recovery request synchronously, right before dispatch. Returns its release.
+  claimTrial(id: string): () => void {
+    if (!this.dueTrial(id) || this.trials.has(id)) return () => {};
+    this.trials.add(id);
+    if (!this.pendingWorkSince.has(id)) this.pendingWorkSince.set(id, this.now());
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.trials.delete(id);
+      if (!this.options.pending?.has(id)) this.pendingWorkSince.delete(id);
+    };
+  }
   needsHealthCheck(id: string) { return this.barFailures.has(id); }
-  healthy(id: string) { this.barFailures.delete(id); }
+  healthy(id: string) { this.barFailures.delete(id); this.authFailures.delete(id); }
+  // A routed request answered: sign-in works again.
+  succeeded(id: string) { this.healthy(id); }
   nextRecoveryAt(id: string) {
     const hold = this.observation.routingBackoff(id);
-    return hold && recoveryDeadline(hold, this.observation.quotaRetryAt(id));
+    return hold && recoveryDeadline(hold);
   }
   private scheduleRecovery(id: string) {
     const next = this.nextRecoveryAt(id);
@@ -154,6 +178,7 @@ export class StickyRouter {
   }
   verified(id: string, provedTools = false) {
     this.barFailures.delete(id);
+    this.authFailures.delete(id);
     this.observation.clearRoutingBackoff(id, provedTools);
     this.scheduleRecovery(id);
   }
@@ -163,8 +188,7 @@ export class StickyRouter {
     const general = generalHold(this.observation.routingBackoff(id));
     const tool = this.applicableTool(id);
     const until = Math.max(general?.until ?? 0, tool?.until ?? 0);
-    const quota = this.observation.quotaRetryAt(id);
-    if (quota !== undefined && quota >= until) return { until: quota, code: 'quota' as const };
+    if (general?.code === 'quota' && general.until >= until) return { until: general.until, code: 'quota' as const };
     if (general && general.until >= (tool?.until ?? 0)) return { until: general.until, code: general.code };
     if (tool) return { until: tool.until, code: 'upstream' as const };
   }
@@ -193,15 +217,16 @@ export class StickyRouter {
       // A bare rate limit (no retry time) starts at one minute and doubles per repeat. A provider's own quota
       // reply honors its reset hint. Anything else, including a reset the source derived itself, benches for at
       // most MAX_BENCH_SECONDS and the next real request tests the route again.
-      const hint = failure.retryAfter;
+      const hinted = quotaHintSeconds(failure);
       const seconds = bareRateLimit(failure)
         ? this.slowUpstreamSeconds(id, { baseSeconds: RATE_LIMIT_BASE_SECONDS, maxSeconds: Math.min(QUOTA_BACKOFF_SECONDS, MAX_BENCH_SECONDS) }, admittedAt, this.rateLimited)
-        : hint !== undefined && Number.isFinite(hint) && hint >= 0 ? Math.min(providerQuotaHint(failure) ? MAX_UPSTREAM_RETRY_SECONDS : MAX_BENCH_SECONDS, hint)
-          : MAX_BENCH_SECONDS;
+        : hinted ?? MAX_BENCH_SECONDS;
       await this.observation.failureBackoff(id, failure, seconds, false, toolProbe, admittedAt);
     }
     else if (failure.code === 'logged_out' || failure.code === 'not_installed') {
-      this.barFailures.set(id, failure.code);
+      const strikes = (this.authFailures.get(id) ?? 0) + 1;
+      this.authFailures.set(id, strikes);
+      if (strikes >= RETIRE_AFTER_FAILURES) this.barFailures.set(id, failure.code);
     }
     else {
       const status = failure.diagnostics?.httpStatus, retry = failure.retryAfter;
@@ -603,6 +628,7 @@ export class StickyRouter {
       if (toolBlock) return toolBlock;
       // Benching affects automatic routing only: a request that names a source always reaches it.
       if (scoutRetired(adapter, this.now()) || !explicit && this.retired(id)) return 'retired';
+      if (!explicit && this.trialBusy(id)) return 'trial_in_progress';
       if (this.options.disabled?.has(id)) return 'disabled';
       if (this.options.pending?.has(id)) return 'pending_setup';
     };
@@ -627,7 +653,7 @@ export class StickyRouter {
         let pendingWait: number | undefined;
         const counts = { limited: 0, unconfigured: 0, errored: 0 };
         for (const id of this.pendingWorkSince.keys()) {
-          if (!this.options.pending?.has(id)) this.pendingWorkSince.delete(id);
+          if (!this.options.pending?.has(id) && !this.trials.has(id)) this.pendingWorkSince.delete(id);
         }
         // Trial routes rank below full-weight routes so a pending full-weight probe
         // is worth its short settle wait, and share a bounded slice of fresh draws.
@@ -671,6 +697,15 @@ export class StickyRouter {
           }
           // Benching affects automatic routing only: a request that names a source always reaches it.
           if (!explicit && this.retired(source.id)) { counts.errored++; skip(source.id, 'retired'); continue; }
+          if (!explicit && this.trialBusy(source.id)) {
+            const wait = this.pendingWithinWindow(source.id);
+            if (wait > 0) {
+              transient = true;
+              pendingWait = pendingWait === undefined ? wait : Math.min(pendingWait, wait);
+            } else counts.limited++;
+            skip(source.id, 'trial_in_progress');
+            continue;
+          }
           const cooldown = explicit ? undefined : this.cooldown(source.id);
           const until = cooldown?.until;
           if (until !== undefined && until > this.now()) {
@@ -749,22 +784,22 @@ export class StickyRouter {
           await metadataTurn(undefined, { signal });
           continue;
         }
-        if (!eligible.length) {
-          if (unknown.length && this.availability.hasPending()) {
-            const probeBudgetMs = this.options.coldProbeBudgetMs ?? COLD_POOL_PROBE_BUDGET_MS;
-            coldProbeEnds ??= Date.now() + probeBudgetMs;
-            const left = coldProbeEnds - Date.now();
-            if (left > 0) {
-              observeRequestPhase('checking_routes');
-              await this.availability.changed(signal, left);
-              continue;
-            }
-            // Pending admission probes did not finish within this draw's budget;
-            // report a short transient wait instead of terminal global exhaustion.
-            transient = true;
-            const probeWait = Math.max(1, Math.min(TRANSIENT_RETRY_WINDOW_SECONDS, Math.ceil(probeBudgetMs / 1000)));
-            pendingWait = pendingWait === undefined ? probeWait : Math.min(pendingWait, probeWait);
+        if (!eligible.length && unknown.length && this.availability.hasPending()) {
+          const probeBudgetMs = this.options.coldProbeBudgetMs ?? COLD_POOL_PROBE_BUDGET_MS;
+          coldProbeEnds ??= Date.now() + probeBudgetMs;
+          const left = coldProbeEnds - Date.now();
+          if (left > 0) {
+            observeRequestPhase('checking_routes');
+            await this.availability.changed(signal, left);
+            continue;
           }
+          // A stalled admission check is metadata: once its wait is over the route stays eligible with a small
+          // share instead of failing the request.
+          for (const candidate of unknownCandidates) {
+            if (this.availability.isPending(candidate.source.id)) eligible.push({ ...candidate, metadataDenied: true });
+          }
+        }
+        if (!eligible.length) {
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
           const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model)
             && !this.options.unrouted?.has(source.id)
@@ -895,6 +930,7 @@ export class StickyRouter {
         const previousSource = task.source;
         const switched = task.switched || (!bound && task.source !== undefined);
         const endSwitch = switched ? observation.beginSwitch(previousSource, selected.source.id) : () => {};
+        let release = () => {};
         let releaseDegraded = () => {};
         const attemptClockStart = this.now();
         const attemptWallStart = Date.now();
@@ -923,6 +959,7 @@ export class StickyRouter {
           };
           const primaryPayload = payloadFor(selected.source, handoffPrompt);
           if (!primaryPayload) continue;
+          if (!explicit) release = this.claimTrial(selected.source.id);
           releaseDegraded = this.claimDegradedTrial(selected.source.id, workload);
           task.source = selected.source.id;
           task.lane = lane;
@@ -934,7 +971,7 @@ export class StickyRouter {
           const safeToRace = (source: Source) => source.inferenceOnly || adapters.some(a => a.id === source.id && a.kind === 'model');
           const backupRank = (source: Source) => this.healthRank(source.id, workload);
           const backupEligible = (source: Source) => safeToRace(source) && !this.options.unrouted?.has(source.id)
-            && !dispatchBlockReason(source) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
+            && !dispatchBlockReason(source) && !this.dueTrial(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
             && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
             && !exceedsSizeLimit(source, requestFor(source.id))
             // A hedge or backup is full-lane traffic: it never goes to a trial-only route.
@@ -1001,6 +1038,7 @@ export class StickyRouter {
           signal.throwIfAborted();
           task.output = Buffer.from(result.text).subarray(-4096).toString('utf8'); task.switched = false;
           answeredBy.set(result, task.source!);
+          this.succeeded(task.source!);
           return result;
         } catch (error) {
           const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
@@ -1030,7 +1068,7 @@ export class StickyRouter {
           idleWaitEnds = undefined;
           coldProbeEnds = undefined;
           coldSettleEnds = undefined;
-        } finally { releaseDegraded(); unreserve(); endSwitch(); }
+        } finally { release(); releaseDegraded(); unreserve(); endSwitch(); }
       }
     } finally {
       stopObserving?.();

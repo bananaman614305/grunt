@@ -88,7 +88,6 @@ it('does not extend short quota deadlines with an ordinary negative cooldown', a
   vi.mocked(fixture.available).mockRejectedValueOnce(new SourceError('quota', 'fixture daily quota', 2)).mockResolvedValue(true);
   expect(await status.available(fixture)).toBe(false);
   // An admission read's reset is shown in status but never benches the route.
-  expect(status.quotaRetryAt(fixture.id)).toBeUndefined();
   expect(status.snapshot({ ids: [fixture.id], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }).sources[0]).toMatchObject({ retryAt: 2000 });
   now = 2000;
   expect(admission.peek(fixture.id)).toBeUndefined();
@@ -127,7 +126,7 @@ it('does not shorten a live completion quota deadline when metadata is unavailab
   now = 10000;
   expect(await status.available(fixture)).toBe(false);
   expect(fixture.available).toHaveBeenCalledOnce();
-  expect(status.quotaRetryAt(fixture.id)).toBe(120000);
+  expect(status.snapshot({ ids: [fixture.id], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }).sources[0]).toMatchObject({ retryAt: 120000 });
 });
 
 it.each(['logged_out', 'not_installed'] as const)('preserves immediate %s recovery after a repaired login or installation', async code => {
@@ -173,7 +172,7 @@ it('bounds routing quota metadata without a reset hint', async () => {
   const fixture = source(), status = new SourceStatus([fixture.id], () => now), admission = new SourceAvailability(status);
   vi.mocked(fixture.available).mockRejectedValue(new SourceError('quota', 'fixture quota without reset hint'));
   expect(await status.available(fixture)).toBe(false);
-  expect(status.quotaRetryAt(fixture.id)).toBeUndefined();
+  expect(status.snapshot({ ids: [fixture.id], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }).sources[0].retryAt).toBeUndefined();
   expect(admission.peek(fixture.id)).toBe(false);
   for (let second = 1; second < 30; second++) {
     now = 10000 + second * 1000;

@@ -8,7 +8,7 @@ import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
-import { inputRefusal, RoutingHistory, MAX_BENCH_SECONDS, ROUTING_HISTORY_TTL_MS, withRoutingWorkload } from './routing-history.js';
+import { inputRefusal, RoutingHistory, MAX_BENCH_SECONDS, ROUTING_HISTORY_TTL_MS, TOOL_FAULT_WINDOW_MS, withRoutingWorkload } from './routing-history.js';
 import { SourceStatus } from './source-status.js';
 import { RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { SourceError } from './source.js';
@@ -837,7 +837,30 @@ it('restores a tool anomaly after two bad tool replies; the route stays drawable
   await expect(pool.complete(toolRequest, AbortSignal.timeout(1000))).resolves.toMatchObject({ calls: [{ id: 'good' }] });
   expect(one.complete).toHaveBeenCalledTimes(3);
   expect(restarted.hasToolAnomaly('kilo')).toBe(false);
-  expect((await history.snapshot(now)).gates).toEqual([{ source: 'kilo', strikes: 0 }]);
+  expect((await history.snapshot(now)).gates).toEqual([{ source: 'kilo', strikes: 0, at: expect.any(Number) }]);
+});
+
+it('expires tool strikes outside the fault window, so bad replies far apart never mark an anomaly', async () => {
+  let now = 10_000;
+  const history = await open(await directory());
+  const one = { ...source('kilo'), supportsFunctionTools: true };
+  const toolRequest = { ...request, tools: [{ type: 'function' as const, function: { name: 'read', parameters: {} } }] };
+  const observed = new SourceStatus(['kilo'], () => now);
+  await observed.setRoutingHistory(history);
+  const bad = () => { one.complete.mockResolvedValueOnce({ text: '', calls: [{ id: 'bad', type: 'function', function: { name: 'read', arguments: '{' } }] }); };
+  bad(); await observed.complete(one, toolRequest, AbortSignal.timeout(1000)).catch(() => {});
+  now += TOOL_FAULT_WINDOW_MS + 1;
+  bad(); await observed.complete(one, toolRequest, AbortSignal.timeout(1000)).catch(() => {});
+  expect(observed.hasToolAnomaly('kilo')).toBe(false);
+  now += 1000;
+  bad(); await observed.complete(one, toolRequest, AbortSignal.timeout(1000)).catch(() => {});
+  expect(observed.hasToolAnomaly('kilo')).toBe(true);
+  // An anomaly also lapses once its last fault leaves the window.
+  now += TOOL_FAULT_WINDOW_MS + 1;
+  expect(observed.hasToolAnomaly('kilo')).toBe(false);
+  const restarted = new SourceStatus(['kilo'], () => now);
+  await restarted.setRoutingHistory(history);
+  expect(restarted.hasToolAnomaly('kilo')).toBe(false);
 });
 
 it('hydrates legacy reliability without inferring speed and isolates repeated personal quotas', async () => {

@@ -9,9 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { emitStreamText, NO_TOOL_SOURCE, PoolExhaustedError, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
-import { COLD_POOL_PROBE_BUDGET_MS, StickyRouter } from './routing.js';
+import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
-import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import type { ModelRequest, Source } from './source.js';
 import { bundledRegistry } from '../registry.js';
 import { OpenCode } from './opencode.js';
@@ -150,12 +149,23 @@ it.each([[0.49, 'opencode'], [0.5, 'kilo']] as const)('renormalizes equal launch
   const { sources } = routed(() => draw);
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: `${id} done` });
 });
-it.each(['logged_out', 'not_installed'] as const)('keeps %s barred until a successful health check', async code => {
+it.each(['logged_out', 'not_installed'] as const)('clears a %s bar when a named request to the route succeeds', async code => {
   const { a, sources } = routed();
-  vi.mocked(a.complete).mockRejectedValueOnce(new SourceError(code, 'needs setup')).mockResolvedValue({ text: 'recovered' });
-  await sources.complete(request, AbortSignal.timeout(1000));
+  vi.mocked(a.complete).mockRejectedValue(new SourceError(code, 'needs setup'));
+  for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) await sources.complete({ ...request, userMessages: [`sign-in ${i}`] }, AbortSignal.timeout(1000));
+  vi.mocked(a.complete).mockResolvedValue({ text: 'signed in' });
+  await expect(sources.complete({ ...request, model: 'opencode', userMessages: ['named'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'signed in' });
+  await expect(sources.complete({ ...request, userMessages: ['automatic'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'signed in' });
+  expect(a.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES + 2);
+});
+it.each(['logged_out', 'not_installed'] as const)('bars %s after five consecutive sign-in failures until a successful health check', async code => {
+  const { a, sources } = routed();
+  vi.mocked(a.complete).mockRejectedValue(new SourceError(code, 'needs setup'));
+  for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) await sources.complete({ ...request, userMessages: [`sign-in ${i}`] }, AbortSignal.timeout(1000));
+  expect(a.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES);
+  vi.mocked(a.complete).mockResolvedValue({ text: 'recovered' });
   await sources.complete({ ...request, userMessages: ['next'] }, AbortSignal.timeout(1000));
-  expect(a.complete).toHaveBeenCalledOnce();
+  expect(a.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES);
   a.healthCheck = () => a.available();
   vi.mocked(a.available).mockResolvedValue(false);
   await sources.models();
@@ -409,8 +419,10 @@ it('keeps actual OpenCode login bars through an unhealthy models check', async (
   } });
   const sources = new Sources([driver, source('kilo')], { registry: () => launchRegistry, random: () => 0 });
   const run = (text: string) => sources.complete({ ...request, userMessages: [text] }, AbortSignal.timeout(2000));
-  await run('first'); await run('second');
-  expect(messages.filter(m => m === 'first' || m === 'second')).toEqual(['first']);
+  const tries = Array.from({ length: RETIRE_AFTER_FAILURES }, (_, i) => `try ${i}`);
+  for (const text of tries) await run(text);
+  await run('second');
+  expect(messages.filter(m => tries.includes(m) || m === 'second')).toEqual(tries);
   await sources.models(); await run('third');
   expect(messages).not.toContain('third');
   signedIn = true;
@@ -752,7 +764,7 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
   }
 });
 
-it('treats an elapsed cold-probe budget with pending probes as transient rather than globally exhausted', async () => {
+it('keeps a route whose admission check stalls eligible once the probe budget ends', async () => {
   const denied: Source = {
     id: 'opencode',
     supportsFunctionTools: true,
@@ -773,17 +785,10 @@ it('treats an elapsed cold-probe budget with pending probes as transient rather 
   });
   try {
     const started = Date.now();
-    const error = await router.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000)).catch(e => e);
+    // A stalled check is metadata: after the budget the route is tried instead of failing the request.
+    const result = await router.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000));
     expect(Date.now() - started).toBeLessThan(1000);
-    expect(error).toBeInstanceOf(PoolExhaustedError);
-    expect(error).toMatchObject({
-      code: 'quota',
-      terminal: false,
-      poolState: 'transient_error',
-      failureCause: 'transient'
-    });
-    expect(error.retryAfter).toBeGreaterThan(0);
-    expect(error.retryAfter).toBeLessThanOrEqual(TRANSIENT_RETRY_WINDOW_SECONDS);
+    expect(result).toEqual({ text: 'kilo done' });
   } finally {
     await router.close();
   }

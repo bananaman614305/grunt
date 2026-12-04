@@ -442,3 +442,25 @@ it.each([
     await expect(sources.complete(ask('tool request', true), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: `${expected} done` });
   } finally { await sources.close(); }
 });
+
+it('tries a route with a tool anomaly after the others on the fixed chain instead of skipping it', async () => {
+  const badCall = { text: '', calls: [{ id: 'bad', type: 'function' as const, function: { name: 'operate_drive', arguments: '{' } }] };
+  const anomalous = source('kilo');
+  vi.mocked(anomalous.complete).mockResolvedValueOnce(badCall).mockResolvedValueOnce(badCall).mockResolvedValue({ text: 'kilo answered' });
+  const custom = source('codex', () => new SourceError('upstream', 'Synthetic outage'));
+  const listed: Registry = { ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] };
+  let now = Date.parse('2026-11-20T00:00:00Z');
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const sources = new Sources([anomalous, custom]);
+  sources.setChainRegistry(() => listed);
+  try {
+    for (const turn of ['bad 1', 'bad 2']) {
+      await sources.complete(ask(turn, true), AbortSignal.timeout(1000)).catch(() => {});
+      now += 16 * 60 * 1000;
+    }
+    expect(sources.status().sources.find(row => row.id === 'kilo')?.toolQuarantined).toBe(true);
+    const calls = vi.mocked(custom.complete).mock.calls.length;
+    await expect(sources.complete(ask('after the anomaly', true), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'kilo answered' });
+    expect(vi.mocked(custom.complete).mock.calls.length).toBe(calls + 1);
+  } finally { await sources.close(); }
+});
