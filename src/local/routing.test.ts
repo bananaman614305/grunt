@@ -356,7 +356,7 @@ it.each([false, true])('skips an oversized handoff before dispatch (hedged=%s)',
   });
   const router = new StickyRouter(providers, { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, observe, hedgeAfterMs: 10 });
   try {
-    vi.mocked(backup.complete).mockRejectedValueOnce(requestRefusal('too large', 'request_size'));
+    vi.mocked(backup.complete).mockRejectedValueOnce(requestRefusal('too large', 'request_context'));
     await expect(router.complete({ ...request, model: backup.id, messages: [{ role: 'user', content: 'abc'.repeat(30) }] },
       AbortSignal.timeout(2000))).rejects.toThrow();
     vi.mocked(primary.complete).mockRejectedValue(new SourceError('upstream', 'primary failed', undefined, 'partial output '.repeat(50)));
@@ -807,12 +807,12 @@ it('treats an elapsed cold-probe budget with pending probes as transient rather 
   }
 });
 
-it('learns a route input ceiling after an explicit size refusal and clears it on larger success', async () => {
+it('learns a route input ceiling after a context-length refusal and clears it on larger success', async () => {
   const primary = source('opencode'), backup = source('kilo');
   let limit = 20;
   vi.mocked(primary.complete).mockImplementation(async input => {
     if (estimatedInputTokens(input) <= limit) return { text: 'primary' };
-    throw requestRefusal('too large', 'request_size');
+    throw requestRefusal('too large', 'request_context');
   });
   const observe = vi.fn();
   const router = new StickyRouter([primary, backup], { registry: () => launchRegistry, random: () => 0, observe });
@@ -833,11 +833,16 @@ it('learns a route input ceiling after an explicit size refusal and clears it on
   } finally { await router.close(); }
 });
 
-it('does not learn an input ceiling from a reply cut at the output limit', async () => {
-  // A reasoning model given a tiny max_tokens can spend it all before any text.
+it.each(['output cut', 'body size'] as const)('does not learn an input ceiling from a %s rejection', async mode => {
+  // A reasoning model given a tiny max_tokens can spend it all before any text. A byte cap or
+  // HTTP 413 rejects the serialized body. Neither says how many input tokens fit.
   const primary = source('opencode'), backup = source('kilo');
   let truncate = true;
-  vi.mocked(primary.complete).mockImplementation(async () => truncate ? { text: '', finishReason: 'length' } : { text: 'primary' });
+  vi.mocked(primary.complete).mockImplementation(async () => {
+    if (!truncate) return { text: 'primary' };
+    if (mode === 'body size') throw requestRefusal('body too large', 'request_size');
+    return { text: '', finishReason: 'length' };
+  });
   const router = new StickyRouter([primary, backup], { registry: () => launchRegistry, random: () => 0 });
   const send = (sessionId: string, model = 'grunt') => router.complete({
     ...request, model, sessionId, messages: [{ role: 'user', content: 'say hi' }]

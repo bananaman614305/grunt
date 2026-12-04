@@ -9,6 +9,8 @@ import { BeatAPI, BEATAPI_GLM_MODEL, BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIG
 import type { BeatAPIGrant } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { Sources } from './source.js';
+import type { SourceError } from './source.js';
+import { cooldownsAfter } from './fixtures/rate-limit-cooldown.js';
 import { createLocalApp } from './api.js';
 import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
@@ -134,6 +136,21 @@ it('respects a shared GLM quota response without retrying or advancing the model
   f.advance(1_000);
   await expect(f.source.complete(request(), signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 91 });
   expect(f.dispatched).toEqual([BEATAPI_MODEL, BEATAPI_GLM_MODEL, BEATAPI_GLM_MODEL]);
+});
+it.each([
+  ['HTTP 429', () => new Response(null, { status: 429 })],
+  ['HTTP 200 body 429', () => Response.json({ error: { message: 'rate limited', code: 429 } })]
+])('leaves a BeatAPI %s without Retry-After to routing, which escalates the pause', async (_label, limited) => {
+  await writeBeatAPIGrant(poolGrant(), directory);
+  const f = rotatingFixture(limited);
+  const failures: SourceError[] = [];
+  for (let i = 0; i < 3; i++) {
+    const failure = await f.source.complete(request(), new AbortController().signal).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: 'quota', retryAfter: undefined, rateLimited: true, failureCause: 'transient' });
+    failures.push(failure as SourceError);
+    f.advance(61_000);
+  }
+  expect(await cooldownsAfter('beatapi', failures)).toEqual([60, 120, 240]);
 });
 it.each(
   [404, 410].flatMap(status => BEATAPI_MODELS.map(model => ({ status, model })))

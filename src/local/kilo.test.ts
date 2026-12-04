@@ -12,6 +12,8 @@ import { DiagnosticsStore } from './diagnostics.js';
 import { buildRecoveryAudit } from '../recovery-audit.js';
 import { createLocalApp } from './api.js';
 import { Sources, endingOf, guardToolCalls } from './source.js';
+import type { SourceError } from './source.js';
+import { cooldownsAfter } from './fixtures/rate-limit-cooldown.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source.js';
 import { RegistrySync } from './registry.js';
 import { bundledRegistry } from '../registry.js';
@@ -273,6 +275,19 @@ it.each([
 it('maps free rate limits to a bounded retry without trying another endpoint', async () => {
   const f = fixture({ infer: () => new Response('private upstream body', { status: 429, headers: { 'retry-after': '13' } }) });
   await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 13 }); expect(f.posts()).toHaveLength(1);
+});
+it.each([
+  ['HTTP 429', () => new Response('private upstream body', { status: 429 })],
+  ['HTTP 200 body 429', () => Response.json({ error: { message: 'rate limited', code: 429 } })]
+])('leaves a Kilo %s without Retry-After to routing, which escalates the pause', async (_label, limited) => {
+  const f = fixture({ infer: limited });
+  const failures: SourceError[] = [];
+  for (let i = 0; i < 3; i++) {
+    const failure = await f.source.complete(request(), new AbortController().signal).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: 'quota', retryAfter: undefined, rateLimited: true, failureCause: 'transient' });
+    failures.push(failure as SourceError);
+  }
+  expect(await cooldownsAfter('kilo', failures)).toEqual([60, 120, 240]);
 });
 it.each([
   ['upstream', 'response_body', () => new Response('private upstream body', { headers: { 'content-length': '999999999' } })],

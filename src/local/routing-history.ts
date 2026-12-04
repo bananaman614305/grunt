@@ -107,20 +107,21 @@ export function nextRoutingPerformance(
 // An adapter can reject an input before dispatch or report an empty truncation upstream.
 export function sizeRefusal(error: SourceError) {
   const reason = error.diagnostics?.failureReason;
-  return reason === 'request_size' || reason === 'length';
+  return reason === 'request_size' || reason === 'request_context' || reason === 'length';
 }
-// Only an explicit context or body size error describes the input. An empty
-// reply cut at the output limit says nothing about how much input fits.
+// Only a provider's context-length error measures how many tokens fit. A body
+// byte cap, an HTTP 413 or an empty reply cut at the output limit does not.
 export function inputSizeRefusal(error: SourceError) {
-  return error.diagnostics?.failureReason === 'request_size';
+  return error.diagnostics?.failureReason === 'request_context';
 }
-// A 429 with no retry hint is usually a short per-minute limit. Real
-// exhaustion arrives as 402, with a reset hint, or without an HTTP status.
+// A rate limit with no provider retry time is usually a short per-minute limit.
+// Explicit exhaustion, a 402 or a provider reset time keeps the long hold.
 export const RATE_LIMIT_BASE_SECONDS = 60;
 export const QUOTA_BACKOFF_SECONDS = 3600;
 const INPUT_LIMIT_RESET = 'input_limit_reset_1';
 export function bareRateLimit(error: SourceError) {
-  return error.code === 'quota' && error.retryAfter === undefined && error.diagnostics?.httpStatus === 429;
+  return error.code === 'quota' && error.retryAfter === undefined && error.quotaExhausted !== true
+    && (error.rateLimited === true || error.diagnostics?.httpStatus === 429);
 }
 export function localRequestRefusal(error: SourceError) {
   return sizeRefusal(error) || sanitizeSafeDiagnosticMetadata(error.diagnostics).failureReason?.startsWith('request_') === true;

@@ -44,7 +44,7 @@ it('skips a repeat oversized request when the first limit write fails and retrie
   const status = new SourceStatus([primary.id, backup.id]);
   await status.setRoutingHistory(store);
   const dispatch = router([primary, backup], status, Date.now);
-  primary.complete.mockRejectedValue(new SourceError('refused', 'too large', undefined, undefined, { failureReason: 'request_size' }));
+  primary.complete.mockRejectedValue(new SourceError('refused', 'too large', undefined, undefined, { failureReason: 'request_context' }));
   vi.spyOn(store, 'updateInputLimit').mockRejectedValueOnce(new Error('disk busy'));
   for (const sessionId of ['first', 'repeat']) {
     await dispatch.complete({ ...request, sessionId }, AbortSignal.timeout(2000));

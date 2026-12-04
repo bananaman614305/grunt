@@ -8,7 +8,7 @@ import { abortable, createActivityTimeout } from './http-transport.js';
 import { KILO_PARTICLE, modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
+import { completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { observeAvailabilityFailure } from './provider-error.js';
 import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
@@ -55,9 +55,12 @@ function status(response: Response) {
   const retry = quotaRetryAfter(response.headers.get('retry-after'));
   void response.body?.cancel().catch(() => {});
   // 401 means Kilo rejected the saved sign-in token, not the request.
-  throw new SourceError(response.status === 429 ? 'quota' : response.status === 401 ? 'logged_out' : [402, 403].includes(response.status) ? 'refused' : 'upstream',
-    `Kilo returned HTTP ${response.status}`, response.status === 429 ? (retry ?? 60) : undefined, undefined,
+  const error = new SourceError(response.status === 429 ? 'quota' : response.status === 401 ? 'logged_out' : [402, 403].includes(response.status) ? 'refused' : 'upstream',
+    `Kilo returned HTTP ${response.status}`, response.status === 429 ? retry : undefined, undefined,
     { httpStatus: response.status, transport: 'http' });
+  // Routing escalates a 429 without Retry-After from a short pause; it stays a transient wait.
+  if (response.status === 429 && retry === undefined) rateLimit(error);
+  throw error;
 }
 export interface KiloCatalog {
   models: string[];
@@ -443,8 +446,8 @@ export class Kilo implements Source {
     if (result.error !== undefined && result.error !== null) {
       const errObj = object(result.error);
       if (errObj.code === 429 || errObj.code === '429') {
-        throw new SourceError('quota', 'Kilo returned an upstream rate limit error in HTTP 200 response', 60, undefined,
-          { transport: 'http', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'response_body' });
+        throw rateLimit(new SourceError('quota', 'Kilo returned an upstream rate limit error in HTTP 200 response', undefined, undefined,
+          { transport: 'http', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'response_body' }));
       }
       throw fail('upstream', 'Kilo returned an upstream error in HTTP 200 response', 'response_body');
     }

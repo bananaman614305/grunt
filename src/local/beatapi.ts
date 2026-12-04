@@ -23,7 +23,7 @@ import { quotaRetryAfter } from './quota-timing.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, withObservedEnding, SourceError, requestRefusal, rateLimit } from './source-contract.js';
 import { bannedResponse } from './provider-refusal.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 
@@ -164,10 +164,12 @@ async function status(response: Response): Promise<void> {
     source: 'BeatAPI',
     status: response.status,
     ...(banned ? { message: `BeatAPI returned HTTP ${response.status} (account banned)` } : {}),
-    ...(response.status === 429 ? { retryAfter: retry ?? 60 } : {}),
+    ...(response.status === 429 && retry !== undefined ? { retryAfter: retry } : {}),
     paymentAsRefusal: true
   });
   if (banned) error.code = 'refused';
+  // Routing escalates a 429 without Retry-After from a short pause; it stays a transient wait.
+  if (response.status === 429 && retry === undefined) rateLimit(error);
   throw error;
 }
 export interface BeatAPIUsage { credit_balance: number; credits_settled: 0 }
@@ -324,7 +326,7 @@ export class BeatAPI implements Source {
       if (after.credit_balance !== before.credit_balance) throw new SourceError('refused', 'BeatAPI free request changed the account balance; routing stopped');
       if (body.error !== undefined && body.error !== null) {
         const errCode = obj(body.error).code;
-        if (errCode === 429 || errCode === '429') throw new SourceError('quota', 'BeatAPI returned an upstream rate limit error in HTTP 200 response', 60, undefined, { httpStatus: 200, failureReason: 'response_body' });
+        if (errCode === 429 || errCode === '429') throw rateLimit(new SourceError('quota', 'BeatAPI returned an upstream rate limit error in HTTP 200 response', undefined, undefined, { httpStatus: 200, failureReason: 'response_body' }));
         throw new SourceError('upstream', 'BeatAPI returned an upstream error in HTTP 200 response', undefined, undefined, { httpStatus: 200, failureReason: 'response_body' });
       }
       if (body.model !== model) throw new SourceError('upstream', 'BeatAPI returned an unverified free model identity');

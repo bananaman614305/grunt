@@ -982,7 +982,7 @@ it('uses account metadata to clamp output without turning it into a catalog inpu
   }
 });
 
-it('exposes maxRequestBytes and classifies body caps and upstream context-limit 400/413 responses as request_size', async () => {
+it('exposes maxRequestBytes and classifies body caps and 413 responses as request_size and context-length 400s as request_context', async () => {
   const entry = promoAdapter({
     declarative: {
       ...promoAdapter().declarative,
@@ -1015,17 +1015,18 @@ it('exposes maxRequestBytes and classifies body caps and upstream context-limit 
     });
     expect(fetcher).toHaveBeenCalledTimes(1); // Only /models, never /chat/completions.
 
-    // Upstream HTTP 400 context-length error, OrcaRouter localized err_free_prompt_cap, and HTTP 413 classify as request_size.
+    // Upstream HTTP 400 context-length errors, including OrcaRouter's localized err_free_prompt_cap, classify as
+    // request_context; an HTTP 413 rejects the body bytes and stays request_size.
     const small: ModelRequest = { model: entry.id, cwd: directory, tools: [], stream: false, messages: [{ role: 'user', content: 'ok' }] };
     await expect(source.complete(small, AbortSignal.timeout(1000))).rejects.toMatchObject({
       code: 'refused',
       message: `${entry.id} rejected prompt exceeding its context limit`,
-      diagnostics: { httpStatus: 400, failureReason: 'request_size' }
+      diagnostics: { httpStatus: 400, failureReason: 'request_context' }
     });
     await expect(source.complete(small, AbortSignal.timeout(1000))).rejects.toMatchObject({
       code: 'refused',
       message: `${entry.id} rejected prompt exceeding its context limit`,
-      diagnostics: { httpStatus: 400, failureReason: 'request_size' }
+      diagnostics: { httpStatus: 400, failureReason: 'request_context' }
     });
     await expect(source.complete(small, AbortSignal.timeout(1000))).rejects.toMatchObject({
       code: 'refused',
