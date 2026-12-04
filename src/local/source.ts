@@ -29,7 +29,7 @@ import {
   bridgedTools,
   canReplay,
   effectiveReasoningEffort,
-  estimatedMinInputTokens,
+  estimatedInputTokens,
   estimatedRequestBytes,
   extractCachedInputTokens,
   extractReasoningText,
@@ -243,11 +243,10 @@ export class Sources {
   dispatchEligible(id: string, request?: ModelRequest) {
     const router = this.registeredRouter;
     const source = this.sources.find(source => source.id === id);
-    if (!source) return false;
-    const limit = this.observation.inputLimit(source);
-    return !(request && needsFunctionTools(request) && this.observation.hasToolAnomaly(id)) && (!request || !source.acceptsRequest || source.acceptsRequest(request))
+    const maxInputTokens = source && request && request.model !== id ? this.observation.inputLimit(source) : Infinity;
+    return source !== undefined && !(request && needsFunctionTools(request) && this.observation.hasToolAnomaly(id)) && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
-      && (!request || request.model === id || limit === Infinity || estimatedMinInputTokens(request) <= limit)
+      && (!request || maxInputTokens === Infinity || estimatedInputTokens(request) <= maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
       && !router.retired(id) && (router.cooldown(id)?.until ?? 0) <= (this.routing?.now ?? Date.now)();
   }
@@ -653,9 +652,9 @@ export class Sources {
         skipped.set(source.id, { detail: 'request context needs approval' });
         continue;
       }
-      const limit = this.observation.inputLimit(source);
+      const maxInputTokens = automatic ? this.observation.inputLimit(source) : Infinity;
       if (source.maxRequestBytes !== undefined && estimatedRequestBytes(payload) > source.maxRequestBytes
-        || automatic && Number.isFinite(limit) && estimatedMinInputTokens(payload) > limit) {
+        || Number.isFinite(maxInputTokens) && estimatedInputTokens(payload) > maxInputTokens) {
         this.observeRoute(source.id, 'request_too_large', true);
         if (!automatic) throw new RequestError(`${source.id} request exceeds its context or size limit`);
         skipped.set(source.id, { detail: 'prompt exceeds route context or size limit', refusedRequest: true });

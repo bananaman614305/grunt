@@ -52,12 +52,13 @@ it('persists the tightest refusal until a larger input succeeds', async () => {
   const kilo = source('kilo');
   expect(status.inputLimit(kilo)).toBe(19);
   expect(status.inputLimit({ ...kilo, maxInputTokens: 10 })).toBe(10);
-  const complete = (words: number) => status.complete(kilo, {
-    ...request, messages: [{ role: 'user', content: 'alpha '.repeat(words) }]
+  const complete = (text: string) => status.complete(kilo, {
+    ...request, messages: [{ role: 'user', content: text }]
   }, AbortSignal.timeout(1000));
-  await complete(19);
+  // The estimator includes six tokens of framing and one token per three bytes.
+  await complete('abc'.repeat(13));
   expect((await restarted.snapshot()).inputLimits).toEqual(limit);
-  await complete(20);
+  await complete('abc'.repeat(14));
   expect(status.inputLimit(kilo)).toBe(Infinity);
   expect((await restarted.snapshot()).inputLimits).toBeUndefined();
 });

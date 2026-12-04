@@ -111,7 +111,7 @@ it('falls back from a truncated bridge result without exposing its partial tool 
     await expect(pool.complete(payload, AbortSignal.timeout(5000))).resolves.toEqual({ text: 'usable answer' });
     expect(backup.complete).toHaveBeenCalledExactlyOnceWith(payload, expect.any(AbortSignal));
     await expect(pool.complete({ ...payload, model: f.source.id }, AbortSignal.timeout(5000)))
-      .resolves.toMatchObject({ text: '', finishReason: 'length', outputTokens: 26 });
+      .rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'length', httpStatus: 200 } });
     expect(backup.complete).toHaveBeenCalledOnce();
   } finally { await pool.close(); }
 });

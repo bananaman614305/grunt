@@ -80,8 +80,8 @@ it.each([
   expect(frames.some(frame => frame.usage)).toBe(false);
 });
 
-it('distinguishes measured zero usage from missing usage for an empty length-limited completion', async () => {
-  const { response } = await localRequest({ text: '', finishReason: 'length', inputTokens: 0, outputTokens: 0 }, { stream_options: { include_usage: true } });
+it('distinguishes measured zero usage from missing usage for a usable length-limited completion', async () => {
+  const { response } = await localRequest({ text: 'partial', finishReason: 'length', inputTokens: 0, outputTokens: 0 }, { stream_options: { include_usage: true } });
   const frames = await chatFrames(response);
   expect(frames.at(-1)).toMatchObject({ choices: [], usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } });
   expect(frames.filter(frame => frame.usage)).toHaveLength(1);

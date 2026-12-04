@@ -5,6 +5,7 @@ import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { parseStatus } from './daemon-client.js';
 import { SourceRecovery } from './recovery.js';
+import { SourceStatus } from './source-status.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -14,6 +15,22 @@ const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', conte
 const fake = (id: string): Source => ({ id, available: vi.fn(async () => true), healthCheck: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'private response' })) });
 const registry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 0.5 })) };
 afterEach(() => vi.restoreAllMocks());
+
+it.each<Completion>([
+  { text: 'Partial answer', finishReason: 'length' },
+  { text: '', finishReason: 'length', calls: [{ id: 'call_read', type: 'function', function: { name: 'read', arguments: '{}' } }] }
+])('rejects an empty truncation and accepts a usable one ($text, $calls)', async reply => {
+  const complete = vi.fn<Source['complete']>()
+    .mockResolvedValueOnce({ text: '  \n', reasoning: 'Private reasoning', finishReason: 'length' })
+    .mockResolvedValueOnce(reply);
+  const source = { ...fake('zro'), complete };
+  const status = new SourceStatus([source.id]);
+  const input = reply.calls?.length ? { ...request, expectedFunctionCall: { name: 'read' } } : request;
+  await expect(status.complete(source, input, AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'upstream', diagnostics: { failureReason: 'length', httpStatus: 200 }
+  });
+  await expect(status.complete(source, input, AbortSignal.timeout(1000))).resolves.toEqual(reply);
+});
 
 it('serves a cached status without probes, inference, private content, or mutable snapshot references', async () => {
   const source = fake('kilo'), sources = new Sources([source], { registry: () => registry }, new Set(['freebuff']));

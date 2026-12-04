@@ -78,7 +78,7 @@ it.each(Object.keys(FREE_API_PROVIDERS) as FreeApiProvider[])('pins %s to its ex
   await source.close();
 });
 
-it.each([null, ''])('surfaces Zro reasoning-only truncation to Pi when content is %j', async content => {
+it.each([null, ''])('returns an upstream error without exposing Zro reasoning when content is %j', async content => {
   const fetcher = vi.fn<typeof fetch>(async () => Response.json({ model: ZRO_DEEPSEEK,
     choices: [{ finish_reason: 'length', message: { content, reasoning_content: 'Synthetic hidden reasoning' } }],
     usage: { prompt_tokens: 20, completion_tokens: 4096, completion_tokens_details: { reasoning_tokens: 4096 } } }));
@@ -88,16 +88,10 @@ it.each([null, ''])('surfaces Zro reasoning-only truncation to Pi when content i
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: 'grunt', messages: request.messages, max_tokens: 65536, stream: true, stream_options: { include_usage: true } })
   });
-  expect(response.status).toBe(200);
-  expect(response.headers.get('x-grunt-source')).toBe('zro');
+  expect(response.status).toBe(503);
   const wire = await response.text();
-  const frames = wire.split(/\r?\n/).filter(line => line.startsWith('data: ')).map(line => line.slice(6));
-  expect(frames.at(-1)).toBe('[DONE]');
-  expect(JSON.parse(frames.at(-3)!)).toMatchObject({ choices: [{ delta: {}, finish_reason: 'length' }] });
-  expect(JSON.parse(frames.at(-2)!)).toMatchObject({ usage: { completion_tokens: 4096, completion_tokens_details: { reasoning_tokens: 4096 } } });
-  const parsedFrames = frames.slice(0, -1).map(frame => JSON.parse(frame) as { choices: { delta?: { content?: string; reasoning_content?: string } }[] });
-  expect(parsedFrames.some(frame => frame.choices[0]?.delta?.reasoning_content === 'Synthetic hidden reasoning')).toBe(true);
-  expect(parsedFrames.some(frame => (frame.choices[0]?.delta?.content ?? '').includes('Synthetic hidden reasoning'))).toBe(false);
+  expect(JSON.parse(wire)).toMatchObject({ error: { code: 'upstream' } });
+  expect(wire).not.toContain('Synthetic hidden reasoning');
   expect(fetcher).toHaveBeenCalledOnce();
   expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body)).max_tokens).toBe(65536);
   await source.close();

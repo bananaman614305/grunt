@@ -1,6 +1,6 @@
 import { evidence, posterior, type Speed } from './bandit.js';
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
-import { CatalogSizeRefusal, SourceError, estimatedMinInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure, validCachedInputTokens } from './source-contract.js';
+import { CatalogSizeRefusal, SourceError, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure, validCachedInputTokens } from './source-contract.js';
 import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
@@ -717,9 +717,12 @@ export class SourceStatus {
       let firstOutput: number | undefined;
       const progress = () => { firstOutput ??= this.now(); routingProgress?.(); output?.(); };
       const reply = await source.complete(request, signal, progress);
-      const result = guardToolCalls(reply, request);
-      if (result.finishReason !== 'length' && !result.calls?.length && !result.text.trim()) {
-        throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, { failureReason: 'response_empty', httpStatus: 200 });
+      // An empty truncation also takes precedence over required tool choice.
+      const result = reply.finishReason === 'length' && !reply.calls?.length && !reply.text.trim() ? reply : guardToolCalls(reply, request);
+      if (!result.calls?.length && !result.text.trim()) {
+        throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, {
+          failureReason: result.finishReason === 'length' ? 'length' : 'response_empty', httpStatus: 200
+        });
       }
       if (!acceptRoutingCompletion()) signal.throwIfAborted();
       const attemptModel = currentDiagnosticContext()?.attemptModel;
@@ -745,7 +748,7 @@ export class SourceStatus {
         const generationMs = firstOutput === undefined ? duration : duration - ttft;
         const speed = duration > 0 ? { ttft, tps: tokens / Math.max(.05, generationMs / 1000) } : undefined;
         this.report(source.id, 'ok', this.now() - started, !!result.calls?.length, ttft, speed?.tps, needsFunctionTools(request), zeroToolAnomaly);
-        const acceptedTokens = (result.text.trim() || result.calls?.length) && (this.history || this.inputLimits.has(source.id)) ? estimatedMinInputTokens(request) : undefined;
+        const acceptedTokens = (result.text.trim() || result.calls?.length) && (this.history || this.inputLimits.has(source.id)) ? estimatedInputTokens(request) : undefined;
         if (acceptedTokens !== undefined && acceptedTokens > (this.inputLimits.get(source.id) ?? Infinity)) this.inputLimits.delete(source.id);
         await this.performance(source.id, !zeroToolAnomaly, duration, request, zeroToolAnomaly ? 'tool_fault' : undefined, speed, acceptedTokens);
       }
@@ -754,7 +757,7 @@ export class SourceStatus {
       const code = failureCode(error);
       // A size refusal describes this input, so record it independently of health.
       if (!signal.aborted && error instanceof SourceError && !(error instanceof CatalogSizeRefusal) && sizeRefusal(error)) {
-        const tokens = estimatedMinInputTokens(request);
+        const tokens = estimatedInputTokens(request);
         this.inputLimits.set(source.id, Math.min(this.inputLimits.get(source.id) ?? Infinity, tokens - 1));
         try { await this.history?.recordSizeRefusal(source.id, tokens); } catch { /* Keep the in-memory limit when storage is unavailable. */ }
       }
@@ -767,7 +770,7 @@ export class SourceStatus {
           : error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools'
             ? 'tool_fault'
             : 'other';
-        if (needsFunctionTools(request) && code !== 'quota') {
+        if (needsFunctionTools(request) && code !== 'quota' && !(error instanceof SourceError && error.diagnostics?.failureReason === 'length')) {
           const badReply = error instanceof SourceError && badToolReply(error);
           await this.toolOutcome(source.id, badReply);
         }
