@@ -819,7 +819,8 @@ export class DeclarativeApi implements Source {
     if (response.status === 429 && code && (body.code === code || object(body.error).code === code)) {
       const now = this.now;
       const reset = Math.max(1, Math.ceil((new Date(now).setUTCHours(24, 0, 0, 0) - now) / 1000));
-      retry = adapter.declarative.dailyQuota?.from === 'modelsHeaders' ? reset ?? retry : retry ?? reset;
+      // A provider retry hint wins; without one, wait for the daily reset.
+      retry ??= reset;
       exhausted = true;
     }
     const error = classifyHttpFailure({
