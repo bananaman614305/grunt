@@ -45,13 +45,13 @@ async function readJson(path: string, what: string) {
 
 export const PI_WORKING_CONTEXT_TOKENS = 36864;
 export const PI_MIN_WORKING_CONTEXT_TOKENS = 32768;
-export const PI_COMPACTION_MODEL_OVERRIDE = { reserveTokens: 6144, keepRecentTokens: 12000 } as const;
+export const PI_COMPACTION_MODEL_OVERRIDE = { reserveTokens: 10240, keepRecentTokens: 12000 } as const;
 export const PI_DEFAULT_RETRY_SETTINGS = { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } } as const;
 const LEGACY_PI_WORKING_CONTEXT_TOKENS = [65536, 128000] as const;
 // Coding-sized output budget so multi-turn Pi sessions keep headroom instead of
 // hitting context_length_exceeded from reserving 65536 output tokens.
-export const PI_MAX_OUTPUT_TOKENS = 16384;
-const LEGACY_PI_MAX_OUTPUT_TOKENS = [4096, 65536] as const;
+export const PI_MAX_OUTPUT_TOKENS = 8192;
+const LEGACY_PI_MAX_OUTPUT_TOKENS = [4096, 16384, 65536] as const;
 const PI_MODEL_INPUT = ['text'] as const;
 export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openrouter', supportsDeveloperRole: false } as const;
 export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';

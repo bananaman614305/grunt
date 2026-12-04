@@ -1158,7 +1158,7 @@ Add this provider to `~/.pi/agent/models.json` (tested with pi 0.99.1):
       "models": [{
         "id": "grunt", "name": "grunt", "reasoning": true, "input": ["text"],
         "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-        "contextWindow": 36864, "maxTokens": 16384
+        "contextWindow": 36864, "maxTokens": 8192
       }]
     }
   }
@@ -1170,7 +1170,7 @@ harness: it has no native subagents and Grunt no longer adds workers, so it runs
 one session at a time (see [parallel work](#parallel-work)). See [pi's model configuration](https://pi.dev/docs/latest/models-configuration).
 
 The managed Pi profile uses a 36,864-token working context and scoped
-`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 6144, keepRecentTokens: 12000 }`)
+`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 10240, keepRecentTokens: 12000 }`)
 plus default zero-retry settings (`retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } }`
 when no operator `retry` block exists) to compact conversation history earlier
 and reduce repeated input. This local setting does not reduce a provider's
