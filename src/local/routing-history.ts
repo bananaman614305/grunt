@@ -107,7 +107,21 @@ export function nextRoutingPerformance(
 // An adapter can reject an input before dispatch or report an empty truncation upstream.
 export function sizeRefusal(error: SourceError) {
   const reason = error.diagnostics?.failureReason;
-  return reason === 'request_size' || reason === 'length';
+  return reason === 'request_size' || reason === 'request_context' || reason === 'length';
+}
+// Only a provider's context-length error measures how many tokens fit. A body
+// byte cap, an HTTP 413 or an empty reply cut at the output limit does not.
+export function inputSizeRefusal(error: SourceError) {
+  return error.diagnostics?.failureReason === 'request_context';
+}
+// A rate limit with no provider retry time is usually a short per-minute limit.
+// Explicit exhaustion, a 402 or a provider reset time keeps the long hold.
+export const RATE_LIMIT_BASE_SECONDS = 60;
+export const QUOTA_BACKOFF_SECONDS = 3600;
+const INPUT_LIMIT_RESET = 'input_limit_reset_1';
+export function bareRateLimit(error: SourceError) {
+  return error.code === 'quota' && error.retryAfter === undefined && error.quotaExhausted !== true
+    && (error.rateLimited === true || error.diagnostics?.httpStatus === 429);
 }
 export function localRequestRefusal(error: SourceError) {
   return sizeRefusal(error) || sanitizeSafeDiagnosticMetadata(error.diagnostics).failureReason?.startsWith('request_') === true;
@@ -351,6 +365,17 @@ export class RoutingHistory {
           if (!(await tx.execute(columns)).rows.some(row => row.name === 'revision')) {
             await tx.execute("ALTER TABLE routing_input_limit ADD COLUMN revision TEXT NOT NULL DEFAULT ''");
           }
+        }));
+      }
+      await client.execute('CREATE TABLE IF NOT EXISTS routing_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+      if (!(await client.execute({ sql: 'SELECT 1 FROM routing_meta WHERE key=?', args: [INPUT_LIMIT_RESET] })).rows.length) {
+        await history.run(() => history.transaction(async tx => {
+          // Earlier versions also learned limits from replies cut at the output
+          // limit. Those rows cannot be told apart, so drop them all once; an
+          // explicit context error relearns a real limit on its next refusal.
+          if ((await tx.execute({ sql: 'SELECT 1 FROM routing_meta WHERE key=?', args: [INPUT_LIMIT_RESET] })).rows.length) return;
+          await tx.execute('DELETE FROM routing_input_limit');
+          await tx.execute({ sql: "INSERT INTO routing_meta(key,value) VALUES (?,'1')", args: [INPUT_LIMIT_RESET] });
         }));
       }
       return history;

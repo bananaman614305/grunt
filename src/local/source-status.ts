@@ -7,7 +7,7 @@ import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { inputRefusal, badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, sizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
+import { inputRefusal, badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
 import type { InputLimit, InputLimitChange, RoutingFailureKind, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './provider-error.js';
@@ -808,8 +808,8 @@ export class SourceStatus {
       return result;
     } catch (error) {
       const code = failureCode(error);
-      // A size refusal describes this input, so record it independently of health.
-      if (!signal.aborted && error instanceof SourceError && !(error instanceof CatalogSizeRefusal) && sizeRefusal(error)) {
+      // Only an explicit context or size refusal describes this input, so record it independently of health.
+      if (!signal.aborted && error instanceof SourceError && !(error instanceof CatalogSizeRefusal) && inputSizeRefusal(error)) {
         const tokens = estimatedInputTokens(request);
         try {
           await this.observeLimit(source.id, { refused: tokens }, async change => this.history?.updateInputLimit(source.id, change));

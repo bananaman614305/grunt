@@ -1,5 +1,6 @@
 import type { ModelRequest } from './source.js';
-import { endingOf, guardToolCalls } from './source.js';
+import { Sources, endingOf, guardToolCalls } from './source.js';
+import { createLocalApp } from './api.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -58,9 +59,27 @@ it('stops at the daily allowance without sending inference and reports midnight 
   await recordDataSharingConsent(directory, ['millionseek']); const fetcher = transport({ quota: 0 });
   await expect(source(fetcher).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 9 * 3600 }); expect(fetcher).toHaveBeenCalledTimes(2);
 });
-it.each([['daily_quota_exceeded', 9 * 3600], ['session_limit_reached', 2]])('keeps %s separate from other quota errors', async (code, retryAfter) => {
-  await recordDataSharingConsent(directory, ['millionseek']); const fetcher = transport({ response: () => Response.json({ error: { code } }, { status: 429, headers: { 'Retry-After': '2' } }) });
-  await expect(source(fetcher).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter });
+it.each([
+  ['daily_quota_exceeded', '2'],
+  ['daily_quota_exceeded', undefined],
+  ['session_limit_reached', '2']
+])('answers %s with Retry-After %s through the completion endpoint', async (code, hint) => {
+  await recordDataSharingConsent(directory, ['millionseek']);
+  const fetcher = transport({ response: () => Response.json({ error: { code } }, { status: 429, ...(hint ? { headers: { 'Retry-After': hint } } : {}) }) });
+  const sources = new Sources([source(fetcher)]);
+  try {
+    // A provider hint wins; a daily-quota error without one waits for the midnight reset.
+    const response = await createLocalApp(sources).request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'millionseek', messages: req().messages })
+    });
+    if (hint) {
+      expect(response.status).toBe(429);
+      expect(response.headers.get('retry-after')).toBe(hint);
+    } else {
+      expect(response.status).toBe(402);
+      expect((await response.json()).error.message).toContain('earliest reset in 9h');
+    }
+  } finally { await sources.close(); }
 });
 it.each([{ ...answer(), model: 'unverified' }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 129 } }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 2, cost: 1 } }])('rejects model, output-budget and charge attestation failures', async completion => {
   await recordDataSharingConsent(directory, ['millionseek']); await expect(source(transport({ completion })).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
