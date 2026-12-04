@@ -27,7 +27,7 @@ import { FREE_API_PROVIDERS } from './free-api.js';
 import { FreePi } from './freepi.js';
 import { GeminiApi } from './gemini.js';
 import { Ifm } from './ifm.js';
-import { Kilo } from './kilo.js';
+import { Kilo, KILO_ALLOWED_MODELS } from './kilo.js';
 import { LiveKit } from './livekit.js';
 import { MistralVibe } from './mistral-vibe.js';
 import { Nous } from './nous.js';
@@ -62,7 +62,7 @@ export function configure(
   const directory = configDir(env);
   const registered: Source[] = [
     new Codex(codexModel ? { model: codexModel } : {}),
-    new Kilo({ directory, anonymous: anonymousKilo }),
+    new Kilo({ directory, anonymous: anonymousKilo, models: () => registry().adapters.find(a => a.id === 'kilo')?.models ?? KILO_ALLOWED_MODELS }),
     new Nvidia({ directory }),
     new MistralVibe({ directory }),
     new LiveKit({ directory }),

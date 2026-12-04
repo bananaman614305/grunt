@@ -9,10 +9,9 @@ export function modelNotFound(error: unknown) {
     || error instanceof SourceError && error.replay !== 'unsafe' && error.diagnostics?.httpStatus === 404;
 }
 
-export function preferredLiveModel(source: string, preferred: readonly string[], live: readonly string[]) {
-  const match = preferred.find(model => live.includes(model));
-  if (match) return match;
-  const fallback = live[0];
-  if (fallback) console.error(`grunt source: ${source} selected live free model ${fallback} because its preferred models are unavailable`);
-  return fallback;
+export const DEFAULT_OPENCODE_MODELS = ['deepseek-v4.1-flash-free', 'big-pickle'] as const;
+export const KILO_PARTICLE = 'particle-ai/particle-1:free';
+
+export function preferredLiveModel(_source: string, preferred: readonly string[], live: readonly string[]) {
+  return preferred.find(model => live.includes(model));
 }

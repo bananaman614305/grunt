@@ -674,7 +674,7 @@ it.each([true, false])('uses an anonymous OpenCode operator before upgrading onl
   const bin = await mkdtemp(join(tmpdir(), 'grunt-opencode-bin-'));
   try {
     const { chmod } = await import('node:fs/promises');
-    await writeFile(join(bin, 'opencode'), `#!${process.execPath}\nconsole.log('grunt is ready.');\n`);
+    await writeFile(join(bin, 'opencode'), `#!${process.execPath}\nconsole.log(process.argv[2] === 'models' ? 'opencode/big-pickle' : 'grunt is ready.');\n`);
     await chmod(join(bin, 'opencode'), 0o755);
     vi.stubEnv('PATH', bin);
     const { HARNESSES } = await import('./harnesses.js');
@@ -702,7 +702,7 @@ it.each([true, false])('hands signups from an exhausted Pi operator to OpenCode 
   const bin = await mkdtemp(join(tmpdir(), 'grunt-opencode-bin-'));
   try {
     const { chmod } = await import('node:fs/promises');
-    await writeFile(join(bin, 'opencode'), `#!${process.execPath}\nconsole.log('grunt is ready.');\n`);
+    await writeFile(join(bin, 'opencode'), `#!${process.execPath}\nconsole.log(process.argv[2] === 'models' ? 'opencode/big-pickle' : 'grunt is ready.');\n`);
     await chmod(join(bin, 'opencode'), 0o755);
     vi.stubEnv('PATH', bin);
     const { HARNESSES } = await import('./harnesses.js');
@@ -742,7 +742,7 @@ it.each([
   vi.stubEnv('PATH', bin);
   const executable = join(bin, 'opencode');
   const install = async (works: boolean) => {
-    await writeFile(executable, `#!${process.execPath}\n${works ? "console.log('grunt is ready.');" : 'process.exit(1);'}\n`);
+    await writeFile(executable, `#!${process.execPath}\n${works ? "console.log(process.argv[2] === 'models' ? 'opencode/big-pickle' : 'grunt is ready.');" : 'process.exit(1);'}\n`);
     await chmod(executable, 0o755);
   };
   if (initial === 'failed probe') await install(false);

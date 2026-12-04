@@ -4,10 +4,10 @@ import { readDataSharingConsent } from './data-sharing.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
 import { abortable, createActivityTimeout } from './http-transport.js';
-import { modelNotFound, preferredLiveModel } from './model-catalog.js';
+import { KILO_PARTICLE, modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, needsFunctionTools, SourceError } from './source-contract.js';
+import { completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import { observeAvailabilityFailure } from './provider-error.js';
 import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
@@ -15,29 +15,13 @@ import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
 import type { DeclarativeAdapter } from '../registry.js';
 
-export const KILO_PARTICLE = 'particle-ai/particle-1:free';
+export { KILO_PARTICLE };
 export const KILO_BEAM = 'reflection/beam-free';
 export const KILO_CATALOG_CACHE_MS = 60000;
 export const KILO_TEXT_MAX_BYTES = 2 * 1024 * 1024;
 // Image-bearing payloads carry base64 screenshots/photos; keep them bounded without clipping realistic screenshots.
 export const KILO_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
-// Free models left out of the rotation for requests that carry function tools, for lack of credibility as a coding
-// agent. Each needs evidence, not a hunch; everything else stays. Checked against Kilo's public catalog and the
-// vendors' own cards on 2026-11-25, live multi-step coding reproductions on 2026-11-29, and production tool traces on 2026-12-02.
-// - liquid/lfm-3-1.7b: 1.73B parameters, 8192-token output cap in the catalog, and its model card says it is not
-//   recommended for agentic coding or complex multi-step reasoning due to its small size.
-// - reflection/beam-free: repeatedly looped read-only file inspection and broad filesystem searches without making
-//   edits on multi-step coding tasks, displacing stronger tool-calling models in Kilo's rotation.
-// - recursive/flint-v1.0:free, baidu/ernie-5.5-flash:free, baidu/ernie-5.5-flash-preview:free: weak fallback models
-//   quarantined from coding tool calls rather than degrading multi-step sessions.
-// Text-only requests still use the whole rotation; tool requests refuse cleanly when no credible model remains.
-export const KILO_NOT_FOR_TOOL_WORK: ReadonlySet<string> = new Set([
-  'liquid/lfm-3-1.7b:free',
-  KILO_BEAM,
-  'recursive/flint-v1.0:free',
-  'baidu/ernie-5.5-flash:free',
-  'baidu/ernie-5.5-flash-preview:free'
-]);
+export const KILO_ALLOWED_MODELS: readonly string[] = [KILO_PARTICLE];
 export const KILO_ORIGIN = 'https://ai-gateway.kilo.ai/api/v1';
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 function requestFailure(message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size') {
@@ -83,12 +67,10 @@ export interface KiloCatalog {
 /** Nonbillable public metadata only. No account, API key, or paid fallback is used.
  * Returns the verified free models this route may use, in try order, together with
  * the subset of verified `$0` `:free` models declaring `'image'` input modality.
- * Kilo rotates across verified exact `:free` models and Reflection Beam: Particle first,
- * then Reflection Beam, then the rest in catalog order.
  * Reflection Beam's own route keeps its single text-only model.
  * Router aliases such as kilo-auto/free are never used because their completions
  * cannot be verified as one exact model. */
-export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signal?: AbortSignal; pinned?: DeclarativeAdapter } = {}): Promise<KiloCatalog> {
+export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signal?: AbortSignal; models?: readonly string[]; pinned?: DeclarativeAdapter } = {}): Promise<KiloCatalog> {
   const pinned = options.pinned;
   const name = pinned?.id ?? 'kilo';
   const url = pinned ? `${pinned.declarative.baseUrl}${pinned.declarative.modelsEndpoint}` : `${KILO_ORIGIN}/models`;
@@ -109,13 +91,14 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
       const modalities = object(model.architecture).input_modalities;
       return Array.isArray(modalities) && modalities.includes('image');
     };
-    const eligible = (id: unknown): id is string => typeof id === 'string' && (pinned ? id === pinned.model : id === KILO_BEAM || id.endsWith(':free'));
+    const allowed = options.models ?? KILO_ALLOWED_MODELS;
+    const eligible = (id: unknown): id is string => typeof id === 'string' && (pinned ? id === pinned.model : allowed.includes(id) && id.endsWith(':free'));
     const ids = rows.map(row => row.id).filter(eligible), unique = ids.filter(id => ids.indexOf(id) === ids.lastIndexOf(id));
     const rowById = new Map(unique.map(id => [id, rows.find(row => row.id === id)!]));
     const models = unique.filter(id => verified(rowById.get(id)!));
-    const order = (id: string) => id === KILO_PARTICLE ? 0 : id === KILO_BEAM ? 1 : 2;
+    const order = (id: string) => allowed.indexOf(id);
     if (!models.length) throw new SourceError('refused', pinned ? `${pinned.model} is not currently a verified free model with at least 200K context`
-      : 'No Kilo :free model is currently verified free with at least 200K context');
+      : 'No allowlisted Kilo :free model is currently verified free with at least 200K context');
     models.sort((a, b) => order(a) - order(b));
     const imageModels = pinned && !pinned.modalities.includes('image') ? [] : models.filter(id => id.endsWith(':free') && supportsImage(rowById.get(id)!));
     const toolChoiceModels = models.filter(id => {
@@ -134,7 +117,7 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     throw new SourceError('upstream', 'Kilo free model metadata is unavailable');
   }
 }
-export async function verifyKiloAccess(options: { fetcher?: typeof fetch; signal?: AbortSignal; pinned?: DeclarativeAdapter; imageInput?: boolean } = {}): Promise<string[]> {
+export async function verifyKiloAccess(options: { fetcher?: typeof fetch; signal?: AbortSignal; models?: readonly string[]; pinned?: DeclarativeAdapter; imageInput?: boolean } = {}): Promise<string[]> {
   const catalog = await verifyKiloCatalog(options);
   if (options.imageInput) {
     if (!catalog.imageModels.length) {
@@ -199,20 +182,22 @@ export class Kilo implements Source {
   private preferred: string | undefined;
   // In-memory only: the saved token Kilo answered with HTTP 401, so it is not resent.
   private rejectedToken: string | undefined;
-  private cachedModels: { catalog: KiloCatalog; at: number } | undefined;
+  private cachedModels: { catalog: KiloCatalog; modelsKey: string; at: number } | undefined;
   private shutdown = new AbortController(); private pending = new Set<Promise<unknown>>();
-  constructor(private options: { directory?: string; fetcher?: typeof fetch; timeout?: number; anonymous?: () => boolean; pinned?: DeclarativeAdapter; now?: () => number } = {}) {
+  constructor(private options: { directory?: string; fetcher?: typeof fetch; timeout?: number; anonymous?: () => boolean; models?: readonly string[] | (() => readonly string[]); pinned?: DeclarativeAdapter; now?: () => number } = {}) {
     this.id = options.pinned?.id ?? 'kilo';
   }
   private get now() { return (this.options.now ?? Date.now)(); }
   private async verify(signal: AbortSignal): Promise<KiloCatalog> {
+    const models = typeof this.options.models === 'function' ? this.options.models() : this.options.models ?? KILO_ALLOWED_MODELS;
+    const modelsKey = JSON.stringify(models);
     const now = this.now;
-    if (this.cachedModels && now >= this.cachedModels.at && now - this.cachedModels.at < KILO_CATALOG_CACHE_MS) {
+    if (this.cachedModels?.modelsKey === modelsKey && now >= this.cachedModels.at && now - this.cachedModels.at < KILO_CATALOG_CACHE_MS) {
       return this.cachedModels.catalog;
     }
     this.cachedModels = undefined;
-    const catalog = await verifyKiloCatalog({ ...this.options, signal });
-    this.cachedModels = { catalog, at: this.now };
+    const catalog = await verifyKiloCatalog({ ...this.options, models, signal });
+    this.cachedModels = { catalog, modelsKey, at: this.now };
     return catalog;
   }
   private async approved() { return (await readDataSharingConsent(this.options.directory ?? providerGrantDirectory(), [this.id])).includes(this.id); }
@@ -290,16 +275,12 @@ export class Kilo implements Source {
       let endpoint = grant ? `${grant.base_url}/api/gateway/chat/completions` : anonymousEndpoint;
       const ordered = (current: KiloCatalog) => {
         const live = wantsImage ? current.imageModels : current.models;
-        const agentic = !pinned && needsFunctionTools(request) ? live.filter(id => !KILO_NOT_FOR_TOOL_WORK.has(id)) : live;
-        if (!pinned && needsFunctionTools(request) && !agentic.length) {
-          throw new SourceError('refused', 'No Kilo :free model currently qualifies for function-tool coding work');
-        }
         const candidates = !pinned && request.expectedFunctionCall
           ? (() => {
-            const constrained = agentic.filter(id => current.toolChoiceModels.includes(id));
-            return constrained.length ? [...constrained, ...agentic.filter(id => !constrained.includes(id))] : agentic;
+            const constrained = live.filter(id => current.toolChoiceModels.includes(id));
+            return constrained.length ? [...constrained, ...live.filter(id => !constrained.includes(id))] : live;
           })()
-          : agentic;
+          : live;
         const first = preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE], candidates);
         if (!pinned && request.expectedFunctionCall && first && !current.toolChoiceModels.includes(first)
           && candidates.some(id => current.toolChoiceModels.includes(id))) {

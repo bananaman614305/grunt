@@ -418,10 +418,10 @@ it('requires an image-capable route when requireImage is set and skips text-only
 });
 
 it('routes X-Grunt-Require-Image: 1 only to image-capable routes with normal failover and leaves session pinning on text-only primary untouched', async () => {
-  // zro is higher quality text-only; gemini and kilo are image-capable.
-  const { items, app } = pool({ ids: ['zro', 'gemini', 'kilo'], image: ['gemini', 'kilo'] });
+  // Only Kilo and Runcrate accept images in this pool.
+  const { items, app } = pool({ ids: ['zro', 'kilo', 'runcrate'], image: ['kilo', 'runcrate'], fit: 'possible' });
   const zro = items.find(item => item.id === 'zro')!;
-  const gemini = items.find(item => item.id === 'gemini')!;
+  const runcrate = items.find(item => item.id === 'runcrate')!;
   const kilo = items.find(item => item.id === 'kilo')!;
 
   // 1. Main coding session pins to zro with X-Grunt-Session-Id.
@@ -432,23 +432,23 @@ it('routes X-Grunt-Require-Image: 1 only to image-capable routes with normal fai
   expect(sessionTurn1.status).toBe(200);
   expect(sessionTurn1.headers.get('x-grunt-source')).toBe('zro');
 
-  // 2. First vision route (kilo) fails -> fails over to second image route (gemini), never touches text-only zro.
+  // 2. First vision route (kilo) fails -> fails over to second image route (runcrate), never touches text-only zro.
   vi.mocked(kilo.complete).mockRejectedValueOnce(new SourceError('quota', 'limit', 3600));
-  vi.mocked(gemini.complete).mockResolvedValueOnce({ text: 'Yes, three units are drawn on the road.' });
+  vi.mocked(runcrate.complete).mockResolvedValueOnce({ text: 'Yes, three units are drawn on the road.' });
   const lookResponse = await post(app, 'chat/completions', {
     model: 'grunt',
     stream: false,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'are the units drawn on the road?' }, chatImage] }]
   }, { 'X-Grunt-Require-Image': '1' });
   expect(lookResponse.status).toBe(200);
-  expect(lookResponse.headers.get('x-grunt-source')).toBe('gemini');
+  expect(lookResponse.headers.get('x-grunt-source')).toBe('runcrate');
   expect(await lookResponse.json()).toMatchObject({
     choices: [{ message: { content: 'Yes, three units are drawn on the road.' } }]
   });
   expect(seen(kilo)).toHaveLength(1);
-  expect(seen(gemini)).toHaveLength(1);
-  expect(seen(gemini)[0]).toMatchObject({ imageInput: true, requireImage: true });
-  expect(seen(gemini)[0]!.messages[0]).toEqual({
+  expect(seen(runcrate)).toHaveLength(1);
+  expect(seen(runcrate)[0]).toMatchObject({ imageInput: true, requireImage: true });
+  expect(seen(runcrate)[0]!.messages[0]).toEqual({
     role: 'user',
     content: [{ type: 'text', text: 'are the units drawn on the road?' }, chatImage]
   });

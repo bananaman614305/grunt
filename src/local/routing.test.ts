@@ -959,7 +959,7 @@ it('fails over when a tool-capable route emits a tool-forbidding refusal and rec
   }
 });
 
-it('forbids fit: poor and unqualified bridged routes on automatic tool calls while preserving explicit and text-only paths', async () => {
+it('forbids fit: poor and unqualified bridged routes on automatic tool calls while preserving explicit selection', async () => {
   const primary: Source = { ...source('zro'), supportsFunctionTools: true };
   const poorCapped: Source = { ...source('orcarouter'), supportsFunctionTools: true, maxInputTokens: 10 };
   const bridged: Source = { ...source('copilot'), supportsFunctionTools: true, jsonToolBridge: true };
@@ -986,12 +986,12 @@ it('forbids fit: poor and unqualified bridged routes on automatic tool calls whi
     expect(bridged.complete).not.toHaveBeenCalled();
     expect(unroutedBridged.complete).not.toHaveBeenCalled();
 
-    // Plain text request can still fall back to fit: poor / bridged routes when primary is cooling.
+    // Only the unlisted text fallback can answer while primary is cooling.
     const textReply = await sources.complete(
       { ...request, sessionId: 'text-then-tool', messages: [{ role: 'user', content: 'hello' }], tools: [] },
       AbortSignal.timeout(1000)
     );
-    expect(['orcarouter done', 'copilot done']).toContain(textReply.text);
+    expect(textReply.text).toBe('legacy-bridge done');
 
     // Explicit model selection still reaches fit: poor and bridged routes with tools.
     await expect(sources.complete(
@@ -1023,24 +1023,24 @@ it('forbids fit: poor and unqualified bridged routes on automatic tool calls whi
     now: () => clock
   });
   try {
-    // Turn 1 (text-only while primary unavailable) pins session to gemini (fit: poor).
+    // Turn 1 (text-only while primary unavailable) exhausts the available pool.
     await expect(switchSources.complete(
       { ...request, sessionId: 'upgrade-on-tools', messages: [{ role: 'user', content: 'hi' }], tools: [] },
       AbortSignal.timeout(1000)
-    )).resolves.toEqual({ text: 'gemini done' });
-    // Turn 2 attaches tools while primary is still unavailable -> must NOT reuse gemini pin; returns PoolExhaustedError.
+    )).rejects.toBeInstanceOf(PoolExhaustedError);
+    // Turn 2 attaches tools while primary is still unavailable -> returns PoolExhaustedError.
     await expect(switchSources.complete(
       { ...request, sessionId: 'upgrade-on-tools', messages: [{ role: 'user', content: 'edit file' }], tools: piTools },
       AbortSignal.timeout(1000)
     )).rejects.toBeInstanceOf(PoolExhaustedError);
-    expect(poorRoute.complete).toHaveBeenCalledOnce();
-    // Turn 3 after negative availability window expires -> primary answers cleanly with handoff.
+    expect(poorRoute.complete).not.toHaveBeenCalled();
+    // The primary can serve the same session after its availability check expires.
     clock += 31_000;
     await expect(switchSources.complete(
       { ...request, sessionId: 'upgrade-on-tools', messages: [{ role: 'user', content: 'edit file now' }], tools: piTools },
       AbortSignal.timeout(1000)
     )).resolves.toEqual({ text: 'zro done' });
-    expect(poorRoute.complete).toHaveBeenCalledOnce();
+    expect(poorRoute.complete).not.toHaveBeenCalled();
   } finally {
     await switchSources.close();
   }

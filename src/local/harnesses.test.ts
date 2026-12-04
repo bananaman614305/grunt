@@ -1118,36 +1118,36 @@ it('lists free models and excludes Google models from both harnesses, from priva
     if (binary === 'opencode') {
       expect(args).toEqual(['models', 'opencode']);
       expect(env).toMatchObject({ OPENCODE_CONFIG: undefined, XDG_CONFIG_HOME: expect.any(String) });
-      return 'opencode/glm-5.3-flash-free\nopencode/big-pickle\nopencode/gemini-free\nopencode/google/model-free\nopencode/gemma-free\nnot a model line';
+      return 'opencode/deepseek-v4.1-flash-free\nopencode/big-pickle\nopencode/flint-40b-free\nopencode/google/model-free\nopencode/gemma-free\nnot a model line';
     }
     const agent = env.PI_CODING_AGENT_DIR!;
     expect(agent).not.toBe(dir);
     copies.push({ models: JSON.parse(await readFile(join(agent, 'models.json'), 'utf8')), auth: JSON.parse(await readFile(join(agent, 'auth.json'), 'utf8')) });
     expect((await stat(join(agent, 'auth.json'))).mode & 0o777).toBe(0o600);
-    return ['provider    model                 context', 'grunt       grunt-free            65K', 'openrouter  vendor/model:free     128K',
+    return ['provider    model                 context', 'grunt       grunt-free            65K', 'openrouter  particle-ai/particle-1:free     128K',
       'openrouter  vendor/paid           128K', 'keyed       coder-free            32K',
       'openrouter  google/gemma-3-27b-it:free 128K', 'google  custom-free 128K',
       'google-vertex  custom-free 128K', 'keyed  gemini-2.5-flash-free 128K', 'keyed  gemma-3-free 128K'].join('\n');
   });
   expect(models).toEqual([
-    { harness: 'opencode', model: 'opencode/big-pickle' }, { harness: 'opencode', model: 'opencode/glm-5.3-flash-free' },
-    { harness: 'pi', model: 'openrouter/vendor/model:free' }, { harness: 'pi', model: 'keyed/coder-free' }
+    { harness: 'opencode', model: 'opencode/big-pickle' }, { harness: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' },
+    { harness: 'pi', model: 'openrouter/particle-ai/particle-1:free' }
   ]);
   // OAuth entries stay in the person's own file, where Pi may rotate them.
   expect(copies).toEqual([{ models: JSON.parse(await readFile(path, 'utf8')), auth: { keyed: { type: 'api_key', key: 'synthetic-keyed' } } }]);
-  // A CLI that cannot list its catalog still leaves OpenCode's anonymous model.
-  expect(await listFreeModels({ openCode: true, pi: false }, async () => { throw new Error('Could not run opencode'); })).toEqual([{ harness: 'opencode', model: 'opencode/big-pickle' }]);
+  // Discovery requires live evidence from the CLI.
+  expect(await listFreeModels({ openCode: true, pi: false }, async () => { throw new Error('Could not run opencode'); })).toEqual([]);
 });
 
 it('keeps inherited OpenCode credentials out of anonymous discovery, probes and signups', async () => {
   const { listFreeModels, probeFreeModel, signupHarness } = await import('./harnesses.js');
   dir = await mkdtemp(join(tmpdir(), 'grunt-anonymous-key-'));
   const binary = join(dir, 'opencode');
-  await writeFile(binary, `#!${process.execPath}\nif (process.env.OPENCODE_API_KEY !== undefined) { console.error('credential inherited'); process.exit(1); }\nconsole.log(process.argv[2] === 'models' ? 'opencode/anonymous-free' : 'anonymous ready');\n`, { mode: 0o755 });
+  await writeFile(binary, `#!${process.execPath}\nif (process.env.OPENCODE_API_KEY !== undefined) { console.error('credential inherited'); process.exit(1); }\nconsole.log(process.argv[2] === 'models' ? 'opencode/big-pickle' : 'anonymous ready');\n`, { mode: 0o755 });
   vi.stubEnv('OPENCODE_API_KEY', 'synthetic-paid-key');
   const run: typeof runHarness = (_binary, args, env, timeout, options) => runHarness(binary, args, env, timeout, options);
   expect(await listFreeModels({ openCode: true, pi: false }, run)).toEqual([
-    { harness: 'opencode', model: 'opencode/big-pickle' }, { harness: 'opencode', model: 'opencode/anonymous-free' }
+    { harness: 'opencode', model: 'opencode/big-pickle' }
   ]);
   const model = { harness: 'opencode' as const, model: 'opencode/big-pickle' };
   await expect(probeFreeModel(model, undefined, run)).resolves.toBe('anonymous ready');

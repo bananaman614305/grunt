@@ -1,3 +1,4 @@
+import { preferredLiveModel } from './model-catalog.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { OpenCode, DEFAULT_OPENCODE_MODELS } from './opencode.js';
 import type { ModelRequest } from './source.js';
@@ -146,18 +147,17 @@ it('recovers when a rejected model disappears and is later listed again', async 
   } finally { await driver.close(); }
 });
 
-it('logs and picks the first live free model when configured preferences are all absent', async () => {
+it('refuses when only unvetted free models are live', async () => {
   const fake = backend();
-  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-  const catalogFetcher = async () => Response.json({ opencode: { models: {
-    'paid-model': { id: 'paid-model', cost: { input: 1, output: 1 } },
-    'catalog-first': { id: 'catalog-first', cost: { input: 0, output: 0 } },
-    'catalog-second': { id: 'catalog-second', cost: { input: 0, output: 0 } }
-  } } });
-  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher, model: 'missing' });
+  const catalogFetcher = async () => opencodeCatalog(['seaglass-alpha-free', 'flint-40b-free']);
+  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher });
   try {
-    await expect(driver.complete(request('hello'), signal())).resolves.toMatchObject({ text: 'catalog-first' });
-    expect(fake.calls.map(call => call.model)).toEqual(['catalog-first']);
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('selected live free model catalog-first'));
+    expect(await driver.available()).toBe(false);
+    await expect(driver.complete(request('hello'), signal())).rejects.toMatchObject({ code: 'refused' });
+    expect(fake.calls).toEqual([]);
   } finally { await driver.close(); }
+});
+
+it('leaves model selection empty when every live ID is outside the preference list', () => {
+  expect(preferredLiveModel('opencode', DEFAULT_OPENCODE_MODELS, ['flint-40b-free'])).toBeUndefined();
 });

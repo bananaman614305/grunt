@@ -552,6 +552,7 @@ export class StickyRouter {
       const { id } = source;
       const adapter = this.adapter(id);
       if (!adapter || !this.registered(id)) return 'not_listed';
+      if (!explicit && adapter.fit === 'poor') return 'quality_tier_preferred';
       if (!adapter.modalities.includes('text') || imageRequired && !adapter.modalities.includes('image')) return 'input_unsupported';
       const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, adapter) : undefined;
       if (toolBlock) return toolBlock;
@@ -595,6 +596,7 @@ export class StickyRouter {
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
             continue;
           }
+          if (!explicit && adapter.fit === 'poor') { skip(source.id, 'quality_tier_preferred'); continue; }
           const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, adapter) : undefined;
           if (toolBlock) { skip(source.id, toolBlock); continue; }
           if (source.acceptsRequest && !source.acceptsRequest(requestFor(source.id))) {
@@ -685,7 +687,7 @@ export class StickyRouter {
         unknownCandidates.sort(compareRouteQuality);
         const unknown = unknownCandidates.map(candidate => candidate.source);
         // At most four read-only admission checks run together. Start probes in strict
-        // quality-tier order (great, possible, then last-resort poor) so weak routes
+        // quality-tier order so lower-ranked routes
         // never starve primary routes out of foreground probe slots.
         // Checks never replace the selected adapter's fresh dispatch guards.
         if (stopObserving) {
@@ -725,7 +727,7 @@ export class StickyRouter {
           const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model)
             && !this.options.unrouted?.has(source.id)
             && (!toolsRequired || !toolRouteBlockReason(source, this.adapter(source.id)))
-            && this.imageListed(source.id));
+            && (explicit || this.adapter(source.id)?.fit !== 'poor') && this.imageListed(source.id));
           const toolRefusedCount = [...refused].filter(id => !sizeRefused.has(id)).length;
           const requestRefusedRoutes = [...new Set([...refused, ...sizeRefused])];
           const failure = imageRefused ? new RequestError('This request needs an image, but no source on this route accepts image input; remove the image or continue in text')
@@ -743,8 +745,8 @@ export class StickyRouter {
         }
         const boundCandidate = eligible.find(candidate => candidate.source.id === task.source);
         // Quality tier is strictly enforced on fresh draws, failovers, and last-resort pins:
-        // healthy great (0) > healthy possible (1) > degraded primary (1.5) > poor (2).
-        // A healthy primary pin stays bound, whereas a degraded or last-resort (fit: "poor")
+        // healthy great (0) > healthy possible (1) > degraded primary (1.5).
+        // A healthy primary pin stays bound, whereas a degraded
         // pin yields as soon as any higher-ranked healthy route is eligible or probing within
         // the cold settle window. Pure latency on a healthy route never changes its tier.
         const bestFit = eligible.reduce((best, candidate) => Math.min(best, candidate.effectiveFitRank), Infinity);
