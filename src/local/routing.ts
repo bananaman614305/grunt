@@ -668,7 +668,7 @@ export class StickyRouter {
         signal.throwIfAborted();
         const registered = this.options.registry().adapters.filter(a => this.registered(a.id));
         const adapters = registered.filter(a => a.modalities.includes('text') && (!imageRequired || a.modalities.includes('image')));
-        let eligible: Candidate[] = [];
+        const eligible: Candidate[] = [];
         const unknownCandidates: Candidate[] = [];
         const retryTimes: number[] = [];
         let transient = false;
