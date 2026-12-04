@@ -1,9 +1,17 @@
+import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { vi } from 'vitest';
 import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, isDeclarativeAdapter, resolveRegistryMigrations } from '../../registry.js';
-import type { DeclarativeAdapter, Registry } from '../../registry.js';
+import type { Adapter, DeclarativeAdapter, Registry } from '../../registry.js';
 import { declarativeTransport } from '../declarative-api.js';
+
+export const retiredAdapters: Adapter[] = JSON.parse(readFileSync(new URL('./retired-adapters.json', import.meta.url), 'utf8'));
+export function historicalAdapter(id: string) {
+  const adapter = retiredAdapters.find(entry => entry.id === id);
+  if (!adapter) throw new Error(`Missing historical adapter ${id}`);
+  return adapter;
+}
 
 // Keep exercising the old transport and consent checks with a pre-retirement route.
 const legacyGoedel: DeclarativeAdapter = {
@@ -19,6 +27,11 @@ export const legacyGoedelRegistry: Registry = {
 
 export function migratedAdapter(id: string) {
   if (id === legacyGoedel.id) return legacyGoedel;
+  const original = retiredAdapters.find(entry => entry.id === id);
+  if (original) {
+    const declarative = bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id];
+    if (declarative && original.model) return { ...original, install: DECLARATIVE_OPENAI_INSTALL, declarative } as DeclarativeAdapter;
+  }
   const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
   if (!isDeclarativeAdapter(adapter)) throw new Error(`Missing declarative adapter ${id}`);
   return adapter;

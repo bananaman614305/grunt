@@ -1,3 +1,4 @@
+import { admittedModels, type Registry } from '../registry.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { readDataSharingConsent } from './data-sharing.js';
@@ -21,7 +22,7 @@ export const KILO_CATALOG_CACHE_MS = 60000;
 export const KILO_TEXT_MAX_BYTES = 2 * 1024 * 1024;
 // Image-bearing payloads carry base64 screenshots/photos; keep them bounded without clipping realistic screenshots.
 export const KILO_IMAGE_MAX_BYTES = 16 * 1024 * 1024;
-export const KILO_ALLOWED_MODELS: readonly string[] = [KILO_PARTICLE];
+
 export const KILO_ORIGIN = 'https://ai-gateway.kilo.ai/api/v1';
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 function requestFailure(message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size') {
@@ -70,7 +71,7 @@ export interface KiloCatalog {
  * Reflection Beam's own route keeps its single text-only model.
  * Router aliases such as kilo-auto/free are never used because their completions
  * cannot be verified as one exact model. */
-export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signal?: AbortSignal; models?: readonly string[]; pinned?: DeclarativeAdapter } = {}): Promise<KiloCatalog> {
+export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signal?: AbortSignal; models?: readonly string[]; registry?: () => Registry; pinned?: DeclarativeAdapter } = {}): Promise<KiloCatalog> {
   const pinned = options.pinned;
   const name = pinned?.id ?? 'kilo';
   const url = pinned ? `${pinned.declarative.baseUrl}${pinned.declarative.modelsEndpoint}` : `${KILO_ORIGIN}/models`;
@@ -91,8 +92,9 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
       const modalities = object(model.architecture).input_modalities;
       return Array.isArray(modalities) && modalities.includes('image');
     };
-    const allowed = options.models ?? KILO_ALLOWED_MODELS;
-    const eligible = (id: unknown): id is string => typeof id === 'string' && (pinned ? id === pinned.model : allowed.includes(id) && id.endsWith(':free'));
+    const pool = admittedModels(name, options.registry?.());
+    const allowed = pool.filter(id => !options.models || options.models.includes(id));
+    const eligible = (id: unknown): id is string => typeof id === 'string' && (allowed.includes(id) && (pinned ? id === pinned.model : id.endsWith(':free')));
     const ids = rows.map(row => row.id).filter(eligible), unique = ids.filter(id => ids.indexOf(id) === ids.lastIndexOf(id));
     const rowById = new Map(unique.map(id => [id, rows.find(row => row.id === id)!]));
     const models = unique.filter(id => verified(rowById.get(id)!));
@@ -117,7 +119,7 @@ export async function verifyKiloCatalog(options: { fetcher?: typeof fetch; signa
     throw new SourceError('upstream', 'Kilo free model metadata is unavailable');
   }
 }
-export async function verifyKiloAccess(options: { fetcher?: typeof fetch; signal?: AbortSignal; models?: readonly string[]; pinned?: DeclarativeAdapter; imageInput?: boolean } = {}): Promise<string[]> {
+export async function verifyKiloAccess(options: { fetcher?: typeof fetch; signal?: AbortSignal; models?: readonly string[]; registry?: () => Registry; pinned?: DeclarativeAdapter; imageInput?: boolean } = {}): Promise<string[]> {
   const catalog = await verifyKiloCatalog(options);
   if (options.imageInput) {
     if (!catalog.imageModels.length) {
@@ -184,13 +186,13 @@ export class Kilo implements Source {
   private rejectedToken: string | undefined;
   private cachedModels: { catalog: KiloCatalog; modelsKey: string; at: number } | undefined;
   private shutdown = new AbortController(); private pending = new Set<Promise<unknown>>();
-  constructor(private options: { directory?: string; fetcher?: typeof fetch; timeout?: number; anonymous?: () => boolean; models?: readonly string[] | (() => readonly string[]); pinned?: DeclarativeAdapter; now?: () => number } = {}) {
+  constructor(private options: { directory?: string; fetcher?: typeof fetch; timeout?: number; anonymous?: () => boolean; models?: readonly string[] | (() => readonly string[]); registry?: () => Registry; pinned?: DeclarativeAdapter; now?: () => number } = {}) {
     this.id = options.pinned?.id ?? 'kilo';
   }
   private get now() { return (this.options.now ?? Date.now)(); }
   private async verify(signal: AbortSignal): Promise<KiloCatalog> {
-    const models = typeof this.options.models === 'function' ? this.options.models() : this.options.models ?? KILO_ALLOWED_MODELS;
-    const modelsKey = JSON.stringify(models);
+    const models = typeof this.options.models === 'function' ? this.options.models() : this.options.models ?? admittedModels(this.id, this.options.registry?.());
+    const modelsKey = JSON.stringify([models, admittedModels(this.id, this.options.registry?.())]);
     const now = this.now;
     if (this.cachedModels?.modelsKey === modelsKey && now >= this.cachedModels.at && now - this.cachedModels.at < KILO_CATALOG_CACHE_MS) {
       return this.cachedModels.catalog;
@@ -281,7 +283,7 @@ export class Kilo implements Source {
             return constrained.length ? [...constrained, ...live.filter(id => !constrained.includes(id))] : live;
           })()
           : live;
-        const first = preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE], candidates);
+        const first = preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE], candidates, this.options.registry?.());
         if (!pinned && request.expectedFunctionCall && first && !current.toolChoiceModels.includes(first)
           && candidates.some(id => current.toolChoiceModels.includes(id))) {
           return candidates;

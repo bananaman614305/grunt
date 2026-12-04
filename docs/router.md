@@ -1,10 +1,9 @@
 # Router
 
-The registry lists free routes Grunt knows and accepts ratings from the daily scout.
-The daemon opens routes greedily from that list, best-rated first, until it has
-a warm reserve of `RESERVE_GREAT_ROUTES` (`MAX_OPEN_ROUTES`, default N = 4;
-overridable via `GRUNT_MAX_OPEN_ROUTES`) healthy, unexhausted `fit: "great"`
-coding routes open. The signup driver selection and handoff rules
+The registry admits routes with a completed signup, a qualified installed adapter
+and a live model alias from the human-maintained list in `registry/models.json`.
+The daemon opens admitted routes in weight order until its warm reserve is full
+(default four routes, configurable with `GRUNT_MAX_OPEN_ROUTES`). The signup driver selection and handoff rules
 are described below. Every request records success, failure and latency
 per route. The router turns that record into a score and a back-off, and
 retires a route that keeps failing. Every six hours the daemon re-reads the
@@ -22,18 +21,15 @@ enables acquisition.
 ## 1. Greedy first pass, driver, cap
 
 - **Order.** Each pass takes the registry's adapters that Grunt ships, sorted
-  by `fit` (`great`, then `possible`), then by `weight`. It skips adapters
-  that are disabled, retired, already open, or rated `poor`.
+  by `weight`. It skips disabled, retired and already open adapters.
 - **Consent.** Before acquiring providers, the daemon applies the default
   approval and opt-out rules in the [setup reference](reference.md#free-api-and-account-setup).
   The registry is the vetted list.
-- **Cap.** A route counts toward the warm reserve when it is a `fit: "great"`
-  tool-capable ordinary coding route (`possible` and `poor` routes do not satisfy
-  the reserve), reports `available()`, is permitted by the router (registry, setup
+- **Cap.** A route counts toward the warm reserve when it is a tool-capable ordinary coding route, reports `available()`, is permitted by the router (registry, setup
   and cooldown checks), and is not exhausted or near-depleted (`quotaObserved`
   below 20% remaining when `limit > 0`, or zero remaining when no limit is
   reported). Normal reserve passes run signups one at a time and stop as soon as
-  N healthy `great` routes are open (default N = 4, or `GRUNT_MAX_OPEN_ROUTES`)
+  N healthy coding routes are open (default N = 4, or `GRUNT_MAX_OPEN_ROUTES`)
   or N signup attempts have been made; they do not close routes already opened
   by setup or earlier use. Untried candidates come first; failed candidates
   rotate to the end after each attempt, so repeated failures can't starve the rest.
@@ -107,24 +103,10 @@ enables acquisition.
 
 Grunt uses one simple, failure-only switching model for automatic (`model: "grunt"`) routing:
 
-1. **Quality tier first (`fit: "great" > "possible" > "poor"`), with a hard coding floor on tool calls.**
-   Capability tier is declared on each adapter in `registry/adapters.json` via
-   `fit` (missing `fit` defaults to `possible`). On every fresh draw or
-   failover, the router restricts the draw strictly to the highest eligible
-   quality tier. Weak/tiny and unmeasured non-DeepSeek routes classified
-   `fit: "poor"` (such as `reflection-beam`, `gemini-3.5-flash-lite`,
-   `cloudflare` `gemma-4-26b`, `kenari` and `aperture-ai` `ernie-5.5-flash`,
-   `anyapi` `nemotron-3.5-lightning`, and unmeasured non-DeepSeek routes like
-   `exaone`, `inferall`, `orcarouter`, `omi`, and `copilot`) are forbidden on
-   automatic function-tool coding draws. When every eligible `great` or
-   `possible` tool route is cooling, quota-limited, or unavailable, automatic
-   tool requests fail cleanly with `PoolExhaustedError`. On plain text-only requests
-   (`!needsFunctionTools`), `fit: "poor"` remains a strict last-resort tier:
-   they never enter the draw while any primary-quality route is eligible or
-   probing within `COLD_PROBE_SETTLE_MS` (350 ms), and they only answer when
-   all primary routes are down, quota-exhausted or unavailable. Observed
-   latency and speed metrics only weight routes **within the same quality
-   tier** and can never promote a lower tier over a higher tier.
+1. **Check admission and runtime health.** Each live catalog selection must belong
+   to the adapter's tested models and the registry's global allowlist. An empty
+   intersection refuses the request before inference. The router prefers healthy
+   routes and allows a degraded route its bounded recovery trial.
 2. **Pin each session to one provider.**
    Conversations across all three local API surfaces (`/v1/chat/completions`,
    `/v1/messages`, `/v1/responses`) are keyed by an explicit session ID when
@@ -152,35 +134,31 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
      is derived from the session ID (or preserved across Responses
      `previous_response_id` chains) so follow-ups keep both their scratch path
      and provider pin.
-3. **Switch only on failure, primary recovery from last-resort, expiry, or a new session.**
+3. **Switch only on failure, recovery from degradation, expiry, or a new session.**
    Once a session is pinned to a healthy primary provider, it stays pinned
    across turns without mid-session speed-chasing or performance switches. It
    switches providers **only** when:
    - the pinned provider fails, hits quota, becomes unavailable/retired, or
      cannot satisfy the turn's required capability (function tools or image
      input) before stream commit;
-   - the session was temporarily served by a last-resort (`fit: "poor"`) route
-     during an outage and a primary-quality route becomes eligible (or probes
-     ready within `COLD_PROBE_SETTLE_MS`);
+   - the bound route is degraded and a healthy route becomes eligible;
    - the session sits idle past `SESSION_IDLE_TTL_MS` (30 minutes), expiring
      the stale binding so the next request draws fresh; or
    - a new session ID starts.
 4. **Fail over cleanly within tier order.**
    When a pinned provider fails before stream commit (replay-safe error), Grunt
    benches that provider according to its cooldown rules and draws the next
-   eligible idle route in strict quality-tier order (`great`, then `possible`,
-   then `poor` last-resort; native function-tool routes before JSON-bridged
-   routes within the tier), carrying a working-tree/output handoff when needed.
+   eligible idle route in health order (native function-tool routes before JSON-bridged peers), carrying a working-tree/output handoff when needed.
 
 ### Details
 
 - **Score.** Each success or failure updates the route's reliability, latency
   and failure cost in `SourceStatus`, and this persists in routing history.
-  Within the winning quality tier, the draw combines the catalog weight,
+  Within the winning health rank, the draw combines the catalog weight,
   fresh fleet health and workload-specific local reliability and latency.
   The distribution and fleet fallback are described in §4.
 - **Idle first.** A first draw and a fallback (the bound source failed or is
-  benched) prefer routes with no active request within the winning quality tier
+  benched) prefer routes with no active request within the winning health rank
   and use a busy route only when no idle route in that tier is eligible. Both
   wait for pending admission checks of sources that would join the draw (each
   check bounded at five seconds) before sharing a busy route; a first draw
@@ -188,8 +166,7 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   of a lower-tier or bridged source does not hold a higher-tier or native-tools
   request. A healthy bound session keeps its route even when it is busy and
   never waits. Admission checks are cached for 30 s and start only while a
-  request is routed, at most four at a time, ordered by quality tier first
-  (`great`, `possible`, then `poor`) and most promising first within each tier
+  request is routed, at most four at a time, ordered by runtime health first and most promising first within each tier
   (answered positively most recently, then never checked, then last denied),
   so parallel subagents that start on a cold or half-expired cache still spread.
   A draw claims its route in the same tick, before any await (the fallback
@@ -205,12 +182,12 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   Grunt cancels the other attempt without counting a failure. Named sources,
   already-pinned continuations, and agents that may perform local work keep a
   single attempt.
-- **Coding tool eligibility.** `toolRoutable` reflects function-tool support, coding fit and live availability. A `great` or `possible` route with native tool support may qualify by default. A JSON bridge earns `toolQualified: true` by passing the coding probe.
+- **Coding tool eligibility.** `toolRoutable` reflects function-tool support, qualification and live availability. An admitted route with native tool support may qualify by default. A JSON bridge earns `toolQualified: true` by passing the coding probe.
 - **Supported adapters.** APIs and qualifying `declarative:app` CLIs are supported under this policy. It applies to `oneshot-exec`, `acp`, `local-http` and `pty-tui` when their transports are implemented.
 - **Scope.** Browser-web-chat and desktop-IDE scraping are outside the adapter policy.
 
   On fresh automatic tool draws, fixed-chain selection, failover and hedges,
-  Grunt prefers healthy native tools within the same fit tier. A qualified CLI
+  Grunt prefers healthy native tools within the same health rank. A qualified CLI
   can carry a healthy pinned session or serve when no healthy native peer is open. Live tool faults
   quarantine either kind of route on tool turns. A session pinned on an
   ineligible route during a text turn switches with a handoff when tools are
@@ -293,11 +270,11 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   acquisition is triggered dynamically by usage need:
   - **Reserve dip on route drop:** whenever a route leaves the open set (an
     observed availability loss, bench, quota hold, retirement or bar) and fewer
-    than N healthy `great` routes (default 4) remain open.
+    than N healthy coding routes (default 4) remain open.
   - **Concurrency saturation:** when a request is dispatched and active
-    concurrent requests are at least the count of ready, unexhausted `great`
+    concurrent requests are at least the count of ready, unexhausted
     coding routes while the reserve is below N.
-  - **Pre-exhaustion quota warning:** when a `great` coding route observes
+  - **Pre-exhaustion quota warning:** when an admitted coding route observes
     fewer than 20% remaining in `quotaObserved` (`limit > 0`), proactively
     triggering signup before it hits HTTP 429.
   - **Confirmed pool exhaustion:** when an automatic request fails with
@@ -321,7 +298,6 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 
 | Scout column | Registry field | Effect in the daemon |
 |---|---|---|
-| Fit Great / Possible / Poor | `fit: "great" \| "possible" \| "poor"` | Great and Possible are opened, in that order, and form the primary routing tiers (`great` strictly ahead of `possible`). Poor routes are never opened and stay quarantined as a strict last-resort routing tier, used only when no primary route is eligible. A missing `fit` counts as Possible. |
 | Status Active / Expiring soon / Inactive | `status: "active" \| "expiring" \| "inactive"` | Expiring and Inactive retire the route and are never opened. A missing `status` counts as Active. |
 | Expiry date | `expires: "YYYY-MM-DD"` | After that UTC day, the route counts as Inactive. |
 
@@ -452,7 +428,7 @@ Two consecutive malformed or empty tool replies, or repeated zero-tool anomalies
 quarantine a route for automatic tool turns. A synthetic maintenance request must
 return the expected function call before the route reopens.
 
-Eligible routes compete within the existing fit, idle and session rules. Discounted
+Eligible routes compete within the existing health, idle and session rules. Discounted
 Thompson sampling estimates each route's chance of winning on reliability, time
 to first output and generation throughput for the current workload. Local evidence
 halves every (25) minutes. Catalog weights and tool-tier shares supply the initial

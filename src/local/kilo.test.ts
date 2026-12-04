@@ -30,7 +30,14 @@ function fixture(options: { models?: string[]; catalog?: unknown; catalogRows?: 
     if (String(url) === `${KILO_ORIGIN}/chat/completions`) return options.infer?.(init) ?? Response.json(result());
     throw new Error('Unexpected endpoint');
   });
-  const source = new Kilo({ directory, fetcher, ...(options.models ? { models: options.models } : {}), ...(options.reflectionBeam ? { pinned: migratedAdapter('reflection-beam') } : {}), ...(options.timeout ? { timeout: options.timeout } : {}), ...(options.anonymous ? { anonymous: options.anonymous } : {}) }); sources.push(source);
+  const pinned = options.reflectionBeam ? migratedAdapter('reflection-beam') : undefined;
+  const pool = options.models ?? (pinned ? [pinned.model] : [KILO_PARTICLE]);
+  const id = pinned?.id ?? 'kilo';
+  const registry = () => ({
+    ...bundledRegistry, modelFamilies: [{ family: 'Fixture', aliases: pool }],
+    adapters: [{ ...(pinned ?? bundledRegistry.adapters.find(entry => entry.id === id)!), models: pool }]
+  });
+  const source = new Kilo({ directory, fetcher, registry, ...(pinned ? { pinned } : {}), ...(options.timeout ? { timeout: options.timeout } : {}), ...(options.anonymous ? { anonymous: options.anonymous } : {}) }); sources.push(source);
   return { source, fetcher, posts: () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST') };
 }
 it.each([true, false])('scores only choices conveyed in the Kilo POST (model supports tool choice: %s)', async supported => {
@@ -399,10 +406,10 @@ it('recovers when the retry after a tool-call ending without a call returns the 
 });
 const rotation = () => [model('kilo-auto/free'), model('nvidia/nemotron-3.5-lightning:free'), { ...model('vendor/paid:free'), isFree: false }, model(KILO_BEAM), model('fixture/second:free'), model(), model('openrouter/free')];
 const sentModel = (init?: RequestInit) => JSON.parse(String(init?.body)).model as string;
-it('admits only Particle by default and preserves the explicit Beam route', async () => {
+it('admits only Particle by default and refuses a retired pinned route', async () => {
   const fetcher = async () => Response.json({ data: rotation() });
   expect(await verifyKiloAccess({ fetcher })).toEqual([KILO_PARTICLE]);
-  expect(await verifyKiloAccess({ fetcher, pinned: migratedAdapter('reflection-beam') })).toEqual([KILO_BEAM]);
+  await expect(verifyKiloAccess({ fetcher, pinned: migratedAdapter('reflection-beam') })).rejects.toMatchObject({ code: 'refused' });
 });
 it.each([true, false])('refuses an unvetted catalog before inference (tools %s)', async withTools => {
   const f = fixture({ catalogRows: [model('recursive/flint-v1.1:free'), model('nvidia/nemotron-3.5-lightning:free')] });

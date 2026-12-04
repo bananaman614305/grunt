@@ -1,3 +1,4 @@
+import { migratedAdapter } from './declarative-transport.js';
 import { bundledDeclarativeEntry, setupAccountPath } from '../declarative-api.js';
 import type { FreeApiGrant } from '../free-api.js';
 import { checkGrantProof, newGrantProof, verifyBillingGrant } from '../grant-verification.js';
@@ -6,7 +7,7 @@ import { providerDirectOrigins, providerVerificationOrigins } from '../vault.js'
 
 const zro = bundledDeclarativeEntry('zro')!;
 const runcrate = bundledDeclarativeEntry('runcrate')!;
-const cloudflare = bundledDeclarativeEntry('cloudflare')!;
+const cloudflare = migratedAdapter('cloudflare');
 const zroReceipt = zro.declarative.compatibleApi!.receipt!;
 const runcrateReceipt = runcrate.declarative.compatibleApi!.receipt!;
 

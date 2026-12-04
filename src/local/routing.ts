@@ -29,11 +29,10 @@ const MAX_UPSTREAM_RETRY_SECONDS = 24 * 60 * 60;
 // of the last, retires a route (docs/router.md). Quota is availability, not failure.
 export { RETIRE_AFTER_FAILURES } from './routing-history.js';
 export { scoutRetired } from '../registry.js';
-// Routes worth opening, best first: great before possible, then by weight.
+// Recommend active routes by registry weight.
 export function recommendedAdapters(registry: Registry, now = Date.now()) {
-  const rank = (adapter: Adapter) => adapter.fit === 'great' ? 0 : 1;
-  return registry.adapters.filter(adapter => adapter.fit !== 'poor' && !scoutRetired(adapter, now))
-    .sort((a, b) => rank(a) - rank(b) || b.weight - a.weight);
+  return registry.adapters.filter(adapter => !scoutRetired(adapter, now))
+    .sort((a, b) => b.weight - a.weight);
 }
 
 // A first draw whose ready sources are all busy waits at most this long for the admission checks of sources that
@@ -48,10 +47,9 @@ export const COLD_PROBE_SETTLE_MS = 350;
 export const HEDGE_AFTER_MS = 10000;
 export const MAX_FAILED_ATTEMPT_BUDGET_MS = 45000;
 export const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
-export const fitRank = (fit: Adapter['fit']) => fit === 'great' ? 0 : fit === 'poor' ? 2 : 1;
-const DEGRADED_FIT_RANK = 1.5;
+const DEGRADED_HEALTH_RANK = 1.5;
 const compareRouteQuality = (a: Candidate, b: Candidate) =>
-  a.effectiveFitRank - b.effectiveFitRank || fitRank(a.adapter.fit) - fitRank(b.adapter.fit) || b.weight - a.weight;
+  a.healthRank - b.healthRank || b.weight - a.weight;
 const backupUnavailable = Symbol('backup eligibility changed');
 const recoveryBudgetFailures = new WeakSet<SourceError>();
 
@@ -60,7 +58,7 @@ interface Task {
   source?: string; original: string; output: string; checkpoint?: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
 }
-interface Candidate { source: Source; adapter: Adapter; weight: number; effectiveFitRank: number }
+interface Candidate { source: Source; adapter: Adapter; weight: number; healthRank: number }
 export class StickyRouter {
   private tasks = new Map<string, Task>();
   private barFailures = new Map<string, ErrorCode>();
@@ -78,13 +76,11 @@ export class StickyRouter {
   private trials = new Set<string>();
   // Degraded routes currently running their single bounded half-open recovery trial.
   private degradedTrials = new Set<string>();
-  private effectiveFitRank(id: string, fit: Adapter['fit'], workload: RoutingWorkload): number {
-    const base = fitRank(fit);
-    if (base >= 2) return base;
+  private healthRank(id: string, workload: RoutingWorkload): number {
     const health = this.observation.routeHealth(id, workload);
-    if (health.state !== 'degraded') return base;
-    if (health.trialDue && !this.degradedTrials.has(id) && !this.observation.isBusy(id)) return base;
-    return DEGRADED_FIT_RANK;
+    if (health.state !== 'degraded') return 0;
+    if (health.trialDue && !this.degradedTrials.has(id) && !this.observation.isBusy(id)) return 0;
+    return DEGRADED_HEALTH_RANK;
   }
   private claimDegradedTrial(id: string, workload: RoutingWorkload): () => void {
     const health = this.observation.routeHealth(id, workload);
@@ -554,7 +550,6 @@ export class StickyRouter {
       const { id } = source;
       const adapter = this.adapter(id);
       if (!adapter || !this.registered(id)) return 'not_listed';
-      if (!explicit && adapter.fit === 'poor') return 'quality_tier_preferred';
       if (!adapter.modalities.includes('text') || imageRequired && !adapter.modalities.includes('image')) return 'input_unsupported';
       const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, adapter) : undefined;
       if (toolBlock) return toolBlock;
@@ -598,7 +593,6 @@ export class StickyRouter {
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
             continue;
           }
-          if (!explicit && adapter.fit === 'poor') { skip(source.id, 'quality_tier_preferred'); continue; }
           const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, adapter) : undefined;
           if (toolBlock) { skip(source.id, toolBlock); continue; }
           if (source.acceptsRequest && !source.acceptsRequest(requestFor(source.id))) {
@@ -655,7 +649,7 @@ export class StickyRouter {
             source,
             adapter,
             weight: adapter.weight * (this.options.fleetWeight?.(source.id, toolsRequired) ?? 1),
-            effectiveFitRank: this.effectiveFitRank(source.id, adapter.fit, workload)
+            healthRank: this.healthRank(source.id, workload)
           };
           if (source.id === task.source || available === true) {
             eligible.push(candidate);
@@ -697,8 +691,8 @@ export class StickyRouter {
           for (const source of unknown) checking.set(source.id, source);
         }
         let startedChecks = 0;
-        for (const rank of [0, 1, DEGRADED_FIT_RANK, 2] as const) {
-          const tierUnknown = unknownCandidates.filter(candidate => candidate.effectiveFitRank === rank).map(candidate => candidate.source);
+        for (const rank of [0, DEGRADED_HEALTH_RANK] as const) {
+          const tierUnknown = unknownCandidates.filter(candidate => candidate.healthRank === rank).map(candidate => candidate.source);
           if (tierUnknown.length) startedChecks += this.availability.start(tierUnknown);
         }
         // Admit already-settled metadata before drawing (including a just-reset
@@ -729,7 +723,7 @@ export class StickyRouter {
           const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model)
             && !this.options.unrouted?.has(source.id)
             && (!toolsRequired || !toolRouteBlockReason(source, this.adapter(source.id)))
-            && (explicit || this.adapter(source.id)?.fit !== 'poor') && this.imageListed(source.id));
+            && this.imageListed(source.id));
           const toolRefusedCount = [...refused].filter(id => !sizeRefused.has(id)).length;
           const requestRefusedRoutes = [...new Set([...refused, ...sizeRefused])];
           const failure = imageRefused ? new RequestError('This request needs an image, but no source on this route accepts image input; remove the image or continue in text')
@@ -746,20 +740,16 @@ export class StickyRouter {
           continue;
         }
         const boundCandidate = eligible.find(candidate => candidate.source.id === task.source);
-        // Quality tier is strictly enforced on fresh draws, failovers, and last-resort pins:
-        // healthy great (0) > healthy possible (1) > degraded primary (1.5).
-        // A healthy primary pin stays bound, whereas a degraded
-        // pin yields as soon as any higher-ranked healthy route is eligible or probing within
-        // the cold settle window. Pure latency on a healthy route never changes its tier.
-        const bestFit = eligible.reduce((best, candidate) => Math.min(best, candidate.effectiveFitRank), Infinity);
+        // A degraded pin yields to a healthy peer. A healthy pin stays bound.
+        const bestRank = eligible.reduce((best, candidate) => Math.min(best, candidate.healthRank), Infinity);
         const boundIsDemoted = boundCandidate !== undefined
-          && (fitRank(boundCandidate.adapter.fit) >= 2 || boundCandidate.effectiveFitRank > fitRank(boundCandidate.adapter.fit));
-        const boundMain = boundCandidate !== undefined && (!boundIsDemoted || bestFit >= boundCandidate.effectiveFitRank);
-        const tierEligible = boundMain ? eligible : eligible.filter(candidate => candidate.effectiveFitRank === bestFit);
+          && boundCandidate.healthRank === DEGRADED_HEALTH_RANK;
+        const boundMain = boundCandidate !== undefined && (!boundIsDemoted || bestRank >= boundCandidate.healthRank);
+        const tierEligible = boundMain ? eligible : eligible.filter(candidate => candidate.healthRank === bestRank);
         if (!boundMain && tierEligible.length < eligible.length) {
-          for (const candidate of eligible) if (candidate.effectiveFitRank > bestFit) skip(candidate.source.id, 'quality_tier_preferred');
+          for (const candidate of eligible) if (candidate.healthRank > bestRank) skip(candidate.source.id, 'quality_tier_preferred');
         }
-        // On a fresh draw, prefer open native tool sources in the winning fit tier.
+        // On a fresh draw, prefer open native tool sources in the winning health rank.
         // A bound task keeps its healthy source to avoid an unnecessary handoff.
         const native = toolsRequired && !boundMain && open.length > 0 && tierEligible.some(candidate => !bridgedTools(candidate.source));
         const draw = native ? tierEligible.filter(candidate => !bridgedTools(candidate.source)) : tierEligible;
@@ -774,8 +764,8 @@ export class StickyRouter {
             this.availability.isPending(candidate.source.id)
             && (!open.length || !this.awaitingProbe(candidate.source.id))
             && (boundMain
-              ? candidate.effectiveFitRank < bestEligible.effectiveFitRank
-              : (candidate.effectiveFitRank < bestEligible.effectiveFitRank || !native || !bridgedTools(candidate.source))
+              ? candidate.healthRank < bestEligible.healthRank
+              : (candidate.healthRank < bestEligible.healthRank || !native || !bridgedTools(candidate.source))
                 && compareRouteQuality(candidate, bestEligible) < 0)
           );
           if (betterPending) {
@@ -800,7 +790,7 @@ export class StickyRouter {
         // A first draw waits too, but only a bounded time, and only for sources that would join the draw (same or better
         // quality tier, and native tool sources when a native tool route is already in the draw).
         const joining = unknownCandidates
-          .filter(candidate => candidate.effectiveFitRank <= bestFit && (!native || !bridgedTools(candidate.source)))
+          .filter(candidate => candidate.healthRank <= bestRank && (!native || !bridgedTools(candidate.source)))
           .map(candidate => candidate.source);
         if (!boundMain && !idle.length && joining.length && this.availability.hasPending()) {
           idleWaitEnds ??= Date.now() + (task.source === undefined ? FIRST_DRAW_IDLE_WAIT_MS : Infinity);
@@ -867,20 +857,20 @@ export class StickyRouter {
           attempted.add(selected.source.id);
           this.options.observe?.(selected.source.id, request.model === selected.source.id ? 'explicit' : task.switched ? 'fallback' : bound ? 'sticky' : 'weighted');
           const primary = selected.source;
-          const primaryFitRank = selected.effectiveFitRank;
+          const primaryRank = selected.healthRank;
           const safeToRace = (source: Source) => source.inferenceOnly || adapters.some(a => a.id === source.id && a.kind === 'model');
-          const backupFitRank = (source: Source) => this.effectiveFitRank(source.id, this.adapter(source.id)?.fit, workload);
+          const backupRank = (source: Source) => this.healthRank(source.id, workload);
           const backupEligible = (source: Source) => safeToRace(source) && !this.options.unrouted?.has(source.id)
             && !dispatchBlockReason(source) && !this.awaitingProbe(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
             && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
             && !exceedsSizeLimit(source, requestFor(source.id))
-            && backupFitRank(source) <= primaryFitRank;
+            && backupRank(source) <= primaryRank;
           const backup = () => {
             const ready = (source: Source) => !attempted.has(source.id) && !sizeRefused.has(source.id) && !this.busy(source.id) && backupEligible(source);
             let source = this.sources.find(ready);
             if (toolsRequired && source && bridgedTools(source)) {
-              const fit = backupFitRank(source);
-              source = this.sources.find(peer => !bridgedTools(peer) && backupFitRank(peer) === fit
+              const rank = backupRank(source);
+              source = this.sources.find(peer => !bridgedTools(peer) && backupRank(peer) === rank
                 && observation.routeHealth(peer.id, workload).state === 'healthy' && ready(peer)) ?? source;
             }
             if (source) { attempted.add(source.id); hedged = true; }

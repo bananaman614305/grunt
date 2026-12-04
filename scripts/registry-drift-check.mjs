@@ -3,7 +3,8 @@ import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
-import { candidateErrors, validateRegistry } from '../src/registry.ts';
+import { passedInstalledQualification } from './qualify-tool-route.mjs';
+import { adapterErrors, bundledModels, candidateErrors, validateRegistry } from '../src/registry.ts';
 
 const publicFetch = createPublicHttpsFetcher({});
 const DAY = 86_400_000;
@@ -414,10 +415,7 @@ function retiredEndpoint(registry, id, previous, liveProbe) {
 }
 
 export function frontierOffer(row) {
-  const name = row.id.split('/').at(-1);
-  // Only versioned frontier families with explicit generation capabilities qualify.
-  const family = /^(?:deepseek[-_.]v[4-9]|claude[-_.](?:opus|sonnet)|gpt-[5-9]|gemini-[3-9]|qwen-?[3-9](?:[.][0-9]+)?-(?:max|next|(?:coder-)?(?:235|397|480)b)|kimi-k[2-9]|glm-[5-9]|hy[3-9])(?:[.:-]|$)/i;
-  if (!family.test(name) || /guard|moderat|classifi|embed|rerank|reward|safety|tts|image-gen|transcrib/i.test([row.id, row.name, row.type, row.task].join(' '))) return false;
+  if (!bundledModels.some(family => family.aliases.includes(row.id))) return false;
   const chat = Array.isArray(row.endpoint_capabilities) && row.endpoint_capabilities.includes('chat_completions') || row.capabilities?.tool_calling === true
     || ['text-generation', 'conversational'].includes(row.pipeline_tag)
     || Array.isArray(row.architecture?.output_modalities) && row.architecture.output_modalities.includes('text')
@@ -771,6 +769,8 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
 }
 
 export async function scan(registry, history = {}, overlay = {}, date = new Date().toISOString().slice(0, 10), get = probe, options = {}) {
+  const families = registry.modelFamilies ?? bundledModels;
+  const aliases = new Set(families.flatMap(row => row.aliases));
   const liveProbes = options.probes ?? {};
   const nowMs = options.now !== undefined
     ? toTimestampMs(options.now)
@@ -800,6 +800,10 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
       liveProbe,
       { fleetGeneratedAt: routeSignal?.generatedAt ?? fleetGeneratedAt, requireGeneratedAt: true }
     );
+    if (!report.retirement && hasCompleteCatalog(result) && !result.models.some(id => aliases.has(id))) {
+      report.retirement = 'complete catalog contains no allowlisted model';
+      report.evictionSpeed = 'immediate';
+    }
     state[adapter.id] = next;
     reports.push({ ...report, endpoint: url });
   }
@@ -808,6 +812,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
   const deferredCaptchaCandidates = [];
   const blockedGateCandidates = [];
   const nextCandidates = registry.candidates ? structuredClone(registry.candidates) : undefined;
+  const admitted = [];
   let candidatesChanged = false;
 
   for (const candidate of nextCandidates ?? []) {
@@ -845,6 +850,17 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     const result = liveProbe?.catalog ?? await get(url, candidate);
     const completeCatalog = hasCompleteCatalog(result);
     const expected = candidate.models ?? [];
+    const receipt = liveProbe?.adapter;
+    if (receipt?.id === candidate.id && liveProbe.signupOk === true && !candidate.blockedGate
+      && !isCaptchaProbe(liveProbe) && !structuralGateReason(liveProbe) && completeCatalog
+      && candidate.signup && candidate.hints && Array.isArray(liveProbe.qualifications)) {
+      const models = expected.filter(model => aliases.has(model) && result.models.includes(model)
+        && liveProbe.qualifications.some(report => passedInstalledQualification(report, candidate.id, model)));
+      if (models.length) {
+        const entry = { ...receipt, signup: candidate.signup, hints: candidate.hints, model: models[0], models, toolQualified: true };
+        if (!adapterErrors(entry, families).length) admitted.push(entry);
+      }
+    }
     const prev = history[candidate.id];
     const promotions = (result.free ?? []).filter(id => !expected.includes(id) && !prev?.free?.includes(id));
     state[candidate.id] = {
@@ -869,6 +885,7 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
 
   const retiredReportById = new Map(reports.filter(r => !r.candidate && r.retirement).map(r => [r.route, r]));
   const kept = registry.adapters.filter(a => !retiredReportById.has(a.id)).map(a => structuredClone(a));
+  kept.push(...admitted);
   for (const tier of ['stable', 'experimental']) {
     const before = registry.adapters.filter(a => a.tier === tier).reduce((s, a) => s + a.weight, 0);
     const remaining = kept.filter(a => a.tier === tier);
@@ -876,13 +893,13 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     if (after && after !== before) for (const a of remaining) a.weight = Math.min(1, a.weight * before / after);
   }
   const retiredAdapters = registry.adapters.filter(a => retiredReportById.has(a.id));
-  const changed = Boolean(retiredAdapters.length || candidatesChanged);
+  const changed = Boolean(retiredAdapters.length || candidatesChanged || admitted.length);
   if (changed) {
     const nextPublished = new Date(Math.max((Date.parse(registry.published) || 0) + 1, nowMs)).toISOString();
     const nextRetired = retiredAdapters.length
       ? [...new Set([...(registry.retired ?? []), ...retiredAdapters.map(a => a.id)])]
       : registry.retired;
-    const candidatePatch = nextCandidates !== undefined ? { candidates: nextCandidates } : {};
+    const candidatePatch = nextCandidates !== undefined ? { candidates: nextCandidates.filter(candidate => !admitted.some(entry => entry.id === candidate.id)) } : {};
     const retiredPatch = nextRetired !== undefined ? { retired: nextRetired } : {};
     const proposed = {
       ...registry,
@@ -895,12 +912,12 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
       validateRegistry(proposed);
     }
     registry.published = nextPublished;
+    registry.adapters = kept;
     if (retiredAdapters.length) {
-      registry.adapters = kept;
       registry.retired = nextRetired;
     }
-    if (candidatesChanged && nextCandidates !== undefined) {
-      registry.candidates = nextCandidates;
+    if ((candidatesChanged || admitted.length) && nextCandidates !== undefined) {
+      registry.candidates = proposed.candidates;
     }
   }
 

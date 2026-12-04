@@ -316,6 +316,7 @@ function declarativeFingerprint(adapter: DeclarativeAdapter) {
     modalities: adapter.modalities,
     install: adapter.install,
     model: adapter.model,
+    models: adapter.models,
     signup: adapter.signup,
     status: adapter.status,
     expires: adapter.expires,
@@ -680,7 +681,7 @@ export class DeclarativeApi implements Source {
     const liveRows = data.map(object).filter(row => row.id === adapter.model || (
       config.modelAttestation === 'deepseek-v4.1' && isDeepSeekV41Model(row.id) && isCatalogOfferZeroPrice(row, undefined, this.now)
     )).filter(row => String(row.id) !== rejected);
-    const selected = preferredLiveModel(this.id, [adapter.model], liveRows.map(row => String(row.id)));
+    const selected = preferredLiveModel(this.id, adapter.models ?? [adapter.model], liveRows.map(row => String(row.id)), this.options.registry?.());
     if (!selected) return;
     const limits = extractCatalogTokenLimits(liveRows.find(row => String(row.id) === selected));
     this.assertActiveEntry(adapter);
@@ -901,7 +902,7 @@ export class DeclarativeApi implements Source {
         return (config.zeroPriceCheck === 'none' && id === adapter.model && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row))
           || isCatalogOfferZeroPrice(row, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true);
       });
-      const selected = preferredLiveModel(this.id, [adapter.model], offers.map(offer => String(offer.id)));
+      const selected = preferredLiveModel(this.id, adapter.models ?? [adapter.model], offers.map(offer => String(offer.id)), this.options.registry?.());
       if (!selected) return undefined;
       model = selected;
       catalogLimits = extractCatalogTokenLimits(offers.find(offer => String(offer.id) === selected));

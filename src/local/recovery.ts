@@ -14,7 +14,7 @@ export { LOW_QUOTA_RATIO, isQuotaLow };
 
 const exec = promisify(execFile);
 const RUN_TIMEOUT_MS = 10 * 60000;
-// Warm reserve target: healthy, unexhausted great-fit coding routes kept open in background.
+// Warm reserve target: healthy, unexhausted coding routes kept open in background.
 export const RESERVE_GREAT_ROUTES = 4;
 // Backwards-compatible alias for the default reserve target (GRUNT_MAX_OPEN_ROUTES overrides it).
 export const MAX_OPEN_ROUTES = RESERVE_GREAT_ROUTES;
@@ -25,7 +25,7 @@ export const DEMAND_EMPTY_DEBOUNCE_MS = 30_000;
 
 // Great-fit coding routes with client-owned tools that accept ordinary private requests.
 export function isGreatCodingRoute(source: Source, cwd: string, adapter: Adapter | undefined): boolean {
-  if (!adapter || adapter.fit !== 'great' || !toolCapable(source)) return false;
+  if (!adapter || !toolCapable(source)) return false;
   if (!source.acceptsRequest) return true;
   const sample: ModelRequest = {
     model: 'grunt',
@@ -43,7 +43,7 @@ export interface RecoveryRouteState {
   routable?: boolean | undefined;
 }
 
-// The warm reserve target counts only great-fit ordinary coding routes that are not
+// The warm reserve target counts only ordinary coding routes that are not
 // banned/refused, auth-invalid, retired, or already exhausted/near-depleted (< 20% remaining).
 export function countsTowardRecovery(
   source: Source,
@@ -62,7 +62,7 @@ export interface RecoveryOptions {
   directory: string;
   // Routes worth opening that are not open now, best first.
   candidates: () => Promise<readonly string[]>;
-  // How many healthy, unexhausted great-fit coding routes are open.
+  // How many healthy, unexhausted coding routes are open.
   open: () => Promise<number>;
   // Optional override for RESERVE_GREAT_ROUTES / MAX_OPEN_ROUTES.
   maxOpenRoutes?: number;
@@ -87,7 +87,7 @@ export interface RecoveryOptions {
 type RecoveryMode = 'reserve' | 'demand' | 'exhausted';
 
 // One greedy pass over the registry's recommended routes (docs/router.md): sign
-// up one at a time, best first, until the great-fit reserve target is met (or, on
+// up one at a time, best first, until the reserve target is met (or, on
 // confirmed pool exhaustion, until at least one usable route opens or every eligible
 // non-failed candidate has been tried). One pass runs at a time, and triggers during
 // a pass join it.
@@ -122,7 +122,7 @@ export class SourceRecovery {
     this.demandEmptyUntil = 0;
     this.trigger();
   }
-  // A route left the open set. Whenever healthy great reserve is below the reserve
+  // A route left the open set. Whenever healthy reserve is below the reserve
   // target, start a pass over candidates that have not failed since the last sync.
   async lowRoutes(): Promise<void> {
     if (this.running || this.checkingDemand || this.abort.signal.aborted) return;

@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, adapterFit, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isLastResortAdapter, isSupportedAdapter, knownAdapters, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
 import type { Adapter } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
@@ -19,39 +19,10 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(isSupportedAdapter(adapter)).toBe(true);
     expect(disabledAdapters.has(adapter.id)).toBe(false);
   }
-  const omi = bundledRegistry.adapters.find(adapter => adapter.id === 'omi');
-  expect(isDeclarativeAppAdapter(omi)).toBe(true);
-  expect(omi?.declarativeApp?.installer).toEqual({ type: 'npm', package: '@builditomi/cli', bin: 'omi' });
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
-  expect(bundledRegistry.adapters.some(a => /qwen|freebuff|apinex/.test(a.id))).toBe(false);
-  // The owner excludes Cloudflare Qwen; the Cloudflare route pins Gemma 4.
-  expect(bundledRegistry.adapters.find(a => a.id === 'cloudflare')?.model).toBe('@cf/google/gemma-4-26b-a4b-it');
-  // Weak/tiny and unmeasured non-DeepSeek routes stay configured in the registry strictly as last-resort (`fit: 'poor'`).
-  const lastResortIds = ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot'];
-  for (const id of lastResortIds) {
-    const adapter = bundledRegistry.adapters.find(a => a.id === id);
-    expect(adapter, id).toBeDefined();
-    expect(adapter?.fit, id).toBe('poor');
-    expect(adapterFit(adapter!), id).toBe('poor');
-    expect(isLastResortAdapter(adapter!), id).toBe(true);
-  }
-  // Active native-tool DeepSeek V4.1 Flash routes carry `fit: 'great'` so routing prefers them over `possible`/unset peers.
-  const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
-  for (const id of greatIds) {
-    const adapter = bundledRegistry.adapters.find(a => a.id === id);
-    expect(adapter, id).toBeDefined();
-    expect(adapter?.kind, id).toBe('model');
-    expect(adapter?.fit, id).toBe('great');
-    expect(adapterFit(adapter!), id).toBe('great');
-    expect(isLastResortAdapter(adapter!), id).toBe(false);
-    expect(scoutRetired(adapter!, Date.parse('2026-12-01T19:00:00Z')), id).toBe(false);
-  }
-  // Non-DeepSeek, JSON-bridged CLI wrappers, and retired/inactive routes stay `possible` (unset `fit`).
-  for (const id of ['opencode', 'kilo', 'perch', 'numes', 'fikra', 'nous', 'mistral-vibe', 'pollinations']) {
-    const adapter = bundledRegistry.adapters.find(a => a.id === id)!;
-    expect(adapter.fit, id).toBeUndefined();
-    expect(isLastResortAdapter(adapter), id).toBe(false);
-    expect(adapterFit(adapter), id).toBe('possible');
+  for (const id of ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot']) {
+    expect(ids).not.toContain(id);
+    expect(bundledRegistry.retired).toContain(id);
   }
   expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').map(a => [a.id, a.weight])).toEqual([
     ['opencode', 0.12], ['kilo', 0.10], ['zro', 0.16], ['tokenharbor', 0.24], ['runcrate', 0.18]
@@ -75,19 +46,19 @@ it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar
   const registry = structuredClone(bundledRegistry);
   const adapter = registry.adapters.find(a => a.id === id)!;
   delete adapter.model;
-  adapter.models = id === 'kilo' ? ['example/promoted:free'] : ['big-pickle'];
+  adapter.models = id === 'kilo' ? ['particle-ai/particle-1:free'] : ['deepseek-v4.1-flash-free'];
   expect(validateRegistry(registry).adapters.find(a => a.id === id)?.models).toEqual(adapter.models);
-  for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null]]) {
+  for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null], ['unlisted:free']]) {
     expect(adapterErrors({ ...adapter, models: invalid })).toContainEqual(expect.objectContaining({ field: 'models' }));
   }
-  expect(adapterErrors({ ...adapter, model: adapter.models[0] })).toContainEqual(expect.objectContaining({ field: 'models' }));
+  expect(adapterErrors({ ...adapter, model: 'unlisted' })).toContainEqual(expect.objectContaining({ field: 'model' }));
 });
 
 it('publishes Kilo model pools only to feeds supporting them', () => {
   const registry = structuredClone(bundledRegistry);
   const kilo = registry.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
-  kilo.models = ['example/promoted:free'];
+  kilo.models = ['particle-ai/particle-1:free'];
   expect(() => validateLegacyRegistry(registry)).toThrow('v6-kilo');
   expect(() => publishedV5Registry(registry, { adapters: [] })).toThrow('v6-kilo');
   const v5 = publishedV5Registry(bundledRegistry, { adapters: [] });
@@ -100,13 +71,6 @@ it('publishes Kilo model pools only to feeds supporting them', () => {
     expect(legacy.adapters.find(a => a.id === 'kilo')).toBeDefined();
     expect(legacy.adapters.find(a => a.id === 'kilo')).not.toHaveProperty('models');
   }
-});
-
-it('publishes the anonymous Reflection route as an ordinary curated source', () => {
-  expect(knownAdapters.has('reflection-beam')).toBe(true);
-  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'reflection-beam')).toMatchObject({
-    kind: 'model', install: 'builtin:reflection-beam', model: 'reflection/beam-free', modalities: ['text']
-  });
 });
 
 it('supports explicit Antseed setup while withholding automatic enrollment until context qualifies', () => {
@@ -187,20 +151,15 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
   expect(siteV4Bytes.equals(Buffer.from(`${JSON.stringify(publishedV4, null, 2)}\n`))).toBe(true);
   expect(publishedV1.adapters.some(adapter => adapter.install === DECLARATIVE_APP_INSTALL)).toBe(false);
   expect(validateRegistry(publishedV1)).toEqual(publishedV1);
-  expect(publishedV2.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
-  expect(publishedV3.adapters.some(adapter => adapter.id === 'omi' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
-  expect(publishedV4.adapters.some(adapter => adapter.id === 'copilot' && adapter.install === DECLARATIVE_APP_INSTALL)).toBe(true);
   const greatIds = ['zro', 'tokenharbor', 'runcrate', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi'];
   for (const feed of [publishedV1, publishedV2, publishedV3, publishedV4]) {
     expect(feed.adapters.some(adapter => adapter.id === 'opper')).toBe(false);
-    const beam = feed.adapters.find(adapter => adapter.id === 'reflection-beam');
-    expect(beam?.fit).toBe('poor');
-    expect(isLastResortAdapter(beam!)).toBe(true);
+    expect(feed.retired).toContain('reflection-beam');
     for (const id of greatIds) {
       expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBe('great');
     }
     for (const id of ['opencode', 'kilo', 'perch', 'numes', 'mistral-vibe', 'pollinations']) {
-      expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBeUndefined();
+      expect(feed.adapters.find(adapter => adapter.id === id)?.fit, id).toBe('possible');
     }
     const opencode = feed.adapters.find(adapter => adapter.id === 'opencode');
     expect(opencode?.models).toEqual(['deepseek-v4.1-flash-free']);
@@ -208,25 +167,25 @@ it('keeps the four compatibility feeds synced byte-for-byte with registry/adapte
   }
 });
 
-it('keeps boolean tool qualification in the current feed and strips it from compatibility feeds', () => {
-  const adapters = bundledRegistry.adapters.map(adapter => adapter.id === 'copilot' || adapter.id === 'zro'
-    ? { ...adapter, toolQualified: adapter.id === 'copilot' }
+it('keeps boolean tool qualification in the current feed and preserves it in compatibility feeds', () => {
+  const adapters = bundledRegistry.adapters.map(adapter => adapter.id === 'opencode' || adapter.id === 'zro'
+    ? { ...adapter, toolQualified: adapter.id === 'opencode' }
     : adapter);
   const registry = { ...bundledRegistry, adapters };
   const current = publishedRegistry(validateRegistry(registry));
-  expect(current.adapters.find(adapter => adapter.id === 'copilot')?.toolQualified).toBe(true);
+  expect(current.adapters.find(adapter => adapter.id === 'opencode')?.toolQualified).toBe(true);
   expect(current.adapters.find(adapter => adapter.id === 'zro')?.toolQualified).toBe(false);
-  expect(adapterErrors({ ...adapters.find(adapter => adapter.id === 'copilot'), toolQualified: 'true' }))
+  expect(adapterErrors({ ...adapters.find(adapter => adapter.id === 'opencode'), toolQualified: 'true' }))
     .toContainEqual(expect.objectContaining({ field: 'toolQualified' }));
   for (const publish of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
     const feed = validateRegistry(publish(registry));
     expect(feed.adapters.find(adapter => adapter.id === 'zro')).toBeDefined();
-    expect(feed.adapters.every(adapter => !Object.hasOwn(adapter, 'toolQualified'))).toBe(true);
+    expect(feed.adapters.find(adapter => adapter.id === 'opencode')).toMatchObject({ fit: 'possible', toolQualified: true });
   }
 });
 
 it('runs migrated providers with the same model and tier from canonical and legacy feeds', () => {
-  const ids = ['kenari', 'aperture-ai', 'openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor', 'cloudflare', 'reflection-beam'];
+  const ids = ['openference', 'darus', 'millionseek', 'zro', 'runcrate', 'tokenharbor'];
   const previousFeed = publishedV4Registry(bundledRegistry, Date.parse('2026-11-29'));
   expect(previousFeed.declarativeMigrations).toBeUndefined();
   expect(previousFeed.openAiMigrations).toBeUndefined();
@@ -328,39 +287,19 @@ it('never sends an explicit registry override to another host', async () => {
   expect(fetcher.mock.calls[0]![0]).toBe('https://custom.test/v1/registry');
 });
 
-it('accepts the scout fields and ranks great before possible before weight, never poor or retired', () => {
+it('ranks active routes by weight and excludes retired routes', () => {
   const base = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
-  const unrated = (adapter: Adapter): Adapter => {
-    if (adapter.fit !== 'great') return adapter;
-    const { fit: _fit, ...rest } = adapter;
-    return rest;
-  };
-  const at = (id: string, extra: Record<string, unknown>) => ({ ...unrated(bundledRegistry.adapters.find(adapter => adapter.id === id)!), ...extra });
-  const registry = validateRegistry({ ...bundledRegistry, adapters: bundledRegistry.adapters.map(adapter =>
-    adapter.id === 'tokenharbor' ? at('tokenharbor', { fit: 'great', status: 'active', expires: '2027-01-31' })
-      : adapter.id === 'runcrate' ? at('runcrate', { fit: 'poor' })
-        : adapter.id === 'kilo' ? at('kilo', { status: 'expiring' })
-          : adapter.id === 'beatapi' ? at('beatapi', { status: 'inactive' }) : unrated(adapter)) });
-  const ranked = recommendedAdapters(registry, Date.parse('2026-11-20T00:00:00Z')).map(adapter => adapter.id);
-  expect(ranked[0]).toBe('tokenharbor');
-  // Unrated routes count as possible and follow by weight; Kilo is expiring.
-  expect(ranked.slice(1, 3)).toEqual(['zro', 'opencode']);
-  expect(ranked).not.toContain('runcrate');
-  expect(ranked).not.toContain('kilo');
-  expect(ranked).not.toContain('beatapi');
-  // Bundled registry ranks all nine active native DeepSeek V4.1 Flash (`fit: 'great'`) routes ahead of `possible`/unset peers.
-  const bundledRanked = recommendedAdapters(bundledRegistry, Date.parse('2026-12-01T19:00:00Z')).map(adapter => adapter.id);
-  expect(bundledRanked.slice(0, 3)).toEqual(['tokenharbor', 'runcrate', 'zro']);
-  expect(new Set(bundledRanked.slice(0, 9))).toEqual(new Set(['tokenharbor', 'runcrate', 'zro', 'livekit', 'beatapi', 'openference', 'darus', 'millionseek', 'freepi']));
-  expect(bundledRanked.slice(9, 11)).toEqual(['opencode', 'kilo']);
+  const ranked = recommendedAdapters(bundledRegistry, Date.parse('2026-12-01T19:00:00Z'));
+  expect(ranked.slice(0, 5).map(adapter => adapter.id)).toEqual(['tokenharbor', 'runcrate', 'zro', 'opencode', 'kilo']);
+  expect(ranked.map(adapter => adapter.id)).not.toContain('reflection-beam');
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-19T23:59:59Z'))).toBe(false);
   expect(scoutRetired({ ...base, expires: '2026-11-19' }, Date.parse('2026-11-20T00:00:00Z'))).toBe(true);
-  for (const bad of [{ fit: 'ok' }, { status: 'soon' }, { expires: '19 Nov' }, { expires: 20261119 }]) {
+  for (const bad of [{ status: 'soon' }, { expires: '19 Nov' }, { expires: 20261119 }]) {
     expect(() => validateRegistry({ ...bundledRegistry, adapters: [{ ...base, ...bad }] })).toThrow('Invalid adapter registry');
   }
 });
 
-it.each([{ fit: ['poor'] }, { status: ['inactive'] }, { fit: {} }, { status: 1 }])('rejects non-string scout enums: %j', fields => {
+it.each([{ status: ['inactive'] }, { status: 1 }])('rejects non-string scout enums: %j', fields => {
   const registry = structuredClone(bundledRegistry);
   Object.assign(registry.adapters[0]!, fields);
   expect(() => validateRegistry(registry)).toThrow('Invalid adapter registry');

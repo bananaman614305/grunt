@@ -1,3 +1,4 @@
+import { admittedModels, type Registry } from '../registry.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { observeAccountAvailable, observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
 import { constants } from 'node:fs';
@@ -232,7 +233,7 @@ export class BeatAPI implements Source {
   private metadata = new MetadataFlights();
   private nextModel: 0 | 1 = 0;
   private catalog: { key: string; at: number; models: string[] } | undefined;
-  constructor(private options: { directory?: string; fetcher?: typeof fetch; timeout?: number; loadGrant?: () => Promise<BeatAPIGrant>; now?: () => number } = {}) {}
+  constructor(private options: { registry?: () => Registry; directory?: string; fetcher?: typeof fetch; timeout?: number; loadGrant?: () => Promise<BeatAPIGrant>; now?: () => number } = {}) {}
   private now() { return (this.options.now ?? Date.now)(); }
   private grant() { return (this.options.loadGrant?.() ?? readBeatAPIGrant(this.options.directory)).then(validate); }
   hasConfiguredAccess() { return this.grant().then(() => true, () => false); }
@@ -271,7 +272,7 @@ export class BeatAPI implements Source {
       signal.throwIfAborted();
       if (usage.credit_balance !== grant.baseline_balance) return false;
       const vetted: readonly string[] = grant.version === 2 ? grant.models : [BEATAPI_MODEL];
-      if (!(await this.liveModels(grant, signal)).some(model => vetted.includes(model))) return false;
+      if (!(await this.liveModels(grant, signal)).some(model => vetted.includes(model) && admittedModels(this.id, this.options.registry?.()).includes(model))) return false;
       try { observeAccountAvailable(this.id); } catch { /* Observation cannot change account eligibility. */ }
       return true;
     } catch (error) { observeAvailabilityFailure(error); return false; } })());
@@ -292,7 +293,7 @@ export class BeatAPI implements Source {
       const candidates: string[] = grant.version === 2 ? [...grant.models] : [BEATAPI_MODEL];
       if (this.nextModel === 1 && candidates.length === 2) candidates.reverse();
       const resolveModel = async (rejected?: string) => preferredLiveModel(this.id, candidates,
-        (await this.liveModels(grant, signal)).filter(id => id !== rejected && candidates.includes(id)));
+        (await this.liveModels(grant, signal)).filter(id => id !== rejected && admittedModels(this.id, this.options.registry?.()).includes(id)), this.options.registry?.());
       let model = await resolveModel();
       if (!model) throw new SourceError('refused', 'BeatAPI currently offers no vetted free model');
       const dispatch = async (selected: string) => {

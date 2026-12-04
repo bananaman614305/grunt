@@ -83,6 +83,7 @@ function check(condition, detail) {
 async function readTurn(response, startedAt, source, sample) {
   check(response.ok, `HTTP ${response.status}`);
   check(!source || response.headers.get('x-grunt-source') === source, 'Grunt did not confirm the requested source');
+  if (source) sample.model = response.headers.get('x-grunt-model');
   check(response.body && /^text\/event-stream\b/i.test(response.headers.get('content-type') ?? ''), 'Expected a streaming chat response');
   const message = { role: 'assistant', content: '' };
   const calls = new Map();
@@ -134,6 +135,19 @@ function assertToolCall(message, step, history, sample) {
   check(isDeepStrictEqual(args, step.args), 'Tool arguments do not match the task or the prior tool result');
   check(sample.finishReason === 'tool_calls', 'Expected a tool_calls finish reason');
   return call.id;
+}
+
+export function passedInstalledQualification(report, source, model) {
+  if (report?.mode !== 'grunt' || report.target !== source || report.qualified !== true || !Array.isArray(report.turns)) return false;
+  const expected = scenarios().flatMap(scenario => scenario.steps.map((step, i) => ({
+    scenario: scenario.name, turn: i + 1, toolChoice: typeof step.choice === 'string' ? step.choice : step.name
+  })));
+  return report.turns.length === expected.length && expected.every((step, i) => {
+    const observed = report.turns[i];
+    return observed?.passed === true && observed.model === model && observed.scenario === step.scenario
+      && observed.turn === step.turn && observed.toolChoice === step.toolChoice
+      && Number.isFinite(observed.ttftMs) && observed.ttftMs >= 0 && observed.ttftMs < firstTokenLimitMs;
+  });
 }
 
 export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher = fetch }) {

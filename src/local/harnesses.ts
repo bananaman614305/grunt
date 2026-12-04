@@ -1,4 +1,6 @@
-import { DEFAULT_OPENCODE_MODELS, KILO_PARTICLE } from './model-catalog.js';
+import { admittedModels } from '../registry.js';
+import { readEffectiveRegistry } from './registry.js';
+import { configRoot } from '../brand.js';
 import { spawn } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -1403,13 +1405,13 @@ async function inTemporary<T>(use: (directory: string) => Promise<T>) {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-free-model-'));
   try { return await use(directory); } finally { await rm(directory, { recursive: true, force: true }); }
 }
-const VETTED_FREE_IDS = new Set<string>([...DEFAULT_OPENCODE_MODELS, KILO_PARTICLE, 'particle-1:free']);
 /**
  * Lists the free models installed harness CLIs reach on their own (docs/router.md):
  * OpenCode's anonymous free models, then the free models of the person's Pi providers.
  */
 export async function listFreeModels(reach: { openCode: boolean; pi: boolean }, run = runHarness, signal?: AbortSignal): Promise<FreeModel[]> {
   signal?.throwIfAborted();
+  const registry = readEffectiveRegistry(configRoot());
   const found: FreeModel[] = [];
   if (reach.openCode) {
     // Anonymous OpenCode lists only the free models it can reach.
@@ -1418,7 +1420,7 @@ export async function listFreeModels(reach: { openCode: boolean; pi: boolean }, 
       return run('opencode', ['models', 'opencode'], openCodeAlone(directory), 45000, { cwd: directory, ...(signal ? { signal } : {}) });
     }).catch(() => { signal?.throwIfAborted(); return ''; });
     const listed = new Set(text.split('\n').map(line => line.trim()));
-    const ordered = [...DEFAULT_OPENCODE_MODELS].reverse().map(id => `opencode/${id}`).filter(id => listed.has(id));
+    const ordered = admittedModels('opencode', registry).map(id => `opencode/${id}`).filter(id => listed.has(id));
     found.push(...ordered.map(model => ({ harness: 'opencode' as const, model })));
   }
   signal?.throwIfAborted();
@@ -1429,7 +1431,7 @@ export async function listFreeModels(reach: { openCode: boolean; pi: boolean }, 
       const text = await run('pi', ['--offline', '--list-models'], { PI_CODING_AGENT_DIR: directory }, 45000, { cwd: directory, ...(signal ? { signal } : {}) });
       for (const line of text.split('\n').slice(1)) {
         const [provider, id] = line.trim().split(/\s+/);
-        if (!provider || !id || !VETTED_FREE_IDS.has(id)) continue;
+        if (!provider || !id || !admittedModels(provider, registry).includes(id)) continue;
         // A provider on this machine (Grunt itself) is not a model of Pi's own.
         if (loopbackURL((providers[provider] as { baseUrl?: unknown } | undefined)?.baseUrl)) continue;
         found.push({ harness: 'pi', model: `${provider}/${id}` });
@@ -1437,6 +1439,7 @@ export async function listFreeModels(reach: { openCode: boolean; pi: boolean }, 
     }).catch(() => { signal?.throwIfAborted(); });
   }
   signal?.throwIfAborted();
+  if (!found.length) throw new SourceError('refused', 'Installed harnesses list no admitted model');
   return found;
 }
 // One short request on a free model, in the same isolated configuration a signup uses.
