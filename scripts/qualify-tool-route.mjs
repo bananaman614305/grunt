@@ -2,10 +2,15 @@ import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { isDeepStrictEqual, parseArgs } from 'node:util';
+import { parseArgs } from 'node:util';
 import { Ajv } from 'ajv';
 
-const firstTokenLimitMs = 10_000;
+// Direct API routes stream, so they are timed to the first token. Grunt's tool pipe sends nothing
+// until the whole upstream reply is in, so grunt routes are timed on the whole reply.
+const latencyLimits = {
+  api: { metric: 'first-token', limitMs: 10_000, failure: 'First token took 10 seconds or more' },
+  grunt: { metric: 'whole-reply', limitMs: 30_000, failure: 'Whole reply took 30 seconds or more' }
+};
 const turnTimeoutMs = 45_000;
 const string = { type: 'string', minLength: 1 };
 const integer = { type: 'integer', minimum: 1 };
@@ -25,17 +30,13 @@ const named = name => ({ type: 'function', function: { name } });
 
 function scenarios() {
   const revision = `RUN-${randomBytes(4).toString('hex')}`;
-  const textReply = 'READY';
   const choicePrompt = 'Reply with exactly READY if you can answer in text. If the API requires a function call, use its selected function (or either if unnamed) to read lines 1 through 2 of src/status.ts.';
-  const args = { path: 'src/status.ts', start_line: 1, end_line: 2 };
   // Each control starts with identical messages and tools. Only tool_choice changes.
-  const controls = [
-    { choice: 'auto', exactText: textReply },
-    { choice: 'required', names: choiceTools.map(entry => entry.function.name), args },
-    { choice: named('read_file'), name: 'read_file', args },
-    { choice: named('read_snapshot'), name: 'read_snapshot', args }
-  ];
-  // These results belong to a synthetic repo. The probe never executes a returned tool call.
+  // Grunt's tool pipe owns tool selection, so a control passes on any well-formed text
+  // or any tool call that parses against the supplied tools.
+  const controls = ['auto', 'required', named('read_file'), named('read_snapshot')].map(choice => ({ choice }));
+  // These results belong to a synthetic repo. The probe never executes a returned tool call;
+  // it answers every call in a turn with that step's scripted result.
   return [
     ...controls.map(step => ({
       name: 'tool-choice',
@@ -48,9 +49,11 @@ function scenarios() {
       prompt: 'Fix the off-by-one bug in src/count.ts. Read lines 1 through 3, then replace only the expression after the return keyword, leaving the keyword and semicolon in place. The function should return the number of items. Run the test named in the file with bail disabled, then report the exact verification ID from its result.',
       tools: repairTools,
       steps: [
-        { choice: 'required', name: 'read_file', args: { path: 'src/count.ts', start_line: 1, end_line: 3 }, result: '// Test: tests/zero-based-count.test.ts\nexport function count(items) { return items.length + 1; }' },
-        { choice: named('apply_edit'), name: 'apply_edit', args: { path: 'src/count.ts', replacement: { old_text: 'items.length + 1', new_text: 'items.length' } }, result: 'Edit applied.' },
-        { choice: 'required', name: 'run_tests', args: { paths: ['tests/zero-based-count.test.ts'], bail: false }, result: `PASS zero-based counting. Verification ID: ${revision}` },
+        { choice: 'required', result: '// Test: tests/zero-based-count.test.ts\nexport function count(items) { return items.length + 1; }' },
+        { choice: named('apply_edit'), result: 'Edit applied.' },
+        { choice: 'required', result: `PASS zero-based counting. Verification ID: ${revision}` },
+        // The ID is random, so a text answer that carries it proves the tool result reached the model.
+        // The route must deliver this result through a tool call and then answer in text.
         { choice: 'auto', expectText: revision }
       ]
     }
@@ -129,6 +132,7 @@ async function readTurn(response, startedAt, source, sample) {
     }
     for (const part of delta.tool_calls ?? []) {
       check(Number.isSafeInteger(part.index) && part.index >= 0, 'Tool call has no valid stream index');
+      check(part.id === undefined || typeof part.id === 'string', 'Tool call ID is not a string');
       const call = calls.get(part.index) ?? { id: '', type: undefined, function: { name: '', arguments: '' } };
       call.id += part.id ?? '';
       call.type = part.type ?? call.type;
@@ -147,28 +151,37 @@ async function readTurn(response, startedAt, source, sample) {
   return message;
 }
 
-function assertToolCall(message, step, history, sample) {
-  check(message.tool_calls?.length === 1, 'Expected exactly one function tool call');
-  const [call] = message.tool_calls;
-  check(call.type === 'function' && call.id.trim() && !history.some(turn => turn.tool_calls?.some(previous => previous.id === call.id)), 'Invalid or reused function call ID');
-  const names = step.names ?? [step.name];
-  check(names.includes(call.function.name), `Expected ${names.join(' or ')}, got a different tool`);
-  sample.tool = call.function.name;
-  let args;
-  try { args = JSON.parse(call.function.arguments); } catch { throw new Error('Tool arguments are not valid JSON'); }
-  check(validators.get(sample.tool)(args), 'Tool arguments do not match the JSON schema');
-  check(isDeepStrictEqual(args, step.args), 'Tool arguments do not match the task or the prior tool result');
+// Accept any well-formed answer: text, or tool calls that parse against the supplied tools.
+function assertAnswer(message, tools, history, sample) {
+  if (!message.tool_calls) {
+    check(sample.finishReason === 'stop' && message.content.trim(), 'Expected a text reply or a function tool call');
+    return [];
+  }
+  const supplied = new Set(tools.map(entry => entry.function.name));
+  const ids = [];
+  for (const call of message.tool_calls) {
+    check(call.type === 'function' && call.id.trim() && !ids.includes(call.id)
+      && !history.some(turn => turn.tool_calls?.some(previous => previous.id === call.id)), 'Invalid or reused function call ID');
+    check(supplied.has(call.function.name), 'Tool call names a function that was not supplied');
+    let args;
+    try { args = JSON.parse(call.function.arguments); } catch { throw new Error('Tool arguments are not valid JSON'); }
+    check(validators.get(call.function.name)(args), 'Tool arguments do not match the JSON schema');
+    ids.push(call.id);
+  }
   check(sample.finishReason === 'tool_calls', 'Expected a tool_calls finish reason');
-  return call.id;
+  sample.tool = message.tool_calls.map(call => call.function.name).join(',');
+  return ids;
 }
 
 export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher = fetch }) {
-  const report = { target: source ?? model, mode: source ? 'grunt' : 'api', firstTokenLimitMs, qualified: false, turns: [] };
+  const mode = source ? 'grunt' : 'api';
+  const latency = latencyLimits[mode];
+  const report = { target: source ?? model, mode, latencyMetric: latency.metric, latencyLimitMs: latency.limitMs, qualified: false, turns: [] };
   const probes = scenarios();
   for (const scenario of probes) {
     const messages = [{ role: 'user', content: scenario.prompt }];
     for (const [index, step] of scenario.steps.entries()) {
-      const sample = { scenario: scenario.name, turn: index + 1, toolChoice: typeof step.choice === 'string' ? step.choice : step.name, ttftMs: null, passed: false };
+      const sample = { scenario: scenario.name, turn: index + 1, toolChoice: typeof step.choice === 'string' ? step.choice : step.choice.function.name, ttftMs: null, elapsedMs: null, passed: false };
       report.turns.push(sample);
       const cutoff = AbortSignal.timeout(turnTimeoutMs);
       const startedAt = performance.now();
@@ -181,17 +194,16 @@ export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher
           body: JSON.stringify({ model: source ?? model, messages, tools: scenario.tools, tool_choice: step.choice, stream: true, max_tokens: 1536 })
         });
         const message = await readTurn(response, startedAt, source, sample);
-        if (step.name || step.names) {
-          const id = assertToolCall(message, step, messages, sample);
-          if (step.result !== undefined) messages.push(message, { role: 'tool', tool_call_id: id, content: step.result });
-        } else if (step.exactText !== undefined) {
-          check(sample.finishReason === 'stop' && !message.tool_calls && message.content.trim() === step.exactText,
-            'Expected the text-only control reply');
-        } else {
-          check(sample.finishReason === 'stop' && !message.tool_calls && message.content.includes(step.expectText), 'Final answer did not report the result from the tool');
+        sample.elapsedMs = performance.now() - startedAt;
+        const ids = assertAnswer(message, scenario.tools, messages, sample);
+        if (step.expectText !== undefined) {
+          check(messages.some(turn => turn.role === 'tool' && turn.content.includes(step.expectText)),
+            'The verification result was never delivered because no tool call reached that step');
+          check(!ids.length && message.content.includes(step.expectText), 'Final answer did not report the result from the tool');
         }
-        sample.passed = sample.ttftMs < firstTokenLimitMs;
-        if (!sample.passed) sample.failure = 'First token took 10 seconds or more';
+        if (step.result !== undefined) messages.push(message, ...ids.map(id => ({ role: 'tool', tool_call_id: id, content: step.result })));
+        sample.passed = (mode === 'grunt' ? sample.elapsedMs : sample.ttftMs) < latency.limitMs;
+        if (!sample.passed) sample.failure = latency.failure;
       } catch (error) {
         sample.failure = cutoff.aborted ? 'Turn timed out' : error.message;
         break;

@@ -205,14 +205,15 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured
   Grunt route. Set `QUALIFY_TOOL_API_KEY` for an endpoint that requires a bearer
   key. The probe sends identical messages and tools under `auto`, `required`,
-  and two named choices to verify that selection changes with `tool_choice`.
-  It also checks schema-valid arguments and correlated tool-result continuation
-  in a coding sequence. Every turn must stream its first content, reasoning or tool
-  delta in under ten seconds. Use the report for the exact model and adapter
-  that were tested. A failed turn records the HTTP status, Grunt's error code
-  and type, `Retry-After`, the pool state and a short body excerpt, so a
-  failure Grunt made (for example `globally_exhausted`) differs from one a
-  provider returned.
+  and two named choices. Grunt's tool pipe owns tool selection, so each turn passes
+  on well-formed text or on tool calls whose names were supplied and whose arguments
+  match the schema; it does not check which tool or wording the model chose.
+  It also checks correlated tool-result continuation in a coding sequence.
+  With `--model`, every turn must stream its first content, reasoning or tool
+  delta in under ten seconds. With `--source`, every turn must finish in under
+  thirty seconds, because the tool pipe holds back output until the whole
+  upstream reply is in. Use the report for the exact model and adapter
+  that were tested.
 - **Images.** A request with an image in the newest user message or a tool
   result that the assistant has yet to act on requires an adapter that supports
   image input. If none can handle the request's tools and modality, the router
@@ -241,9 +242,18 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
     at 15 minutes whatever the policy asks for. A parallel failure inside the
     delay does not extend it. These failures also lower the route's health and
     weight.
-  - A quota failure without a provider hint benches for 15 minutes. A quota a
-    source derived itself (an account allowance window, a daily counter, a busy
-    lock) benches for at most 15 minutes; status still shows the reported reset.
+  - A rate limit with no provider retry time (an HTTP 429, or a 429 error inside
+    an HTTP 200 reply) benches for one minute, doubling on each repeat after the
+    pause up to 15 minutes, and a success resets it. Adapters pass the missing
+    hint through instead of filling in their own delay. Any other quota failure
+    without a provider hint (HTTP 402, a message that the quota or allowance is
+    used up) benches for 15 minutes. A quota a source derived itself (an account
+    allowance window, a daily counter, a busy lock) benches for at most 15
+    minutes; status still shows the reported reset.
+  - Only a provider context-length error (`request_context`) teaches a route an
+    input limit. A body byte cap, an HTTP 413 (`request_size`) or a reply cut at
+    the output limit does not. Routing history drops limits stored by older
+    versions once, since some were learned from such replies.
   - Local request-shape refusals (`failureReason` `request_*`: unsupported
     tools, a tool schema, oversized prompts exceeding a route's context or byte
     limit, or tool conversation the adapter refused before any provider was

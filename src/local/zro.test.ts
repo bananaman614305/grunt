@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { BrowserSquire, setup } from './setup.js';
 import { Sources } from './source.js';
+import type { SourceError } from './source.js';
+import { cooldownsAfter } from './fixtures/rate-limit-cooldown.js';
 import { SourceAvailability } from './source-availability.js';
 import { SourceStatus } from './source-status.js';
 import { createLocalApp } from './api.js';
@@ -293,6 +295,30 @@ it.each([false, true])('keeps the provider retry hint after a real 429 whether o
       .rejects.toMatchObject({ code: 'quota', retryAfter: 30, ...(exhausted ? { message: 'tokenharbor reports that its free allowance is exhausted' } : {}) });
     expect(source.quotaWindow()).toEqual({ startedAt: Date.parse('2026-11-15T03:04:18Z'), resetAt: now + 86400000 });
     expect(fetcher).toHaveBeenCalledTimes(2);
+  } finally { await source.close(); }
+});
+
+it.each([
+  [true, [900]],
+  [false, [60, 120]]
+])('benches an exhausted allowance without a reset time for fifteen minutes, and escalates a bare 429 from a minute (exhausted=%s)', async (exhausted, holds) => {
+  const path = await directory();
+  await recordDataSharingConsent(path, ['tokenharbor']);
+  await writeTokenHarborGrant(grant, path);
+  // The allowance reply has no usable reset time and the 429 has no Retry-After.
+  const fetcher = vi.fn<typeof fetch>(async url => String(url).endsWith('/free-tier')
+    ? Response.json({ models_enabled: true, exhausted })
+    : new Response(null, { status: 429 }));
+  const source = new DeclarativeApi('tokenharbor', { directory: path, fetcher, now: () => Date.parse('2026-11-21T03:04:18Z') });
+  try {
+    const failures: SourceError[] = [];
+    for (const _ of holds) {
+      const failure = await source.complete({ ...payload, tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000)).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ code: 'quota', retryAfter: undefined, diagnostics: { httpStatus: 429 } });
+      expect((failure as SourceError).quotaExhausted).toBe(exhausted || undefined);
+      failures.push(failure as SourceError);
+    }
+    expect(await cooldownsAfter('tokenharbor', failures)).toEqual(holds);
   } finally { await source.close(); }
 });
 

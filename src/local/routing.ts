@@ -17,7 +17,7 @@ import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { badToolReply, MAX_BENCH_SECONDS, providerQuotaHint, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
+import { badToolReply, MAX_BENCH_SECONDS, providerQuotaHint, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, bareRateLimit, RATE_LIMIT_BASE_SECONDS, QUOTA_BACKOFF_SECONDS, withRoutingWorkload } from './routing-history.js';
 import type { RoutingWorkload } from './routing-history.js';
 
 const exec = promisify(execFile);
@@ -168,13 +168,15 @@ export class StickyRouter {
   // Consecutive slow upstream failures per source (SlowUpstreamPolicy). A success since the last one resets the
   // count; a failure inside the cooldown it earned (a parallel straggler) is the same episode and does not escalate.
   private slow = new Map<string, { count: number; at: number; until: number }>();
-  private slowUpstreamSeconds(id: string, policy: SlowUpstreamPolicy, admittedAt = this.now()) {
-    const at = this.now(), previous = this.slow.get(id);
+  // Bare HTTP 429 rate limits escalate the same way, from a short pause up to the quota backoff.
+  private rateLimited = new Map<string, { count: number; at: number; until: number }>();
+  private slowUpstreamSeconds(id: string, policy: SlowUpstreamPolicy, admittedAt = this.now(), episodes = this.slow) {
+    const at = this.now(), previous = episodes.get(id);
     const fresh = !previous || (this.observation.routingRecoveryAt(id) ?? 0) > previous.at;
     if (previous && !fresh && Math.min(at, admittedAt) < previous.until) return Math.max(1, Math.ceil((previous.until - at) / 1000));
     const count = fresh ? 1 : previous.count + 1;
     const seconds = Math.min(policy.maxSeconds, policy.baseSeconds * 2 ** Math.min(count - 1, 20));
-    this.slow.set(id, { count, at, until: at + seconds * 1000 });
+    episodes.set(id, { count, at, until: at + seconds * 1000 });
     return seconds;
   }
   async recordFailure(id: string, failure: SourceError, toolProbe = false, admittedAt = this.now()) {
@@ -184,10 +186,14 @@ export class StickyRouter {
     if (localRequestRefusal(failure)) return;
     const wasBenched = this.benched(id);
     if (failure.code === 'quota') {
-      // Honor the provider's own reset hint; without one, bench briefly and let the next request test it.
+      // A bare rate limit (no retry time) starts at one minute and doubles per repeat. A provider's own quota
+      // reply honors its reset hint. Anything else, including a reset the source derived itself, benches for at
+      // most MAX_BENCH_SECONDS and the next real request tests the route again.
       const hint = failure.retryAfter;
-      const cap = providerQuotaHint(failure) ? MAX_UPSTREAM_RETRY_SECONDS : MAX_BENCH_SECONDS;
-      const seconds = hint !== undefined && Number.isFinite(hint) && hint >= 0 ? Math.min(cap, hint) : MAX_BENCH_SECONDS;
+      const seconds = bareRateLimit(failure)
+        ? this.slowUpstreamSeconds(id, { baseSeconds: RATE_LIMIT_BASE_SECONDS, maxSeconds: Math.min(QUOTA_BACKOFF_SECONDS, MAX_BENCH_SECONDS) }, admittedAt, this.rateLimited)
+        : hint !== undefined && Number.isFinite(hint) && hint >= 0 ? Math.min(providerQuotaHint(failure) ? MAX_UPSTREAM_RETRY_SECONDS : MAX_BENCH_SECONDS, hint)
+          : MAX_BENCH_SECONDS;
       await this.observation.failureBackoff(id, failure, seconds, false, toolProbe, admittedAt);
     }
     else if (failure.code === 'logged_out' || failure.code === 'not_installed') {
@@ -896,8 +902,10 @@ export class StickyRouter {
           if (failure.output) task.output = failure.output;
           signal.throwIfAborted();
           if (recoveryBudgetFailures.has(failure)) throw failure;
-          // A named source has no other route to try: report its own failure, not an empty pool.
-          if (explicit && !localRequestRefusal(failure) || !canReplay(failure)) throw failure;
+          if (!canReplay(failure)) throw failure;
+          // A named source has no other route to try: report its own failure, not an empty pool. That includes
+          // a reply cut at the output budget, which is not a context refusal.
+          if (explicit && (!localRequestRefusal(failure) || failure.diagnostics?.failureReason === 'length')) throw failure;
           const elapsed = Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
           failedAttemptMs += elapsed;
           if (!explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0 && failedAttemptMs >= failedAttemptBudgetMs) {

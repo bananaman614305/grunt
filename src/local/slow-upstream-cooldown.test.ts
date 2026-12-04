@@ -119,3 +119,23 @@ it('millionseek opts in with a longer first cooldown than the default and a boun
   expect(source.firstOutputMs).toBeGreaterThan(48000);
   expect(source.firstOutputMs).toBeLessThan(125000);
 });
+const rateLimit = (status = 429, retryAfter?: number) => new SourceError('quota', 'rate limited', retryAfter, undefined, { httpStatus: status, transport: 'http', endpointLabel: 'chat.completions' });
+it('benches a bare 429 for one minute, doubles each repeat up to fifteen minutes, resets after success, and caps other quota benches', async () => {
+  const t = setup(false);
+  const seen: number[] = [];
+  for (let i = 0; i < 8; i++) {
+    const seconds = await t.benched('kilo', rateLimit());
+    seen.push(seconds);
+    t.advance(seconds * 1000 + 1);
+  }
+  expect(seen).toEqual([60, 120, 240, 480, 900, 900, 900, 900]);
+  await t.status.complete(t.sources[1]!, request, new AbortController().signal);
+  t.advance(1);
+  expect(await t.benched('kilo', rateLimit())).toBe(60);
+  // Retry-After wins; 402 or a quota error without HTTP 429 benches for fifteen minutes.
+  t.advance(60_001);
+  expect(await t.benched('kilo', rateLimit(429, 90))).toBe(90);
+  t.advance(91_000);
+  expect(await t.benched('kilo', rateLimit(402))).toBe(MAX_BENCH_SECONDS);
+  expect(await t.benched('millionseek', new SourceError('quota', 'daily quota exhausted'))).toBe(MAX_BENCH_SECONDS);
+});
