@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { dispatchLane } from '../model-gate.js';
 import { randomUUID } from 'node:crypto';
 import { quotaRetryAfter } from './quota-timing.js';
 
@@ -164,6 +165,8 @@ export function observeAccountAvailable(source: string) {
 
 export function observeAttemptDispatch({ maxOutputTokens, constrained = false, ...details }: Pick<DiagnosticEvent, 'model' | 'account'> & { maxOutputTokens?: number | undefined; constrained?: boolean }) {
   const current = currentDiagnosticContext();
+  // The model gate charges a dispatch's outcome to the model actually requested.
+  if (typeof details.model === 'string' && details.model) dispatchLane.getStore()?.dispatched?.(details.model);
   if (current?.attemptModel) {
     delete current.attemptModel.served;
     if (isDiagnosticModel(details.model)) current.attemptModel.dispatched = details.model;

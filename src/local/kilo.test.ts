@@ -862,3 +862,15 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
     await textPool.close();
   }
 });
+it('admits a model on the first catalog read that reaches the 128K floor', async () => {
+  const rows = [{ ...model(), context_length: 127999 }];
+  const f = fixture({ catalogRows: rows });
+  const start = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+  try {
+    expect(await f.source.available()).toBe(false);
+    rows[0]!.context_length = 128000;
+    clock.mockReturnValue(start + KILO_CATALOG_CACHE_MS + 1);
+    expect(await f.source.available()).toBe(true);
+  } finally { clock.mockRestore(); }
+});

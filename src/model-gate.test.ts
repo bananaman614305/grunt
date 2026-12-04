@@ -106,7 +106,9 @@ describe('model gate', () => {
   it('keeps trial models out of feeds for clients that give every listed model full weight', () => {
     const kilo = bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!;
     const mixed = { ...kilo, model: undefined, models: ['particle-ai/particle-1:free', 'z-ai/glm-5.4:free', 'house-auto:free'] };
-    const full = validateRegistry({ ...bundledRegistry, adapters: [...bundledRegistry.adapters.filter(adapter => adapter.id !== 'kilo'), mixed, orca, houseCli] });
+    // House Auto gets an unscored registry record of its own, which must not make it releasable.
+    const records = [...bundledModels, { family: 'House Auto', aliases: ['house-auto:free'], context: { tokens: 262144, url: 'https://example.com/models', checkedAt: '2026-12-04' } }];
+    const full = validateRegistry({ ...bundledRegistry, modelFamilies: records, adapters: [...bundledRegistry.adapters.filter(adapter => adapter.id !== 'kilo'), mixed, orca, houseCli] });
     const released = validateRegistry(releasedModelFeed(full));
     const aliases = new Set(released.modelFamilies!.flatMap(record => record.aliases));
     // The admitted provider spelling is added; the unscored ones are not.
@@ -114,6 +116,7 @@ describe('model gate', () => {
     expect(aliases.has('z-ai/glm-5.4:free')).toBe(true);
     expect(aliases.has('qoder-auto')).toBe(false);
     expect(aliases.has('house-auto:free')).toBe(false);
+    expect(released.modelFamilies!.some(record => record.family === 'House Auto')).toBe(false);
     expect(released.adapters.map(adapter => adapter.id)).not.toContain(houseCli.id);
     // Models released clients already listed stay; new trial models leave the pool.
     expect(released.adapters.find(adapter => adapter.id === 'kilo')?.models).toEqual(['particle-ai/particle-1:free', 'z-ai/glm-5.4:free']);

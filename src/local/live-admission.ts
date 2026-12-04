@@ -69,12 +69,20 @@ export function routeLanes(ids: readonly string[], registry: Registry, evidence:
   };
   const compare = (pair: Pair, base: { success: number; toolFaultRate: number }) =>
     `success ${percent(pair.stats.success)} vs ${percent(base.success)}, tool faults ${percent(pair.stats.toolFaultRate)} vs ${percent(base.toolFaultRate)} over ${pair.stats.samples} requests`;
-  // Demotions are judged against every measured benchmark peer; promotions only
-  // against the peers that kept their place.
+  // Every comparison uses only peers that kept their place. Demoting a peer can
+  // only raise the baseline, so repeat until no further model is demoted.
   const demoted = new Map<Pair, string>();
-  for (const pair of benchmarked) {
-    const base = measured(pair) ? baseline(pair, new Set()) : undefined;
-    if (base && (pair.stats.success < base.success - DEMOTE_GAP || pair.stats.toolFaultRate > base.toolFaultRate + DEMOTE_GAP)) demoted.set(pair, `demoted: ${compare(pair, base)}`);
+  for (let changed = true; changed;) {
+    changed = false;
+    const excluded = new Set(demoted.keys());
+    for (const pair of benchmarked) {
+      if (demoted.has(pair)) continue;
+      const base = measured(pair) ? baseline(pair, excluded) : undefined;
+      if (base && (pair.stats.success < base.success - DEMOTE_GAP || pair.stats.toolFaultRate > base.toolFaultRate + DEMOTE_GAP)) {
+        demoted.set(pair, `demoted: ${compare(pair, base)}`);
+        changed = true;
+      }
+    }
   }
   const excluded = new Set(demoted.keys());
   const result = new Map<string, RouteLanes>(ids.map(id => [id, { full: false, trial: false, models: [] }]));
@@ -100,11 +108,15 @@ export function routeLanes(ids: readonly string[], registry: Registry, evidence:
   return result;
 }
 
-// Status line for one route: its full-lane and trial-lane models with reasons.
+// Status line for one route: its full-lane and trial-lane models with reasons,
+// bounded so a large pool cannot overflow the status response.
+export const ADMISSION_REASON_MAX = 400;
 export function describeLanes(lanes: RouteLanes): { grade: 'admitted' | 'trial'; reason: string } | undefined {
   if (!lanes.models.length) return undefined;
   const single = lanes.models.length === 1;
   const text = (lane: DispatchLane) => lanes.models.filter(entry => entry.lane === lane).map(entry => single ? entry.reason : `${entry.model}: ${entry.reason}`).join('; ');
-  if (!lanes.full) return { grade: 'trial', reason: text('trial') };
-  return { grade: 'admitted', reason: lanes.trial ? `${text('full')}; trial share for ${text('trial')}` : text('full') };
+  let reason = !lanes.full ? text('trial') || 'no live model in its admitted lane'
+    : lanes.trial ? `${text('full')}; trial share for ${text('trial')}` : text('full');
+  if (reason.length > ADMISSION_REASON_MAX) reason = `${reason.slice(0, ADMISSION_REASON_MAX - 1)}…`;
+  return { grade: lanes.full ? 'admitted' : 'trial', reason };
 }

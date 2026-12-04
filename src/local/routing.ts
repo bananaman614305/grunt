@@ -51,6 +51,8 @@ export const HEDGE_AFTER_MS = 10000;
 export const MAX_FAILED_ATTEMPT_BUDGET_MS = 45000;
 export const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 const DEGRADED_HEALTH_RANK = 1.5;
+// How long a route's missing lane model keeps it out of that lane (model gate).
+const LANE_MISS_MS = 60_000;
 // Draw weight multipliers. A degraded route keeps a small share of traffic next to healthy peers, and an
 // emulated-tool route a reduced share next to open native tool routes, so each can show it recovered.
 export const DEGRADED_SHARE = 0.1;
@@ -236,24 +238,47 @@ export class StickyRouter {
   listed(id: string) { return this.registered(id) && this.options.registry().adapters.some(a => a.id === id && !scoutRetired(a, this.now())); }
   // Live outcomes of automatic dispatches, by route and served model (live-admission.ts).
   readonly modelEvidence = new ModelEvidence(() => this.now());
+  // A route whose live catalog had no model in a lane is not offered that lane
+  // again until this passes; a success in the lane clears it.
+  private laneMisses = new Map<string, number>();
   // Model gate lanes of every configured route and model.
   lanes(): Map<string, RouteLanes> {
-    return routeLanes(this.sources.map(source => source.id), this.options.registry(), this.modelEvidence);
+    const lanes = routeLanes(this.sources.map(source => source.id), this.options.registry(), this.modelEvidence);
+    const now = this.now();
+    for (const [key, until] of this.laneMisses) {
+      if (until <= now) { this.laneMisses.delete(key); continue; }
+      const [id, lane] = key.split('\n') as [string, DispatchLane];
+      const entry = lanes.get(id);
+      if (entry) entry[lane] = false;
+    }
+    return lanes;
   }
   // Runs one automatic dispatch so the source can choose only models in its lane,
-  // and records the outcome against the model that served (or would have served) it.
+  // and charges the outcome to the model the provider was asked for.
   private async dispatchInLane(id: string, lane: DispatchLane, lanes: Map<string, RouteLanes>, dispatch: () => Promise<Completion>) {
-    const context: LaneContext = { lane, laneOf: (route, model) => lanes.get(route)?.models.find(entry => entry.model === model)?.lane };
-    const candidates = lanes.get(id)?.models.filter(entry => entry.lane === lane).map(entry => entry.model) ?? [];
-    const attribute = (served?: string) => served && candidates.includes(served) ? served : candidates[0];
+    const models = lanes.get(id)?.models ?? [];
+    const known = (model: string | undefined) => model !== undefined && models.some(entry => entry.model === model) ? model : undefined;
+    const inLane = models.filter(entry => entry.lane === lane).map(entry => entry.model);
+    let requested: string | undefined;
+    const context: LaneContext = {
+      lane, laneOf: (route, model) => lanes.get(route)?.models.find(entry => entry.model === model)?.lane,
+      // A pool that rotates records each model it asks; the outcome belongs to the last one.
+      dispatched: model => { requested = model; }
+    };
+    const key = `${id}\n${lane}`;
     try {
       const result = await dispatchLane.run(context, dispatch);
-      const model = attribute(result.servedModel);
+      const model = known(requested) ?? known(result.servedModel) ?? (inLane.length === 1 ? inLane[0] : undefined);
       if (model) this.modelEvidence.record(id, model, true);
+      this.laneMisses.delete(key);
       return result;
     } catch (error) {
       const failure = error instanceof SourceError ? error : undefined;
-      const model = attribute();
+      if (failure?.diagnostics?.failureReason === 'request_model') this.laneMisses.set(key, this.now() + LANE_MISS_MS);
+      // Only a model that received the request can fail it. A single-model route
+      // whose source does not report dispatches is charged for provider failures.
+      const providerFailure = failure && (failure.code === 'upstream' || failure.code === 'timeout') && !localRequestRefusal(failure);
+      const model = known(requested) ?? (providerFailure && inLane.length === 1 ? inLane[0] : undefined);
       if (model && failure && failure.code !== 'cancelled' && failure.code !== 'quota' && !localRequestRefusal(failure)) {
         this.modelEvidence.record(id, model, false, failure.diagnostics?.failureReason === 'response_tools' || badToolReply(failure));
       }
@@ -764,7 +789,9 @@ export class StickyRouter {
         if (lanes) {
           const has = (id: string, wanted: DispatchLane) => lanes.get(id)?.[wanted] === true;
           const bound = eligible.find(candidate => candidate.source.id === task.source);
-          if (bound && task.lane && has(bound.source.id, task.lane)) lane = task.lane;
+          // A full-lane session keeps its route. A trial session gets the same
+          // allocation on every turn: it stays only when the roll lands on trial.
+          if (bound && task.lane === 'full' && has(bound.source.id, 'full')) lane = 'full';
           else {
             const full = eligible.filter(candidate => has(candidate.source.id, 'full'));
             const trials = eligible.filter(candidate => has(candidate.source.id, 'trial'));
@@ -773,7 +800,8 @@ export class StickyRouter {
               const cut = 1 - TRIAL_SHARE;
               if (laneRoll >= cut) {
                 lane = 'trial';
-                eligible = [trials[Math.min(trials.length - 1, Math.floor((laneRoll - cut) / TRIAL_SHARE * trials.length))]!];
+                eligible = [bound && trials.includes(bound) ? bound : trials[Math.min(trials.length - 1, Math.floor((laneRoll - cut) / TRIAL_SHARE * trials.length))]!];
+                laneDraw = (laneRoll - cut) / TRIAL_SHARE;
               } else {
                 lane = 'full';
                 eligible = full;
@@ -945,6 +973,12 @@ export class StickyRouter {
           };
           const fail = async (source: Source, failure: SourceError, admittedAt: number) => {
             if (failure.code === 'cancelled') return;
+            if (lanes && failure.diagnostics?.failureReason === 'request_model') {
+              // The live catalog has no model in this lane; the route may still serve the other one.
+              attempted.delete(source.id);
+              skipped.set(source.id, { detail: 'no live model in the drawn model gate lane' });
+              return;
+            }
             if (localRequestRefusal(failure)) {
               refused.add(source.id);
               if (sizeRefusal(failure)) {

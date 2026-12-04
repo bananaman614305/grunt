@@ -52,7 +52,10 @@ it.each([
   { status: 'failed', retired: false },
   // A benchmark-admitted model outside the route's pool cannot be served by it.
   { status: 'ok', models: ['z-ai/glm-5.4'], retired: true, route: 'runcrate' },
-  { status: 'ok', models: ['z-ai/glm-5.4', 'deepseek-ai/DeepSeek-V4.1-Flash'], retired: false, route: 'runcrate' }
+  { status: 'ok', models: ['z-ai/glm-5.4', 'deepseek-ai/DeepSeek-V4.1-Flash'], retired: false, route: 'runcrate' },
+  // The pool model is listed but its published context is below the 128K floor.
+  { status: 'ok', models: ['deepseek-ai/DeepSeek-V4.1-Flash'], contexts: { 'deepseek-ai/DeepSeek-V4.1-Flash': 65536 }, retired: true, route: 'runcrate' },
+  { status: 'ok', models: ['deepseek-ai/DeepSeek-V4.1-Flash'], contexts: { 'deepseek-ai/DeepSeek-V4.1-Flash': 128000 }, retired: false, route: 'runcrate' }
 ])('reports retirement only on a complete catalog with no model from the route pool (%j)', async ({ route = 'kilo', ...fixture }) => {
   const registry = baseRegistry();
   const before = structuredClone(registry);

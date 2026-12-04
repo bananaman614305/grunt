@@ -130,14 +130,20 @@ can have models in both lanes. When a dispatch has eligible routes in both
 lanes, one roll sends 5% of dispatches to the trial lane, picked evenly among
 its routes before health ranking, so a degraded or demoted route still collects
 outcomes. The other 95% draw among routes with a full-lane model. A dispatch can
-serve only models in its lane; a pool whose live catalog has none refuses that
-dispatch locally (`request_model`) without benching the route. Hedges and
-backups are full-lane only. A sticky session keeps the lane it was drawn in.
-Explicit requests ignore lanes.
+serve only models in its lane. A pool whose live catalog has none refuses that
+dispatch locally (`request_model`) without benching the route; the same request
+can then use the route's other lane, and the route is not offered the missing
+lane for a minute. Hedges and backups are full-lane only. A full-lane session
+keeps its route; a session on a trial route gets the same 5% roll on every turn
+and moves to a full-lane route when the roll lands there. Explicit requests
+ignore lanes.
 
-Live evidence is kept per route and served model, and only outcomes from the
-last six hours count. Peers are benchmark-admitted models with at least 20 fresh
-outcomes that are not themselves demoted. A trial model is promoted to the full
+Live evidence is kept per route and model, and only outcomes from the last six
+hours count. Each outcome is charged to the model the provider was last asked
+for in that dispatch; a failure before any provider request is charged to none.
+Peers are benchmark-admitted models with at least 20 fresh outcomes that are not
+themselves demoted; demotion is repeated against the remaining peers until no
+further model drops. A trial model is promoted to the full
 lane when its success rate is within 5 points of the peers' median, it succeeds
 at least 80% of the time, its tool-fault rate is no more than 5 points above the
 peers', and its served context is known and at least 128K; it returns to trial
@@ -149,8 +155,9 @@ restarts. `usegrunt status` shows each route's lanes and the reasons.
 Gate-aware clients read `https://grunt.run/v8/registry.json`, which carries the
 records and every adapter. The v7 and older feeds go to released clients, which
 give every listed model full weight, so they list only the aliases those clients
-already had plus provider spellings of benchmark-admitted models, and leave
-other models out of adapter pools.
+already had (`RELEASED_ALIASES` in `src/registry.ts`) plus benchmark-admitted
+models and their provider spellings, and leave other models, including newly
+recorded unscored ones, out of adapter pools.
 
 The registry tool-call check (`scripts/qualify-tool-route.mjs`) still runs before
 a route is listed. Grunt runs no synthetic coding tasks.
@@ -561,7 +568,8 @@ observations in Actions. A draft PR carries the evidence for newly free models,
 probation, or suggested retirement, including dated probe results, fleet fault counts,
 and distinct-install counts for each observed day (up to 14 days). A missing
 fleet sample is recorded as null. Protected and unsupported catalogs remain
-inconclusive. A complete catalog with no model from the route's pool is evidence for
+inconclusive. A complete catalog with no model from the route's pool that the gate
+would route (graded with the catalog's published context) is evidence for
 retirement. A disappearing model must have appeared in a previous catalog, and
 only a complete catalog can establish that it disappeared. The scout owns
 registry changes, and CI validates the registry schema.

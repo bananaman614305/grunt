@@ -1,4 +1,4 @@
-import { admittedModels, type Registry } from '../registry.js';
+import { admittedModels, modelGrades, type Registry } from '../registry.js';
 import { dispatchLane, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
@@ -197,10 +197,12 @@ export class Kilo implements Source {
   }
   private get now() { return (this.options.now ?? Date.now)(); }
   private async verify(signal: AbortSignal): Promise<KiloCatalog> {
-    // The catalog check covers every routable model; each dispatch then keeps to its lane.
-    const routable = dispatchLane.exit(() => admittedModels(this.id, this.options.registry?.()));
-    const models = typeof this.options.models === 'function' ? this.options.models() : this.options.models ?? routable;
-    const modelsKey = JSON.stringify([models, routable]);
+    // The catalog check grades every listed model with the context the fresh
+    // catalog publishes, so a model that just reached the floor is admitted on
+    // this read; each dispatch then keeps to its lane.
+    const configured = typeof this.options.models === 'function' ? this.options.models() : this.options.models;
+    const models = configured ?? modelGrades(this.id, this.options.registry?.()).map(entry => entry.model);
+    const modelsKey = JSON.stringify(models);
     const now = this.now;
     if (this.cachedModels?.modelsKey === modelsKey && now >= this.cachedModels.at && now - this.cachedModels.at < KILO_CATALOG_CACHE_MS) {
       return this.cachedModels.catalog;

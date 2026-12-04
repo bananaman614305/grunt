@@ -4,7 +4,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
 import { extractCatalogTokenLimits } from '../src/local/source-contract.ts';
-import { benchmarkRejects, gradeModel } from '../src/model-gate.ts';
+import { gradeModel } from '../src/model-gate.ts';
 import { bundledModels, candidateErrors, publishedV5Registry, validateRegistry } from '../src/registry.ts';
 
 const publicModels = {
@@ -448,9 +448,14 @@ async function probe(url) {
     if (!Array.isArray(body.data) || !body.data.every(m => typeof m?.id === 'string') || body.incomplete === true || body.complete === false || body.has_more || body.next || body.next_page_token || body.nextPageToken) return { status: 'incomplete catalog' };
     const expired = body.data.filter(m => m.expiration_date && Date.parse(m.expiration_date) <= Date.now()).map(m => m.id);
     const models = body.data.map(m => m.id);
+    // Published context sizes decide whether a pool model can still route (MIN_SERVED_CONTEXT).
+    const contexts = Object.fromEntries(body.data.flatMap(m => {
+      const tokens = extractCatalogTokenLimits(m)?.contextWindow;
+      return tokens === undefined ? [] : [[m.id, tokens]];
+    }));
     const free = body.data.filter(frontierOffer).map(m => m.id);
     const paid = body.data.filter(isCatalogOfferPaid).map(m => m.id);
-    return { status: 'ok', http: response.status, models, free, paid, expired };
+    return { status: 'ok', http: response.status, models, contexts, free, paid, expired };
   } catch (error) { return { status: error.code === 'refused' ? 'unavailable' : 'failed' }; }
 }
 
@@ -818,7 +823,8 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     );
     // The route can serve only its configured pool, so only a pool model the gate does not reject counts.
     const pool = adapter.models ?? (adapter.model ? [adapter.model] : []);
-    if (!report.retirement && hasCompleteCatalog(result) && !pool.some(id => result.models.includes(id) && !benchmarkRejects(id, families))) {
+    const served = id => typeof result.contexts?.[id] === 'number' ? result.contexts[id] : undefined;
+    if (!report.retirement && hasCompleteCatalog(result) && !pool.some(id => result.models.includes(id) && gradeModel(id, families, served(id)).grade !== 'rejected')) {
       report.retirement = 'complete catalog contains no model from the route\'s pool';
       report.evictionSpeed = 'immediate';
     }

@@ -168,5 +168,10 @@ export function gradeModel(model: string, records: readonly ModelRecord[], serve
 // serves an unscored model on full-weight traffic. Explicit requests, probes and
 // setup run outside any lane and may use every routable model.
 export type DispatchLane = 'full' | 'trial';
-export interface LaneContext { lane: DispatchLane; laneOf: (route: string, model: string) => DispatchLane | undefined }
+export interface LaneContext {
+  lane: DispatchLane;
+  laneOf: (route: string, model: string) => DispatchLane | undefined;
+  // Called for every provider request the dispatch makes, with the model it asked for.
+  dispatched?: (model: string) => void;
+}
 export const dispatchLane = new AsyncLocalStorage<LaneContext>();

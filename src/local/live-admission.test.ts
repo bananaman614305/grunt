@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { admittedModels, bundledRegistry, type Adapter, type Registry } from '../registry.js';
 import { noteServedContext } from '../model-gate.js';
-import { DEMOTE_GAP, LIVE_MIN_SAMPLES, LIVE_WINDOW_MS, ModelEvidence, PROMOTE_GAP, routeLanes, TRIAL_SHARE } from './live-admission.js';
+import { ADMISSION_REASON_MAX, DEMOTE_GAP, LIVE_MIN_SAMPLES, LIVE_WINDOW_MS, ModelEvidence, PROMOTE_GAP, routeLanes, TRIAL_SHARE } from './live-admission.js';
+import { observeAttemptDispatch } from './diagnostic-types.js';
 import { Sources, SourceError, type ModelRequest, type Source } from './source.js';
 import { StickyRouter } from './routing.js';
 import { SourceStatus, type RouteHealth } from './source-status.js';
@@ -56,6 +57,16 @@ describe('live admission', () => {
     const demotedPeer = routeLanes(ids, registry, evidence({ 'flash-a': { samples: 40, success: 1 }, glm: { samples: 40, success: 0.5 }, house: { samples: 40, success: 0.85 } }));
     expect(lane(demotedPeer, 'glm')).toMatchObject({ lane: 'trial', basis: 'live', reason: 'demoted: success 50% vs 100%, tool faults 0% vs 0% over 40 requests' });
     expect(lane(demotedPeer, 'house')).toMatchObject({ lane: 'trial', reason: 'below admitted routes: success 85% vs 100%, tool faults 0% vs 0% over 40 requests' });
+  });
+
+  it('compares a demotion only against peers that kept their place', () => {
+    const five: Registry = { ...bundledRegistry, adapters: ['a', 'b', 'c', 'd', 'e'].map(id => adapter(id, 'deepseek-v4.1-flash')) };
+    const store = new ModelEvidence();
+    const rate: Record<string, number> = { a: 1, b: 1, c: 0, d: 0, e: 0.6 };
+    for (const [id, success] of Object.entries(rate)) for (let i = 0; i < 40; i++) store.record(id, 'deepseek-v4.1-flash', i < success * 40);
+    const lanes = routeLanes(Object.keys(rate), five, store);
+    expect(Object.keys(rate).map(id => lanes.get(id)!.models[0]!.lane)).toEqual(['full', 'full', 'trial', 'trial', 'trial']);
+    expect(lanes.get('e')!.models[0]!.reason).toBe('demoted: success 60% vs 100%, tool faults 0% vs 0% over 40 requests');
   });
 
   it('demotes a benchmark-admitted model whose fresh outcomes fall clearly below its peers', () => {
@@ -156,10 +167,62 @@ describe('routing with the model gate', () => {
     const serve = (draw: number) => new StickyRouter([mixed], { registry: () => pool, random: () => draw }).complete(request, AbortSignal.timeout(2000));
     await expect(serve(0.5)).resolves.toMatchObject({ text: 'deepseek-v4.1-flash-free' });
     await expect(serve(0.97)).resolves.toMatchObject({ text: 'big-pickle' });
-    // With only the unscored model live, a full-lane dispatch refuses instead of serving it.
+    // With only the unscored model live, the full-lane dispatch refuses without
+    // serving it, and the same request then runs in the trial lane.
     catalog = ['big-pickle'];
-    await expect(serve(0.5)).rejects.toThrow();
-    expect(vi.mocked(mixed.complete)).toHaveBeenCalledTimes(3);
+    const router = new StickyRouter([mixed], { registry: () => pool, random: () => 0.5 });
+    await expect(router.complete(request, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'big-pickle' });
+    expect(vi.mocked(mixed.complete)).toHaveBeenCalledTimes(4);
+    expect(router.cooldown('opencode')).toBeUndefined();
+    // The next request goes straight to the trial lane while the miss is fresh.
+    expect(router.lanes().get('opencode')).toMatchObject({ full: false, trial: true });
+    await expect(router.complete({ ...request, sessionId: 'next' }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'big-pickle' });
+    expect(vi.mocked(mixed.complete)).toHaveBeenCalledTimes(5);
+  });
+
+  it('charges a failure only to the model the provider was asked for', async () => {
+    const zro = bundledRegistry.adapters.find(entry => entry.id === 'zro')!;
+    const pool: Registry = { ...bundledRegistry, adapters: [{ ...zro, model: 'z-ai/glm-5.4', models: ['z-ai/glm-5.4', 'deepseek-v4.1-flash-free', 'moonshotai/kimi-k3.1-pro'] }] };
+    let rotation: string[] = [];
+    const rotating: Source = { id: 'zro', inferenceOnly: true, available: async () => true, complete: vi.fn(async () => {
+      for (const model of rotation) observeAttemptDispatch({ model });
+      throw new SourceError('upstream', 'provider failed', undefined, undefined, { httpStatus: 503 });
+    }) };
+    const router = new StickyRouter([rotating], { registry: () => pool, random: () => 0.5 });
+    // The pool tried GLM 5.4, then rotated to DeepSeek; only DeepSeek's reply failed the request.
+    rotation = ['z-ai/glm-5.4', 'deepseek-v4.1-flash-free'];
+    await expect(router.complete(request, AbortSignal.timeout(2000))).rejects.toThrow();
+    expect(router.modelEvidence.stats('zro', 'deepseek-v4.1-flash-free')).toMatchObject({ samples: 1, success: 0 });
+    expect(router.modelEvidence.stats('zro', 'z-ai/glm-5.4').samples).toBe(0);
+    expect(router.modelEvidence.stats('zro', 'moonshotai/kimi-k3.1-pro').samples).toBe(0);
+    // A failure before any model was asked is charged to none.
+    rotation = [];
+    await expect(router.complete({ ...request, sessionId: 'second' }, AbortSignal.timeout(2000))).rejects.toThrow();
+    expect(['z-ai/glm-5.4', 'deepseek-v4.1-flash-free', 'moonshotai/kimi-k3.1-pro'].map(model => router.modelEvidence.stats('zro', model).samples)).toEqual([0, 1, 0]);
+  });
+
+  it('applies the trial share to every turn of a session on a trial route', async () => {
+    const draws = [0.99, 0.5, 0.99, 0.99];
+    const router = new StickyRouter([source('zro'), source('runcrate')], { registry: () => only('zro', 'runcrate'), random: () => draws.shift() ?? 0.5 });
+    const turn = () => router.complete({ ...request, sessionId: 'same-session' }, AbortSignal.timeout(2000));
+    await expect(turn()).resolves.toEqual({ text: 'runcrate' });
+    // The next turn's roll favors the full lane, so the session leaves the trial route.
+    await expect(turn()).resolves.toEqual({ text: 'zro' });
+    // A full-lane session keeps its route whatever the roll says.
+    await expect(turn()).resolves.toEqual({ text: 'zro' });
+    await expect(turn()).resolves.toEqual({ text: 'zro' });
+  });
+
+  it('keeps status readable for a large pool', async () => {
+    const opencode = bundledRegistry.adapters.find(entry => entry.id === 'opencode')!;
+    const models = [1, 2, 3, 4].map(n => `house/${'very-long-unscored-model-name-'.repeat(6)}${n}`);
+    const pool = new Sources([source('opencode')], { registry: () => ({ ...bundledRegistry, adapters: [{ ...opencode, models }] }), random: () => 0.5 });
+    pools.push(pool);
+    const snapshot = parseStatus(JSON.parse(JSON.stringify(pool.status())));
+    const admission = snapshot.sources.find(row => row.id === 'opencode')?.admission;
+    expect(admission?.grade).toBe('trial');
+    expect(admission!.reason.length).toBeLessThanOrEqual(ADMISSION_REASON_MAX);
+    expect(admission!.reason.endsWith('…')).toBe(true);
   });
 
   it('records the served model of each automatic dispatch and promotes on fresh evidence', async () => {

@@ -374,20 +374,31 @@ export function admittedModels(source: string | Adapter, registry: Registry = bu
   const lane = dispatchLane.getStore();
   return lane ? ordered.filter(model => lane.laneOf(id, model) === lane.lane) : ordered;
 }
-// Released clients (v7 and earlier feeds) give every listed alias full weight.
-// Their projection lists only the aliases those clients already had, plus provider
-// spellings of benchmark-admitted models, and leaves out adapter models outside
-// that set; an adapter left with no model is left out.
+// The aliases released clients (v7 and earlier feeds) already gave full weight
+// before the model gate. Their feeds keep these and add only models the gate
+// admits; any other model, including a newly recorded unscored one, stays out.
+export const RELEASED_ALIASES: ReadonlySet<string> = new Set([
+  'deepseek-v4.1-flash-free', 'deepseek-v4.1-flash', 'deepseek-v4.1-flash:free', 'deepseek-ai/DeepSeek-V4.1-Flash', 'deepseek-ai/deepseek-v4.1-flash',
+  'deepseek-flash-starter', 'deepseek-v4-1-flash-economy-free', 'DeepSeek-V4.1-Flash-1017-Free', 'darus/deepseek-v4.1-flash-1017-FREE',
+  'gtw/deepseek-v4.1-flash-1017-FREE', 'particle-ai/particle-1:free', 'zai-glm-5-3-flash-vibe-free', 'community/morriszdweck/glm-5.3-flash-free',
+  'z-ai/glm-5.3-flash:free', 'qwen/qwen4-max:free', 'stepfun/step-3.7-flash:free', 'big-pickle'
+]);
+// Released clients give every listed alias full weight. Their projection lists
+// RELEASED_ALIASES and models the gate admits (record aliases and provider
+// spellings), leaves every other model out of adapter pools, and drops an
+// adapter left with no model.
 export function releasedModelFeed(registry: Registry): Registry {
   const records = registry.modelFamilies ?? bundledModels;
-  const families = records.filter(record => !record.aliases.some(alias => benchmarkRejects(alias, records)))
-    .map(({ family, aliases }) => ({ family, aliases: [...aliases] }));
+  const releasable = (model: string) => !benchmarkRejects(model, records)
+    && (RELEASED_ALIASES.has(model) || gradeModel(model, records).grade === 'admitted');
+  const families = records.map(({ family, aliases }) => ({ family, aliases: aliases.filter(releasable) }));
   const listed = new Set(families.flatMap(record => record.aliases));
   for (const model of new Set(registry.adapters.flatMap(adapterModels))) {
-    if (listed.has(model) || gradeModel(model, records).grade !== 'admitted') continue;
-    const matched = findModelRecord(model, records)!;
-    const target = families.find(record => record.family === matched.family);
-    if (target) { target.aliases.push(model); listed.add(model); }
+    if (listed.has(model) || !releasable(model)) continue;
+    const matched = findModelRecord(model, records);
+    const target = matched && families.find(record => record.family === matched.family);
+    if (target) target.aliases.push(model); else families.push({ family: model, aliases: [model] });
+    listed.add(model);
   }
   const adapters = registry.adapters.flatMap(adapter => {
     const models = adapterModels(adapter).filter(model => listed.has(model));
@@ -395,7 +406,7 @@ export function releasedModelFeed(registry: Registry): Registry {
     if (adapter.models) return [{ ...adapter, models, ...(adapter.model !== undefined ? { model: models.includes(adapter.model) ? adapter.model : models[0]! } : {}) }];
     return [adapter];
   });
-  return { ...registry, modelFamilies: families, adapters };
+  return { ...registry, modelFamilies: families.filter(record => record.aliases.length), adapters };
 }
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
 export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
