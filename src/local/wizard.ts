@@ -744,7 +744,9 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     const previous = ((await actions.installedSources?.(installedConfigRoot(), registry))?.split(',') ?? [])
       .filter(id => id && !disabledAdapters.has(id) && !isRegistryRetired(registry, id));
     squire?.useRegistry?.(() => registry);
-    const defaults = registry.adapters.filter(adapter => isSupportedAdapter(adapter) && !isRegistryRetired(registry, adapter.id)).map(adapter => adapter.id);
+    const defaults = registry.adapters.filter(adapter =>
+      adapter.id !== 'reflection-beam' && isSupportedAdapter(adapter) && !isRegistryRetired(registry, adapter.id)
+    ).map(adapter => adapter.id);
     const requested = add ? [add] : (await Promise.all(defaults.map(async id => {
       if (!await readProviderRefusal(installedConfigRoot(), id)) return id;
       table.set('source', id, 'off (account refused)');

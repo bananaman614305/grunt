@@ -752,8 +752,8 @@ it.each([
   let driver: Parameters<BrowserSquire['useSignupAgent']>[0];
   vi.spyOn(squire, 'useSignupAgent').mockImplementation(agent => { driver = agent; });
   vi.spyOn(console, 'log').mockImplementation(() => {});
-  const stub = actions(['opencode', 'reflection-beam']);
-  if (!approved) stub.approveDataSharing.mockResolvedValue({ approved: ['reflection-beam'], skipped: [] });
+  const stub = actions(['opencode', 'zro']);
+  if (!approved) stub.approveDataSharing.mockResolvedValue({ approved: ['zro'], skipped: [] });
   const attempts = new Map<string, number>();
   const driven: string[] = [];
   stub.setupFallbacks.mockImplementation(async options => {
@@ -780,7 +780,7 @@ it.each([
   // A signup that could not continue is not retried for a hand-off.
   if (initial === 'deferred') await expect(running).rejects.toThrow('No adapters passed verification');
   else await running;
-  expect(driven).toEqual(approved && initial !== 'deferred' ? ['reflection-beam:opencode:free'] : []);
+  expect(driven).toEqual(approved && initial !== 'deferred' ? ['zro:opencode:free'] : []);
   expect(attempts.get('opencode')).toBe(1);
 });
 

@@ -40,7 +40,7 @@ let dir: string;
 let consentDir: string;
 beforeEach(async () => { consentDir = await mkdtemp(join(tmpdir(), 'grunt-wizard-consent-')); vi.stubEnv('GRUNT_CONFIG_DIR', consentDir); });
 afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); if (dir) await rm(dir, { recursive: true, force: true }); await rm(consentDir, { recursive: true, force: true }); });
-const defaultIds = () => bundledRegistry.adapters.filter(adapter => !scoutRetired(adapter)).map(adapter => adapter.id);
+const defaultIds = () => bundledRegistry.adapters.filter(adapter => adapter.id !== 'reflection-beam' && !scoutRetired(adapter)).map(adapter => adapter.id);
 const sharingIds = () => dataSharingPolicies(defaultIds()).map(policy => policy.provider);
 const approvedBatch = async ({ providers }: { providers: readonly string[] }) => ({ approved: dataSharingPolicies(providers).map(policy => policy.provider), skipped: [] });
 it('adds the Pi provider without removing user providers and preserves it on repeat setup', async () => {
@@ -449,9 +449,12 @@ it('connects Kilo and restarts the daemon before reporting success', async () =>
 });
 it('adds the anonymous Reflection route without asking for a Squire login', async () => {
   const actions = stubActions([]);
+  const defaults = stubActions([]);
+  await wizard(undefined, defaults);
+  expect(defaults.setupFallbacks.mock.calls.flatMap(([options]) => options.adapters)).not.toContain('reflection-beam');
   await wizard('reflection-beam', actions);
   expect(actions.connectSquire).not.toHaveBeenCalled();
-  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['reflection-beam'], expect.objectContaining({ dataSharingApproved: sharingIds() }));
+  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['reflection-beam'], expect.objectContaining({ dataSharingApproved: expect.arrayContaining(['reflection-beam']) }));
   expect(actions.checkFallbackServices).toHaveBeenCalledWith(expect.any(Array), expect.any(Number), expect.any(Function), ['reflection-beam']);
 });
 it('adds the portable Antseed source without an unrelated browser sign-in', async () => {
