@@ -551,7 +551,7 @@ export class StickyRouter {
       const adapter = this.adapter(id);
       if (!adapter || !this.registered(id)) return 'not_listed';
       if (!adapter.modalities.includes('text') || imageRequired && !adapter.modalities.includes('image')) return 'input_unsupported';
-      const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, adapter) : undefined;
+      const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source) : undefined;
       if (toolBlock) return toolBlock;
       if (scoutRetired(adapter, this.now()) || this.retired(id)) return 'retired';
       if (this.trialBusy(id)) return 'trial_in_progress';
@@ -593,7 +593,7 @@ export class StickyRouter {
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
             continue;
           }
-          const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source, adapter) : undefined;
+          const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source) : undefined;
           if (toolBlock) { skip(source.id, toolBlock); continue; }
           if (source.acceptsRequest && !source.acceptsRequest(requestFor(source.id))) {
             skip(source.id, 'context_not_approved');
@@ -722,7 +722,7 @@ export class StickyRouter {
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
           const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model)
             && !this.options.unrouted?.has(source.id)
-            && (!toolsRequired || !toolRouteBlockReason(source, this.adapter(source.id)))
+            && (!toolsRequired || !toolRouteBlockReason(source))
             && this.imageListed(source.id));
           const toolRefusedCount = [...refused].filter(id => !sizeRefused.has(id)).length;
           const requestRefusedRoutes = [...new Set([...refused, ...sizeRefused])];

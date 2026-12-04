@@ -1442,8 +1442,10 @@ to use the raw base registry or the v1 through v4 projections.
 
 The daemon synchronizes on startup and on the
 [router loop schedule](router.md#3-slow-loop-hot-add-and-scout-mapping) with
-If-None-Match. Admission-aware daemons fetch the adapter list and model families
-together from `https://grunt.run/v7/registry.json`. Humans maintain the provider
+If-None-Match. Current daemons fetch the adapter list and model families
+together from `https://grunt.run/v7/registry.json`. The scout tests providers before
+adding them to the registry. A listed route can serve a live model from its
+configured pool when the alias is allowlisted. Humans maintain the provider
 aliases in `registry/models.json` through pull requests. Update affected adapter
 pools in the same change when removing an alias. Earlier pool-aware daemons fetch
 `https://grunt.run/v6/registry.json`. Both projections use the pool from Kilo's adapter entry.

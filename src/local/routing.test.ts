@@ -948,35 +948,21 @@ it('fails over when a tool-capable route emits a tool-forbidding refusal and rec
   }
 });
 
-it.each([undefined, false])('reports when a bridged CLI requires qualification (toolQualified=%s)', async toolQualified => {
-  const bridged: Source = { ...source('opencode'), inferenceOnly: true, supportsFunctionTools: true, jsonToolBridge: true };
-  const adapter = { ...bundledRegistry.adapters.find(a => a.id === bridged.id)!, fit: 'possible' as const, toolQualified };
-  const observe = vi.fn();
-  const router = new StickyRouter([bridged], { registry: () => ({ ...bundledRegistry, adapters: [adapter] }), observe });
-  await expect(router.complete({ ...request, tools: piTools }, AbortSignal.timeout(1000))).rejects.toBeInstanceOf(PoolExhaustedError);
-  expect(observe).toHaveBeenCalledWith(bridged.id, 'tool_qualification_required', true);
-  expect(bridged.complete).not.toHaveBeenCalled();
-});
-
-it('draws a qualified CLI and respects tool-only quarantine', async () => {
-  const native: Source = { ...source('kilo'), supportsFunctionTools: true };
-  const bridged: Source = { ...source('opencode'), inferenceOnly: true, supportsFunctionTools: true, jsonToolBridge: true };
-  const adapters = [
-    { ...bundledRegistry.adapters.find(a => a.id === bridged.id)!, toolQualified: true },
-    { ...bundledRegistry.adapters.find(a => a.id === native.id)!, fit: 'possible' as const }
-  ];
-  const pool = new Sources([bridged, native], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, now: () => 10_000 });
-  const tools = { ...request, tools: piTools };
-  const complete = (sessionId: string) => pool.complete({ ...tools, sessionId }, AbortSignal.timeout(1000));
+it('routes tools to a listed JSON bridge and backs it off after a tool fault', async () => {
+  const bridge: Source = { ...source('opencode'), inferenceOnly: true, supportsFunctionTools: true, jsonToolBridge: true };
+  const adapters = bundledRegistry.adapters.filter(adapter => adapter.id === bridge.id);
+  const now = 10_000;
+  const pool = new Sources([bridge], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, now: () => now });
+  const complete = (sessionId: string) => pool.complete({ ...request, tools: piTools, sessionId }, AbortSignal.timeout(1000));
   try {
-    await Promise.all([pool.available(native), pool.available(bridged)]);
-      await expect(complete('native-open')).resolves.toEqual({ text: 'kilo done' });
-      vi.mocked(native.complete).mockRejectedValueOnce(new SourceError('quota', 'daily limit', 3600));
-    await expect(complete('cli-draw')).resolves.toEqual({ text: 'opencode done' });
+    await pool.available(bridge);
+    await expect(complete('bridge-session')).resolves.toEqual({ text: 'opencode done' });
 
-    vi.mocked(bridged.complete).mockRejectedValueOnce(new SourceError('upstream', 'bad tool call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
-    await expect(complete('cli-draw')).rejects.toBeInstanceOf(PoolExhaustedError);
-    expect(bridged.complete).toHaveBeenCalledTimes(2);
+    vi.mocked(bridge.complete).mockRejectedValueOnce(new SourceError('upstream', 'bad tool call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
+    await expect(complete('bridge-session')).rejects.toBeInstanceOf(PoolExhaustedError);
+    expect(pool.status().sources[0]).toMatchObject({ toolRoutable: false, retryAt: now + 30_000 });
+    await expect(complete('fresh-tool-session')).rejects.toBeInstanceOf(PoolExhaustedError);
+    expect(bridge.complete).toHaveBeenCalledTimes(2);
     await expect(pool.complete({ ...request, sessionId: 'fresh-text' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode done' });
   } finally { await pool.close(); }
 });
@@ -985,7 +971,7 @@ it('prefers a ready native route in the fixed chain only for automatic tool requ
   const bridged: Source = { ...source('opencode'), inferenceOnly: true, supportsFunctionTools: true, jsonToolBridge: true };
   const native: Source = { ...source('kilo'), supportsFunctionTools: true };
   const adapters = [native, bridged].map(provider => ({
-    ...bundledRegistry.adapters.find(a => a.id === provider.id)!, fit: 'possible' as const, toolQualified: provider === bridged
+    ...bundledRegistry.adapters.find(a => a.id === provider.id)!, fit: 'possible' as const
   }));
   const pool = new Sources([bridged, native]);
   pool.setChainRegistry(() => ({ ...bundledRegistry, adapters }));
@@ -1017,10 +1003,7 @@ it.each([true, false])('preserves fixed-chain native tool preference (bridge acc
   const middle: Source = { ...source('zro'), supportsFunctionTools: true };
   const nativePeer: Source = { ...source('kilo'), supportsFunctionTools: true };
   const providers = [bridge, middle, nativePeer];
-  const adapters = providers.map(provider => ({
-    ...bundledRegistry.adapters.find(adapter => adapter.id === provider.id)!,
-    toolQualified: provider === bridge
-  }));
+  const adapters = providers.map(provider => bundledRegistry.adapters.find(adapter => adapter.id === provider.id)!);
   const pool = new Sources(providers);
   pool.setChainRegistry(() => ({ ...bundledRegistry, adapters }));
   try {
@@ -1042,7 +1025,7 @@ it.each([true, false])('prefers a native peer for the first stalled-request hedg
   const native: Source = { ...source('kilo'), supportsFunctionTools: true, inferenceOnly: true };
   const providers = [primary, bridged, native];
   const adapters = providers.map(provider => ({
-    ...bundledRegistry.adapters.find(a => a.id === provider.id)!, fit: 'possible' as const, toolQualified: provider === bridged
+    ...bundledRegistry.adapters.find(a => a.id === provider.id)!, fit: 'possible' as const
   }));
   const pool = new Sources(providers, { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, hedgeAfterMs: 10 });
   const app = createLocalApp(pool);

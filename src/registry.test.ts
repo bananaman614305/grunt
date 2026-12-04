@@ -153,20 +153,17 @@ it('preserves released model pools, labels and retirements when projecting an el
   }
 });
 
-it('keeps boolean tool qualification in the current feed and preserves it in compatibility feeds', () => {
-  const adapters = bundledRegistry.adapters.map(adapter => adapter.id === 'opencode' || adapter.id === 'zro'
-    ? { ...adapter, toolQualified: adapter.id === 'opencode' }
+it.each([true, false, 'legacy'])('reads registries with a legacy toolQualified value of %s', toolQualified => {
+  const adapters = bundledRegistry.adapters.map(adapter => adapter.id === 'opencode'
+    ? { ...adapter, toolQualified }
     : adapter);
-  const registry = { ...bundledRegistry, adapters };
-  const current = publishedRegistry(validateRegistry(registry));
-  expect(current.adapters.find(adapter => adapter.id === 'opencode')?.toolQualified).toBe(true);
-  expect(current.adapters.find(adapter => adapter.id === 'zro')?.toolQualified).toBe(false);
-  expect(adapterErrors({ ...adapters.find(adapter => adapter.id === 'opencode'), toolQualified: 'true' }))
-    .toContainEqual(expect.objectContaining({ field: 'toolQualified' }));
+  const current = validateRegistry({ ...bundledRegistry, adapters });
+  expect(current.adapters.find(adapter => adapter.id === 'opencode')).toEqual(bundledRegistry.adapters.find(adapter => adapter.id === 'opencode'));
   for (const publish of [publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
-    const feed = validateRegistry(publish(registry));
-    expect(feed.adapters.find(adapter => adapter.id === 'zro')).toBeDefined();
-    expect(feed.adapters.find(adapter => adapter.id === 'opencode')).toMatchObject({ fit: 'possible', toolQualified: true });
+    const feed = validateRegistry(publish(current));
+    const opencode = feed.adapters.find(adapter => adapter.id === 'opencode');
+    expect(opencode).toMatchObject({ fit: 'possible' });
+    expect(opencode).not.toHaveProperty('toolQualified');
   }
 });
 
@@ -743,9 +740,9 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
   const { execFileSync } = await import('node:child_process');
   execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', join(path, 'in.json'), '--publish', join(path, 'out.json')]);
   const written = JSON.parse(await readFile(join(path, 'out.json'), 'utf8')) as { adapters: Adapter[] };
-  expect(written.adapters.map(adapter => adapter.id)).not.toContain('zro');
-  // Neither route has a scout record next to this input.
-  expect(written.adapters).toEqual([]);
+  const writtenIds = written.adapters.map(adapter => adapter.id);
+  expect(writtenIds).not.toContain('zro');
+  expect(writtenIds).toContain('tokenharbor');
 });
 
 it('restores the legacy publication floor from Pages after withdrawal with the clock behind the cached feed', async () => {
@@ -857,9 +854,11 @@ it('validates structural candidate blockedGate walls, explicitly forbids captcha
   const { execFileSync } = await import('node:child_process');
   for (const [flag, file] of [['--publish-v1', 'v1.json'], ['--publish-v2', 'v2.json'], ['--publish-v3', 'v3.json'], ['--publish', 'v4.json'], ['--publish-v5', 'v5.json']] as const) {
     const outPath = join(path, file);
-    // A previously admitted route can disappear solely because its receipt was removed.
+    // A cached legacy feed can be ahead of the source publication and still carry the old verdict.
     const priorTime = '2099-01-01T00:00:00.000Z';
-    await writeFile(outPath, JSON.stringify({ ...publishedV1Registry(registry), published: priorTime }));
+    const previous = publishedV1Registry(registry);
+    const adapters = previous.adapters.map(adapter => adapter.id === 'opencode' ? { ...adapter, toolQualified: true } : adapter);
+    await writeFile(outPath, JSON.stringify({ ...previous, adapters, published: priorTime }));
     execFileSync(process.execPath, ['--import', 'tsx', 'src/registry.ts', inputPath, flag, outPath], { stdio: 'pipe' });
     const written = validateRegistry(JSON.parse(await readFile(outPath, 'utf8')));
     expect(Date.parse(written.published)).toBe(Date.parse(priorTime) + 1);

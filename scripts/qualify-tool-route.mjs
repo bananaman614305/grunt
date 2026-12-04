@@ -1,5 +1,3 @@
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
@@ -141,84 +139,6 @@ function assertToolCall(message, step, history, sample) {
   check(isDeepStrictEqual(args, step.args), 'Tool arguments do not match the task or the prior tool result');
   check(sample.finishReason === 'tool_calls', 'Expected a tool_calls finish reason');
   return call.id;
-}
-
-export function passedInstalledQualification(report, source, model, adapterSha256) {
-  if (!/^[0-9a-f]{64}$/.test(adapterSha256 ?? '') || report?.mode !== 'grunt' || report.target !== source || report.qualified !== true || !Array.isArray(report.turns)) return false;
-  const expected = scenarios().flatMap(scenario => scenario.steps.map((step, i) => ({
-    scenario: scenario.name, turn: i + 1, toolChoice: typeof step.choice === 'string' ? step.choice : step.name
-  })));
-  return report.turns.length === expected.length && expected.every((step, i) => {
-    const observed = report.turns[i];
-    return observed?.passed === true && observed.model === model && observed.adapterSha256 === adapterSha256 && observed.scenario === step.scenario
-      && observed.turn === step.turn && observed.toolChoice === step.toolChoice
-      && Number.isFinite(observed.ttftMs) && observed.ttftMs >= 0 && observed.ttftMs < firstTokenLimitMs;
-  });
-}
-
-export async function readAdmissions(directory) {
-  const files = await readdir(directory).catch(error => {
-    if (error.code === 'ENOENT') return [];
-    throw error;
-  });
-  const receipts = [];
-  for (const name of files.filter(file => /^\d{4}-\d{2}-\d{2}\.json$/.test(file)).sort()) {
-    const report = JSON.parse(await readFile(join(directory, name), 'utf8'));
-    receipts.push(...(report.admissions ?? []));
-  }
-  return receipts;
-}
-
-const publicModels = {
-  opencode: 'https://opencode.ai/zen/v1/models', kilo: 'https://ai-gateway.kilo.ai/api/v1/models',
-  'mistral-vibe': 'https://api.mistral.ai/v1/models', livekit: 'https://agent-gateway.livekit.cloud/v1/models',
-  pollinations: 'https://gen.pollinations.ai/v1/models', beatapi: 'https://api.beatapi.io/v1/models',
-  hermes: 'https://inference-api.nousresearch.com/v1/models',
-  nous: 'https://inference-api.nousresearch.com/v1/models', numes: 'https://api.numes.ai/api/v1/models',
-  inferbase: 'https://api.inferbase.ai/v1/models', tokenrouter: 'https://api.tokenrouter.com/v1/models',
-  kyrune: 'https://kyrune.com/api/v1/models', axforge: 'https://api.axforge.ai/v1/models',
-  zro: 'https://zro.moonmath.ai/v1/models', tokenharbor: 'https://tokenharbor.ai/v1/models',
-  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/models',
-  zai: 'https://api.z.ai/api/paas/v4/models'
-};
-
-export function hasCompleteCatalog(catalogProbe) {
-  if (!catalogProbe || typeof catalogProbe !== 'object' || catalogProbe.status !== 'ok') return false;
-  if (
-    catalogProbe.incomplete === true
-    || catalogProbe.complete === false
-    || catalogProbe.has_more
-    || catalogProbe.next
-    || catalogProbe.nextPageToken
-    || catalogProbe.next_page_token
-  ) {
-    return false;
-  }
-  return Array.isArray(catalogProbe.models)
-    && catalogProbe.models.every(id => typeof id === 'string' && id.length > 0);
-}
-
-export function endpoint(registry, adapter) {
-  const id = typeof adapter === 'string' ? adapter : adapter.id;
-  const api = (typeof adapter === 'object' && adapter ? adapter.declarative : undefined)
-    ?? registry.openAiMigrations?.[id]
-    ?? registry.declarativeMigrations?.[id];
-  const path = api?.modelsEndpoint ?? api?.compatibleApi?.catalogAvailabilityPath;
-  if (api?.baseUrl && path && !path.includes('{')) return new URL(path, api.baseUrl).href;
-  return publicModels[id];
-}
-
-export function hasAdmission(adapter, receipts, fingerprint) {
-  const models = adapter.models ?? (adapter.model ? [adapter.model] : []);
-  const config = fingerprint(adapter);
-  return models.length > 0 && receipts.some(receipt =>
-    receipt?.adapter?.id === adapter.id && fingerprint(receipt.adapter) === config
-    && receipt.signupOk === true && !receipt.blockedGate && Boolean(adapter.signup && adapter.hints || ['opencode', 'kilo'].includes(adapter.id))
-    && receipt.catalog?.adapterSha256 === config && receipt.catalog.complete === true
-    && hasCompleteCatalog(receipt.catalog) && typeof receipt.catalog.endpoint === 'string' && receipt.catalog.endpoint === endpoint({}, adapter)
-    && Array.isArray(receipt.catalog.models) && Array.isArray(receipt.qualifications)
-    && models.every(model => receipt.catalog.models.includes(model)
-      && receipt.qualifications.some(report => passedInstalledQualification(report, adapter.id, model, config))));
 }
 
 export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher = fetch }) {

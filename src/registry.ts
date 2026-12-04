@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
-import { resolve, dirname } from 'node:path';
+import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
 
@@ -275,8 +275,6 @@ export interface Adapter {
   signup?: string;
   model?: string;
   models?: string[];
-  // Set after the adapter passes the coding tool-call qualification probe.
-  toolQualified?: boolean;
   status?: 'active' | 'expiring' | 'inactive';
   expires?: string;
   // Optional page-by-page notes for the free signup: the controls to press and
@@ -358,9 +356,9 @@ function readModelFamilies(value: unknown): ModelFamily[] {
 const packagedModels = new URL('./registry/models.json', import.meta.url);
 declare const GRUNT_MODEL_FAMILIES: unknown;
 export const bundledModels = readModelFamilies(typeof GRUNT_MODEL_FAMILIES !== 'undefined' ? GRUNT_MODEL_FAMILIES : JSON.parse(readFileSync(existsSync(packagedModels) ? packagedModels : new URL('../registry/models.json', import.meta.url), 'utf8')));
-// Routing weight and the qualification verdict change at promotion. All execution settings must match.
+// Routing weight does not affect the installed configuration exercised by the probe.
 export function qualificationFingerprint(adapter: Adapter): string {
-  const { weight: _weight, toolQualified: _verdict, ...settings } = adapter;
+  const { weight: _weight, ...settings } = adapter;
   const serialized = JSON.stringify(settings, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
   return createHash('sha256').update(serialized).digest('hex');
@@ -371,7 +369,7 @@ export function admittedModels(source: string | Adapter, registry: Registry = bu
   return (adapter?.models ?? (adapter?.model ? [adapter.model] : [])).filter(model => aliases.has(model));
 }
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
-export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'toolQualified', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
+export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
 export const DECLARATIVE_FIELDS = [
   'baseUrl', 'apiPath', 'modelsEndpoint', 'zeroPriceCheck', 'stream', 'disclosure', 'policyVersion', 'policyUrl', 'name',
   'minContextLength', 'account', 'catalog', 'dailyQuotaError', 'publicContextOnly', 'directKeyPrefix',
@@ -592,7 +590,6 @@ export const ADAPTER_RULES = {
   signup: 'must be an https URL without credentials; required and public DNS only for a declarative adapter',
   model: `must be a non-blank string; required (at most ${MODEL_MAX} characters) for a declarative adapter; a single-model shipped adapter keeps its shipped model`,
   models: `must list allowlisted models: 1 to ${MODELS_MAX} distinct aliases`,
-  toolQualified: 'must be a boolean based on the coding tool-call qualification probe',
   status: `must be one of ${STATUSES.join(', ')}`,
   expires: 'must be a YYYY-MM-DD day; required for a declarative adapter',
   hints: `must be non-blank text of at most ${HINTS_MAX} characters; required for a declarative adapter`,
@@ -1011,7 +1008,6 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   check(a.model === undefined || nonBlank(a.model) && aliases.has(a.model), 'model');
   check(a.models === undefined || Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
     && a.models.every(id => aliases.has(id)) && (a.model === undefined || a.models.includes(a.model)) && new Set(a.models).size === a.models.length, 'models');
-  check(a.toolQualified === undefined || typeof a.toolQualified === 'boolean', 'toolQualified');
   check(a.status === undefined || STATUSES.includes(a.status as never), 'status');
   check(a.hints === undefined || hintsValid(a.hints), 'hints');
   check(a.expires === undefined || dayValid(a.expires), 'expires');
@@ -1164,6 +1160,8 @@ export function validateRegistry(value: unknown): Registry {
   }
   const result = structuredClone(value as Registry);
   for (const adapter of result.adapters) {
+    // Accept previous feeds without carrying the legacy verdict into the daemon or new feeds.
+    delete (adapter as Adapter & { toolQualified?: unknown }).toolQualified;
     if (!adapter.model && adapter.models?.[0] && (isDeclarativeAdapter(adapter) || isDeclarativeAppAdapter(adapter))) adapter.model = adapter.models[0];
   }
   if (!skipped.size) return result;
@@ -1275,7 +1273,7 @@ function legacyLabels(registry: Registry, kiloPool = false): Registry {
     const entry = !models ? adapter : supportsPool ? pool : { ...scalar, model: models[0]! };
     const weight = Math.abs(totals[entry.tier] - TIER_TOTALS[entry.tier]) < 1e-9 ? entry.weight
       : entry.weight * TIER_TOTALS[entry.tier] / totals[entry.tier];
-    return { ...entry, weight, fit: legacyGreat.has(adapter.id) ? 'great' : 'possible', toolQualified: adapter.toolQualified === true };
+    return { ...entry, weight, fit: legacyGreat.has(adapter.id) ? 'great' : 'possible' };
   }) };
 }
 
@@ -1392,18 +1390,6 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
   return changed ? { ...registry, adapters } : registry;
 }
 
-// Only used by the release tools. Receipts are not distributed to the daemon.
-export async function registryForRelease(registry: Registry, directory: string): Promise<Registry> {
-  const verifier = new URL('../scripts/qualify-tool-route.mjs', import.meta.url);
-  const { readAdmissions, hasAdmission } = await import(verifier.href);
-  const receipts = await readAdmissions(directory);
-  const resolved = resolveRegistryMigrations(registry);
-  const eligible = new Set(resolved.adapters.filter(entry => hasAdmission(entry, receipts, qualificationFingerprint)).map(entry => entry.id));
-  const withheld = registry.adapters.filter(entry => !eligible.has(entry.id));
-  return validateRegistry({ ...registry, adapters: registry.adapters.filter(entry => eligible.has(entry.id)).map(entry => ({ ...entry, toolQualified: true })),
-    ...(withheld.length ? { retired: [...new Set([...(registry.retired ?? []), ...withheld.map(entry => entry.id)])] } : {}) });
-}
-
 function writePublication(output: string, feed: Registry) {
   if (existsSync(output)) {
     const previous = JSON.parse(readFileSync(output, 'utf8'));
@@ -1424,10 +1410,7 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
   const input = process.argv[2] ?? 'registry/adapters.json';
   const data: unknown = JSON.parse(readFileSync(input, 'utf8'));
   const canonical = resolve(input) === fileURLToPath(new URL('../registry/adapters.json', import.meta.url));
-  const receipts = resolve(dirname(input), 'scouting');
-  const inventory = canonical ? validateLegacyRegistry(data) : validateRegistry(data);
-  const publishing = process.argv.some(arg => arg.startsWith('--publish'));
-  const registry = publishing ? await registryForRelease(inventory, receipts) : inventory;
+  const registry = canonical ? validateLegacyRegistry(data) : validateRegistry(data);
   // `tsx src/registry.ts <input> --publish <output>` writes the v4 compatibility feed.
   // `tsx src/registry.ts <input> --publish-v3 <output>` omits v4 declarativeApp fields (seedFiles, logoutArgs) for 0.10.26.
   // `tsx src/registry.ts <input> --publish-v2 <output>` also restricts image/cloudflare to what 0.10.22 to 0.10.25 accept.
@@ -1440,8 +1423,7 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v5 <output>');
     const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
     const base = withMcpToolProxies(validateLegacyRegistry(data));
-    const extended = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
-    const v5 = await registryForRelease(extended, receipts);
+    const v5 = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
     const feed = poolFeed ? publishedV6Registry(v5) : v5;
     const projected = admissionFeed ? validateRegistry({ ...feed, modelFamilies: bundledModels }) : legacyLabels(feed, poolFeed);
     writePublication(output, projected);

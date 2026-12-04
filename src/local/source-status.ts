@@ -296,7 +296,6 @@ export class SourceStatus {
       case 'not_listed': return 'not in the active registry';
       case 'input_unsupported': return 'input type unsupported';
       case 'tools_unsupported': return 'function tools unsupported';
-      case 'tool_qualification_required': return 'coding tool-call qualification required';
       case 'context_not_approved': return 'request context needs approval';
       case 'request_too_large': return 'prompt exceeds route context or size limit';
       case 'pending_setup': return 'setup in progress';
