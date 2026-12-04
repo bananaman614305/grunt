@@ -291,10 +291,11 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   tests it; a success clears the refusal record if its request started
   after the refusal (a reply to an older request leaves a newer refusal in place).
   Each refusal record has a unique id. A success never deletes the record: it
-  writes a clearance naming the id it may clear (the record active when its
+  writes a clearance file for the id it may clear, one file per id (the record active when its
   request started, even in the same clock tick, or one this process recorded
   for an earlier request), so a late or paused clearance can never clear a
-  refusal written after it, in any process. A refusal seen only by an
+  refusal written after it, in any process, nor undo a newer refusal's
+  completed clearance. A refusal seen only by an
   availability read, setup or a maintenance check is recorded but advisory
   for routing. Any recorded refusal stops new signups until a success or
   `usegrunt add <provider> --force`.
