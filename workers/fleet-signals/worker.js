@@ -2,6 +2,7 @@ import registry from '../../registry/adapters.json';
 
 const allowed = new Set(registry.adapters.map(route => route.id));
 const windowMs = 15 * 60_000;
+const snapshotCacheControl = 'public, max-age=30';
 const maxBody = 32_768;
 
 async function readBatch(request) {
@@ -122,7 +123,7 @@ export class FleetSignalsDO {
     const body = JSON.stringify({ generatedAt: new Date(now).toISOString(), routes });
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
     const etag = '"' + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('') + '"';
-    return new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=30', ETag: etag } });
+    return new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': snapshotCacheControl, ETag: etag } });
   }
 }
 
@@ -134,7 +135,11 @@ export default {
     if (url.pathname !== '/v4/signals.json' || !['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 404 });
     const key = new Request(url.origin + url.pathname), cache = caches.default;
     let response = await cache.match(key);
-    if (!response) {
+    if (response) {
+      // Cache hits can inherit the zone's longer browser cache TTL.
+      response = new Response(response.body, response);
+      response.headers.set('Cache-Control', snapshotCacheControl);
+    } else {
       response = await stub.fetch(key);
       if (response.ok) ctx.waitUntil(cache.put(key, response.clone()));
     }

@@ -34,11 +34,11 @@ jobs:
           test "$redirect" = "302 $snapshot"
           curl -fsS --retry 8 --retry-all-errors --retry-max-time 180 "$snapshot" -o snapshot.json
           jq -e '(.generatedAt | type == "string") and (.routes | type == "object")' snapshot.json
-          test "$(curl -sSI -o headers -w '%{http_code}' "$snapshot")" = 200
+          # Reuse the connection so both checks see the same edge snapshot.
+          statuses=$(curl -sSI --etag-save etag -o headers -w '%{http_code} ' "$snapshot" --next \
+            -sS --etag-compare etag -o /dev/null -w '%{http_code}' "$snapshot")
+          test "$statuses" = "200 304"
           grep -Eiq '^cache-control:.*max-age=30([,[:space:]]|$)' headers
-          etag=$(sed -n 's/^etag: *//Ip' headers | tr -d '\r')
-          test -n "$etag"
-          test "$(curl -sS -o /dev/null -w '%{http_code}' -H "If-None-Match: $etag" "$snapshot")" = 304
           test "$(curl -sS -o /dev/null -w '%{http_code}' https://signals.grunt.run/)" = 404
           batch=$(jq -nc --arg hash "$(openssl rand -hex 32)" '{installHash:$hash,outcomes:[]}')
           test "$(curl -sS -o /dev/null -w '%{http_code}' --json "$batch" https://signals.grunt.run/v4/ping)" = 204

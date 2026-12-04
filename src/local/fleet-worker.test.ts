@@ -39,6 +39,7 @@ it('caps each installation, requires a quorum, checkpoints and serves a conditio
     const head = await send(new Request(url, { method: 'HEAD' }));
     expect(head.status).toBe(200);
     expect(await head.text()).toBe('');
+    cache.get(url)!.headers.set('cache-control', 'public, max-age=14400');
     const snapshot = await send(new Request(url));
     expect(head.headers.get('etag')).toBe(snapshot.headers.get('etag'));
     const prior = (await snapshot.json()).routes.kilo.prior;
