@@ -1,6 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { createPublicHttpsFetcher, hasNonZeroMonetaryField, isCatalogOfferZeroPrice } from '../src/local/declarative-api.ts';
 import { readBoundedJson } from '../src/local/http-transport.ts';
 import { bundledModels, candidateErrors, publishedV5Registry, validateRegistry } from '../src/registry.ts';
@@ -250,7 +250,8 @@ export function nextCaptchaBackoffMs(attempts) {
 function latestCandidateGate(candidate, previous) {
   const listed = candidate?.blockedGate;
   const observed = previous?.blockedGate;
-  const gate = observed && (!listed || parseTimestampMs(observed.checkedAt) > parseTimestampMs(listed.checkedAt))
+  const samePublishedGate = isDeepStrictEqual(previous?.publishedGateAtProbe, listed ?? null);
+  const gate = observed && (!listed || samePublishedGate || parseTimestampMs(observed.checkedAt) > parseTimestampMs(listed.checkedAt))
     ? observed : listed;
   return gate && parseTimestampMs(gate.checkedAt) <= parseTimestampMs(previous?.gateClearedAt) ? undefined : gate;
 }
@@ -294,7 +295,8 @@ export function screenCandidate(candidate, previous = undefined, liveProbe = und
         eligible: false,
         status: 'blocked_gate',
         reason: structuralWall,
-        blockedGate: updatedGate
+        blockedGate: updatedGate,
+        publishedGateAtProbe: candidate.blockedGate ?? null
       };
     }
     return {
@@ -364,7 +366,8 @@ export function screenCandidate(candidate, previous = undefined, liveProbe = und
       eligible: false,
       status: 'blocked_gate',
       reason: structuralWall,
-      blockedGate
+      blockedGate,
+      publishedGateAtProbe: candidate.blockedGate ?? null
     };
   }
 
@@ -841,7 +844,9 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
     if (screened.status === 'blocked_gate') {
       const priorGate = prev ? prev.blockedGate : candidate.blockedGate;
       const gateChanged = screened.blockedGate.reason !== priorGate?.reason || screened.blockedGate.notes !== priorGate?.notes;
-      const nextState = { ...prev, date, status: 'blocked_gate', blockedGate: screened.blockedGate };
+      const publishedGateAtProbe = screened.publishedGateAtProbe !== undefined ? screened.publishedGateAtProbe
+        : screened.blockedGate === prev?.blockedGate ? prev.publishedGateAtProbe : undefined;
+      const nextState = { ...prev, date, status: 'blocked_gate', blockedGate: screened.blockedGate, publishedGateAtProbe };
       delete nextState.captchaBackoff;
       state[candidate.id] = nextState;
       blockedGateCandidates.push({ id: candidate.id, signup: candidate.signup, blockedGate: screened.blockedGate });

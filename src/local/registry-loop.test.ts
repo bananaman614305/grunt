@@ -853,6 +853,38 @@ describe('CLI compatibility and structured runner output', () => {
     await expect(stat(followingReport)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  it('keeps a same-date gate observation until the published gate changes', async () => {
+    const dir = await makeTempDir();
+    const registryPath = join(dir, 'adapters.json'), historyPath = join(dir, 'history.json');
+    const registry = baseRegistry();
+    const axforge = registry.candidates!.find(candidate => candidate.id === 'axforge')!;
+    const publishedGate = axforge.blockedGate!;
+    expect(publishedGate.reason).toBe('card');
+    const observedGate = { reason: 'phone', checkedAt: publishedGate.checkedAt };
+    const fixtures = Object.fromEntries(registry.adapters.map(adapter => [adapter.id, healthyAdapterCatalog(adapter)]));
+    const sweep = (date: string, probes = {}) => JSON.parse(execFileSync(process.execPath, [
+      '--import', 'tsx', 'scripts/registry-drift-check.mjs', '--registry', registryPath, '--history', historyPath,
+      '--report', join(dir, `${date}.json`), '--date', date, '--fixtures', JSON.stringify(fixtures), '--probes', JSON.stringify(probes)
+    ], { encoding: 'utf8' }));
+    await writeFile(registryPath, JSON.stringify(registry));
+
+    const first = sweep('2026-12-05', { axforge: { blockedGate: observedGate } });
+    expect(first.blockedGateCandidates).toContainEqual(expect.objectContaining({ id: 'axforge', blockedGate: observedGate }));
+    const following = sweep('2026-12-06');
+    expect(following.blockedGateCandidates).toContainEqual(expect.objectContaining({ id: 'axforge', blockedGate: observedGate }));
+    await expect(stat(join(dir, '2026-12-06.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const correctedGate = { ...publishedGate, notes: 'Card requirement confirmed after another signup check.' };
+    axforge.blockedGate = correctedGate;
+    await writeFile(registryPath, JSON.stringify(registry));
+    const corrected = sweep('2026-12-07');
+    expect(corrected.blockedGateCandidates).toContainEqual(expect.objectContaining({ id: 'axforge', blockedGate: correctedGate }));
+    const report = JSON.parse(await readFile(join(dir, '2026-12-07.json'), 'utf8'));
+    expect(report.findings).toEqual([expect.objectContaining({ route: 'axforge', blockedGate: correctedGate })]);
+    sweep('2026-12-08');
+    await expect(stat(join(dir, '2026-12-08.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('enforces fresh failure buckets, complete model inventories, strict gate-clear proof, and independent 402 eviction through the CLI', async () => {
     const dir = await makeTempDir();
     const registryPath = join(dir, 'adapters.json');
