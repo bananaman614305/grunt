@@ -48,35 +48,32 @@ it('does not substitute another healthy provider when a maintenance route is lim
   expect(limited.complete).toHaveBeenCalledOnce();
 });
 
-it.each([[120, 120], [undefined, 3600]])('skips a maintenance quota until it expires (Retry-After: %s)', async (retryAfter, seconds) => {
-  let now = 1000;
+it.each([120, undefined])('shows a maintenance quota in status without benching the route (Retry-After: %s)', async retryAfter => {
+  const now = 1000;
   const limited = fake('zro'), fallback = fake('livekit');
   vi.mocked(limited.complete).mockRejectedValueOnce(new SourceError('quota', 'Synthetic quota', retryAfter));
   vi.mocked(fallback.complete).mockResolvedValue({ text: 'fallback' });
   const sources = new Sources([limited, fallback], { registry: () => bundledRegistry, now: () => now, random: () => 0 });
-  const retryAt = now + seconds * 1000;
-  expect(await sources.check('zro', signal())).toMatchObject({ outcome: 'failed', code: 'quota', retryAt });
-  expect(sources.status().sources[0]).toMatchObject({ state: 'limited', retryAt });
-  expect(await sources.complete(request('grunt'), signal())).toEqual({ text: 'fallback' });
-  expect(limited.complete).toHaveBeenCalledOnce();
-  expect(limited.available).not.toHaveBeenCalled();
-
-  now = retryAt;
-  expect(await sources.complete({ ...request('grunt'), userMessages: ['After retry'] }, signal())).toEqual({ text: 'hello' });
+  const retryAt = retryAfter === undefined ? undefined : now + retryAfter * 1000;
+  expect(await sources.check('zro', signal())).toEqual({ outcome: 'failed', code: 'quota', ...(retryAt === undefined ? {} : { retryAt }) });
+  expect(sources.status().sources[0]).toMatchObject({ state: 'limited', errorCode: 'quota' });
+  // Only a real request can bench a route: the next one still reaches it.
+  expect(sources.dispatchEligible('zro')).toBe(true);
+  expect(await sources.complete(request('grunt'), signal())).toEqual({ text: 'hello' });
   expect(limited.complete).toHaveBeenCalledTimes(2);
   expect(sources.status().sources[0]).toMatchObject({ state: 'ready' });
 });
 
-it('returns the maintenance quota delay when no other route can answer', async () => {
+it('lets the next real request reach a route whose maintenance check hit a quota', async () => {
   const limited = fake('zro');
   vi.mocked(limited.complete).mockRejectedValueOnce(new SourceError('quota', 'Synthetic quota', 120));
   const sources = new Sources([limited], { registry: () => bundledRegistry, now: () => 1000 });
   await sources.check('zro', signal());
-  await expect(sources.complete(request('grunt'), signal())).rejects.toMatchObject({ code: 'quota', retryAfter: 120 });
-  expect(limited.complete).toHaveBeenCalledOnce();
+  await expect(sources.complete(request('grunt'), signal())).resolves.toEqual({ text: 'hello' });
+  expect(limited.complete).toHaveBeenCalledTimes(2);
 });
 
-it('skips a source when maintenance observes quota during a pending availability check', async () => {
+it('does not bench a source when maintenance observes quota during a pending availability check', async () => {
   const limited = fake('zro'), fallback = fake('livekit');
   let finishAvailability!: (available: boolean) => void;
   vi.mocked(limited.available).mockImplementationOnce(() => new Promise(resolve => { finishAvailability = resolve; }));
@@ -90,8 +87,8 @@ it('skips a source when maintenance observes quota during a pending availability
   } finally {
     finishAvailability(true);
   }
-  expect(await pending).toEqual({ text: 'fallback' });
-  expect(limited.complete).toHaveBeenCalledOnce();
+  expect(await pending).toEqual({ text: 'hello' });
+  expect(limited.complete).toHaveBeenCalledTimes(2);
 });
 
 it('counts a recent real user reply without generating more inference, even if another source is busy', async () => {
@@ -162,7 +159,7 @@ it('does not reuse a success older than one day or a success superseded by a fai
   expect(await sources.check('kilo', signal())).toMatchObject({ outcome: 'passed', evidence: 'reply' });
   expect(source.complete).toHaveBeenCalledTimes(2);
   vi.mocked(source.complete).mockRejectedValueOnce(new SourceError('upstream', 'Synthetic failure'));
-  await expect(sources.complete(request('kilo'), signal())).rejects.toThrow('No eligible adapter');
+  await expect(sources.complete(request('kilo'), signal())).rejects.toThrow('Synthetic failure');
   expect(await sources.check('kilo', signal())).toMatchObject({ outcome: 'deferred' });
   expect(source.complete).toHaveBeenCalledTimes(3);
 });
@@ -210,11 +207,11 @@ it('does not let an earlier accepted maintenance reply clear a newer user quota 
     .mockRejectedValueOnce(new SourceError('quota', 'Synthetic newer quota failure', 120));
   const checked = sources.check('kilo', signal());
   await vi.waitFor(() => expect(source.complete).toHaveBeenCalledOnce());
-  await expect(sources.complete(request('kilo'), signal())).rejects.toThrow('No eligible adapter');
+  await expect(sources.complete(request('kilo'), signal())).rejects.toThrow('Synthetic newer quota failure');
   finish({ text: 'Earlier accepted reply' });
   expect(await checked).toMatchObject({ outcome: 'deferred', code: 'quota' });
   expect(sources.status().sources[0]).toMatchObject({ state: 'limited', errorCode: 'quota' });
-  await expect(sources.complete({ ...request('kilo'), messages: [{ role: 'user', content: 'Next task must honor cooldown' }] }, signal())).rejects.toThrow('No eligible adapter');
+  await expect(sources.complete({ ...request('grunt'), messages: [{ role: 'user', content: 'Next task must honor cooldown' }] }, signal())).rejects.toMatchObject({ code: 'quota' });
   expect(source.complete).toHaveBeenCalledTimes(2);
 });
 

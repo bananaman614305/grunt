@@ -100,6 +100,7 @@ it('Pi managed extension defaults only bash calls without an explicit timeout', 
 
 it.each([
   '402: {"type":"pool_exhausted","code":"globally_exhausted"}',
+  '429: {"type":"pool_exhausted","code":"globally_exhausted"}',
   '429: {"type":"server_error","code":"quota"}'
 ])('Pi queues one follow-up after a route becomes available for %s', async errorMessage => {
   vi.useFakeTimers();
@@ -466,10 +467,10 @@ it('Pi resume filter rejects a byte-capped route when tool schemas push the wire
 });
 
 it.each([
-  { status: 402, terminal: true, sizeLimited: false },
+  { status: 429, terminal: true, sizeLimited: false },
   { status: 429, terminal: false, sizeLimited: false },
   { status: 429, terminal: false, sizeLimited: true }
-])('Pi resumes the same session after Grunt HTTP $status (size-limited route: $sizeLimited)', async ({ status, terminal, sizeLimited }) => {
+])('Pi resumes the same session after Grunt HTTP $status (exhausted pool: $terminal, size-limited route: $sizeLimited)', async ({ status, terminal, sizeLimited }) => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-exhaustion-'));
   const requests: Array<{ session: string | null; userText: string[]; statusReads: number; at: number }> = [];

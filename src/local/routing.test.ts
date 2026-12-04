@@ -8,9 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { emitStreamText, NO_TOOL_SOURCE, PoolExhaustedError, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
-import { COLD_POOL_PROBE_BUDGET_MS, StickyRouter } from './routing.js';
+import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
-import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import type { ModelRequest, Source } from './source.js';
 import { bundledRegistry } from '../registry.js';
 import { OpenCode } from './opencode.js';
@@ -18,6 +17,7 @@ import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
+import { RefusalSource } from './provider-refusal.js';
 // Router behavior is tested independently of the changing published pool and weights.
 const launchRegistry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
   ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5
@@ -149,12 +149,23 @@ it.each([[0.49, 'opencode'], [0.5, 'kilo']] as const)('renormalizes equal launch
   const { sources } = routed(() => draw);
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: `${id} done` });
 });
-it.each(['logged_out', 'not_installed'] as const)('keeps %s barred until a successful health check', async code => {
+it.each(['logged_out', 'not_installed'] as const)('clears a %s bar when a named request to the route succeeds', async code => {
   const { a, sources } = routed();
-  vi.mocked(a.complete).mockRejectedValueOnce(new SourceError(code, 'needs setup')).mockResolvedValue({ text: 'recovered' });
-  await sources.complete(request, AbortSignal.timeout(1000));
+  vi.mocked(a.complete).mockRejectedValue(new SourceError(code, 'needs setup'));
+  for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) await sources.complete({ ...request, userMessages: [`sign-in ${i}`] }, AbortSignal.timeout(1000));
+  vi.mocked(a.complete).mockResolvedValue({ text: 'signed in' });
+  await expect(sources.complete({ ...request, model: 'opencode', userMessages: ['named'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'signed in' });
+  await expect(sources.complete({ ...request, userMessages: ['automatic'] }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'signed in' });
+  expect(a.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES + 2);
+});
+it.each(['logged_out', 'not_installed'] as const)('bars %s after five consecutive sign-in failures until a successful health check', async code => {
+  const { a, sources } = routed();
+  vi.mocked(a.complete).mockRejectedValue(new SourceError(code, 'needs setup'));
+  for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) await sources.complete({ ...request, userMessages: [`sign-in ${i}`] }, AbortSignal.timeout(1000));
+  expect(a.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES);
+  vi.mocked(a.complete).mockResolvedValue({ text: 'recovered' });
   await sources.complete({ ...request, userMessages: ['next'] }, AbortSignal.timeout(1000));
-  expect(a.complete).toHaveBeenCalledOnce();
+  expect(a.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES);
   a.healthCheck = () => a.available();
   vi.mocked(a.available).mockResolvedValue(false);
   await sources.models();
@@ -234,8 +245,8 @@ it('never returns to a failed source in the same request after its short cooldow
 });
 it.each([
   [503, 0, 1],
-  [503, 7200, 7200],
-  [503, 172800, 86400],
+  [503, 7200, 900],
+  [503, 172800, 900],
   [503, Infinity, 60],
   [503, -1, 60],
   [undefined, 4, 900],
@@ -256,14 +267,15 @@ it('benches a source only briefly when its reply held an invalid function call',
   await sources.complete(request, AbortSignal.timeout(1000));
   expect(sources.status().sources[0]).toMatchObject({ id: 'runcrate', state: 'error', retryAt: now + 30 * 1000 });
 });
-it('does not report another source cooldown when an explicitly named source is unavailable', async () => {
+it('does not report another source cooldown and reaches an explicitly named source whose admission check says unavailable', async () => {
   const runcrate = source('runcrate'), kilo = source('kilo'), opencode = source('opencode');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Unavailable', 4, undefined, { httpStatus: 529 }));
   vi.mocked(opencode.available).mockResolvedValue(false);
   const sources = new Sources([runcrate, kilo, opencode], { registry: () => bundledRegistry, random: () => 0, now: () => 1000 });
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'kilo done' });
   await expect(sources.complete({ ...request, model: 'opencode', userMessages: ['explicit task'] }, AbortSignal.timeout(1000)))
-    .rejects.toMatchObject({ code: 'quota', retryAfter: undefined });
+    .resolves.toEqual({ text: 'opencode done' });
+  expect(runcrate.complete).toHaveBeenCalledOnce();
 });
 it.each([[false, '4'], [true, null]] as const)('reports the actionable retry after a RunCrate 529, slow fallback=%s', async (slowFallback, retryAfter) => {
   let now = 1000;
@@ -407,8 +419,10 @@ it('keeps actual OpenCode login bars through an unhealthy models check', async (
   } });
   const sources = new Sources([driver, source('kilo')], { registry: () => launchRegistry, random: () => 0 });
   const run = (text: string) => sources.complete({ ...request, userMessages: [text] }, AbortSignal.timeout(2000));
-  await run('first'); await run('second');
-  expect(messages.filter(m => m === 'first' || m === 'second')).toEqual(['first']);
+  const tries = Array.from({ length: RETIRE_AFTER_FAILURES }, (_, i) => `try ${i}`);
+  for (const text of tries) await run(text);
+  await run('second');
+  expect(messages.filter(m => tries.includes(m) || m === 'second')).toEqual(tries);
   await sources.models(); await run('third');
   expect(messages).not.toContain('third');
   signedIn = true;
@@ -750,7 +764,7 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
   }
 });
 
-it('treats an elapsed cold-probe budget with pending probes as transient rather than globally exhausted', async () => {
+it('keeps a route whose admission check stalls eligible once the probe budget ends', async () => {
   const denied: Source = {
     id: 'opencode',
     supportsFunctionTools: true,
@@ -771,17 +785,10 @@ it('treats an elapsed cold-probe budget with pending probes as transient rather 
   });
   try {
     const started = Date.now();
-    const error = await router.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000)).catch(e => e);
+    // A stalled check is metadata: after the budget the route is tried instead of failing the request.
+    const result = await router.complete({ ...request, tools: piTools }, AbortSignal.timeout(2000));
     expect(Date.now() - started).toBeLessThan(1000);
-    expect(error).toBeInstanceOf(PoolExhaustedError);
-    expect(error).toMatchObject({
-      code: 'quota',
-      terminal: false,
-      poolState: 'transient_error',
-      failureCause: 'transient'
-    });
-    expect(error.retryAfter).toBeGreaterThan(0);
-    expect(error.retryAfter).toBeLessThanOrEqual(TRANSIENT_RETRY_WINDOW_SECONDS);
+    expect(result).toEqual({ text: 'kilo done' });
   } finally {
     await router.close();
   }
@@ -1134,4 +1141,32 @@ it('keeps a route recovered after cooldown when the fleet republishes the same o
     await signals.refresh();
     expect(signals.weight('kilo', false)).toBe(.01);
   } finally { await pool.close(); }
+});
+it('resets the sign-in streak when the failure changes, so mixed or interrupted sign-in failures never bar a route', async () => {
+  const { a, sources } = routed();
+  const failures = ['logged_out', 'logged_out', 'logged_out', 'upstream', 'logged_out', 'not_installed', 'logged_out', 'logged_out', 'not_installed', 'logged_out', 'logged_out'] as const;
+  for (const [i, code] of failures.entries()) {
+    vi.mocked(a.complete).mockRejectedValueOnce(new SourceError(code, 'synthetic', undefined, undefined, code === 'upstream' ? { httpStatus: 500 } : undefined));
+    // Named requests reach the route whatever its bench, so every failure is counted.
+    await sources.complete({ ...request, model: 'opencode', userMessages: [`mixed ${i}`] }, AbortSignal.timeout(1000)).catch(() => {});
+  }
+  expect(a.complete).toHaveBeenCalledTimes(failures.length);
+  // A bar shows as a cooldown with no end; the upstream failure's short bench has one.
+  expect(sources.observationRoutes().find(row => row.id === 'opencode')?.cooldown?.until).not.toBeNull();
+});
+it('ends a sign-in streak when the provider refuses the account between otherwise identical sign-in failures', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-signin-refusal-'));
+  try {
+    const a = source('opencode'), b = source('kilo');
+    const sources = new Sources([new RefusalSource(a, directory), b], { registry: () => launchRegistry, random: () => 0 });
+    const failures = ['logged_out', 'logged_out', 'logged_out', 'logged_out', 'refused', 'logged_out', 'logged_out', 'logged_out', 'logged_out'] as const;
+    for (const [i, code] of failures.entries()) {
+      vi.mocked(a.complete).mockRejectedValueOnce(new SourceError(code, 'synthetic', undefined, undefined, code === 'refused' ? { httpStatus: 403 } : undefined));
+      await sources.complete({ ...request, model: 'opencode', userMessages: [`streak ${i}`] }, AbortSignal.timeout(1000)).catch(() => {});
+    }
+    expect(a.complete).toHaveBeenCalledTimes(failures.length);
+    // A bar shows as a cooldown with no end.
+    expect(sources.observationRoutes().find(row => row.id === 'opencode')?.cooldown?.until).not.toBeNull();
+    await sources.close();
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });

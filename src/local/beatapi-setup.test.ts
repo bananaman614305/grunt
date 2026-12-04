@@ -170,7 +170,7 @@ it('foreground setup retains the old receipt until fresh verification succeeds',
 it.each([
   { name: 'HTTP 403', refusal: () => new Response(null, { status: 403 }) },
   { name: 'a banned account body', refusal: () => Response.json({ error: { message: 'This account has been banned' } }, { status: 401 }) }
-])('stops setup without a new signup and switches BeatAPI off when the saved key gets $name', async ({ refusal }) => {
+])('stops setup without a new signup, and keeps routing advisory, when the saved key gets $name', async ({ refusal }) => {
   await savedReceipt();
   const f = fixture();
   f.fetcher.mockResolvedValueOnce(refusal());
@@ -180,7 +180,10 @@ it.each([
   // A later setup run still starts no signup, even with a working key, until the refusal is cleared.
   await expect(setupBeatAPI({ directory, ...f })).rejects.toThrow('usegrunt add beatapi --force');
   noProvisioning(f);
-  await expect(new RefusalSource(new BeatAPI({ directory, fetcher: f.fetcher }), directory).available()).resolves.toBe(false);
+  // A refusal seen by setup blocks signup only; routing still reads the working key.
+  const refused = new RefusalSource(new BeatAPI({ directory, fetcher: f.fetcher }), directory);
+  expect(refused.refusalRecorded()).toBe(true);
+  expect(refused.accountRefused()).toBe(false);
   // Once cleared (usegrunt add beatapi --force), setup may sign up again.
   await clearProviderRefusal(directory, 'beatapi');
   await rm(beatapiGrantPath(directory));
@@ -208,11 +211,15 @@ it.each(['availability', 'inference'] as const)('persists a BeatAPI ban discover
 
   const restarted = new Sources([route()], { registry: () => bundledRegistry });
   try {
-    expect(restarted.retired('beatapi')).toBe(true);
+    // Only a refused routed request keeps the route out of automatic routing; an availability read is advisory.
+    expect(restarted.retired('beatapi')).toBe(operation === 'inference');
     expect(restarted.needsSignup('beatapi')).toBe(false);
     await expect(restarted.check('beatapi', signal)).resolves.toMatchObject({ outcome: 'deferred', code: 'refused' });
-    await expect(restarted.complete(request, signal)).rejects.toThrow();
-    expect(f.fetcher).not.toHaveBeenCalled();
+    if (operation === 'inference') {
+      // Automatic routing keeps away; a request that names the source would still reach it.
+      await expect(restarted.complete({ ...request, model: 'grunt' }, signal)).rejects.toThrow();
+      expect(f.fetcher).not.toHaveBeenCalled();
+    }
   } finally { await restarted.close(); }
 });
 

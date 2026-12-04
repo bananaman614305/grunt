@@ -7,6 +7,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { configure } from './main.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { DeclarativeApi } from './declarative-api.js';
+import { MAX_BENCH_SECONDS } from './routing-history.js';
 import { migratedAdapter, mockDeclarativeFetch } from './fixtures/declarative-transport.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
@@ -66,16 +67,21 @@ it('reports known daily exhaustion until the next UTC midnight, preserving windo
   expect(adapter.quotaWindow()).toEqual({ startedAt: Date.parse('2026-11-20T00:00:00Z'), resetAt: Date.parse('2026-11-21T00:00:00Z') });
   expect(fetcher.mock.calls).toHaveLength(2);
 });
-it('retains the exact daily refill time and limited state when routing checks availability', async () => {
+it('shows the daily refill time in status while routing benches the exhausted counter briefly', async () => {
   await recordDataSharingConsent(directory, ['darus']);
   await writePrivateProviderGrant('darus', grant, directory);
   const fetcher = transport({ ...status(), used: 10000000, remaining: 0 });
   mockDeclarativeFetch(fetcher);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'darus' });
   try {
-    await expect(sources.complete({ ...request(), model: 'grunt' }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: 72000 });
-    expect(sources.status().sources.find(row => row.id === 'darus')).toMatchObject({ state: 'limited', errorCode: 'quota', retryAt: Date.parse('2026-11-21T00:00:00Z') });
-    expect(fetcher.mock.calls).toHaveLength(2);
+    // The daily counter is the source's own reading: status shows the refill, routing benches briefly.
+    await expect(sources.complete({ ...request(), model: 'grunt' }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: MAX_BENCH_SECONDS });
+    const row = sources.status().sources.find(row => row.id === 'darus');
+    expect(row).toMatchObject({ state: 'limited', errorCode: 'quota', quotaWindow: { resetAt: Date.parse('2026-11-21T00:00:00Z') } });
+    expect(row!.retryAt).toBeLessThan(Date.parse('2026-11-21T00:00:00Z'));
+    // The admission read and the request's own preflight read; no completion is sent.
+    expect(fetcher.mock.calls).toHaveLength(4);
+    expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v1/chat/completions'))).toHaveLength(0);
   } finally { await sources.close(); }
 });
 it('defers an oversized request until refill without spending the small remaining allowance', async () => {
@@ -182,7 +188,7 @@ it('routes requests through the exact GatewayAI model and rechecks Protect Balan
     expect(JSON.parse(String(completion[0]?.[1]?.body))).toMatchObject({ model: DARUS_MODEL });
     protectBalance = false;
     const after = fetcher.mock.calls.length;
-    expect((await chat()).status).toBe(402);
+    expect((await chat()).status).toBe(429);
     expect(fetcher.mock.calls.slice(after).map(([url]) => String(url))).toContain('https://gtw.ai.id/v1/tpd');
     expect(fetcher.mock.calls.filter(([url]) => String(url).endsWith('/v1/chat/completions'))).toHaveLength(1);
   } finally { await sources.close(); }

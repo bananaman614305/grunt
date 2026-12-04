@@ -330,7 +330,7 @@ it('rechecks a recently verified provider at its recovery deadline after the qui
   await until(() => check.mock.calls.length === 2);
 });
 
-it('probes a failed live route at its deadline and reschedules a failed probe', async () => {
+it('probes a failed live route at its deadline, and a failed probe does not extend the bench', async () => {
   const jitter = vi.spyOn(Math, 'random').mockReturnValue(0);
   const complete = vi.fn(async () => ({ text: 'healthy' }));
   const sources = new Sources([{ id: 'livekit', available: async () => true, complete }], { registry: () => bundledRegistry });
@@ -350,11 +350,10 @@ it('probes a failed live route at its deadline and reschedules a failed probe', 
     await vi.advanceTimersByTimeAsync(first - Date.now());
     await until(() => maintenance.snapshot().livekit?.outcome === 'failed' && vi.getTimerCount() === 1);
     expect(complete).toHaveBeenCalledTimes(3);
-    const second = sources.status().sources[0]!.retryAt!;
-    expect(second).toBe(first + 120000);
-    await vi.advanceTimersByTimeAsync(second - Date.now());
-    await until(() => complete.mock.calls.length === 4 && maintenance.snapshot().livekit?.outcome === 'passed');
+    // Only a real request can bench a route: the next one goes straight through.
     expect(sources.status().sources[0]!.retryAt).toBeUndefined();
+    await expect(sources.complete({ ...request, messages: [{ role: 'user', content: 'after the probe' }] }, new AbortController().signal)).resolves.toEqual({ text: 'healthy' });
+    expect(complete).toHaveBeenCalledTimes(4);
   } finally { jitter.mockRestore(); await sources.close(); }
 });
 
@@ -374,9 +373,8 @@ it('recovers a tool hold only after the provider returns the requested probe cal
     vi.setSystemTime(first + 1);
     expect(await sources.check('kilo', signal)).toMatchObject({ outcome: 'failed' });
     expect(complete.mock.lastCall?.[0].tools).toHaveLength(1);
-    const next = sources.status().sources[0]!.retryAt!;
-    expect(next - Date.now()).toBe(60000);
-    vi.setSystemTime(next + 1);
+    // A failed probe does not extend the tool hold.
+    expect(sources.status().sources[0]!.retryAt).toBeUndefined();
     returnsCall = true;
     expect(await sources.check('kilo', signal)).toMatchObject({ outcome: 'passed' });
     expect(sources.status().sources[0]!.retryAt).toBeUndefined();
@@ -386,7 +384,8 @@ it('recovers a tool hold only after the provider returns the requested probe cal
 it('reopens text at the general deadline and verifies tools at their later deadline', async () => {
   const start = Date.parse('2026-11-16T10:00:00Z');
   vi.setSystemTime(start);
-  const generalAt = start + 5 * 60000, toolAt = start + 60 * 60000;
+  // The tool hold asks for an hour; benches without a provider quota hint stop at fifteen minutes.
+  const generalAt = start + 5 * 60000, toolAt = start + 15 * 60000;
   const path = await directory(), history = await RoutingHistory.open(path);
   const complete = vi.fn(async (request: ModelRequest) => {
     const name = (request.tools[0] as { function?: { name: string } } | undefined)?.function?.name;
@@ -414,7 +413,8 @@ it('reopens text at the general deadline and verifies tools at their later deadl
     expect(complete.mock.calls.map(([request]) => request.tools)).toEqual([[]]);
     expect(schedule).toHaveBeenLastCalledWith('livekit', toolAt);
     await expect(sources.complete(text, signal)).resolves.toEqual({ text: 'ok' });
-    await expect(sources.complete(tools, signal)).rejects.toThrow();
+    // The tool hold keeps automatic tool routing away; a named request would still reach the source.
+    await expect(sources.complete({ ...tools, model: 'grunt' }, signal)).rejects.toThrow();
     await vi.advanceTimersByTimeAsync(toolAt - Date.now() - 1);
     expect(complete).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);

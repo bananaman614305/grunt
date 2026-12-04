@@ -305,8 +305,9 @@ export interface DeclarativeAppOptions {
  * Always executes in an empty per-request temp directory inside the OS sandbox
  * (never mounts host $HOME or any host project directory).
  */
+// Maintenance sends these apps a real request with the full maintenance deadline (a cold CLI start fits):
+// a sign-in status check says nothing about whether the app can answer.
 export class DeclarativeApp implements Source {
-  readonly metadataOnlyMaintenance = true;
   private readonly shutdown = new AbortController();
   private readonly proxy = new McpToolProxy();
   private readonly sessions = new Map<string, string>();

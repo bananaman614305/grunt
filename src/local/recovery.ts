@@ -51,7 +51,7 @@ export function countsTowardRecovery(
   adapter: Adapter | undefined,
   state?: RecoveryRouteState
 ): boolean {
-  if (source.accountRefused?.()) return false;
+  if (source.accountRefused?.() || source.refusalRecorded?.()) return false;
   if (state?.routable === false) return false;
   if (state?.failureCause === 'banned' || state?.failureCause === 'auth_invalid' || state?.failureCause === 'offer_ended') return false;
   if (state?.errorCode === 'logged_out' || state?.errorCode === 'not_installed' || state?.errorCode === 'refused') return false;

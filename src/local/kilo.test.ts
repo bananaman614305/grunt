@@ -325,8 +325,9 @@ it('quarantines automatic tools after repeated empty Kilo replies and keeps text
       now += 120000;
     }
     expect(pool.status().sources[0]?.toolQuarantined).toBe(true);
+    // A quarantine lowers the route's share of tool draws; as the only route it is still tried.
     await expect(pool.complete({ ...request(), model: 'grunt', tools: [tool] }, AbortSignal.timeout(2000))).rejects.toThrow();
-    expect(f.posts()).toHaveLength(4);
+    expect(f.posts()).toHaveLength(5);
   } finally { await pool.close(); }
 });
 it.each([null, 'partial answer'])('keeps usable truncated text and falls back only for empty truncation (%s)', async text => {
@@ -802,7 +803,8 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ model: 'kilo', cwd: '/tmp', messages: [{ role: 'user', content: label }], tools: [tool], tool_choice: { type: 'function', function: { name: 'nonce' } } })
       });
-      expect(explicitRes.status, label).toBe(429);
+      // A named source is reached even right after a failure benched it, and its own failure is reported.
+      expect(explicitRes.status, label).toBe(503);
       expect(pool.status().sources.find(s => s.id === 'kilo')?.state, label).toBe('error');
       expect(pool.status().sources.find(s => s.id === 'kilo')?.toolRoutable, label).toBe(false);
     } finally {

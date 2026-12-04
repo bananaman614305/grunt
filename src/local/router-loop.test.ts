@@ -54,32 +54,31 @@ async function failRepeatedly(routes: ReturnType<typeof pool>, times: number) {
   }
 }
 
-it(`retires a route on its ${RETIRE_AFTER_FAILURES}th consecutive identical failure, and unretiring gives it a fresh try`, async () => {
+it('never retires a route for repeated identical failures; a named request reaches it even while benched', async () => {
   const routes = pool(() => new SourceError('upstream', 'Synthetic outage'));
-  await failRepeatedly(routes, RETIRE_AFTER_FAILURES - 1);
+  await failRepeatedly(routes, RETIRE_AFTER_FAILURES + 1);
   expect(routes.sources.retired('opencode')).toBe(false);
-  await failRepeatedly(routes, 1);
-  expect(routes.sources.retired('opencode')).toBe(true);
   const calls = vi.mocked(routes.a.complete).mock.calls.length;
+  expect(calls).toBe(RETIRE_AFTER_FAILURES + 1);
+  // Fail once more, then stay inside the short bench.
+  await routes.sources.complete(ask('bench again'), AbortSignal.timeout(1000));
   routes.advance(10 * 60 * 1000);
-  await expect(routes.sources.complete(ask('after retirement'), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'kilo done' });
-  expect(routes.a.complete).toHaveBeenCalledTimes(calls);
-  // A newer registry listing it, or a passing daily check, gives it a fresh try.
-  routes.sources.unretire(['opencode']);
-  expect(routes.sources.retired('opencode')).toBe(false);
+  await expect(routes.sources.complete(ask('inside the bench'), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'kilo done' });
+  expect(routes.a.complete).toHaveBeenCalledTimes(calls + 1);
+  vi.mocked(routes.a.complete).mockResolvedValueOnce({ text: 'opencode named' });
+  await expect(routes.sources.complete({ ...ask('named while benched'), model: 'opencode' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode named' });
+  // That success cleared the bench for automatic routing too.
   vi.mocked(routes.a.complete).mockResolvedValueOnce({ text: 'opencode back' });
   await expect(routes.sources.complete(ask('fresh try'), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode back' });
 });
 
-it('brings a retired route back after a successful daily maintenance probe', async () => {
+it('brings a benched route back after a successful daily maintenance probe', async () => {
   const routes = pool(() => new SourceError('upstream', 'Synthetic outage'));
   await failRepeatedly(routes, RETIRE_AFTER_FAILURES);
-  expect(routes.sources.retired('opencode')).toBe(true);
-  routes.advance(16 * 60 * 1000); // The maintenance probe waits out the cooldown (15 minutes after retirement).
-  // The probe calls the source directly, so it can still reach a retired route.
+  expect(routes.sources.retired('opencode')).toBe(false);
+  routes.advance(16 * 60 * 1000);
   vi.mocked(routes.a.complete).mockResolvedValueOnce({ text: 'Hello from opencode.' });
   await expect(routes.sources.check('opencode', AbortSignal.timeout(5000))).resolves.toMatchObject({ outcome: 'passed', evidence: 'reply' });
-  expect(routes.sources.retired('opencode')).toBe(false);
   vi.mocked(routes.a.complete).mockResolvedValueOnce({ text: 'opencode back' });
   await expect(routes.sources.complete(ask('after the daily check'), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode back' });
 });
@@ -90,15 +89,11 @@ it('never retires a route for quota, which is availability rather than failure',
   expect(routes.sources.retired('opencode')).toBe(false);
 });
 
-it('hands the driver\'s task to the next tool-capable route when its bound route is retired', async () => {
-  // failRepeatedly advances the synthetic clock across multi-hour cooldowns to retire opencode;
-  // keep the task's binding alive across that simulated retirement window.
+it('hands the driver\'s task to the next tool-capable route when its bound route fails', async () => {
   const routes = pool(() => new SourceError('upstream', 'Synthetic outage'), { sessionIdleTtlMs: 24 * 60 * 60 * 1000 });
   vi.mocked(routes.a.complete).mockResolvedValueOnce({ text: 'opencode drives' });
   const turn = ask('Set up the free zro provider', true);
   await expect(routes.sources.complete(turn, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode drives' });
-  await failRepeatedly(routes, RETIRE_AFTER_FAILURES);
-  expect(routes.sources.retired('opencode')).toBe(true);
   await expect(routes.sources.complete(turn, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'kilo done' });
   const handed = vi.mocked(routes.b.complete).mock.calls.at(-1)![0];
   expect(handed.handoffPrompt).toMatch(/Original task:\nSet up the free zro provider[\s\S]*Do not restart/);
@@ -358,27 +353,26 @@ it.each(['automatic', 'managed custom', 'manual'] as const)('matches restart enr
   } finally { await Promise.all([sources.close(), restarted.close()]); }
 });
 
-it('keeps retirement visible in status and model listings after the cooldown ends', async () => {
+it('keeps a benched route listed and lets a named request reach it', async () => {
   const routes = pool(() => new SourceError('upstream', 'Synthetic outage'));
   try {
-    await failRepeatedly(routes, RETIRE_AFTER_FAILURES);
-    expect(await routes.a.available()).toBe(true);
+    await expect(routes.sources.complete(ask('bench it'), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'kilo done' });
+    expect(routes.a.complete).toHaveBeenCalledTimes(1);
     const projected = () => routes.sources.status().sources.find(row => row.id === 'opencode')!;
-    expect(projected().state).toBe('unavailable');
-    expect(await routes.sources.models()).toEqual(['grunt', 'kilo']);
-    expect(routes.sources.retired('opencode')).toBe(true);
-    await expect(routes.sources.complete({ ...ask('explicit retired request'), model: 'opencode' }, AbortSignal.timeout(1000))).rejects.toThrow();
-    routes.sources.unretire(['opencode']);
-    expect(await routes.sources.models()).toEqual(['grunt', 'opencode', 'kilo']);
+    expect(projected().state).toBe('error');
     expect(routes.sources.retired('opencode')).toBe(false);
+    expect(await routes.sources.models()).toEqual(['grunt', 'opencode', 'kilo']);
+    await expect(routes.sources.complete({ ...ask('explicit benched request'), model: 'opencode' }, AbortSignal.timeout(1000))).rejects.toThrow('Synthetic outage');
+    expect(routes.a.complete).toHaveBeenCalledTimes(2);
+    routes.advance(1000);
     vi.mocked(routes.a.complete).mockResolvedValueOnce({ text: 'recovered' });
     await expect(routes.sources.complete({ ...ask('revived request'), model: 'opencode' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'recovered' });
     expect(projected().state).toBe('ready');
   } finally { await routes.sources.close(); }
 });
 
-it('shares retirement from main failures across mixed-pool request paths', async () => {
-  let now = Date.parse('2026-11-20T00:00:00Z');
+it('shares a bench from main failures across mixed-pool request paths; a named request bypasses it', async () => {
+  const now = Date.parse('2026-11-20T00:00:00Z');
   vi.spyOn(Date, 'now').mockImplementation(() => now);
   const failing = source('kilo', () => new SourceError('upstream', 'Synthetic outage'));
   const custom = source('codex');
@@ -386,19 +380,14 @@ it('shares retirement from main failures across mixed-pool request paths', async
   const sources = new Sources([failing, custom]);
   sources.setChainRegistry(() => listed);
   try {
-    for (let i = 0; i < RETIRE_AFTER_FAILURES; i++) {
-      const request = ask(`failure ${i}`, true);
-      await expect(sources.complete(request, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'codex done' });
-      if (i < RETIRE_AFTER_FAILURES - 1) now += 2 * 60 * 60 * 1000 + 1;
-    }
-    expect(failing.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES);
-    expect(sources.retired('kilo')).toBe(true);
-    await expect(sources.complete(ask('automatic after retirement'), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'codex done' });
-    await expect(sources.complete({ ...ask('explicit after retirement'), model: 'kilo' }, AbortSignal.timeout(1000))).rejects.toThrow();
-    expect(failing.complete).toHaveBeenCalledTimes(RETIRE_AFTER_FAILURES);
-    sources.unretire(['kilo']);
+    await expect(sources.complete(ask('failure', true), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'codex done' });
+    expect(failing.complete).toHaveBeenCalledTimes(1);
+    expect(sources.retired('kilo')).toBe(false);
+    await expect(sources.complete(ask('automatic while benched'), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'codex done' });
+    expect(failing.complete).toHaveBeenCalledTimes(1);
     vi.mocked(failing.complete).mockResolvedValueOnce({ text: 'recovered' });
-    await expect(sources.complete({ ...ask('revived'), model: 'kilo' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'recovered' });
+    await expect(sources.complete({ ...ask('named while benched'), model: 'kilo' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'recovered' });
+    expect(failing.complete).toHaveBeenCalledTimes(2);
   } finally { await sources.close(); }
 });
 
@@ -450,5 +439,27 @@ it.each([
     // Start with known availability and no reply samples that would adjust the configured weights.
     await Promise.all(pool.map(source => sources.available(source)));
     await expect(sources.complete(ask('tool request', true), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: `${expected} done` });
+  } finally { await sources.close(); }
+});
+
+it('tries a route with a tool anomaly after the others on the fixed chain instead of skipping it', async () => {
+  const badCall = { text: '', calls: [{ id: 'bad', type: 'function' as const, function: { name: 'operate_drive', arguments: '{' } }] };
+  const anomalous = source('kilo');
+  vi.mocked(anomalous.complete).mockResolvedValueOnce(badCall).mockResolvedValueOnce(badCall).mockResolvedValue({ text: 'kilo answered' });
+  const custom = source('codex', () => new SourceError('upstream', 'Synthetic outage'));
+  const listed: Registry = { ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] };
+  let now = Date.parse('2026-11-20T00:00:00Z');
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const sources = new Sources([anomalous, custom]);
+  sources.setChainRegistry(() => listed);
+  try {
+    for (const turn of ['bad 1', 'bad 2']) {
+      await sources.complete(ask(turn, true), AbortSignal.timeout(1000)).catch(() => {});
+      now += 16 * 60 * 1000;
+    }
+    expect(sources.status().sources.find(row => row.id === 'kilo')?.toolQuarantined).toBe(true);
+    const calls = vi.mocked(custom.complete).mock.calls.length;
+    await expect(sources.complete(ask('after the anomaly', true), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'kilo answered' });
+    expect(vi.mocked(custom.complete).mock.calls.length).toBe(calls + 1);
   } finally { await sources.close(); }
 });

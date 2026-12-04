@@ -37,8 +37,8 @@ export interface RouteSkip {
   refusedRequest?: boolean;
 }
 
-// Returned when every candidate route failed or is unavailable. `terminal` distinguishes
-// hard global exhaustion (HTTP 402, stop retrying) from a short transient wait (HTTP 429).
+// Returned when every candidate route failed or is unavailable. `terminal` distinguishes global
+// exhaustion (code globally_exhausted) from a short transient wait. Both answer HTTP 429 with Retry-After.
 export class PoolExhaustedError extends SourceError {
   readonly terminal: boolean;
   readonly poolState: 'transient_error' | 'globally_exhausted';
@@ -554,7 +554,12 @@ export interface Source {
   // Local access can remain configured when a live availability probe fails.
   hasConfiguredAccess?(): Promise<boolean>;
   available(signal?: AbortSignal): Promise<boolean>;
+  // A routed request was refused for this account within the last few minutes: automatic routing skips it.
   accountRefused?(): boolean;
+  // When that refusal stops keeping the route out (undefined when no routed refusal is on record).
+  refusalDeadline?(): number | undefined;
+  // Any refusal is on record (from setup, an availability read or a request): no new signup starts.
+  refusalRecorded?(): boolean;
   acceptsRequest?(request: ModelRequest): boolean;
   quotaWindow?(): QuotaWindow | undefined;
   quotaObserved?(): ObservedQuota | undefined;

@@ -86,7 +86,7 @@ it.each([
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: adapter.id, cwd: directory, messages: [{ role: 'user', content: 'Say hello' }] })
       }));
-      expect(response.status).toBe(402);
+      expect(response.status).toBe(429);
     }
     const status = await (await fetch(new Request(`${base}/v1/status`))).json() as { sources: { id: string; state: string }[] };
     expect(status.sources.filter(source => source.state === 'limited').map(source => source.id)).toEqual(adapters.slice(0, limited).map(adapter => adapter.id));
@@ -140,7 +140,7 @@ it('bypasses the reserve cap and attempt cap on confirmed pool exhaustion until 
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: 'grunt', cwd: directory, messages: [{ role: 'user', content: 'Say hello' }] })
     }));
-    expect(response.status).toBe(402);
+    expect(response.status).toBe(429);
     // Confirmed pool exhaustion bypasses the 4-attempt cap and continues through 5 failures to open cand-5.
     await vi.waitFor(() => expect(signup.mock.calls.map(([options]) => options.adapters![0])).toEqual(['cand-0', 'cand-1', 'cand-2', 'cand-3', 'cand-4', 'cand-5']), WAIT);
     await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
@@ -203,7 +203,7 @@ it('triggers background signups dynamically on reserve dip (4->3), concurrency s
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: 'great-3', cwd: directory, messages: [{ role: 'user', content: 'Trigger drop' }] })
     }));
-    expect(dropResp.status).toBe(402);
+    expect(dropResp.status).toBe(429);
     await vi.waitFor(() => expect(signup).toHaveBeenCalledTimes(2), WAIT);
     await vi.waitFor(async () => expect(await readSetupSession(directory)).toBeUndefined(), WAIT);
 

@@ -17,17 +17,16 @@ import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { badToolReply, RETIRE_AFTER_FAILURES, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, bareRateLimit, RATE_LIMIT_BASE_SECONDS, QUOTA_BACKOFF_SECONDS, withRoutingWorkload } from './routing-history.js';
+import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, bareRateLimit, RATE_LIMIT_BASE_SECONDS, QUOTA_BACKOFF_SECONDS, withRoutingWorkload } from './routing-history.js';
 import type { RoutingWorkload } from './routing-history.js';
 
 const exec = promisify(execFile);
-const DEFAULT_FAILURE_COOLDOWN_SECONDS = 15 * 60;
-const DEFAULT_SLOW_UPSTREAM = { baseSeconds: 60, maxSeconds: 7200 };
+const DEFAULT_FAILURE_COOLDOWN_SECONDS = MAX_BENCH_SECONDS;
+const DEFAULT_SLOW_UPSTREAM = { baseSeconds: 60, maxSeconds: MAX_BENCH_SECONDS };
 const BAD_SAMPLE_COOLDOWN_SECONDS = 30;
-const MAX_UPSTREAM_RETRY_SECONDS = 24 * 60 * 60;
-// The 5th consecutive identical failure, each within the routing-history window
-// of the last, retires a route (docs/router.md). Quota is availability, not failure.
-export { RETIRE_AFTER_FAILURES } from './routing-history.js';
+// Only a real request benches a route, never for longer than MAX_BENCH_SECONDS unless the provider
+// sent an explicit quota hint, and any success clears the bench (docs/router.md).
+export { RETIRE_AFTER_FAILURES, MAX_BENCH_SECONDS } from './routing-history.js';
 export { scoutRetired } from '../registry.js';
 // Recommend active routes by registry weight.
 export function recommendedAdapters(registry: Registry, now = Date.now()) {
@@ -48,9 +47,17 @@ export const HEDGE_AFTER_MS = 10000;
 export const MAX_FAILED_ATTEMPT_BUDGET_MS = 45000;
 export const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 const DEGRADED_HEALTH_RANK = 1.5;
+// Draw weight multipliers. A degraded route keeps a small share of traffic next to healthy peers, and an
+// emulated-tool route a reduced share next to open native tool routes, so each can show it recovered.
+export const DEGRADED_SHARE = 0.1;
+export const EMULATED_TOOLS_SHARE = 0.25;
 const compareRouteQuality = (a: Candidate, b: Candidate) =>
   a.healthRank - b.healthRank || b.weight - a.weight;
 const backupUnavailable = Symbol('backup eligibility changed');
+// An admission check denied the route for a reason only a real request can confirm (a quota or allowance
+// read, a refused or failed metadata call). Missing setup or sign-in still keeps the route out.
+const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefined) =>
+  code !== 'logged_out' && code !== 'not_installed' && cause !== undefined && cause !== 'unconfigured' && cause !== 'auth_invalid';
 const recoveryBudgetFailures = new WeakSet<SourceError>();
 
 export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; fleetWeight?: (id: string, tools: boolean) => number; hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
@@ -58,10 +65,15 @@ interface Task {
   source?: string; original: string; output: string; checkpoint?: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
 }
-interface Candidate { source: Source; adapter: Adapter; weight: number; healthRank: number }
+// metadataDenied: an admission read said no and the route has not answered a real request since its last real
+// failure. Such a route stays in the draw with a small share instead of being skipped.
+interface Candidate { source: Source; adapter: Adapter; weight: number; healthRank: number; metadataDenied?: boolean }
 export class StickyRouter {
   private tasks = new Map<string, Task>();
   private barFailures = new Map<string, ErrorCode>();
+  // The current streak of identical sign-in failures (logged_out or not_installed) per route. Any other outcome
+  // resets it. The RETIRE_AFTER_FAILURES-th bars the route until a health check or a successful routed request.
+  private authFailures = new Map<string, { code: ErrorCode; count: number }>();
   private observation: SourceStatus;
   private availability: SourceAvailability;
   private shutdown = new AbortController();
@@ -72,8 +84,6 @@ export class StickyRouter {
     for (const source of sources) if (options.pending?.has(source.id)) this.pendingWorkSince.set(source.id, startedAt);
   }
   private now() { return (this.options.now ?? Date.now)(); }
-  // Routes allowed their one half-open trial request right now (see claimTrial).
-  private trials = new Set<string>();
   // Degraded routes currently running their single bounded half-open recovery trial.
   private degradedTrials = new Set<string>();
   private healthRank(id: string, workload: RoutingWorkload): number {
@@ -88,7 +98,7 @@ export class StickyRouter {
     this.degradedTrials.add(id);
     return () => { this.degradedTrials.delete(id); };
   }
-  // Tracks when a route was first observed pending setup or running a half-open trial so the
+  // Tracks when a route was first observed pending setup so the
   // transient 429 exception stays bounded to TRANSIENT_RETRY_WINDOW_SECONDS instead of spinning indefinitely.
   private pendingWorkSince = new Map<string, number>();
   private pendingWithinWindow(id: string) {
@@ -117,41 +127,46 @@ export class StickyRouter {
       if (left > 0) this.reservations.set(id, left); else this.reservations.delete(id);
     };
   }
-  // Retired and not yet due for a trial. A retired route reopens after a bounded wait (15 min, doubling to
-  // 4 h per failed trial) for a single real request; success clears it, failure extends the wait.
   private applicableTool(id: string) {
     return activeRoutingWorkload()?.endsWith('-text') ? undefined : toolHold(this.observation.routingBackoff(id));
   }
+  // Failure streaks never retire a route. Only a recent provider refusal of the account (at most 15
+  // minutes old, see provider-refusal.ts) keeps it out of automatic routing.
   retired(id: string) {
-    if (this.sources.find(source => source.id === id)?.accountRefused?.()) return true;
-    const general = generalHold(this.observation.routingBackoff(id)), tool = this.applicableTool(id);
-    return [general, tool].some(hold => hold && hold.streak >= RETIRE_AFTER_FAILURES && hold.until > this.now());
+    return this.sources.find(source => source.id === id)?.accountRefused?.() === true;
   }
-  // A due retired route whose single trial is already in flight.
-  trialBusy(id: string) { return this.dueTrial(id) && (this.trials.has(id) || this.observation.isBusy(id)); }
-  // Synchronously claims the single trial of a due retired route; call it right after the retired() check
-  // and before dispatch. Returns a release to call when the attempt has settled, or a no-op otherwise.
+  // When a quota or refusal bench ends without a success clearing it, one automatic request tests the route
+  // and the rest wait until it settles. Named requests and other benches (overload, timeouts) are not gated.
+  private trials = new Set<string>();
+  private dueTrial(id: string) {
+    const now = this.now();
+    const general = generalHold(this.observation.routingBackoff(id));
+    if (general !== undefined && (general.code === 'quota' || general.code === 'refused') && general.until <= now) return true;
+    // A refused routed request leaves a refusal record rather than a hold; its deadline gates recovery the same way.
+    const refusal = this.sources.find(source => source.id === id)?.refusalDeadline?.();
+    return refusal !== undefined && refusal <= now;
+  }
+  trialBusy(id: string) { return this.trials.has(id) && this.dueTrial(id); }
+  // Claim the single recovery request synchronously, right before dispatch. Returns its release.
   claimTrial(id: string): () => void {
     if (!this.dueTrial(id) || this.trials.has(id)) return () => {};
     this.trials.add(id);
     if (!this.pendingWorkSince.has(id)) this.pendingWorkSince.set(id, this.now());
+    let released = false;
     return () => {
+      if (released) return;
+      released = true;
       this.trials.delete(id);
-      if (!this.options.pending?.has(id) && !this.trialBusy(id)) this.pendingWorkSince.delete(id);
+      if (!this.options.pending?.has(id)) this.pendingWorkSince.delete(id);
     };
   }
-  private dueTrial(id: string) {
-    const general = generalHold(this.observation.routingBackoff(id)), tool = this.applicableTool(id);
-    return Math.max(general?.streak ?? 0, tool?.streak ?? 0) >= RETIRE_AFTER_FAILURES;
-  }
-  private awaitingProbe(id: string) {
-    return this.dueTrial(id) || this.observation.schedulesRecovery && !!(generalHold(this.observation.routingBackoff(id)) || this.applicableTool(id));
-  }
   needsHealthCheck(id: string) { return this.barFailures.has(id); }
-  healthy(id: string) { this.barFailures.delete(id); }
+  healthy(id: string) { this.barFailures.delete(id); this.authFailures.delete(id); }
+  // A routed request answered: sign-in works again.
+  succeeded(id: string) { this.healthy(id); }
   nextRecoveryAt(id: string) {
     const hold = this.observation.routingBackoff(id);
-    return hold && recoveryDeadline(hold, this.observation.quotaRetryAt(id));
+    return hold && recoveryDeadline(hold);
   }
   private scheduleRecovery(id: string) {
     const next = this.nextRecoveryAt(id);
@@ -163,6 +178,7 @@ export class StickyRouter {
   }
   verified(id: string, provedTools = false) {
     this.barFailures.delete(id);
+    this.authFailures.delete(id);
     this.observation.clearRoutingBackoff(id, provedTools);
     this.scheduleRecovery(id);
   }
@@ -172,8 +188,7 @@ export class StickyRouter {
     const general = generalHold(this.observation.routingBackoff(id));
     const tool = this.applicableTool(id);
     const until = Math.max(general?.until ?? 0, tool?.until ?? 0);
-    const quota = this.observation.quotaRetryAt(id);
-    if (quota !== undefined && quota >= until) return { until: quota, code: 'quota' as const };
+    if (general?.code === 'quota' && general.until >= until) return { until: general.until, code: 'quota' as const };
     if (general && general.until >= (tool?.until ?? 0)) return { until: general.until, code: general.code };
     if (tool) return { until: tool.until, code: 'upstream' as const };
   }
@@ -194,22 +209,27 @@ export class StickyRouter {
   }
   async recordFailure(id: string, failure: SourceError, toolProbe = false, admittedAt = this.now()) {
     if (!this.registered(id) || failure.code === 'cancelled') return;
-    if (this.sources.find(source => source.id === id)?.accountRefused?.()) return;
     // Our own bug or the request's shape, never provider health: no retirement count, no cooldown.
     if (localRequestRefusal(failure)) return;
+    // Any other provider outcome, a refusal included, ends a sign-in streak.
+    if (failure.code !== 'logged_out' && failure.code !== 'not_installed') this.authFailures.delete(id);
+    if (this.sources.find(source => source.id === id)?.accountRefused?.()) return;
     const wasBenched = this.benched(id);
     if (failure.code === 'quota') {
+      // A bare rate limit (no retry time) starts at one minute and doubles per repeat. A provider's own quota
+      // reply honors its reset hint. Anything else, including a reset the source derived itself, benches for at
+      // most MAX_BENCH_SECONDS and the next real request tests the route again.
+      const hinted = quotaHintSeconds(failure);
       const seconds = bareRateLimit(failure)
-        ? this.slowUpstreamSeconds(id, { baseSeconds: RATE_LIMIT_BASE_SECONDS, maxSeconds: QUOTA_BACKOFF_SECONDS }, admittedAt, this.rateLimited)
-        : failure.retryAfter ?? QUOTA_BACKOFF_SECONDS;
+        ? this.slowUpstreamSeconds(id, { baseSeconds: RATE_LIMIT_BASE_SECONDS, maxSeconds: Math.min(QUOTA_BACKOFF_SECONDS, MAX_BENCH_SECONDS) }, admittedAt, this.rateLimited)
+        : hinted ?? MAX_BENCH_SECONDS;
       await this.observation.failureBackoff(id, failure, seconds, false, toolProbe, admittedAt);
     }
     else if (failure.code === 'logged_out' || failure.code === 'not_installed') {
-      this.barFailures.set(id, failure.code);
-      const tool = toolHold(this.observation.routingBackoff(id));
-      if (toolProbe && tool && tool.streak >= RETIRE_AFTER_FAILURES && tool.until <= this.now()) {
-        await this.observation.failureBackoff(id, failure, 0, false, true, admittedAt);
-      }
+      const previous = this.authFailures.get(id);
+      const count = previous?.code === failure.code ? previous.count + 1 : 1;
+      this.authFailures.set(id, { code: failure.code, count });
+      if (count >= RETIRE_AFTER_FAILURES) this.barFailures.set(id, failure.code);
     }
     else {
       const status = failure.diagnostics?.httpStatus, retry = failure.retryAfter;
@@ -221,8 +241,9 @@ export class StickyRouter {
       const holdFailure = emptyToolReply ? new SourceError('upstream', failure.message, retry, undefined,
         { ...failure.diagnostics, failureReason: 'response_tools' }) : failure;
       const badSample = holdFailure.code === 'upstream' && status === 200 && holdFailure.diagnostics?.failureReason === 'response_tools';
-      const policy = hasUpstreamHint || badSample || !slowUpstreamFailure(failure) ? undefined : this.sources.find(source => source.id === id)?.slowUpstream ?? DEFAULT_SLOW_UPSTREAM;
-      const seconds = hasUpstreamHint ? Math.min(MAX_UPSTREAM_RETRY_SECONDS, Math.max(1, retry ?? 1))
+      const configured = hasUpstreamHint || badSample || !slowUpstreamFailure(failure) ? undefined : this.sources.find(source => source.id === id)?.slowUpstream ?? DEFAULT_SLOW_UPSTREAM;
+      const policy = configured && { baseSeconds: Math.min(configured.baseSeconds, MAX_BENCH_SECONDS), maxSeconds: Math.min(configured.maxSeconds, MAX_BENCH_SECONDS) };
+      const seconds = hasUpstreamHint ? Math.min(MAX_BENCH_SECONDS, Math.max(1, retry ?? 1))
         : badSample ? BAD_SAMPLE_COOLDOWN_SECONDS : policy ? this.slowUpstreamSeconds(id, policy, admittedAt) : DEFAULT_FAILURE_COOLDOWN_SECONDS;
       // The policy already scales its own delay across consecutive slow failures of any kind.
       await this.observation.failureBackoff(id, holdFailure, seconds, !hasUpstreamHint && !policy, toolProbe, admittedAt);
@@ -555,10 +576,11 @@ export class StickyRouter {
       const adapter = this.adapter(id);
       if (!adapter || !this.registered(id)) return 'not_listed';
       if (!adapter.modalities.includes('text') || imageRequired && !adapter.modalities.includes('image')) return 'input_unsupported';
-      const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source) : undefined;
+      const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
       if (toolBlock) return toolBlock;
-      if (scoutRetired(adapter, this.now()) || this.retired(id)) return 'retired';
-      if (this.trialBusy(id)) return 'trial_in_progress';
+      // Benching affects automatic routing only: a request that names a source always reaches it.
+      if (scoutRetired(adapter, this.now()) || !explicit && this.retired(id)) return 'retired';
+      if (!explicit && this.trialBusy(id)) return 'trial_in_progress';
       if (this.options.disabled?.has(id)) return 'disabled';
       if (this.options.pending?.has(id)) return 'pending_setup';
     };
@@ -576,14 +598,14 @@ export class StickyRouter {
         signal.throwIfAborted();
         const registered = this.options.registry().adapters.filter(a => this.registered(a.id));
         const adapters = registered.filter(a => a.modalities.includes('text') && (!imageRequired || a.modalities.includes('image')));
-        let eligible: Candidate[] = [];
+        const eligible: Candidate[] = [];
         const unknownCandidates: Candidate[] = [];
         const retryTimes: number[] = [];
         let transient = false;
         let pendingWait: number | undefined;
         const counts = { limited: 0, unconfigured: 0, errored: 0 };
         for (const id of this.pendingWorkSince.keys()) {
-          if (!this.options.pending?.has(id) && !this.trialBusy(id)) this.pendingWorkSince.delete(id);
+          if (!this.options.pending?.has(id) && !this.trials.has(id)) this.pendingWorkSince.delete(id);
         }
         for (const source of this.sources) {
           signal.throwIfAborted();
@@ -597,7 +619,7 @@ export class StickyRouter {
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
             continue;
           }
-          const toolBlock = toolsRequired ? observation.hasToolAnomaly(source.id) ? 'tools_unsupported' : toolRouteBlockReason(source) : undefined;
+          const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
           if (toolBlock) { skip(source.id, toolBlock); continue; }
           if (source.acceptsRequest && !source.acceptsRequest(requestFor(source.id))) {
             skip(source.id, 'context_not_approved');
@@ -621,19 +643,18 @@ export class StickyRouter {
             skip(source.id, 'pending_setup');
             continue;
           }
-          if (this.retired(source.id)) { counts.errored++; skip(source.id, 'retired'); continue; }
-          if (this.trialBusy(source.id)) {
+          // Benching affects automatic routing only: a request that names a source always reaches it.
+          if (!explicit && this.retired(source.id)) { counts.errored++; skip(source.id, 'retired'); continue; }
+          if (!explicit && this.trialBusy(source.id)) {
             const wait = this.pendingWithinWindow(source.id);
             if (wait > 0) {
               transient = true;
               pendingWait = pendingWait === undefined ? wait : Math.min(pendingWait, wait);
-            } else {
-              counts.errored++;
-            }
+            } else counts.limited++;
             skip(source.id, 'trial_in_progress');
             continue;
           }
-          const cooldown = this.cooldown(source.id);
+          const cooldown = explicit ? undefined : this.cooldown(source.id);
           const until = cooldown?.until;
           if (until !== undefined && until > this.now()) {
             if (Number.isFinite(until)) { retryTimes.push(until); transient = true; }
@@ -655,11 +676,15 @@ export class StickyRouter {
             weight: adapter.weight * (this.options.fleetWeight?.(source.id, toolsRequired) ?? 1),
             healthRank: this.healthRank(source.id, workload)
           };
-          if (source.id === task.source || available === true) {
+          if (explicit || source.id === task.source || available === true) {
             eligible.push(candidate);
             if (available === true) reportEligible(source.id, this.now());
           }
           else if (available === undefined) unknownCandidates.push(candidate);
+          else if (metadataOnlyDenial(observation.errorCode(source.id), observation.failureCause(source.id))) {
+            // Metadata orders routes but never blocks one: only a real request can bench a route.
+            eligible.push({ ...candidate, metadataDenied: !observation.servedSinceFailure(source.id) });
+          }
           else {
             // This live allowance check can discover a reset the router did not know at entry.
             const checked = this.cooldown(source.id);
@@ -707,22 +732,22 @@ export class StickyRouter {
           await metadataTurn(undefined, { signal });
           continue;
         }
-        if (!eligible.length) {
-          if (unknown.length && this.availability.hasPending()) {
-            const probeBudgetMs = this.options.coldProbeBudgetMs ?? COLD_POOL_PROBE_BUDGET_MS;
-            coldProbeEnds ??= Date.now() + probeBudgetMs;
-            const left = coldProbeEnds - Date.now();
-            if (left > 0) {
-              observeRequestPhase('checking_routes');
-              await this.availability.changed(signal, left);
-              continue;
-            }
-            // Pending admission probes did not finish within this draw's budget;
-            // report a short transient wait instead of terminal global exhaustion.
-            transient = true;
-            const probeWait = Math.max(1, Math.min(TRANSIENT_RETRY_WINDOW_SECONDS, Math.ceil(probeBudgetMs / 1000)));
-            pendingWait = pendingWait === undefined ? probeWait : Math.min(pendingWait, probeWait);
+        if (!eligible.length && unknown.length && this.availability.hasPending()) {
+          const probeBudgetMs = this.options.coldProbeBudgetMs ?? COLD_POOL_PROBE_BUDGET_MS;
+          coldProbeEnds ??= Date.now() + probeBudgetMs;
+          const left = coldProbeEnds - Date.now();
+          if (left > 0) {
+            observeRequestPhase('checking_routes');
+            await this.availability.changed(signal, left);
+            continue;
           }
+          // A stalled admission check is metadata: once its wait is over the route stays eligible with a small
+          // share instead of failing the request.
+          for (const candidate of unknownCandidates) {
+            if (this.availability.isPending(candidate.source.id)) eligible.push({ ...candidate, metadataDenied: true });
+          }
+        }
+        if (!eligible.length) {
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
           const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model)
             && !this.options.unrouted?.has(source.id)
@@ -737,27 +762,21 @@ export class StickyRouter {
           if (!explicit && fallback) return await fallback(failure, signal);
           throw failure;
         }
-        const open = eligible.filter(({ source }) => !this.awaitingProbe(source.id));
-        if (open.length) eligible = open;
-        else if (unknown.length && this.availability.hasPending()) {
-          await this.availability.changed(signal);
-          continue;
-        }
         const boundCandidate = eligible.find(candidate => candidate.source.id === task.source);
         // A degraded pin yields to a healthy peer. A healthy pin stays bound.
         const bestRank = eligible.reduce((best, candidate) => Math.min(best, candidate.healthRank), Infinity);
         const boundIsDemoted = boundCandidate !== undefined
           && boundCandidate.healthRank === DEGRADED_HEALTH_RANK;
         const boundMain = boundCandidate !== undefined && (!boundIsDemoted || bestRank >= boundCandidate.healthRank);
-        const tierEligible = boundMain ? eligible : eligible.filter(candidate => candidate.healthRank === bestRank);
-        if (!boundMain && tierEligible.length < eligible.length) {
-          for (const candidate of eligible) if (candidate.healthRank > bestRank) skip(candidate.source.id, 'quality_tier_preferred');
-        }
-        // On a fresh draw, prefer open native tool sources in the winning health rank.
+        // On a fresh draw, open native tool sources in the winning health rank are preferred.
         // A bound task keeps its healthy source to avoid an unnecessary handoff.
-        const native = toolsRequired && !boundMain && open.length > 0 && tierEligible.some(candidate => !bridgedTools(candidate.source));
-        const draw = native ? tierEligible.filter(candidate => !bridgedTools(candidate.source)) : tierEligible;
-        if (native) for (const candidate of tierEligible) if (bridgedTools(candidate.source)) skip(candidate.source.id, 'native_tools_preferred');
+        const native = toolsRequired && !boundMain && eligible.some(candidate => candidate.healthRank === bestRank && !bridgedTools(candidate.source));
+        // Degraded, emulated-tool and tool-anomaly routes stay in the draw with a smaller share instead of
+        // being skipped, so a recovered route gets traffic again without waiting for every peer to fail.
+        const share = (candidate: Candidate) => (candidate.healthRank > bestRank || candidate.metadataDenied ? DEGRADED_SHARE : 1)
+          * (native && bridgedTools(candidate.source) ? EMULATED_TOOLS_SHARE : 1)
+          * (toolsRequired && observation.hasToolAnomaly(candidate.source.id) ? DEGRADED_SHARE : 1);
+        const draw = eligible;
         // When a cold/fallback draw or a demoted/last-resort pin is ready while a strictly
         // higher-ranked peer probe from the same batch is still in flight, wait a short
         // bounded grace window so a fast lower-tier or lower-weight route cannot monopolize draws
@@ -766,7 +785,6 @@ export class StickyRouter {
           const bestEligible = boundMain ? boundCandidate! : draw.reduce((best, cur) => compareRouteQuality(cur, best) < 0 ? cur : best);
           const betterPending = unknownCandidates.some(candidate =>
             this.availability.isPending(candidate.source.id)
-            && (!open.length || !this.awaitingProbe(candidate.source.id))
             && (boundMain
               ? candidate.healthRank < bestEligible.healthRank
               : (candidate.healthRank < bestEligible.healthRank || !native || !bridgedTools(candidate.source))
@@ -803,7 +821,7 @@ export class StickyRouter {
         }
         const ready = boundMain || !idle.length ? draw : idle;
         if (ready === idle) for (const candidate of draw) if (!idle.includes(candidate)) skip(candidate.source.id, 'idle_route_preferred');
-        let selected = ready.find(candidate => candidate.source.id === task.source);
+        let selected = boundMain ? ready.find(candidate => candidate.source.id === task.source) : undefined;
         // A pinned session keeps its healthy route across turns and switches only on failure,
         // quota/unavailability, idle expiry, or a new session ID.
         const bound = selected !== undefined && selected.source.id === task.source;
@@ -813,7 +831,8 @@ export class StickyRouter {
           for (const route of ready) totals[route.adapter.tier] += route.weight;
           selected = drawPosterior(ready, route => {
             const tier = route.adapter.tier;
-            return { weight: toolsRequired ? route.weight * TIER_TOTALS[tier] / (totals[tier] || 1) : route.weight,
+            const weight = route.weight * share(route);
+            return { weight: toolsRequired ? weight * TIER_TOTALS[tier] / (totals[tier] || 1) : weight,
               local: observation.localEvidence(route.source.id, workload), prior: this.options.fleetPrior?.(route.source.id) };
           }, toolsRequired, random);
 
@@ -835,8 +854,8 @@ export class StickyRouter {
           const handoff = switched && !explicit && !selected.source.acceptsRequest;
           if (handoff) observeRequestPhase('preparing_handoff', selected.source.id);
           const handoffPrompt = handoff ? await this.handoff(cwd, task, signal) : undefined;
-          // Availability and handoff can yield while maintenance records a newer cooldown.
-          if ((this.cooldown(selected.source.id)?.until ?? 0) > this.now()) {
+          // Availability and handoff can yield while another request records a newer cooldown.
+          if (!explicit && (this.cooldown(selected.source.id)?.until ?? 0) > this.now()) {
             skip(selected.source.id, 'cooldown');
             continue;
           }
@@ -854,7 +873,7 @@ export class StickyRouter {
           };
           const primaryPayload = payloadFor(selected.source, handoffPrompt);
           if (!primaryPayload) continue;
-          release = this.claimTrial(selected.source.id);
+          if (!explicit) release = this.claimTrial(selected.source.id);
           releaseDegraded = this.claimDegradedTrial(selected.source.id, workload);
           task.source = selected.source.id;
           task.switched = switched;
@@ -865,7 +884,7 @@ export class StickyRouter {
           const safeToRace = (source: Source) => source.inferenceOnly || adapters.some(a => a.id === source.id && a.kind === 'model');
           const backupRank = (source: Source) => this.healthRank(source.id, workload);
           const backupEligible = (source: Source) => safeToRace(source) && !this.options.unrouted?.has(source.id)
-            && !dispatchBlockReason(source) && !this.awaitingProbe(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
+            && !dispatchBlockReason(source) && !this.dueTrial(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
             && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
             && !exceedsSizeLimit(source, requestFor(source.id))
             && backupRank(source) <= primaryRank;
@@ -921,6 +940,7 @@ export class StickyRouter {
           signal.throwIfAborted();
           task.output = Buffer.from(result.text).subarray(-4096).toString('utf8'); task.switched = false;
           answeredBy.set(result, task.source!);
+          this.succeeded(task.source!);
           return result;
         } catch (error) {
           const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
@@ -928,9 +948,9 @@ export class StickyRouter {
           signal.throwIfAborted();
           if (recoveryBudgetFailures.has(failure)) throw failure;
           if (!canReplay(failure)) throw failure;
-          // A named route that spent its whole output budget without a reply
-          // reports that cut, not a context refusal on the next pass.
-          if (explicit && failure.diagnostics?.failureReason === 'length') throw failure;
+          // A named source has no other route to try: report its own failure, not an empty pool. That includes
+          // a reply cut at the output budget, which is not a context refusal.
+          if (explicit && (!localRequestRefusal(failure) || failure.diagnostics?.failureReason === 'length')) throw failure;
           const elapsed = Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
           failedAttemptMs += elapsed;
           if (!explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0 && failedAttemptMs >= failedAttemptBudgetMs) {

@@ -186,13 +186,13 @@ it('shows login barriers without serializing Infinity and clears them only with 
   expect(sources.status().sources[0]).not.toHaveProperty('errorCode');
 });
 
-it('reflects the router fallback cooldown even when a provider did not report a reset time', async () => {
+it('reflects the fifteen-minute router bench when a provider did not report a reset time', async () => {
   let now = 1000;
   const a = fake('opencode'), b = fake('kilo'), sources = new Sources([a, b], { registry: () => registry, random: () => 0, now: () => now });
   vi.mocked(a.complete).mockRejectedValue(new SourceError('quota', 'synthetic quota'));
   await sources.complete(request, new AbortController().signal);
-  expect(sources.status().sources[0]).toMatchObject({ state: 'limited', retryAt: 3601000 });
-  now = 3601001;
+  expect(sources.status().sources[0]).toMatchObject({ state: 'limited', retryAt: 901000 });
+  now = 901001;
   expect(sources.status().sources[0]).toMatchObject({ state: 'available' });
   expect(sources.status().sources[0]).not.toHaveProperty('retryAt');
 });

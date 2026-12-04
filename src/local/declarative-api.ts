@@ -655,11 +655,14 @@ export class DeclarativeApi implements Source {
     }, caller);
   }
 
+  // An account allowance read is metadata. Without a real refusal it only reports the window reset for status.
+  // With one, only the provider's own retry hint can bench the route: an allowance window can be days long
+  // while the provider keeps answering.
   private allowanceExhausted(config: DeclarativeAllowanceWindow, allowance: AccountAllowance, original?: SourceError) {
     const remaining = allowance.window ? Math.ceil((allowance.window.resetAt - this.now) / 1000) : undefined;
-    const retry = remaining !== undefined && remaining <= 0 ? config.staleSeconds : remaining;
+    const retry = original ? original.retryAfter : remaining !== undefined && remaining <= 0 ? config.staleSeconds : remaining;
     const error = new SourceError('quota', `${this.id} reports that its free allowance is exhausted`,
-      retry === undefined ? original?.retryAfter : Math.max(retry, original?.retryAfter ?? 0), original?.output, original?.diagnostics);
+      retry, original?.output, original?.diagnostics);
     error.quotaExhausted = true;
     return error;
   }
@@ -729,9 +732,7 @@ export class DeclarativeApi implements Source {
     if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
     if (!grant) throw new SourceError('logged_out', `${this.id} access is not configured. Run: usegrunt add ${this.id}`);
     this.assertActiveEntry(adapter);
-    const last = this.accountAllowance;
-    if (config.allowance && last?.value.exhausted && last.value.window && last.value.window.resetAt > this.now
-      && last.key === credentialFingerprint(grant)) throw this.allowanceExhausted(config.allowance, last.value);
+    // A cached allowance read never stops a request; the provider decides.
     const selected = await this.compatibleModel(adapter, grant, signal, rejected);
     if (!selected) throw new SourceError('refused', `${this.id} currently offers no verified free model`);
     const { model, limits } = selected;

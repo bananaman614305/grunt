@@ -185,9 +185,11 @@ describe('low open routes', () => {
       }
       expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'ok' });
       expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'ok' });
+      // In every mode the first routed request that hits the quota benches the route.
       expect(sources.dispatchEligible(limited.id)).toBe(false);
       expect(sources.dispatchEligible(healthy.id)).toBe(true);
-      expect(dropped.mock.calls).toEqual([[limited.id]]);
+      // A maintenance quota closes the route once; a fresh admission check reopens it, and the routed quota closes it again.
+      expect(dropped.mock.calls).toEqual(mode === 'maintenance' ? [[limited.id], [limited.id]] : [[limited.id]]);
     } finally { await sources.close(); }
   });
 
@@ -231,7 +233,8 @@ describe('low open routes', () => {
       expect(dropped.mock.calls).toEqual([['zro']]);
       expect(sources.openRoute('zro')).toBe(false);
       expect(sources.openRoute('opencode')).toBe(true);
-      expect(await sources.complete({ model: 'grunt', cwd: process.cwd(), messages: [{ role: 'user', content: 'hi' }], tools: [], stream: false }, AbortSignal.timeout(1000))).toEqual({ text: 'ok' });
+      // A quota read by an admission check never blocks the route: it can still answer.
+      expect(await sources.complete({ model: 'grunt', cwd: process.cwd(), messages: [{ role: 'user', content: 'hi' }], tools: [], stream: false }, AbortSignal.timeout(1000))).toEqual({ text: mode.startsWith('quota') ? 'zro' : 'ok' });
       expect(dropped).toHaveBeenCalledTimes(1);
       available = true;
       now += 121000;
@@ -297,7 +300,8 @@ describe('low open routes', () => {
     sources.setRouteDropped(dropped);
     try {
       expect(await open()).toBe(6);
-      expect(await sources.check('zro', AbortSignal.timeout(1000))).toMatchObject({ outcome: 'failed', code: 'quota' });
+      // A routed request hits the quota; a maintenance check alone would not bench the route.
+      await expect(sources.complete({ model: 'zro', cwd: dir, messages: [{ role: 'user', content: 'hi' }], tools: [], stream: false }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota' });
       expect(sources.openRoute('zro')).toBe(false);
       now += elapsed;
       expect(await open()).toBe(expectedOpen);

@@ -7,8 +7,8 @@ import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { inputRefusal, badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
-import type { InputLimit, InputLimitChange, RoutingFailureKind, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
+import { inputRefusal, nextToolStrikes, liveToolStrikes, quotaHintSeconds, badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
+import type { ToolOutcome, InputLimit, InputLimitChange, RoutingFailureKind, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './provider-error.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
@@ -97,6 +97,8 @@ interface Observation {
   revision: number;
   lastReplyMs?: number;
   lastSuccessAt?: number;
+  // When a routed request last failed. A success at or after it outweighs negative admission metadata.
+  lastFailureAt?: number;
   failure?: ErrorCode;
   failureCause?: ProviderFailureCause;
   httpStatus?: number;
@@ -111,6 +113,7 @@ interface Observation {
   recoveryStreak?: number;
   healthResetAt?: number;
   toolStrikes?: number;
+  toolStrikeAt?: number;
   consecutiveZeroToolTurns?: number;
   toolAnomaly?: boolean;
 }
@@ -141,9 +144,13 @@ export class SourceStatus {
   onRestoredBackoff(notify: (id: string, at: number) => void) {
     this.notifyRestoredHold = notify;
     for (const [id, entry] of this.observations) if (entry.toolAnomaly) notify(id, this.now() + 30_000);
-    for (const [id, hold] of this.backoffs) notify(id, recoveryDeadline(hold, this.quotaRetryAt(id)));
+    for (const [id, hold] of this.backoffs) notify(id, recoveryDeadline(hold));
   }
   private backoffs = new Map<string, RoutingBackoff>();
+  // Observation order. A reply whose request started after a hold was recorded clears that hold even within the
+  // same clock tick; a reply that started before it (an older in-flight request) does not.
+  private sequence = 0;
+  private holdSequence = new Map<string, number>();
   private availabilityObservers = new Set<(id: string, at: number) => void>();
   private feedback: ((id: string, outcome: 'ok' | ErrorCode, latencyMs?: number, tool?: boolean, ttftMs?: number, tps?: number, toolWorkload?: boolean, anomaly?: boolean) => void) | undefined;
   private activeSwitches = 0;
@@ -213,7 +220,15 @@ export class SourceStatus {
   observedAvailable(id: string) { return this.entry(id).available; }
   failureCause(id: string) { return this.observations.get(id)?.failureCause; }
   errorCode(id: string) { return this.observations.get(id)?.failure; }
-  hasToolAnomaly(id: string) { return this.observations.get(id)?.toolAnomaly === true; }
+  hasToolAnomaly(id: string) {
+    const entry = this.observations.get(id);
+    return entry?.toolAnomaly === true && liveToolStrikes(entry.toolStrikes ?? 0, entry.toolStrikeAt ?? 0, this.now()) >= 2;
+  }
+  // True when the route answered a real request after its last real failure.
+  servedSinceFailure(id: string) {
+    const entry = this.observations.get(id);
+    return entry?.lastSuccessAt !== undefined && entry.lastSuccessAt >= (entry.lastFailureAt ?? 0);
+  }
   setSetupFailure(id: string, reason: string | undefined) {
     const entry = this.entry(id);
     delete entry.needsHumanVerification;
@@ -330,7 +345,6 @@ export class SourceStatus {
     if (until !== undefined && Number.isFinite(until)) entry.retryAt = until; else delete entry.retryAt;
     this.notifyClosed(id, wasOpen);
   }
-  quotaRetryAt(id: string) { return this.observations.get(id)?.retryAt; }
   availabilityEvidence(id: string): { available: boolean; at: number } | undefined {
     const entry = this.entry(id);
     return entry.availabilityCheckedAt === undefined || entry.available === undefined ? undefined : { available: entry.available, at: entry.availabilityCheckedAt };
@@ -412,6 +426,7 @@ export class SourceStatus {
         if (entry) {
           if (gate.strikes >= 2 && !entry.toolAnomaly) this.notifyRestoredHold?.(gate.source, this.now() + 30_000);
           entry.toolStrikes = gate.strikes;
+          entry.toolStrikeAt = gate.at;
           entry.toolAnomaly = gate.strikes >= 2;
         }
       }
@@ -428,8 +443,9 @@ export class SourceStatus {
         const old = this.backoffs.get(row.source);
         const merged = mergeRoutingBackoff(old, incoming);
         this.setBackoff(row.source, merged);
-        const quota = this.quotaRetryAt(row.source), next = recoveryDeadline(merged, quota);
-        if (!old || recoveryDeadline(old, quota) !== next) this.notifyRestoredHold?.(row.source, next);
+        if (!old || JSON.stringify(old) !== JSON.stringify(merged)) this.holdSequence.set(row.source, ++this.sequence);
+        const next = recoveryDeadline(merged);
+        if (!old || recoveryDeadline(old) !== next) this.notifyRestoredHold?.(row.source, next);
       }
     } catch { /* Durable observations must not make a source available or break requests. */ }
   }
@@ -533,7 +549,7 @@ export class SourceStatus {
     const candidate = recovered
       ? { code: error.code, signature: '', streak: 1, at, until: at }
       : nextRoutingBackoff(this.backoffs.get(id), error, seconds, adaptive, at, toolProbe, admittedAt);
-    if (!recovered) this.backoffs.set(id, candidate);
+    if (!recovered) { this.backoffs.set(id, candidate); this.holdSequence.set(id, ++this.sequence); }
     let value = candidate;
     try { if (this.history) value = await this.history.failure(id, error, seconds, adaptive, at, toolProbe, admittedAt); }
     catch { /* Keep the bounded in-memory backoff when private storage is unavailable. */ }
@@ -554,16 +570,18 @@ export class SourceStatus {
     const sample = workload ? entry.profiles?.[workload] : entry.performance;
     return evidence(sample?.bandit, this.now() - (sample?.at ?? this.now()));
   }
-  private async toolOutcome(id: string, bad: boolean) {
+  private async toolOutcome(id: string, outcome: ToolOutcome) {
     const entry = this.entry(id);
-    const apply = (strikes: number) => {
+    const now = this.now();
+    const apply = (strikes: number, at: number) => {
       entry.toolStrikes = strikes;
+      entry.toolStrikeAt = at;
       entry.toolAnomaly = strikes >= 2;
     };
-    const wasQuarantined = entry.toolAnomaly;
-    apply(bad ? Math.min(2, (entry.toolStrikes ?? 0) + 1) : wasQuarantined ? 2 : 0);
+    const wasQuarantined = this.hasToolAnomaly(id);
+    apply(nextToolStrikes(liveToolStrikes(entry.toolStrikes ?? 0, entry.toolStrikeAt ?? 0, now), outcome), outcome === 'bad' ? now : entry.toolStrikeAt ?? 0);
     try {
-      if (this.history) apply(await this.history.toolOutcome(id, bad));
+      if (this.history) { const gate = await this.history.toolOutcome(id, outcome, now); apply(gate.strikes, gate.at); }
     } catch { /* Use the in-memory gate during storage contention. */ }
     if (entry.toolAnomaly && !wasQuarantined) this.notifyRestoredHold?.(id, this.now() + 30_000);
   }
@@ -572,15 +590,17 @@ export class SourceStatus {
     const p = posterior(this.localEvidence(id, workload));
     return 4 * p.alpha / (p.alpha + p.beta) / (Math.exp(p.ttft) / 1000 + 20 / Math.exp(p.tps));
   }
-  private async performance(id: string, success: boolean, latencyMs: number, request: ModelRequest, failureKind?: RoutingFailureKind, speed?: Speed, acceptedInputTokens?: number) {
+  private async performance(id: string, success: boolean, latencyMs: number, request: ModelRequest, failureKind?: RoutingFailureKind, speed?: Speed, acceptedInputTokens?: number, startedSequence?: number, startedAt?: number) {
     const entry = this.entry(id), profile = currentRoutingWorkload(request), at = this.now(), revision = entry.revision;
     const priorHealth = this.routeHealth(id, profile);
     const wasDegraded = priorHealth.state === 'degraded';
     const backoff = this.backoffs.get(id);
     const retiredTrialRecovered = success && !!backoff && (backoff.streak >= 5 || (backoff.tool?.streak ?? 0) >= 5);
-    entry.performance = nextRoutingPerformance(entry.performance, success, latencyMs, at, failureKind, speed);
+    // Recovery is ordered by when the successful request started, not when its reply arrived.
+    const successAt = Math.min(startedAt ?? at, at);
+    entry.performance = nextRoutingPerformance(entry.performance, success, latencyMs, at, failureKind, speed, successAt);
     entry.profiles ??= {};
-    entry.profiles[profile] = nextRoutingPerformance(entry.profiles[profile], success, latencyMs, at, failureKind, speed);
+    entry.profiles[profile] = nextRoutingPerformance(entry.profiles[profile], success, latencyMs, at, failureKind, speed, successAt);
     let promoted = false;
     if (success) {
       if (retiredTrialRecovered) {
@@ -598,14 +618,20 @@ export class SourceStatus {
     } else {
       entry.recoveryStreak = 0;
     }
-    if (success && backoff) this.setBackoff(id, this.unrecovered(id, backoff));
+    const tools = profile.endsWith('-tools');
+    const newerThanHold = success && !!backoff && startedSequence !== undefined && startedSequence > (this.holdSequence.get(id) ?? Infinity);
+    if (newerThanHold) this.setBackoff(id, afterRoutingSuccess(backoff, successAt, tools ? successAt : -1, true));
+    else if (success && backoff) this.setBackoff(id, this.unrecovered(id, backoff));
     try {
-      const record = async (change?: InputLimitChange) => this.history?.record(id, profile, success, latencyMs, at, failureKind, speed, change);
+      const record = async (change?: InputLimitChange) => this.history?.record(id, profile, success, latencyMs, at, failureKind, speed, change, successAt);
       const rows = acceptedInputTokens === undefined ? await record() : await this.observeLimit(id, { accepted: acceptedInputTokens }, record);
       if (entry.revision === revision) for (const row of rows ?? []) this.mergePerformance(entry, row.profile, row.value);
+      if (newerThanHold) await this.history?.recoverHolds(id, successAt, tools);
       if (promoted) {
         this.promoteHealthRecovery(entry, at);
-        await this.history?.clear(id, at, profile.endsWith('-tools'));
+        // Durable recovery follows the same request order: an older request never clears a newer hold.
+        const clearAt = newerThanHold ? successAt : successAt - 1;
+        await this.history?.clear(id, clearAt, profile.endsWith('-tools'));
       }
     } catch { /* Local routing stays functional during contention, corruption or disk failure. */ }
   }
@@ -763,7 +789,7 @@ export class SourceStatus {
     });
   }
   private async observedComplete(source: Source, request: ModelRequest, signal: AbortSignal, guard?: ObservationGuard, output?: () => void): Promise<Completion> {
-    const entry = this.entry(source.id), started = this.now();
+    const entry = this.entry(source.id), started = this.now(), startedSequence = ++this.sequence;
     entry.active++;
     const wasOpenBefore = this.routeOpen(source.id);
     try {
@@ -795,7 +821,7 @@ export class SourceStatus {
         if (needsFunctionTools(request) && toolCapable(source) && !request.publicContext) {
           entry.consecutiveZeroToolTurns = result.calls?.length ? 0 : (entry.consecutiveZeroToolTurns ?? 0) + 1;
           zeroToolAnomaly = entry.consecutiveZeroToolTurns >= ZERO_TOOL_ANOMALY_THRESHOLD;
-          await this.toolOutcome(source.id, zeroToolAnomaly);
+          await this.toolOutcome(source.id, zeroToolAnomaly ? 'bad' : 'success');
         }
         if (guard) guard.acceptedRevision = entry.revision;
         const tokens = result.outputTokens ?? (Buffer.byteLength(result.text) + (result.calls?.length ? Buffer.byteLength(JSON.stringify(result.calls)) : 0)) / 4;
@@ -803,7 +829,7 @@ export class SourceStatus {
         const speed = duration > 0 ? { ttft, tps: tokens / Math.max(.05, generationMs / 1000) } : undefined;
         this.report(source.id, 'ok', this.now() - started, !!result.calls?.length, ttft, speed?.tps, needsFunctionTools(request), zeroToolAnomaly || result.finishReason === 'length');
         const acceptedTokens = (result.text.trim() || result.calls?.length) && (this.history || this.inputLimits.has(source.id)) ? estimatedInputTokens(request) : undefined;
-        await this.performance(source.id, !zeroToolAnomaly, duration, request, zeroToolAnomaly ? 'tool_fault' : undefined, speed, acceptedTokens);
+        await this.performance(source.id, !zeroToolAnomaly, duration, request, zeroToolAnomaly ? 'tool_fault' : undefined, speed, acceptedTokens, startedSequence, started);
       }
       return result;
     } catch (error) {
@@ -826,9 +852,12 @@ export class SourceStatus {
             : 'other';
         if (needsFunctionTools(request) && code !== 'quota' && !(error instanceof SourceError && error.diagnostics?.failureReason === 'length')) {
           const badReply = error instanceof SourceError && badToolReply(error);
-          await this.toolOutcome(source.id, badReply);
+          await this.toolOutcome(source.id, badReply ? 'bad' : 'other_failure');
         }
-        this.failed(source.id, code, typeof retry === 'number' ? retry : undefined, classifySourceError(error), status, wasOpenBefore);
+        entry.lastFailureAt = this.now();
+        // Status shows the same deadline the router benches by: the provider's 429 hint, or at most fifteen minutes.
+        const shown = code === 'quota' && error instanceof SourceError ? quotaHintSeconds(error) : typeof retry === 'number' ? retry : undefined;
+        this.failed(source.id, code, shown, classifySourceError(error), status, wasOpenBefore);
         if (guard) guard.acceptedRevision = entry.revision;
         this.report(source.id, code, this.now() - started, failureKind === 'tool_fault', undefined, undefined, needsFunctionTools(request));
         if (code !== 'quota') await this.performance(source.id, false, this.now() - started, request, failureKind);
@@ -893,7 +922,7 @@ export class SourceStatus {
         const p = posterior(this.localEvidence(id));
         row.posterior = { alpha: p.alpha, beta: p.beta, ttftP50Ms: Math.exp(p.ttft), tpsP50: Math.exp(p.tps) };
       }
-      if (entry.toolAnomaly) row.toolQuarantined = true;
+      if (this.hasToolAnomaly(id)) row.toolQuarantined = true;
       const health = this.routeHealth(id);
       if (health.samples > 0) {
         row.health = {
