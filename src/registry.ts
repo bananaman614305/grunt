@@ -299,7 +299,10 @@ export type DeclarativeAppAdapter = Adapter & {
 };
 // A provider listed in the registry before Grunt ships an adapter for it. Every
 // client ignores this list; the provider scout ships adapters from it.
-export interface Candidate { id: string; signup: string; hints: string; name?: string; models?: string[]; docs?: string; notes?: string }
+export const CANDIDATE_BLOCKED_GATE_REASONS = ['card', 'phone'] as const;
+export type CandidateBlockedGateReason = typeof CANDIDATE_BLOCKED_GATE_REASONS[number];
+export interface CandidateBlockedGate { reason: CandidateBlockedGateReason; checkedAt: string; notes?: string }
+export interface Candidate { id: string; signup: string; hints: string; name?: string; models?: string[]; docs?: string; notes?: string; blockedGate?: CandidateBlockedGate }
 export interface NativeBrowserAuth {
   url: string;
   query?: { field: string; pattern?: string; only?: boolean };
@@ -354,7 +357,7 @@ export const DECLARATIVE_FIELDS = [
   'maxRequestBytes', 'verifyToolSchema', 'verifyTokenUsage', 'rejectResponseHeaders', 'implicitConsent', 'compatibleApi', 'freeOfferGate', 'anonymousGateway', 'reasoning'
 ] as const;
 export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'mcpToolProxy', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
-export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes'] as const;
+export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes', 'blockedGate'] as const;
 export const TIER_TOTALS = { stable: 0.8, experimental: 0.2 } as const;
 export const installers: Readonly<Record<string, string>> = { freebuff: 'npm:freebuff', opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm', cloudflare: 'builtin:cloudflare', gemini: 'builtin:gemini' };
 export const knownAdapters = new Set(Object.keys(installers));
@@ -502,6 +505,13 @@ const httpsUrl = (value: unknown) => {
 };
 const hintsValid = (value: unknown) => typeof value === 'string' && !!value.trim() && value.length <= HINTS_MAX;
 const dayValid = (value: unknown) => typeof value === 'string' && DAY_PATTERN.test(value) && Number.isFinite(Date.parse(value));
+const exactDayValid = (value: string) => DAY_PATTERN.test(value)
+  && Number.isFinite(Date.parse(`${value}T00:00:00.000Z`))
+  && new Date(Date.parse(`${value}T00:00:00.000Z`)).toISOString().slice(0, 10) === value;
+const checkedAtValid = (value: unknown) => typeof value === 'string' && (
+  exactDayValid(value)
+  || PUBLISHED_PATTERN.test(value) && Number.isFinite(Date.parse(value)) && exactDayValid(value.slice(0, 10))
+);
 // Fixed rule text for each field, shared by the write errors and the published instructions.
 export const DECLARATIVE_RULES = {
   baseUrl: 'must be a public https origin without path, port, credentials, query, fragment, IP literal, or private/local host',
@@ -568,7 +578,8 @@ export const CANDIDATE_RULES = {
   name: `must be non-blank text of at most ${NAME_MAX} characters`,
   models: `must be 1 to ${MODELS_MAX} distinct non-blank strings`,
   docs: 'must be an https URL without credentials',
-  notes: `must be text of at most ${NOTES_MAX} characters`
+  notes: `must be text of at most ${NOTES_MAX} characters`,
+  blockedGate: `must specify reason in ${CANDIDATE_BLOCKED_GATE_REASONS.join(', ')} (never captcha), a valid checkedAt date, and optional notes of at most ${NOTES_MAX} characters`
 } as const satisfies Record<typeof CANDIDATE_FIELDS[number], string>;
 const HEADER_PATTERN = /^[a-z0-9-]{1,80}$/;
 const VAULT_SERVICE_PATTERN = /^[a-z0-9][a-z0-9 -]{0,63}$/;
@@ -1027,6 +1038,32 @@ export function candidateErrors(value: unknown): RegistryError[] {
     && new Set(c.models).size === c.models.length, 'models');
   check(c.docs === undefined || httpsUrl(c.docs), 'docs');
   check(c.notes === undefined || typeof c.notes === 'string' && c.notes.length <= NOTES_MAX, 'notes');
+  if (c.blockedGate !== undefined) {
+    const gate = record(c.blockedGate);
+    if (!gate) {
+      check(false, 'blockedGate');
+    } else {
+      if (!CANDIDATE_BLOCKED_GATE_REASONS.includes(gate.reason as never)) {
+        errors.push({
+          field: 'blockedGate.reason',
+          rule: gate.reason === 'captcha'
+            ? 'captcha is a transient gate and must never be recorded as a permanent blockedGate'
+            : `must be one of ${CANDIDATE_BLOCKED_GATE_REASONS.join(', ')}`
+        });
+      }
+      if (!checkedAtValid(gate.checkedAt)) {
+        errors.push({ field: 'blockedGate.checkedAt', rule: 'must be a valid YYYY-MM-DD day or UTC ISO-8601 timestamp' });
+      }
+      if (gate.notes !== undefined && (typeof gate.notes !== 'string' || gate.notes.length > NOTES_MAX || TEXT_CONTROL_CHARS.test(gate.notes))) {
+        errors.push({ field: 'blockedGate.notes', rule: CANDIDATE_RULES.notes });
+      }
+      for (const key of Object.keys(gate)) {
+        if (!['reason', 'checkedAt', 'notes'].includes(key)) {
+          errors.push({ field: `blockedGate.${key}`, rule: 'is not a blockedGate field' });
+        }
+      }
+    }
+  }
   for (const key of Object.keys(c)) if (!CANDIDATE_FIELDS.includes(key as never)) errors.push({ field: key, rule: 'is not a candidate field' });
   return errors;
 }
@@ -1187,7 +1224,8 @@ function legacyFeed(registry: Registry): Registry {
   const compatible = projectPublishedRegistry(legacy, adapter => !isDeclarativeAdapter(adapter)
     || adapter.declarative.catalog === undefined && adapter.declarative.vaultHosts === undefined);
   const adapters = compatible.adapters.map(({ toolQualified: _toolQualified, ...adapter }) => adapter);
-  return previousCanonicalRegistry({ ...compatible, adapters });
+  const candidates = compatible.candidates?.map(({ blockedGate: _blockedGate, ...candidate }) => candidate);
+  return previousCanonicalRegistry({ ...compatible, adapters, ...(candidates !== undefined ? { candidates } : {}) });
 }
 
 export function previousCanonicalRegistry(registry: Registry): Registry {
