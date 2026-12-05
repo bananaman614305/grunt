@@ -14,6 +14,7 @@ import { formatResetCountdown } from './provider-error.js';
 import type { Adapter, Registry } from '../registry.js';
 import { bundledModels, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, scoutRetired, TIER_TOTALS } from '../registry.js';
 import { SourceStatus } from './source-status.js';
+import type { LocalLimit } from './source-status.js';
 import { ModelEvidence, routeLanes, TRIAL_SHARE, type RouteLanes } from './live-admission.js';
 import { dispatchLane, findModelRecord, type DispatchLane, type LaneContext } from '../model-gate.js';
 import { SourceAvailability } from './source-availability.js';
@@ -64,6 +65,7 @@ const metadataOnlyDenial = (code: ErrorCode | undefined, cause: string | undefin
   code !== 'logged_out' && code !== 'not_installed' && cause !== undefined && cause !== 'unconfigured' && cause !== 'auth_invalid';
 const recoveryBudgetFailures = new WeakSet<SourceError>();
 
+interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimit }
 export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; fleetWeight?: (id: string, tools: boolean) => number; hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
   source?: string; lane?: DispatchLane | undefined; original: string; output: string; checkpoint?: string; switched: boolean; busy: boolean;
@@ -363,7 +365,7 @@ export class StickyRouter {
     refused = 0,
     transient = true,
     pendingWait?: number,
-    counts: { limited: number; unconfigured: number; errored: number } = { limited: 0, unconfigured: 0, errored: 0 },
+    counts: SkipCounts = { limited: 0, unconfigured: 0, errored: 0, local: 0 },
     sizeRefused = 0,
     requestRefusedRoutes: readonly string[] = []
   ) {
@@ -380,6 +382,9 @@ export class StickyRouter {
         ? Math.min(seconds ?? pendingWait, pendingWait, TRANSIENT_RETRY_WINDOW_SECONDS)
         : undefined;
     const refusedRoutesOption = requestRefusedRoutes.length ? { requestRefusedRoutes } : {};
+    // Every waiting route is held by Grunt's own pacing or busy guard: say so, with that reason, instead of quota or setup.
+    const localOnly = counts.local > 0 && !counts.limited && !counts.errored && !counts.unconfigured && !(pendingWait && pendingWait > 0);
+    const localOption = localOnly && counts.localReason ? { diagnostics: { failureReason: counts.localReason } } : {};
     // Sources that refused the request's own shape never contacted a provider and are not rate limited. Say
     // so, and when nothing is merely waiting (cooling, limited, busy, pending, failed this call), answer as an
     // invalid request rather than a quota wait. Any transient source keeps the retryable error.
@@ -410,6 +415,7 @@ export class StickyRouter {
       if (counts.limited) reasons.push(`${counts.limited} quota-limited${seconds !== undefined ? ` (earliest reset in ${formatResetCountdown(seconds)})` : ''}`);
       if (counts.errored) reasons.push(`${counts.errored} errored or barred`);
       if (counts.unconfigured) reasons.push(`${counts.unconfigured} unconfigured`);
+      if (counts.local) reasons.push(`${counts.local} paced or busy locally in Grunt`);
       const summary = reasons.length ? ` (${reasons.join(', ')})` : '';
       const message = toolsRequired
         ? `Grunt pool globally exhausted: ${NO_TOOL_SOURCE}${summary}.`
@@ -417,14 +423,18 @@ export class StickyRouter {
       return new PoolExhaustedError(message, {
         terminal: true,
         ...refusedRoutesOption,
+        ...localOption,
         ...(seconds === undefined ? {} : { retryAfter: seconds })
       });
     }
     return new PoolExhaustedError(
-      toolsRequired ? NO_TOOL_SOURCE : 'No eligible adapter is available; finish setup or retry after quota resets',
+      toolsRequired ? NO_TOOL_SOURCE : localOnly
+        ? 'Every eligible adapter is paced or busy in Grunt (a local limit, not provider quota); retry after the wait'
+        : 'No eligible adapter is available; finish setup or retry after quota resets',
       {
         terminal: false,
         ...refusedRoutesOption,
+        ...localOption,
         ...(transientRetryAfter === undefined ? {} : { retryAfter: transientRetryAfter })
       }
     );
@@ -667,7 +677,17 @@ export class StickyRouter {
         const retryTimes: number[] = [];
         let transient = false;
         let pendingWait: number | undefined;
-        const counts = { limited: 0, unconfigured: 0, errored: 0 };
+        const counts: SkipCounts = { limited: 0, unconfigured: 0, errored: 0, local: 0 };
+        // Grunt's own pacing or busy guard: a short local wait, not quota or missing setup.
+        const countLocal = (id: string) => {
+          const local = observation.activeLocalLimit(id);
+          if (!local) return false;
+          counts.local++;
+          counts.localReason = counts.localReason === undefined || counts.localReason === local.reason ? local.reason : 'local_pacing';
+          transient = true;
+          if (local.retryAt !== undefined) retryTimes.push(local.retryAt);
+          return true;
+        };
         for (const id of this.pendingWorkSince.keys()) {
           if (!this.options.pending?.has(id) && !this.trials.has(id)) this.pendingWorkSince.delete(id);
         }
@@ -726,7 +746,8 @@ export class StickyRouter {
           const until = cooldown?.until;
           if (until !== undefined && until > this.now()) {
             if (Number.isFinite(until)) { retryTimes.push(until); transient = true; }
-            if (cooldown?.code === 'quota') counts.limited++;
+            if (cooldown?.code === 'quota' && countLocal(source.id)) { /* counted as a local wait */ }
+            else if (cooldown?.code === 'quota') counts.limited++;
             else counts.errored++;
             skip(source.id, 'cooldown');
             continue;
@@ -769,7 +790,8 @@ export class StickyRouter {
             const checked = this.cooldown(source.id);
             const checkedUntil = checked?.until;
             const cause = observation.failureCause(source.id);
-            if (checkedUntil !== undefined && checkedUntil > this.now() && Number.isFinite(checkedUntil)) {
+            if (countLocal(source.id)) { /* counted as a local wait */ }
+            else if (checkedUntil !== undefined && checkedUntil > this.now() && Number.isFinite(checkedUntil)) {
               retryTimes.push(checkedUntil);
               transient = true;
               if (checked?.code === 'quota') counts.limited++;

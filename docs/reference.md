@@ -889,7 +889,8 @@ itself, so it is reported as `local_pacing` (or `local_busy` while a request is
 running) rather than as provider quota. Perch's one-request guard is reported as
 `local_busy`. The request log, `usegrunt observe`, status, route skips and the
 daemon log name the local reason, routing still moves on to another source, and
-`Retry-After` is kept. Qualification observed
+`Retry-After` is kept. When every eligible route is held this way, the API answers
+HTTP 429 with the local wait as `Retry-After` and says the limit is local. Qualification observed
 210,081 input tokens on DeepSeek and 201,679 on GLM. A small GLM tool call
 took about 86 seconds.
 

@@ -528,6 +528,30 @@ it.each(['local_pacing', 'local_busy'] as const)('falls back past a route whose 
   } finally { await sources.close(); }
 });
 
+it.each(['local_pacing', 'local_busy'] as const)('answers a sole route held by Grunt %s with its own wait, not quota or missing setup', async failureReason => {
+  const value = await store();
+  const paced: Source = { id: 'kilo', available: vi.fn(async () => {
+    observeAvailabilityFailure(new SourceError('quota', 'local wait', 7, undefined, { failureReason }));
+    return false;
+  }), complete: vi.fn(async () => ({ text: 'must not answer' })) };
+  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => a.id === paced.id).map(a => ({ ...a, fit: 'possible' as const })) });
+  const sources = new Sources([paced], { registry: () => registry, random: () => 0 }); sources.setDiagnostics(value);
+  const app = createLocalApp(sources);
+  try {
+    const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'grunt', cwd: await directory(), messages: [{ role: 'user', content: 'hello' }] }) });
+    expect(response.status).toBe(429);
+    expect(Number(response.headers.get('Retry-After'))).toBeGreaterThanOrEqual(6); expect(Number(response.headers.get('Retry-After'))).toBeLessThanOrEqual(7);
+    const body = await response.json();
+    expect(body.error.message).toContain('not provider quota'); expect(body.error.message).not.toMatch(/unconfigured|finish setup/);
+    expect(paced.complete).not.toHaveBeenCalled();
+    const events = (await value.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
+    expect(events.find(row => row.type === 'route.skip' && row.source === 'kilo')).toMatchObject({ failureReason });
+    expect(events.at(-1)).toMatchObject({ type: 'request.finish', httpStatus: 429, errorCode: 'quota', failureReason });
+    const observed = await (await app.request('http://127.0.0.1:8788/v1/observe')).text();
+    expect(observed).toContain('not provider quota'); expect(observed).not.toContain('Provider quota or rate limit was reached');
+  } finally { await sources.close(); }
+});
+
 it('names Grunt pacing in the daemon log instead of quota', async () => {
   const paced = source('paced', async () => { throw new SourceError('quota', 'local wait', 7, undefined, { failureReason: 'local_pacing' }); });
   const sources = new Sources([paced]);

@@ -106,6 +106,8 @@ interface Observation {
   httpStatus?: number;
   // The latest limit was Grunt's own pacing or busy guard, not the provider's quota.
   localLimit?: LocalLimit;
+  // When Grunt's own limit lifts, from the reported retry seconds.
+  localRetryAt?: number;
   availabilityQuota?: boolean;
   retryAt?: number;
   availabilityCheckedAt?: number;
@@ -127,7 +129,7 @@ const failureCode = (error: unknown): ErrorCode => {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
   return typeof code === 'string' && codes.has(code as ErrorCode) ? code as ErrorCode : 'upstream';
 };
-type LocalLimit = 'local_pacing' | 'local_busy';
+export type LocalLimit = 'local_pacing' | 'local_busy';
 const localLimitText: Record<LocalLimit, string> = {
   local_pacing: 'paced locally by Grunt, not provider quota; retrying soon',
   local_busy: 'busy with another Grunt request, not provider quota'
@@ -226,7 +228,7 @@ export class SourceStatus {
     const entry = this.entry(id);
     entry.revision++;
     delete entry.failure; delete entry.failureCause; delete entry.httpStatus; delete entry.retryAt; delete entry.availabilityQuota;
-    delete entry.setupFailure; delete entry.needsHumanVerification; delete entry.localLimit;
+    delete entry.setupFailure; delete entry.needsHumanVerification; delete entry.localLimit; delete entry.localRetryAt;
     if (entry.state !== 'ready') entry.state = 'available';
     entry.available = true; entry.availabilityCheckedAt = this.now();
   }
@@ -314,6 +316,18 @@ export class SourceStatus {
     }
   }
   localLimit(id: string) { return this.observations.get(id)?.localLimit; }
+  // Grunt's own limit on this route and when it lifts, while it still applies.
+  activeLocalLimit(id: string): { reason: LocalLimit; retryAt?: number } | undefined {
+    const entry = this.observations.get(id);
+    if (!entry?.localLimit || (entry.localRetryAt !== undefined && entry.localRetryAt <= this.now())) return undefined;
+    return { reason: entry.localLimit, ...(entry.localRetryAt === undefined ? {} : { retryAt: entry.localRetryAt }) };
+  }
+  private markLocal(entry: Observation, local: LocalLimit, error: unknown) {
+    entry.localLimit = local;
+    const seconds = error instanceof SourceError ? error.retryAfter : undefined;
+    if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0) entry.localRetryAt = this.now() + seconds * 1000;
+    else delete entry.localRetryAt;
+  }
   routeFailure(id: string, code?: ErrorCode) {
     const failure = code ?? this.entry(id).failure;
     const local = this.entry(id).localLimit;
@@ -348,7 +362,7 @@ export class SourceStatus {
     const wasOpen = wasOpenBefore || this.routeOpen(id);
     const entry = this.entry(id);
     entry.revision++;
-    delete entry.localLimit;
+    delete entry.localLimit; delete entry.localRetryAt;
     entry.failure = code;
     entry.failureCause = cause ?? classifySourceError(new SourceError(code, '', retryAfter, undefined, httpStatus !== undefined ? { httpStatus } : undefined));
     if (httpStatus !== undefined && Number.isSafeInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) entry.httpStatus = httpStatus;
@@ -706,7 +720,7 @@ export class SourceStatus {
             delete entry.failure; delete entry.failureCause; delete entry.httpStatus;
           }
         }
-        if (local) entry.localLimit = local; else delete entry.localLimit;
+        if (local) this.markLocal(entry, local, problem); else { delete entry.localLimit; delete entry.localRetryAt; }
         const checkedAt = this.now();
         entry.available = result; entry.availabilityCheckedAt = checkedAt;
         if (result) { delete entry.setupFailure; delete entry.needsHumanVerification; }
@@ -726,7 +740,7 @@ export class SourceStatus {
         if (entry.revision === revision && (entry.failure !== 'quota' || entry.availabilityQuota || (entry.retryAt ?? 0) <= this.now())) {
           this.failed(source.id, 'quota', error.retryAfter, classifySourceError(error), error.diagnostics?.httpStatus, wasOpenBefore);
           const local = localLimitOf(error);
-          if (local) entry.localLimit = local;
+          if (local) this.markLocal(entry, local, error);
           entry.availabilityQuota = true;
           entry.availabilityCheckedAt = this.now();
         }
@@ -838,7 +852,7 @@ export class SourceStatus {
         entry.state = 'ready'; entry.lastSuccessAt = this.now(); entry.lastReplyMs = Math.max(0, this.now() - started);
         entry.available = true; entry.availabilityCheckedAt = this.now();
         delete entry.failure; delete entry.failureCause; delete entry.httpStatus; delete entry.retryAt; delete entry.availabilityQuota; delete entry.setupFailure; delete entry.needsHumanVerification;
-        delete entry.localLimit;
+        delete entry.localLimit; delete entry.localRetryAt;
         const duration = this.now() - started, ttft = (firstOutput ?? this.now()) - started;
         let zeroToolAnomaly = false;
         if (needsFunctionTools(request) && toolCapable(source) && !request.publicContext) {
@@ -882,7 +896,7 @@ export class SourceStatus {
         const shown = code === 'quota' && error instanceof SourceError ? quotaHintSeconds(error) : typeof retry === 'number' ? retry : undefined;
         this.failed(source.id, code, shown, classifySourceError(error), status, wasOpenBefore);
         const local = code === 'quota' ? localLimitOf(error) : undefined;
-        if (local) entry.localLimit = local;
+        if (local) this.markLocal(entry, local, error);
         if (guard) guard.acceptedRevision = entry.revision;
         this.report(source.id, code, this.now() - started, failureKind === 'tool_fault', undefined, undefined, needsFunctionTools(request));
         if (code !== 'quota') await this.performance(source.id, false, this.now() - started, request, failureKind);
