@@ -94,7 +94,7 @@ export function rateLimit(error: SourceError) {
   if (error.retryAfter === undefined) error.failureCause = 'transient';
   return error;
 }
-export const requestRefusal = (message: string, failureReason: 'request_tools' | 'request_tool_schema' | 'request_size' | 'request_context' | 'request_model' = 'request_tools') =>
+export const requestRefusal = (message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size' | 'request_context' | 'request_model' = 'request_tools') =>
   new SourceError('refused', message, undefined, undefined, { failureReason });
 // Inside a model-gate dispatch lane a pool can have no live model in that lane.
 // That refuses this dispatch locally (the router tries another route) and never benches the route.

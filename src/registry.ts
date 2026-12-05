@@ -1462,11 +1462,24 @@ export function publishedV1Registry(registry: Registry, now = Date.now()): Regis
   return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
     adapter => !postLegacyAdapters.has(adapter.id) && adapter.install !== DECLARATIVE_APP_INSTALL)));
 }
+declare const GRUNT_MCP_TOOL_PROXIES: unknown;
+const packagedMcpToolProxies = new URL('./registry/mcp-tool-proxies.json', import.meta.url);
+const mcpToolProxies = (typeof GRUNT_MCP_TOOL_PROXIES !== 'undefined' ? GRUNT_MCP_TOOL_PROXIES
+  : JSON.parse(readFileSync(existsSync(packagedMcpToolProxies)
+    ? packagedMcpToolProxies : new URL('../registry/mcp-tool-proxies.json', import.meta.url), 'utf8'))) as Record<string, unknown>;
+
+export function nativeMcpToolProxy(id: 'opencode' | 'mistral-vibe') {
+  return mcpToolProxies[id] === (id === 'opencode' ? 'opencode-http' : 'vibe-http');
+}
+
 // The previous release fetches registry/adapters.json directly and rejects new adapter fields.
 function withMcpToolProxies(registry: Registry): Registry {
-  const proxies = JSON.parse(readFileSync(new URL('../registry/mcp-tool-proxies.json', import.meta.url), 'utf8'));
   const source = structuredClone(registry);
-  for (const [id, mode] of Object.entries(proxies)) {
+  for (const [id, mode] of Object.entries(mcpToolProxies)) {
+    if (id === 'opencode' || id === 'mistral-vibe') {
+      if (!nativeMcpToolProxy(id)) throw new Error(`Invalid MCP proxy for ${id}`);
+      continue;
+    }
     const adapter = source.adapters.find(entry => entry.id === id);
     if (!adapter && (source.retired?.includes(id) || source.candidates?.some(candidate => candidate.id === id)) && mode === 'copilot-http') continue;
     if (!isDeclarativeAppAdapter(adapter) || mode !== 'copilot-http') throw new Error(`Invalid MCP proxy for ${id}`);

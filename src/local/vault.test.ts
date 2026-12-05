@@ -579,7 +579,7 @@ it('dispatches Pollinations directly via local vault without copying raw keys in
         headers: { 'x-model-requested': POLLINATIONS_MODEL, 'x-model-used': POLLINATIONS_MODEL },
         body: {
           model: POLLINATIONS_RETURNED_MODEL,
-          choices: [{ message: { content: JSON.stringify({ version: 1, type: 'final', text: 'direct-pollinations-ok' }), tool_calls: [] }, finish_reason: 'stop' }],
+          choices: [{ message: { content: 'direct-pollinations-ok', tool_calls: [] }, finish_reason: 'stop' }],
           usage: { prompt_tokens: 15, completion_tokens: 6 }
         }
       };

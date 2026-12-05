@@ -133,7 +133,7 @@ it('moves a task bound to a native-tool agent once Pi attaches tools', async () 
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'opencode done' });
   expect(await sources.complete({ ...request, tools: piTools }, AbortSignal.timeout(1000))).toEqual({ text: 'kilo done' });
   // The switch carries a handoff so the tool-capable source continues the task.
-  expect(vi.mocked(fallback.complete).mock.calls[0][0].handoffPrompt).toContain('Finish the task');
+  expect(vi.mocked(fallback.complete).mock.calls[0][0].handoffPrompt).toBe('Finish the task');
 });
 afterEach(() => vi.restoreAllMocks());
 it('sticky across tool results, retries and follow-up turns in the same conversation; draws again for a new conversation', async () => {
@@ -198,8 +198,9 @@ it('switches only after 429, carries task and previous output, and bars until Re
   const sources = new Sources([a, b], { registry: () => launchRegistry, random: () => 0, now: () => now });
   await sources.complete(request, AbortSignal.timeout(1000));
   await sources.complete(request, AbortSignal.timeout(1000));
-  expect(vi.mocked(b.complete).mock.calls[0]![0].messages.at(-1)!.content).toContain('Made progress');
-  expect(vi.mocked(b.complete).mock.calls[0]![0].messages.at(-1)!.content).toContain('Continue this task from the current state. Do not restart.');
+  expect(vi.mocked(b.complete).mock.calls[0]![0]).toMatchObject({
+    messages: request.messages, handoffPrompt: request.messages.at(-1)!.content
+  });
   const next = { ...request, userMessages: ['another task'] };
   await sources.complete(next, AbortSignal.timeout(1000)); expect(a.complete).toHaveBeenCalledTimes(2);
   now += 120001;
@@ -358,30 +359,7 @@ it('substitutes fresh user images on text-only routes while keeping pixels for v
     expect(textOnly2.complete).not.toHaveBeenCalled();
   } finally { await textSources.close(); }
 });
-it.each([false, true])('skips an oversized handoff before dispatch (hedged=%s)', async hedged => {
-  const primary = source('opencode'), backup = source('kilo'), slow = source('runcrate');
-  const providers = (hedged ? [primary, slow, backup] : [primary, backup]).map(s => ({ ...s, inferenceOnly: true }));
-  const adapters = providers.map(s => ({ ...bundledRegistry.adapters.find(a => a.id === s.id)!, fit: 'possible' as const, weight: 1 }));
-  let finishSlow: (() => void) | undefined;
-  vi.mocked(slow.complete).mockImplementation(() => new Promise(resolve => { finishSlow = () => resolve({ text: 'slow answered' }); }));
-  const observe = vi.fn((id, reason, skipped) => {
-    if (id === backup.id && skipped && reason === 'request_too_large') finishSlow?.();
-  });
-  const router = new StickyRouter(providers, { registry: () => admitListed({ ...bundledRegistry, adapters }), random: () => 0, observe, hedgeAfterMs: 10 });
-  try {
-    vi.mocked(backup.complete).mockRejectedValueOnce(requestRefusal('too large', 'request_context'));
-    await expect(router.complete({ ...request, model: backup.id, messages: [{ role: 'user', content: 'abc'.repeat(30) }] },
-      AbortSignal.timeout(2000))).rejects.toThrow();
-    vi.mocked(primary.complete).mockRejectedValue(new SourceError('upstream', 'primary failed', undefined, 'partial output '.repeat(50)));
-    const answer = router.complete(request, AbortSignal.timeout(2000));
-    if (hedged) await expect(answer).resolves.toEqual({ text: 'slow answered' });
-    else await expect(answer).rejects.toThrow();
-    expect(backup.complete).toHaveBeenCalledOnce();
-    expect(observe).toHaveBeenCalledWith(backup.id, 'request_too_large', true);
-  } finally { finishSlow?.(); await router.close(); }
-});
-
-it('hands off the live working tree against a dirty task-start checkpoint', async () => {
+it('hands off the exact request without serializing the dirty working tree', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'grunt-handoff-'));
   try {
     const git = (...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
@@ -392,21 +370,22 @@ it('hands off the live working tree against a dirty task-start checkpoint', asyn
     const { a, b, sources } = routed();
     vi.mocked(a.complete).mockImplementation(async () => { await writeFile(join(cwd, 'task.txt'), 'user edits\nagent progress\n'); throw new SourceError('quota', 'quota'); });
     await sources.complete({ ...request, cwd }, AbortSignal.timeout(10000));
-    const packet = vi.mocked(b.complete).mock.calls[0]![0].messages.at(-1)!.content;
-    expect(packet).toContain('+agent progress'); expect(packet).not.toContain('+user edits');
+    expect(vi.mocked(b.complete).mock.calls[0]![0]).toMatchObject({
+      messages: request.messages, handoffPrompt: request.messages.at(-1)!.content
+    });
     expect(git('rev-parse', 'HEAD')).toBe(head); expect(git('stash', 'list')).toBe(''); expect(before).toContain('task.txt');
     expect(await readFile(join(cwd, 'task.txt'), 'utf8')).toContain('user edits');
   } finally { await rm(cwd, { recursive: true, force: true }); }
 });
 
-it('passes OpenCode quota reply partial text to the next adapter', async () => {
+it('hands off the user text after an OpenCode quota reply with partial output', async () => {
   const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: async url => String(url).endsWith('/event') ? idleEvents() : Response.json(String(url).endsWith('/message')
     ? { info: { error: { data: { statusCode: 429 } } }, parts: [{ type: 'text', text: 'partial work survives' }] }
     : { id: 'quota_session' }) });
   const next = source('kilo');
   const sources = new Sources([driver, next], { registry: () => launchRegistry, random: () => 0 });
   await sources.complete(request, AbortSignal.timeout(1000));
-  expect(vi.mocked(next.complete).mock.calls[0]![0].handoffPrompt).toContain('partial work survives');
+  expect(vi.mocked(next.complete).mock.calls[0]![0].handoffPrompt).toBe(request.messages.at(-1)!.content);
 });
 
 it('keeps actual OpenCode login bars through an unhealthy models check', async () => {

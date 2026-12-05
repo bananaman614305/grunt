@@ -1,4 +1,5 @@
 import { observeServedModel } from './diagnostic-types.js';
+import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { completionEnding, extractCachedInputTokens, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
 import type { Completion, ToolCall } from './source-contract.js';
@@ -131,7 +132,10 @@ export async function readPromotionalStream(response: Response, model: string | 
     if (data === '[DONE]') { done = true; clearReasoningTimer(); return; }
     if (done) throw invalid('stream_format', 'Event after DONE');
     const chunk = object(observed('response_json', () => JSON.parse(data)));
-    if (chunk.error) throw invalid('stream_format', 'Stream failed');
+    if (chunk.error) {
+      if (hasPromptPolicySignal(chunk.error)) throw new PromptPolicyRefusal('Provider refused the prompt');
+      throw invalid('stream_format', 'Stream failed');
+    }
     // Allow callers to inspect and reject a chunk (for example, top-level billing
     // fields) before any model progress or text delta is emitted.
     observe?.chunk?.(chunk);
@@ -157,7 +161,7 @@ export async function readPromotionalStream(response: Response, model: string | 
       const choice = object(value);
       if (choice.index !== 0) throw invalid('response_choices', 'Unexpected stream choice');
       const delta = object(choice.delta);
-      if (delta.refusal) throw new SourceError('refused', 'Promotional request refused');
+      if (delta.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal('Provider refused the prompt');
       // Providers may stream reasoning before visible answer text. Preserve
       // healthy thinking without counting comments, role events or whitespace.
       const hasReasoning = !finished && ['reasoning_content', 'reasoning'].some(field => typeof delta[field] === 'string' && delta[field].trim().length > 0);

@@ -1,7 +1,5 @@
 import { drawPosterior, type Prior } from './bandit.js';
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
@@ -23,7 +21,6 @@ import type { DiagnosticEvent } from './diagnostic-types.js';
 import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 import type { RoutingWorkload } from './routing-history.js';
 
-const exec = promisify(execFile);
 const DEFAULT_FAILURE_COOLDOWN_SECONDS = MAX_BENCH_SECONDS;
 const DEFAULT_SLOW_UPSTREAM = { baseSeconds: 60, maxSeconds: MAX_BENCH_SECONDS };
 const BAD_SAMPLE_COOLDOWN_SECONDS = 30;
@@ -68,7 +65,7 @@ const recoveryBudgetFailures = new WeakSet<SourceError>();
 interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimit }
 export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; fleetWeight?: (id: string, tools: boolean) => number; hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
-  source?: string; lane?: DispatchLane | undefined; original: string; output: string; checkpoint?: string; switched: boolean; busy: boolean;
+  source?: string; lane?: DispatchLane | undefined; original: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
 }
 // metadataDenied: an admission read said no and the route has not answered a real request since its last real
@@ -334,30 +331,10 @@ export class StickyRouter {
   private imageListed(id: string) {
     return this.registered(id) && this.options.registry().adapters.some(adapter => adapter.id === id && adapter.modalities.includes('text') && adapter.modalities.includes('image') && !scoutRetired(adapter, this.now()));
   }
-  private async git(cwd: string, args: string[], signal: AbortSignal) {
-    return (await exec('git', ['-C', cwd, ...args], { signal, timeout: 10000, maxBuffer: 1024 * 1024 })).stdout.trim();
-  }
-  private async createTask(request: ModelRequest, signal: AbortSignal): Promise<Task> {
-    const task: Task = { original: taskTurns(request).at(-1) ?? '', output: '', switched: false, busy: false, lastUsedAt: this.now() };
-    try { task.checkpoint = await this.git(request.cwd, ['stash', 'create'], signal) || await this.git(request.cwd, ['rev-parse', 'HEAD'], signal); }
-    catch { /* Non-git and unborn directories use prompt/output handoff only. */ }
-    return task;
-  }
   private pruneExpiredTasks(now: number, ttlMs: number) {
     for (const [taskKey, entry] of this.tasks) {
       if (!entry.busy && now - entry.lastUsedAt > ttlMs) this.tasks.delete(taskKey);
     }
-  }
-  private async handoff(cwd: string, task: Task, signal: AbortSignal) {
-    let work = '';
-    if (task.checkpoint) {
-      try {
-        const status = await this.git(cwd, ['status', '--short'], signal);
-        const diff = await this.git(cwd, ['diff', task.checkpoint, '--'], signal);
-        work = `\nWorking tree status:\n${status}\nChanges since task start:\n${diff}\n`;
-      } catch { work = '\nWorking tree snapshot unavailable. Inspect the current files before continuing.\n'; }
-    }
-    return `Original task:\n${task.original}\n${work}\nPrevious adapter output (last 4 KB):\n${Buffer.from(task.output).subarray(-4096).toString('utf8')}\nContinue this task from the current state. Do not restart.`;
   }
   private exhausted(
     toolsRequired: boolean,
@@ -508,7 +485,7 @@ export class StickyRouter {
           // An already dispatched sibling can finish. Keep an unsafe error to
           // prevent a new dispatch if both attempts ultimately fail.
           if (error !== backupUnavailable && !canReplay(failure)) replayBarrier ??= failure;
-          const terminal = !!winner || !active.size;
+          const terminal = !!winner || !active.size || failure.code === 'refused' && !canReplay(failure);
           if (terminal) finish();
           try { await fail(source, failure, entry.admittedAt); }
           catch (storageError) { finish(); reject(storageError); return; }
@@ -579,10 +556,8 @@ export class StickyRouter {
     this.pruneExpiredTasks(startedNow, ttlMs);
     let task = this.tasks.get(key);
     if (!task) {
-      // Reserve the task before asynchronous checkpoint creation to avoid two bindings.
-      task = { original: '', output: '', switched: false, busy: true, lastUsedAt: startedNow };
+      task = { original: taskTurns(request).at(-1) ?? '', switched: false, busy: true, lastUsedAt: startedNow };
       this.tasks.set(key, task);
-      Object.assign(task, await this.createTask({ ...request, cwd }, signal), { busy: true, lastUsedAt: this.now() });
     } else {
       if (task.busy) throw new SourceError('upstream', 'A request for this task is already running; retry when it finishes');
       task.busy = true;
@@ -978,8 +953,7 @@ export class StickyRouter {
 
         }
         for (const candidate of ready) if (candidate !== selected) skip(candidate.source.id, bound ? 'sticky_binding' : 'weighted_draw');
-        // Claim the source now, in the same tick as the draw: handoff below awaits, and concurrent tasks must
-        // not draw the same idle source meanwhile. Released when this attempt ends or the selection is dropped.
+        // Reserve the selected source until the attempt ends or the selection is dropped.
         const unreserve = this.reserve(selected.source.id);
         const previousSource = task.source;
         const switched = task.switched || (!bound && task.source !== undefined);
@@ -989,12 +963,8 @@ export class StickyRouter {
         const attemptClockStart = this.now();
         const attemptWallStart = Date.now();
         try {
-          // A provider with a request scope guard may only receive the client-approved
-          // payload. Handoff would append an unchecked local diff and prior output.
           const handoff = switched && !explicit && !selected.source.acceptsRequest;
-          if (handoff) observeRequestPhase('preparing_handoff', selected.source.id);
-          const handoffPrompt = handoff ? await this.handoff(cwd, task, signal) : undefined;
-          // Availability and handoff can yield while another request records a newer cooldown.
+          const handoffPrompt = handoff && task.original ? task.original : undefined;
           if (!explicit && (this.cooldown(selected.source.id)?.until ?? 0) > this.now()) {
             skip(selected.source.id, 'cooldown');
             continue;
@@ -1006,8 +976,8 @@ export class StickyRouter {
           const payloadFor = (source: Source, continuation?: string) => {
             const input = requestFor(source.id);
             const payload: ModelRequest = continuation === undefined ? { ...input, cwd }
-              : { ...input, cwd, messages: [...input.messages, { role: 'user', content: continuation }], handoffPrompt: continuation };
-            if (!exceedsSizeLimit(source, continuation === undefined ? input : payload)) return payload;
+              : { ...input, cwd, handoffPrompt: continuation };
+            if (!exceedsSizeLimit(source, input)) return payload;
             sizeRefused.add(source.id);
             skip(source.id, 'request_too_large');
           };
@@ -1047,7 +1017,7 @@ export class StickyRouter {
             if (source !== primary) {
               let continuation = handoffPrompt;
               if (source.acceptsRequest) continuation = undefined;
-              else if (!handoff && (switched || bound)) continuation = await this.handoff(cwd, task, child);
+              else if (!handoff && (switched || bound) && task.original) continuation = task.original;
               child.throwIfAborted();
               if (!backupEligible(source) || this.busy(source.id, 1)) throw backupUnavailable;
               const backupPayload = payloadFor(source, continuation);
@@ -1090,13 +1060,12 @@ export class StickyRouter {
           const result = await this.raceAttempts(primary, signal, backup, run, source => { task.source = source.id; },
             unreserve, fail, !explicit && !bound && !hedged && safeToRace(primary), liveBudget);
           signal.throwIfAborted();
-          task.output = Buffer.from(result.text).subarray(-4096).toString('utf8'); task.switched = false;
+          task.switched = false;
           answeredBy.set(result, task.source!);
           this.succeeded(task.source!);
           return result;
         } catch (error) {
           const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
-          if (failure.output) task.output = failure.output;
           signal.throwIfAborted();
           if (recoveryBudgetFailures.has(failure)) throw failure;
           if (!canReplay(failure)) throw failure;

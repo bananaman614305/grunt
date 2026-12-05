@@ -95,7 +95,8 @@ it('switches a pinned session only on failure, quota, or unavailability and carr
   expect((await f.run(turn2)).text).toBe('fast');
   expect(f.fast.complete).toHaveBeenCalledOnce();
   const input = f.fast.complete.mock.calls[0]![0] as ModelRequest;
-  expect(input.handoffPrompt).toContain('Second turn prompt.');
+  expect(input.handoffPrompt).toBe('Second turn prompt.');
+  expect(input.messages).toEqual(turn2.messages);
 
   // Turn 3: now pinned to fast even after slow recovers.
   f.advance(121_000);

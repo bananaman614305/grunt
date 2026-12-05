@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { McpToolProxy } from './mcp-tool-proxy.js';
+import { McpToolProxy, type McpToolEndpoint } from './mcp-tool-proxy.js';
 import type { ModelRequest } from './source-contract.js';
 
 const signal = new AbortController().signal;
@@ -11,8 +11,7 @@ const request: ModelRequest = {
   tools: ['read.file', 'read_file'].map(name => ({ type: 'function', function: { name, parameters: { type: 'object' } } }))
 };
 
-function client(config: object) {
-  const { url, headers } = (config as { mcpServers: { grunt: { url: string; headers: object } } }).mcpServers.grunt;
+function client({ url, headers }: McpToolEndpoint) {
   return async (method: string, params: object) => {
     const response = await fetch(url, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
@@ -46,7 +45,7 @@ describe('blocking MCP calls', () => {
       .map(fn => ({ type: 'function', function: fn }));
     await proxy.start({ ...request, tools }, signal, 2000, async config => {
       const sdk = new Client({ name: 'discovery-test', version: '1' });
-      const { url, headers } = config.mcpServers.grunt;
+      const { url, headers } = config;
       try {
         await sdk.connect(new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers } }));
         const menu = await sdk.listTools();
@@ -84,8 +83,7 @@ describe('blocking MCP calls', () => {
   });
 
   it.each([false, true])('checks reserialized call history across a router handoff (historical value changed: %s)', async changed => {
-    const routed = { ...request, handoffPrompt: 'router context',
-      messages: [...request.messages, { role: 'user', content: 'router context' }] };
+    const routed = { ...request, handoffPrompt: 'Read both files' };
     const first = await proxy.start(routed, signal, 2000, async config => {
       const rpc = client(config);
       for (const step of [1, 2]) await rpc('tools/call', { name: 'read_file', arguments: { path: 'a', step } });
@@ -101,7 +99,7 @@ describe('blocking MCP calls', () => {
     const second = await proxy.resume({ ...request, messages }, signal);
     first.calls![0]!.function.arguments = JSON.stringify({ path: changed ? 'other' : 'a', step: 1 });
     append(second!.calls!, 2);
-    const resume = () => proxy.resume({ ...routed, messages: [...messages, routed.messages.at(-1)!] }, signal);
+    const resume = () => proxy.resume({ ...routed, messages }, signal);
     if (changed) expect(resume).toThrow(/match/);
     else expect((await resume())?.text).toBe('done');
   });
@@ -111,7 +109,7 @@ describe('blocking MCP calls', () => {
       type: 'object', properties: { path: { type: 'string' } }, required: ['path']
     } } }];
     const final = await proxy.start({ ...request, tools }, signal, 1000, async config => {
-      const unauthorized = await fetch(config.mcpServers.grunt.url, { method: 'POST' });
+      const unauthorized = await fetch(config.url, { method: 'POST' });
       expect(unauthorized.status).toBe(404);
       await expect(client(config)('tools/call', { name: 'read', arguments: { path: 42 } })).rejects.toThrow(/Invalid MCP tool call/);
       return { text: 'done' };

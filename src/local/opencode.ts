@@ -1,19 +1,21 @@
-import { admittedModels, type Registry } from '../registry.js';
+import { admittedModels, nativeMcpToolProxy, type Registry } from '../registry.js';
 import { hasOwnerMode } from './private-file.js';
 import { observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
 import { tmpdir } from 'node:os';
 import { lstat } from 'node:fs/promises';
-import { userTurns } from './harness.js';
+import { cliPrompt } from './harness.js';
 import { executable } from './multiplexer.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
-import { compileToolSchemas } from './tool-schema.js';
+import { McpToolProxy } from './mcp-tool-proxy.js';
+import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import { denyOpenCodeTools, startOpenCodeInference } from './opencode-inference.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { DEFAULT_OPENCODE_MODELS, ModelNotFound, preferredLiveModel } from './model-catalog.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import type { OpenCodeCatalog } from './opencode-catalog.js';
+import { readBoundedText } from './http-transport.js';
+import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { quotaRetryAfter } from './quota-timing.js';
-import { noModelRefusal, rateLimit, lengthLimited, needsFunctionTools, preventReplay, replayTimeout, stripReasoningHistory, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
+import { noModelRefusal, rateLimit, lengthLimited, preventReplay, replayTimeout, requestRefusal, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 
 export { DEFAULT_OPENCODE_MODELS };
@@ -25,13 +27,7 @@ function missingModel(error: { name?: string; data?: { statusCode?: number; code
 }
 
 interface TokenCounts { total?: number; input?: number; output?: number; reasoning?: number; cache?: { read?: number; write?: number } }
-interface ReplyPart { type: string; reason?: string; text?: string; tokens?: TokenCounts }
-
-function callerToolBridge(request: ModelRequest) {
-  if (!needsFunctionTools(request) && !request.messages.some(message => message.role === 'tool' || message.tool_calls?.length)) return;
-  compileToolSchemas(request.tools, 'OpenCode rejected a function tool schema');
-  return new JsonToolBridge(request);
-}
+interface ReplyPart { type: string; reason?: string; text?: string; tool?: string; tokens?: TokenCounts }
 
 function nativeAction() {
   return preventReplay(new SourceError('upstream', 'OpenCode inference attempted a native action'), 'OpenCode native action');
@@ -63,18 +59,10 @@ function replyUsage(parts: readonly ReplyPart[], messageTokens?: TokenCounts) {
   return { reasoningTokens, usage: { ...(inputTokens === undefined ? {} : { inputTokens }), ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), ...(outputTokens === undefined ? {} : { outputTokens }) } };
 }
 
-function plainPrompt(request: ModelRequest) {
-  const latest = request.handoffPrompt ?? userTurns(request).at(-1);
-  if (!latest) throw new SourceError('upstream', 'No user text in this request');
-  if (request.handoffPrompt || request.messages.length === 1) return latest;
-  return 'Continue the conversation below. Preserve the message roles and answer the latest user message.\n' +
-    JSON.stringify(stripReasoningHistory(request.messages));
-}
-
 export class OpenCode implements Source {
   readonly id = 'opencode';
-  readonly supportsFunctionTools = true;
-  readonly jsonToolBridge = true;
+  get supportsFunctionTools() { return !this.options.url && nativeMcpToolProxy(this.id); }
+  private readonly proxy = new McpToolProxy();
   readonly availabilityTimeoutMs = 15000;
   private catalog: OpenCodeCatalog | undefined;
   private rejectedModels = new Set<string>();
@@ -143,25 +131,34 @@ export class OpenCode implements Source {
   }
   hasConfiguredAccess() { return this.configFile().then(Boolean, () => false); }
   async complete(request: ModelRequest, caller: AbortSignal) {
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? REQUEST_TIMEOUT_MS)]);
+    const timeout = this.options.timeout ?? REQUEST_TIMEOUT_MS;
+    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(timeout)]);
     signal.throwIfAborted();
-    const bridge = callerToolBridge(request);
-    const task = this.completeOnce(request, caller, signal, bridge);
+    if (!this.supportsFunctionTools && request.tools.length) throw requestRefusal('This OpenCode worker supports text only');
+    const task = (this.supportsFunctionTools ? this.proxy.resume(request, signal) : undefined)
+      ?? (request.tools.length
+        ? this.proxy.start(request, signal, timeout, (endpoint, lifetime) => this.completeOnce(request, lifetime, endpoint))
+        : this.completeOnce(request, signal));
     this.pending.add(task);
     try { return await task; }
-    finally { this.pending.delete(task); }
+    catch (error) {
+      caller.throwIfAborted();
+      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'OpenCode request cancelled during shutdown');
+      if (signal.aborted && !(error instanceof SourceError)) throw replayTimeout('OpenCode request timed out', false);
+      throw error;
+    } finally { this.pending.delete(task); }
   }
-  private async completeOnce(request: ModelRequest, caller: AbortSignal, signal: AbortSignal, bridge?: JsonToolBridge) {
+  private async completeOnce(request: ModelRequest, signal: AbortSignal, endpoint?: McpToolEndpoint) {
     // Adapter tests can supply a loopback worker without an OpenCode installation.
     if (this.options.url && !this.options.catalogFetcher) {
       const model = this.preferredModels()[0];
       if (!model) throw new SourceError('refused', 'OpenCode model pool is empty');
-      return this.completeModel(request, caller, model, signal, bridge);
+      return this.completeModel(request, model, signal, endpoint);
     }
     const catalog = await this.liveModels(signal);
     const model = this.selectedModel(catalog);
     if (!model) throw noModelRefusal('OpenCode currently offers no allowlisted free models');
-    try { return await this.completeModel(request, caller, model, signal, bridge, catalog); }
+    try { return await this.completeModel(request, model, signal, endpoint, catalog); }
     catch (error) {
       if (!(error instanceof ModelNotFound)) throw error;
       this.rejectedModels.add(model);
@@ -169,7 +166,7 @@ export class OpenCode implements Source {
       const refreshed = await this.liveModels(signal, catalog);
       const replacement = this.selectedModel(refreshed);
       if (!replacement) throw noModelRefusal('OpenCode currently offers no allowlisted free models');
-      try { return await this.completeModel(request, caller, replacement, signal, bridge, refreshed); }
+      try { return await this.completeModel(request, replacement, signal, endpoint, refreshed); }
       catch (retryError) {
         if (retryError instanceof ModelNotFound) {
           this.rejectedModels.add(replacement);
@@ -179,12 +176,10 @@ export class OpenCode implements Source {
       }
     }
   }
-  private async completeModel(request: ModelRequest, caller: AbortSignal, modelID: string, signal: AbortSignal, bridge?: JsonToolBridge, catalog?: OpenCodeCatalog) {
-    const expected = request.expectedFunctionCall;
-    const choice = !expected ? '' : expected.name
-      ? `Return a calls envelope. Every call must be to ${JSON.stringify(expected.name)}.\n`
-      : 'Return a calls envelope with at least one available tool call.\n';
-    const prompt = bridge ? choice + bridge.prompt(false, 'native OpenCode tools') : plainPrompt(request);
+  private async completeModel(request: ModelRequest, modelID: string, signal: AbortSignal, endpoint?: McpToolEndpoint, catalog?: OpenCodeCatalog) {
+    const prompt = cliPrompt(request);
+    if (!prompt?.trim()) throw new SourceError('upstream', 'No user text in this request');
+    const mcpTools = new Set(endpoint?.tools.map(name => 'grunt_' + name));
     const events = new AbortController();
     const turnSignal = AbortSignal.any([signal, events.signal]);
     let worker: Awaited<ReturnType<typeof startOpenCodeInference>> | undefined;
@@ -193,21 +188,28 @@ export class OpenCode implements Source {
     let watching: Promise<never> | undefined;
     let dispatched = false;
     const headers = new Headers({ 'Content-Type': 'application/json' });
-    const check = (res: Response) => {
+    const check = async (res: Response) => {
       if (res.ok) return;
       const retry = quotaRetryAfter(res.headers.get('Retry-After'));
-      throw new SourceError(res.status === 403 ? 'refused' : res.status === 401 ? 'logged_out' : res.status === 429 ? 'quota' : 'upstream', `OpenCode returned HTTP ${res.status}`, retry, undefined,
+      const failure = new SourceError(res.status === 403 ? 'refused' : res.status === 401 ? 'logged_out' : res.status === 429 ? 'quota' : 'upstream', `OpenCode returned HTTP ${res.status}`, retry, undefined,
         { httpStatus: res.status, transport: 'http', endpointLabel: 'local.opencode' });
+      if (res.status === 403) {
+        const body = await readBoundedText(res, turnSignal, 16384).catch(() => '');
+        turnSignal.throwIfAborted();
+        if (hasPromptPolicySignal(body)) throw new PromptPolicyRefusal(failure.message, failure.diagnostics, retry);
+      }
+      void res.body?.cancel().catch(() => {});
+      throw failure;
     };
     const call = async (path: string, body: unknown) => {
       const res = await this.fetcher(`${base}${path}`, { method: 'POST', headers, redirect: 'error', signal: turnSignal, body: JSON.stringify(body) });
-      check(res);
+      await check(res);
       return await res.json();
     };
     try {
       if (this.options.url) base = this.options.url.replace(/\/$/, '');
       else {
-        worker = await startOpenCodeInference(await this.configFile(), request.maxTokens, signal, modelID, catalog);
+        worker = await startOpenCodeInference(await this.configFile(), request.maxTokens, signal, modelID, catalog, endpoint);
         headers.set('x-opencode-directory', worker.cwd);
         headers.set('Authorization', 'Basic ' + Buffer.from(`opencode:${worker.password}`).toString('base64'));
         // OpenCode can reuse port 4096 across worker generations. Never pool
@@ -216,16 +218,16 @@ export class OpenCode implements Source {
         base = worker.base;
       }
       signal.throwIfAborted();
-      const created = await call('/session', { title: 'grunt', permission: denyOpenCodeTools });
+      const created = await call('/session', { title: 'grunt', permission: [...denyOpenCodeTools, ...[...mcpTools].map(permission => ({ permission, pattern: '*', action: 'allow' }))] });
       if (typeof created.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(created.id)) throw new SourceError('upstream', 'OpenCode returned an invalid session');
       session = created.id;
       const stream = await this.fetcher(`${base}/event`, { headers, redirect: 'error', signal: turnSignal });
-      check(stream);
+      await check(stream);
       if (!stream.headers.get('content-type')?.includes('text/event-stream') || !stream.body) {
         throw new SourceError('upstream', 'OpenCode permission event stream unavailable');
       }
       reader = stream.body.getReader();
-      watching = watchEvents(reader, created.id);
+      watching = watchEvents(reader, created.id, mcpTools);
       turnSignal.throwIfAborted();
       dispatched = true;
       observeAttemptDispatch({ model: modelID, account: 'local_session' });
@@ -233,42 +235,35 @@ export class OpenCode implements Source {
         agent: 'grunt', model: { providerID: 'opencode', modelID }, parts: [{ type: 'text', text: prompt }]
       })]);
       const parts: ReplyPart[] = reply.parts ?? [];
-      if (parts.some(part => !allowedParts.has(part.type))) throw nativeAction();
+      if (parts.some(part => !allowedParts.has(part.type) && !(part.type === 'tool' && mcpTools.has(part.tool ?? '')))) throw nativeAction();
       const text = parts.filter(p => p.type === 'text' && typeof p.text === 'string').map(p => p.text).join('\n');
       const error = reply.info?.error;
       if (error) {
         if (missingModel(error)) throw new ModelNotFound('OpenCode');
+        if (hasPromptPolicySignal(error)) throw new PromptPolicyRefusal('OpenCode refused the prompt');
         const upstream = worker?.failure();
         if (upstream) throw upstream;
         if (error.name === 'ProviderAuthError' || error.data?.statusCode === 401) throw new SourceError('logged_out', 'OpenCode free model requires sign-in. Run: usegrunt add opencode');
         if (error.data?.statusCode === 429) throw new SourceError('quota', 'OpenCode free model quota exhausted',
-          quotaRetryAfter(error.data.responseHeaders?.['retry-after'] ?? null), bridge ? undefined : text, { httpStatus: 429 });
+          quotaRetryAfter(error.data.responseHeaders?.['retry-after'] ?? null), text, { httpStatus: 429 });
         throw new SourceError('refused', 'OpenCode provider refused the request');
       }
       const finish = reply.info?.finish ?? parts.findLast(part => part.type === 'step-finish')?.reason;
+      if (hasPromptPolicySignal(finish)) throw new PromptPolicyRefusal('OpenCode refused the prompt');
       const { usage, reasoningTokens } = replyUsage(parts, reply.info?.tokens);
       const truncated = lengthLimited(finish) || request.maxTokens !== undefined && (usage.outputTokens ?? 0) > request.maxTokens;
       const details = { completion_tokens_details: { reasoning_tokens: reasoningTokens } };
-      if (truncated) return withObservedEnding({ text: bridge ? '' : text, finishReason: 'length' as const, ...usage }, finish, details, false);
-      if (!bridge) {
-        if (!text) throw new SourceError('upstream', 'OpenCode returned no assistant text');
-        return withObservedEnding({ text, ...usage }, finish, details, false);
-      }
-      if (finish !== 'stop') throw new SourceError('upstream', 'OpenCode inference did not return a complete response');
-      const completion = bridge.parse(text);
-      if (expected && (!completion.calls?.length || expected.name && completion.calls.some(call => call.function.name !== expected.name))) {
-        throw new SourceError('upstream', 'OpenCode returned a tool envelope that did not satisfy tool choice');
-      }
-      if (!completion.text.trim() && !completion.calls?.length) throw new SourceError('upstream', 'OpenCode returned an empty tool envelope');
-      return withObservedEnding({ ...completion, ...usage }, finish, details, !!completion.calls?.length);
+      if (truncated) return withObservedEnding({ text, finishReason: 'length' as const, ...usage }, finish, details, false);
+      if (!text) throw new SourceError('upstream', 'OpenCode returned no assistant text');
+      return withObservedEnding({ text, ...usage }, finish, details, false);
     } catch (error) {
       // The supplied worker is used by the transport fixtures. Owned workers
       // are stopped below, including any sleeping retry.
       if (!worker && session && base) await this.fetcher(`${base}/session/${session}/abort`, { method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(2000) }).catch(() => {});
       if (signal.aborted) {
-        caller.throwIfAborted();
-        if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'OpenCode request cancelled during shutdown');
-        throw replayTimeout('OpenCode request timed out', !dispatched);
+        if (signal.reason instanceof SourceError) throw signal.reason;
+        if (signal.reason?.name === 'TimeoutError') throw replayTimeout('OpenCode request timed out', !dispatched);
+        signal.throwIfAborted();
       }
       if (error instanceof ModelNotFound || error instanceof SourceError && error.replay === 'unsafe') throw error;
       const upstream = worker?.failure();
@@ -285,11 +280,12 @@ export class OpenCode implements Source {
   }
   async close() {
     this.shutdown.abort();
+    await this.proxy.close();
     await Promise.allSettled(this.pending);
   }
 }
 
-async function watchEvents(reader: ReadableStreamDefaultReader<Uint8Array>, session: string): Promise<never> {
+async function watchEvents(reader: ReadableStreamDefaultReader<Uint8Array>, session: string, mcpTools: ReadonlySet<string>): Promise<never> {
   const decoder = new TextDecoder();
   let buffer = '';
   while (true) {
@@ -304,7 +300,7 @@ async function watchEvents(reader: ReadableStreamDefaultReader<Uint8Array>, sess
       if (!data) continue;
       const event = JSON.parse(data);
       const part = event.type === 'message.part.updated' ? event.properties?.part : undefined;
-      if (part?.type === 'tool' && part.sessionID === session) throw nativeAction();
+      if (part?.type === 'tool' && part.sessionID === session && !mcpTools.has(part.tool)) throw nativeAction();
       const status = event.type === 'session.status' && event.properties?.sessionID === session ? event.properties.status : undefined;
       if (status?.type === 'retry') {
         if (status.action?.reason === 'free_tier_limit' || status.action?.reason === 'account_rate_limit') {
