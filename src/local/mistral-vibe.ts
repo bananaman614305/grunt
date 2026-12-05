@@ -3,7 +3,7 @@ import { observeAttemptDispatch, recordAttemptFailure, recordTransport } from '.
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
 import { nativeMcpToolProxy } from '../registry.js';
-import { cliPrompt } from './harness.js';
+import { cliPrompt, stageProjectInstructions } from './harness.js';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
@@ -222,11 +222,11 @@ export class MistralVibe implements Source {
     let temporary: string | undefined;
     try {
       signal.throwIfAborted(); const paths = await this.ready(); signal.throwIfAborted();
-      await mkdir(paths.work, { recursive: true, mode: 0o700 });
       temporary = await mkdtemp(join(paths.home, '.request-')); await chmod(temporary, 0o700);
       const prompt = cliPrompt(request);
       if (!prompt?.trim()) throw new SourceError('upstream', 'No text in the Mistral Vibe request');
       const promptFile = join(temporary, 'prompt.txt'), output = join(temporary, 'export');
+      const hasProjectInstructions = await stageProjectInstructions(request, temporary);
       await writeFile(promptFile, prompt, { mode: 0o600, flag: 'wx' });
       const cap = request.maxTokens;
       const mcpTools = endpoint?.tools.map(name => 'grunt_' + name) ?? [];
@@ -262,9 +262,11 @@ export class MistralVibe implements Source {
       const tools = endpoint ? ['--auto-approve', ...mcpTools.flatMap(name => ['--enabled-tools', name])] : ['--disabled-tools', '*'];
       observeAttemptDispatch({ model: MISTRAL_VIBE_WIRE_MODEL, account: 'local_session', maxOutputTokens: cap });
       const result = await runMistralVibeProcess(this.options.binary ?? paths.binary, ['--model', MISTRAL_VIBE_MODEL, ...tools, '--prompt-file', promptFile,
+        // Vibe reads AGENTS.md only in a trusted workspace. This directory was just created for this turn.
+        ...(hasProjectInstructions ? ['--trust'] : []),
         '--output', 'json', '--output-dir', output, '--max-turns', endpoint ? '16' : '2',
         ...(!endpoint ? ['--time-limit', String(Math.max(1, Math.ceil((this.options.timeout ?? 180000) / 1000)))] : [])],
-      { cwd: endpoint ? temporary : paths.work, env, signal });
+      { cwd: temporary, env, signal });
       signal.throwIfAborted();
       let exported: unknown;
       try {

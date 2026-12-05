@@ -1,5 +1,11 @@
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { messageText } from './source-contract.js';
 import type { ModelRequest } from './source-contract.js';
+
+const codexProject = /^# AGENTS\.md instructions for [^\r\n]+\r?\n(?:\r?\n)*<INSTRUCTIONS>\r?\n([\s\S]*?)\r?\n<\/INSTRUCTIONS>(?:\r?\n|$)/gm;
+const piProject = /^<project_context>\r?\nProject-specific instructions and guidelines:\r?\n([\s\S]*?)^<\/project_context>$/m;
+const piProjectFile = /^<project_instructions path="([^"\r\n]+)">\r?\n([\s\S]*?)\r?\n<\/project_instructions>$/gm;
 
 // Remove known harness context envelopes only; never rewrite the person's text.
 export function userText(value: string): string {
@@ -7,9 +13,33 @@ export function userText(value: string): string {
     .replace(/<system-reminder>[\s\S]*?<\/system-reminder>\r?\n?/g, '')
     .replace(/<environment_context>[\s\S]*?<\/environment_context>\r?\n?/g, '')
     .replace(/<user_instructions>[\s\S]*?<\/user_instructions>\r?\n?/g, '')
-    .replace(/^# AGENTS\.md instructions for [^\n]*\r?\n(?:[\s\S]*?<\/INSTRUCTIONS>\r?\n?)/g, '')
+    .replace(codexProject, '')
     .replace(/^# Environment\r?\n(?:[ \t]*- [^\n]*(?:\r?\n|$))+/g, '');
 }
+
+export function projectInstructions(request: ModelRequest): string {
+  const files: string[] = [];
+  for (const { role, content } of request.messages) {
+    if (role === 'user') {
+      for (const envelope of messageText(content).matchAll(codexProject)) files.push(envelope[1]!);
+    } else if (role === 'system') {
+      const section = piProject.exec(messageText(content))?.[1];
+      if (!section) continue;
+      for (const [, path, text] of section.matchAll(piProjectFile)) {
+        if (/(?:^|[/\\])AGENTS\.md$/.test(path!)) files.push(text!);
+      }
+    }
+  }
+  return files.join('');
+}
+
+export async function stageProjectInstructions(request: ModelRequest, workspace: string): Promise<boolean> {
+  const instructions = projectInstructions(request);
+  if (!instructions) return false;
+  await writeFile(join(workspace, 'AGENTS.md'), instructions, { mode: 0o600, flag: 'wx' });
+  return true;
+}
+
 export function userTurns(request: ModelRequest): string[] {
   if (request.userMessages) return request.userMessages;
   return request.messages.filter(m => m.role === 'user').map(m => userText(messageText(m.content))).filter(s => s.length > 0);

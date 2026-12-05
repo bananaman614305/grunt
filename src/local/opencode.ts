@@ -209,7 +209,7 @@ export class OpenCode implements Source {
     try {
       if (this.options.url) base = this.options.url.replace(/\/$/, '');
       else {
-        worker = await startOpenCodeInference(await this.configFile(), request.maxTokens, signal, modelID, catalog, endpoint);
+        worker = await startOpenCodeInference(await this.configFile(), request, signal, modelID, catalog, endpoint);
         headers.set('x-opencode-directory', worker.cwd);
         headers.set('Authorization', 'Basic ' + Buffer.from(`opencode:${worker.password}`).toString('base64'));
         // OpenCode can reuse port 4096 across worker generations. Never pool

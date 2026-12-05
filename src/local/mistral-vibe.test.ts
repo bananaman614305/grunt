@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { mistralVibeEnvironment, MistralVibe, MISTRAL_VIBE_MODEL, MISTRAL_VIBE_WIRE_MODEL, mistralVibePaths, readMistralVibeFreePlanReceipt, writeMistralVibeFreePlanReceipt } from './mistral-vibe.js';
 import type { ModelRequest } from './source.js';
 import { Sources } from './source.js';
@@ -19,7 +19,8 @@ async function fixture(mode = 'answer', nativeStop = '') {
   await writeFile(paths.binary, `#!${process.execPath}\n${String.raw`
 const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process');
 const args=process.argv.slice(2),arg=n=>args[args.indexOf(n)+1],prompt=fs.readFileSync(arg('--prompt-file'),'utf8'),mode=process.env.MISTRAL_TEST_MODE;
-fs.writeFileSync(process.env.MISTRAL_TEST_SNAPSHOT,JSON.stringify({args,prompt,promptMode:fs.statSync(arg('--prompt-file')).mode&511,workdir:process.cwd(),hasShellApiKey:!!process.env.MISTRAL_API_KEY,outputCap:process.env.VIBE_AGENT_MAX_OUTPUT_TOKENS,allowed:JSON.parse(process.env.VIBE_ALLOWED_MODELS),models:process.env.VIBE_MODELS?JSON.parse(process.env.VIBE_MODELS):null,providers:JSON.parse(process.env.VIBE_PROVIDERS),enableMcp:process.env.VIBE_ENABLE_MCP,compaction:JSON.parse(process.env.VIBE_COMPACTION_MODEL)}),{mode:384});
+const agents=fs.existsSync('AGENTS.md')?fs.readFileSync('AGENTS.md','utf8'):null;
+fs.writeFileSync(process.env.MISTRAL_TEST_SNAPSHOT,JSON.stringify({args,prompt,agents,promptMode:fs.statSync(arg('--prompt-file')).mode&511,workdir:process.cwd(),hasShellApiKey:!!process.env.MISTRAL_API_KEY,outputCap:process.env.VIBE_AGENT_MAX_OUTPUT_TOKENS,allowed:JSON.parse(process.env.VIBE_ALLOWED_MODELS),models:process.env.VIBE_MODELS?JSON.parse(process.env.VIBE_MODELS):null,providers:JSON.parse(process.env.VIBE_PROVIDERS),enableMcp:process.env.VIBE_ENABLE_MCP,compaction:JSON.parse(process.env.VIBE_COMPACTION_MODEL)}),{mode:384});
 if(mode==='hang'){const child=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(process.env.MISTRAL_TEST_SNAPSHOT+'.pid',String(child.pid));setInterval(()=>{},1000);return;}
 const alias='zai-glm-5-3-flash',wire='zai-glm-5-3-flash-vibe-free';
 async function run() {
@@ -70,7 +71,9 @@ it('uses only the fixed native Free model, private prompt files, and native usag
     expect(sent.args.slice(0, 4)).toEqual(['--model', MISTRAL_VIBE_MODEL, '--disabled-tools', '*']);
     expect(sent.compaction.name).toBe(MISTRAL_VIBE_WIRE_MODEL); expect(sent.hasShellApiKey).toBe(false); expect(sent.outputCap).toBe('10000'); expect(sent.allowed).toEqual([MISTRAL_VIBE_WIRE_MODEL]);
     expect(sent.models).toEqual([{ name: MISTRAL_VIBE_WIRE_MODEL, alias: MISTRAL_VIBE_MODEL, provider: 'mistral', max_context_length: 262144, auto_compact_threshold: 202144, thinking: 'high', thinking_levels: ['low', 'high', 'max'] }]);
-    expect(sent.providers[0].api_base).toBe('https://api.mistral.ai/v1'); expect(sent.enableMcp).toBe('false'); expect(sent.workdir).toBe(f.paths.work);
+    expect(sent.providers[0].api_base).toBe('https://api.mistral.ai/v1'); expect(sent.enableMcp).toBe('false');
+    expect(dirname(sent.workdir)).toBe(f.paths.home); expect(sent.workdir).not.toBe(f.paths.work); expect(sent.agents).toBeNull();
+    expect(sent.args).not.toContain('--trust');
     await expect(readFile(sent.args[sent.args.indexOf('--prompt-file') + 1])).rejects.toMatchObject({ code: 'ENOENT' });
   } finally { await f.source.close(); }
 });
@@ -84,12 +87,16 @@ it('accepts a finished native answer after a second assistant entry with native 
   } finally { await f.source.close(); }
 });
 
-it('sends only the latest user text in a fresh native request', async () => {
+it('starts in a fresh workspace with the project rules and sends only the latest user text', async () => {
   const f = await fixture();
   try {
-    const messages = [{ role: 'system', content: 'Answer concisely' }, { role: 'user', content: 'first' }, { role: 'assistant', content: 'answer' }, { role: 'developer', content: 'Private developer text' }, { role: 'user', content: '  followup\n' }];
+    const rules = '  Preserve the project rules.  \n';
+    const messages = [{ role: 'system', content: `Answer concisely\n<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="/project/AGENTS.md">\n${rules}\n</project_instructions>\n</project_context>` }, { role: 'user', content: 'first' }, { role: 'assistant', content: 'answer' }, { role: 'developer', content: 'Private developer text' }, { role: 'user', content: '  followup\n' }];
     await f.source.complete({ ...request(), messages }, AbortSignal.timeout(5000));
-    expect(JSON.parse(await readFile(f.snapshot, 'utf8')).prompt).toBe('  followup\n');
+    const sent = JSON.parse(await readFile(f.snapshot, 'utf8'));
+    expect(sent).toMatchObject({ prompt: '  followup\n', agents: rules });
+    expect(sent.args).toContain('--trust');
+    expect(sent.args).toContain('--disabled-tools');
   } finally { await f.source.close(); }
 });
 it('uses MCP through Grunt to return a client tool result without prompt framing', async () => {
