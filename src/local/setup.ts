@@ -1573,10 +1573,9 @@ export class BrowserSquire implements SetupSquire {
       if (this.options.agent && url) {
         let agentResult = result;
         try {
-          const observedDeadLabels = this.deadKeyLabels.get(provider);
-          const configuredLabels = [this.signupFacts.get(provider)?.key_name, store?.label]
-            .filter((value): value is string => typeof value === 'string' && value.trim().length > 0 && !/^default$/i.test(value.trim()));
-          const replacementKeyNames = observedDeadLabels?.length ? observedDeadLabels : configuredLabels;
+          // Only permit rotation for labels tied directly to the rejected credential;
+          // never fall back to signup key_name or store label guesses.
+          const replacementKeyNames = this.deadKeyLabels.get(provider) ?? [];
           agentResult = await this.harnessSignup(provider, url, instruction, result, active, signal, {
             allowKeyReplacement: replacingDeadKey,
             replacementKeyNames

@@ -1246,18 +1246,20 @@ function normalizeKeyIdentity(value: string): string {
   return value
     .trim()
     .replace(/^["'`({\[]+|["'`)}\]]+$/g, '')
-    .toLowerCase()
-    .replace(/[\s_-]+/g, ' ')
-    .trim();
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
 }
 
 const BARE_ROTATION_LABEL = /^(?:rotate|regenerate|roll|reset)\s+(?:the\s+)?(?:api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|key|token)$/i;
 
-function extractRotationKeyIdentity(rawLabel: string): string | undefined {
+function visibleControlLabel(rawLabel: string): string {
   const firstSegment = rawLabel.split('|')[0]!.trim();
-  const visible = firstSegment.startsWith('@')
-    ? firstSegment.slice(1).replace(/[_-]+/g, ' ').trim()
-    : firstSegment;
+  return firstSegment.startsWith('@') ? firstSegment.slice(1).trim() : firstSegment;
+}
+
+function extractRotationKeyIdentity(rawLabel: string): string | undefined {
+  const visible = visibleControlLabel(rawLabel);
   if (!visible || BARE_ROTATION_LABEL.test(visible)) return undefined;
   const patterns = [
     // "Rotate API key for grunt-free-kilo", "Reset key: grunt-free-kilo", "Roll access token of grunt"
@@ -1297,13 +1299,10 @@ export function guardedSignupChoice(key: string, label: unknown, options: Guarde
     if (extracted !== undefined) {
       return expectedNames.includes(extracted);
     }
-    const firstSegment = label.split('|')[0]!.trim();
-    const visible = firstSegment.startsWith('@')
-      ? firstSegment.slice(1).replace(/[_-]+/g, ' ').trim()
-      : firstSegment;
-    if (options.rowText && /^(?:rotate|regenerate|roll|reset)\s+(?:the\s+)?(?:api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|key|token)$/i.test(visible)) {
+    const visible = visibleControlLabel(label);
+    if (options.rowText && BARE_ROTATION_LABEL.test(visible)) {
       const rowNorm = normalizeKeyIdentity(options.rowText);
-      if (!rowNorm || UNSAFE_REPLACEMENT_WORDS.test(rowNorm)) return false;
+      if (!rowNorm || UNSAFE_REPLACEMENT_WORDS.test(rowNorm.replace(/[_-]+/g, ' '))) return false;
       return expectedNames.includes(rowNorm);
     }
     return false;

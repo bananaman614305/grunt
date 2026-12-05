@@ -819,9 +819,12 @@ describe('dead key detection, background resignup queue, and verification before
     expect(guardedSignupChoice('btn', 'Rotate API key', { allowKeyReplacement: true })).toBe(false);
     expect(guardedSignupChoice('btn', 'Regenerate API key', { allowKeyReplacement: true })).toBe(false);
 
-    // Partial prefix matches and control-ID collisions must NEVER authorize rotation of unrelated keys.
+    // Partial prefix matches, separator changes (hyphen vs underscore vs space), and control-ID collisions must NEVER authorize rotation.
     expect(guardedSignupChoice('btn', 'Rotate API key for grunt QA', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
     expect(guardedSignupChoice('btn', 'Rotate API key for grunt QA', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Rotate API key for grunt_free_kilo', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Rotate API key for grunt free kilo', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Rotate API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'], rowText: 'grunt_free_kilo' })).toBe(false);
     expect(guardedSignupChoice('grunt', 'Rotate API key for analytics', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
     expect(guardedSignupChoice('grunt-free-kilo', 'Rotate API key for analytics', { allowKeyReplacement: true, replacementKeyNames: ['grunt-free-kilo'] })).toBe(false);
     expect(guardedSignupChoice('grunt', 'Rotate API key', { allowKeyReplacement: true, replacementKeyNames: ['grunt'] })).toBe(false);
@@ -988,6 +991,109 @@ describe('dead key detection, background resignup queue, and verification before
       expect(result.run.state).not.toBe('completed');
     } finally {
       await squire.close();
+    }
+  });
+
+  it('blocks rotation in BrowserSquire harness when no label is tied to the rejected credential and permits rotation only for the exact rejected label', async () => {
+    // Case A: rejected key has NO dead credential label in Squire (even though signup facts/store label exist).
+    // The harness must block rotation and still allow creating a new API key.
+    await recordDeadKey(directory, 'kilo', {
+      grant: { base_url: 'https://api.kilo.ai', token: 'dead-unlabeled-kilo' },
+      httpStatus: 401
+    });
+    const squireUnlabeled = new BrowserSquire({ directory });
+    const clientA = (squireUnlabeled as unknown as { client: { listTools(): Promise<unknown> } }).client;
+    vi.spyOn(clientA, 'listTools').mockResolvedValue({ tools: [
+      { name: 'operate_drive', inputSchema: { type: 'object' } },
+      { name: 'operate_observe', inputSchema: { type: 'object' } }
+    ] });
+    vi.spyOn(squireUnlabeled, 'call').mockImplementation(async (name, args) => {
+      if (name === 'list_credentials') return { credentials: [] };
+      if (name === 'operate_drive') {
+        if (args.answer === 'create_new') return { status: 'complete', captured: true, session_id: 'kilo-unlabeled' };
+        return {
+          status: 'low_confidence',
+          session_id: 'kilo-unlabeled',
+          options: {
+            rotate_grunt: 'Rotate API key for grunt',
+            rotate_store: 'Rotate API key for Grunt Free',
+            create_new: 'Create new API key'
+          }
+        };
+      }
+      return {};
+    });
+    let agentACalled = false;
+    squireUnlabeled.useSignupAgent(async input => {
+      agentACalled = true;
+      expect(await input.call('operate_drive', {})).toMatchObject({ status: 'low_confidence' });
+      expect(await input.call('operate_drive', { answer: 'rotate_grunt' })).toMatchObject({ status: 'invalid_answer', allowed_answers: ['create_new', 'WAIT'] });
+      expect(await input.call('operate_drive', { answer: 'rotate_store' })).toMatchObject({ status: 'invalid_answer', allowed_answers: ['create_new', 'WAIT'] });
+      expect(await input.call('operate_drive', { answer: 'create_new' })).toMatchObject({ status: 'complete' });
+    });
+    try {
+      const resA = await squireUnlabeled.runs.start({
+        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none'
+      });
+      expect(agentACalled).toBe(true);
+      expect(resA.run.state).toBe('completed');
+    } finally {
+      await squireUnlabeled.close();
+    }
+
+    // Case B: rejected reference DOES carry its exact label ('grunt-free-kilo').
+    // Rotation is permitted ONLY for 'grunt-free-kilo' and still blocked for 'grunt_free_kilo'.
+    await clearDeadKeys(directory, 'kilo');
+    await recordDeadKey(directory, 'kilo', {
+      reference: 'vault://dead-labeled-kilo',
+      httpStatus: 401
+    });
+    const squireLabeled = new BrowserSquire({ directory });
+    const clientB = (squireLabeled as unknown as { client: { listTools(): Promise<unknown> } }).client;
+    vi.spyOn(clientB, 'listTools').mockResolvedValue({ tools: [
+      { name: 'operate_drive', inputSchema: { type: 'object' } },
+      { name: 'operate_observe', inputSchema: { type: 'object' } }
+    ] });
+    vi.spyOn(squireLabeled, 'call').mockImplementation(async (name, args) => {
+      if (name === 'list_credentials') {
+        return {
+          credentials: [{
+            service: 'kilo',
+            label: 'grunt-free-kilo',
+            reference: 'vault://dead-labeled-kilo',
+            field_names: ['api_key'],
+            auth_strategy: 'api_key'
+          }]
+        };
+      }
+      if (name === 'operate_drive') {
+        if (args.answer === 'rotate_exact') return { status: 'complete', captured: true, session_id: 'kilo-labeled' };
+        return {
+          status: 'low_confidence',
+          session_id: 'kilo-labeled',
+          options: {
+            rotate_underscore: 'Rotate API key for grunt_free_kilo',
+            rotate_exact: 'Rotate API key for grunt-free-kilo'
+          }
+        };
+      }
+      return {};
+    });
+    let agentBCalled = false;
+    squireLabeled.useSignupAgent(async input => {
+      agentBCalled = true;
+      expect(await input.call('operate_drive', {})).toMatchObject({ status: 'low_confidence' });
+      expect(await input.call('operate_drive', { answer: 'rotate_underscore' })).toMatchObject({ status: 'invalid_answer', allowed_answers: ['rotate_exact', 'WAIT'] });
+      expect(await input.call('operate_drive', { answer: 'rotate_exact' })).toMatchObject({ status: 'complete' });
+    });
+    try {
+      const resB = await squireLabeled.runs.start({
+        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none'
+      });
+      expect(agentBCalled).toBe(true);
+      expect(resB.run.state).toBe('completed');
+    } finally {
+      await squireLabeled.close();
     }
   });
 });
