@@ -2,7 +2,7 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { clearDeadKeys, hasDeadKeySync, isKeyAuthRejection, markStaleAuthRejection, readSavedGrantSnapshot, recordCurrentKeyDead } from './dead-key.js';
+import { clearDeadKeys, getCredentialFingerprint, hasDeadKeySync, isKeyAuthRejection, markStaleAuthRejection, readSavedGrantSnapshot, recordCurrentKeyDead } from './dead-key.js';
 import { DelegatingSource } from './delegating-source.js';
 import { writePrivateFileAtomic } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
@@ -174,8 +174,16 @@ export class RefusalSource extends DelegatingSource {
         if (this.recorded.size > 64) this.recorded.delete(this.recorded.keys().next().value!);
         await recordProviderRefusal(this.directory, this.id, error, routed, id);
       } else if (isKeyAuthRejection(error)) {
-        const recorded = await recordCurrentKeyDead(this.directory, this.id, error, sentGrant).catch(() => false);
-        if (!recorded && sentGrant !== undefined) markStaleAuthRejection(error);
+        const sent = getCredentialFingerprint(error) ?? sentGrant;
+        if (sent === undefined) {
+          // Sent credential is unknown; never fingerprint whatever key is on disk now.
+          if (await readSavedGrantSnapshot(this.directory, this.id).catch(() => undefined)) {
+            markStaleAuthRejection(error);
+          }
+        } else {
+          const recorded = await recordCurrentKeyDead(this.directory, this.id, error, sent).catch(() => false);
+          if (!recorded) markStaleAuthRejection(error);
+        }
       }
       throw error;
     }

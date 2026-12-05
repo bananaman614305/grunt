@@ -3,7 +3,7 @@ import { dispatchLane, MIN_SERVED_CONTEXT, noteServedContext } from '../model-ga
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { dataSharingAccepted } from './data-sharing.js';
-import { clearDeadKeys, hasDeadKeySync, isAuthRejectionText, isDeadGrantSync, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
+import { attachCredentialFingerprint, clearDeadKeys, hasDeadKeySync, isAuthRejectionText, isDeadGrantSync, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import { isAccountRefusalText } from './provider-refusal.js';
 import { credentialFingerprint } from './vault.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
@@ -443,12 +443,16 @@ export class Kilo implements Source {
       deadline.clear();
     }
   }
-  private async ask(model: string, { body, constrained }: { body: string; constrained: boolean }, endpoint: string, grant: { token: string } | undefined, request: ModelRequest, messages: ModelRequest['messages'],
+  private async ask(model: string, { body, constrained }: { body: string; constrained: boolean }, endpoint: string, grant: { base_url: string; token: string } | undefined, request: ModelRequest, messages: ModelRequest['messages'],
     validators: Map<string, ValidateFunction>, limit: number | undefined, signal: AbortSignal, output?: () => void): Promise<Completion> {
     resetUncommittedStreamReply();
     observeAttemptDispatch({ model, constrained, account: grant ? 'vaulted' : 'anonymous', ...(limit === undefined ? {} : { maxOutputTokens: limit }) });
     const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(endpoint, { method: 'POST', redirect: 'error', signal,
-      headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: `Bearer ${grant.token}` } : {}) }, body }), signal); await checkStatus(response);
+      headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: `Bearer ${grant.token}` } : {}) }, body }), signal);
+    try { await checkStatus(response); } catch (error) {
+      if (grant && error instanceof Error) attachCredentialFingerprint(error, grant);
+      throw error;
+    }
     const fail = (code: 'upstream' | 'refused', message: string, reason: NonNullable<SafeDiagnosticMetadata['failureReason']>) =>
       responseFailure(response, 'chat.completions', code, message, reason);
     const unusable = (message: string, reason: 'response_content' | 'response_empty' | 'length') => {

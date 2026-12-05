@@ -207,8 +207,17 @@ export class SourceRecovery {
   private async recover(mode: RecoveryMode): Promise<void> {
     const notify = this.options.notify ?? console.error;
     const passEpoch = mode === 'exhausted' ? this.exhaustionEpoch : 0;
+    const passSyncEpoch = this.syncEpoch;
+    const passResignups = [...this.resignupQueue].filter(id => !this.failedSinceSync.has(id));
+    const deferPendingResignups = () => {
+      if (this.syncEpoch !== passSyncEpoch) return;
+      for (const id of passResignups) {
+        if (this.resignupQueue.has(id)) this.failedSinceSync.add(id);
+      }
+    };
     const session = await (this.options.beginSession ?? beginSetupSession)(this.options.directory, []).catch(() => undefined);
     if (!session) {
+      deferPendingResignups();
       if (passEpoch > this.handledExhaustionEpoch) this.handledExhaustionEpoch = passEpoch;
       return;
     }
@@ -323,8 +332,10 @@ export class SourceRecovery {
       }
     } catch (error) {
       failed = true;
+      if (!this.abort.signal.aborted) deferPendingResignups();
       throw error;
     } finally {
+      if (session.signal.aborted && !this.abort.signal.aborted) deferPendingResignups();
       if (signal.aborted) this.handledExhaustionEpoch = this.exhaustionEpoch;
       else if (failed && passEpoch > this.handledExhaustionEpoch) this.handledExhaustionEpoch = passEpoch;
       await session.close();

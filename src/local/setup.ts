@@ -216,7 +216,9 @@ export async function setupProviders(squire: SetupSquire, router: { addGrant(pla
       }
     }
     const matching = async (includeDeadReferences = false) => {
-      const list = (await squire.credentials.list()).filter(c => sameService(c, provider) && c.auth_strategy !== 'username_password' && apiKeyField(c, provider));
+      const all = await squire.credentials.list();
+      if (squire instanceof BrowserSquire) squire.recordCredentialBaseline(all);
+      const list = all.filter(c => sameService(c, provider) && c.auth_strategy !== 'username_password' && apiKeyField(c, provider));
       if (includeDeadReferences) return list;
       const staged = squire.stagedGrant?.(provider);
       const alive: Credential[] = [];
@@ -598,9 +600,15 @@ export class BrowserSquire implements SetupSquire {
   private connectionState: 'existing' | 'installed' = 'existing';
   private capturedInMemory = new Map<string, InMemoryCapturedGrant>();
   private capturedThisSession = new Set<string>();
+  private hasListedCredentials = false;
   private knownRefs = new Set<string>();
   private preExistingRefs = new Map<string, Set<string>>();
+  private preExistingRefsBaselined = new Set<string>();
   private preExistingVaultFingerprint = new Map<string, string>();
+  recordCredentialBaseline(credentials: readonly Credential[]) {
+    this.hasListedCredentials = true;
+    for (const item of credentials) if (item.reference) this.knownRefs.add(item.reference);
+  }
   private stagedProviders = new Map<string, number>();
   private stageGeminiCapture = false;
   stagedGrant(provider: string) {
@@ -1073,7 +1081,7 @@ export class BrowserSquire implements SetupSquire {
       const list = await (this.metadata ??= this.call('list_credentials', { fields: 'summary' }).then(result => {
         if (!Array.isArray(result.credentials)) throw new Error('Squire did not return vault metadata');
         const entries = result.credentials as Credential[];
-        for (const item of entries) if (item.reference) this.knownRefs.add(item.reference);
+        this.recordCredentialBaseline(entries);
         return entries;
       }).catch(error => { this.metadata = undefined; throw error; }));
       return structuredClone(list);
@@ -1184,6 +1192,8 @@ export class BrowserSquire implements SetupSquire {
         this.signupFacts.delete(provider);
         this.retries.delete(provider);
         this.preExistingRefs.delete(provider);
+        this.preExistingRefsBaselined.delete(provider);
+        this.preExistingVaultFingerprint.delete(provider);
       } catch { /* Preserve the original error; close retries a failed cleanup. */ }
     })();
     this.finishing.set(id, pending);
@@ -1312,21 +1322,32 @@ export class BrowserSquire implements SetupSquire {
       this.capturedInMemory.delete(provider);
       this.capturedThisSession.delete(normalizedVaultProvider);
       this.capturedThisSession.delete(provider);
-      this.preExistingRefs.set(provider, new Set(this.knownRefs));
+      if (this.hasListedCredentials) {
+        this.preExistingRefs.set(provider, new Set(this.knownRefs));
+        this.preExistingRefsBaselined.add(provider);
+      } else {
+        this.preExistingRefs.set(provider, new Set());
+        this.preExistingRefsBaselined.delete(provider);
+      }
       this.preExistingVaultFingerprint.delete(provider);
       if (isVaultProvider(normalizedVaultProvider)) {
         const beforeLocal = await readVaultGrant(normalizedVaultProvider, this.directory).catch(() => undefined);
         if (beforeLocal) this.preExistingVaultFingerprint.set(provider, credentialFingerprint(beforeLocal));
       }
-      if (checkCaptured && replacingDeadKey) {
+      if (expectsKeyCapture && replacingDeadKey) {
         this.metadata = undefined;
-        const before = await this.credentials.list().catch(() => []);
-        const existing = this.preExistingRefs.get(provider) ?? new Set<string>();
-        for (const item of before) if (item.reference) existing.add(item.reference);
-        this.preExistingRefs.set(provider, existing);
+        try {
+          const before = await this.credentials.list();
+          const existing = this.preExistingRefs.get(provider) ?? new Set<string>();
+          for (const item of before) if (item.reference) existing.add(item.reference);
+          this.preExistingRefs.set(provider, existing);
+          this.preExistingRefsBaselined.add(provider);
+        } catch {
+          // Without a remote baseline, completion requires capture evidence tied to this session.
+        }
       }
     }
-    const hasNewlyCapturedKey = async () => {
+    const hasNewlyCapturedKey = async (requireRemoteBaseline = false) => {
       if (this.capturedThisSession.has(normalizedVaultProvider) || this.capturedThisSession.has(provider)) return true;
       const inMemory = this.capturedInMemory.get(normalizedVaultProvider) ?? this.capturedInMemory.get(provider);
       if (inMemory) {
@@ -1342,6 +1363,7 @@ export class BrowserSquire implements SetupSquire {
           return true;
         }
       }
+      if (requireRemoteBaseline && !this.preExistingRefsBaselined.has(provider)) return false;
       const existing = this.preExistingRefs.get(provider);
       this.metadata = undefined;
       const list = await this.credentials.list().catch(() => []);
@@ -1363,7 +1385,7 @@ export class BrowserSquire implements SetupSquire {
     };
     const hasCompletionCaptureEvidence = async (res: ObjectValue) => {
       if (res.captured === true || Boolean(res.stored_credential)) return true;
-      return hasNewlyCapturedKey();
+      return hasNewlyCapturedKey(true);
     };
     const lastStepReached = (res: ObjectValue) => {
       const obs = object(res.observation);
@@ -1729,6 +1751,10 @@ export class BrowserSquire implements SetupSquire {
           }
           const result = seen(await this.serviceCall(provider, name, { ...args, session_id: session }));
           if (refused) return finished();
+          if ((name === 'operate_extract' || (name === 'operate_click' && args.capture !== undefined))
+            && (result.status === 'stored' || result.storage === 'stored' || result.captured === true || Boolean(result.stored_credential))) {
+            this.capturedThisSession.add(provider);
+          }
           if (name === 'operate_observe') observation = result;
           return signupAgentResult(result);
         } finally { done(); }

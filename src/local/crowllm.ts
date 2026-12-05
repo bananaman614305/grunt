@@ -6,6 +6,7 @@ import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
 import { readBoundedJson } from './http-transport.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
+import { attachCredentialFingerprint } from './dead-key.js';
 import { validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
@@ -48,13 +49,13 @@ export class CrowLLM implements Source {
     this.client = new FreeApi(this.id, { expectedModel: model, ...(options.fetcher ? { fetcher: options.fetcher } : {}) });
   }
 
-  private async fetchPreflightJson<T>(url: string, token: string, endpointLabel: 'account' | 'models', signal?: AbortSignal): Promise<T> {
+  private async fetchPreflightJson<T>(url: string, grant: FreeApiGrant, endpointLabel: 'account' | 'models', signal?: AbortSignal): Promise<T> {
     const timeout = AbortSignal.timeout(5000);
     const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
     let response: Response;
     try {
       response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, endpointLabel)(url, {
-        method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${token}` },
+        method: 'GET', redirect: 'error', headers: { Authorization: `Bearer ${grant.token}` },
         signal: combined
       });
     } catch {
@@ -62,7 +63,7 @@ export class CrowLLM implements Source {
       if (timeout.aborted) throw new SourceError('timeout', 'CrowLLM verification timed out', undefined, undefined, { transport: 'http', httpMethod: 'GET', endpointLabel });
       throw new SourceError('upstream', 'CrowLLM verification endpoint is unavailable', undefined, undefined, { transport: 'http', httpMethod: 'GET', endpointLabel });
     }
-    if (!response.ok) { await response.body?.cancel(); throw preflightStatusError(response, endpointLabel); }
+    if (!response.ok) { await response.body?.cancel(); throw attachCredentialFingerprint(preflightStatusError(response, endpointLabel), grant); }
     try { return await readBoundedJson(response, combined, 1024 * 1024) as T; }
     catch {
       signal?.throwIfAborted();
@@ -82,14 +83,14 @@ export class CrowLLM implements Source {
     const origin = new URL(grant.base_url).origin;
     if (grant.base_url !== 'https://crowllm.com' && origin !== SQUIRE_EGRESS_ORIGIN) throw new SourceError('refused', REFUSED);
     const key = await this.fetchPreflightJson<{ code?: unknown; data?: { object?: unknown; expires_at?: unknown } }>(
-      `${grant.base_url}/api/usage/token/`, grant.token, 'account', signal
+      `${grant.base_url}/api/usage/token/`, grant, 'account', signal
     );
     if (key.code !== true || key.data?.object !== 'token_usage' || typeof key.data.expires_at !== 'number'
       || !Number.isFinite(key.data.expires_at) || key.data.expires_at !== 0 && key.data.expires_at <= Date.now() / 1000) {
       throw new SourceError('refused', REFUSED);
     }
     const catalog = await this.fetchPreflightJson<{ success?: unknown; data?: Offer[] }>(
-      `${grant.base_url}/api/pricing`, grant.token, 'models', signal
+      `${grant.base_url}/api/pricing`, grant, 'models', signal
     );
     if (catalog.success !== true || !Array.isArray(catalog.data)) throw new SourceError('refused', REFUSED);
     const matches = catalog.data.filter(offer => offer?.model_name === model);

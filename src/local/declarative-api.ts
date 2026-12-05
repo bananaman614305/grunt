@@ -52,7 +52,7 @@ import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import type { ObservedQuota } from './quota-policy.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant, validateDirectOrigin, writeVaultEntry } from './vault.js';
-import { clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
+import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
@@ -811,7 +811,7 @@ export class DeclarativeApi implements Source {
     return false;
   }
 
-  private async responseFailure(response: Response, endpoint: 'account' | 'models' | 'chat.completions', adapter: DeclarativeAdapter, model?: string): Promise<never> {
+  private async responseFailure(response: Response, endpoint: 'account' | 'models' | 'chat.completions', adapter: DeclarativeAdapter, model?: string, grant?: FreeApiGrant): Promise<never> {
     const body = await readQuotaError(response);
     if (model && adapter.declarative.modelsEndpoint && (response.status === 404 || body.code === 'model_not_found' || object(body.error).code === 'model_not_found')) {
       throw new ModelNotFound(this.id, model);
@@ -827,13 +827,14 @@ export class DeclarativeApi implements Source {
       });
     }
     const retry = nousQuotaDelay(response.headers, body, this.now);
-    throw classifyHttpFailure({
+    const failure = classifyHttpFailure({
       source: this.id,
       status: response.status,
       ...(retry === undefined ? {} : { retryAfter: retry }),
       httpMethod: endpoint === 'chat.completions' ? 'POST' : 'GET',
       endpointLabel: endpoint
     });
+    throw grant ? attachCredentialFingerprint(failure, grant) : failure;
   }
 
   private async verifiedAccess(caller?: AbortSignal, availability = false, rejected?: string): Promise<VerifiedAccess | undefined> {
@@ -877,7 +878,7 @@ export class DeclarativeApi implements Source {
         signal,
         headers: { Authorization: `Bearer ${grant.token}`, 'User-Agent': 'grunt' }
       });
-      if (!response.ok) return await this.responseFailure(response, endpoint, adapter);
+      if (!response.ok) return await this.responseFailure(response, endpoint, adapter, undefined, grant);
       if (maxBytes === undefined) await response.body?.cancel();
       return { headers: response.headers, body: maxBytes === undefined ? {} : await readBoundedJson(response, signal, maxBytes) };
     };
@@ -1132,7 +1133,7 @@ export class DeclarativeApi implements Source {
         },
         body: payload
       });
-      if (!response.ok) return await this.responseFailure(response, 'chat.completions', current, selected);
+      if (!response.ok) return await this.responseFailure(response, 'chat.completions', current, selected, grant);
       if (config.rejectResponseHeaders?.some(name => response.headers.has(name))) {
         await response.body?.cancel();
         throw new SourceError('refused', `${this.id} reported a model failover`);

@@ -6,7 +6,7 @@ import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { setupCrowLLM } from './crowllm-setup.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { clearDeadKeys, hasDeadKey, isDeadGrant, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
+import { attachCredentialFingerprint, clearDeadKeys, hasDeadKey, isDeadGrant, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { FREE_API_PROVIDERS } from './free-api.js';
 import { KILO_ORIGIN, KILO_PARTICLE, Kilo } from './kilo.js';
@@ -717,6 +717,205 @@ describe('dead key detection, background resignup queue, and verification before
       expect(result.reason).toContain('app.kilo.ai/users/sign_in');
     } finally {
       await squire.close();
+    }
+  });
+
+  it('defers queued replacements to the next sync when session creation or pre-signup fails instead of looping continuously', async () => {
+    await writeVaultEntry('kilo', { api_key: 'dead-kilo-retry', origin: 'https://api.kilo.ai', source: 'local' }, directory);
+    await recordDeadKey(directory, 'kilo', { grant: { base_url: 'https://api.kilo.ai', token: 'dead-kilo-retry' }, httpStatus: 401 });
+
+    let sessionCalls = 0;
+    let setupCalls = 0;
+    let phase: 'no_session' | 'session_throw' | 'driver_throw' | 'succeed' = 'no_session';
+    const recovery = new SourceRecovery({
+      directory,
+      maxOpenRoutes: 1,
+      registry: () => bundledRegistry,
+      candidates: async () => [],
+      open: async () => 1,
+      notify: () => {},
+      beginSession: async () => {
+        sessionCalls++;
+        if (phase === 'no_session') return undefined;
+        if (phase === 'session_throw') throw new Error('broker unavailable');
+        return {
+          squire: { useRegistry: () => {}, useSignupAgent: () => {}, close: async () => {} } as unknown as SetupSquire & { useRegistry: () => void; useSignupAgent: () => void; close: () => Promise<void> },
+          signal: new AbortController().signal,
+          close: async () => {}
+        } as unknown as Awaited<ReturnType<NonNullable<ConstructorParameters<typeof SourceRecovery>[0]['beginSession']>>>;
+      },
+      driver: async () => {
+        if (phase === 'driver_throw') throw new Error('driver selection failed');
+        return undefined;
+      },
+      setup: async () => {
+        setupCalls++;
+        await writeVaultEntry('kilo', { api_key: 'verified-kilo-after-defer', origin: 'https://api.kilo.ai', source: 'squire' }, directory);
+        await clearDeadKeys(directory, 'kilo');
+        return { installed: ['kilo'], unavailable: [] };
+      }
+    });
+
+    try {
+      // Pre-signup failure 1: beginSession returns undefined -> attempts once and stops until next sync.
+      recovery.queueResignup('kilo');
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(sessionCalls).toBe(1);
+      expect(setupCalls).toBe(0);
+      expect(recovery.queuedResignups()).toEqual(['kilo']);
+
+      // Pre-signup failure 2: beginSession throws on next sync -> attempts once and stops until next sync.
+      phase = 'session_throw';
+      recovery.synced();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(sessionCalls).toBe(2);
+      expect(setupCalls).toBe(0);
+      expect(recovery.queuedResignups()).toEqual(['kilo']);
+
+      // Pre-signup failure 3: driver() throws after session creation -> attempts once and stops until next sync.
+      phase = 'driver_throw';
+      recovery.synced();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(sessionCalls).toBe(3);
+      expect(setupCalls).toBe(0);
+      expect(recovery.queuedResignups()).toEqual(['kilo']);
+
+      // Next sync succeeds -> installs verified replacement and retires queue entry.
+      phase = 'succeed';
+      recovery.synced();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(sessionCalls).toBe(4);
+      expect(setupCalls).toBe(1);
+      expect(recovery.queuedResignups()).toEqual([]);
+      expect(await hasDeadKey(directory, 'kilo')).toBe(false);
+    } finally {
+      await recovery.close();
+    }
+  });
+
+  it('limits key-replacement control exceptions to API-key/token controls and keeps password/account actions blocked', () => {
+    expect(guardedSignupChoice('btn', 'Reset password', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Reset 2FA', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Reset account', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Reset', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Reset settings', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Delete API key', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Revoke API key', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Upgrade plan', { allowKeyReplacement: true })).toBe(false);
+
+    // Key-specific controls remain allowed only when replacing a dead key.
+    expect(guardedSignupChoice('btn', 'Regenerate API key', { allowKeyReplacement: true })).toBe(true);
+    expect(guardedSignupChoice('btn', 'Rotate key', { allowKeyReplacement: true })).toBe(true);
+    expect(guardedSignupChoice('btn', 'Reset API key', { allowKeyReplacement: true })).toBe(true);
+    expect(guardedSignupChoice('btn', 'Roll access token', { allowKeyReplacement: true })).toBe(true);
+    expect(guardedSignupChoice('btn', 'Reset API key')).toBe(false);
+  });
+
+  it('does not mark a replacement key dead when no snapshot existed at dispatch or when transport carries an older fingerprint', async () => {
+    // Subcase A: no saved key existed at dispatch; a replacement is installed mid-flight, then a 401 arrives with unknown sent credential.
+    let releaseNoSnap!: () => void;
+    const noSnapGate = new Promise<void>(resolve => { releaseNoSnap = resolve; });
+    const rawNoSnap: Source = {
+      id: 'crowllm',
+      supportsFunctionTools: true,
+      available: async () => true,
+      complete: async () => {
+        await noSnapGate;
+        throw new SourceError('logged_out', 'CrowLLM returned HTTP 401', undefined, undefined, { httpStatus: 401 });
+      }
+    };
+    const poolA = new Sources([new RefusalSource(rawNoSnap, directory)]);
+    const queuedA: string[] = [];
+    poolA.setRouteDropped(id => { if (poolA.needsKeyReplacement(id)) queuedA.push(id); });
+    try {
+      const pending = poolA.complete(chatRequest('crowllm'), new AbortController().signal);
+      await new Promise(resolve => setTimeout(resolve, 15));
+      await writeVaultEntry('crowllm', { api_key: 'fresh-replacement-key', origin: 'https://crowllm.com', source: 'squire' }, directory);
+      releaseNoSnap();
+      await expect(pending).rejects.toMatchObject({ code: 'logged_out' });
+      expect(await hasDeadKey(directory, 'crowllm')).toBe(false);
+      expect(await isDeadGrant(directory, 'crowllm', { base_url: 'https://crowllm.com', token: 'fresh-replacement-key' })).toBe(false);
+      expect(queuedA).toEqual([]);
+    } finally {
+      await poolA.close();
+    }
+
+    // Subcase B: transport attaches the exact grant sent over the wire; if it matches current disk key, it marks dead and queues re-signup.
+    const rawWithTransport: Source = {
+      id: 'crowllm',
+      supportsFunctionTools: true,
+      available: async () => true,
+      complete: async () => {
+        const err = new SourceError('logged_out', 'CrowLLM returned HTTP 401', undefined, undefined, { httpStatus: 401 });
+        attachCredentialFingerprint(err, { base_url: 'https://crowllm.com', token: 'fresh-replacement-key' });
+        throw err;
+      }
+    };
+    const poolB = new Sources([new RefusalSource(rawWithTransport, directory)]);
+    const queuedB: string[] = [];
+    poolB.setRouteDropped(id => { if (poolB.needsKeyReplacement(id)) queuedB.push(id); });
+    try {
+      await expect(poolB.complete(chatRequest('crowllm'), new AbortController().signal)).rejects.toMatchObject({ code: 'logged_out' });
+      expect(await hasDeadKey(directory, 'crowllm')).toBe(true);
+      expect(await isDeadGrant(directory, 'crowllm', { base_url: 'https://crowllm.com', token: 'fresh-replacement-key' })).toBe(true);
+      expect(queuedB).toEqual(['crowllm']);
+    } finally {
+      await poolB.close();
+    }
+  });
+
+  it('rejects Squire complete on a fresh BrowserSquire when only a pre-existing remote vault entry exists and no capture fields are returned', async () => {
+    const remoteEntry = {
+      service: 'kilo',
+      label: 'grunt',
+      reference: 'vault://remote-preexisting-kilo-entry',
+      allowed_hosts: ['api.kilo.ai'],
+      field_names: ['api_key'],
+      auth_strategy: 'api_key'
+    };
+
+    // Ordinary signup via runs.start on a fresh BrowserSquire (no prior credentials.list call).
+    const squireRun = new BrowserSquire({ directory });
+    vi.spyOn(squireRun, 'call').mockImplementation(async name => {
+      if (name === 'operate_drive') {
+        return {
+          status: 'complete',
+          session_id: 'fresh-kilo-run',
+          url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile'
+        };
+      }
+      if (name === 'list_credentials') return { credentials: [remoteEntry] };
+      return {};
+    });
+    try {
+      const result = await squireRun.runs.start({
+        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none'
+      });
+      expect(result.run.state).toBe('dropped');
+      expect(result.reason).toContain('signup completed without capturing a key');
+      expect(result.reason).toContain('app.kilo.ai/users/sign_in');
+    } finally {
+      await squireRun.close();
+    }
+
+    // Custom-goal key-capture signup on a fresh BrowserSquire.
+    const squireCustom = new BrowserSquire({ directory });
+    vi.spyOn(squireCustom, 'call').mockImplementation(async name => {
+      if (name === 'operate_drive') {
+        return {
+          status: 'complete',
+          session_id: 'fresh-kilo-custom',
+          observation: { url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile', stage: 'sign_in' }
+        };
+      }
+      if (name === 'list_credentials') return { credentials: [remoteEntry] };
+      return {};
+    });
+    try {
+      await expect(squireCustom.signup('kilo', 'https://app.kilo.ai/profile', 'Sign in and capture a Kilo API key.'))
+        .rejects.toThrow(/signup completed without capturing a key.*app\.kilo\.ai\/users\/sign_in/);
+    } finally {
+      await squireCustom.close();
     }
   });
 });

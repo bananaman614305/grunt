@@ -8,6 +8,20 @@ import { credentialFingerprint, isVaultProvider, readVaultGrant } from './vault.
 const DIRECTORY = 'dead-keys';
 const MAX_TRACKED = 16;
 const staleAuthRejections = new WeakSet<object>();
+const sentCredentialFingerprints = new WeakMap<object, string>();
+
+export function attachCredentialFingerprint<T extends object>(
+  error: T,
+  grantOrFingerprint: { base_url: string; token: string } | string
+): T {
+  const fp = typeof grantOrFingerprint === 'string' ? grantOrFingerprint : credentialFingerprint(grantOrFingerprint);
+  sentCredentialFingerprints.set(error, fp);
+  return error;
+}
+
+export function getCredentialFingerprint(error: unknown): string | undefined {
+  return error && typeof error === 'object' ? sentCredentialFingerprints.get(error) : undefined;
+}
 
 export function markStaleAuthRejection(error: unknown): void {
   if (error && typeof error === 'object') staleAuthRejections.add(error);
@@ -177,9 +191,9 @@ export async function readSavedGrantSnapshot(
 
 /**
  * Records the credential actually sent by a failed request as dead when a live
- * request receives a 401/403 auth rejection. If a different replacement key has
- * already been installed on disk while the request was in flight, returns false
- * without marking the replacement key dead.
+ * request receives a 401/403 auth rejection. Never falls back to reading a
+ * newer key from disk when the sent credential is unknown, and returns false
+ * without marking dead if a different replacement key is already installed.
  */
 export async function recordCurrentKeyDead(
   directory: string,
@@ -188,42 +202,34 @@ export async function recordCurrentKeyDead(
   sentGrant?: { base_url: string; token: string } | string
 ): Promise<boolean> {
   if (!isKeyAuthRejection(error)) return false;
+  const sent = getCredentialFingerprint(error) ?? sentGrant;
+  if (sent === undefined) return false;
   const current = await readSavedGrantSnapshot(directory, provider);
-  if (sentGrant !== undefined) {
-    const sentFp = typeof sentGrant === 'string' ? sentGrant : credentialFingerprint(sentGrant);
-    if (current && credentialFingerprint(current) !== sentFp) {
-      // A newer replacement key was installed before this late rejection arrived.
-      return false;
-    }
-    const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
-    if (typeof sentGrant === 'string') {
-      const existing = await readDeadKeys(directory, provider);
-      const fingerprints = [...(existing?.fingerprints ?? [])];
-      const idx = fingerprints.indexOf(sentFp);
-      if (idx !== -1) fingerprints.splice(idx, 1);
-      fingerprints.push(sentFp);
-      if (fingerprints.length > MAX_TRACKED) fingerprints.splice(0, fingerprints.length - MAX_TRACKED);
-      const record: DeadKeyRecord = {
-        fingerprints,
-        references: [...(existing?.references ?? [])],
-        ...(status !== undefined ? { http_status: status } : existing?.http_status !== undefined ? { http_status: existing.http_status } : {}),
-        rejected_at: new Date().toISOString(),
-        ...(error instanceof Error ? { reason: error.message.slice(0, 240) } : {})
-      };
-      await writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(record));
-      return true;
-    }
-    await recordDeadKey(directory, provider, {
-      grant: sentGrant,
-      ...(status !== undefined ? { httpStatus: status } : {}),
-      reason: error instanceof Error ? error.message : 'key rejected'
-    });
+  const sentFp = typeof sent === 'string' ? sent : credentialFingerprint(sent);
+  if (current && credentialFingerprint(current) !== sentFp) {
+    // A newer replacement key was installed before this late rejection arrived.
+    return false;
+  }
+  const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
+  if (typeof sent === 'string') {
+    const existing = await readDeadKeys(directory, provider);
+    const fingerprints = [...(existing?.fingerprints ?? [])];
+    const idx = fingerprints.indexOf(sentFp);
+    if (idx !== -1) fingerprints.splice(idx, 1);
+    fingerprints.push(sentFp);
+    if (fingerprints.length > MAX_TRACKED) fingerprints.splice(0, fingerprints.length - MAX_TRACKED);
+    const record: DeadKeyRecord = {
+      fingerprints,
+      references: [...(existing?.references ?? [])],
+      ...(status !== undefined ? { http_status: status } : existing?.http_status !== undefined ? { http_status: existing.http_status } : {}),
+      rejected_at: new Date().toISOString(),
+      ...(error instanceof Error ? { reason: error.message.slice(0, 240) } : {})
+    };
+    await writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(record));
     return true;
   }
-  if (!current) return false;
-  const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
   await recordDeadKey(directory, provider, {
-    grant: current,
+    grant: sent,
     ...(status !== undefined ? { httpStatus: status } : {}),
     reason: error instanceof Error ? error.message : 'key rejected'
   });

@@ -1236,12 +1236,15 @@ export function guardedSignupChoice(key: string, label: unknown, options: { allo
   if (typeof label !== 'string' || !label.trim()) return false;
   const text = label.replace(/[_|-]/g, ' ');
   const choice = `${key} ${text}`.replace(/[_-]/g, ' ');
-  if (/\b(?:billing|payment|credit card|upgrade|premium|subscription|paid|purchase|buy|top up|delete account|close account|cancel plan)\b/i.test(choice)) return false;
-  if (options.allowKeyReplacement) {
-    // When replacing a rejected key, allow rotate/regenerate/roll/reset controls
-    // while still blocking billing, upgrades, deletion, or revocation.
-    return !/\b(?:revoke|delete)\b/i.test(choice);
+  if (/\b(?:billing|payment|credit card|upgrade|premium|subscription|paid|purchase|buy|top up|delete|revoke)\b/i.test(choice)) return false;
+  if (/\b(?:rotate|regenerate|roll|reset)\b/i.test(choice)) {
+    if (!options.allowKeyReplacement) return false;
+    // During dead-key replacement, permit rotation/regeneration/reset ONLY when
+    // the control explicitly names an API key or token and not unrelated account/auth actions.
+    if (/\b(?:password|passcode|passphrase|account|2fa|mfa|totp|email|phone|profile|workspace|org|organization|team|session|settings|preferences)\b/i.test(choice)) {
+      return false;
+    }
+    return /\b(?:api[ _-]?key|secret[ _-]?key|access[ _-]?token|key|token)\b/i.test(choice);
   }
-  // Only spending money or changing an existing key is refused.
-  return !/\b(?:revoke|rotate|regenerate|roll|reset|delete)\b/i.test(choice);
+  return true;
 }
