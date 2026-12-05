@@ -273,6 +273,14 @@ function extractOneshotReply(stdout: string, output: DeclarativeAppOneshotOutput
   return { text, ...(sessionId ? { sessionId } : {}) };
 }
 
+// Config-file MCP delivery needs bubblewrap to show a private file inside the app home.
+// Without a known backend, Linux implies bubblewrap and macOS implies Seatbelt.
+function nativeToolsSupported(adapter: DeclarativeAppAdapter, backend?: SandboxBackend): boolean {
+  const native = adapter.declarativeApp.mcpToolProxy;
+  if (typeof native !== 'object') return Boolean(native);
+  return backend ? backend.kind === 'bwrap' : process.platform === 'linux';
+}
+
 function classifyCliError(id: string, combined: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
   const sample = stripAnsi(combined).slice(0, 16384);
   if (hasPromptPolicySignal(sample)) return new PromptPolicyRefusal(`${id} refused the prompt`);
@@ -371,8 +379,9 @@ export class DeclarativeApp implements Source {
   // Client tools reach the CLI only through its native API, its MCP support, or a
   // registry opt-in to the JSON tool prompt. Other inference apps serve plain chat.
   get supportsFunctionTools(): boolean {
-    const config = this.entry()?.declarativeApp;
-    return config?.execution === 'inference' && (config.transport.type === 'local-http' || Boolean(config.mcpToolProxy));
+    const adapter = this.entry();
+    const config = adapter?.declarativeApp;
+    return config?.execution === 'inference' && (config.transport.type === 'local-http' || nativeToolsSupported(adapter!, this.options.backend));
   }
 
   get reportsOutput(): boolean {
@@ -448,14 +457,16 @@ export class DeclarativeApp implements Source {
     }
 
     const transportType = initial.declarativeApp.transport.type;
-    // A pty-tui MCP session takes the app lock itself for its whole lifetime.
+    // A config-file MCP session takes the app lock itself for its whole lifetime.
     // Tool results either resume a paused session or are refused, so they never start an unlocked run.
     const nativeSession = typeof initial.declarativeApp.mcpToolProxy === 'object'
       && (request.tools.length > 0 || request.messages.at(-1)?.role === 'tool');
 
     const timeoutMs = initial.declarativeApp.timeoutMs ?? 180000;
     const signal = deadline ?? AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(timeoutMs)]);
-    if (!locked && !nativeSession && (transportType === 'local-http' || transportType === 'pty-tui')) {
+    // A config-file session reads the app home to build its mounts, so plain runs of that app are serialized too.
+    if (!locked && !nativeSession && (transportType === 'local-http' || transportType === 'pty-tui'
+      || typeof initial.declarativeApp.mcpToolProxy === 'object')) {
       return withAppLock(`${resolve(this.directory)}:${this.id}`, () => this.completeOnce(request, caller, true, signal));
     }
     if (signal.aborted) {
@@ -666,8 +677,7 @@ export class DeclarativeApp implements Source {
     run: (extraArgs: string[], signal: AbortSignal, homeFile?: SandboxMountSpec['homeFile']) => Promise<string>, ended = () => {}) {
     const native = adapter.declarativeApp.mcpToolProxy!;
     const reply = (text: string): Completion => ({ text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) });
-    // Only bubblewrap can show a private file at a path inside the app home.
-    if (typeof native === 'object' && backend.kind !== 'bwrap') {
+    if (!nativeToolsSupported(adapter, backend)) {
       ended();
       void rm(reqDir, { recursive: true, force: true }).catch(() => {});
       throw requestRefusal(`${this.id} tools need the Linux sandbox`, 'request_tools');
@@ -679,9 +689,8 @@ export class DeclarativeApp implements Source {
         }
         const session = () => withMcpConfigFile(privateDir, endpoint, lifetime,
           (hostPath, runSignal) => run([], runSignal, { path: native.path, hostPath }));
-        // A terminal app shares its home with plain runs, so one run uses it at a time.
-        return reply(adapter.declarativeApp.transport.type === 'pty-tui'
-          ? await withAppLock(`${resolve(this.directory)}:${this.id}`, session) : await session());
+        // The mounts are built from the app home while no other run of the app is alive.
+        return reply(await withAppLock(`${resolve(this.directory)}:${this.id}`, session));
       } finally {
         ended();
         await rm(reqDir, { recursive: true, force: true }).catch(() => {});
