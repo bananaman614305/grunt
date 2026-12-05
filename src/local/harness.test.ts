@@ -46,7 +46,8 @@ it('joins multiple Codex envelopes in order without inserting characters', () =>
 
 it.each([
   '',
-  'Closing tag examples:\n```xml\n</project_instructions>\n</project_context>\n```\n'
+  'Closing tag examples:\n```xml\n</project_instructions>\n</project_context>\n```\n',
+  'Project context example:\n```xml\n</project_instructions>\n</project_context>\n\n<cwd>\n/example\n</cwd>\n```\n'
 ])('extracts only AGENTS.md files from Pi in wire order with literal text %j', (example) => {
   const context = fixture.pi.replace('  Root rule.', example + '  Root rule.');
   const request = decode({ messages: [

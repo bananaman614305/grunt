@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
-import { createLocalApp } from './api.js';
+import { createLocalApp, decode } from './api.js';
 import { idleEvents, opencodeCatalog } from './fixtures/opencode-events.js';
 import { OpenCode } from './opencode.js';
 import { Sources, answeredBy, SourceError } from './source.js';
@@ -93,22 +93,28 @@ it('sends one isolated inference request for a plain completion', async () => {
   expect(launch.agents).toBeNull();
 });
 
-it('starts parallel workers with only their own project instructions', async () => {
+it('starts parallel workers with isolated project instructions, including context in a separate input_text block', async () => {
   const first = backend(() => reply('First answer.'));
   const second = backend(() => reply('Second answer.'));
   const signal = AbortSignal.timeout(5000);
-  const run = (driver: OpenCode, text: string) => driver.complete({ ...request, tools: [], messages: [
-    { role: 'user', content: `# AGENTS.md instructions for /tmp\n\n<INSTRUCTIONS>\n${text}\n</INSTRUCTIONS>` },
+  const context = (text: string) => `# AGENTS.md instructions for /tmp\n\n<INSTRUCTIONS>\n${text}\n</INSTRUCTIONS>`;
+  const question = '  Greet me.\n';
+  const splitRequest = decode({ model: 'opencode', input: [{ role: 'user', content: [
+    { type: 'input_text', text: context(' First rule.\n') },
+    { type: 'input_text', text: question }
+  ] }] }, 'responses');
+  const separateRequest = { ...request, tools: [], messages: [
+    { role: 'user', content: context('Second rule.  ') },
     { role: 'user', content: 'Greet me.' }
-  ] }, signal);
+  ] };
   try {
-    await Promise.all([run(first.driver, ' First rule.\n'), run(second.driver, 'Second rule.  ')]);
+    await Promise.all([first.driver.complete(splitRequest, signal), second.driver.complete(separateRequest, signal)]);
     const launches = (await readFile(join(directory, 'launches'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     expect(launches).toHaveLength(2);
     expect(launches.find(launch => launch.cwd === first.prompts[0]?.cwd)?.agents).toEqual({ text: ' First rule.\n', mode: 0o600 });
     expect(launches.find(launch => launch.cwd === second.prompts[0]?.cwd)?.agents).toEqual({ text: 'Second rule.  ', mode: 0o600 });
     for (const launch of launches) expect(JSON.parse(launch.OPENCODE_CONFIG_CONTENT).instructions).toEqual([join(launch.cwd, 'AGENTS.md')]);
-    expect([...first.prompts, ...second.prompts].map(p => p.text)).toEqual(['Greet me.', 'Greet me.']);
+    expect([...first.prompts, ...second.prompts].map(p => p.text)).toEqual([question, 'Greet me.']);
   } finally { await Promise.all([first.driver.close(), second.driver.close()]); }
 });
 

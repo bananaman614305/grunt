@@ -6,8 +6,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
-import { housekeeping, taskTurns, userText } from './harness.js';
-import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, effectiveReasoningEffort, endingOf, estimatedRequestBytes, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
+import { codexProjectPrefix, housekeeping, taskTurns, userText } from './harness.js';
+import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, clientTextBlocks, effectiveReasoningEffort, endingOf, estimatedRequestBytes, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
 import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
 import type { Sources } from './source.js';
 import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, ReasoningEffort, Tool, ToolCall } from './source-contract.js';
@@ -231,6 +231,16 @@ function decodeContent(v: unknown): MessageContent {
   }
   return hasValidImage ? parts : text(v);
 }
+function wireUserTextBlocks(content: unknown): string[] {
+  return array(content).map(object).filter(block => block.type === 'text' || block.type === 'input_text')
+    .map(block => String(block.text ?? ''));
+}
+function decodeMessageContent(role: string, raw: unknown): Pick<Message, 'content' | typeof clientTextBlocks> {
+  const content = decodeContent(raw);
+  if (role !== 'user' || !Array.isArray(raw) || raw.length < 2) return { content };
+  const blocks = wireUserTextBlocks(raw);
+  return blocks.some(block => block.startsWith(codexProjectPrefix)) ? { content, [clientTextBlocks]: blocks } : { content };
+}
 // Responses input is a flat item list. Parallel function_call items form one assistant turn, and message
 // items that arrive while calls are unanswered wait until the matching outputs, so results stay adjacent.
 function responsesMessages(items: unknown[]): Message[] {
@@ -250,7 +260,8 @@ function responsesMessages(items: unknown[]): Message[] {
       else out.push({ role: 'assistant', content: '', tool_calls: [call] });
       pending.add(call.id);
     } else if (!m.type || m.type === 'message') {
-      const message: Message = { role: String(m.role ?? 'user'), content: decodeContent(m.content) };
+      const role = String(m.role ?? 'user');
+      const message: Message = { role, ...decodeMessageContent(role, m.content) };
       if (pending.size) held.push(message); else out.push(message);
     }
   }
@@ -291,17 +302,19 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
   } else {
     messages = array(body.messages).flatMap(v => {
       const m = object(v);
+      const role = String(m.role);
       const reasoning = assistantReasoning(m);
-      if (api !== 'messages' || typeof m.content === 'string') return [{ role: String(m.role), content: decodeContent(m.content), ...(reasoning ? { reasoning_content: reasoning } : {}), ...(m.tool_calls ? { tool_calls: historicalCalls(m.tool_calls)! } : {}), ...(m.tool_call_id ? { tool_call_id: String(m.tool_call_id) } : {}) }];
+      if (api !== 'messages' || typeof m.content === 'string') return [{ role, ...decodeMessageContent(role, m.content), ...(reasoning ? { reasoning_content: reasoning } : {}), ...(m.tool_calls ? { tool_calls: historicalCalls(m.tool_calls)! } : {}), ...(m.tool_call_id ? { tool_call_id: String(m.tool_call_id) } : {}) }];
       const blocks = array(m.content).map(object);
-      const thinking = String(m.role) === 'assistant'
+      const thinking = role === 'assistant'
         ? blocks.filter(b => b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.length > 0).map(b => String(b.thinking)).join('\n') || undefined
         : undefined;
       const calls: ToolCall[] = blocks.filter(b => b.type === 'tool_use').map(b => ({ id: String(b.id), type: 'function', function: { name: String(b.name), arguments: historicalArguments(b.input) } }));
-      const content = decodeContent(blocks.filter(b => b.type !== 'tool_use' && b.type !== 'tool_result'));
+      const message = decodeMessageContent(role, blocks.filter(b => b.type !== 'tool_use' && b.type !== 'tool_result'));
+      const { content } = message;
       const hasContent = typeof content === 'string' ? content.length > 0 : content.length > 0;
       const reasoningContent = reasoning ?? thinking;
-      const turn: Message[] = hasContent || calls.length ? [{ role: String(m.role), content, ...(reasoningContent ? { reasoning_content: reasoningContent } : {}), ...(calls.length ? { tool_calls: calls } : {}) }] : [];
+      const turn: Message[] = hasContent || calls.length ? [{ role, ...message, ...(reasoningContent ? { reasoning_content: reasoningContent } : {}), ...(calls.length ? { tool_calls: calls } : {}) }] : [];
       // Results answer the assistant's tool calls, so they must directly follow them. Claude Code adds
       // reminders and queued commands as text blocks beside the results; that text comes after them.
       return [...blocks.filter(b => b.type === 'tool_result').map(b => ({ role: 'tool', content: decodeContent(b.content), tool_call_id: String(b.tool_use_id) })), ...turn];
@@ -329,8 +342,7 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
   const namedCwd = typeof body.cwd === 'string' ? body.cwd : workingDirectory(context);
   const rawTurns = api === 'responses' ? (typeof original.input === 'string' ? [{ role: 'user', content: original.input }] : array(original.input)) : array(original.messages);
   const userMessages = rawTurns.map(object).filter(m => (m.role === 'user' || (api === 'responses' && !m.role && !m.type)))
-    .map(m => userText(typeof m.content === 'string' ? m.content : array(m.content).map(object)
-      .filter(b => b.type === 'text' || b.type === 'input_text').map(b => String(b.text ?? ''))))
+    .map(m => userText(typeof m.content === 'string' ? m.content : wireUserTextBlocks(m.content)))
     .filter(t => t.length > 0);
   const sessionId = bodySessionId(original);
   const cwdSource = namedCwd !== undefined ? 'request' : fallback !== undefined ? 'fallback' : 'scratch';

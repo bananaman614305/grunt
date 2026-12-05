@@ -259,7 +259,9 @@ export interface UpstreamReasoningCapabilities {
   param?: 'reasoning_effort' | 'thinking' | 'reasoning';
 }
 
-export interface Message { role: string; content: MessageContent; tool_call_id?: string; tool_calls?: ToolCall[]; reasoning_content?: string }
+// Keep client text boundaries available to the CLI harness without serializing them to providers.
+export const clientTextBlocks = Symbol('clientTextBlocks');
+export interface Message { role: string; content: MessageContent; tool_call_id?: string; tool_calls?: ToolCall[]; reasoning_content?: string; [clientTextBlocks]?: string[] }
 export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string } }
 export type Tool = { type: 'function'; function: { name: string; description?: string; parameters: unknown } } | { type: string; [key: string]: unknown };
 
