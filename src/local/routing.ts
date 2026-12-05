@@ -385,6 +385,7 @@ export class StickyRouter {
     // Every waiting route is held by Grunt's own pacing or busy guard: say so, with that reason, instead of quota or setup.
     const localOnly = counts.local > 0 && !counts.limited && !counts.errored && !counts.unconfigured && !(pendingWait && pendingWait > 0);
     const localOption = localOnly && counts.localReason ? { diagnostics: { failureReason: counts.localReason } } : {};
+    const localMessage = `Every eligible ${toolsRequired ? 'tool-capable ' : ''}adapter is paced or busy in Grunt (a local limit, not provider quota); retry after the wait`;
     // Sources that refused the request's own shape never contacted a provider and are not rate limited. Say
     // so, and when nothing is merely waiting (cooling, limited, busy, pending, failed this call), answer as an
     // invalid request rather than a quota wait. Any transient source keeps the retryable error.
@@ -417,7 +418,8 @@ export class StickyRouter {
       if (counts.unconfigured) reasons.push(`${counts.unconfigured} unconfigured`);
       if (counts.local) reasons.push(`${counts.local} paced or busy locally in Grunt`);
       const summary = reasons.length ? ` (${reasons.join(', ')})` : '';
-      const message = toolsRequired
+      const message = localOnly ? `${localMessage}${summary}.`
+        : toolsRequired
         ? `Grunt pool globally exhausted: ${NO_TOOL_SOURCE}${summary}.`
         : `Grunt pool globally exhausted: No eligible adapter can serve right now${summary}. Run usegrunt status or usegrunt setup.`;
       return new PoolExhaustedError(message, {
@@ -428,8 +430,8 @@ export class StickyRouter {
       });
     }
     return new PoolExhaustedError(
-      toolsRequired ? NO_TOOL_SOURCE : localOnly
-        ? 'Every eligible adapter is paced or busy in Grunt (a local limit, not provider quota); retry after the wait'
+      localOnly ? localMessage
+        : toolsRequired ? NO_TOOL_SOURCE
         : 'No eligible adapter is available; finish setup or retry after quota resets',
       {
         terminal: false,
