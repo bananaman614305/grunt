@@ -2,13 +2,17 @@ import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { observeAttemptDispatch, recordAttemptFailure, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
+import { nativeMcpToolProxy } from '../registry.js';
+import { cliPrompt } from './harness.js';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { extractCachedInputTokens, messageText, replayTimeout, stripReasoningHistory, SourceError, requestRefusal } from './source-contract.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { extractCachedInputTokens, replayTimeout, SourceError, requestRefusal } from './source-contract.js';
+import { McpToolProxy } from './mcp-tool-proxy.js';
+import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 
 export const MISTRAL_VIBE_VERSION = '3.1.2';
@@ -112,18 +116,20 @@ const invalidCompletion = (message: string, failureReason: SafeDiagnosticMetadat
 const nativeStopOutcomes = ['turn_limit', 'token_limit', 'price_limit', 'deadline', 'terminated', 'length', 'refusal'] as const;
 function nativeFailure(value: ObjectValue, exitCode?: number | null) {
   const error = object(value.error), hint = `${typeof error.code === 'string' ? error.code : ''} ${typeof error.message === 'string' ? error.message : ''}`;
-  const code = /quota|rate.?limit|budget|credits?.*(?:exhaust|insufficient)|payment.required|429|402/i.test(hint) ? 'quota'
+  const policyRefusal = value.outcome === 'refusal' || hasPromptPolicySignal(error);
+  const code = policyRefusal ? 'refused' : /quota|rate.?limit|budget|credits?.*(?:exhaust|insufficient)|payment.required|429|402/i.test(hint) ? 'quota'
     : /unauthori|authenticat|sign.?in|logged.?out|invalid.?key|401/i.test(hint) ? 'logged_out'
-      : value.outcome === 'deadline' ? 'timeout' : value.outcome === 'refusal' ? 'refused' : 'upstream';
+      : value.outcome === 'deadline' ? 'timeout' : /\b403\b/.test(hint) ? 'refused' : 'upstream';
   const reportedExitCode = exitCode ?? value.exit_code;
   const failureReason = reportedExitCode === 3 && value.exit_code === 3
     ? nativeStopOutcomes.find(outcome => outcome === value.outcome) : undefined;
-  return new SourceError(code, `Mistral Vibe request failed (${code}); check the native Free plan or rerun usegrunt setup`, undefined, undefined,
+  const failure = new SourceError(code, `Mistral Vibe request failed (${code}); check the native Free plan or rerun usegrunt setup`, undefined, undefined,
     { transport: 'cli', endpointLabel: 'cli',
       ...(typeof reportedExitCode === 'number' && Number.isInteger(reportedExitCode) ? { exitCode: reportedExitCode } : {}),
       ...(failureReason ? { failureReason } : {}) });
+  return policyRefusal ? new PromptPolicyRefusal(failure.message, failure.diagnostics) : failure;
 }
-export function parseMistralVibeCompletion(stdout: string, exported: unknown): Completion {
+export function parseMistralVibeCompletion(stdout: string, exported: unknown, mcpTools: readonly string[] = []): Completion {
   const run = object(exported), config = object(run.config), models = object(config.models), selected = object(models[MISTRAL_VIBE_MODEL]);
   const providers = Array.isArray(config.providers) ? config.providers.map(object) : [];
   const provider = providers.find(row => row.name === 'mistral');
@@ -137,8 +143,9 @@ export function parseMistralVibeCompletion(stdout: string, exported: unknown): C
   try { history = JSON.parse(stdout); } catch { throw invalidCompletion('Mistral Vibe returned invalid completion JSON', 'response_json'); }
   if (!Array.isArray(history)) throw invalidCompletion('Mistral Vibe returned invalid completion history', 'response_body');
   const entries = history.map(object);
-  if (entries.some(entry => entry.type === 'effect' || (Array.isArray(entry.content) && entry.content.some(part => /tool_call|tool_use/.test(String(object(part).type)))))) {
-    throw new SourceError('refused', 'Mistral Vibe attempted native tools during a text-only completion', undefined, undefined,
+  if (entries.some(entry => entry.type === 'effect' && !mcpTools.includes(String(object(entry.detail).toolName)) || (Array.isArray(entry.content) && entry.content.map(object)
+    .some(part => /tool_call|tool_use/.test(String(part.type)) && !mcpTools.includes(String(part.name ?? part.toolName)))))) {
+    throw new SourceError('refused', 'Mistral Vibe attempted an unexpected native tool', undefined, undefined,
       { transport: 'cli', endpointLabel: 'cli', failureReason: 'response_tools' });
   }
   const answer = [...entries].reverse().find(entry => entry.type === 'message' && entry.role === 'assistant' && entry.generationStatus === 'completed'
@@ -155,8 +162,8 @@ export function parseMistralVibeCompletion(stdout: string, exported: unknown): C
 export class MistralVibe implements Source {
   readonly inferenceOnly = true;
   readonly id = 'mistral-vibe';
-  readonly supportsFunctionTools = true;
-  readonly jsonToolBridge = true;
+  get supportsFunctionTools() { return nativeMcpToolProxy(this.id); }
+  private readonly proxy = new McpToolProxy();
   private shutdown = new AbortController();
   private pending = new Set<Promise<unknown>>();
   constructor(private options: { directory?: string; binary?: string; timeout?: number } = {}) {}
@@ -185,7 +192,15 @@ export class MistralVibe implements Source {
   async complete(request: ModelRequest, caller: AbortSignal) {
     caller.throwIfAborted();
     if (request.imageInput) throw new SourceError('refused', 'Mistral Vibe does not support image inputs through this route');
-    const task = this.completeBridged(request, caller); this.pending.add(task);
+    const timeout = this.options.timeout ?? 180000;
+    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(timeout)]);
+    if (!this.supportsFunctionTools && request.tools.length) throw requestRefusal('Mistral Vibe supports text only');
+    const run = async (lifetime: AbortSignal, endpoint?: McpToolEndpoint) => this.rejectEmptyTruncation(request,
+      request.maxTokens === 0 ? { text: '', finishReason: 'length', inputTokens: 0, outputTokens: 0 }
+        : await this.completeText(request, lifetime, endpoint));
+    const task = (this.supportsFunctionTools ? this.proxy.resume(request, signal) : undefined)
+      ?? (request.tools.length ? this.proxy.start(request, signal, timeout, (endpoint, lifetime) => run(lifetime, endpoint)) : run(signal));
+    this.pending.add(task);
     try { return await task; }
     catch (error) {
       caller.throwIfAborted();
@@ -195,27 +210,6 @@ export class MistralVibe implements Source {
       throw new SourceError('upstream', 'Mistral Vibe request failed');
     } finally { this.pending.delete(task); }
   }
-  private async completeBridged(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
-    const needsBridge = request.tools.length > 0 || request.messages.some(message => message.role === 'tool' || message.tool_calls?.length);
-    if (!needsBridge) return this.rejectEmptyTruncation(request, await this.completeText(request, caller));
-    let bridge: JsonToolBridge;
-    try { bridge = new JsonToolBridge(request); }
-    catch { throw requestRefusal('Mistral Vibe rejected unsupported tool definitions or an invalid tool conversation'); }
-    if (request.maxTokens === 0) return this.rejectEmptyTruncation(request, { text: '', finishReason: 'length', inputTokens: 0, outputTokens: 0 });
-    const handoffPrompt = bridge.prompt(false, 'native Mistral Vibe tools');
-    const result = await this.completeText({ ...request, handoffPrompt }, caller);
-    const inputTokens = result.inputTokens ?? 0, outputTokens = result.outputTokens ?? 0;
-    const cachedField = result.cachedInputTokens === undefined ? {} : { cachedInputTokens: result.cachedInputTokens };
-    if (result.finishReason === 'length') return this.rejectEmptyTruncation(request, { text: '', finishReason: 'length', inputTokens, ...cachedField, outputTokens });
-    try { return { ...bridge.parse(result.text), inputTokens, ...cachedField, outputTokens }; }
-    catch (error) {
-      if (error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools') {
-        throw new SourceError('upstream', 'Mistral Vibe refused to call available caller tools', undefined, undefined,
-          { transport: 'cli', endpointLabel: 'cli', httpStatus: 200, failureReason: 'response_tools' });
-      }
-      throw invalidCompletion('Mistral Vibe tool response failed validation', 'completion_protocol');
-    }
-  }
   private rejectEmptyTruncation(request: ModelRequest, completion: Completion) {
     if (request.model !== this.id && completion.finishReason === 'length' && !completion.text.trim()) {
       const failure = invalidCompletion('Mistral Vibe stopped at the output limit without usable output', 'length');
@@ -224,19 +218,30 @@ export class MistralVibe implements Source {
     }
     return completion;
   }
-  private async completeText(request: ModelRequest, caller: AbortSignal) {
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? 180000)]);
+  private async completeText(request: ModelRequest, signal: AbortSignal, endpoint?: McpToolEndpoint) {
     let temporary: string | undefined;
     try {
       signal.throwIfAborted(); const paths = await this.ready(); signal.throwIfAborted();
       await mkdir(paths.work, { recursive: true, mode: 0o700 });
       temporary = await mkdtemp(join(paths.home, '.request-')); await chmod(temporary, 0o700);
-      const prompt = request.handoffPrompt ?? (request.messages.length === 1 && request.messages[0]?.role === 'user' ? messageText(request.messages[0].content)
-        : `Continue this conversation and answer the latest user request. The following JSON is the complete conversation, including its system and developer instructions:\n${JSON.stringify(stripReasoningHistory(request.messages))}`);
-      if (!prompt.trim()) throw new SourceError('upstream', 'No text in the Mistral Vibe request');
+      const prompt = cliPrompt(request);
+      if (!prompt?.trim()) throw new SourceError('upstream', 'No text in the Mistral Vibe request');
       const promptFile = join(temporary, 'prompt.txt'), output = join(temporary, 'export');
       await writeFile(promptFile, prompt, { mode: 0o600, flag: 'wx' });
       const cap = request.maxTokens;
+      const mcpTools = endpoint?.tools.map(name => 'grunt_' + name) ?? [];
+      if (endpoint) {
+        // Vibe merges MCP definitions by name. Start with only the CLI's native
+        // login so no other configured server or hook can start in this run.
+        const login = await openPrivateFile(join(paths.home, '.env'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const stat = await login.stat();
+          if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || !stat.size || stat.size > 65536) {
+            throw new SourceError('logged_out', 'Mistral Vibe Free login is unavailable; rerun usegrunt setup');
+          }
+          await writeFile(join(temporary, '.env'), await login.readFile(), { mode: 0o600, flag: 'wx' });
+        } finally { await login.close(); }
+      }
       const env: NodeJS.ProcessEnv = { ...mistralVibeEnvironment(this.options.directory),
         VIBE_ACTIVE_MODEL: MISTRAL_VIBE_MODEL, VIBE_ALLOWED_MODELS: JSON.stringify([MISTRAL_VIBE_WIRE_MODEL]),
         // These are the authenticated native Free preset's actual limits. Pin
@@ -246,13 +251,20 @@ export class MistralVibe implements Source {
         VIBE_UTILITY_MODELS: '{"title":"active","smart_approve":"active"}',
         VIBE_PROVIDERS: JSON.stringify([{ name: 'mistral', api_base: 'https://api.mistral.ai/v1', api_key_env_var: 'MISTRAL_API_KEY', backend: 'mistral', api_style: 'openai' }]),
         ...(cap === undefined ? {} : { VIBE_AGENT_MAX_OUTPUT_TOKENS: String(cap) }), VIBE_OUTPUT_LIMIT_RETRIES: '0', VIBE_ENABLE_UPDATE_CHECKS: 'false',
-        VIBE_ENABLE_MCP: 'false', VIBE_ENABLE_CONNECTORS: 'false', VIBE_ENABLE_SUBAGENTS: 'false', VIBE_DISABLED_TOOLS: '["*"]',
+        ...(endpoint ? {
+          VIBE_HOME: temporary, VIBE_ENABLE_MCP: 'true',
+          VIBE_MCP_SERVERS: JSON.stringify([{ transport: 'streamable-http', name: 'grunt', url: endpoint.url,
+            auth: { type: 'static', headers: endpoint.headers }, tool_timeout_sec: Math.ceil(endpoint.timeoutMs / 1000) + 1 }]),
+          VIBE_ENABLED_TOOLS: JSON.stringify(mcpTools)
+        } : { VIBE_ENABLE_MCP: 'false', VIBE_DISABLED_TOOLS: '["*"]' }),
+        VIBE_ENABLE_CONNECTORS: 'false', VIBE_ENABLE_SUBAGENTS: 'false',
         VIBE_SESSION_LOGGING: '{"enabled":false,"generate_titles":false}' };
-      // Vibe counts assistant history entries, including intermediate entries
-      // before the finished answer. Keep the run bounded and all native tools off.
+      const tools = endpoint ? ['--auto-approve', ...mcpTools.flatMap(name => ['--enabled-tools', name])] : ['--disabled-tools', '*'];
       observeAttemptDispatch({ model: MISTRAL_VIBE_WIRE_MODEL, account: 'local_session', maxOutputTokens: cap });
-      const result = await runMistralVibeProcess(this.options.binary ?? paths.binary, ['--model', MISTRAL_VIBE_MODEL, '--disabled-tools', '*', '--prompt-file', promptFile,
-        '--output', 'json', '--output-dir', output, '--max-turns', '2', '--time-limit', String(Math.max(1, Math.ceil((this.options.timeout ?? 180000) / 1000)))], { cwd: paths.work, env, signal });
+      const result = await runMistralVibeProcess(this.options.binary ?? paths.binary, ['--model', MISTRAL_VIBE_MODEL, ...tools, '--prompt-file', promptFile,
+        '--output', 'json', '--output-dir', output, '--max-turns', endpoint ? '16' : '2',
+        ...(!endpoint ? ['--time-limit', String(Math.max(1, Math.ceil((this.options.timeout ?? 180000) / 1000)))] : [])],
+      { cwd: endpoint ? temporary : paths.work, env, signal });
       signal.throwIfAborted();
       let exported: unknown;
       try {
@@ -261,17 +273,11 @@ export class MistralVibe implements Source {
         finally { await file.close(); }
       } catch { throw new SourceError('upstream', 'Mistral Vibe produced no readable completion export'); }
       if (result.code !== object(exported).exit_code || (result.code !== 0 && result.code !== 3)) throw nativeFailure(object(exported), result.code);
-      const completion = parseMistralVibeCompletion(result.stdout, exported);
+      const completion = parseMistralVibeCompletion(result.stdout, exported, mcpTools);
       if (cap !== undefined && completion.outputTokens! > cap) throw new SourceError('upstream', 'Mistral Vibe exceeded the aggregate output budget', undefined, undefined,
         { transport: 'cli', endpointLabel: 'cli', failureReason: 'token_limit' });
       return completion;
-    } catch (error) {
-      caller.throwIfAborted();
-      if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Mistral Vibe request cancelled during shutdown');
-      if (signal.aborted) throw replayTimeout('Mistral Vibe request timed out', true);
-      if (error instanceof SourceError) throw error;
-      throw new SourceError('upstream', 'Mistral Vibe request failed; rerun usegrunt setup');
     } finally { if (temporary) await rm(temporary, { recursive: true, force: true }); }
   }
-  async close() { this.shutdown.abort(); await Promise.allSettled([...this.pending]); }
+  async close() { this.shutdown.abort(); await this.proxy.close(); await Promise.allSettled([...this.pending]); }
 }

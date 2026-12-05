@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import { installedConfigRoot } from './service-migration.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { observedQuota, providerQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
+import { observedQuota, providerQuotaPolicy, reportedAppQuotaPolicy, scheduledQuotaRefill, sellerQuota } from './quota-policy.js';
 import { providerFailureCauses } from './source-contract.js';
 import type { ProviderFailureCause } from './source-contract.js';
 import type { PoolSnapshot, PoolState, PoolStateInfo, SourceSnapshot } from './source-status.js';
@@ -185,7 +185,7 @@ export function parseStatus(value: unknown): PoolSnapshot {
     }
     ids.add(source.id);
     const result = { id: source.id, state: source.state, active: source.active } as SourceSnapshot;
-    const policy = providerQuotaPolicy(source.id);
+    const policy = providerQuotaPolicy(source.id) ?? reportedAppQuotaPolicy(source.quotaPolicy);
     if (policy) result.quotaPolicy = policy;
     const refillAt = scheduledQuotaRefill(source.id, item.updatedAt as number);
     if (refillAt !== undefined) result.scheduledQuotaRefillAt = refillAt;

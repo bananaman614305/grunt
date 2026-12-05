@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { configRoot } from '../brand.js';
 import {
   DAY_PATTERN,
+  DECLARATIVE_APP_PROMPT_FILE,
   ID_PATTERN,
   disabledAdapters,
   isDeclarativeAppAdapter,
@@ -23,6 +24,7 @@ import {
   installerFingerprint,
   prepareAppDirectories,
   readAppHomeOutput,
+  resolveAppHomeOutputPath,
   readAppState,
   registerAppTransport,
   requireSandboxBackend,
@@ -39,15 +41,14 @@ import type { AppSandboxPaths, DeclarativeAppState, SandboxBackend, SandboxMount
 import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
-import { userTurns } from './harness.js';
-import { McpToolProxy, withCopilotMcpConfig } from './mcp-tool-proxy.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { cliPrompt, userTurns } from './harness.js';
+import { McpToolProxy, withCopilotMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
+import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, completionEnding, messageText, preventReplay, replayTimeout, requestRefusal, stripReasoningHistory, withEnding } from './source-contract.js';
+import { SourceError, completionEnding, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { stripAnsi as stripAnsiCodes } from './process-utils.js';
-import { compileToolSchemas } from './tool-schema.js';
 import { DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS, runTerminalSignIn } from './terminal-sign-in.js';
 import { readTerminalVaultKey } from './vault.js';
 
@@ -91,7 +92,9 @@ async function runTui(
   paths: AppSandboxPaths, spec: SandboxMountSpec, backend: SandboxBackend,
   prompt: string, signal: AbortSignal, dispatch: () => void
 ): Promise<string> {
-  const pasted = terminalPasteText(prompt);
+  if (terminalPasteText(prompt) !== prompt) {
+    throw requestRefusal(`${id} cannot send this text unchanged through its terminal`, 'request_body');
+  }
   const command = await sandboxInvocation(program, transport.args, {
     ...spec, privateTerminal: true, env: { ...spec.env, TERM: 'xterm-256color' }
   }, backend);
@@ -112,7 +115,19 @@ async function runTui(
   const textPattern = out.type === 'screen-idle' ? new RegExp(out.textPattern, 'm') : undefined;
   const replySpans = textPattern && new RegExp(textPattern.source, 'gm');
   const needsPrompt = out.type === 'screen-idle' && out.completion !== 'exit';
-  const readOutput = () => out.type === 'persisted-json' ? readAppHomeOutput(paths.home, out.path, 1024 * 1024) : undefined;
+  // A wildcard output path is resolved at most every 250ms. Once the prompt is
+  // sent, the first file other than the one seen before it is kept.
+  let initialPath: string | undefined, outputPath: string | undefined, pinned = false, dispatched = false, resolvedAt = -Infinity;
+  const readOutput = async () => {
+    if (out.type !== 'persisted-json') return undefined;
+    if (!pinned && performance.now() - resolvedAt >= 250) {
+      outputPath = await resolveAppHomeOutputPath(paths.home, out.path);
+      resolvedAt = performance.now();
+      if (!dispatched) initialPath = outputPath;
+      else pinned = outputPath !== undefined && outputPath !== initialPath;
+    }
+    return outputPath === undefined ? undefined : readAppHomeOutput(paths.home, outputPath, 1024 * 1024);
+  };
   const terminalError = (sample: string) => classifyCliError(id, replySpans ? sample.replace(replySpans, '') : sample, transport.errors);
   try {
     unregister = registerAppTransport(paths, stop);
@@ -135,12 +150,21 @@ async function runTui(
     const baseline = screen;
     const initialOutput = await readOutput();
     active.throwIfAborted();
+    dispatched = true;
+    resolvedAt = -Infinity;
     dispatch();
-    await pane.submit(pasted);
+    await pane.submit(prompt);
     let previousFile = initialOutput;
     let lastChange = performance.now();
+    const answers = (transport.answers ?? []).map(step => ({ pattern: new RegExp(step.match, 'm'), send: terminalPasteText(step.send, true), sent: false }));
     while (true) {
       const current = stripAnsi(await pane.screen());
+      for (const answer of answers) {
+        if (answer.sent || !answer.pattern.test(current)) continue;
+        answer.sent = true;
+        await pane.submit(answer.send);
+        lastChange = performance.now();
+      }
       const file = await readOutput();
       if (current !== screen || file !== previousFile) {
         screen = current;
@@ -160,13 +184,27 @@ async function runTui(
       const freshPrompt = idlePrompt !== undefined && recentOutputLines.includes(idlePrompt)
         && screen.split('\n').some(line => line.trimEnd() === idlePrompt);
       const completed = state.exited ? state.succeeded : freshPrompt;
-      if (idle >= settle || state.exited) {
+      // A completion flag or an error report ends the reply even while the TUI keeps redrawing.
+      const marked = out.type === 'persisted-json' && (out.completePath !== undefined || out.errorPath !== undefined);
+      let reportedError: string | undefined;
+      if (marked || idle >= settle || state.exited) {
         if (out.type === 'persisted-json' && file !== undefined && file !== initialOutput) {
           try {
-            const value = getByDotPath(JSON.parse(file), out.textPath, true);
-            if (typeof value === 'string' && value.trim()) return value;
+            const parsed: unknown = JSON.parse(file);
+            const reported = out.errorPath === undefined ? undefined : getByDotPath(parsed, out.errorPath, true);
+            if (typeof reported === 'string' && reported.trim()) reportedError = reported;
+            const value = getByDotPath(parsed, out.textPath, true);
+            const complete = out.completePath === undefined ? idle >= settle || state.exited : Boolean(getByDotPath(parsed, out.completePath, true));
+            // A saved error report takes precedence over any text in the same record.
+            if (reportedError === undefined && complete && typeof value === 'string' && value.trim()) return value;
           } catch { /* A CLI can be between writes. Wait for a complete reply. */ }
         }
+      }
+      if (reportedError !== undefined) {
+        const classified = classifyCliError(id, reportedError, transport.errors);
+        throw classified.code === 'upstream' ? new SourceError('upstream', `${id} reported an error`) : classified;
+      }
+      if (idle >= settle || state.exited) {
         if (textPattern && screen !== baseline && completed) {
           const response = screen.split('\n');
           const before = baseline.split('\n');
@@ -238,9 +276,11 @@ function extractOneshotReply(stdout: string, output: DeclarativeAppOneshotOutput
 
 function classifyCliError(id: string, combined: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
   const sample = stripAnsi(combined).slice(0, 16384);
+  if (hasPromptPolicySignal(sample)) return new PromptPolicyRefusal(`${id} refused the prompt`);
   if (patterns?.quota && new RegExp(patterns.quota, 'i').test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
   if (patterns?.loggedOut && new RegExp(patterns.loggedOut, 'i').test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
-  if (patterns?.refused && new RegExp(patterns.refused, 'i').test(sample)) return new SourceError('refused', `${id} refused the request`);
+  // A refusal the CLI reports comes from the provider. It is returned as is and never retried elsewhere.
+  if (patterns?.refused && new RegExp(patterns.refused, 'i').test(sample)) return preventReplay(new SourceError('refused', `${id} refused the request`), '');
   if (/quota|rate.?limit|usage.?limit|too many requests|credits?.*exhaust/i.test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
   if (/not logged in|logged out|sign.?in|unauthorized|authentication required|login required|\b401\b/i.test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
   return new SourceError('upstream', `${id} CLI request failed`);
@@ -329,13 +369,11 @@ export class DeclarativeApp implements Source {
     return structuredClone(candidate);
   }
 
+  // Client tools reach the CLI only through its native API, its MCP support, or a
+  // registry opt-in to the JSON tool prompt. Other inference apps serve plain chat.
   get supportsFunctionTools(): boolean {
-    return this.entry()?.declarativeApp.execution === 'inference';
-  }
-
-  get jsonToolBridge(): boolean {
     const config = this.entry()?.declarativeApp;
-    return config?.execution === 'inference' && config.transport.type !== 'local-http' && !config.mcpToolProxy;
+    return config?.execution === 'inference' && (config.transport.type === 'local-http' || Boolean(config.mcpToolProxy));
   }
 
   get reportsOutput(): boolean {
@@ -401,14 +439,24 @@ export class DeclarativeApp implements Source {
     }
     if (request.imageInput) throw new SourceError('refused', `${this.id} supports text input only`);
     const execution = initial.declarativeApp.execution;
+    // A plain-chat route refuses tool definitions and tool history alike, so the CLI never gets a partial conversation.
+    if (execution === 'inference' && !this.supportsFunctionTools
+      && (request.tools.length || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length)))) {
+      throw requestRefusal(`${this.id} supports text only`);
+    }
     if (execution === 'inference' && request.tools.some(tool => tool.type !== 'function')) {
       throw requestRefusal(`${this.id} supports function tools only`, 'request_tools');
     }
 
+    const transportType = initial.declarativeApp.transport.type;
+    // A pty-tui MCP session takes the app lock itself for its whole lifetime.
+    // Tool results either resume a paused session or are refused, so they never start an unlocked run.
+    const nativeSession = typeof initial.declarativeApp.mcpToolProxy === 'object'
+      && (request.tools.length > 0 || request.messages.at(-1)?.role === 'tool');
+
     const timeoutMs = initial.declarativeApp.timeoutMs ?? 180000;
     const signal = deadline ?? AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(timeoutMs)]);
-    const transportType = initial.declarativeApp.transport.type;
-    if (!locked && (transportType === 'local-http' || transportType === 'pty-tui')) {
+    if (!locked && !nativeSession && (transportType === 'local-http' || transportType === 'pty-tui')) {
       return withAppLock(`${resolve(this.directory)}:${this.id}`, () => this.completeOnce(request, caller, true, signal));
     }
     if (signal.aborted) {
@@ -423,44 +471,28 @@ export class DeclarativeApp implements Source {
       const resumed = this.proxy.resume(request, signal);
       if (resumed) return resumed;
     }
-    // Prepare prompt (with JsonToolBridge in inference mode when tools/tool-history exist)
-    let bridge: JsonToolBridge | undefined;
-    let prompt = '';
+    const prompt = cliPrompt(request) ?? '';
+    if (transportType !== 'local-http' && !prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);
+    const paths = await prepareAppDirectories(this.id, this.directory);
+    await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
+    const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
     let sessionKey: string | undefined;
     let priorSession: string | undefined;
-    if (execution === 'inference' && transportType !== 'local-http') {
-      const needsBridge = request.tools.length > 0 || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length));
-      if (needsBridge && !native) {
-        try {
-          bridge = new JsonToolBridge(request, request.expectedFunctionCall);
-          compileToolSchemas(request.tools, `${this.id} rejected a function tool schema`);
-        } catch (err) {
-          throw err instanceof SourceError ? err : requestRefusal(`${this.id} rejected unsupported tool definitions`);
-        }
-        prompt = bridge.prompt(false, `native ${this.id} tools`);
-      } else {
-        prompt = request.handoffPrompt ?? (request.messages.length === 1 && request.messages[0]?.role === 'user'
-          ? messageText(request.messages[0].content)
-          : `Continue this conversation and answer the latest user request:\n${JSON.stringify(stripReasoningHistory(request.messages))}`);
-      }
-    } else if (execution === 'delegated') {
+    const transport = adapter.declarativeApp.transport;
+    if (transport.type === 'oneshot-exec' && transport.resumeArgs) {
       const turns = userTurns(request);
-      const latest = request.handoffPrompt ?? turns.at(-1);
-      if (!latest?.trim()) throw new SourceError('upstream', `No user text in request for ${this.id}`);
-      prompt = latest;
-      const hash = (history: string[]) => createHash('sha256').update(JSON.stringify([this.id, request.cwd, history])).digest('hex');
+      const hash = (history: string[]) => createHash('sha256').update(JSON.stringify([this.id, request.cwd, request.sessionId, history])).digest('hex');
       sessionKey = hash(turns);
-      const candidate = turns.length > 1 ? this.sessions.get(hash(turns.slice(0, -1))) : undefined;
+      const candidate = !request.handoffPrompt && turns.length > 1 ? this.sessions.get(hash(turns.slice(0, -1))) : undefined;
       if (candidate && !this.busySessions.has(candidate)) {
         priorSession = candidate;
         this.busySessions.add(candidate);
       }
     }
-    if (transportType !== 'local-http' && !prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);
+    const saveSession = (session: string | undefined) => {
+      if (sessionKey && (session || priorSession)) this.sessions.set(sessionKey, session ?? priorSession!);
+    };
 
-    const paths = await prepareAppDirectories(this.id, this.directory);
-    await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
-    const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
     let proxyOwnsDirectory = false;
     let dispatched = false;
     let retained = false;
@@ -484,8 +516,8 @@ export class DeclarativeApp implements Source {
 
       if (adapter.declarativeApp.transport.type === 'oneshot-exec') {
         const transport = adapter.declarativeApp.transport;
-        const promptFileHost = join(reqDir, 'prompt.txt');
-        const promptFileSandbox = join(visible.work, 'prompt.txt');
+        const promptFileHost = join(reqDir, DECLARATIVE_APP_PROMPT_FILE);
+        const promptFileSandbox = join(visible.work, DECLARATIVE_APP_PROMPT_FILE);
         if (transport.promptInput === 'file') {
           await writeFile(promptFileHost, prompt, { mode: 0o600, flag: 'wx' });
         }
@@ -512,17 +544,13 @@ export class DeclarativeApp implements Source {
         };
         dispatched = true;
         if (native && request.tools.length) {
-          return await this.proxy.start(request, signal, timeoutMs, async (config, lifetime) => {
-            proxyOwnsDirectory = true;
-            try {
-              return await withCopilotMcpConfig(reqDir, visible.work, config, lifetime, async (extraArgs, runSignal) => {
-                const { text } = await run([...finalArgs, ...extraArgs], runSignal);
-                return { text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) };
-              });
-            } finally {
-              await rm(reqDir, { recursive: true, force: true }).catch(() => {});
-            }
-          });
+          proxyOwnsDirectory = true;
+          return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
+            async (extraArgs, runSignal) => {
+              const { text, sessionId } = await run([...finalArgs, ...extraArgs], runSignal);
+              saveSession(sessionId);
+              return text;
+            }, () => { if (priorSession) this.busySessions.delete(priorSession); });
         }
         const extracted = await run(finalArgs, signal);
         rawText = extracted.text;
@@ -531,7 +559,10 @@ export class DeclarativeApp implements Source {
         const transport = adapter.declarativeApp.transport;
         const httpRequest = execution === 'delegated'
           ? { ...request, messages: [{ role: 'user' as const, content: prompt }], tools: [] }
-          : request;
+          : { ...request, messages: request.messages
+            .slice(Math.max(0, request.messages.findLastIndex(message => message.role === 'user')))
+            .filter(message => message.role !== 'system' && message.role !== 'developer')
+            .map(message => message.role === 'user' ? { ...message, content: prompt } : message) };
         if (execution === 'delegated') delete httpRequest.expectedFunctionCall;
         return await this.http.complete({
           id: this.id, key: JSON.stringify([adapter.declarativeApp, binaryRelPath, adapter.model]), program: binInSandbox,
@@ -541,8 +572,15 @@ export class DeclarativeApp implements Source {
           classify: sample => classifyCliError(this.id, sample, transport.errors)
         });
       } else if (adapter.declarativeApp.transport.type === 'pty-tui') {
-        rawText = await runTui(this.id, binInSandbox, adapter.declarativeApp.transport, paths, spec, backend,
-          prompt, signal, () => { dispatched = true; });
+        const transport = adapter.declarativeApp.transport;
+        const tui = (runSignal: AbortSignal) => runTui(this.id, binInSandbox, transport, paths,
+          spec, backend, prompt, runSignal, () => { dispatched = true; });
+        if (native && request.tools.length) {
+          proxyOwnsDirectory = true;
+          return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
+            (_extraArgs, runSignal) => tui(runSignal));
+        }
+        rawText = await tui(signal);
       } else {
         // ACP over stdio inside sandbox
         const transport = adapter.declarativeApp.transport;
@@ -580,6 +618,7 @@ export class DeclarativeApp implements Source {
             sessionId: session.sessionId,
             prompt: [{ type: 'text', text: prompt }]
           }));
+          if (result.stopReason === 'refusal') throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
           if (result.stopReason !== 'end_turn' && result.stopReason !== 'max_tokens') {
             throw new SourceError('upstream', `${this.id} did not return a complete ACP response`);
           }
@@ -594,8 +633,8 @@ export class DeclarativeApp implements Source {
           if (!collected.trim() && result.stopReason !== 'max_tokens') {
             throw new SourceError('upstream', `${this.id} returned no ACP assistant text`);
           }
-          if (result.stopReason === 'max_tokens' && bridge) {
-            return withEnding({ text: '', finishReason: 'length' }, completionEnding(result.stopReason, undefined, false));
+          if (result.stopReason === 'max_tokens') {
+            return withEnding({ text: collected, finishReason: 'length', free: true }, completionEnding(result.stopReason, undefined, false));
           }
           rawText = collected;
           newSessionId = session.sessionId;
@@ -604,20 +643,7 @@ export class DeclarativeApp implements Source {
         }
       }
 
-      if (sessionKey && (newSessionId || priorSession)) {
-        this.sessions.set(sessionKey, newSessionId ?? priorSession!);
-      }
-      if (bridge) {
-        try {
-          const completion = bridge.parse(rawText);
-          if (!completion.text.trim() && !completion.calls?.length) throw new Error('Empty answer');
-          return withEnding(completion, completionEnding('stop', undefined, Boolean(completion.calls?.length)));
-        } catch (error) {
-          if (error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools') throw error;
-          throw new SourceError('upstream', `${this.id} returned an invalid caller tool envelope`, undefined, undefined,
-            request.tools.length ? { httpStatus: 200, failureReason: 'response_tools' } : undefined);
-        }
-      }
+      saveSession(newSessionId);
       return { text: rawText, ...(adapter.model ? { servedModel: adapter.model } : {}), free: true };
     } catch (error) {
       caller.throwIfAborted();
@@ -629,9 +655,31 @@ export class DeclarativeApp implements Source {
       if (error instanceof SourceError) throw error;
       throw new SourceError('upstream', `${this.id} request failed`);
     } finally {
-      if (priorSession) this.busySessions.delete(priorSession);
+      if (priorSession && !proxyOwnsDirectory) this.busySessions.delete(priorSession);
       if (!retained && !proxyOwnsDirectory) await rm(reqDir, { recursive: true, force: true }).catch(() => {});
     }
+  }
+
+  // Runs the CLI with an MCP server that hands its tool calls to the client and
+  // resumes the paused CLI when the client returns the results.
+  private nativeSession(request: ModelRequest, signal: AbortSignal, timeoutMs: number, adapter: DeclarativeAppAdapter,
+    reqDir: string, visibleWork: string, run: (extraArgs: string[], signal: AbortSignal) => Promise<string>, ended = () => {}) {
+    const native = adapter.declarativeApp.mcpToolProxy!;
+    const reply = (text: string): Completion => ({ text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) });
+    return this.proxy.start(request, signal, timeoutMs, async (endpoint, lifetime) => {
+      try {
+        if (native === 'copilot-http') {
+          return reply(await withCopilotMcpConfig(reqDir, visibleWork, endpoint, lifetime, run));
+        }
+        const session = () => withMcpConfigFile(reqDir, native.path, endpoint, lifetime, runSignal => run([], runSignal));
+        // A terminal app shares its home with plain runs, so one run uses it at a time.
+        return reply(adapter.declarativeApp.transport.type === 'pty-tui'
+          ? await withAppLock(`${resolve(this.directory)}:${this.id}`, session) : await session());
+      } finally {
+        ended();
+        await rm(reqDir, { recursive: true, force: true }).catch(() => {});
+      }
+    });
   }
 
   async close(): Promise<void> {

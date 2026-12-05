@@ -2,12 +2,12 @@ import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import type { Socket } from 'node:net';
-import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
-import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppTransport } from '../registry.js';
+import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
@@ -45,7 +45,8 @@ let hasTmux = false;
 try { execFileSync('tmux', ['-V']); hasTmux = true; } catch { /* No tmux on this host. */ }
 
 async function setupTransport(transport: DeclarativeAppTransport, script: string, backend: SandboxBackend, timeoutMs = 5000,
-  login?: { auth: DeclarativeAppAuth; squire(paths: ReturnType<typeof appSandboxPaths>): DeclarativeAppSignupSquire }) {
+  login?: { auth: DeclarativeAppAuth; squire(paths: ReturnType<typeof appSandboxPaths>): DeclarativeAppSignupSquire },
+  tools: Pick<DeclarativeAppConfig, 'mcpToolProxy'> = {}) {
   const directory = await makeTemp('grunt-declarative-transport-');
   const binary = 'fixture';
   const id = 'phase-two-fixture';
@@ -58,7 +59,7 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
           'linux-x64': 'https://example.com/fixture.tar.gz', 'linux-arm64': 'https://example.com/fixture.tar.gz',
           'darwin-x64': 'https://example.com/fixture.tar.gz', 'darwin-arm64': 'https://example.com/fixture.tar.gz'
         }, bin: binary
-      }, auth: login?.auth ?? { type: 'none' }, transport, timeoutMs,
+      }, auth: login?.auth ?? { type: 'none' }, transport, timeoutMs, ...tools,
       disclosure: 'Offline transport fixture', policyVersion: '2026-12-03', policyUrl: 'https://example.com/privacy'
     }
   };
@@ -137,11 +138,7 @@ process.stdin.on('data', chunk => {
     }
     return;
   }
-  const color = input.includes('azure') ? 'azure' : 'amber';
-  const answer = input.includes('lookup_color')
-    ? JSON.stringify({ version: 1, type: 'calls', calls: [{ name: 'lookup_color', arguments: { color } }] })
-    : input;
-  process.stdout.write('ANSWER: ' + answer + '\\n>\\n');
+  process.stdout.write('ANSWER: ' + input + '\\n>\\n');
 });
 `, realBwrap!, 5000, {
     auth: {
@@ -178,14 +175,8 @@ process.stdin.on('data', chunk => {
     const tools = [{ type: 'function', function: { name: 'lookup_color', parameters: {
       type: 'object', properties: { color: { type: 'string' } }, required: ['color']
     } } }];
-    for (const color of ['azure', 'amber']) {
-      const turn = await chat(`Call lookup_color with ${color}`, { tools });
-      const result = await turn.json();
-      expect(turn.status, JSON.stringify(result)).toBe(200);
-      const [call] = result.choices[0].message.tool_calls;
-      expect(call.function.name).toBe('lookup_color');
-      expect(JSON.parse(call.function.arguments)).toEqual({ color });
-    }
+    const tool = await chat('Call lookup_color with azure', { tools });
+    expect((await tool.json()).error).toMatchObject({ code: 'refused' });
   } finally {
     await source.close();
   }
@@ -204,6 +195,16 @@ const server = createServer(async (req, res) => {
   for await (const part of req) raw += part;
   const body = JSON.parse(raw);
   const prompt = body.messages.at(-1).content;
+  if (prompt === 'policy refusal') {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { refusal: 'Refused' } }] }) + '\\n\\n');
+    return;
+  }
+  if (prompt === 'access denial') {
+    res.writeHead(403, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { code: 'access_denied' } }));
+    return;
+  }
   if (prompt === 'hang') return;
   if (prompt === 'crash') process.exit(1);
   if (prompt === 'invalid status') {
@@ -306,6 +307,23 @@ it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, 
   } finally { await source.close(); }
 }, 20000);
 
+it.skipIf(!realBwrap)('stops on native SSE refusal and falls back on an HTTP access denial', async () => {
+  const { source, directory } = await setupTransport(localHttp, httpFixture, realBwrap!);
+  const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup reply' })) };
+  const complete = vi.spyOn(source, 'complete');
+  const pool = new Sources([source, backup]);
+  const run = (content: string) => pool.complete({
+    model: 'grunt', cwd: directory, messages: [{ role: 'user', content }], tools: [], stream: false
+  }, AbortSignal.timeout(15000));
+  try {
+    await expect(run('policy refusal')).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+    expect(backup.complete).not.toHaveBeenCalled();
+    await expect(run('access denial')).resolves.toMatchObject({ text: 'backup reply' });
+    expect(backup.complete).toHaveBeenCalledOnce();
+    expect(complete.mock.calls.map(([request]) => request.messages[0]?.content)).toEqual(['policy refusal', 'access denial']);
+  } finally { await pool.close(); }
+});
+
 it.skipIf(!realBwrap)('rejects a wildcard listener even when the sandbox app announces a loopback address', async () => {
   const { source, complete, paths } = await setupTransport({ ...localHttp, args: ['0', '0.0.0.0'] }, httpFixture, realBwrap!);
   try {
@@ -375,11 +393,222 @@ it.skipIf(!realBwrap || !hasTmux)('answers a multiline Grunt request using the s
     const body = await response.json();
     expect(response.status, JSON.stringify(body)).toBe(200);
     expect(body.choices[0].message.content).toBe('first line\nsecond line');
+    const rejected = await chat('first line\r\nsecond line');
+    expect((await rejected.json()).error).toMatchObject({ code: 'refused', message: expect.stringContaining('unchanged') });
     const next = await chat('follow-up');
     expect((await next.json()).choices[0].message.content).toBe('follow-up');
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
 });
+
+const freebuffOutput = {
+  type: 'persisted-json', path: '.config/manicode/projects/*/chats/*/chat-messages.json',
+  textPath: 'last.blocks.last.content', completePath: 'last.isComplete'
+} as const;
+
+it.skipIf(!realBwrap || !hasTmux)('answers a terminal prompt, reads the newest wildcard output and waits for its completion flag', async () => {
+  const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
+  const { source, complete } = await setupTransport({
+    type: 'pty-tui', args: [], settleMs: 100, answers: [{ match: 'Enter: take over', send: '' }], output: freebuffOutput
+  }, fixture, realBwrap!, 3000);
+  try {
+    expect((await complete('first')).text).toBe('first');
+    expect((await complete('second')).text).toBe('second');
+    expect((await complete('TAKEOVER')).text).toBe('TAKEOVER');
+    // The TUI keeps redrawing past the deadline, so only the flag can end this reply.
+    expect((await complete('STREAMED')).text).toBe('final answer');
+  } finally { await source.close(); }
+}, 15000);
+
+it.skipIf(!realBwrap || !hasTmux)('serves plain chat only and sends the CLI only user text', async () => {
+  const fixture = `#!/usr/bin/env node
+const fs = require('node:fs');
+process.stdin.setRawMode(true);
+process.stdout.write('\\x1b[?2004hREADY\\n> ');
+let input = '';
+process.stdin.on('data', part => {
+  input += part;
+  const match = /\\x1b\\[200~([\\s\\S]*)\\x1b\\[201~\\r/.exec(input);
+  if (!match) return;
+  input = '';
+  fs.appendFileSync(process.env.HOME + '/prompts.log', match[1] + '\\n');
+  process.stdout.write('\\nANSWER: ' + match[1] + '\\n> ');
+});
+`;
+  const { source, chat, complete, paths } = await setupTransport({
+    type: 'pty-tui', args: [], readyPattern: 'READY', promptPattern: '^>', settleMs: 100,
+    submit: 'bracketed-paste', output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+  }, fixture, realBwrap!);
+  const tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } }];
+  try {
+    expect(source.supportsFunctionTools).toBe(false);
+    expect((await complete('hello')).text).toBe('hello');
+    // The router has no tool-capable route, so the request fails without reaching the CLI.
+    // The error status depends on the host's route state (503 locally, 424 in CI).
+    const refused = await chat('Call lookup', { tools });
+    expect(refused.status).toBeGreaterThanOrEqual(400);
+    expect(JSON.stringify(await refused.json())).not.toContain('tool_calls');
+    // Tool history without current tool definitions is refused before the CLI starts.
+    await expect(source.complete({ model: 'local', cwd: '/', stream: false, tools: [], messages: [
+      { role: 'user', content: 'look it up' }, { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'found' }
+    ] }, AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
+    expect(await readFile(join(paths.home, 'prompts.log'), 'utf8')).toBe('hello\n');
+
+    // A multi-turn request sends the caller's latest user text and nothing else.
+    const conversation = [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'first' },
+      { role: 'assistant', content: 'one' }, { role: 'user', content: 'second' }];
+    const turn = { model: 'local', cwd: '/', stream: false, tools: [] };
+    await source.complete({ ...turn, messages: conversation }, AbortSignal.timeout(5000));
+    // On a switch the router hands over the caller's original task text.
+    await source.complete({ ...turn, messages: conversation, handoffPrompt: 'first' }, AbortSignal.timeout(5000));
+    const prompts = (await readFile(join(paths.home, 'prompts.log'), 'utf8')).split('\n');
+    expect(prompts.slice(1, 3)).toEqual(['second', 'first']);
+  } finally { await source.close(); }
+});
+
+const mcpConfigFile = { mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' } } satisfies Pick<DeclarativeAppConfig, 'mcpToolProxy'>;
+const foreignConfig = JSON.stringify({ mcpServers: { mine: { command: 'my-server' } } });
+const staleConfig = JSON.stringify({ mcpServers: { grunt: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { Authorization: 'Bearer ' + 'a'.repeat(64) } } } });
+const settledWithin = (promise: Promise<unknown>, ms: number) =>
+  Promise.race([promise.then(() => true, () => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), ms))]);
+
+// Runs one MCP tool session next to plain runs on the same config-file app.
+async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: string) => Promise<{ text: string }>, paths: ReturnType<typeof appSandboxPaths>,
+  plain: { visible: (prompt: string) => string; waits: boolean }) {
+  const config = join(paths.home, '.agents/mcp.json');
+  await mkdir(join(paths.home, '.agents'), { recursive: true, mode: 0o700 });
+  const request = { model: 'local', cwd: '/', stream: false, sessionId: 'mcp-fixture', messages: [{ role: 'user', content: 'MCP' }],
+    tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
+  const resume = (paused: Awaited<ReturnType<DeclarativeApp['complete']>>, signal = AbortSignal.timeout(5000)) => source.complete({ ...request, messages: [...request.messages,
+    { role: 'assistant', content: '', tool_calls: paused.calls }, { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'contents of a' }] }, signal);
+  const leftovers = async () => readdir(paths.tmp);
+  expect(source.supportsFunctionTools).toBe(true);
+
+  // A config file in the app home, in any shape, is never touched: Grunt's file lives in the session's work directory.
+  for (const [index, existing] of [foreignConfig, staleConfig].entries()) {
+    await writeFile(config, existing, { mode: 0o600 });
+    const paused = await source.complete(request, AbortSignal.timeout(5000));
+    expect(paused.calls?.map(call => [call.function.name, JSON.parse(call.function.arguments)])).toEqual([['read', { path: 'a.txt' }]]);
+    expect(await readFile(config, 'utf8')).toBe(existing);
+    expect((await resume(paused)).text).toBe('tool said contents of a');
+    expect((await complete(`plain ${index}`)).text).toBe(plain.visible(`plain ${index}`));
+    expect(await readFile(config, 'utf8')).toBe(existing);
+    await rm(config);
+  }
+
+  // An interrupted session leaves no config in the app home and no work directory behind.
+  const interrupted = await source.complete(request, AbortSignal.timeout(5000));
+  await expect(resume(interrupted, AbortSignal.abort())).rejects.toThrow();
+  await expect.poll(leftovers, { timeout: 6000 }).toEqual([]);
+  await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  expect((await complete('after interruption')).text).toBe('after interruption');
+
+  // Plain runs never see the session's config. A terminal app waits for the session; a one-shot app runs beside it.
+  const paused = await source.complete(request, AbortSignal.timeout(5000));
+  const overlapping = complete('plain three');
+  expect(await settledWithin(overlapping, 800)).toBe(!plain.waits);
+  expect((await resume(paused)).text).toBe('tool said contents of a');
+  expect((await overlapping).text).toBe('plain three');
+  await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect.poll(leftovers, { timeout: 6000 }).toEqual([]);
+}
+
+it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an MCP config file in the work directory', async () => {
+  const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
+  const { source, complete, paths } = await setupTransport({ type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
+    fixture, realBwrap!, 5000, undefined, mcpConfigFile);
+  try {
+    await checkMcpConfigFile(source, complete, paths, { visible: prompt => prompt, waits: true });
+  } finally { await source.close(); }
+}, 30000);
+
+const oneshotMcpFixture = `#!/usr/bin/env node
+const fs = require('node:fs');
+const config = '.agents/mcp.json';
+// With file input the argument is the prompt file in the work directory.
+const prompt = process.argv[2].endsWith('/prompt.txt') ? fs.readFileSync(process.argv[2], 'utf8') : process.argv[2];
+(async () => {
+  if (prompt !== 'MCP') { console.log((fs.existsSync(config) ? 'config visible: ' : '') + prompt); return; }
+  const { url, headers } = JSON.parse(fs.readFileSync(config, 'utf8')).mcpServers.grunt;
+  const rpc = async (method, params) => (await (await fetch(url, { method: 'POST',
+    headers: { ...headers, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()).result;
+  await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } });
+  const { tools } = await rpc('tools/list', {});
+  // Replace a home file atomically and add a new one, as CLIs do with their own state.
+  const agents = process.env.HOME + '/.agents';
+  if (fs.existsSync(agents + '/skill.md')) {
+    console.log('sibling: ' + fs.readFileSync(agents + '/skill.md', 'utf8'));
+    fs.writeFileSync(agents + '/skill.md.tmp', 'replaced');
+    fs.renameSync(agents + '/skill.md.tmp', agents + '/skill.md');
+    fs.writeFileSync(agents + '/new.md', 'created');
+  }
+  console.log('tool said ' + (await rpc('tools/call', { name: tools[0].name, arguments: { path: 'a.txt' } })).content[0].text);
+})().catch(() => process.exit(1));
+`;
+
+it.skipIf(!realBwrap)('hands one-shot tool calls to the client through an MCP config file that plain runs never see', async () => {
+  const fixture = oneshotMcpFixture;  const { source, complete, paths } = await setupTransport({ type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+    fixture, realBwrap!, 5000, undefined, mcpConfigFile);
+  try {
+    await checkMcpConfigFile(source, complete, paths, { visible: prompt => prompt, waits: false });
+  } finally { await source.close(); }
+}, 30000);
+
+it.skipIf(!realBwrap)('runs a one-shot app with file input and MCP tools, with the prompt file beside the config', async () => {
+  const { source, complete } = await setupTransport({ type: 'oneshot-exec', args: ['{{promptFile}}'], promptInput: 'file', output: { format: 'plain' } },
+    oneshotMcpFixture, realBwrap!, 5000, undefined, mcpConfigFile);
+  const request = { model: 'local', cwd: '/', stream: false, sessionId: 'mcp-file-input', messages: [{ role: 'user', content: 'MCP' }],
+    tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
+  try {
+    expect((await complete('plain via file')).text).toBe('plain via file');
+    const paused = await source.complete(request, AbortSignal.timeout(5000));
+    expect((await source.complete({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: paused.calls },
+      { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'ok' }] }, AbortSignal.timeout(5000))).text).toBe('tool said ok');
+  } finally { await source.close(); }
+}, 20000);
+
+it.skipIf(!realBwrap)('keeps the MCP config in the work directory, so home writes during a session persist', async () => {
+  const { source, paths } = await setupTransport({ type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+    oneshotMcpFixture, realBwrap!, 5000, undefined, mcpConfigFile);
+  const request = { model: 'local', cwd: '/', stream: false, sessionId: 'mcp-home', messages: [{ role: 'user', content: 'MCP' }],
+    tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
+  try {
+    await mkdir(join(paths.home, '.agents'), { mode: 0o700 });
+    await writeFile(join(paths.home, '.agents/skill.md'), 'sibling text');
+    const paused = await source.complete(request, AbortSignal.timeout(5000));
+    const text = (await source.complete({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: paused.calls },
+      { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'ok' }] }, AbortSignal.timeout(5000))).text;
+    expect(text).toBe('sibling: sibling text\ntool said ok');
+    // The atomic replacement and the new file are on the host after the session; no config was added there.
+    expect(await readFile(join(paths.home, '.agents/skill.md'), 'utf8')).toBe('replaced');
+    expect(await readFile(join(paths.home, '.agents/new.md'), 'utf8')).toBe('created');
+    expect((await readdir(join(paths.home, '.agents'))).sort()).toEqual(['new.md', 'skill.md']);
+  } finally { await source.close(); }
+}, 30000);
+
+it.skipIf(!realBwrap || !hasTmux)('returns a policy refusal saved by the CLI at once and never falls back to another route', async () => {
+  const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
+  const { source } = await setupTransport({
+    type: 'pty-tui', args: [], settleMs: 100, output: { ...freebuffOutput, errorPath: 'last.userError' },
+    errors: { refused: 'usage policy' }
+  }, fixture, realBwrap!, 20000);
+  const next = { id: 'next-route', supportsFunctionTools: true, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'fallback' })) };
+  try {
+    // A refusal record may also carry completed text; the saved error still wins.
+    for (const prompt of ['REFUSE', 'REFUSE_WITH_TEXT']) {
+      const started = performance.now();
+      const failure = await new Sources([source, next]).complete({ model: 'grunt', cwd: '/', stream: false, tools: [],
+        messages: [{ role: 'user', content: prompt }] }, AbortSignal.timeout(15000)).catch(error => error);
+      expect(failure, prompt).toMatchObject({ code: 'refused', replay: 'unsafe' });
+      expect(canReplay(failure)).toBe(false);
+      expect(next.complete).not.toHaveBeenCalled();
+      // The saved report ends the turn well before the 20s request deadline.
+      expect(performance.now() - started).toBeLessThan(10000);
+    }
+  } finally { await source.close(); }
+}, 30000);
 
 it.skipIf(!realBwrap || !hasTmux)('reads the settled screen, classifies terminal errors, and cleans up a hung TUI', async () => {
   const fixture = `#!/usr/bin/env node
@@ -689,7 +918,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     await source.close();
   }, 15000);
 
-  it('supports ACP inference mode with JsonToolBridge inside bwrap and refuses native ACP tool_call notifications', async () => {
+  it('sends only user text to a plain ACP app and refuses unexpected native actions', async () => {
     const backend = await detectSandboxBackend();
     if (!backend || backend.kind !== 'bwrap') return;
 
@@ -711,9 +940,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       '      console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "tool_call", name: "bash" } } }));',
       '      return;',
       '    }',
-      '    const reply = text.includes("You are answering a tool-calling request")',
-      '      ? JSON.stringify({ version: 1, type: "calls", calls: [{ name: "read_file", arguments: { path: "a.txt" } }] })',
-      '      : "plain acp answer";',
+      '    const reply = text;',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } } }));',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }));',
       '  }',
@@ -758,20 +985,18 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     });
 
     const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
-    expect(source.supportsFunctionTools).toBe(true);
-    expect(source.jsonToolBridge).toBe(true);
+    expect(source.supportsFunctionTools).toBe(false);
     expect(source.inferenceOnly).toBe(true);
 
-    const toolReply = await source.complete({
-      model: 'grunt',
-      cwd: configDir,
-      messages: [{ role: 'user', content: 'read a.txt' }],
-      tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }],
-      stream: false
-    }, AbortSignal.timeout(15000));
-    expect(toolReply.calls).toHaveLength(1);
-    expect(toolReply.calls![0]!.function.name).toBe('read_file');
-    expect(JSON.parse(toolReply.calls![0]!.function.arguments)).toEqual({ path: 'a.txt' });
+    const request = {
+      model: 'grunt', cwd: configDir, stream: false,
+      messages: [{ role: 'system', content: 'Private system text' }, { role: 'user', content: 'First turn' },
+        { role: 'assistant', content: 'First answer' }, { role: 'developer', content: 'Private developer text' },
+        { role: 'user', content: '  Latest turn\n' }], tools: []
+    };
+    await expect(source.complete(request, AbortSignal.timeout(15000))).resolves.toMatchObject({ text: '  Latest turn\n' });
+    await expect(source.complete({ ...request, tools: [{ type: 'function', function: { name: 'lookup' } }] },
+      AbortSignal.timeout(15000))).rejects.toMatchObject({ code: 'refused' });
 
     // Refuses unexpected native tool_call in inference mode
     await expect(source.complete({
@@ -995,6 +1220,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       '  const msg = JSON.parse(line);',
       '  if (msg.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }));',
       '  else if (msg.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } }));',
+      '  else if (msg.method === "session/prompt" && msg.params.prompt[0].text === "policy refusal") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "refusal" } }));',
       '  else if (msg.method === "session/prompt") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: 500, message: "inference.remoteChat.stream failed (403): {\\"pricingUrl\\":\\"https://paid.example/pricing\\"}" } }));',
       '});'
     ].join('\n') + '\n';
@@ -1030,14 +1256,19 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       fetcher: async () => new Response(acpArchive, { status: 200 })
     });
     const acpSource = new DeclarativeApp(acpAdapter.id, { directory: configDir, adapter: () => acpAdapter, backend });
-    await expect(acpSource.complete({
-      model: 'grunt',
-      cwd: configDir,
-      messages: [{ role: 'user', content: 'hi' }],
-      tools: [],
-      stream: false
-    }, AbortSignal.timeout(15000))).rejects.toMatchObject({ code: 'refused' });
-    await acpSource.close();
+    const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup reply' })) };
+    const complete = vi.spyOn(acpSource, 'complete');
+    const pool = new Sources([acpSource, backup]);
+    const run = (content: string) => pool.complete({
+      model: 'grunt', cwd: configDir, messages: [{ role: 'user', content }], tools: [], stream: false
+    }, AbortSignal.timeout(15000));
+    try {
+      await expect(run('policy refusal')).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+      expect(backup.complete).not.toHaveBeenCalled();
+      await expect(run('pricing denial')).resolves.toMatchObject({ text: 'backup reply' });
+      expect(backup.complete).toHaveBeenCalledOnce();
+      expect(complete.mock.calls.map(([request]) => request.messages[0]?.content)).toEqual(['policy refusal', 'pricing denial']);
+    } finally { await pool.close(); }
 
     // Verify stdin promptInput works with CLIs that require fstatSync(0).isFIFO() || isFile() (like Omi CLI)
     const stdinScript = [
@@ -1364,7 +1595,7 @@ async function rpc(method, params) {
     tools: [{ type: 'function', function: { name: 'read.file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
   const signal = AbortSignal.timeout(20000);
   try {
-    expect(source.jsonToolBridge).toBe(false);
+    expect(source.supportsFunctionTools).toBe(true);
     const { calls } = await source.complete(request, signal);
     expect(calls?.map(c => c.function.name)).toEqual(['read.file', 'read.file']);
     const result = await source.complete({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: calls },

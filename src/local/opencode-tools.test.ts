@@ -39,8 +39,21 @@ const echo = { type: 'function', function: { name: 'echo', parameters: {
 const request: ModelRequest = { model: 'opencode', cwd: '/tmp', messages: [
   { role: 'system', content: 'This is an echo test.' }, { role: 'user', content: 'Echo ping.' }
 ], tools: [echo], stream: false };
-const calls = JSON.stringify({ version: 1, type: 'calls', calls: [{ name: 'echo', arguments: { value: 'ping' } }] });
-const final = (text: string) => JSON.stringify({ version: 1, type: 'final', text });
+async function workerConfig() {
+  const launch = (await readFile(join(directory, 'launches'), 'utf8')).trim().split('\n').at(-1)!;
+  return JSON.parse(JSON.parse(launch).OPENCODE_CONFIG_CONTENT);
+}
+
+async function mcp(method: string, params: object) {
+  const { url, headers } = (await workerConfig()).mcp.grunt;
+  const response = await fetch(url, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+  const { result, error } = await response.json();
+  if (error) throw new Error(error.message);
+  return result;
+}
+
+const callEcho = () => mcp('tools/call', { name: 'echo', arguments: { value: 'ping' } });
 
 function backend(response: (prompt: string, model: string) => Response | Promise<Response>, configFile?: string,
   catalogFetcher = async () => opencodeCatalog(['deepseek-v4.1-flash-free'])) {
@@ -69,8 +82,10 @@ function reply(text: string, finish = 'stop') {
 
 it('sends one isolated inference request for a plain completion', async () => {
   const { driver, prompts, sessions } = backend(() => reply('Plain answer.'));
-  await expect(driver.complete({ ...request, tools: [] }, AbortSignal.timeout(3000))).resolves.toEqual({ text: 'Plain answer.' });
-  expect(prompts).toHaveLength(1);
+  const messages = [...request.messages, { role: 'assistant', content: 'Old answer' }, { role: 'developer', content: 'Private instructions' },
+    { role: 'user', content: '  My latest question.\n' }];
+  await expect(driver.complete({ ...request, messages, tools: [] }, AbortSignal.timeout(3000))).resolves.toEqual({ text: 'Plain answer.' });
+  expect(prompts.map(p => p.text)).toEqual(['  My latest question.\n']);
   expect(sessions).toEqual([{ title: 'grunt', permission: [{ permission: '*', pattern: '*', action: 'deny' }] }]);
 });
 
@@ -130,12 +145,15 @@ it.each([false, true])('dispatches one replacement after model-not-found and ski
   }
 });
 
-it('returns one client call and sends its correlated result in a fresh tools-off session', async () => {
+it('sends the exact user prompt and returns the correlated MCP result in the same worker turn', async () => {
   const configFile = join(directory, 'opencode-free.json');
   await writeFile(configFile, JSON.stringify({ provider: { opencode: { options: { apiKey: 'fixture-zen-key' } } },
     mcp: { example: { type: 'local', command: ['false'] } }, instructions: ['secret.md'], plugin: ['example-plugin'] }), { mode: 0o600 });
   vi.stubEnv('OPENCODE_AUTH_CONTENT', JSON.stringify({ opencode: { type: 'api', key: 'fixture-login' }, other: { type: 'wellknown', token: 'fixture-other' } }));
-  const { driver, prompts, sessions } = backend(prompt => reply(prompt.includes('client result') ? final('Confirmed.') : calls), configFile);
+  const { driver, prompts, sessions } = backend(async () => {
+    expect((await mcp('tools/list', {})).tools).toMatchObject([{ name: 'echo', inputSchema: echo.function.parameters }]);
+    return reply((await callEcho()).content[0].text === 'client result' ? 'Confirmed.' : 'Unexpected result');
+  }, configFile);
   const pool = new Sources([driver]);
   const app = createLocalApp(pool);
   const send = (body: ModelRequest) => app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST',
@@ -154,58 +172,50 @@ it('returns one client call and sends its correlated result in a fresh tools-off
     const next = await send({ ...request, messages: followUp, tools: [] });
     expect(next.status).toBe(200);
     expect((await next.json()).choices[0]).toMatchObject({ finish_reason: 'stop', message: { content: 'Confirmed.' } });
-    expect(JSON.parse(prompts[0].text.split('\n').at(-1)!)).toMatchObject({ messages: request.messages, tools: [echo] });
-    expect(JSON.parse(prompts[1].text.split('\n').at(-1)!)).toMatchObject({ messages: followUp, tools: [] });
+    expect(prompts.map(p => p.text)).toEqual(['Echo ping.']);
     expect(prompts[0].cwd).not.toBe(request.cwd);
-    expect(prompts[0].cwd).not.toBe(prompts[1].cwd);
-    expect(prompts[0].session).not.toBe(prompts[1].session);
-    expect(sessions).toEqual(Array(2).fill({ title: 'grunt', permission: [{ permission: '*', pattern: '*', action: 'deny' }] }));
-    const launched = (await readFile(join(directory, 'launches'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    for (const [i, worker] of launched.entries()) {
-      expect(worker).toMatchObject({ cwd: prompts[i].cwd, args: ['serve', '--pure', '--hostname', '127.0.0.1', '--port', '0'],
-        XDG_CONFIG_HOME: join(prompts[i].cwd!, 'config'), OPENCODE_DB: ':memory:', OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_DEFAULT_PLUGINS: '1' });
-      expect(worker.OPENCODE_CONFIG).toBeUndefined();
-      expect(JSON.parse(worker.OPENCODE_AUTH_CONTENT)).toEqual({ opencode: { type: 'api', key: 'fixture-login' } });
-      expect(JSON.parse(worker.OPENCODE_CONFIG_CONTENT)).toMatchObject({ provider: { opencode: { options: { apiKey: 'fixture-zen-key', baseURL: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/) } } },
-        permission: { '*': 'deny' }, mcp: {}, instructions: [], snapshot: false, share: 'disabled', agent: { title: { disable: true } } });
-      await expect(access(worker.cwd)).rejects.toMatchObject({ code: 'ENOENT' });
-    }
+    expect(sessions).toEqual([{ title: 'grunt', permission: [
+      { permission: '*', pattern: '*', action: 'deny' }, { permission: 'grunt_echo', pattern: '*', action: 'allow' }
+    ] }]);
+    const [worker] = (await readFile(join(directory, 'launches'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(worker).toMatchObject({ cwd: prompts[0].cwd, args: ['serve', '--pure', '--hostname', '127.0.0.1', '--port', '0'],
+      XDG_CONFIG_HOME: join(prompts[0].cwd!, 'config'), OPENCODE_DB: ':memory:', OPENCODE_DISABLE_PROJECT_CONFIG: '1', OPENCODE_DISABLE_DEFAULT_PLUGINS: '1' });
+    expect(worker.OPENCODE_CONFIG).toBeUndefined();
+    expect(JSON.parse(worker.OPENCODE_AUTH_CONTENT)).toEqual({ opencode: { type: 'api', key: 'fixture-login' } });
+    const config = JSON.parse(worker.OPENCODE_CONFIG_CONTENT);
+    expect(config).toMatchObject({ provider: { opencode: { options: { apiKey: 'fixture-zen-key', baseURL: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/) } } },
+      permission: { '*': 'deny' }, instructions: [], snapshot: false, share: 'disabled', agent: { title: { disable: true } } });
+    expect(Object.keys(config.mcp)).toEqual(['grunt']);
+    expect(config.agent.grunt.prompt).toBeUndefined();
+    await expect(access(worker.cwd)).rejects.toMatchObject({ code: 'ENOENT' });
   } finally { await pool.close(); }
 });
 
-it.each([
-  '{"version":1,"type":"calls"', '', final('   '),
-  JSON.stringify({ version: 1, type: 'calls', calls: [{ name: 'echo', arguments: { value: 'wrong' } }] })
-])('rejects a malformed or empty envelope as a route failure (%j)', async text => {
-  const { driver } = backend(() => reply(text));
-  await expect(driver.complete(request, AbortSignal.timeout(3000))).rejects.toMatchObject({ code: 'upstream', replay: undefined });
-});
-
-it('returns a length result without leaking a partial envelope', async () => {
-  const { driver } = backend(() => reply(calls.slice(0, -5), 'length'));
-  await expect(driver.complete(request, AbortSignal.timeout(3000))).resolves.toEqual({ text: '', finishReason: 'length' });
+it('returns a native length result without interpreting its text as a protocol', async () => {
+  const { driver } = backend(() => reply('A partial answer', 'length'));
+  await expect(driver.complete(request, AbortSignal.timeout(3000))).resolves.toEqual({ text: 'A partial answer', finishReason: 'length' });
 });
 
 it('allows an ordinary reply when tools are offered without a required choice', async () => {
-  const { driver } = backend(() => reply(final('No call needed.')));
+  const { driver } = backend(() => reply('No call needed.'));
   await expect(driver.complete(request, AbortSignal.timeout(3000))).resolves.toEqual({ text: 'No call needed.' });
 });
 
-it.each([{}, { name: 'echo' }])('prompts for and enforces required and named choice (%j)', async expectedFunctionCall => {
-  const { driver } = backend(prompt => {
-    expect(prompt).toContain(expectedFunctionCall.name ? 'Every call must be to "echo".' : 'at least one available tool call.');
-    return reply(calls);
-  });
-  await expect(driver.complete({ ...request, expectedFunctionCall }, AbortSignal.timeout(3000))).resolves.toMatchObject({ calls: [{ function: { name: 'echo' } }] });
-  const wrong = backend(() => reply(expectedFunctionCall.name ? calls.replace('"echo"', '"other"') : final('No call.')));
+it.each([{}, { name: 'echo' }])('enforces tool choice through MCP without changing the prompt (%j)', async expectedFunctionCall => {
   const tools = [...request.tools, { ...echo, function: { ...echo.function, name: 'other' } }];
-  await expect(wrong.driver.complete({ ...request, tools, expectedFunctionCall }, AbortSignal.timeout(3000))).rejects.toMatchObject({
+  const { driver } = backend(async prompt => {
+    expect(prompt).toBe('Echo ping.');
+    const menu = await mcp('tools/list', {});
+    expect(menu.tools.map((tool: { name: string }) => tool.name)).toEqual(expectedFunctionCall.name ? ['echo'] : ['echo', 'other']);
+    return reply('No call.');
+  });
+  await expect(driver.complete({ ...request, tools, expectedFunctionCall }, AbortSignal.timeout(3000))).rejects.toMatchObject({
     code: 'upstream', message: expect.stringContaining('did not satisfy tool choice')
   });
 });
 
 it('preflights invalid schemas without starting the OpenCode worker', async () => {
-  const { driver, prompts } = backend(() => reply(calls));
+  const { driver, prompts } = backend(() => reply('Unreachable'));
   const tools = [{ ...echo, function: { ...echo.function, parameters: { type: 'invalid-type' } } }];
   await expect(driver.complete({ ...request, tools }, AbortSignal.timeout(3000))).rejects.toMatchObject({ code: 'refused', diagnostics: { failureReason: 'request_tool_schema' } });
   expect(prompts).toHaveLength(0);
@@ -213,15 +223,15 @@ it('preflights invalid schemas without starting the OpenCode worker', async () =
 });
 
 it('rejects a completed reply containing a native tool part with a replay barrier', async () => {
-  const { driver } = backend(() => Response.json({ info: { finish: 'stop' }, parts: [{ type: 'tool' }, { type: 'text', text: calls }] }));
+  const { driver } = backend(() => Response.json({ info: { finish: 'stop' }, parts: [{ type: 'tool' }, { type: 'text', text: 'Unreachable' }] }));
   await expect(driver.complete(request, AbortSignal.timeout(3000))).rejects.toMatchObject({ code: 'upstream', replay: 'unsafe' });
 });
 
 it('falls back to OpenCode for automatic tool requests when the native route is out of quota', async () => {
-  const { driver, prompts } = backend(() => reply(calls));
+  const { driver, prompts } = backend(async () => reply((await callEcho()).content[0].text));
   const native = { id: 'kilo', supportsFunctionTools: true, available: async () => true,
     complete: vi.fn(async () => { throw new SourceError('quota', 'Synthetic quota', 60); }) };
-  const pool = new Sources([driver, native], { registry: () => bundledRegistry, random: () => 0 });
+  const pool = new Sources([driver, native], { registry: () => bundledRegistry, random: () => 0.99 });
   try {
     const fallback = await pool.complete({ ...request, model: 'grunt' }, AbortSignal.timeout(3000));
     expect(native.complete).toHaveBeenCalledOnce();
@@ -230,3 +240,49 @@ it('falls back to OpenCode for automatic tool requests when the native route is 
     expect(fallback.calls?.[0].function).toEqual({ name: 'echo', arguments: '{"value":"ping"}' });
   } finally { await pool.close(); }
 });
+
+const forbiddenResponses = [
+  { label: 'plain policy', contentType: 'text/plain', body: 'prompt_policy_refused', backupCalls: 0 },
+  { label: 'JSON prompt policy', contentType: 'application/json', body: '{"error":{"code":"prompt_policy_refused"}}', backupCalls: 0 },
+  { label: 'JSON content policy', contentType: 'application/json', body: '{"error":{"code":"content_policy"}}', backupCalls: 0 },
+  { label: 'access denial', contentType: 'application/json', body: '{"error":{"code":"access_denied"}}', backupCalls: 1 },
+];
+
+it.each(forbiddenResponses.flatMap(scenario => ['worker', 'relay'].map(path => ({ ...scenario, path }))))
+  ('routes a $label response from the OpenCode $path', async ({ contentType, body, backupCalls, path }) => {
+    const relayed = vi.fn();
+    const provider = path === 'relay' ? createServer((incoming, outgoing) => {
+      incoming.resume();
+      outgoing.writeHead(403, { 'Content-Type': contentType }).end(body);
+    }) : undefined;
+    if (provider) {
+      await new Promise<void>(resolve => provider.listen(0, '127.0.0.1', resolve));
+      vi.stubEnv('OPENCODE_CONFIG_CONTENT', JSON.stringify({ provider: { opencode: { options: {
+        baseURL: `http://127.0.0.1:${(provider.address() as { port: number }).port}`
+      } } } }));
+    }
+    const { driver, prompts } = backend(async (prompt, model) => {
+      if (!provider) return new Response(body, { status: 403, headers: { 'Content-Type': contentType } });
+      const { baseURL } = (await workerConfig()).provider.opencode.options;
+      const upstream = await fetch(`${baseURL}/chat/completions`, { method: 'POST', body: JSON.stringify({ model, prompt }) });
+      relayed(upstream.status, upstream.headers.get('Content-Type'), await upstream.text());
+      // The worker only reports the transport status, so the relay has to classify the body.
+      return Response.json({ info: { error: { data: { statusCode: upstream.status } } } });
+    });
+    const other = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup reply' })) };
+    const pool = new Sources([driver, other]);
+    try {
+      const result = pool.complete({ ...request, model: 'grunt', tools: [] }, AbortSignal.timeout(3000));
+      if (backupCalls) await expect(result).resolves.toMatchObject({ text: 'backup reply' });
+      else await expect(result).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+      expect(other.complete).toHaveBeenCalledTimes(backupCalls);
+      expect(prompts.map(p => p.text)).toEqual(['Echo ping.']);
+      if (provider) expect(relayed).toHaveBeenCalledExactlyOnceWith(403, contentType, body);
+    } finally {
+      await pool.close();
+      if (provider) {
+        provider.closeAllConnections();
+        await new Promise<void>(resolve => provider.close(() => resolve()));
+      }
+    }
+  });

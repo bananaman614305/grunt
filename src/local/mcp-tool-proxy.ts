@@ -2,12 +2,13 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
 import { watch } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { createServer } from 'node:http';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { safeRelFilePath } from '../registry.js';
 import { SourceError, messageText, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
 import { canonicalJson, compileToolSchemas } from './tool-schema.js';
@@ -20,34 +21,49 @@ function deferred<T>() {
 }
 
 const mismatch = () => requestRefusal('Tool results do not match the paused CLI turn');
-interface CopilotMcpConfig {
-  mcpServers: { grunt: { type: 'http'; url: string; headers: { Authorization: string }; tools: string[] } };
+export interface McpToolEndpoint {
+  url: string;
+  headers: { Authorization: string };
+  tools: readonly string[];
+  timeoutMs: number;
+  completedToolTurns(): number;
 }
 
-type Launch = (config: CopilotMcpConfig, signal: AbortSignal) => Promise<Completion>;
+type Launch = (endpoint: McpToolEndpoint, signal: AbortSignal) => Promise<Completion>;
 
 // Keep the bearer in a private per-request file. Removing the app from another
 // process unlinks this file and cancels the same sandbox process group.
-export async function withCopilotMcpConfig<T>(directory: string, visible: string, config: CopilotMcpConfig, signal: AbortSignal,
+export async function withCopilotMcpConfig<T>(directory: string, visible: string, endpoint: McpToolEndpoint, signal: AbortSignal,
   run: (args: string[], signal: AbortSignal) => Promise<T>) {
   const removed = new AbortController();
   const cancel = () => removed.abort(new SourceError('cancelled', 'MCP configuration removed'));
   const file = join(directory, 'mcp.json');
-  await writeFile(file, JSON.stringify(config), { mode: 0o600, flag: 'wx' });
+  await writeFile(file, JSON.stringify({ mcpServers: { grunt: { type: 'http', url: endpoint.url, headers: endpoint.headers, tools: endpoint.tools } } }), { mode: 0o600, flag: 'wx' });
   const watcher = watch(file, cancel);
   watcher.once('error', cancel);
   try {
-    const tools = config.mcpServers.grunt.tools.map(name => 'grunt-' + name);
+    const tools = endpoint.tools.map(name => 'grunt-' + name);
     return await run(['--additional-mcp-config=@' + join(visible, 'mcp.json'), '--allow-tool=grunt', '--available-tools', ...tools], AbortSignal.any([signal, removed.signal]));
   } finally { watcher.close(); }
 }
 
-function callerMessages(request: ModelRequest) {
-  const last = request.messages.at(-1);
-  if (request.handoffPrompt !== undefined && last?.role === 'user' && last.content === request.handoffPrompt) {
-    return request.messages.slice(0, -1);
-  }
-  return request.messages;
+// Writes the server as a standard `mcpServers` HTTP entry to `path` inside the
+// request's fresh work directory before the CLI starts. Grunt never writes to the app
+// home, and the work directory, with the file, is removed after the session. Removing
+// the file or the app cancels the run.
+export async function withMcpConfigFile<T>(workDir: string, path: string, endpoint: McpToolEndpoint, signal: AbortSignal,
+  run: (signal: AbortSignal) => Promise<T>) {
+  if (!safeRelFilePath(path)) throw new SourceError('refused', 'Unsafe MCP config path');
+  const file = join(workDir, path);
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  await writeFile(file, JSON.stringify({ mcpServers: { grunt: { type: 'http', url: endpoint.url, headers: endpoint.headers } } }), { mode: 0o600, flag: 'wx' });
+  const removed = new AbortController();
+  const cancel = () => removed.abort(new SourceError('cancelled', 'MCP configuration removed'));
+  const watcher = watch(file, cancel);
+  watcher.once('error', cancel);
+  try {
+    return await run(AbortSignal.any([signal, removed.signal]));
+  } finally { watcher.close(); }
 }
 
 function comparableCall(call: ToolCall) {
@@ -86,14 +102,15 @@ class Session {
   private batch: NodeJS.Timeout | undefined;
   private idle?: NodeJS.Timeout;
   private listener?: ReturnType<typeof createServer>;
-  private readonly validators;
+  private readonly validators: ReturnType<typeof compileToolSchemas>;
   private readonly names = new Map<string, string>();
   private readonly tools;
+  private completedToolTurns = 0;
 
   constructor(request: ModelRequest, private timeout: number) {
     this.key = conversationKey(request);
     this.scope = canonicalJson(request.tools);
-    this.history = historyKey(callerMessages(request));
+    this.history = historyKey(request.messages);
     const normalized = request.tools.map(tool => {
       const fn = tool.function as { name: string; description?: string; parameters?: Record<string, unknown> };
       const schema = fn?.parameters === undefined ? {} : fn.parameters;
@@ -105,8 +122,11 @@ class Session {
     });
     this.validators = compileToolSchemas(normalized, 'Invalid MCP tool schema');
     if (this.validators.size !== request.tools.length) throw requestRefusal('Duplicate MCP tool name');
-    this.tools = normalized.map(({ function: fn }, index) => {
-      // Copilot prepends "grunt-" before sending the name to the model (64 characters total).
+    const selected = request.expectedFunctionCall?.name;
+    if (selected && !this.validators.has(selected)) throw requestRefusal('Requested MCP tool is unavailable');
+    const allowed = selected ? normalized.filter(({ function: fn }) => fn.name === selected) : normalized;
+    this.tools = allowed.map(({ function: fn }, index) => {
+      // The CLI prepends six characters before passing names to the model.
       const name = /^[\w-]{1,58}$/.test(fn.name) && !/^(?:grunt_alias_|grunt-|mcp__grunt__)/.test(fn.name)
         ? fn.name : `grunt_alias_${index}`;
       this.names.set(name, fn.name);
@@ -120,7 +140,7 @@ class Session {
     this.idle = setTimeout(() => this.close(new SourceError('timeout', 'Paused MCP tool session expired')), this.timeout);
   }
 
-  async start(launch: Launch) {
+  async start(launch: Launch, requiresCall: boolean) {
     const token = randomBytes(32).toString('hex');
     const listener = this.listener = createServer(async (req, res) => {
       if (req.url !== '/mcp' || req.headers.authorization !== `Bearer ${token}`) {
@@ -154,11 +174,16 @@ class Session {
     this.lifetime.signal.throwIfAborted();
     const addr = listener.address();
     if (!addr || typeof addr === 'string') throw new Error('MCP listener unavailable');
-    const config: CopilotMcpConfig = { mcpServers: { grunt: {
-      type: 'http', url: `http://127.0.0.1:${addr.port}/mcp`,
-      headers: { Authorization: `Bearer ${token}` }, tools: [...this.names.keys()]
-    } } };
-    const result = await launch(config, this.lifetime.signal);
+    const result = await launch({
+      url: `http://127.0.0.1:${addr.port}/mcp`,
+      headers: { Authorization: `Bearer ${token}` },
+      tools: [...this.names.keys()],
+      timeoutMs: this.timeout,
+      completedToolTurns: () => this.completedToolTurns
+    }, this.lifetime.signal);
+    if (requiresCall && !this.completedToolTurns && result.finishReason !== 'length') {
+      throw new SourceError('upstream', 'CLI did not satisfy tool choice');
+    }
     this.terminal.resolve(result);
   }
 
@@ -192,6 +217,7 @@ class Session {
     this.history = historyKey(messages);
     this.turn = deferred<Completion>();
     this.issued = [];
+    this.completedToolTurns++;
     clearTimeout(this.idle);
     for (const result of results) {
       this.pending.get(result.tool_call_id!)!.resolve(messageText(result.content));
@@ -217,7 +243,7 @@ export class McpToolProxy {
 
   resume(request: ModelRequest, signal: AbortSignal): Promise<Completion> | undefined {
     const key = conversationKey(request);
-    const messages = callerMessages(request);
+    const messages = request.messages;
     const last = messages.findLastIndex(m => m.role !== 'tool');
     const results = messages.slice(last + 1);
     const candidates = [...this.sessions.keys()].filter(s => s.key === key);
@@ -230,7 +256,7 @@ export class McpToolProxy {
     if (request.sessionId) {
       for (const stale of candidates) if (stale.issued.length) stale.close(mismatch());
     }
-    if (results.length) {
+    if (results.length && !request.handoffPrompt) {
       // Stateless harnesses can rewind and replace both the assistant and result
       // IDs. Retire only a uniquely identifiable paused history.
       if (!request.sessionId && last >= 0) {
@@ -244,7 +270,7 @@ export class McpToolProxy {
 
   start(request: ModelRequest, signal: AbortSignal, timeout: number, launch: Launch) {
     const session = new Session(request, timeout);
-    const done = session.start(launch).catch(error => session.close(error)).finally(() => {
+    const done = session.start(launch, !!request.expectedFunctionCall).catch(error => session.close(error)).finally(() => {
       session.close(new SourceError('cancelled', 'MCP session ended'));
       this.sessions.delete(session);
     });
