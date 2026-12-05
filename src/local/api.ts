@@ -261,6 +261,19 @@ function workingDirectory(context: string) {
   return (inferred?.[1] ?? inferred?.[2])?.trim();
 }
 
+// Codex appends UserPromptSubmit output as a developer message after the user's turn.
+function takeCodexDirectoryMarker(request: ModelRequest): string | undefined {
+  const prefix = 'grunt-codex-cwd=';
+  let marker: string | undefined;
+  request.messages = request.messages.filter(message => {
+    if (message.role === 'user') marker = undefined;
+    if (message.role !== 'developer' || typeof message.content !== 'string' || !message.content.startsWith(prefix)) return true;
+    marker = marker === undefined ? message.content.slice(prefix.length) : '';
+    return false;
+  });
+  return marker;
+}
+
 export function decode(original: Obj, api: string, fallback?: string, options: { omitImages?: boolean } = {}): ModelRequest & {
   cwdSource: 'request' | 'fallback' | 'scratch';
   responseNamespaces?: ReadonlyMap<string, { namespace: string; name: string }>;
@@ -574,10 +587,17 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         }
         const contextHeader = c.req.header('x-grunt-context');
         // Only client metadata may identify the repository for public routing.
-        const clientCwd = c.req.header('x-grunt-cwd') ?? (typeof body.cwd === 'string' ? body.cwd : request.cwdSource === 'fallback' ? options.cwd
+        const cwdHeader = c.req.header('x-grunt-cwd');
+        const marker = api === 'responses' ? takeCodexDirectoryMarker(request) : undefined;
+        const codexMetadata = marker !== undefined || c.req.header('x-grunt-cwd-source') === 'codex-hook';
+        const clientCwd = cwdHeader ?? (typeof body.cwd === 'string' ? body.cwd : request.cwdSource === 'fallback' ? options.cwd
           : workingDirectory(request.messages.filter(m => ['system', 'developer'].includes(m.role)).map(m => messageText(m.content)).join('\n')));
-        if (contextHeader === 'public' || (contextHeader === undefined
-          && clientCwd === request.cwd && await publicRepository(request.cwd))) {
+        const matchesCwd = codexMetadata
+          ? (marker !== undefined || cwdHeader !== undefined)
+            && (marker === undefined || marker === Buffer.from(request.cwd).toString('base64url'))
+            && (cwdHeader === undefined || cwdHeader === request.cwd)
+          : clientCwd === request.cwd;
+        if (contextHeader === 'public' || (contextHeader === undefined && matchesCwd && await publicRepository(request.cwd))) {
           request.publicContext = true;
         }
         includeUsage = api === 'chat' && object(body.stream_options).include_usage === true;

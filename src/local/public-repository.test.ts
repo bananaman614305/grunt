@@ -100,14 +100,28 @@ it('routes the captured Codex Responses request as public only with matching har
     const app = createLocalApp(sources);
     const fixture = readFileSync(new URL('./fixtures/codex.json', import.meta.url), 'utf8');
     const body = JSON.parse(fixture.replace('/tmp/grunt-harness-cwd', cwd));
-    for (const harnessCwd of [cwd, cwd + '-other', undefined]) {
+    const marker = (path: string, role = 'developer') => ({ role, content: 'grunt-codex-cwd=' + Buffer.from(path).toString('base64url') });
+    for (const { header, input, expected } of [
+      { header: cwd, input: body.input, expected: true },
+      { header: cwd + '-other', input: body.input, expected: false },
+      { input: body.input, expected: false },
+      { input: [...body.input, { role: 'developer', content: 'Working directory: ' + cwd }], expected: false },
+      { input: [...body.input, marker(cwd)], expected: true },
+      { input: [...body.input, marker(cwd + '-other')], expected: false },
+      { input: [...body.input, marker(cwd, 'user')], expected: false },
+      { input: [marker(cwd), ...body.input], expected: false },
+      { header: cwd + '-other', input: [...body.input, marker(cwd)], expected: false },
+      { header: cwd, input: [...body.input, marker(cwd + '-other')], expected: false }
+    ]) {
       const response = await app.request('http://localhost:8788/v1/responses', {
-        method: 'POST', headers: { 'content-type': 'application/json', ...(harnessCwd ? { 'x-grunt-cwd': harnessCwd } : {}) },
-        body: JSON.stringify({ ...body, model: 'probe' })
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-grunt-cwd-source': 'codex-hook', ...(header ? { 'x-grunt-cwd': header } : {}) },
+        body: JSON.stringify({ ...body, input, model: 'probe' })
       });
       expect(response.status).toBe(200);
       await response.text();
-      expect(complete.mock.lastCall?.[0].publicContext === true).toBe(harnessCwd === cwd);
+      expect(complete.mock.lastCall?.[0].publicContext === true).toBe(expected);
+      expect(complete.mock.lastCall?.[0].messages.filter(message => message.role === 'developer'))
+        .not.toContainEqual(expect.objectContaining({ content: expect.stringMatching(/^grunt-codex-cwd=/) }));
     }
   } finally { fetcher.mockRestore(); await sources.close(); }
 });

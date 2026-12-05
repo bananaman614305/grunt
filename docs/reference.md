@@ -1227,7 +1227,7 @@ See [Claude Code gateway configuration](https://code.claude.com/docs/en/llm-gate
 ### Codex
 
 Tested with Codex 0.170.0. Setup writes `$CODEX_HOME/grunt.config.toml` (default
-`~/.codex`); your `config.toml` is not edited. Run `usegrunt codex` in the checkout or `usegrunt codex --cd <checkout>` from another directory. The launcher passes the selected directory to the local provider and forwards the arguments to Codex. The profile contains:
+`~/.codex`); your `config.toml` is not edited. Run `usegrunt codex` in the checkout or `usegrunt codex --cd <checkout>` from another directory. The launcher passes the selected directory to the local provider and forwards the arguments to Codex. For a direct `codex --profile grunt` launch, review the Grunt directory hook once in Codex’s `/hooks` menu. Codex runs it in the selected checkout, including when you use `--cd`. Grunt uses the hook’s directory only when it matches the request. Rerun Grunt setup to refresh an older profile. The provider settings include:
 
 ```toml
 model = "grunt"

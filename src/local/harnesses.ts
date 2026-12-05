@@ -1158,7 +1158,7 @@ export async function launchCodex(args: string[]): Promise<number> {
   });
 }
 export async function configureCodex(port = 8788): Promise<Change> {
-  return writeConfig(codexProfilePath(), `# Written by usegrunt setup for \`codex --profile grunt\`. Your config.toml is unchanged.
+  const profile = `# Written by usegrunt setup for \`codex --profile grunt\`. Your config.toml is unchanged.
 model = "grunt"
 model_provider = "grunt"
 # Codex's hosted web_search tool is not supported by grunt; leaving it on makes every request fail.
@@ -1168,10 +1168,22 @@ web_search = "disabled"
 name = "grunt"
 base_url = "http://127.0.0.1:${port}/v1"
 wire_api = "responses"
-env_http_headers = { "x-grunt-cwd" = "PWD" }
+http_headers = { "x-grunt-cwd-source" = "codex-hook" }
 # Grunt manages provider failover itself; disable client retries so global exhaustion stops immediately.
 request_max_retries = 0
-`);
+
+# Codex runs this hook in the effective checkout, including after --cd.
+[[hooks.UserPromptSubmit]]
+hooks = [{ type = "command", command = ${JSON.stringify(`node -p "'grunt-codex-cwd=' + Buffer.from(process.cwd()).toString('base64url')"`)} }]
+`;
+  const path = codexProfilePath();
+  try {
+    // Codex appends hook trust decisions to its active profile.
+    const old = await readFile(path, 'utf8');
+    const updated = old.replace(/^base_url = "http:\/\/127\.0\.0\.1:\d+\/v1"$/m, `base_url = "http://127.0.0.1:${port}/v1"`);
+    if (updated.startsWith(profile)) return writeConfig(path, updated);
+  } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  return writeConfig(path, profile);
 }
 const openCodeProvider = (port: number) => ({ name: 'grunt', npm: '@ai-sdk/openai-compatible', options: { baseURL: `http://127.0.0.1:${port}/v1`, apiKey: 'local' }, models: { grunt: { name: 'grunt', tool_call: true, limit: { context: 128000, output: 8192 } } } });
 export const opencodeConfigDir = () => join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'opencode');
