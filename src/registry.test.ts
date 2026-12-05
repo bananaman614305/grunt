@@ -837,7 +837,7 @@ it('accepts config-file MCP delivery and keeps apps that older clients would sen
   const configFile = { mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' } };
   expect(adapterErrors(withApp(configFile))).toEqual([]);
   for (const bad of [
-    { mcpToolProxy: { type: 'config-file', path: '../mcp.json' } }, { mcpToolProxy: { type: 'config-file', path: 'prompt.txt' } }, { mcpToolProxy: { type: 'config-file', path: 'prompt.txt/mcp.json' } }, { mcpToolProxy: { type: 'config-file', path: 'mcp.json', format: 'toml' } },
+    { mcpToolProxy: { type: 'config-file', path: '../mcp.json' } }, { mcpToolProxy: { type: 'config-file', path: 'prompt.txt' } }, { mcpToolProxy: { type: 'config-file', path: 'prompt.txt/mcp.json' } }, { mcpToolProxy: { type: 'config-file', path: 'PROMPT.TXT' } }, { mcpToolProxy: { type: 'config-file', path: 'Prompt.Txt/mcp.json' } }, { mcpToolProxy: { type: 'config-file', path: 'mcp.json', format: 'toml' } },
     { mcpToolProxy: { type: 'flags' } }, { execution: 'delegated', ...configFile }, { jsonToolBridge: true }
   ]) expect(adapterErrors(withApp(bad)), JSON.stringify(bad)).not.toEqual([]);
 

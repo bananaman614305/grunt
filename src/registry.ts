@@ -287,6 +287,7 @@ export type DeclarativeAppTransport =
 // HTTP server at `path` inside the request's work directory (the CLI's project
 // folder), for CLIs that read project-level MCP config.
 // The file a oneshot-exec app with file input reads its prompt from, in the work directory.
+// Config paths compare against it case-insensitively for case-insensitive volumes.
 export const DECLARATIVE_APP_PROMPT_FILE = 'prompt.txt';
 export type DeclarativeAppMcpToolProxy = 'copilot-http' | { type: 'config-file'; path: string };
 
@@ -884,7 +885,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
     else if (d.mcpToolProxy === 'copilot-http') {
       if (transportType !== 'oneshot-exec') push('mcpToolProxy', 'requires copilot-http on an inference oneshot-exec adapter');
     } else if (!proxy || proxy.type !== 'config-file' || Object.keys(proxy).some(key => key !== 'type' && key !== 'path')
-      || !safeRelFilePath(proxy.path) || String(proxy.path).split('/')[0] === DECLARATIVE_APP_PROMPT_FILE
+      || !safeRelFilePath(proxy.path) || String(proxy.path).split('/')[0]!.toLowerCase() === DECLARATIVE_APP_PROMPT_FILE
       || (transportType !== 'oneshot-exec' && transportType !== 'pty-tui')) {
       push('mcpToolProxy', `must be copilot-http or a config-file with a safe work-directory path outside ${DECLARATIVE_APP_PROMPT_FILE} on a oneshot-exec or pty-tui adapter`);
     }
