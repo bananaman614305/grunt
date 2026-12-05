@@ -4,15 +4,15 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { quotaRetryAfter } from './quota-timing.js';
-import { SourceError } from './source-contract.js';
+import { preventReplay, SourceError } from './source-contract.js';
 
 const hopHeaders = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate',
   'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'content-length', 'content-encoding']);
 
-export async function oneOpenCodeCall(baseURL: string, signal: AbortSignal) {
+export async function oneOpenCodeCall(baseURL: string, signal: AbortSignal, completedToolTurns: () => number) {
   const upstream = new URL(baseURL);
   const prefix = '/' + randomUUID();
-  let called = false;
+  let calls = 0;
   let failure: SourceError | undefined;
   const controller = new AbortController();
   const callSignal = AbortSignal.any([signal, controller.signal]);
@@ -22,13 +22,13 @@ export async function oneOpenCodeCall(baseURL: string, signal: AbortSignal) {
       response.writeHead(404).end();
       return;
     }
-    // The CLI can retry and can loop on an unrecognized finish reason.
-    // Hold the upstream budget even if the CLI attempts a second dispatch.
-    if (called) {
+    // Each dispatch after the first must follow a correlated client tool result.
+    // CLI retries and loops cannot spend that budget on their own.
+    if (failure || calls >= 1 + completedToolTurns()) {
       response.writeHead(400).end();
       return;
     }
-    called = true;
+    calls++;
     try {
       const target = new URL(upstream);
       const suffix = new URL(path, 'http://127.0.0.1');
@@ -45,6 +45,7 @@ export async function oneOpenCodeCall(baseURL: string, signal: AbortSignal) {
         const code = result.status === 429 ? 'quota' : result.status === 401 ? 'logged_out' : result.status === 403 ? 'refused' : 'upstream';
         failure = new SourceError(code, `OpenCode upstream returned HTTP ${result.status}`, retryAfter, undefined,
           { httpStatus: result.status, transport: 'http', endpointLabel: 'local.opencode' });
+        if (result.status === 403) preventReplay(failure, failure.message);
       }
       result.headers.forEach((value, name) => { if (!hopHeaders.has(name)) response.setHeader(name, value); });
       response.writeHead(result.status);

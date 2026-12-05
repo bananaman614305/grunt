@@ -97,7 +97,7 @@ it('hands the driver\'s task to the next tool-capable route when its bound route
   await expect(routes.sources.complete(turn, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode drives' });
   await expect(routes.sources.complete(turn, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'kilo done' });
   const handed = vi.mocked(routes.b.complete).mock.calls.at(-1)![0];
-  expect(handed.handoffPrompt).toMatch(/Original task:\nSet up the free zro provider[\s\S]*Do not restart/);
+  expect(handed.handoffPrompt).toBe('Set up the free zro provider');
 });
 
 it('does not route a scout-retired (expiring or inactive) adapter', async () => {

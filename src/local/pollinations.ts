@@ -7,8 +7,6 @@ import { constants } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { compileToolSchemas } from './tool-schema.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
 import { readBoundedJson } from './http-transport.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { dataSharingAccepted } from './data-sharing.js';
@@ -22,7 +20,7 @@ import {
   writeVaultEntry
 } from './vault.js';
 import { classifyHttpFailure } from './provider-error.js';
-import { extractCachedInputTokens, lengthLimited, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, lengthLimited, preventReplay, SourceError, requestRefusal, stripReasoningHistory } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 import { MetadataFlights } from './metadata-flight.js';
@@ -151,15 +149,16 @@ async function readJSON(response: Response, signal: AbortSignal, limit: number):
     throw error;
   }
 }
-function status(response: Response) {
+function status(response: Response, dispatched = false) {
   if (response.ok) return;
   const retry = quotaRetryAfter(response.headers.get('retry-after'));
   void response.body?.cancel().catch(() => {});
-  throw classifyHttpFailure({
+  const failure = classifyHttpFailure({
     source: 'Pollinations',
     status: response.status,
     ...(retry !== undefined ? { retryAfter: retry } : {})
   });
+  throw dispatched && response.status === 403 ? preventReplay(failure, failure.message) : failure;
 }
 // Nonbillable metadata only. The authoritative server's zero-budget rule
 // rejects every non-free model even when account funds exist. Quest-only keys
@@ -214,21 +213,13 @@ export async function verifyPollinationsAccess(grant: AccessGrant, options: { fe
     throw new SourceError('upstream', 'Pollinations free-access check failed');
   }
 }
-function requestBridge(request: ModelRequest): JsonToolBridge {
-  if (request.tools.some(tool => tool.type !== 'function' || !object(tool.function).parameters)) throw requestRefusal('Pollinations rejected unsupported tool definitions or an invalid tool conversation');
-  compileToolSchemas(request.tools, 'Pollinations rejected a function tool schema');
-  try {
-    return new JsonToolBridge(request);
-  } catch { throw requestRefusal('Pollinations rejected unsupported tool definitions or an invalid tool conversation'); }
-}
 export function stripPollinationsThinking(text: string): string {
   return text.replace(/^\s*<think>[\s\S]*?<\/think>\s*/, '');
 }
 export class Pollinations implements Source {
   readonly inferenceOnly = true;
   readonly id = 'pollinations';
-  readonly supportsFunctionTools = true;
-  readonly jsonToolBridge = true;
+  readonly supportsFunctionTools = false;
   private shutdown = new AbortController();
   private pending = new Set<Promise<unknown>>();
   private metadata = new MetadataFlights();
@@ -269,66 +260,51 @@ export class Pollinations implements Source {
     try {
       signal.throwIfAborted();
       if (request.imageInput) throw new SourceError('refused', 'Pollinations supports text inputs through this route');
-      const bridge = requestBridge(request);
-      if (!await this.approved()) throw new SourceError('refused', 'Pollinations data sharing is not approved; rerun usegrunt setup');
-      let inputTokens = 0, outputTokens = 0;
-      let cachedInputTokens: number | undefined = 0;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        signal.throwIfAborted();
-        const grant = await this.grant();
-        await this.verifyAccess(grant, signal);
-        observeAttemptDispatch({ model: POLLINATIONS_MODEL, account: 'vaulted', maxOutputTokens: request.maxTokens });
-        const response = await diagnosticFetch(this.options.fetcher ?? fetch, 'pollinations', 'chat.completions')(`${grant.base_url}/v1/chat/completions`, {
-          method: 'POST', redirect: 'error', signal,
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
-          body: JSON.stringify({ model: POLLINATIONS_WIRE_MODEL, messages: [{ role: 'user', content: bridge.prompt(attempt > 0) }],
-            tools: [], stream: false, max_tokens: request.maxTokens })
-        });
-        status(response);
-        if (response.headers.get('x-model-requested') !== POLLINATIONS_MODEL || response.headers.get('x-model-used') !== POLLINATIONS_MODEL) {
-          void response.body?.cancel().catch(() => {});
-          throw invalidCompletion('Pollinations did not acknowledge the pinned community route', 'completion_model');
-        }
-        const body = object(await readJSON(response, signal, 2 * 1024 * 1024));
-        signal.throwIfAborted();
-        if (body.model !== POLLINATIONS_RETURNED_MODEL) throw invalidCompletion('Pollinations returned an unverified model identity', 'completion_model');
-        observeServedModel(body.model);
-        const choices = body.choices, choice = object(Array.isArray(choices) && choices.length === 1 ? choices[0] : undefined), message = object(choice.message);
-        if (message.refusal) throw new SourceError('refused', 'Pollinations refused the request');
-        if (message.function_call !== undefined || (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) {
-          throw new SourceError('refused', 'Pollinations attempted unsupported native API tools', undefined, undefined,
-            { transport: 'http', endpointLabel: 'chat.completions', failureReason: 'response_tools' });
-        }
-        const usage = object(body.usage);
-
-        if (!Number.isSafeInteger(usage.prompt_tokens) || Number(usage.prompt_tokens) < 0
-          || !Number.isSafeInteger(usage.completion_tokens) || Number(usage.completion_tokens) < 0) {
-          throw invalidCompletion('Pollinations returned an invalid completion or usage', 'completion_usage');
-        }
-        inputTokens += usage.prompt_tokens as number; outputTokens += usage.completion_tokens as number;
-        const stepCached = extractCachedInputTokens(usage, usage.prompt_tokens as number);
-        cachedInputTokens = cachedInputTokens !== undefined && stepCached !== undefined && Number.isSafeInteger(cachedInputTokens + stepCached)
-          ? cachedInputTokens + stepCached : undefined;
-        if (!Number.isSafeInteger(inputTokens) || !Number.isSafeInteger(outputTokens)) throw invalidCompletion('Pollinations returned invalid usage', 'completion_usage');
-        const cachedField = cachedInputTokens === undefined ? {} : { cachedInputTokens };
-        if (lengthLimited(choice.finish_reason)) return { text: '', finishReason: 'length', inputTokens, ...cachedField, outputTokens };
-        if (typeof message.content !== 'string') throw invalidCompletion('Pollinations returned an invalid completion or usage', 'response_content');
-        try {
-          const result = bridge.parse(stripPollinationsThinking(message.content));
-          if (!result.text.trim() && !result.calls?.length) throw new Error('Empty answer');
-          return { ...result, inputTokens, ...cachedField, outputTokens };
-        }
-        catch (error) {
-          if (attempt === 1) {
-            if (error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools') {
-              throw new SourceError('upstream', 'Pollinations refused to call available caller tools after one repair attempt', undefined, undefined,
-                { transport: 'http', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'response_tools' });
-            }
-            throw invalidCompletion('Pollinations tool response failed validation after one repair attempt', 'completion_protocol');
-          }
-        }
+      if (request.tools.length || request.messages.some(message => message.role === 'tool' || message.tool_calls?.length)) {
+        throw requestRefusal('Pollinations supports text only');
       }
-      throw new SourceError('upstream', 'Pollinations tool protocol failed');
+      if (!await this.approved()) throw new SourceError('refused', 'Pollinations data sharing is not approved; rerun usegrunt setup');
+      signal.throwIfAborted();
+      const grant = await this.grant();
+      await this.verifyAccess(grant, signal);
+      observeAttemptDispatch({ model: POLLINATIONS_MODEL, account: 'vaulted', maxOutputTokens: request.maxTokens });
+      const response = await diagnosticFetch(this.options.fetcher ?? fetch, 'pollinations', 'chat.completions')(`${grant.base_url}/v1/chat/completions`, {
+        method: 'POST', redirect: 'error', signal,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
+        body: JSON.stringify({ model: POLLINATIONS_WIRE_MODEL, messages: stripReasoningHistory(request.messages),
+          tools: [], stream: false, max_tokens: request.maxTokens })
+      });
+      status(response, true);
+      if (response.headers.get('x-model-requested') !== POLLINATIONS_MODEL || response.headers.get('x-model-used') !== POLLINATIONS_MODEL) {
+        void response.body?.cancel().catch(() => {});
+        throw invalidCompletion('Pollinations did not acknowledge the pinned community route', 'completion_model');
+      }
+      const body = object(await readJSON(response, signal, 2 * 1024 * 1024));
+      signal.throwIfAborted();
+      if (body.model !== POLLINATIONS_RETURNED_MODEL) throw invalidCompletion('Pollinations returned an unverified model identity', 'completion_model');
+      observeServedModel(body.model);
+      const choices = body.choices, choice = object(Array.isArray(choices) && choices.length === 1 ? choices[0] : undefined), message = object(choice.message);
+      if (message.refusal) {
+        const failure = new SourceError('refused', 'Pollinations refused the request');
+        throw preventReplay(failure, failure.message);
+      }
+      if (message.function_call !== undefined || (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) {
+        throw new SourceError('refused', 'Pollinations attempted unsupported native API tools', undefined, undefined,
+          { transport: 'http', endpointLabel: 'chat.completions', failureReason: 'response_tools' });
+      }
+      const usage = object(body.usage);
+
+      if (!Number.isSafeInteger(usage.prompt_tokens) || Number(usage.prompt_tokens) < 0
+        || !Number.isSafeInteger(usage.completion_tokens) || Number(usage.completion_tokens) < 0) {
+        throw invalidCompletion('Pollinations returned an invalid completion or usage', 'completion_usage');
+      }
+      const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
+      const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
+      const cachedField = cachedInputTokens === undefined ? {} : { cachedInputTokens };
+      if (lengthLimited(choice.finish_reason)) return { text: '', finishReason: 'length', inputTokens, ...cachedField, outputTokens };
+      const text = typeof message.content === 'string' ? stripPollinationsThinking(message.content) : '';
+      if (!text.trim()) throw invalidCompletion('Pollinations returned an invalid completion or usage', 'response_content');
+      return { text, inputTokens, ...cachedField, outputTokens };
     } catch (error) {
       caller.throwIfAborted();
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Pollinations request cancelled during shutdown');

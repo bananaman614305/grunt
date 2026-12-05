@@ -3,7 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { recordTransport } from './diagnostic-types.js';
 import { killProcessGroup } from './process-utils.js';
-import { SourceError } from './source-contract.js';
+import { preventReplay, SourceError } from './source-contract.js';
 
 export type AcpJson = Record<string, unknown>;
 
@@ -95,10 +95,12 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     if (value.error) {
       const error = value.error as { code?: unknown; message?: unknown };
       const text = typeof error.message === 'string' ? error.message : '';
-      const code = /quota|usage.?limit|rate.?limit|allowance/i.test(text) ? 'quota'
+      const policyRefusal = /prompt_policy_refused|content.policy|\b403\b/i.test(text) || error.code === 403;
+      const code = policyRefusal ? 'refused' : /quota|usage.?limit|rate.?limit|allowance/i.test(text) ? 'quota'
         : error.code === -32000 || /auth|sign.?in|logged.?out/i.test(text) ? 'logged_out'
           : /plan|required.*(?:starter|pro)|pricing|forbidden|refus|denied|\b403\b/i.test(text) ? 'refused' : 'upstream';
-      operation.reject(new SourceError(code, `${label} ACP did not complete the request`));
+      const failure = new SourceError(code, `${label} ACP did not complete the request`);
+      operation.reject(policyRefusal ? preventReplay(failure, failure.message) : failure);
       return;
     }
     if (!Object.hasOwn(value, 'result')) throw new SourceError('upstream', `${label} ACP returned no result`);

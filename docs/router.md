@@ -222,7 +222,8 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 4. **Fail over cleanly within tier order.**
    When a pinned provider fails before stream commit (replay-safe error), Grunt
    benches that provider according to its cooldown rules and draws the next
-   eligible idle route by weight (healthy native function-tool routes weigh more than degraded or JSON-bridged peers), carrying a working-tree/output handoff when needed.
+   eligible idle route by weight. A CLI handoff uses the user's request verbatim.
+   Provider policy refusals stop the turn.
 
 ### Details
 
@@ -248,8 +249,7 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   request is routed, at most four at a time, ordered by runtime health first and most promising first within each tier
   (answered positively most recently, then never checked, then last denied),
   so parallel subagents that start on a cold or half-expired cache still spread.
-  A draw claims its route in the same tick, before any await (the fallback
-  handoff runs git status and diff) and until the attempt ends, so tasks
+  A draw claims its route in the same tick and holds it until the attempt ends, so tasks
   starting together spread over distinct idle routes; with fewer idle routes
   than tasks the rest share as before. The claim is released when the attempt
   succeeds, fails or is cancelled, or the selection is dropped.
@@ -261,7 +261,7 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   Grunt cancels the other attempt without counting a failure. Named sources,
   already-pinned continuations, and agents that may perform local work keep a
   single attempt.
-- **Coding tool eligibility.** `toolRoutable` reflects function-tool support, live availability and tool back-off. Listed routes can support function calls natively or through a JSON bridge.
+- **Coding tool eligibility.** `toolRoutable` reflects function-tool support, live availability and tool back-off. APIs receive tools via function calling. CLI routes need native MCP or tool hooks to take client tools.
 - **Supported adapters.** APIs and `declarative:app` CLIs are supported under this policy. It applies to `oneshot-exec`, `acp`, `local-http` and `pty-tui` when their transports are implemented.
 - **Scope.** Browser-web-chat and desktop-IDE scraping are outside the adapter policy.
 

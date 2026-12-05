@@ -7,6 +7,7 @@ import { parse } from 'jsonc-parser';
 import { ManagedOpenCodeProcess } from './managed-opencode-process.js';
 import { executable } from './multiplexer.js';
 import { replayTimeout, SourceError } from './source-contract.js';
+import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import type { OpenCodeCatalog } from './opencode-catalog.js';
 import { oneOpenCodeCall } from './opencode-upstream.js';
 
@@ -28,7 +29,7 @@ function zenOptions(content: string) {
   };
 }
 
-export async function startOpenCodeInference(configFile: string | undefined, maxTokens: number | undefined, signal: AbortSignal, modelID: string, catalog: OpenCodeCatalog | undefined) {
+export async function startOpenCodeInference(configFile: string | undefined, maxTokens: number | undefined, signal: AbortSignal, modelID: string, catalog: OpenCodeCatalog | undefined, endpoint?: McpToolEndpoint) {
   const binary = await executable('opencode');
   const cwd = await mkdtemp(join(await realpath(tmpdir()), 'grunt-opencode-inference-'));
   let upstream: Awaited<ReturnType<typeof oneOpenCodeCall>> | undefined;
@@ -47,7 +48,7 @@ export async function startOpenCodeInference(configFile: string | undefined, max
       join(configHome, 'opencode', 'opencode.jsonc'), configFile].filter(path => path !== undefined);
     const configs = await Promise.all(configFiles.map(readOptional));
     const options = Object.assign({}, ...configs.map(zenOptions), zenOptions(process.env.OPENCODE_CONFIG_CONTENT || '{}'));
-    upstream = await oneOpenCodeCall(options.baseURL ?? 'https://opencode.ai/zen/v1', signal);
+    upstream = await oneOpenCodeCall(options.baseURL ?? 'https://opencode.ai/zen/v1', signal, () => endpoint?.completedToolTurns() ?? 0);
     const auth = parse(process.env.OPENCODE_AUTH_CONTENT || await readOptional(join(dataHome, 'opencode', 'auth.json')))?.opencode;
     const modelsPath = join(cwd, 'models.json');
     if (catalog) await writeFile(modelsPath, JSON.stringify({
@@ -70,7 +71,8 @@ export async function startOpenCodeInference(configFile: string | undefined, max
       OPENCODE_DISABLE_AUTOCOMPACT: '1',
       OPENCODE_CONFIG_CONTENT: JSON.stringify({
         provider: { opencode: { options: { ...options, baseURL: upstream.url } } }, permission: { '*': 'deny' },
-        mcp: {}, instructions: [], snapshot: false, share: 'disabled', agent: { title: { disable: true }, grunt: { mode: 'primary', prompt: 'Follow the supplied conversation and return the requested answer.', permission: { '*': 'deny' } } },
+        mcp: endpoint ? { grunt: { type: 'remote', url: endpoint.url, headers: endpoint.headers, oauth: false, timeout: endpoint.timeoutMs + 1000 } } : {},
+        instructions: [], snapshot: false, share: 'disabled', agent: { title: { disable: true }, grunt: { mode: 'primary', permission: { '*': 'deny' } } },
       }),
     };
     delete env.OPENCODE_CONFIG;

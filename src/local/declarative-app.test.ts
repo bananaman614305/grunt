@@ -137,11 +137,7 @@ process.stdin.on('data', chunk => {
     }
     return;
   }
-  const color = input.includes('azure') ? 'azure' : 'amber';
-  const answer = input.includes('lookup_color')
-    ? JSON.stringify({ version: 1, type: 'calls', calls: [{ name: 'lookup_color', arguments: { color } }] })
-    : input;
-  process.stdout.write('ANSWER: ' + answer + '\\n>\\n');
+  process.stdout.write('ANSWER: ' + input + '\\n>\\n');
 });
 `, realBwrap!, 5000, {
     auth: {
@@ -178,14 +174,8 @@ process.stdin.on('data', chunk => {
     const tools = [{ type: 'function', function: { name: 'lookup_color', parameters: {
       type: 'object', properties: { color: { type: 'string' } }, required: ['color']
     } } }];
-    for (const color of ['azure', 'amber']) {
-      const turn = await chat(`Call lookup_color with ${color}`, { tools });
-      const result = await turn.json();
-      expect(turn.status, JSON.stringify(result)).toBe(200);
-      const [call] = result.choices[0].message.tool_calls;
-      expect(call.function.name).toBe('lookup_color');
-      expect(JSON.parse(call.function.arguments)).toEqual({ color });
-    }
+    const tool = await chat('Call lookup_color with azure', { tools });
+    expect((await tool.json()).error).toMatchObject({ code: 'refused' });
   } finally {
     await source.close();
   }
@@ -689,7 +679,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     await source.close();
   }, 15000);
 
-  it('supports ACP inference mode with JsonToolBridge inside bwrap and refuses native ACP tool_call notifications', async () => {
+  it('sends only user text to a plain ACP app and refuses unexpected native actions', async () => {
     const backend = await detectSandboxBackend();
     if (!backend || backend.kind !== 'bwrap') return;
 
@@ -711,9 +701,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       '      console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "tool_call", name: "bash" } } }));',
       '      return;',
       '    }',
-      '    const reply = text.includes("You are answering a tool-calling request")',
-      '      ? JSON.stringify({ version: 1, type: "calls", calls: [{ name: "read_file", arguments: { path: "a.txt" } }] })',
-      '      : "plain acp answer";',
+      '    const reply = text;',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } } }));',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }));',
       '  }',
@@ -758,20 +746,18 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     });
 
     const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
-    expect(source.supportsFunctionTools).toBe(true);
-    expect(source.jsonToolBridge).toBe(true);
+    expect(source.supportsFunctionTools).toBe(false);
     expect(source.inferenceOnly).toBe(true);
 
-    const toolReply = await source.complete({
-      model: 'grunt',
-      cwd: configDir,
-      messages: [{ role: 'user', content: 'read a.txt' }],
-      tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }],
-      stream: false
-    }, AbortSignal.timeout(15000));
-    expect(toolReply.calls).toHaveLength(1);
-    expect(toolReply.calls![0]!.function.name).toBe('read_file');
-    expect(JSON.parse(toolReply.calls![0]!.function.arguments)).toEqual({ path: 'a.txt' });
+    const request = {
+      model: 'grunt', cwd: configDir, stream: false,
+      messages: [{ role: 'system', content: 'Private system text' }, { role: 'user', content: 'First turn' },
+        { role: 'assistant', content: 'First answer' }, { role: 'developer', content: 'Private developer text' },
+        { role: 'user', content: '  Latest turn\n' }], tools: []
+    };
+    await expect(source.complete(request, AbortSignal.timeout(15000))).resolves.toMatchObject({ text: '  Latest turn\n' });
+    await expect(source.complete({ ...request, tools: [{ type: 'function', function: { name: 'lookup' } }] },
+      AbortSignal.timeout(15000))).rejects.toMatchObject({ code: 'refused' });
 
     // Refuses unexpected native tool_call in inference mode
     await expect(source.complete({
@@ -1364,7 +1350,7 @@ async function rpc(method, params) {
     tools: [{ type: 'function', function: { name: 'read.file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
   const signal = AbortSignal.timeout(20000);
   try {
-    expect(source.jsonToolBridge).toBe(false);
+    expect(source.supportsFunctionTools).toBe(true);
     const { calls } = await source.complete(request, signal);
     expect(calls?.map(c => c.function.name)).toEqual(['read.file', 'read.file']);
     const result = await source.complete({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: calls },

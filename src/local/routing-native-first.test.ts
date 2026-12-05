@@ -144,12 +144,11 @@ it('spreads concurrent text-only tasks across all idle sources as before', async
   await Promise.all(tasks);
 });
 
-it('marks exactly the JSON-bridged adapters, and keeps the mark through a consent guard', async () => {
-  const bridged = [new MistralVibe(), new Perch(), new Pollinations()];
-  const native = [new Kilo(), new DeclarativeApi('zro')];
-  expect(bridged.map(item => item.jsonToolBridge)).toEqual([true, true, true]);
-  expect(native.map(item => item.jsonToolBridge === true)).toEqual([false, false]);
-  expect(new ConsentSource(bridged[0]!, '/nonexistent').jsonToolBridge).toBe(true);
-  expect(new ConsentSource(native[0]!, '/nonexistent').jsonToolBridge).toBeUndefined();
-  await Promise.all([...bridged, ...native].map(item => item.close?.()));
+it('keeps MCP and API tool routes eligible and skips plain chat sources for tools', async () => {
+  const native: Source[] = [new MistralVibe(), new Kilo(), new DeclarativeApi('zro')];
+  const plain: Source[] = [new Perch(), new Pollinations()];
+  expect(native.every(source => source.supportsFunctionTools && !source.jsonToolBridge)).toBe(true);
+  expect(plain.every(source => !source.supportsFunctionTools && !source.jsonToolBridge)).toBe(true);
+  expect(new ConsentSource(native[0]!, '/nonexistent').supportsFunctionTools).toBe(true);
+  await Promise.all([...native, ...plain].map(source => source.close?.()));
 });
