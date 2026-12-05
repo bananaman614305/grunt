@@ -315,7 +315,7 @@ export class Sources {
       if (source) {
         if (row.routable && source.signInRejected?.()) {
           row.errorCode ??= 'logged_out';
-          row.detail = `sign-in or API key rejected; run usegrunt add ${row.id}; answering without the saved key`;
+          row.detail = `saved API key rejected; replace it with usegrunt vault set ${row.id}; answering without the saved key`;
         }
         row.supportsFunctionTools = toolCapable(source);
         if (source.maxInputTokens !== undefined) row.maxInputTokens = source.maxInputTokens;

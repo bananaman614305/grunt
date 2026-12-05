@@ -990,7 +990,10 @@ after current approval without creating an account or capturing a provider key.
 If Kilo rejects a saved key with HTTP 401, Grunt retries the request on the
 anonymous free route and stops sending that key. The request log records the
 rejected attempt, and status keeps Kilo routable with `errorCode: "logged_out"`
-and a prompt to run `usegrunt add kilo` until a new key is saved.
+and a prompt to replace the key with `usegrunt vault set kilo`. (`usegrunt add kilo`
+only checks anonymous access and leaves the saved key in place.) Saving a
+different key clears the prompt; if Kilo rejects that key too, anonymous access
+continues and the prompt returns.
 
 If verification, routing or a signup drive detects a provider account ban,
 Grunt records it in `refused-providers/<provider>.json` in its configuration
