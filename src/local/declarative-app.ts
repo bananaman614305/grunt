@@ -41,7 +41,7 @@ import type { AppSandboxPaths, DeclarativeAppState, SandboxBackend, SandboxMount
 import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
-import { cliPrompt, userTurns } from './harness.js';
+import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
 import { McpToolProxy, withCopilotMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
@@ -341,7 +341,7 @@ export interface DeclarativeAppOptions {
 
 /**
  * Generalized sandboxed CLI app source driven by declarative:app registry entries.
- * Always executes in an empty per-request temp directory inside the OS sandbox
+ * Executes in a private workspace inside the OS sandbox
  * (never mounts host $HOME or any host project directory).
  */
 // Maintenance sends these apps a real request with the full maintenance deadline (a cold CLI start fits):
@@ -497,6 +497,7 @@ export class DeclarativeApp implements Source {
     let dispatched = false;
     let retained = false;
     try {
+      const hasProjectInstructions = await stageProjectInstructions(request, reqDir);
       const backend = this.options.backend ?? await requireSandboxBackend();
       const visible = sandboxPathsFor(backend, paths.pkg, reqDir);
       const { mounts, nodeBin } = await collectHostRuntimeMounts({ needsUv: adapter.declarativeApp.installer.type === 'uv' });
@@ -566,7 +567,7 @@ export class DeclarativeApp implements Source {
         if (execution === 'delegated') delete httpRequest.expectedFunctionCall;
         return await this.http.complete({
           id: this.id, key: JSON.stringify([adapter.declarativeApp, binaryRelPath, adapter.model]), program: binInSandbox,
-          paths, spec, backend, sandboxNode: nodeBin, request: httpRequest, transport, model: adapter.model ?? request.model, signal,
+          paths, spec, backend, sandboxNode: nodeBin, request: httpRequest, transport, model: adapter.model ?? request.model, signal, hasProjectInstructions,
           dispatch: () => { dispatched = true; },
           retainWorkspace: () => { retained = true; },
           classify: sample => classifyCliError(this.id, sample, transport.errors)

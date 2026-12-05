@@ -44,9 +44,15 @@ function snapshot(extra = {}) { return { modelId: PERCH_MODEL_ID, modelLabel: PE
 function fake(options: { email?: string; nativeSnapshot?: Record<string, unknown>; text?: string; stopReason?: string; version?: string; mode?: string; pause?: boolean; nativeTool?: boolean } = {}) {
   let sequence = 0;
   const requests: { method: string; params: Record<string, unknown> }[] = [];
+  const projectFiles: (string | undefined)[] = [];
   const command = vi.fn(async () => ({ code: 0, stdout: `Perch CLI ${PERCH_VERSION} · Signed in as ${options.email ?? 'owner@example.test'} · https://app.perchai.app\nMemory: server memory\n` }));
   const acp = vi.fn(async (_binary: string, processOptions: PerchACPOptions) => {
     const id = `session_${++sequence}`, notifications: Record<string, unknown>[] = [];
+    const instructions = await readFile(join(processOptions.cwd, 'AGENTS.md'), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return undefined;
+    });
+    projectFiles.push(instructions);
     return { notifications, close: vi.fn(async () => {}), request: vi.fn(async (method: string, params: Record<string, unknown>) => {
       requests.push({ method, params });
       if (method === 'initialize') return { protocolVersion: 1, agentInfo: { name: 'perch', version: options.version ?? PERCH_VERSION } };
@@ -61,7 +67,7 @@ function fake(options: { email?: string; nativeSnapshot?: Record<string, unknown
     }) };
   });
   const memory = vi.fn(async () => ({ email: options.email ?? 'owner@example.test' }));
-  return { processes: { command, acp, memory } as PerchProcesses, command, acp, memory, requests };
+  return { processes: { command, acp, memory } as PerchProcesses, command, acp, memory, requests, projectFiles };
 }
 function source(processes: PerchProcesses, timeout?: number) { const s = new Perch({ directory, processes, ...(timeout === undefined ? {} : { timeout }) }); own.push(s); return s; }
 
@@ -109,6 +115,15 @@ it('rejects global Perch memory, global native agents and ancestor instructions 
   await expect(verifyPerchStartupIsolation(perchPaths(directory).work)).rejects.toMatchObject({ code: 'refused' });
   await rm(join(directory, 'AGENTS.md')); await mkdir(join(state.personalHome, '.perch', 'agents'), { recursive: true }); await writeFile(join(state.personalHome, '.perch', 'agents', 'secret.md'), 'not sent');
   await expect(verifyPerchStartupIsolation(perchPaths(directory).work)).rejects.toMatchObject({ code: 'refused' });
+});
+it('refuses a pre-existing workdir AGENTS.md even with client instructions', async () => {
+  const f = fake(), s = source(f.processes);
+  await writeFile(join(perchPaths(directory).work, 'AGENTS.md'), 'External instructions.');
+  await expect(s.complete(request({ messages: [
+    { role: 'user', content: '# AGENTS.md instructions for /project\n\n<INSTRUCTIONS>\nClient instructions.\n</INSTRUCTIONS>' },
+    { role: 'user', content: 'Hello.' }
+  ] }), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
+  expect(f.acp).not.toHaveBeenCalled();
 });
 it('checks Claude agents at the isolated project root without blocking home-folder Claude agents', async () => {
   const root = perchPaths(directory).work;
@@ -178,13 +193,20 @@ it.each([{ email: 'another@example.test' }, { version: '9.9.9' }, { mode: 'take_
   const f = fake(options); await expect(source(f.processes).complete(request(), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(Error);
   expect(f.requests.some(r => r.method === 'session/prompt')).toBe(false);
 });
-it('sends only the latest user turn, with whitespace unchanged', async () => {
+it('allows only the staged project file and sends the latest user turn verbatim', async () => {
   const content = '  Pi and Freebuff are literal user words.\nKeep them unchanged.\n';
-  const f = fake();
+  const instructions = '  Client instructions.\n';
+  const row = { id: 'project-agents-md-AGENTS.md', lane: 'project_memory', sourcePath: 'AGENTS.md', status: 'sent_raw', chars: 260 };
+  const f = fake({ nativeSnapshot: { rows: [row], sectionBreakdown: { project_memory: { chars: 260 }, permanent_memory: { chars: 0 } } } });
   const messages = [{ role: 'system', content: 'System instructions' }, { role: 'user', content: 'Previous turn' },
-    { role: 'assistant', content: 'Previous answer' }, { role: 'developer', content: 'Developer instructions' }, { role: 'user', content }];
+    { role: 'assistant', content: 'Previous answer' }, { role: 'developer', content: 'Developer instructions' },
+    { role: 'user', content: `# AGENTS.md instructions for /project\n\n<INSTRUCTIONS>\n${instructions}\n</INSTRUCTIONS>` }, { role: 'user', content }];
   await source(f.processes).complete(request({ messages }), AbortSignal.timeout(2000));
+  expect(f.projectFiles).toEqual([instructions]);
   expect(f.requests.find(r => r.method === 'session/prompt')!.params.prompt).toEqual([{ type: 'text', text: content }]);
+  const unexpected = fake({ nativeSnapshot: { rows: [row, { lane: 'project_memory', sourcePath: '.perch/PERCH.md', chars: 1 }],
+    sectionBreakdown: { project_memory: { chars: 261 }, permanent_memory: { chars: 0 } } } });
+  await expect(source(unexpected.processes).complete(request({ messages }), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
 });
 it('surfaces native truncation and omits the budget instruction by default', async () => {
   const f = fake({ stopReason: 'max_tokens', text: '{"type":"calls",' });

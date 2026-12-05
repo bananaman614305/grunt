@@ -6,7 +6,7 @@ import { access, lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'n
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { cliPrompt } from './harness.js';
+import { cliPrompt, stageProjectInstructions } from './harness.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { PromptPolicyRefusal } from './provider-error.js';
 import { completionEnding, preventReplay, replayTimeout, SourceError, requestRefusal, validCachedInputTokens, withEnding } from './source-contract.js';
@@ -176,8 +176,10 @@ function parseIdentity(result: { stdout: string; code: number | null }): { email
   if (url.protocol !== 'https:' || !['app.perchai.app', 'chat.perchai.app'].includes(url.hostname) || url.username || url.password || url.port || url.pathname !== '/' || url.search || url.hash) throw eligibilityError();
   return { email: match[2]!.toLowerCase() };
 }
-async function openSession(directory: string, request: Awaited<ReturnType<typeof requestWorkspace>>, signal: AbortSignal, processes: PerchProcesses) {
+async function openSession(directory: string, request: Awaited<ReturnType<typeof requestWorkspace>>, signal: AbortSignal, processes: PerchProcesses, modelRequest?: ModelRequest) {
   await verifyPerchStartupIsolation(request.workspace);
+  // Check for external files first, then create only the caller's file without overwriting anything.
+  const hasProjectInstructions = modelRequest ? await stageProjectInstructions(modelRequest, request.workspace) : false;
   const p = perchPaths(directory), options: PerchProcessOptions = { cwd: request.workspace, env: request.env, signal, maxOutputBytes: 2 * 1024 * 1024, timeoutMs: PERCH_TIMEOUT_MS };
   const acp = await processes.acp(p.binary, options);
   try {
@@ -190,7 +192,7 @@ async function openSession(directory: string, request: Awaited<ReturnType<typeof
     // `status` alone does not refresh it, so identity must be read after session/new.
     const identity = parseIdentity(await processes.command(process.execPath, [p.binary, 'status'], { ...options, maxOutputBytes: 65536, timeoutMs: 10000 }));
     signal.throwIfAborted();
-    return { acp, sessionId: session.sessionId, identity };
+    return { acp, sessionId: session.sessionId, identity, hasProjectInstructions };
   } catch (error) { await acp.close(); throw error; }
 }
 /** Nonbillable official native interfaces; the authentication file remains entirely CLI-owned. */
@@ -241,12 +243,19 @@ async function readSnapshot(request: string, sessionId: string, signal: AbortSig
   }
   throw new SourceError('upstream', 'Perch returned no authoritative native usage');
 }
-function snapshotUsage(snapshot: Record<string, unknown>, limit: number | undefined) {
+function snapshotUsage(snapshot: Record<string, unknown>, limit: number | undefined, hasProjectInstructions: boolean) {
   const sections = object(snapshot.sectionBreakdown), tools = snapshot.toolCallsByType;
+  const projectChars = object(sections.project_memory).chars;
+  // Perch accounts for AGENTS.md in the same lane as other project memory.
+  const projectRows = Array.isArray(snapshot.rows) ? snapshot.rows.map(object).filter(row => row.lane === 'project_memory' && row.chars !== 0) : [];
+  const [projectFile] = projectRows;
+  const allowedProjectMemory = projectChars === 0 || hasProjectInstructions && projectRows.length === 1
+    && typeof projectChars === 'number' && projectChars > 0 && projectFile?.chars === projectChars
+    && projectFile.id === 'project-agents-md-AGENTS.md' && projectFile.sourcePath === 'AGENTS.md' && projectFile.status === 'sent_raw';
   if (snapshot.modelId !== PERCH_MODEL_ID || snapshot.modelLabel !== PERCH_MODEL_LABEL || snapshot.cliLocalTools !== false
     || !Array.isArray(snapshot.selectedSkills) || snapshot.selectedSkills.some(skill => typeof skill !== 'string' || !builtinSkills.has(skill))
     || new Set(snapshot.selectedSkills).size !== snapshot.selectedSkills.length || !Array.isArray(tools) || tools.length
-    || object(sections.project_memory).chars !== 0 || object(sections.permanent_memory).chars !== 0
+    || !allowedProjectMemory || object(sections.permanent_memory).chars !== 0
     || snapshot.compacted !== false || snapshot.truncated !== false || !Number.isSafeInteger(snapshot.contextLimitTokens) || Number(snapshot.contextLimitTokens) < 200000) {
     throw new SourceError('refused', 'Perch returned an unverified model, native action, or external context');
   }
@@ -323,7 +332,7 @@ export class Perch implements Source {
       const r = await this.ready(signal);
       if ((await verifyPerchMemory(this.directory, signal, this.processes)).email !== r.email) throw eligibilityError();
       workspace = await requestWorkspace(this.directory);
-      session = await openSession(this.directory, workspace, signal, this.processes);
+      session = await openSession(this.directory, workspace, signal, this.processes, request);
       if (!session.identity || session.identity.email !== r.email) throw eligibilityError();
       inferenceStarted = true;
       observeAttemptDispatch({ account: 'local_session' });
@@ -344,7 +353,7 @@ export class Perch implements Source {
           if (Buffer.byteLength(text) > 65536) throw new SourceError('upstream', 'Perch completion exceeded the supported size');
         }
       }
-      const usage = snapshotUsage(await readSnapshot(workspace.request, session.sessionId, signal), limit);
+      const usage = snapshotUsage(await readSnapshot(workspace.request, session.sessionId, signal), limit, session.hasProjectInstructions);
       observeServedModel(PERCH_MODEL_ID);
       if (result.stopReason === 'max_tokens') return withEnding({ text: '', finishReason: 'length', ...usage }, completionEnding(result.stopReason, undefined, false));
       if (!text.trim()) throw new SourceError('upstream', 'Perch returned no assistant text');

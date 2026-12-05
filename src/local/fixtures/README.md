@@ -47,3 +47,9 @@ JSON Schema are byte-for-byte what the client sent (each carries
 arrive with `defer_loading`). System text, the environment reminder and the tool results are
 synthetic. Request 0 is the first turn, 1 follows a parallel Bash and Read tool round (results
 listed out of call order), 2 follows a ToolSearch result made of `tool_reference` blocks.
+
+`project-instructions.json` contains the project-instruction portions of real
+Codex 0.171.0 and Pi 0.99.1 requests to a loopback Grunt server on squire. Both
+clients ran from a nested directory with an `AGENTS.md` at each level. Pi also
+had a separate `CLAUDE.md` in its agent directory. Paths were normalized, and
+the instruction text and line endings were preserved.
