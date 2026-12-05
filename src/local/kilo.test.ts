@@ -125,12 +125,29 @@ it('falls back to anonymous free access once Kilo rejects the saved token with H
     throw new Error('Unexpected endpoint');
   });
   const source = new Kilo({ directory, fetcher }); sources.push(source);
+  const pool = new Sources([source]), store = await DiagnosticsStore.open({ directory });
+  pool.setDiagnostics(store);
+  const app = createLocalApp(pool);
   const posts = () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST').map(([url]) => String(url));
-  await expect(source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
-  expect(posts()).toEqual(['https://squire.test/api/gateway/chat/completions', `${KILO_ORIGIN}/chat/completions`]);
-  // The rejected token is not resent on the next request.
-  await expect(source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
-  expect(posts().slice(2)).toEqual([`${KILO_ORIGIN}/chat/completions`]);
+  try {
+    const response = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request()) });
+    expect(response.status).toBe(200);
+    expect(posts()).toEqual(['https://squire.test/api/gateway/chat/completions', `${KILO_ORIGIN}/chat/completions`]);
+    // The request log keeps the rejected saved key even though the anonymous retry answered.
+    const events = (await store.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
+    expect(events.find(row => row.type === 'attempt.failure')).toMatchObject({ source: 'kilo', httpStatus: 401 });
+    // Kilo stays routable, and status asks for a new sign-in.
+    expect(pool.status().sources.find(row => row.id === 'kilo')).toMatchObject({
+      routable: true, errorCode: 'logged_out', detail: expect.stringContaining('sign-in or API key rejected; run usegrunt add kilo')
+    });
+    // The rejected token is not resent on the next request.
+    await expect(source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
+    expect(posts().slice(2)).toEqual([`${KILO_ORIGIN}/chat/completions`]);
+    // A new saved key clears the prompt on the next check.
+    await writePrivateProviderGrant('kilo', { base_url: 'https://squire.test', token: 'replaced' }, directory);
+    expect(await pool.available(source)).toBe(true);
+    expect(pool.status().sources.find(row => row.id === 'kilo')).not.toHaveProperty('errorCode');
+  } finally { await pool.close(); await store.close(); }
 });
 it('reports a Kilo HTTP 401 without a saved token as a sign-in problem, not a refusal', async () => {
   const f = fixture({ infer: () => new Response(null, { status: 401 }) });

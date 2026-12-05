@@ -979,6 +979,10 @@ local credential exchanges and storage.
 Use `usegrunt add <provider>` to set up a supported provider. For example,
 `usegrunt add kilo` checks the [anonymous Kilo free-model catalog](#kilo-free-models)
 after current approval without creating an account or capturing a provider key.
+If Kilo rejects a saved key with HTTP 401, Grunt retries the request on the
+anonymous free route and stops sending that key. The request log records the
+rejected attempt, and status keeps Kilo routable with `errorCode: "logged_out"`
+and a prompt to run `usegrunt add kilo` until a new key is saved.
 
 If verification, routing or a signup drive detects a provider account ban,
 Grunt records it in `refused-providers/<provider>.json` in its configuration

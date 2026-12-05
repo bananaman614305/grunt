@@ -309,6 +309,10 @@ export class Sources {
     for (const row of snapshot.sources) {
       const source = this.sources.find(candidate => candidate.id === row.id);
       if (source) {
+        if (row.routable && source.signInRejected?.()) {
+          row.errorCode ??= 'logged_out';
+          row.detail = `sign-in or API key rejected; run usegrunt add ${row.id}; answering without the saved key`;
+        }
         row.supportsFunctionTools = toolCapable(source);
         if (source.maxInputTokens !== undefined) row.maxInputTokens = source.maxInputTokens;
         if (source.maxRequestBytes !== undefined) row.maxRequestBytes = source.maxRequestBytes;
