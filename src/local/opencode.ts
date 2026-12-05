@@ -12,7 +12,7 @@ import { MetadataFlights } from './metadata-flight.js';
 import { DEFAULT_OPENCODE_MODELS, ModelNotFound, preferredLiveModel } from './model-catalog.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import type { OpenCodeCatalog } from './opencode-catalog.js';
-import { readBoundedJson } from './http-transport.js';
+import { readBoundedText } from './http-transport.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { noModelRefusal, rateLimit, lengthLimited, preventReplay, replayTimeout, requestRefusal, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
@@ -193,8 +193,10 @@ export class OpenCode implements Source {
       const retry = quotaRetryAfter(res.headers.get('Retry-After'));
       const failure = new SourceError(res.status === 403 ? 'refused' : res.status === 401 ? 'logged_out' : res.status === 429 ? 'quota' : 'upstream', `OpenCode returned HTTP ${res.status}`, retry, undefined,
         { httpStatus: res.status, transport: 'http', endpointLabel: 'local.opencode' });
-      if (res.status === 403 && hasPromptPolicySignal(await readBoundedJson(res, turnSignal, 16384).catch(() => ({})))) {
-        throw new PromptPolicyRefusal(failure.message, failure.diagnostics, retry);
+      if (res.status === 403) {
+        const body = await readBoundedText(res, turnSignal, 16384).catch(() => '');
+        turnSignal.throwIfAborted();
+        if (hasPromptPolicySignal(body)) throw new PromptPolicyRefusal(failure.message, failure.diagnostics, retry);
       }
       void res.body?.cancel().catch(() => {});
       throw failure;

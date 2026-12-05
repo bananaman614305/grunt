@@ -241,19 +241,48 @@ it('falls back to OpenCode for automatic tool requests when the native route is 
   } finally { await pool.close(); }
 });
 
-it.each(['prompt_policy_refused', 'access_denied'])('distinguishes OpenCode policy refusals from access denials (%s)', async code => {
-  const { driver, prompts } = backend(() => Response.json({ error: { code } }, { status: 403 }));
-  const other = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup reply' })) };
-  const pool = new Sources([driver, other]);
-  try {
-    const result = pool.complete({ ...request, model: 'grunt', tools: [] }, AbortSignal.timeout(3000));
-    if (code === 'prompt_policy_refused') {
-      await expect(result).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
-      expect(other.complete).not.toHaveBeenCalled();
-    } else {
-      await expect(result).resolves.toMatchObject({ text: 'backup reply' });
-      expect(other.complete).toHaveBeenCalledOnce();
+const forbiddenResponses = [
+  { label: 'plain policy', contentType: 'text/plain', body: 'prompt_policy_refused', backupCalls: 0 },
+  { label: 'JSON prompt policy', contentType: 'application/json', body: '{"error":{"code":"prompt_policy_refused"}}', backupCalls: 0 },
+  { label: 'JSON content policy', contentType: 'application/json', body: '{"error":{"code":"content_policy"}}', backupCalls: 0 },
+  { label: 'access denial', contentType: 'application/json', body: '{"error":{"code":"access_denied"}}', backupCalls: 1 },
+];
+
+it.each(forbiddenResponses.flatMap(scenario => ['worker', 'relay'].map(path => ({ ...scenario, path }))))
+  ('routes a $label response from the OpenCode $path', async ({ contentType, body, backupCalls, path }) => {
+    const relayed = vi.fn();
+    const provider = path === 'relay' ? createServer((incoming, outgoing) => {
+      incoming.resume();
+      outgoing.writeHead(403, { 'Content-Type': contentType }).end(body);
+    }) : undefined;
+    if (provider) {
+      await new Promise<void>(resolve => provider.listen(0, '127.0.0.1', resolve));
+      vi.stubEnv('OPENCODE_CONFIG_CONTENT', JSON.stringify({ provider: { opencode: { options: {
+        baseURL: `http://127.0.0.1:${(provider.address() as { port: number }).port}`
+      } } } }));
     }
-    expect(prompts.map(p => p.text)).toEqual(['Echo ping.']);
-  } finally { await pool.close(); }
-});
+    const { driver, prompts } = backend(async (prompt, model) => {
+      if (!provider) return new Response(body, { status: 403, headers: { 'Content-Type': contentType } });
+      const { baseURL } = (await workerConfig()).provider.opencode.options;
+      const upstream = await fetch(`${baseURL}/chat/completions`, { method: 'POST', body: JSON.stringify({ model, prompt }) });
+      relayed(upstream.status, upstream.headers.get('Content-Type'), await upstream.text());
+      // The worker only reports the transport status, so the relay has to classify the body.
+      return Response.json({ info: { error: { data: { statusCode: upstream.status } } } });
+    });
+    const other = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup reply' })) };
+    const pool = new Sources([driver, other]);
+    try {
+      const result = pool.complete({ ...request, model: 'grunt', tools: [] }, AbortSignal.timeout(3000));
+      if (backupCalls) await expect(result).resolves.toMatchObject({ text: 'backup reply' });
+      else await expect(result).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+      expect(other.complete).toHaveBeenCalledTimes(backupCalls);
+      expect(prompts.map(p => p.text)).toEqual(['Echo ping.']);
+      if (provider) expect(relayed).toHaveBeenCalledExactlyOnceWith(403, contentType, body);
+    } finally {
+      await pool.close();
+      if (provider) {
+        provider.closeAllConnections();
+        await new Promise<void>(resolve => provider.close(() => resolve()));
+      }
+    }
+  });

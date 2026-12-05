@@ -17,7 +17,9 @@ export class PromptPolicyRefusal extends SourceError {
 
 export function hasPromptPolicySignal(value: unknown) {
   const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
-  return /\b(?:prompt[ _-]policy[ _-](?:refused|violation)|content[ _-](?:policy[ _-](?:refused|violation)|filter(?:ed)?))\b/i.test(text);
+  return /\b(?:prompt[ _-]policy[ _-](?:refused|violation)|content[ _-](?:policy[ _-](?:refused|violation)|filter(?:ed)?))\b/i.test(text)
+    || /^content_policy$/i.test(text.trim())
+    || /"(?:code|type)"\s*:\s*"content_policy"/i.test(text);
 }
 
 export function classifyHttpStatus(
