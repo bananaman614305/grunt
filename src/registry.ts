@@ -270,13 +270,29 @@ export type DeclarativeAppTransport =
       promptPattern?: string;
       settleMs?: number;
       submit?: 'bracketed-paste';
-      output: { type: 'persisted-json'; path: string; textPath: string }
+      // After the prompt is sent, the first screen match of each step is
+      // answered once by typing `send` and pressing Enter (`send` may be empty).
+      answers?: DeclarativeAppExpectStep[];
+      // `path` may use `*` for whole directory segments; each resolves to the
+      // most recently modified directory. `completePath` must be truthy before
+      // the reply is accepted. A non-empty string at `errorPath` is the CLI's own
+      // error report; it is classified with `errors` as soon as it appears.
+      output: { type: 'persisted-json'; path: string; textPath: string; completePath?: string; errorPath?: string }
         | { type: 'screen-idle'; textPattern: string; completion?: 'prompt' | 'exit' };
       errors?: DeclarativeAppErrorPatterns;
     };
 
+// Native client-tool delivery over MCP. `copilot-http` passes the server through
+// Copilot CLI flags. `config-file` writes a standard `mcpServers` JSON file with one
+// HTTP server at `path` inside the request's work directory (the CLI's project
+// folder), for CLIs that read project-level MCP config.
+// The file a oneshot-exec app with file input reads its prompt from, in the work directory.
+// Config paths compare against it case-insensitively for case-insensitive volumes.
+export const DECLARATIVE_APP_PROMPT_FILE = 'prompt.txt';
+export type DeclarativeAppMcpToolProxy = 'copilot-http' | { type: 'config-file'; path: string };
+
 export interface DeclarativeAppConfig {
-  mcpToolProxy?: 'copilot-http';
+  mcpToolProxy?: DeclarativeAppMcpToolProxy;
   execution: DeclarativeAppExecution;
   installer: DeclarativeAppInstaller;
   auth: DeclarativeAppAuth;
@@ -588,6 +604,14 @@ function safeBinPath(value: unknown): value is string {
   return typeof value === 'string' && SAFE_BIN_PATTERN.test(value) && !value.split('/').some(segment => segment === '.' || segment === '..');
 }
 
+// A relative path whose directory segments may each be the wildcard `*`.
+export function safePersistedOutputPath(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const segments = value.split('/');
+  if (segments.at(-1) === '*') return false;
+  return safeRelFilePath(segments.map(segment => segment === '*' ? 'x' : segment).join('/'));
+}
+
 export function safeRelFilePath(value: unknown): value is string {
   if (typeof value !== 'string' || !SAFE_REL_FILE_PATTERN.test(value) || value.endsWith('/') || value.includes('//')) return false;
   return !value.split('/').some(segment => segment === '' || segment === '.' || segment === '..');
@@ -854,8 +878,17 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
   if (!DECLARATIVE_APP_EXECUTIONS.includes(d.execution as never)) {
     push('execution', `must be one of ${DECLARATIVE_APP_EXECUTIONS.join(', ')}`);
   }
-  if (d.mcpToolProxy !== undefined && (d.mcpToolProxy !== 'copilot-http' || d.execution !== 'inference' || record(d.transport)?.type !== 'oneshot-exec')) {
-    push('mcpToolProxy', 'requires copilot-http on an inference oneshot-exec adapter');
+  const transportType = record(d.transport)?.type;
+  if (d.mcpToolProxy !== undefined) {
+    const proxy = record(d.mcpToolProxy);
+    if (d.execution !== 'inference') push('mcpToolProxy', 'requires an inference adapter');
+    else if (d.mcpToolProxy === 'copilot-http') {
+      if (transportType !== 'oneshot-exec') push('mcpToolProxy', 'requires copilot-http on an inference oneshot-exec adapter');
+    } else if (!proxy || proxy.type !== 'config-file' || Object.keys(proxy).some(key => key !== 'type' && key !== 'path')
+      || !safeRelFilePath(proxy.path) || String(proxy.path).split('/')[0]!.toLowerCase() === DECLARATIVE_APP_PROMPT_FILE
+      || (transportType !== 'oneshot-exec' && transportType !== 'pty-tui')) {
+      push('mcpToolProxy', `must be copilot-http or a config-file with a safe work-directory path outside ${DECLARATIVE_APP_PROMPT_FILE} on a oneshot-exec or pty-tui adapter`);
+    }
   }
   // Validate installer
   const inst = record(d.installer);
@@ -1033,20 +1066,38 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
       }
     }
   } else if (transport.type === 'pty-tui') {
-    for (const key of Object.keys(transport)) if (!['type', 'args', 'readyPattern', 'promptPattern', 'settleMs', 'submit', 'output', 'errors'].includes(key)) push(`transport.${key}`, 'unknown transport field');
+    for (const key of Object.keys(transport)) if (!['type', 'args', 'readyPattern', 'promptPattern', 'settleMs', 'submit', 'answers', 'output', 'errors'].includes(key)) push(`transport.${key}`, 'unknown transport field');
     if (!safeAppTransportArgs(transport.args)) push('transport.args', 'must be a list of safe CLI arguments');
     for (const key of ['readyPattern', 'promptPattern'] as const) {
       if (transport[key] !== undefined && !safeRegexPattern(transport[key])) push(`transport.${key}`, 'must be a safe regular expression');
     }
     if (transport.submit !== undefined && transport.submit !== 'bracketed-paste') push('transport.submit', 'must be bracketed-paste');
+    if (transport.answers !== undefined) {
+      if (!Array.isArray(transport.answers) || transport.answers.length > 8) {
+        push('transport.answers', 'must be at most 8 answer steps');
+      } else {
+        transport.answers.forEach((value, i) => {
+          const step = record(value);
+          if (!step || Object.keys(step).some(key => key !== 'match' && key !== 'send') || !safeRegexPattern(step.match)
+            || typeof step.send !== 'string' || step.send.length > 64 || /[\u0000-\u001f\u007f-\u009f]/u.test(step.send)) {
+            push(`transport.answers[${i}]`, 'must have a safe regex match and a short printable send string');
+          }
+        });
+      }
+    }
     if (transport.settleMs !== undefined && (typeof transport.settleMs !== 'number' || !Number.isSafeInteger(transport.settleMs) || transport.settleMs < 50 || transport.settleMs > 30000)) {
       push('transport.settleMs', 'must be an integer between 50 and 30000');
     }
     const out = record(transport.output);
     if (out?.type === 'persisted-json') {
-      if (!safeRelFilePath(out.path)) push('transport.output.path', 'must be a safe relative path inside app home');
+      if (!safePersistedOutputPath(out.path)) push('transport.output.path', 'must be a safe relative path inside app home');
       if (typeof out.textPath !== 'string' || !SAFE_DOT_PATH_PATTERN.test(out.textPath)) push('transport.output.textPath', 'must be a safe dot path');
-      for (const key of Object.keys(out)) if (!['type', 'path', 'textPath'].includes(key)) push(`transport.output.${key}`, 'unknown output field');
+      for (const key of ['completePath', 'errorPath'] as const) {
+        if (out[key] !== undefined && (typeof out[key] !== 'string' || !SAFE_DOT_PATH_PATTERN.test(out[key]))) {
+          push(`transport.output.${key}`, 'must be a safe dot path');
+        }
+      }
+      for (const key of Object.keys(out)) if (!['type', 'path', 'textPath', 'completePath', 'errorPath'].includes(key)) push(`transport.output.${key}`, 'unknown output field');
     } else if (out?.type === 'screen-idle') {
       if (!safeRegexPattern(out.textPattern)) push('transport.output.textPattern', 'must identify the reply with a safe regular expression');
       if (out.completion !== undefined && out.completion !== 'prompt' && out.completion !== 'exit') {
@@ -1330,6 +1381,19 @@ function legacyModalities(registry: Registry, supportedImages = legacyImageAdapt
   return { ...registry, adapters: registry.adapters.map(adapter => supportedImages.has(adapter.id) || !adapter.modalities.includes('image')
     ? adapter : { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') }) };
 }
+// v8 clients read terminal answers, persisted-output wildcards, completePath, errorPath and
+// config-file MCP delivery. Older clients send the JSON tool prompt to every inference app
+// without native tools, so such an app is v8 only.
+export const requiresV8App = (adapter: Adapter) => {
+  if (!isDeclarativeAppAdapter(adapter)) return false;
+  const app = adapter.declarativeApp;
+  const transport = app.transport;
+  if (typeof app.mcpToolProxy === 'object') return true;
+  if (app.execution === 'inference' && transport.type !== 'local-http' && !app.mcpToolProxy) return true;
+  if (transport.type !== 'pty-tui') return false;
+  return transport.answers !== undefined || transport.output.type === 'persisted-json'
+    && (transport.output.completePath !== undefined || transport.output.errorPath !== undefined || transport.output.path.split('/').includes('*'));
+};
 const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapter)
   && ['local-http', 'pty-tui'].includes(adapter.declarativeApp.transport.type);
 
@@ -1404,7 +1468,7 @@ function legacyLabels(registry: Registry, kiloPool = false): Registry {
 // v4 clients require their original installer and modality declarations.
 export function publishedV4Registry(registry: Registry, now = Date.now()): Registry {
   return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postV4Adapters.has(adapter.id) && !requiresV5Transport(adapter)), v4ImageAdapters));
+    adapter => !postV4Adapters.has(adapter.id) && !requiresV5Transport(adapter) && !requiresV8App(adapter)), v4ImageAdapters));
 }
 function legacyFeed(registry: Registry): Registry {
   const { declarativeMigrations: _migrations, openAiMigrations: _openAiMigrations, nativeBrowserAuth: _nativeBrowserAuth, ...legacy } = registry;
@@ -1450,12 +1514,12 @@ function stripV4DeclarativeAppFields(registry: Registry): Registry {
 // Legacy v3 projection for daemons 0.10.26 to 0.10.27 (rejects declarativeApp.seedFiles, auth.logoutArgs, and auth.codeQueryParam).
 export function publishedV3Registry(registry: Registry, now = Date.now()): Registry {
   return legacyFeed(stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postV4Adapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter)), v4ImageAdapters)));
+    adapter => !postV4Adapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter) && !requiresV8App(adapter)), v4ImageAdapters)));
 }
 // Legacy v2 projection for daemons 0.10.22 to 0.10.25.
 export function publishedV2Registry(registry: Registry, now = Date.now()): Registry {
   return legacyFeed(stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postLegacyAdapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter)))));
+    adapter => !postLegacyAdapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter) && !requiresV8App(adapter)))));
 }
 // Legacy v1 projection for daemons <= 0.10.21 that also reject `declarative:app`.
 export function publishedV1Registry(registry: Registry, now = Date.now()): Registry {
@@ -1569,7 +1633,8 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
     const base = withMcpToolProxies(validateLegacyRegistry(data));
     const v5 = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
-    const feed = poolFeed ? publishedV6Registry(v5) : v5;
+    const pooled = poolFeed ? publishedV6Registry(v5) : v5;
+    const feed = gateFeed ? pooled : projectPublishedRegistry(pooled, adapter => !requiresV8App(adapter));
     // A v7 cache upgrades to the v8 feed of the same publication.
     const projected = gateFeed ? validateRegistry({ ...feed, modelFamilies: bundledModels, published: new Date(Date.parse(feed.published) + 1).toISOString() })
       : admissionFeed ? validateRegistry(releasedModelFeed({ ...feed, modelFamilies: bundledModels }))

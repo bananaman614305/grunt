@@ -1,15 +1,22 @@
 import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { bundledRegistry, localOptInAdapterIds, publishedV5Registry } from '../registry.js';
-import { calendarQuotaDelay, providerQuotaPolicy } from './quota-policy.js';
+import { calendarQuotaDelay, providerQuotaPolicy, quotaPolicyFor, reportedAppQuotaPolicy } from './quota-policy.js';
 import { nousQuotaDelay, quotaRetryAfter, readQuotaError } from './quota-timing.js';
 
 it('covers each default and optional free route with first-party quota documentation', () => {
   const v5 = publishedV5Registry(bundledRegistry, JSON.parse(readFileSync(new URL('../../registry/v5-apps.json', import.meta.url), 'utf8')));
   const ids = [...new Set([...v5.adapters.map(adapter => adapter.id), ...localOptInAdapterIds])];
-  for (const id of ids) expect(providerQuotaPolicy(id), id).toMatchObject({
+  for (const id of ids) expect(quotaPolicyFor(id, v5), id).toMatchObject({
     refill: expect.any(String), detail: expect.any(String), documentation: expect.stringMatching(/^https:\/\//)
   });
+  // A registry CLI app without a table entry gets the generic default, which a daemon client accepts.
+  const freebuff = quotaPolicyFor('freebuff-cli', v5);
+  expect(providerQuotaPolicy('freebuff-cli')).toBeUndefined();
+  expect(freebuff).toMatchObject({ refill: 'unpublished', documentation: 'https://freebuff.com/' });
+  expect(reportedAppQuotaPolicy(freebuff)).toEqual(freebuff);
+  expect(reportedAppQuotaPolicy({ ...freebuff, refill: 'daily' })).toBeUndefined();
+  expect(quotaPolicyFor('unknown-adapter', v5)).toBeUndefined();
   expect(providerQuotaPolicy('unknown-adapter')).toBeUndefined();
   expect(providerQuotaPolicy('constructor')).toBeUndefined();
 });
