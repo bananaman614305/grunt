@@ -569,6 +569,9 @@ export class Sources {
       this.observeRoute(request.model, 'disabled', true);
       throw new SourceError('refused', `${request.model} routing is disabled`);
     }
+    if (this.registeredRouter?.isCandidate(request.model)) {
+      throw new SourceError('not_installed', `${request.model} is a candidate without a qualified route`);
+    }
     if (this.registeredRouter?.offerRetired(request.model)) {
       this.observeRoute(request.model, 'retired', true);
       throw new SourceError('refused', `${request.model}: free offer is retired`);

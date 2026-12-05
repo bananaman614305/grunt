@@ -5,7 +5,7 @@ import { dataSharingAccepted } from './data-sharing.js';
 import { FreePi, FREEPI_BASE, FREEPI_CLIENT_VERSION, FREEPI_CONSENT_VERSION, readFreePiJson } from './freepi.js';
 import { writePrivateFileAtomic } from './private-file.js';
 
-// The provider's pinned official device OAuth protocol (free-pi-cli 0.6.28).
+// The provider's pinned official device OAuth protocol (free-pi-cli 0.6.30).
 // No guest credentials, browser cookie extraction, third-party proxy or paid plan.
 export async function setupFreePi({ directory, squire, signal: caller, background, notify, fetcher = fetch }: {
   directory: string; squire: { signup(service: string, url: string, instructions: string, facts?: Record<string, string>): Promise<void> };

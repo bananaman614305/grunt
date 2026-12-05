@@ -22,7 +22,7 @@ it finds, and you opt a session in by launching with it:
 
 ```bash
 claude --settings ~/.claude/grunt.settings.json --model grunt
-codex --profile grunt
+usegrunt codex
 OPENCODE_CONFIG=~/.config/opencode/grunt.opencode.json opencode
 ```
 

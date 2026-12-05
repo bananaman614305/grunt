@@ -37,8 +37,8 @@ const toolStream = (model = CLOUDFLARE_GEMMA) => new Response([
   'data: [DONE]\n\n'
 ].join(''), { headers: { 'Content-Type': 'text/event-stream' } });
 
-it('omits retired Cloudflare from the configured pool', () => {
-  expect(configure({}).sources.some(source => source.id === 'cloudflare')).toBe(false);
+it('includes Cloudflare from the configured pool', () => {
+  expect(configure({}).sources.some(source => source.id === 'cloudflare')).toBe(true);
 });
 
 it('routes an explicit image and tool request through the historical Workers AI adapter', async () => {

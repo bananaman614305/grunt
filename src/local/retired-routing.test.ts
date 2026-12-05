@@ -81,6 +81,17 @@ it.each(['opencode', 'opencode,codex'])('rejects explicit retired models before 
   } finally { await sources.close(); }
 });
 
+it.each(['omi', 'copilot'])('declines an explicit candidate %s before automatic fallback', async model => {
+  const sources = configure({ GRUNT_SOURCES: 'opencode', GRUNT_CONFIG_DIR: await directory() });
+  try {
+    const response = await createLocalApp(sources).request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello' }] })
+    });
+    expect(await response.json()).toMatchObject({ error: { message: expect.stringContaining(model + ' is a candidate') } });
+  } finally { await sources.close(); }
+});
+
 it.each(['freebuff,apinex', 'clixad', 'freebuff,apinex,clixad', ''])('keeps an empty or retired-only saved installation reachable without silently selecting a replacement (%s)', async selection => {
   const sources = configure({ GRUNT_SOURCES: selection, GRUNT_CONFIG_DIR: await directory() });
   expect(sources.sources).toEqual([]);

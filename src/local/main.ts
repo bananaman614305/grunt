@@ -253,7 +253,12 @@ export function start(env = process.env) {
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   if (typeof GRUNT_DAEMON_BUNDLE !== 'undefined') start();
-  else if (process.argv[2] === 'update') {
+  else if (process.argv[2] === 'codex') {
+    try {
+      const { launchCodex } = await import('./harnesses.js');
+      process.exitCode = await launchCodex(process.argv.slice(3));
+    } catch (error) { console.error(error instanceof Error ? error.message : 'Could not launch Codex'); process.exitCode = 1; }
+  } else if (process.argv[2] === 'update') {
     try {
       if (process.argv.length > 3) throw new Error('Usage: usegrunt update');
       const { updateRuntime } = await import('./update.js');
@@ -296,7 +301,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.ar
       await appsCommand(process.argv.slice(3));
     } catch (error) { console.error(error instanceof Error ? error.message : 'Grunt apps command failed. Run: usegrunt apps list'); process.exitCode = 1; }
   } else if (['--help', '-h'].includes(process.argv[2] ?? '')) {
-    console.log('Usage: usegrunt [setup | update | add <provider> [--force] | apps <list|clean [<id>|--all]> | vault <list|set|export|remove> | status [--watch] [--json] [--port <port>] | ui [--port <port>] [--ui-port <port>] [--no-open] [--bind <ip> | --tailscale] [--snapshot <file.html>] | observe [--limit <N>] [--json] [--port <port>] | efficiency metrics [--port <port>] [--since <epoch-ms>] [--until <epoch-ms>] | execution-host <serve|tick|status> --config <private-policy.json>]\n\nRun setup to connect free sources, apps to inspect or clean sandboxed CLI apps, vault to manage direct local API keys, update to refresh the installed daemon, status --watch for the terminal view, or ui (alias dashboard) for the local web console.\nRun observe --help for request, attempt, and daemon diagnostics.');
+    console.log('Usage: usegrunt [setup | update | codex [--cd <directory>] [args...] | add <provider> [--force] | apps <list|clean [<id>|--all]> | vault <list|set|export|remove> | status [--watch] [--json] [--port <port>] | ui [--port <port>] [--ui-port <port>] [--no-open] [--bind <ip> | --tailscale] [--snapshot <file.html>] | observe [--limit <N>] [--json] [--port <port>] | efficiency metrics [--port <port>] [--since <epoch-ms>] [--until <epoch-ms>] | execution-host <serve|tick|status> --config <private-policy.json>]\n\nRun setup to connect free sources, apps to inspect or clean sandboxed CLI apps, vault to manage direct local API keys, update to refresh the installed daemon, status --watch for the terminal view, or ui (alias dashboard) for the local web console.\nRun observe --help for request, attempt, and daemon diagnostics.');
   } else if (['setup', 'add'].includes(process.argv[2] ?? '') || (!process.argv[2] && basename(process.argv[1]) === 'usegrunt' && process.env.GRUNT_DAEMON !== '1')) {
     const { wizard } = await import('./wizard.js');
     try {

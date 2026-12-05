@@ -1,4 +1,3 @@
-import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -621,12 +620,8 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     // Live endpoint change before retirement: zai has a static publicModels fallback,
     // so re-entry must probe the migrated live endpoint recorded in sweep history instead.
     const registry = baseRegistry();
-    const zai = historicalAdapter('zai');
+    const zai = registry.adapters.find(entry => entry.id === 'zai')!;
     registry.modelFamilies!.push({ family: 'Historical Z.ai', aliases: [zai.model!] });
-    const peer = registry.adapters.find(entry => entry.tier === zai.tier)!;
-    zai.weight = peer.weight;
-    registry.adapters.splice(registry.adapters.indexOf(peer), 1, zai);
-    registry.retired = registry.retired?.filter(id => id !== 'zai');
     zai.declarative = {
       ...zai.declarative!,
       baseUrl: 'https://v5.z.ai',

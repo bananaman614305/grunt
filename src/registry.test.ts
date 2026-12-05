@@ -21,9 +21,9 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(disabledAdapters.has(adapter.id)).toBe(false);
   }
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
-  for (const id of ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'reflection-beam', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai', 'omi', 'copilot']) {
-    expect(ids).not.toContain(id);
-    expect(bundledRegistry.retired).toContain(id);
+  for (const id of ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai']) {
+    expect(ids).toContain(id);
+    expect(bundledRegistry.retired).not.toContain(id);
   }
   expect(bundledRegistry.adapters.filter(a => a.tier === 'stable').map(a => [a.id, a.weight])).toEqual([
     ['opencode', 0.12], ['kilo', 0.10], ['zro', 0.16], ['tokenharbor', 0.24], ['runcrate', 0.18]
@@ -274,12 +274,12 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'freebuff', 'ccode', 'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab', 'telnyx', 'vectoree'
+    'freebuff', 'ccode', 'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab', 'telnyx', 'vectoree', 'omi', 'copilot'
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper', 'zai']) {
-    expect(bundledRegistry.retired).toContain(id);
-    expect(bundledRegistry.adapters.some(adapter => adapter.id === id)).toBe(false);
+    expect(bundledRegistry.retired).not.toContain(id);
+    expect(bundledRegistry.adapters.some(adapter => adapter.id === id)).toBe(true);
   }
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'perch')?.hints).toContain("On this walk Privacy showed 'Your plan is protected'");
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'nous')?.hints).toContain('The free tier does not give a usable API key.');
@@ -370,7 +370,7 @@ it('keeps no active bundled promotional adapter past its configured expiry', () 
 
 it('reads shipped adapter modalities from the registry', () => {
   const textOnly = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
-  const image = ['kilo', 'tokenharbor', 'runcrate'];
+  const image = ['kilo', 'tokenharbor', 'runcrate', 'gemini', 'cloudflare'];
   for (const id of image) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id)!;
     expect(adapter.modalities).toEqual(['text', 'image']);
@@ -386,7 +386,7 @@ it('reads shipped adapter modalities from the registry', () => {
 
 it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 feeds that usegrunt <= 0.10.25 validates', () => {
   const imageIds = (registry: { adapters: Adapter[] }) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
-  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['kilo', 'runcrate', 'tokenharbor']);
+  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'gemini', 'kilo', 'runcrate', 'tokenharbor']);
   for (const legacy of [publishedV2Registry(bundledRegistry), publishedV1Registry(bundledRegistry)]) {
     expect(imageIds(legacy)).toEqual(['kilo']);
     const unknownBuiltins = ['cloudflare', 'gemini'];
@@ -718,7 +718,7 @@ it('accepts seedFiles, logoutArgs, and codeQueryParam in v4 while keeping v1/v2/
   expect(v2.adapters.some(adapter => adapter.id === 'copilot' || adapter.id === 'cloudflare')).toBe(false);
   expect(v2.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id)).toEqual(['kilo']);
   for (const feed of [v2, v3, v4]) {
-    expect(feed.adapters.some(adapter => ['omi', 'copilot', 'cloudflare'].includes(adapter.id))).toBe(false);
+    expect(feed.adapters.some(adapter => ['omi', 'copilot'].includes(adapter.id))).toBe(false);
   }
 
   // Exact schema guard matching released 0.10.25 (v2) and 0.10.26-0.10.27 (v3) validators:
@@ -802,7 +802,8 @@ it('restores the legacy publication floor from Pages after withdrawal with the c
 
 it('publishes the versioned feed after Copilot is explicitly retired', async () => {
   const registry = structuredClone(bundledRegistry);
-  expect(registry.retired).toContain('copilot');
+  registry.candidates = registry.candidates!.filter(candidate => candidate.id !== 'copilot');
+  registry.retired!.push('copilot');
   const retired = publishedRegistry(registry);
   const path = await directory();
   await writeFile(join(path, 'in.json'), JSON.stringify(retired));
