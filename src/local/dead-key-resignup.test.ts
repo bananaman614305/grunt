@@ -483,12 +483,15 @@ describe('dead key detection, background resignup queue, and verification before
       expect(capturedGoal).not.toContain('Reuse the existing profile API key without resetting it');
       expect(capturedGoal).toContain('Do not recapture the rejected key');
       expect(capturedGoal).toContain('create a new free API key');
-      // Guarded choices allow key regeneration/rotation ONLY when replacing a dead key, while still blocking billing/delete.
-      expect(guardedSignupChoice('btn', 'Regenerate API key')).toBe(false);
-      expect(guardedSignupChoice('btn', 'Regenerate API key', { allowKeyReplacement: true })).toBe(true);
-      expect(guardedSignupChoice('btn', 'Rotate key', { allowKeyReplacement: true })).toBe(true);
+      // Guarded choices allow key regeneration/rotation ONLY for the rejected Grunt key while keeping account/billing actions blocked.
+      expect(guardedSignupChoice('btn', 'Regenerate grunt API key')).toBe(false);
+      expect(guardedSignupChoice('btn', 'Regenerate grunt API key', { allowKeyReplacement: true })).toBe(true);
+      expect(guardedSignupChoice('btn', 'Rotate API key for grunt', { allowKeyReplacement: true })).toBe(true);
+      expect(guardedSignupChoice('btn', 'Rotate API key for production', { allowKeyReplacement: true })).toBe(false);
       expect(guardedSignupChoice('btn', 'Upgrade plan', { allowKeyReplacement: true })).toBe(false);
       expect(guardedSignupChoice('btn', 'Delete account', { allowKeyReplacement: true })).toBe(false);
+      expect(guardedSignupChoice('btn', 'Close account', { allowKeyReplacement: true })).toBe(false);
+      expect(guardedSignupChoice('btn', 'Cancel plan', { allowKeyReplacement: true })).toBe(false);
     } finally {
       await squire.close();
     }
@@ -793,22 +796,36 @@ describe('dead key detection, background resignup queue, and verification before
     }
   });
 
-  it('limits key-replacement control exceptions to API-key/token controls and keeps password/account actions blocked', () => {
+  it('limits key-replacement rotation strictly to the rejected Grunt key and keeps account/plan/other-key actions blocked', () => {
+    // Account, plan, and destructive controls are blocked with and without allowKeyReplacement.
+    for (const opts of [{}, { allowKeyReplacement: true }] as const) {
+      expect(guardedSignupChoice('btn', 'Close account', opts)).toBe(false);
+      expect(guardedSignupChoice('btn', 'Cancel plan', opts)).toBe(false);
+      expect(guardedSignupChoice('btn', 'Delete account', opts)).toBe(false);
+      expect(guardedSignupChoice('btn', 'Delete API key', opts)).toBe(false);
+      expect(guardedSignupChoice('btn', 'Revoke API key', opts)).toBe(false);
+      expect(guardedSignupChoice('btn', 'Upgrade plan', opts)).toBe(false);
+    }
+
+    // Unrelated account controls and non-Grunt or unqualified key rotations stay blocked during key replacement.
     expect(guardedSignupChoice('btn', 'Reset password', { allowKeyReplacement: true })).toBe(false);
     expect(guardedSignupChoice('btn', 'Reset 2FA', { allowKeyReplacement: true })).toBe(false);
     expect(guardedSignupChoice('btn', 'Reset account', { allowKeyReplacement: true })).toBe(false);
     expect(guardedSignupChoice('btn', 'Reset', { allowKeyReplacement: true })).toBe(false);
     expect(guardedSignupChoice('btn', 'Reset settings', { allowKeyReplacement: true })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Delete API key', { allowKeyReplacement: true })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Revoke API key', { allowKeyReplacement: true })).toBe(false);
-    expect(guardedSignupChoice('btn', 'Upgrade plan', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Rotate API key for production', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Rotate API key for staging', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Rotate personal API key', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Rotate API key', { allowKeyReplacement: true })).toBe(false);
+    expect(guardedSignupChoice('btn', 'Regenerate API key', { allowKeyReplacement: true })).toBe(false);
 
-    // Key-specific controls remain allowed only when replacing a dead key.
-    expect(guardedSignupChoice('btn', 'Regenerate API key', { allowKeyReplacement: true })).toBe(true);
-    expect(guardedSignupChoice('btn', 'Rotate key', { allowKeyReplacement: true })).toBe(true);
-    expect(guardedSignupChoice('btn', 'Reset API key', { allowKeyReplacement: true })).toBe(true);
-    expect(guardedSignupChoice('btn', 'Roll access token', { allowKeyReplacement: true })).toBe(true);
-    expect(guardedSignupChoice('btn', 'Reset API key')).toBe(false);
+    // Controls explicitly tied to the rejected Grunt key are permitted ONLY when allowKeyReplacement is true.
+    expect(guardedSignupChoice('btn', 'Regenerate grunt API key', { allowKeyReplacement: true })).toBe(true);
+    expect(guardedSignupChoice('btn', 'Rotate API key for grunt', { allowKeyReplacement: true })).toBe(true);
+    expect(guardedSignupChoice('btn', 'Reset grunt-free-kilo key', { allowKeyReplacement: true })).toBe(true);
+    expect(guardedSignupChoice('btn', 'Roll grunt access token', { allowKeyReplacement: true })).toBe(true);
+    expect(guardedSignupChoice('btn', 'Regenerate grunt API key')).toBe(false);
+    expect(guardedSignupChoice('btn', 'Reset grunt-free-kilo key')).toBe(false);
   });
 
   it('does not mark a replacement key dead when no snapshot existed at dispatch or when transport carries an older fingerprint', async () => {
@@ -916,6 +933,42 @@ describe('dead key detection, background resignup queue, and verification before
         .rejects.toThrow(/signup completed without capturing a key.*app\.kilo\.ai\/users\/sign_in/);
     } finally {
       await squireCustom.close();
+    }
+  });
+
+  it('does not end signup early on unsigned-in needs_value when a fresh BrowserSquire only sees a pre-existing remote vault key', async () => {
+    const remoteEntry = {
+      service: 'kilo',
+      label: 'grunt',
+      reference: 'vault://remote-preexisting-kilo-entry',
+      allowed_hosts: ['api.kilo.ai'],
+      field_names: ['api_key'],
+      auth_strategy: 'api_key'
+    };
+
+    const squire = new BrowserSquire({ directory });
+    vi.spyOn(squire, 'call').mockImplementation(async name => {
+      if (name === 'operate_drive') {
+        return {
+          status: 'needs_value',
+          field: 'email',
+          session_id: 'fresh-kilo-needs-value',
+          url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile',
+          observation: { url: 'https://app.kilo.ai/users/sign_in?callbackPath=%2Fprofile', stage: 'sign_in' }
+        };
+      }
+      if (name === 'list_credentials') return { credentials: [remoteEntry] };
+      return {};
+    });
+
+    try {
+      const result = await squire.runs.start({
+        service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none'
+      });
+      expect(result.run.state).toBe('dropped');
+      expect(result.run.state).not.toBe('completed');
+    } finally {
+      await squire.close();
     }
   });
 });

@@ -1347,7 +1347,8 @@ export class BrowserSquire implements SetupSquire {
         }
       }
     }
-    const hasNewlyCapturedKey = async (requireRemoteBaseline = false) => {
+    const hasCaptureEvidence = async (res?: ObjectValue) => {
+      if (res && (res.captured === true || Boolean(res.stored_credential))) return true;
       if (this.capturedThisSession.has(normalizedVaultProvider) || this.capturedThisSession.has(provider)) return true;
       const inMemory = this.capturedInMemory.get(normalizedVaultProvider) ?? this.capturedInMemory.get(provider);
       if (inMemory) {
@@ -1363,7 +1364,7 @@ export class BrowserSquire implements SetupSquire {
           return true;
         }
       }
-      if (requireRemoteBaseline && !this.preExistingRefsBaselined.has(provider)) return false;
+      if (!this.preExistingRefsBaselined.has(provider)) return false;
       const existing = this.preExistingRefs.get(provider);
       this.metadata = undefined;
       const list = await this.credentials.list().catch(() => []);
@@ -1382,10 +1383,6 @@ export class BrowserSquire implements SetupSquire {
         return true;
       }
       return false;
-    };
-    const hasCompletionCaptureEvidence = async (res: ObjectValue) => {
-      if (res.captured === true || Boolean(res.stored_credential)) return true;
-      return hasNewlyCapturedKey(true);
     };
     const lastStepReached = (res: ObjectValue) => {
       const obs = object(res.observation);
@@ -1434,7 +1431,7 @@ export class BrowserSquire implements SetupSquire {
       if (['pending_approval', 'approval_expired', 'card_incomplete'].includes(String(result.status))) return dropped('browser requested an approval');
       if (result.status === 'complete') {
         this.metadata = undefined; // A browser capture may have added a credential.
-        if (expectsKeyCapture && !(await hasCompletionCaptureEvidence(result))) {
+        if (expectsKeyCapture && !(await hasCaptureEvidence(result))) {
           const step = lastStepReached(result);
           return dropped(`signup completed without capturing a key${step ? ` (last step: ${step})` : ''}`);
         }
@@ -1471,7 +1468,7 @@ export class BrowserSquire implements SetupSquire {
         // A newly captured vault entry can be tested directly unless the goal also
         // requires independent proof of the account's free-plan settings.
         // Pre-existing (or dead) vault entries must never short-circuit signup.
-        if (await hasNewlyCapturedKey()) {
+        if (await hasCaptureEvidence(result)) {
           await this.finishSession(provider, true);
           return { run: { id: provider, state: 'completed' }, decision: 'silent' };
         }
@@ -1565,7 +1562,12 @@ export class BrowserSquire implements SetupSquire {
       if (this.options.agent && url) {
         let agentResult = result;
         try {
-          agentResult = await this.harnessSignup(provider, url, instruction, result, active, signal, { allowKeyReplacement: replacingDeadKey });
+          const replacementKeyNames = [facts.key_name, store?.label]
+            .filter((value): value is string => typeof value === 'string' && /\bgrunt\b/i.test(value));
+          agentResult = await this.harnessSignup(provider, url, instruction, result, active, signal, {
+            allowKeyReplacement: replacingDeadKey,
+            replacementKeyNames
+          });
         } catch (error) {
           signal.throwIfAborted();
           const failure = setupFailureReason(error);
@@ -1577,7 +1579,7 @@ export class BrowserSquire implements SetupSquire {
         if (['refused', 'rejected', 'denied', 'forbidden'].includes(String(agentResult.status))) return dropped('provider refused');
         if (agentResult.status === 'complete') {
           this.metadata = undefined;
-          if (expectsKeyCapture && !(await hasCompletionCaptureEvidence(agentResult))) {
+          if (expectsKeyCapture && !(await hasCaptureEvidence(agentResult))) {
             const step = lastStepReached(agentResult);
             return dropped(`signup completed without capturing a key${step ? ` (last step: ${step})` : ''}`);
           }
@@ -1650,9 +1652,11 @@ export class BrowserSquire implements SetupSquire {
     initial: ObjectValue,
     session: string,
     signal: AbortSignal,
-    options: { allowKeyReplacement?: boolean } = {}
+    options: { allowKeyReplacement?: boolean; replacementKeyNames?: readonly string[] } = {}
   ) {
-    const choiceOptions = options.allowKeyReplacement ? { allowKeyReplacement: true } : {};
+    const choiceOptions = options.allowKeyReplacement
+      ? { allowKeyReplacement: true, ...(options.replacementKeyNames?.length ? { replacementKeyNames: options.replacementKeyNames } : {}) }
+      : {};
     const tools = await this.client.listTools();
     let latest = initial;
     let started = false;

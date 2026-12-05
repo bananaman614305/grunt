@@ -7,6 +7,7 @@ const input = { service: 'groq', plan: 'free', project_name: 'grunt', category: 
 
 it.each(['low_confidence', 'no_progress', 'needs_value', 'stuck'])('finishes uncertain %s signup without asking when a key was captured', async status => {
   const squire = new BrowserSquire();
+  squire.recordCredentialBaseline([]);
   vi.spyOn(squire.credentials, 'list').mockResolvedValue([{ service: 'groq', reference: 'vault://test', field_names: ['api_key'] }]);
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive'
     ? { status, session_id: 'owned-tab', options: { DONE: 'The goal is complete' } } : {});

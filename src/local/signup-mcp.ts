@@ -1232,19 +1232,34 @@ export async function signupMcp(input: Parameters<SignupAgent>[0]) {
   };
 }
 
-export function guardedSignupChoice(key: string, label: unknown, options: { allowKeyReplacement?: boolean } = {}) {
+export interface GuardedSignupChoiceOptions {
+  allowKeyReplacement?: boolean;
+  replacementKeyNames?: readonly string[];
+}
+
+export function guardedSignupChoice(key: string, label: unknown, options: GuardedSignupChoiceOptions = {}) {
   if (typeof label !== 'string' || !label.trim()) return false;
   const text = label.replace(/[_|-]/g, ' ');
   const choice = `${key} ${text}`.replace(/[_-]/g, ' ');
-  if (/\b(?:billing|payment|credit card|upgrade|premium|subscription|paid|purchase|buy|top up|delete|revoke)\b/i.test(choice)) return false;
+  if (/\b(?:billing|payment|credit card|upgrade|premium|subscription|paid|purchase|buy|top up|delete|revoke|close account|cancel plan)\b/i.test(choice)) {
+    return false;
+  }
   if (/\b(?:rotate|regenerate|roll|reset)\b/i.test(choice)) {
     if (!options.allowKeyReplacement) return false;
     // During dead-key replacement, permit rotation/regeneration/reset ONLY when
-    // the control explicitly names an API key or token and not unrelated account/auth actions.
-    if (/\b(?:password|passcode|passphrase|account|2fa|mfa|totp|email|phone|profile|workspace|org|organization|team|session|settings|preferences)\b/i.test(choice)) {
+    // the control explicitly names the rejected Grunt key and never another key or account action.
+    if (/\b(?:password|passcode|passphrase|account|2fa|mfa|totp|email|phone|profile|workspace|org|organization|team|session|settings|preferences|production|prod|staging|personal|primary|default|master|live|close|cancel)\b/i.test(choice)) {
       return false;
     }
-    return /\b(?:api[ _-]?key|secret[ _-]?key|access[ _-]?token|key|token)\b/i.test(choice);
+    if (!/\b(?:api[ _-]?key|secret[ _-]?key|access[ _-]?token|key|token)\b/i.test(choice)) {
+      return false;
+    }
+    const allowedNames = [
+      'grunt',
+      ...(options.replacementKeyNames ?? []).map(name => name.trim().toLowerCase()).filter(Boolean)
+    ];
+    const normalized = choice.toLowerCase();
+    return allowedNames.some(name => new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[_-]+/g, '[ _-]+')}\\b`, 'i').test(normalized));
   }
   return true;
 }
