@@ -1,4 +1,3 @@
-import { claudeCodeRequest } from './fixtures/claude-code-tools.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, chmod, symlink, open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,15 +18,15 @@ import { Perch, PERCH_VERSION, PERCH_MODEL_ID, PERCH_MODEL_LABEL, PERCH_NPM_INTE
   verifyPerchIdentity, verifyPerchInstallation, verifyPerchStartupIsolation } from './perch.js';
 import { openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { decode, encode } from './api.js';
 import { SourceError, Sources } from './source.js';
+import { withAvailabilityFailureCapture } from './provider-error.js';
 
 let directory: string;
 const own: Perch[] = [];
 beforeEach(async () => {
   vi.clearAllMocks();
   directory = await mkdtemp(join(tmpdir(), 'grunt-perch-test-'));
-  state.personalHome = join(directory, 'personal'); await mkdir(state.personalHome, { mode: 0o700 });
+  state.personalHome = directory;
   const p = await preparePerchDirectories(directory);
   await mkdir(join(p.package, 'bin'), { recursive: true, mode: 0o700 }); await mkdir(join(p.package, 'dist'), { mode: 0o700 });
   await writeFile(p.binary, 'synthetic public bin', { mode: 0o700 }); await writeFile(p.bundle, 'synthetic public bundle', { mode: 0o600 }); await writeFile(p.packageJSON, '{}', { mode: 0o600 });
@@ -42,7 +41,7 @@ function request(extra = {}) { return { model: 'perch', messages: [{ role: 'user
 function snapshot(extra = {}) { return { modelId: PERCH_MODEL_ID, modelLabel: PERCH_MODEL_LABEL, cliLocalTools: false, selectedSkills: [], toolCallsByType: [],
   compacted: false, truncated: false, contextLimitTokens: 1028576, sectionBreakdown: { project_memory: { chars: 0 }, permanent_memory: { chars: 0 } },
   turnApiUsage: { inputTokens: 100, outputTokens: 10, cacheReadInputTokens: 200, totalTokens: 310 }, ...extra }; }
-function fake(options: { email?: string; nativeSnapshot?: Record<string, unknown>; envelope?: string; stopReason?: string; version?: string; mode?: string; pause?: boolean; nativeTool?: boolean } = {}) {
+function fake(options: { email?: string; nativeSnapshot?: Record<string, unknown>; text?: string; stopReason?: string; version?: string; mode?: string; pause?: boolean; nativeTool?: boolean } = {}) {
   let sequence = 0;
   const requests: { method: string; params: Record<string, unknown> }[] = [];
   const command = vi.fn(async () => ({ code: 0, stdout: `Perch CLI ${PERCH_VERSION} · Signed in as ${options.email ?? 'owner@example.test'} · https://app.perchai.app\nMemory: server memory\n` }));
@@ -57,7 +56,7 @@ function fake(options: { email?: string; nativeSnapshot?: Record<string, unknown
       const nativeState = processOptions.env.PERCH_CLI_STATE_DIR!; await mkdir(join(nativeState, 'user-scope'), { mode: 0o700 });
       await writeFile(join(nativeState, 'user-scope', `${id}.json`), JSON.stringify({ threadId: id, contextSnapshot: snapshot(options.nativeSnapshot) }), { mode: 0o600 });
       notifications.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: id, update: options.nativeTool ? { sessionUpdate: 'tool_call', toolCallId: 'bad' } : {
-        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: options.envelope ?? '{"version":1,"type":"final","text":"Hello."}' } } } });
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: options.text ?? 'Hello.' } } } });
       return { stopReason: options.stopReason ?? 'end_turn' };
     }) };
   });
@@ -162,7 +161,7 @@ it('preserves measured zero cache reads and omits cachedInputTokens when Perch o
   const omittedReply = await source(omitted.processes).complete(request(), AbortSignal.timeout(2000));
   expect(omittedReply).toEqual({ text: 'Hello.', inputTokens: 100, outputTokens: 10 });
   expect(omittedReply).not.toHaveProperty('cachedInputTokens');
-  const cut = fake({ stopReason: 'max_tokens', envelope: '{"type":"calls",' });
+  const cut = fake({ stopReason: 'max_tokens', text: '{"type":"calls",' });
   await expect(source(cut.processes).complete(request({ maxTokens: undefined }), AbortSignal.timeout(2000))).resolves.toEqual({ text: '', finishReason: 'length', inputTokens: 300, cachedInputTokens: 200, outputTokens: 10 });
 });
 it('checks current account memory switches before native inference and never configures them in Source', async () => {
@@ -179,23 +178,23 @@ it.each([{ email: 'another@example.test' }, { version: '9.9.9' }, { mode: 'take_
   const f = fake(options); await expect(source(f.processes).complete(request(), AbortSignal.timeout(2000))).rejects.toBeInstanceOf(Error);
   expect(f.requests.some(r => r.method === 'session/prompt')).toBe(false);
 });
-it('preserves the user payload verbatim while clearly identifying the Grunt caller', async () => {
-  const content = 'Pi and Freebuff are literal user words.\nKeep them unchanged.'; const f = fake(); await source(f.processes).complete(request({ messages: [{ role: 'user', content }] }), AbortSignal.timeout(2000));
-  const params = f.requests.find(r => r.method === 'session/prompt')!.params;
-  const prompt = (params.prompt as { text: string }[])[0]!.text; expect(prompt).toContain('Grunt caller');
-  const payload = JSON.parse(prompt.split('\n').at(-1)!); expect(payload.messages[0].content).toBe(content);
-  // Our instructions never name Pi; only the caller's own payload does.
-  expect(prompt.split('\n').slice(0, -1).join('\n')).not.toMatch(/\bPi\b/); expect(prompt).toContain('is available to you now');
+it('sends only the latest user turn, with whitespace unchanged', async () => {
+  const content = '  Pi and Freebuff are literal user words.\nKeep them unchanged.\n';
+  const f = fake();
+  const messages = [{ role: 'system', content: 'System instructions' }, { role: 'user', content: 'Previous turn' },
+    { role: 'assistant', content: 'Previous answer' }, { role: 'developer', content: 'Developer instructions' }, { role: 'user', content }];
+  await source(f.processes).complete(request({ messages }), AbortSignal.timeout(2000));
+  expect(f.requests.find(r => r.method === 'session/prompt')!.params.prompt).toEqual([{ type: 'text', text: content }]);
 });
 it('surfaces native truncation and omits the budget instruction by default', async () => {
-  const f = fake({ stopReason: 'max_tokens', envelope: '{"type":"calls",' });
+  const f = fake({ stopReason: 'max_tokens', text: '{"type":"calls",' });
   await expect(source(f.processes).complete(request({ maxTokens: undefined }), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: '', finishReason: 'length' });
   expect(JSON.stringify(f.requests.find(r => r.method === 'session/prompt'))).not.toContain('Keep total output');
 });
 it('rejects unsupported images and oversized caller prompts before native startup', async () => {
   const f = fake(), s = source(f.processes);
   await expect(s.complete(request({ imageInput: true }), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
-  await expect(s.complete(request({ messages: [{ role: 'user', content: 'x'.repeat(2 * 1024 * 1024) }] }), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
+  await expect(s.complete(request({ messages: [{ role: 'user', content: 'x'.repeat(2 * 1024 * 1024 + 1) }] }), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
   expect(f.acp).not.toHaveBeenCalled();
 });
 it.each([0, -1, 1.5, NaN])('rejects invalid output budgets before starting a process (%s)', async maxTokens => {
@@ -203,7 +202,7 @@ it.each([0, -1, 1.5, NaN])('rejects invalid output budgets before starting a pro
 });
 it('does not raise a caller budget of one token or retry a rejected over-budget answer', async () => {
   const f = fake(); await expect(source(f.processes).complete(request({ maxTokens: 1 }), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'upstream' });
-  expect(f.requests.filter(r => r.method === 'session/prompt')).toHaveLength(1); expect(JSON.stringify(f.requests.at(-1))).toContain('below 1 tokens');
+  expect(f.requests.filter(r => r.method === 'session/prompt')).toHaveLength(1); expect(f.requests.at(-1)!.params.prompt).toEqual([{ type: 'text', text: 'Hello from the caller.' }]);
 });
 it.each([{ modelId: 'different' }, { modelLabel: 'DeepSeek Pro' }, { cliLocalTools: true }, { selectedSkills: ['unexpected'] }, { selectedSkills: ['spreadsheets', 'spreadsheets'] }, { selectedSkills: ['personal:spreadsheets'] }, { selectedSkills: [{ id: 'spreadsheets' }] }, { sectionBreakdown: { project_memory: { chars: 1 }, permanent_memory: { chars: 0 } } }, { compacted: true }, { truncated: true }, { contextLimitTokens: 128000 }])('fails closed on unexpected native model/context %j', async nativeSnapshot => {
   const f = fake({ nativeSnapshot }); await expect(source(f.processes).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
@@ -211,33 +210,29 @@ it.each([{ modelId: 'different' }, { modelLabel: 'DeepSeek Pro' }, { cliLocalToo
 it.each([{ inputTokens: 100, outputTokens: 10, cacheReadInputTokens: 200, totalTokens: 110 }, { inputTokens: 100, outputTokens: 1025, totalTokens: 1125 }, { inputTokens: -1, outputTokens: 10, totalTokens: 9 }, {}])('rejects missing, inconsistent or over-budget authoritative usage %j', async usage => {
   const f = fake({ nativeSnapshot: { turnApiUsage: usage } }); await expect(source(f.processes).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'upstream' });
 });
-it('rejects malformed envelopes without a second generation and preserves a valid free receipt', async () => {
-  const f = fake({ envelope: 'plain invalid answer' }); await expect(source(f.processes).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'upstream' });
+it('rejects an empty native answer and preserves a valid free receipt', async () => {
+  const f = fake({ text: '' }); await expect(source(f.processes).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'upstream' });
   expect(f.requests.filter(r => r.method === 'session/prompt')).toHaveLength(1); expect((await readPerchFreePlanReceipt(directory)).plan).toBe('Starter');
 });
 it('rejects uncorrelated input tool results before any native process', async () => {
   const f = fake(); await expect(source(f.processes).complete(request({ messages: [{ role: 'tool', tool_call_id: 'missing', content: 'invented' }] }), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' }); expect(f.acp).not.toHaveBeenCalled();
 });
-it('validates native-free caller tool arguments and coalesces parallel Responses call-only turns', async () => {
-  const tools = [{ type: 'function', function: { name: 'echo', parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false } } }];
-  const f = fake({ envelope: '{"version":1,"type":"calls","calls":[{"name":"echo","arguments":{"value":"nonce"}}]}' });
-  const out = await source(f.processes).complete(request({ tools }), AbortSignal.timeout(2000)); expect(out.calls?.[0]?.function).toEqual({ name: 'echo', arguments: '{"value":"nonce"}' });
-  expect(encode(out, 'perch', 'responses').output).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'function_call', name: 'echo', arguments: '{"value":"nonce"}' })]));
-  const good = fake();
-  const decoded = decode({ model: 'perch', input: [{ role: 'user', content: 'Call twice.' },
-    { type: 'function_call', call_id: 'a', name: 'echo', arguments: '{"value":"a"}' },
-    { type: 'function_call', call_id: 'b', name: 'echo', arguments: '{"value":"b"}' },
-    { type: 'function_call_output', call_id: 'a', output: 'a' }, { type: 'function_call_output', call_id: 'b', output: 'b' }],
-    tools: tools.map(t => ({ type: 'function', ...t.function })), max_output_tokens: 1024 }, 'responses', directory);
-  await source(good.processes).complete(decoded, AbortSignal.timeout(2000));
-  const prompt = (good.requests.at(-1)!.params.prompt as { text: string }[])[0]!.text; expect(JSON.parse(prompt.split('\n').at(-1)!).messages.filter((m: { role: string }) => m.role === 'assistant')).toHaveLength(1);
-});
-it('rejects invalid tool schemas and wrong returned argument types without executing them', async () => {
+it('reports plain chat support and refuses caller tools before native startup', async () => {
   const f = fake(), s = source(f.processes);
-  await expect(s.complete(request({ tools: [{ type: 'function', function: { name: 'bad', parameters: { $ref: 'https://untrusted.test/schema' } } }] }), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
+  const tools = [{ type: 'function', function: { name: 'echo', parameters: { type: 'object' } } }];
+  expect(s.supportsFunctionTools).toBe(false);
+  await expect(s.complete(request({ tools }), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
   expect(f.acp).not.toHaveBeenCalled();
-  const bad = fake({ envelope: '{"version":1,"type":"calls","calls":[{"name":"echo","arguments":{"value":12}}]}' });
-  await expect(source(bad.processes).complete(request({ tools: [{ type: 'function', function: { name: 'echo', parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] } } }] }), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'upstream' });
+});
+it('keeps Perch available after a prompt-level policy refusal', async () => {
+  const options = { stopReason: 'refusal' };
+  const f = fake(options), s = source(f.processes);
+  const before = await readPerchFreePlanReceipt(directory);
+  await expect(s.complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+  expect(await readPerchFreePlanReceipt(directory)).toEqual(before);
+  expect(await s.available()).toBe(true);
+  options.stopReason = 'end_turn';
+  await expect(s.complete(request(), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Hello.' });
 });
 it('denies unexpected native actions and invalidates their free verification', async () => {
   const f = fake({ nativeTool: true }); await expect(source(f.processes).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' }); await expect(readPerchFreePlanReceipt(directory)).rejects.toThrow();
@@ -245,7 +240,9 @@ it('denies unexpected native actions and invalidates their free verification', a
 it('cancels a running turn, preserves entitlement, cleans private state and rejects concurrent turns', async () => {
   const f = fake({ pause: true }), s = source(f.processes), controller = new AbortController(); const running = s.complete(request(), controller.signal); const rejected = expect(running).rejects.toMatchObject({ code: 'cancelled' });
   await vi.waitFor(() => expect(f.requests.some(r => r.method === 'session/prompt')).toBe(true));
-  await expect(s.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 1 });
+  await expect(s.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 1, diagnostics: { failureReason: 'local_busy' } });
+  await expect(withAvailabilityFailureCapture(async slot => ({ available: await s.available(), problem: slot.error })))
+    .resolves.toMatchObject({ available: false, problem: { code: 'quota', diagnostics: { failureReason: 'local_busy' } } });
   controller.abort(); await rejected; expect((await readPerchFreePlanReceipt(directory)).plan).toBe('Starter'); expect(await readdir(perchPaths(directory).work)).toEqual([]);
 });
 it('shuts down in-flight native work without deleting valid account verification', async () => {
@@ -342,12 +339,5 @@ it('cancels the owned PTY native group even when its child ignores terminal hang
   } finally {
     controller.abort(); await pending.catch(() => {}); if (pid) try { process.kill(pid, 'SIGKILL'); } catch { /* Already cleaned. */ }
     unrelated.kill('SIGKILL'); await new Promise(resolveExit => unrelated.once('close', resolveExit));
-  }
-});
-it('accepts every tool of a recorded Claude Code request', async () => {
-  for (const index of [0, 1, 2] as const) {
-    const f = fake(); await expect(source(f.processes).complete({ ...claudeCodeRequest(index, 'perch'), cwd: directory, maxTokens: 1024 }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Hello.' });
-    const prompt = (f.requests.at(-1)!.params.prompt as { text: string }[])[0]!.text;
-    expect(JSON.parse(prompt.split('\n').at(-1)!).tools).toEqual(claudeCodeRequest(0).tools);
   }
 });

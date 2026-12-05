@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { preparePages, finishPages } from '../scripts/registry-pages.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry, withoutV8AppFields } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
 import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
@@ -621,7 +621,8 @@ it('requires an identifiable screen reply and a prompt or explicit exit signal',
 
 it('publishes the new app transports only in v5 and skips future transports during validation', () => {
   const stable = { ...bundledRegistry.adapters[0]!, weight: 0.8 };
-  const regular = { ...validDeclarativeApp, id: 'sample-oneshot', weight: 0.05, declarativeApp: { ...validDeclarativeApp.declarativeApp!, jsonToolBridge: true as const } };
+  // Older clients would send an inference app without native tools the JSON tool prompt, so this one has MCP tools.
+  const regular = { ...validDeclarativeApp, id: 'sample-oneshot', weight: 0.05, declarativeApp: { ...validDeclarativeApp.declarativeApp!, mcpToolProxy: 'copilot-http' as const } };
   const http = sampleTransport(httpTransport, 'sample-http');
   const tui = sampleTransport(tuiTransport, 'sample-tui');
   const future = sampleTransport({ type: 'future-tui', addedOption: true }, 'future-tui');
@@ -830,28 +831,22 @@ it('keeps native MCP opt-in on inference oneshot adapters and strips it from leg
   expect(publishedV1Registry(registry).adapters).toEqual([]);
 });
 
-it('accepts config-file MCP delivery and the JSON prompt opt-in, and keeps apps that would get the prompt by default out of older feeds', () => {
+it('accepts config-file MCP delivery and keeps apps that older clients would send the JSON tool prompt out of older feeds', () => {
   const app = validDeclarativeApp.declarativeApp!;
   const withApp = (extra: Record<string, unknown>) => ({ ...validDeclarativeApp, declarativeApp: { ...app, ...extra } }) as Adapter;
   const configFile = { mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' } };
   expect(adapterErrors(withApp(configFile))).toEqual([]);
-  expect(adapterErrors(withApp({ jsonToolBridge: true }))).toEqual([]);
   for (const bad of [
     { mcpToolProxy: { type: 'config-file', path: '../mcp.json' } }, { mcpToolProxy: { type: 'config-file', path: 'mcp.json', format: 'toml' } },
-    { mcpToolProxy: { type: 'flags' } }, { jsonToolBridge: false }, { jsonToolBridge: true, ...configFile },
-    { execution: 'delegated', ...configFile }, { execution: 'delegated', jsonToolBridge: true }
+    { mcpToolProxy: { type: 'flags' } }, { execution: 'delegated', ...configFile }, { jsonToolBridge: true }
   ]) expect(adapterErrors(withApp(bad)), JSON.stringify(bad)).not.toEqual([]);
 
-  // Older clients send the JSON tool prompt to every inference app without native tools.
   expect(requiresV8App(withApp({}))).toBe(true);
   expect(requiresV8App(withApp(configFile))).toBe(true);
-  expect(requiresV8App(withApp({ jsonToolBridge: true }))).toBe(false);
   expect(requiresV8App(withApp({ mcpToolProxy: 'copilot-http' }))).toBe(false);
   for (const project of [publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
     expect(project({ ...bundledRegistry, adapters: [withApp({})] }).adapters).toEqual([]);
   }
-  const legacy = withoutV8AppFields({ ...bundledRegistry, adapters: [withApp({ jsonToolBridge: true })] });
-  expect(legacy.adapters[0]?.declarativeApp).toEqual(app);
 });
 
 it('validates structural candidate blockedGate walls, explicitly forbids captcha gates, and strips blockedGate from v1-v5 feeds', async () => {

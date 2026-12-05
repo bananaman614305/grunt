@@ -289,9 +289,6 @@ export type DeclarativeAppMcpToolProxy = 'copilot-http' | { type: 'config-file';
 
 export interface DeclarativeAppConfig {
   mcpToolProxy?: DeclarativeAppMcpToolProxy;
-  // Legacy opt-in for the JSON tool prompt. Inference apps without it or
-  // mcpToolProxy serve plain chat only.
-  jsonToolBridge?: true;
   execution: DeclarativeAppExecution;
   installer: DeclarativeAppInstaller;
   auth: DeclarativeAppAuth;
@@ -459,7 +456,7 @@ export const DECLARATIVE_FIELDS = [
   'streamFallback', 'relaxedStreamFinish', 'strictJsonFinish', 'timeoutMs', 'dailyQuota', 'preflightCacheMs', 'streamTiming',
   'maxRequestBytes', 'verifyToolSchema', 'verifyTokenUsage', 'rejectResponseHeaders', 'implicitConsent', 'compatibleApi', 'freeOfferGate', 'anonymousGateway', 'reasoning'
 ] as const;
-export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'mcpToolProxy', 'jsonToolBridge', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
+export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'mcpToolProxy', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes', 'blockedGate'] as const;
 export const TIER_TOTALS = { stable: 0.8, experimental: 0.2 } as const;
 export const installers: Readonly<Record<string, string>> = { freebuff: 'npm:freebuff', opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm', cloudflare: 'builtin:cloudflare', gemini: 'builtin:gemini' };
@@ -887,10 +884,6 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
       || !safeRelFilePath(proxy.path) || (transportType !== 'oneshot-exec' && transportType !== 'pty-tui')) {
       push('mcpToolProxy', 'must be copilot-http or a config-file with a safe home path on a oneshot-exec or pty-tui adapter');
     }
-  }
-  if (d.jsonToolBridge !== undefined && (d.jsonToolBridge !== true || d.execution !== 'inference'
-    || d.mcpToolProxy !== undefined || transportType === 'local-http')) {
-    push('jsonToolBridge', 'must be true on an inference adapter without mcpToolProxy or local-http');
   }
   // Validate installer
   const inst = record(d.installer);
@@ -1383,27 +1376,19 @@ function legacyModalities(registry: Registry, supportedImages = legacyImageAdapt
   return { ...registry, adapters: registry.adapters.map(adapter => supportedImages.has(adapter.id) || !adapter.modalities.includes('image')
     ? adapter : { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') }) };
 }
-// v8 clients read terminal answers, persisted-output wildcards, completePath and
-// config-file MCP delivery. They also keep the JSON tool prompt off unless an app opts in,
-// so an inference app that would get the prompt from an older client is v8 only.
+// v8 clients read terminal answers, persisted-output wildcards, completePath, errorPath and
+// config-file MCP delivery. Older clients send the JSON tool prompt to every inference app
+// without native tools, so such an app is v8 only.
 export const requiresV8App = (adapter: Adapter) => {
   if (!isDeclarativeAppAdapter(adapter)) return false;
   const app = adapter.declarativeApp;
   const transport = app.transport;
   if (typeof app.mcpToolProxy === 'object') return true;
-  if (app.execution === 'inference' && transport.type !== 'local-http' && !app.mcpToolProxy && !app.jsonToolBridge) return true;
+  if (app.execution === 'inference' && transport.type !== 'local-http' && !app.mcpToolProxy) return true;
   if (transport.type !== 'pty-tui') return false;
   return transport.answers !== undefined || transport.output.type === 'persisted-json'
     && (transport.output.completePath !== undefined || transport.output.errorPath !== undefined || transport.output.path.split('/').includes('*'));
 };
-// Older clients reject jsonToolBridge and apply the prompt to every inference app by default.
-export function withoutV8AppFields(registry: Registry): Registry {
-  return { ...registry, adapters: registry.adapters.map(adapter => {
-    if (!isDeclarativeAppAdapter(adapter) || adapter.declarativeApp.jsonToolBridge === undefined) return adapter;
-    const { jsonToolBridge: _bridge, ...declarativeApp } = adapter.declarativeApp;
-    return { ...adapter, declarativeApp };
-  }) };
-}
 const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapter)
   && ['local-http', 'pty-tui'].includes(adapter.declarativeApp.transport.type);
 
@@ -1486,7 +1471,7 @@ function legacyFeed(registry: Registry): Registry {
   // catalog and credential checks intact in the feeds that support them.
   const compatible = projectPublishedRegistry(legacy, adapter => !isDeclarativeAdapter(adapter)
     || adapter.declarative.catalog === undefined && adapter.declarative.vaultHosts === undefined);
-  return withoutV8AppFields(previousCanonicalRegistry(legacyLabels(compatible)));
+  return previousCanonicalRegistry(legacyLabels(compatible));
 }
 
 export function previousCanonicalRegistry(registry: Registry): Registry {
@@ -1536,11 +1521,24 @@ export function publishedV1Registry(registry: Registry, now = Date.now()): Regis
   return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
     adapter => !postLegacyAdapters.has(adapter.id) && adapter.install !== DECLARATIVE_APP_INSTALL)));
 }
+declare const GRUNT_MCP_TOOL_PROXIES: unknown;
+const packagedMcpToolProxies = new URL('./registry/mcp-tool-proxies.json', import.meta.url);
+const mcpToolProxies = (typeof GRUNT_MCP_TOOL_PROXIES !== 'undefined' ? GRUNT_MCP_TOOL_PROXIES
+  : JSON.parse(readFileSync(existsSync(packagedMcpToolProxies)
+    ? packagedMcpToolProxies : new URL('../registry/mcp-tool-proxies.json', import.meta.url), 'utf8'))) as Record<string, unknown>;
+
+export function nativeMcpToolProxy(id: 'opencode' | 'mistral-vibe') {
+  return mcpToolProxies[id] === (id === 'opencode' ? 'opencode-http' : 'vibe-http');
+}
+
 // The previous release fetches registry/adapters.json directly and rejects new adapter fields.
 function withMcpToolProxies(registry: Registry): Registry {
-  const proxies = JSON.parse(readFileSync(new URL('../registry/mcp-tool-proxies.json', import.meta.url), 'utf8'));
   const source = structuredClone(registry);
-  for (const [id, mode] of Object.entries(proxies)) {
+  for (const [id, mode] of Object.entries(mcpToolProxies)) {
+    if (id === 'opencode' || id === 'mistral-vibe') {
+      if (!nativeMcpToolProxy(id)) throw new Error(`Invalid MCP proxy for ${id}`);
+      continue;
+    }
     const adapter = source.adapters.find(entry => entry.id === id);
     if (!adapter && (source.retired?.includes(id) || source.candidates?.some(candidate => candidate.id === id)) && mode === 'copilot-http') continue;
     if (!isDeclarativeAppAdapter(adapter) || mode !== 'copilot-http') throw new Error(`Invalid MCP proxy for ${id}`);
@@ -1631,7 +1629,7 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     const base = withMcpToolProxies(validateLegacyRegistry(data));
     const v5 = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
     const pooled = poolFeed ? publishedV6Registry(v5) : v5;
-    const feed = gateFeed ? pooled : withoutV8AppFields(projectPublishedRegistry(pooled, adapter => !requiresV8App(adapter)));
+    const feed = gateFeed ? pooled : projectPublishedRegistry(pooled, adapter => !requiresV8App(adapter));
     // A v7 cache upgrades to the v8 feed of the same publication.
     const projected = gateFeed ? validateRegistry({ ...feed, modelFamilies: bundledModels, published: new Date(Date.parse(feed.published) + 1).toISOString() })
       : admissionFeed ? validateRegistry(releasedModelFeed({ ...feed, modelFamilies: bundledModels }))

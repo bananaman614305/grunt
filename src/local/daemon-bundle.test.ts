@@ -141,7 +141,6 @@ it('standalone daemon hot-adds a declarative:app from a synced registry without 
         install: 'declarative:app',
         declarativeApp: {
           execution: 'inference',
-          jsonToolBridge: true,
           installer: { type: 'npm', package: '@example/standalone-cli', bin: 'standalone-cli' },
           auth: { type: 'none' },
           transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
@@ -195,7 +194,7 @@ it('standalone daemon hot-adds a declarative:app from a synced registry without 
         const snapshot = await response.json() as { sources?: { id: string; supportsFunctionTools?: boolean }[] };
         const found = snapshot.sources?.find(s => s.id === 'standalone-cli');
         if (found) {
-          expect(found.supportsFunctionTools).toBe(true);
+          expect(found.supportsFunctionTools).toBe(false);
           adopted = true;
           break;
         }

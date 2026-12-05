@@ -279,6 +279,12 @@ sample (`response_tools`): the task continues on another source after a brief
 cooldown. Kilo and Reflection Beam also ask once more first. A legitimate
 text-only `stop` reply is unchanged, and reply text is never parsed or altered.
 
+When an HTTP request fails before any response, the request log records the
+class of the innermost cause as a fixed label (for example `errorName: "SocketError"`)
+next to any known network code. Only standard JavaScript and Node fetch error
+classes are named; any other name is recorded as `other`. The error message is
+never recorded, because it can hold hosts or keys.
+
 Openference reply diagnostics distinguish `stream_read` (transport read),
 `stream_format` (invalid SSE framing), `stream_incomplete` (missing completion)
 and `stream_cleanup` (reader cleanup). JSON, model, content and tool validation
@@ -878,7 +884,13 @@ Grunt checks nonbillable account metadata before and after inference. Settled
 credits must remain zero and the wallet balance must match the verified zero or signup-credit
 baseline. A changed balance stops routing for repair with `usegrunt add beatapi`.
 Both models share one successful request per minute. Grunt can immediately use
-another eligible source during BeatAPI's cooldown. Qualification observed
+another eligible source during BeatAPI's cooldown. Grunt enforces this pacing
+itself, so it is reported as `local_pacing` (or `local_busy` while a request is
+running) rather than as provider quota. Perch's one-request guard is reported as
+`local_busy`. The request log, `usegrunt observe`, status, route skips and the
+daemon log name the local reason, routing still moves on to another source, and
+`Retry-After` is kept. When every eligible route is held this way, the API answers
+HTTP 429 with the local wait as `Retry-After` and says the limit is local. Qualification observed
 210,081 input tokens on DeepSeek and 201,679 on GLM. A small GLM tool call
 took about 86 seconds.
 
@@ -976,6 +988,13 @@ local credential exchanges and storage.
 Use `usegrunt add <provider>` to set up a supported provider. For example,
 `usegrunt add kilo` checks the [anonymous Kilo free-model catalog](#kilo-free-models)
 after current approval without creating an account or capturing a provider key.
+If Kilo rejects a saved key with HTTP 401, Grunt retries the request on the
+anonymous free route and stops sending that key. The request log records the
+rejected attempt, and status keeps Kilo routable with `errorCode: "logged_out"`
+and a prompt to replace the key with `usegrunt vault set kilo`. (`usegrunt add kilo`
+only checks anonymous access and leaves the saved key in place.) Saving a
+different key clears the prompt; if Kilo rejects that key too, anonymous access
+continues and the prompt returns.
 
 If verification, routing or a signup drive detects a provider account ban,
 Grunt records it in `refused-providers/<provider>.json` in its configuration
@@ -1329,6 +1348,10 @@ so the user sees the cause. Grunt never answers its own exhaustion with HTTP 402
 benches are short, and clients such as Claude Code and Codex stop on 402. Agent
 adapters return final text, so streaming headers are sent after completion;
 quota and exhaustion failures retain their HTTP status.
+A source that refused the request, is retired or disabled, is not installed, or
+is not signed in returns HTTP 424 with `error.code` `refused`, `not_installed`
+or `logged_out`, so it does not read as an outage. Upstream failures keep
+HTTP 503 and timeouts keep HTTP 504.
 
 On handoff, the next adapter receives the original task, working-tree status,
 the diff against a task-start `git stash create` checkpoint, the previous

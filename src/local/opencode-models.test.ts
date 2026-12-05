@@ -28,7 +28,7 @@ function backend(reply: (model: string) => Response = model => Response.json({ p
   return { calls, fetcher };
 }
 
-it('skips an absent preference before inference and sends full conversation in a fresh worker session', async () => {
+it('skips an absent preference before inference and sends only the latest user text in a fresh worker session', async () => {
   const fake = backend();
   const catalogFetcher = vi.fn(async () => opencodeCatalog(['listed-free', 'another-free']));
   const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher, registry: () => registryWithPool('opencode', ['missing-free', 'listed-free']) });
@@ -40,7 +40,7 @@ it('skips an absent preference before inference and sends full conversation in a
     expect(catalogFetcher).toHaveBeenCalledOnce();
     expect(fake.calls.map(call => call.model)).toEqual(['listed-free', 'listed-free']);
     expect(fake.calls[1]?.session).not.toBe(fake.calls[0]?.session);
-    expect(fake.calls[1]?.text).toContain(JSON.stringify(request('follow-up', 'one').messages));
+    expect(fake.calls[1]?.text).toBe('follow-up');
   } finally { await driver.close(); }
 });
 

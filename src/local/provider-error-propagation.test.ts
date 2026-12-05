@@ -474,7 +474,7 @@ it('preserves HTTP 400 when the only configured route refuses the request shape 
 
 it.each([
   [{ maxRequestBytes: 1 }, 400, 'invalid_request_error', 'size limit'],
-  [{ acceptsRequest: () => false }, 503, 'server_error', 'approved request context']
+  [{ acceptsRequest: () => false }, 424, 'server_error', 'approved request context']
 ] as const)('reports a fixed-chain request skip through HTTP (%j)', async (limits, status, type, reason) => {
   const source = { ...make('opencode'), ...limits };
   const pool = new Sources([source]);

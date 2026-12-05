@@ -90,14 +90,14 @@ export function createActivityTimeout(
   };
 }
 
-export async function readBoundedJson(response: Response, signal: AbortSignal, maxBytes: number): Promise<Record<string, unknown>> {
+export async function readBoundedText(response: Response, signal: AbortSignal, maxBytes: number): Promise<string> {
   const contentLength = Number(response.headers.get('content-length'));
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     await response.body?.cancel().catch(() => {});
     throw new Error('Response body too large');
   }
   const reader = response.body?.getReader();
-  if (!reader) return {};
+  if (!reader) return '';
   const chunks: Uint8Array[] = [];
   let size = 0;
   let cancelOnce: Promise<void> | undefined;
@@ -114,11 +114,15 @@ export async function readBoundedJson(response: Response, signal: AbortSignal, m
       if (size > maxBytes) throw new Error('Response body too large');
       chunks.push(part.value);
     }
-    const text = Buffer.concat(chunks).toString('utf8');
-    return text.trim() ? asRecord(JSON.parse(text)) : {};
+    return Buffer.concat(chunks).toString('utf8');
   } finally {
     signal.removeEventListener('abort', onAbort);
     await cancelReader();
     try { reader.releaseLock(); } catch { /* Reader already released. */ }
   }
+}
+
+export async function readBoundedJson(response: Response, signal: AbortSignal, maxBytes: number): Promise<Record<string, unknown>> {
+  const text = await readBoundedText(response, signal, maxBytes);
+  return text.trim() ? asRecord(JSON.parse(text)) : {};
 }

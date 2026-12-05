@@ -8,6 +8,20 @@ export { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 export { providerFailureCauses };
 export type { ProviderFailureCause };
 
+export class PromptPolicyRefusal extends SourceError {
+  constructor(message: string, diagnostics?: SafeDiagnosticMetadata, retryAfter?: number) {
+    super('refused', message, retryAfter, undefined, diagnostics);
+    this.replay = 'unsafe';
+  }
+}
+
+export function hasPromptPolicySignal(value: unknown) {
+  const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
+  return /\b(?:prompt[ _-]policy[ _-](?:refused|violation)|content[ _-](?:policy[ _-](?:refused|violation)|filter(?:ed)?))\b/i.test(text)
+    || /^content_policy$/i.test(text.trim())
+    || /"(?:code|type)"\s*:\s*"content_policy"/i.test(text);
+}
+
 export function classifyHttpStatus(
   status: number,
   options: { retryAfter?: number; paymentAsRefusal?: boolean } = {}

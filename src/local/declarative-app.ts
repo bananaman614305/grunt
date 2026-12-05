@@ -40,15 +40,14 @@ import type { AppSandboxPaths, DeclarativeAppState, SandboxBackend, SandboxMount
 import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
-import { userTurns } from './harness.js';
-import { McpToolProxy, callerMessages, removeStaleMcpConfig, withCopilotMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { cliPrompt, userTurns } from './harness.js';
+import { McpToolProxy, removeStaleMcpConfig, withCopilotMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
+import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, completionEnding, messageText, preventReplay, replayTimeout, requestRefusal, stripReasoningHistory, withEnding } from './source-contract.js';
+import { SourceError, completionEnding, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { stripAnsi as stripAnsiCodes } from './process-utils.js';
-import { compileToolSchemas } from './tool-schema.js';
 import { DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS, runTerminalSignIn } from './terminal-sign-in.js';
 import { readTerminalVaultKey } from './vault.js';
 
@@ -92,7 +91,9 @@ async function runTui(
   paths: AppSandboxPaths, spec: SandboxMountSpec, backend: SandboxBackend,
   prompt: string, signal: AbortSignal, dispatch: () => void
 ): Promise<string> {
-  const pasted = terminalPasteText(prompt);
+  if (terminalPasteText(prompt) !== prompt) {
+    throw requestRefusal(`${id} cannot send this text unchanged through its terminal`, 'request_body');
+  }
   const command = await sandboxInvocation(program, transport.args, {
     ...spec, privateTerminal: true, env: { ...spec.env, TERM: 'xterm-256color' }
   }, backend);
@@ -151,7 +152,7 @@ async function runTui(
     dispatched = true;
     resolvedAt = -Infinity;
     dispatch();
-    await pane.submit(pasted);
+    await pane.submit(prompt);
     let previousFile = initialOutput;
     let lastChange = performance.now();
     const answers = (transport.answers ?? []).map(step => ({ pattern: new RegExp(step.match, 'm'), send: terminalPasteText(step.send, true), sent: false }));
@@ -273,6 +274,7 @@ function extractOneshotReply(stdout: string, output: DeclarativeAppOneshotOutput
 
 function classifyCliError(id: string, combined: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
   const sample = stripAnsi(combined).slice(0, 16384);
+  if (hasPromptPolicySignal(sample)) return new PromptPolicyRefusal(`${id} refused the prompt`);
   if (patterns?.quota && new RegExp(patterns.quota, 'i').test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
   if (patterns?.loggedOut && new RegExp(patterns.loggedOut, 'i').test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
   // A refusal the CLI reports comes from the provider. It is returned as is and never retried elsewhere.
@@ -369,13 +371,7 @@ export class DeclarativeApp implements Source {
   // registry opt-in to the JSON tool prompt. Other inference apps serve plain chat.
   get supportsFunctionTools(): boolean {
     const config = this.entry()?.declarativeApp;
-    return config?.execution === 'inference'
-      && (config.transport.type === 'local-http' || Boolean(config.mcpToolProxy) || config.jsonToolBridge === true);
-  }
-
-  get jsonToolBridge(): boolean {
-    const config = this.entry()?.declarativeApp;
-    return config?.execution === 'inference' && config.transport.type !== 'local-http' && config.jsonToolBridge === true;
+    return config?.execution === 'inference' && (config.transport.type === 'local-http' || Boolean(config.mcpToolProxy));
   }
 
   get reportsOutput(): boolean {
@@ -441,16 +437,14 @@ export class DeclarativeApp implements Source {
     }
     if (request.imageInput) throw new SourceError('refused', `${this.id} supports text input only`);
     const execution = initial.declarativeApp.execution;
+    if (execution === 'inference' && request.tools.length && !this.supportsFunctionTools) {
+      throw requestRefusal(`${this.id} supports text only`);
+    }
     if (execution === 'inference' && request.tools.some(tool => tool.type !== 'function')) {
       throw requestRefusal(`${this.id} supports function tools only`, 'request_tools');
     }
 
-    const usesTools = request.tools.length > 0 || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length));
     const transportType = initial.declarativeApp.transport.type;
-    if (execution === 'inference' && usesTools && transportType !== 'local-http'
-      && !initial.declarativeApp.mcpToolProxy && !initial.declarativeApp.jsonToolBridge) {
-      throw requestRefusal(`${this.id} serves plain chat only`, 'request_tools');
-    }
     // A config-file MCP session takes the app lock itself for its whole lifetime.
     // Tool results either resume a paused session or are refused, so they never start an unlocked run.
     const nativeSession = typeof initial.declarativeApp.mcpToolProxy === 'object'
@@ -475,47 +469,28 @@ export class DeclarativeApp implements Source {
       const resumed = this.proxy.resume(request, signal);
       if (resumed) return resumed;
     }
-    // Prepare prompt (with JsonToolBridge in inference mode when tools/tool-history exist)
-    let bridge: JsonToolBridge | undefined;
-    let prompt = '';
+    const prompt = cliPrompt(request) ?? '';
+    if (transportType !== 'local-http' && !prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);
+    const paths = await prepareAppDirectories(this.id, this.directory);
+    await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
+    const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
     let sessionKey: string | undefined;
     let priorSession: string | undefined;
-    if (execution === 'inference' && transportType !== 'local-http') {
-      if (usesTools && !native) {
-        try {
-          bridge = new JsonToolBridge(request, request.expectedFunctionCall);
-          compileToolSchemas(request.tools, `${this.id} rejected a function tool schema`);
-        } catch (err) {
-          throw err instanceof SourceError ? err : requestRefusal(`${this.id} rejected unsupported tool definitions`);
-        }
-        prompt = bridge.prompt(false, `native ${this.id} tools`);
-      } else if (initial.declarativeApp.jsonToolBridge) {
-        prompt = request.handoffPrompt ?? (request.messages.length === 1 && request.messages[0]?.role === 'user'
-          ? messageText(request.messages[0].content)
-          : `Continue this conversation and answer the latest user request:\n${JSON.stringify(stripReasoningHistory(request.messages))}`);
-      } else {
-        // Only the caller's own conversation: no router handoff and no added instructions.
-        const own = callerMessages(request);
-        prompt = own.length === 1 && own[0]?.role === 'user' ? messageText(own[0].content) : JSON.stringify(stripReasoningHistory(own));
-      }
-    } else if (execution === 'delegated') {
+    const transport = adapter.declarativeApp.transport;
+    if (transport.type === 'oneshot-exec' && transport.resumeArgs) {
       const turns = userTurns(request);
-      const latest = request.handoffPrompt ?? turns.at(-1);
-      if (!latest?.trim()) throw new SourceError('upstream', `No user text in request for ${this.id}`);
-      prompt = latest;
-      const hash = (history: string[]) => createHash('sha256').update(JSON.stringify([this.id, request.cwd, history])).digest('hex');
+      const hash = (history: string[]) => createHash('sha256').update(JSON.stringify([this.id, request.cwd, request.sessionId, history])).digest('hex');
       sessionKey = hash(turns);
-      const candidate = turns.length > 1 ? this.sessions.get(hash(turns.slice(0, -1))) : undefined;
+      const candidate = !request.handoffPrompt && turns.length > 1 ? this.sessions.get(hash(turns.slice(0, -1))) : undefined;
       if (candidate && !this.busySessions.has(candidate)) {
         priorSession = candidate;
         this.busySessions.add(candidate);
       }
     }
-    if (transportType !== 'local-http' && !prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);
+    const saveSession = (session: string | undefined) => {
+      if (sessionKey && (session || priorSession)) this.sessions.set(sessionKey, session ?? priorSession!);
+    };
 
-    const paths = await prepareAppDirectories(this.id, this.directory);
-    await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
-    const reqDir = await mkdtemp(join(paths.tmp, 'req-'));
     let proxyOwnsDirectory = false;
     let dispatched = false;
     let retained = false;
@@ -569,7 +544,11 @@ export class DeclarativeApp implements Source {
         if (native && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.nativeSession(request, signal, timeoutMs, adapter, paths.home, reqDir, visible.work,
-            async (extraArgs, runSignal) => (await run([...finalArgs, ...extraArgs], runSignal)).text);
+            async (extraArgs, runSignal) => {
+              const { text, sessionId } = await run([...finalArgs, ...extraArgs], runSignal);
+              saveSession(sessionId);
+              return text;
+            }, () => { if (priorSession) this.busySessions.delete(priorSession); });
         }
         if (typeof native === 'object') await removeStaleMcpConfig(paths.home, native.path);
         const extracted = await run(finalArgs, signal);
@@ -579,7 +558,10 @@ export class DeclarativeApp implements Source {
         const transport = adapter.declarativeApp.transport;
         const httpRequest = execution === 'delegated'
           ? { ...request, messages: [{ role: 'user' as const, content: prompt }], tools: [] }
-          : request;
+          : { ...request, messages: request.messages
+            .slice(Math.max(0, request.messages.findLastIndex(message => message.role === 'user')))
+            .filter(message => message.role !== 'system' && message.role !== 'developer')
+            .map(message => message.role === 'user' ? { ...message, content: prompt } : message) };
         if (execution === 'delegated') delete httpRequest.expectedFunctionCall;
         return await this.http.complete({
           id: this.id, key: JSON.stringify([adapter.declarativeApp, binaryRelPath, adapter.model]), program: binInSandbox,
@@ -637,6 +619,7 @@ export class DeclarativeApp implements Source {
             sessionId: session.sessionId,
             prompt: [{ type: 'text', text: prompt }]
           }));
+          if (result.stopReason === 'refusal') throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
           if (result.stopReason !== 'end_turn' && result.stopReason !== 'max_tokens') {
             throw new SourceError('upstream', `${this.id} did not return a complete ACP response`);
           }
@@ -651,8 +634,8 @@ export class DeclarativeApp implements Source {
           if (!collected.trim() && result.stopReason !== 'max_tokens') {
             throw new SourceError('upstream', `${this.id} returned no ACP assistant text`);
           }
-          if (result.stopReason === 'max_tokens' && bridge) {
-            return withEnding({ text: '', finishReason: 'length' }, completionEnding(result.stopReason, undefined, false));
+          if (result.stopReason === 'max_tokens') {
+            return withEnding({ text: collected, finishReason: 'length', free: true }, completionEnding(result.stopReason, undefined, false));
           }
           rawText = collected;
           newSessionId = session.sessionId;
@@ -661,20 +644,7 @@ export class DeclarativeApp implements Source {
         }
       }
 
-      if (sessionKey && (newSessionId || priorSession)) {
-        this.sessions.set(sessionKey, newSessionId ?? priorSession!);
-      }
-      if (bridge) {
-        try {
-          const completion = bridge.parse(rawText);
-          if (!completion.text.trim() && !completion.calls?.length) throw new Error('Empty answer');
-          return withEnding(completion, completionEnding('stop', undefined, Boolean(completion.calls?.length)));
-        } catch (error) {
-          if (error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools') throw error;
-          throw new SourceError('upstream', `${this.id} returned an invalid caller tool envelope`, undefined, undefined,
-            request.tools.length ? { httpStatus: 200, failureReason: 'response_tools' } : undefined);
-        }
-      }
+      saveSession(newSessionId);
       return { text: rawText, ...(adapter.model ? { servedModel: adapter.model } : {}), free: true };
     } catch (error) {
       caller.throwIfAborted();
@@ -686,7 +656,7 @@ export class DeclarativeApp implements Source {
       if (error instanceof SourceError) throw error;
       throw new SourceError('upstream', `${this.id} request failed`);
     } finally {
-      if (priorSession) this.busySessions.delete(priorSession);
+      if (priorSession && !proxyOwnsDirectory) this.busySessions.delete(priorSession);
       if (!retained && !proxyOwnsDirectory) await rm(reqDir, { recursive: true, force: true }).catch(() => {});
     }
   }
@@ -694,18 +664,19 @@ export class DeclarativeApp implements Source {
   // Runs the CLI with an MCP server that hands its tool calls to the client and
   // resumes the paused CLI when the client returns the results.
   private nativeSession(request: ModelRequest, signal: AbortSignal, timeoutMs: number, adapter: DeclarativeAppAdapter,
-    home: string, reqDir: string, visibleWork: string, run: (extraArgs: string[], signal: AbortSignal) => Promise<string>) {
+    home: string, reqDir: string, visibleWork: string, run: (extraArgs: string[], signal: AbortSignal) => Promise<string>, ended = () => {}) {
     const native = adapter.declarativeApp.mcpToolProxy!;
     const reply = (text: string): Completion => ({ text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) });
-    return this.proxy.start(request, signal, timeoutMs, async (config, lifetime) => {
+    return this.proxy.start(request, signal, timeoutMs, async (endpoint, lifetime) => {
       try {
         if (native === 'copilot-http') {
-          return reply(await withCopilotMcpConfig(reqDir, visibleWork, config, lifetime, run));
+          return reply(await withCopilotMcpConfig(reqDir, visibleWork, endpoint, lifetime, run));
         }
         // The config file lives in the shared app home, so one session uses it at a time.
         return reply(await withAppLock(`${resolve(this.directory)}:${this.id}`,
-          () => withMcpConfigFile(home, native.path, config, lifetime, runSignal => run([], runSignal))));
+          () => withMcpConfigFile(home, native.path, endpoint, lifetime, runSignal => run([], runSignal))));
       } finally {
+        ended();
         await rm(reqDir, { recursive: true, force: true }).catch(() => {});
       }
     });

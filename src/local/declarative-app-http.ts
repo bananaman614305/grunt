@@ -16,6 +16,7 @@ import { readBoundedJson } from './http-transport.js';
 import { killProcessGroup, stripAnsi } from './process-utils.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { object, selectedReply, selectedStatus } from './selected-chat.js';
+import { PromptPolicyRefusal } from './provider-error.js';
 import { SourceError, stripReasoningHistory } from './source-contract.js';
 import type { ModelRequest } from './source-contract.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
@@ -189,7 +190,9 @@ export class LocalHttpApp {
         const payload = await readBoundedJson(response, active, MAX_BYTES);
         if (payload.error) throw options.classify(JSON.stringify(payload.error));
         const choice = object(Array.isArray(payload.choices) ? payload.choices[0] : undefined);
-        if (object(choice.message).refusal) throw new SourceError('refused', `${id} refused the request`);
+        if (object(choice.message).refusal || choice.finish_reason === 'content_filter') {
+          throw new PromptPolicyRefusal(`${id} refused the prompt`);
+        }
         result = selectedReply(id, payload, request, () => true);
       }
       validateReturnedToolCalls(result.calls, validators, {

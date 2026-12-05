@@ -14,6 +14,9 @@ export function userTurns(request: ModelRequest): string[] {
   if (request.userMessages) return request.userMessages;
   return request.messages.filter(m => m.role === 'user').map(m => userText(messageText(m.content))).filter(s => s.length > 0);
 }
+export function cliPrompt(request: ModelRequest): string | undefined {
+  return request.handoffPrompt ?? userTurns(request).at(-1);
+}
 // Harnesses report finished subagents as new user-role messages: Codex wraps
 // them in <subagent_notification>, Claude Code in <task-notification>. They
 // are tool-result-like events for the same task, not a person starting a new one.

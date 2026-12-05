@@ -58,6 +58,12 @@ export class PoolExhaustedError extends SourceError {
   }
 }
 
+// Log label for a failure: Grunt's own pacing or busy guard is named as such instead of 'quota'.
+export function failureLabel(error: SourceError): string {
+  const reason = error.diagnostics?.failureReason;
+  return error.code === 'quota' && (reason === 'local_pacing' || reason === 'local_busy') ? reason : error.code;
+}
+
 export function canReplay(error: SourceError) {
   return error.code !== 'cancelled' && !(error instanceof RequestError)
     && (error.replay === 'safe' || error.replay === undefined && error.code !== 'timeout');
@@ -88,7 +94,7 @@ export function rateLimit(error: SourceError) {
   if (error.retryAfter === undefined) error.failureCause = 'transient';
   return error;
 }
-export const requestRefusal = (message: string, failureReason: 'request_tools' | 'request_tool_schema' | 'request_size' | 'request_context' | 'request_model' = 'request_tools') =>
+export const requestRefusal = (message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size' | 'request_context' | 'request_model' = 'request_tools') =>
   new SourceError('refused', message, undefined, undefined, { failureReason });
 // Inside a model-gate dispatch lane a pool can have no live model in that lane.
 // That refuses this dispatch locally (the router tries another route) and never benches the route.
@@ -559,6 +565,8 @@ export interface Source {
   available(signal?: AbortSignal): Promise<boolean>;
   // A routed request was refused for this account within the last few minutes: automatic routing skips it.
   accountRefused?(): boolean;
+  // The provider rejected the saved key, but the route still answers without it; status asks for a new sign-in.
+  signInRejected?(): boolean;
   // When that refusal stops keeping the route out (undefined when no routed refusal is on record).
   refusalDeadline?(): number | undefined;
   // Any refusal is on record (from setup, an availability read or a request): no new signup starts.

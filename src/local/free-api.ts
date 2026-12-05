@@ -9,7 +9,7 @@ import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall, Upst
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { quotaObject, quotaRetryAfter } from './quota-timing.js';
-import { observeAttemptDispatch, observeServedModel, diagnosticFetch, extractNetworkCode } from './diagnostic-types.js';
+import { observeAttemptDispatch, observeServedModel, diagnosticFetch, extractErrorName, extractNetworkCode } from './diagnostic-types.js';
 import { createActivityTimeout } from './http-transport.js';
 import { isVaultProvider, readVaultGrant } from './vault.js';
 
@@ -141,10 +141,10 @@ export class FreeApi implements Source {
       } catch (error) {
         caller.throwIfAborted();
         if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Free API probe closed');
-        const networkCode = extractNetworkCode(error);
+        const networkCode = extractNetworkCode(error), errorName = extractErrorName(error);
         throw new SourceError(signal.aborted ? 'timeout' : 'upstream', `${this.id} endpoint is unavailable`, undefined, undefined, {
           transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions',
-          ...(networkCode ? { networkCode } : {})
+          ...(networkCode ? { networkCode } : {}), ...(errorName ? { errorName } : {})
         });
       }
       if (!response.ok) {

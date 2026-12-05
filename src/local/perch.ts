@@ -6,14 +6,15 @@ import { access, lstat, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'n
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { compileToolSchemas } from './tool-schema.js';
+import { cliPrompt } from './harness.js';
 import { dataSharingAccepted } from './data-sharing.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { PromptPolicyRefusal } from './provider-error.js';
 import { completionEnding, preventReplay, replayTimeout, SourceError, requestRefusal, validCachedInputTokens, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcessOptions, PerchProcesses } from './perch-process.js';
 import { privateDirFixCommand } from './dependency-hints.js';
+import { observeAvailabilityFailure } from './provider-error.js';
 export { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings } from './perch-process.js';
 export type { PerchACP, PerchProcessOptions, PerchProcesses } from './perch-process.js';
 
@@ -67,6 +68,8 @@ export interface PerchInstallReceipt {
   version: 1; packageVersion: typeof PERCH_VERSION; tarballSha256: typeof PERCH_TARBALL_SHA256;
   npmIntegrity: typeof PERCH_NPM_INTEGRITY;
 }
+// Grunt runs one Perch turn at a time; this is local, not the provider's quota.
+const perchBusy = () => new SourceError('quota', 'Perch is serving another Grunt request (local busy, not provider quota); use another free source', 1, undefined, { failureReason: 'local_busy' });
 const eligibilityError = () => new SourceError('logged_out', 'Perch Starter verification is missing or expired; rerun usegrunt setup');
 function receipt(value: unknown): PerchFreePlanReceipt {
   const r = object(value), checked = typeof r.checkedAt === 'string' ? Date.parse(r.checkedAt) : NaN;
@@ -255,13 +258,6 @@ function snapshotUsage(snapshot: Record<string, unknown>, limit: number | undefi
   const cachedInputTokens = validCachedInputTokens(usage.cacheReadInputTokens, inputTokens);
   return { inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens };
 }
-function validatedBridge(request: ModelRequest) {
-  try {
-    const bridge = new JsonToolBridge(request);
-    compileToolSchemas(request.tools, 'Perch rejected a function tool schema');
-    return bridge;
-  } catch (error) { throw error instanceof SourceError ? error : requestRefusal('Perch rejected unsupported function definitions or an invalid tool conversation'); }
-}
 function outputBudget(value: number | undefined) {
   if (value === undefined) return;
   if (!Number.isSafeInteger(value) || value < 1) throw new SourceError('refused', 'Perch requires a positive integer output budget');
@@ -269,7 +265,10 @@ function outputBudget(value: number | undefined) {
 }
 export class Perch implements Source {
   readonly inferenceOnly = true;
-  readonly id = 'perch'; readonly supportsFunctionTools = true; readonly jsonToolBridge = true;
+  readonly id = 'perch';
+  // The pinned ACP session ignores supplied MCP servers. Its isolated Ask
+  // configuration disables the local tool runtime, including file-based MCP.
+  readonly supportsFunctionTools = false;
   private shutdown = new AbortController(); private pending = new Set<Promise<unknown>>(); private busy = false;
   constructor(private options: { directory?: string; timeout?: number; processes?: PerchProcesses } = {}) {}
   private get directory() { return this.options.directory ?? directoryDefault(); }
@@ -296,7 +295,11 @@ export class Perch implements Source {
     await verifyPerchStartupIsolation(perchPaths(this.directory).work);
     return readPerchFreePlanReceipt(this.directory);
   }
-  async available() { return this.track((async () => { try { await this.ready(AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15000)])); return !this.shutdown.signal.aborted && !this.busy; } catch { return false; } })()); }
+  async available() { return this.track((async () => { try {
+    await this.ready(AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15000)]));
+    if (this.busy) observeAvailabilityFailure(perchBusy());
+    return !this.shutdown.signal.aborted && !this.busy;
+  } catch { return false; } })()); }
   async healthCheck() {
     return this.track((async () => { try {
       const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(30000)]), r = await this.ready(signal);
@@ -306,18 +309,16 @@ export class Perch implements Source {
   }
   async complete(request: ModelRequest, caller: AbortSignal): Promise<Completion> { return this.track(this.completeOnce(request, caller)); }
   private async completeOnce(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
-    if (this.busy) throw new SourceError('quota', 'Perch is serving another request; use another free source', 1);
+    if (this.busy) throw perchBusy();
     this.busy = true;
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(Math.min(this.options.timeout ?? PERCH_TIMEOUT_MS, PERCH_TIMEOUT_MS))]);
     let workspace: Awaited<ReturnType<typeof requestWorkspace>> | undefined, session: Awaited<ReturnType<typeof openSession>> | undefined, inferenceStarted = false;
     try {
       signal.throwIfAborted();
       if (request.imageInput) throw new SourceError('refused', 'Perch supports text through this isolated route');
-      const limit = outputBudget(request.maxTokens), bridge = validatedBridge(request);
-      const lines = bridge.prompt().split('\n'), payload = lines.pop();
-      // Change only our adapter instructions. The caller's JSON payload stays byte-for-byte intact.
-      const prompt = `This is a Grunt caller request using the account owner's official Perch CLI.${limit === undefined ? '' : ` Keep total output, including the JSON envelope, below ${limit} tokens.`}\n`
-        + lines.join('\n') + '\n' + payload;
+      if (request.tools.length || !request.handoffPrompt && request.messages.at(-1)?.role === 'tool') throw requestRefusal('Perch supports text only in its isolated session');
+      const limit = outputBudget(request.maxTokens), prompt = cliPrompt(request);
+      if (!prompt?.trim()) throw new SourceError('upstream', 'No user text in the Perch request');
       if (Buffer.byteLength(prompt) > 2 * 1024 * 1024) throw new SourceError('refused', 'Perch prompt exceeds the supported size');
       const r = await this.ready(signal);
       if ((await verifyPerchMemory(this.directory, signal, this.processes)).email !== r.email) throw eligibilityError();
@@ -328,6 +329,7 @@ export class Perch implements Source {
       observeAttemptDispatch({ account: 'local_session' });
       const result = object(await session.acp.request('session/prompt', { sessionId: session.sessionId, prompt: [{ type: 'text', text: prompt }] }));
       signal.throwIfAborted();
+      if (result.stopReason === 'refusal') throw new PromptPolicyRefusal('Perch refused the prompt');
       if (result.stopReason !== 'end_turn' && result.stopReason !== 'max_tokens') throw new SourceError('upstream', 'Perch did not return a complete response');
       let text = '';
       for (const notification of session.acp.notifications) {
@@ -345,19 +347,10 @@ export class Perch implements Source {
       const usage = snapshotUsage(await readSnapshot(workspace.request, session.sessionId, signal), limit);
       observeServedModel(PERCH_MODEL_ID);
       if (result.stopReason === 'max_tokens') return withEnding({ text: '', finishReason: 'length', ...usage }, completionEnding(result.stopReason, undefined, false));
-      // The CLI has no hard upstream output-token option. This validates returned
-      // usage after generation; monthly allowance can already have been consumed.
-      // No repair generation is attempted, so the caller budget is cumulative.
-      try {
-        const completion = bridge.parse(text);
-        if (!completion.text.trim() && !completion.calls?.length) throw new Error('Empty answer');
-        return withEnding({ ...completion, ...usage }, completionEnding(result.stopReason, undefined, !!completion.calls?.length));
-      } catch (error) {
-        if (error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools') throw error;
-        throw new SourceError('upstream', 'Perch returned an invalid caller tool envelope');
-      }
+      if (!text.trim()) throw new SourceError('upstream', 'Perch returned no assistant text');
+      return withEnding({ text, ...usage }, completionEnding(result.stopReason, undefined, false));
     } catch (error) {
-      if (!caller.aborted && !this.shutdown.signal.aborted && !signal.aborted && error instanceof SourceError && (error.code === 'logged_out' || (inferenceStarted && error.code === 'refused'))) await rm(perchPaths(this.directory).receipt, { force: true }).catch(() => {});
+      if (!caller.aborted && !this.shutdown.signal.aborted && !signal.aborted && error instanceof SourceError && (error.code === 'logged_out' || (inferenceStarted && error.code === 'refused' && !(error instanceof PromptPolicyRefusal)))) await rm(perchPaths(this.directory).receipt, { force: true }).catch(() => {});
       if (caller.aborted) throw new SourceError('cancelled', 'Perch request cancelled');
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Perch stopped during shutdown');
       if (signal.aborted) throw replayTimeout('Perch request timed out', true);

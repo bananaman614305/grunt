@@ -1049,6 +1049,12 @@ export class DeclarativeApi implements Source {
     } catch (error) {
       caller.throwIfAborted();
       if (error instanceof SourceError) throw error;
+      // No stored key is a missing sign-up, not an unverifiable offer.
+      if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+        const missing = new SourceError('logged_out', `${this.id} access is not configured. Run: usegrunt add ${this.id}`);
+        missing.failureCause = 'unconfigured';
+        throw missing;
+      }
     }
     caller.throwIfAborted();
     if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);

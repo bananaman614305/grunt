@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { mistralVibeEnvironment, MistralVibe, MISTRAL_VIBE_MODEL, MISTRAL_VIBE_WIRE_MODEL, mistralVibePaths, readMistralVibeFreePlanReceipt, writeMistralVibeFreePlanReceipt } from './mistral-vibe.js';
 import type { ModelRequest } from './source.js';
 import { Sources } from './source.js';
+import { createLocalApp } from './api.js';
 const directories: string[] = [];
 afterEach(async () => { vi.unstubAllEnvs(); await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 const receipt = () => ({ version: 1 as const, plan: 'Free' as const, payAsYouGo: false as const, paymentMethodPresent: false as const, purchasedCredits: 0 as const, checkedAt: new Date().toISOString() });
@@ -21,19 +22,40 @@ const args=process.argv.slice(2),arg=n=>args[args.indexOf(n)+1],prompt=fs.readFi
 fs.writeFileSync(process.env.MISTRAL_TEST_SNAPSHOT,JSON.stringify({args,prompt,promptMode:fs.statSync(arg('--prompt-file')).mode&511,workdir:process.cwd(),hasShellApiKey:!!process.env.MISTRAL_API_KEY,outputCap:process.env.VIBE_AGENT_MAX_OUTPUT_TOKENS,allowed:JSON.parse(process.env.VIBE_ALLOWED_MODELS),models:process.env.VIBE_MODELS?JSON.parse(process.env.VIBE_MODELS):null,providers:JSON.parse(process.env.VIBE_PROVIDERS),enableMcp:process.env.VIBE_ENABLE_MCP,compaction:JSON.parse(process.env.VIBE_COMPACTION_MODEL)}),{mode:384});
 if(mode==='hang'){const child=cp.spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(process.env.MISTRAL_TEST_SNAPSHOT+'.pid',String(child.pid));setInterval(()=>{},1000);return;}
 const alias='zai-glm-5-3-flash',wire='zai-glm-5-3-flash-vibe-free';
-let text='hello from GLM';if(mode==='tools')text=JSON.stringify({version:1,type:'calls',calls:[{name:'read_file',arguments:{path:'src/example.ts'}}]});
-if(mode==='repair')text=prompt.includes('only repair attempt')?JSON.stringify({version:1,type:'final',text:'repaired'}):'not valid JSON';
-if(mode==='badtool')text=JSON.stringify({version:1,type:'calls',calls:[{name:'unavailable_tool',arguments:{}}]});
+async function run() {
+let text='hello from GLM';
+if(mode==='tools'){
+  const [server]=JSON.parse(process.env.VIBE_MCP_SERVERS);
+  const rpc=async (method,params)=>{
+    const res=await fetch(server.url,{method:'POST',headers:{...server.auth.headers,'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
+      body:JSON.stringify({jsonrpc:'2.0',id:1,method,params})});
+    const {result,error}=await res.json();
+    if(error)throw new Error(error.message);
+    return result;
+  };
+  const {tools}=await rpc('tools/list',{});
+  if(serversMismatch(server,tools))throw new Error('unexpected MCP tool selection');
+  if(!process.env.MISTRAL_TEST_NATIVE_STOP)
+    text=(await rpc('tools/call',{name:tools[0].name,arguments:{path:'src/example.ts'}})).content[0].text;
+}
+function serversMismatch(server,tools){
+  const [tool]=tools;
+  return server.transport!=='streamable-http'||server.name!=='grunt'||tools.length!==1||!args.includes('grunt_'+tool.name)||!args.includes('--auto-approve');
+}
+if(mode==='empty')text='';
 const history=[{type:'message',role:'user',generationStatus:'completed',content:[{type:'text',text:prompt}]},{type:'reasoning',text:'private deliberation must not become the answer'},{type:'message',role:'assistant',generationStatus:'completed',content:[{type:'text',text}]}];
+if(mode==='tools'&&!process.env.MISTRAL_TEST_NATIVE_STOP)history.splice(1,0,{type:'effect',detail:{toolName:'grunt_read_file'}});
 if(mode==='native-tool')history.splice(1,0,{type:'effect',detail:{toolName:'bash'}});
 const config={active_model:alias,models:{[alias]:{name:mode==='wrong-model'?'mistral-medium-latest':wire,provider:'mistral',max_context_length:262144,auto_compact_threshold:202144}},providers:[{name:'mistral',api_base:mode==='wrong-host'?'https://example.com/v1':'https://api.mistral.ai/v1'}]};
 config.compaction_model={name:mode==='paid-compactor'?'mistral-medium-latest':wire,provider:'mistral'};
 if(mode==='two-assistant-entries')history.splice(2,0,{type:'message',role:'assistant',generationStatus:'completed',content:[{type:'text',text:'preliminary'}]});
 const nativeStop=process.env.MISTRAL_TEST_NATIVE_STOP||(mode==='two-assistant-entries'&&Number(arg('--max-turns'))<2?'turn_limit':'');
-const exitCode=nativeStop?3:mode==='quota'?2:0;
-const exported={exit_code:exitCode,outcome:nativeStop||(mode==='quota'?'infrastructure_failure':'finished'),config,usage:{input_tokens:200843,output_tokens:26},error:mode==='quota'?{code:'quota_exhausted',message:'private-secret-upstream-error'}:null};
+const exitCode=nativeStop?3:['quota','policy'].includes(mode)?2:0;
+const exported={exit_code:exitCode,outcome:nativeStop||(['quota','policy'].includes(mode)?'infrastructure_failure':'finished'),config,usage:{input_tokens:200843,output_tokens:26},error:mode==='quota'?{code:'quota_exhausted',message:'private-secret-upstream-error'}:mode==='policy'?{code:'prompt_policy_refused',message:'private-secret-upstream-error'}:null};
 fs.mkdirSync(arg('--output-dir'),{recursive:true,mode:448});fs.writeFileSync(path.join(arg('--output-dir'),'export.json'),JSON.stringify(exported),{mode:384});
 process.stdout.write(mode==='malformed'?'not json':JSON.stringify(history),()=>process.exit(exitCode));
+}
+run().catch(()=>process.exit(1));
 `}`, { mode: 0o700 });
   return { directory, paths, snapshot, source: new MistralVibe({ directory, timeout: 5000 }) };
 }
@@ -62,46 +84,56 @@ it('accepts a finished native answer after a second assistant entry with native 
   } finally { await f.source.close(); }
 });
 
-it('preserves the complete conversation in fresh native requests', async () => {
+it('sends only the latest user text in a fresh native request', async () => {
   const f = await fixture();
   try {
-    const messages = [{ role: 'system', content: 'Answer concisely' }, { role: 'user', content: 'first' }, { role: 'assistant', content: 'answer' }, { role: 'user', content: 'followup' }];
+    const messages = [{ role: 'system', content: 'Answer concisely' }, { role: 'user', content: 'first' }, { role: 'assistant', content: 'answer' }, { role: 'developer', content: 'Private developer text' }, { role: 'user', content: '  followup\n' }];
     await f.source.complete({ ...request(), messages }, AbortSignal.timeout(5000));
-    expect(JSON.parse(await readFile(f.snapshot, 'utf8')).prompt).toContain(JSON.stringify(messages));
+    expect(JSON.parse(await readFile(f.snapshot, 'utf8')).prompt).toBe('  followup\n');
   } finally { await f.source.close(); }
 });
-it('bridges only validated caller function tools and never returns native reasoning', async () => {
+it('uses MCP through Grunt to return a client tool result without prompt framing', async () => {
   const f = await fixture('tools');
+  const tools = [{ type: 'function', function: { name: 'read_file', parameters: {
+    type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false
+  } } }];
+  const payload = { ...request('Read the file.'), tools };
+  const pool = new Sources([f.source]);
+  const app = createLocalApp(pool);
+  const send = (value: ModelRequest) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value)
+  });
   try {
     expect(f.source.supportsFunctionTools).toBe(true);
-    const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } }];
-    const completion = await f.source.complete({ ...request('read the file'), tools }, AbortSignal.timeout(5000));
-    expect(completion.text).toBe(''); expect(completion.calls).toHaveLength(1); expect(completion.calls![0]!.function).toEqual({ name: 'read_file', arguments: '{"path":"src/example.ts"}' });
-    const sent = JSON.parse(await readFile(f.snapshot, 'utf8')); expect(sent.prompt).toContain('native Mistral Vibe tools'); expect(sent.prompt).toContain(JSON.stringify(tools));
-    // The model is told plainly that the listed tools can be called now, and is never shown another harness's name.
-    expect(sent.prompt.split('\n').slice(0, -1).join('\n')).not.toMatch(/\bPi\b/); expect(sent.prompt).toContain('is available to you now'); expect(f.source.jsonToolBridge).toBe(true);
-  } finally { await f.source.close(); }
-});
-it('rejects a malformed tool response on explicit selection without repairing, while automatic tool pools skip the bridged route', async () => {
-  const f = await fixture('repair');
-  const backup = { id: 'backup', supportsFunctionTools: true, available: async () => true,
-    complete: vi.fn(async () => ({ text: 'backup reply' })) };
-  const pool = new Sources([f.source, backup]);
-  try {
-    const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object' } } }];
-    await expect(pool.complete({ ...request(), model: 'grunt', tools, maxTokens: 60 }, AbortSignal.timeout(5000)))
-      .resolves.toEqual({ text: 'backup reply' });
-    expect(backup.complete).toHaveBeenCalledOnce();
-    await expect(pool.complete({ ...request(), model: f.source.id, tools, maxTokens: 60 }, AbortSignal.timeout(5000)))
-      .rejects.toMatchObject({ code: 'upstream' });
+    const first = await send(payload);
+    expect(first.status).toBe(200);
+    const [call] = (await first.json()).choices[0].message.tool_calls;
+    expect(call.function).toEqual({ name: 'read_file', arguments: '{"path":"src/example.ts"}' });
+    const next = await send({ ...payload, messages: [...payload.messages, { role: 'assistant', content: '', tool_calls: [call] },
+      { role: 'tool', tool_call_id: call.id, content: 'Correlated result.' }] });
+    expect(next.status).toBe(200);
+    expect((await next.json()).choices[0].message.content).toBe('Correlated result.');
     const sent = JSON.parse(await readFile(f.snapshot, 'utf8'));
-    expect(sent.outputCap).toBe('60');
-    expect(sent.prompt).not.toContain('only repair attempt');
+    expect(sent.prompt).toBe('Read the file.');
+    expect(sent.enableMcp).toBe('true');
+    expect(sent.hasShellApiKey).toBe(false);
   } finally { await pool.close(); }
 });
 
-it('falls back from a truncated bridge result without exposing its partial tool protocol', async () => {
-  const f = await fixture('tools', 'length');
+it('reports a provider policy refusal and stops before attempting another source', async () => {
+  const f = await fixture('policy');
+  const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'unexpected retry' })) };
+  const pool = new Sources([f.source, backup]);
+  try {
+    await expect(pool.complete({ ...request('My question'), model: 'grunt' }, AbortSignal.timeout(5000)))
+      .rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+    expect(backup.complete).not.toHaveBeenCalled();
+    expect(JSON.parse(await readFile(f.snapshot, 'utf8')).prompt).toBe('My question');
+  } finally { await pool.close(); }
+});
+
+it('falls back when a native completion hits the output limit without usable text', async () => {
+  const f = await fixture('empty', 'length');
   const backup = { id: 'backup', supportsFunctionTools: true, available: async () => true,
     complete: vi.fn(async () => ({ text: 'usable answer' })) };
   const pool = new Sources([f.source, backup]);
@@ -109,7 +141,7 @@ it('falls back from a truncated bridge result without exposing its partial tool 
   const payload = { ...request(' word'.repeat(35_000)), model: 'grunt', tools, maxTokens: 4096 };
   try {
     await expect(pool.complete(payload, AbortSignal.timeout(5000))).resolves.toEqual({ text: 'usable answer' });
-    expect(backup.complete).toHaveBeenCalledExactlyOnceWith(payload, expect.any(AbortSignal));
+    expect(backup.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ messages: payload.messages }), expect.any(AbortSignal));
     await expect(pool.complete({ ...payload, model: f.source.id }, AbortSignal.timeout(5000)))
       .rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'length', httpStatus: 200 } });
     expect(backup.complete).toHaveBeenCalledOnce();
@@ -117,40 +149,21 @@ it('falls back from a truncated bridge result without exposing its partial tool 
 });
 
 it.each([
-  ['wrong-model', 'completion_model'], ['malformed', 'response_json'], ['native-tool', 'response_tools'], ['badtool', 'completion_protocol']
+  ['wrong-model', 'completion_model'], ['malformed', 'response_json'], ['native-tool', 'response_tools'], ['empty', 'response_content']
 ])('identifies %s failure stages without retaining rejected native content', async (mode, failureReason) => {
   const f = await fixture(mode);
   try {
-    const tools = mode === 'badtool' ? [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object' } } }] : [];
-    const failure = await f.source.complete({ ...request(), tools }, AbortSignal.timeout(5000)).catch(error => error);
+    const failure = await f.source.complete(request(), AbortSignal.timeout(5000)).catch(error => error);
     expect(failure.diagnostics).toEqual({ transport: 'cli', endpointLabel: 'cli', failureReason });
     expect(JSON.stringify(failure.diagnostics)).not.toContain('unavailable_tool');
     expect(failure.output).toBeUndefined();
   } finally { await f.source.close(); }
 });
 
-it('bridges completed historical ID reuse without changing tool results or native safety limits', async () => {
-  const f = await fixture('tools');
-  try {
-    const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object' } } }];
-    const call = { id: 'call_0', type: 'function' as const, function: { name: 'read_file', arguments: '{}' } };
-    const messages = [{ role: 'assistant', content: '', tool_calls: [call] }, { role: 'tool', tool_call_id: call.id, content: 'first result' },
-      { role: 'assistant', content: '', tool_calls: [call] }, { role: 'tool', tool_call_id: call.id, content: 'second result' }, { role: 'user', content: 'continue' }];
-    const original = structuredClone(messages);
-    const completion = await f.source.complete({ ...request(), messages, tools }, AbortSignal.timeout(5000));
-    expect(completion.calls).toHaveLength(1);
-    expect(messages).toEqual(original);
-    const sent = JSON.parse(await readFile(f.snapshot, 'utf8'));
-    expect(JSON.parse(sent.prompt.split('\n').at(-1)).messages).toEqual(original);
-    expect(sent.args.slice(0, 4)).toEqual(['--model', MISTRAL_VIBE_MODEL, '--disabled-tools', '*']);
-    expect(sent.hasShellApiKey).toBe(false);
-  } finally { await f.source.close(); }
-});
-it.each(['wrong-model', 'wrong-host', 'paid-compactor', 'malformed', 'native-tool', 'badtool', 'quota'])('rejects %s without leaking raw native errors or accepting another model', async mode => {
+it.each(['wrong-model', 'wrong-host', 'paid-compactor', 'malformed', 'native-tool', 'empty', 'quota'])('rejects %s without leaking raw native errors or accepting another model', async mode => {
   const f = await fixture(mode);
   try {
-    const tools = mode === 'badtool' ? [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object' } } }] : [];
-    const error = await f.source.complete({ ...request(), tools }, AbortSignal.timeout(5000)).catch(error => error);
+    const error = await f.source.complete(request(), AbortSignal.timeout(5000)).catch(error => error);
     expect(error).toBeInstanceOf(Error); expect(error.message).not.toContain('private-secret-upstream-error');
     expect(error.code).toBe(mode === 'quota' ? 'quota' : mode === 'native-tool' ? 'refused' : 'upstream');
   } finally { await f.source.close(); }
@@ -217,7 +230,7 @@ it('scrubs case-insensitive native and nested environment overrides before setti
   expect(env['vibe_models__zai-glm-5-3-flash__name']).toBeUndefined(); expect(env.ViBe_COMPACTION_MODEL__name).toBeUndefined(); expect(env.mistral_api_key).toBeUndefined();
   expect(env.VIBE_HOME).toBe('/private/config/mistral-vibe');
 });
-it.each(['deadline', 'shutdown'])('classifies %s correctly during a bridged native call', async mode => {
+it.each(['deadline', 'shutdown'])('classifies %s correctly during a pending native MCP turn', async mode => {
   const f = await fixture('hang'), source = new MistralVibe({ directory: f.directory, timeout: mode === 'deadline' ? 150 : 5000 });
   const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object' } } }];
   try {

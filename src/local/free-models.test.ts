@@ -43,8 +43,8 @@ it('passes the OpenCode fixture conversation and finish reason through Grunt HTT
   const prompts = calls.filter(c => c.path.endsWith('/message'));
   expect(prompts.map(p => p.path)).toEqual(['/session/session_1/message', '/session/session_2/message']);
   expect(prompts[0].body).toMatchObject({ agent: 'grunt', model: { providerID: 'opencode', modelID: 'big-pickle' },
-    parts: [{ type: 'text', text: expect.stringContaining(JSON.stringify(fixture.messages[1].content)) }] });
-  expect(prompts[1].body).toMatchObject({ parts: [{ text: expect.stringContaining(JSON.stringify('  Repeat it.\n')) }] });
+    parts: [{ type: 'text', text: fixture.messages[1].content }] });
+  expect(prompts[1].body).toMatchObject({ parts: [{ text: '  Repeat it.\n' }] });
   await driver.close();
 });
 

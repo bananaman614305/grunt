@@ -16,6 +16,7 @@ import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
 import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
 import { randomUUID } from 'node:crypto';
+import { withAvailabilityFailureCapture } from './provider-error.js';
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-beatapi-test-')); await recordDataSharingConsent(directory, ['beatapi']); });
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); vi.useRealTimers(); });
@@ -81,7 +82,10 @@ it('routes only the explicit free model through Grunt with provider-default outp
   const post = f.calls.find(c => c.init?.method === 'POST')!; expect(JSON.parse(String(post.init!.body))).toMatchObject({ model: BEATAPI_MODEL, stream: false });
   expect(JSON.parse(String(post.init!.body))).not.toHaveProperty('max_tokens');
   expect(f.calls.map(c => c.url.split('/').at(-1))).toEqual(['usage', 'completions', 'usage']);
-  await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 60 }); expect(f.calls).toHaveLength(3);
+  await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 60, diagnostics: { failureReason: 'local_pacing' } }); expect(f.calls).toHaveLength(3);
+  // The availability check that skips the paced route before dispatch reports the same local reason.
+  const check = await withAvailabilityFailureCapture(async slot => ({ available: await f.source.available(), problem: slot.error }));
+  expect(check).toMatchObject({ available: false, problem: { code: 'quota', retryAfter: 60, diagnostics: { failureReason: 'local_pacing' } } }); expect(f.calls).toHaveLength(3);
 });
 it('rotates the two vetted free models through Grunt only after one shared cooldown', async () => {
   const saved = poolGrant();

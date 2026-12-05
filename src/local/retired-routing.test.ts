@@ -73,7 +73,7 @@ it.each(['opencode', 'opencode,codex'])('rejects explicit retired models before 
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model, cwd: await directory(), messages: [{ role: 'user', content: 'Hello' }] })
       });
-      expect(response.status).toBe(503);
+      expect(response.status).toBe(424);
       expect(await response.json()).toMatchObject({ error: { message: `${model} routing is disabled` } });
     }
     for (const call of [...available, ...completions]) expect(call).not.toHaveBeenCalled();

@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Kilo, KILO_BEAM, KILO_CATALOG_CACHE_MS, KILO_IMAGE_MAX_BYTES, KILO_ORIGIN, KILO_PARTICLE, KILO_TEXT_MAX_BYTES, verifyKiloAccess, verifyKiloCatalog } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { writePrivateProviderGrant } from './provider-grant.js';
+import { writeVaultEntry } from './vault.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { buildRecoveryAudit } from '../recovery-audit.js';
@@ -118,6 +119,9 @@ it('falls back to anonymous free access once Kilo rejects the saved token with H
   const fetcher = vi.fn<typeof fetch>(async (url, init) => {
     if (String(url) === `${KILO_ORIGIN}/models`) return Response.json({ data: [model()] });
     if (String(url) === 'https://squire.test/api/gateway/chat/completions') return new Response(null, { status: 401 });
+    if (String(url) === 'https://api.kilo.ai/api/gateway/chat/completions') {
+      return new Headers(init?.headers).get('authorization') === 'Bearer working-key' ? Response.json(result()) : new Response(null, { status: 401 });
+    }
     if (String(url) === `${KILO_ORIGIN}/chat/completions`) {
       expect(new Headers(init?.headers).has('authorization')).toBe(false);
       return Response.json(result());
@@ -125,12 +129,38 @@ it('falls back to anonymous free access once Kilo rejects the saved token with H
     throw new Error('Unexpected endpoint');
   });
   const source = new Kilo({ directory, fetcher }); sources.push(source);
+  const pool = new Sources([source]), store = await DiagnosticsStore.open({ directory });
+  pool.setDiagnostics(store);
+  const app = createLocalApp(pool);
   const posts = () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST').map(([url]) => String(url));
-  await expect(source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
-  expect(posts()).toEqual(['https://squire.test/api/gateway/chat/completions', `${KILO_ORIGIN}/chat/completions`]);
-  // The rejected token is not resent on the next request.
-  await expect(source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
-  expect(posts().slice(2)).toEqual([`${KILO_ORIGIN}/chat/completions`]);
+  try {
+    const response = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request()) });
+    expect(response.status).toBe(200);
+    expect(posts()).toEqual(['https://squire.test/api/gateway/chat/completions', `${KILO_ORIGIN}/chat/completions`]);
+    // The request log keeps the rejected saved key even though the anonymous retry answered.
+    const events = (await store.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
+    expect(events.find(row => row.type === 'attempt.failure')).toMatchObject({ source: 'kilo', httpStatus: 401 });
+    // Kilo stays routable, and status asks for a new sign-in.
+    expect(pool.status().sources.find(row => row.id === 'kilo')).toMatchObject({
+      routable: true, errorCode: 'logged_out', detail: expect.stringContaining('saved API key rejected; replace it with usegrunt vault set kilo')
+    });
+    // The rejected token is not resent on the next request.
+    await expect(source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
+    expect(posts().slice(2)).toEqual([`${KILO_ORIGIN}/chat/completions`]);
+    // `usegrunt vault set kilo` saves a replacement key, which clears the prompt on the next check.
+    await writeVaultEntry('kilo', { api_key: 'also-revoked', source: 'import' }, directory);
+    expect(await pool.available(source)).toBe(true);
+    expect(pool.status().sources.find(row => row.id === 'kilo')).not.toHaveProperty('errorCode');
+    // A replacement that is also rejected still falls back anonymously and brings the prompt back.
+    await expect(source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
+    expect(posts().slice(3)).toEqual(['https://api.kilo.ai/api/gateway/chat/completions', `${KILO_ORIGIN}/chat/completions`]);
+    expect(pool.status().sources.find(row => row.id === 'kilo')).toMatchObject({ errorCode: 'logged_out' });
+    // A working replacement is used directly and clears the prompt.
+    await writeVaultEntry('kilo', { api_key: 'working-key', source: 'import' }, directory);
+    await expect(source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
+    expect(posts().slice(5)).toEqual(['https://api.kilo.ai/api/gateway/chat/completions']);
+    expect(pool.status().sources.find(row => row.id === 'kilo')).not.toHaveProperty('errorCode');
+  } finally { await pool.close(); await store.close(); }
 });
 it('reports a Kilo HTTP 401 without a saved token as a sign-in problem, not a refusal', async () => {
   const f = fixture({ infer: () => new Response(null, { status: 401 }) });
