@@ -526,7 +526,8 @@ it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an
 const oneshotMcpFixture = `#!/usr/bin/env node
 const fs = require('node:fs');
 const config = '.agents/mcp.json';
-const prompt = process.argv[2];
+// With file input the argument is the prompt file in the work directory.
+const prompt = process.argv[2].endsWith('/prompt.txt') ? fs.readFileSync(process.argv[2], 'utf8') : process.argv[2];
 (async () => {
   if (prompt !== 'MCP') { console.log((fs.existsSync(config) ? 'config visible: ' : '') + prompt); return; }
   const { url, headers } = JSON.parse(fs.readFileSync(config, 'utf8')).mcpServers.grunt;
@@ -554,6 +555,19 @@ it.skipIf(!realBwrap)('hands one-shot tool calls to the client through an MCP co
     await checkMcpConfigFile(source, complete, paths, { visible: prompt => prompt, waits: false });
   } finally { await source.close(); }
 }, 30000);
+
+it.skipIf(!realBwrap)('runs a one-shot app with file input and MCP tools, with the prompt file beside the config', async () => {
+  const { source, complete } = await setupTransport({ type: 'oneshot-exec', args: ['{{promptFile}}'], promptInput: 'file', output: { format: 'plain' } },
+    oneshotMcpFixture, realBwrap!, 5000, undefined, mcpConfigFile);
+  const request = { model: 'local', cwd: '/', stream: false, sessionId: 'mcp-file-input', messages: [{ role: 'user', content: 'MCP' }],
+    tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
+  try {
+    expect((await complete('plain via file')).text).toBe('plain via file');
+    const paused = await source.complete(request, AbortSignal.timeout(5000));
+    expect((await source.complete({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: paused.calls },
+      { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'ok' }] }, AbortSignal.timeout(5000))).text).toBe('tool said ok');
+  } finally { await source.close(); }
+}, 20000);
 
 it.skipIf(!realBwrap)('keeps the MCP config in the work directory, so home writes during a session persist', async () => {
   const { source, paths } = await setupTransport({ type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },

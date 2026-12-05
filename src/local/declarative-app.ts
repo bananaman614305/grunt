@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { configRoot } from '../brand.js';
 import {
   DAY_PATTERN,
+  DECLARATIVE_APP_PROMPT_FILE,
   ID_PATTERN,
   disabledAdapters,
   isDeclarativeAppAdapter,
@@ -515,8 +516,8 @@ export class DeclarativeApp implements Source {
 
       if (adapter.declarativeApp.transport.type === 'oneshot-exec') {
         const transport = adapter.declarativeApp.transport;
-        const promptFileHost = join(reqDir, 'prompt.txt');
-        const promptFileSandbox = join(visible.work, 'prompt.txt');
+        const promptFileHost = join(reqDir, DECLARATIVE_APP_PROMPT_FILE);
+        const promptFileSandbox = join(visible.work, DECLARATIVE_APP_PROMPT_FILE);
         if (transport.promptInput === 'file') {
           await writeFile(promptFileHost, prompt, { mode: 0o600, flag: 'wx' });
         }
