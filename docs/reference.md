@@ -279,6 +279,11 @@ sample (`response_tools`): the task continues on another source after a brief
 cooldown. Kilo and Reflection Beam also ask once more first. A legitimate
 text-only `stop` reply is unchanged, and reply text is never parsed or altered.
 
+When an HTTP request fails before any response, the request log records the
+class name of the innermost cause (for example `errorName: "SocketError"`) next
+to any known network code. The error message is never recorded, because it can
+hold hosts or keys.
+
 Openference reply diagnostics distinguish `stream_read` (transport read),
 `stream_format` (invalid SSE framing), `stream_incomplete` (missing completion)
 and `stream_cleanup` (reader cleanup). JSON, model, content and tool validation

@@ -10,6 +10,7 @@ import { FreeApi, FREE_API_PROVIDERS, isDeepSeekV41Model, readFreeApiGrant } fro
 import type { FreeApiProvider } from './free-api.js';
 import { MIN_CLAMPED_MAX_TOKENS, clampMaxTokens, estimatedInputTokens, extractCatalogTokenLimits } from './source-contract.js';
 import { RegistrySource } from './registry-source.js';
+import { DiagnosticsStore } from './diagnostics.js';
 import { bundledRegistry } from '../registry.js';
 
 const locations: string[] = [];
@@ -167,6 +168,27 @@ it('distinguishes timeout and shutdown from generic transport failure without le
   await expect(timed.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'timeout', message: 'zro endpoint is unavailable' });
   const closed = new FreeApi('zro', { loadGrant: async () => grant, fetcher }); await closed.close();
   await expect(closed.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'cancelled', message: 'Free API probe closed' });
+});
+
+it('keeps the transport failure cause class in the request log without its message', async () => {
+  class SocketError extends Error { override name = 'SocketError'; code = 'ECONNRESET'; }
+  const fetcher = vi.fn<typeof fetch>(async () => {
+    throw new TypeError(`fetch failed ${grant.token}`, { cause: new SocketError(`other side closed ${grant.base_url} Bearer ${grant.token}`) });
+  });
+  const store = await DiagnosticsStore.open({ directory: await directory() });
+  const sources = new Sources([new FreeApi('zro', { loadGrant: async () => grant, fetcher })]); sources.setDiagnostics(store);
+  try {
+    const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request)
+    });
+    expect(response.status).toBe(503);
+    const body = await response.text();
+    expect(JSON.parse(body)).toMatchObject({ error: { code: 'upstream', message: 'zro endpoint is unavailable' } });
+    const events = (await store.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
+    expect(events.find(row => row.type === 'transport.finish')).toMatchObject({ errorName: 'SocketError', networkCode: 'ECONNRESET' });
+    expect(events.find(row => row.type === 'attempt.finish')).toMatchObject({ errorCode: 'upstream', errorName: 'SocketError', networkCode: 'ECONNRESET' });
+    expect(`${body}${JSON.stringify(events)}`).not.toMatch(/synthetic-private-grant|grant\.test|other side closed|Bearer/);
+  } finally { await sources.close(); await store.close(); }
 });
 
 it.each(['timeout', 'shutdown', 'caller'] as const)('preserves %s cancellation after headers while reading the response body', async phase => {

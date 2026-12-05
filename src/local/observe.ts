@@ -36,13 +36,13 @@ const errorDescriptions: Record<NonNullable<DiagnosticEvent['errorCode']>, strin
 };
 
 function errorText(event: DiagnosticEvent, firstTokenAt?: number | null) {
-  const { errorCode, failureReason, httpStatus, networkCode, exitCode } = event;
+  const { errorCode, failureReason, httpStatus, networkCode, errorName, exitCode } = event;
   const description = failureReason === 'deadline' && errorCode === 'timeout'
     ? firstTokenAt == null ? 'First-output deadline elapsed' : 'Output idle deadline elapsed'
     : errorCode ? errorDescriptions[errorCode] : event.outcome === 'failed' ? 'Request failed' : null;
   if (description === null) return null;
   const detail = [failureReason, httpStatus === undefined ? undefined : `HTTP ${httpStatus}`,
-    networkCode, exitCode === undefined ? undefined : `exit ${exitCode}`].filter(Boolean);
+    networkCode, errorName, exitCode === undefined ? undefined : `exit ${exitCode}`].filter(Boolean);
   return detail.length ? `${description} (${detail.join(', ')})` : description;
 }
 
