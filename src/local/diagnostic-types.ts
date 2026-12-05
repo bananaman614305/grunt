@@ -80,6 +80,8 @@ export interface DiagnosticContext {
   incomplete?: boolean;
   responseBytes?: number;
   errorCode?: DiagnosticEvent['errorCode'];
+  // Grunt's own pacing or busy guard ended the request, not a provider limit.
+  localLimit?: 'local_pacing' | 'local_busy';
   actor?: DiagnosticEvent['actor'];
   workerId?: string;
 }

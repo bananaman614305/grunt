@@ -104,6 +104,8 @@ interface Observation {
   failure?: ErrorCode;
   failureCause?: ProviderFailureCause;
   httpStatus?: number;
+  // The latest limit was Grunt's own pacing or busy guard, not the provider's quota.
+  localLimit?: LocalLimit;
   availabilityQuota?: boolean;
   retryAt?: number;
   availabilityCheckedAt?: number;
@@ -125,6 +127,15 @@ const failureCode = (error: unknown): ErrorCode => {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
   return typeof code === 'string' && codes.has(code as ErrorCode) ? code as ErrorCode : 'upstream';
 };
+type LocalLimit = 'local_pacing' | 'local_busy';
+const localLimitText: Record<LocalLimit, string> = {
+  local_pacing: 'paced locally by Grunt, not provider quota; retrying soon',
+  local_busy: 'busy with another Grunt request, not provider quota'
+};
+function localLimitOf(error: unknown): LocalLimit | undefined {
+  const reason = error instanceof SourceError ? error.diagnostics?.failureReason : undefined;
+  return reason === 'local_pacing' || reason === 'local_busy' ? reason : undefined;
+}
 const detail: Record<SourceState, string> = {
   unknown: 'No runtime activity observed yet', available: 'Configured; awaiting a verified reply', ready: 'A successful reply was observed',
   answering: 'Request in progress', connecting: 'Setup or a background check is in progress', verifying: 'Setup is verifying this source', approval: 'Needs foreground verification',
@@ -215,7 +226,7 @@ export class SourceStatus {
     const entry = this.entry(id);
     entry.revision++;
     delete entry.failure; delete entry.failureCause; delete entry.httpStatus; delete entry.retryAt; delete entry.availabilityQuota;
-    delete entry.setupFailure; delete entry.needsHumanVerification;
+    delete entry.setupFailure; delete entry.needsHumanVerification; delete entry.localLimit;
     if (entry.state !== 'ready') entry.state = 'available';
     entry.available = true; entry.availabilityCheckedAt = this.now();
   }
@@ -302,8 +313,11 @@ export class SourceStatus {
       default: return undefined;
     }
   }
+  localLimit(id: string) { return this.observations.get(id)?.localLimit; }
   routeFailure(id: string, code?: ErrorCode) {
     const failure = code ?? this.entry(id).failure;
+    const local = this.entry(id).localLimit;
+    if (local && (failure === 'quota' || failure === undefined)) return localLimitText[local];
     return this.routeProblem(id, failure) ?? (failure === 'quota' ? 'free quota or rate limit reached'
       : failure === 'timeout' ? 'timed out' : failure === 'upstream' ? 'upstream request failed' : undefined);
   }
@@ -334,6 +348,7 @@ export class SourceStatus {
     const wasOpen = wasOpenBefore || this.routeOpen(id);
     const entry = this.entry(id);
     entry.revision++;
+    delete entry.localLimit;
     entry.failure = code;
     entry.failureCause = cause ?? classifySourceError(new SourceError(code, '', retryAfter, undefined, httpStatus !== undefined ? { httpStatus } : undefined));
     if (httpStatus !== undefined && Number.isSafeInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) entry.httpStatus = httpStatus;
@@ -657,8 +672,10 @@ export class SourceStatus {
       // newer evidence. The caller still receives the actual probe result.
       if (entry.revision === revision) {
         const wasOpen = wasOpenBefore || this.routeOpen(source.id);
+        const local = result ? undefined : localLimitOf(problem);
         if (!result) {
-          if (problem) {
+          // Grunt's own pacing or busy guard keeps the unavailable path; only its label changes.
+          if (problem && !local) {
             const problemCode = problem.code;
             const problemCause = classifySourceError(problem);
             const problemStatus = problem.diagnostics?.httpStatus;
@@ -689,6 +706,7 @@ export class SourceStatus {
             delete entry.failure; delete entry.failureCause; delete entry.httpStatus;
           }
         }
+        if (local) entry.localLimit = local; else delete entry.localLimit;
         const checkedAt = this.now();
         entry.available = result; entry.availabilityCheckedAt = checkedAt;
         if (result) { delete entry.setupFailure; delete entry.needsHumanVerification; }
@@ -707,6 +725,8 @@ export class SourceStatus {
         // Preserve a live completion throttle, but accept new evidence after it expires.
         if (entry.revision === revision && (entry.failure !== 'quota' || entry.availabilityQuota || (entry.retryAt ?? 0) <= this.now())) {
           this.failed(source.id, 'quota', error.retryAfter, classifySourceError(error), error.diagnostics?.httpStatus, wasOpenBefore);
+          const local = localLimitOf(error);
+          if (local) entry.localLimit = local;
           entry.availabilityQuota = true;
           entry.availabilityCheckedAt = this.now();
         }
@@ -818,6 +838,7 @@ export class SourceStatus {
         entry.state = 'ready'; entry.lastSuccessAt = this.now(); entry.lastReplyMs = Math.max(0, this.now() - started);
         entry.available = true; entry.availabilityCheckedAt = this.now();
         delete entry.failure; delete entry.failureCause; delete entry.httpStatus; delete entry.retryAt; delete entry.availabilityQuota; delete entry.setupFailure; delete entry.needsHumanVerification;
+        delete entry.localLimit;
         const duration = this.now() - started, ttft = (firstOutput ?? this.now()) - started;
         let zeroToolAnomaly = false;
         if (needsFunctionTools(request) && toolCapable(source) && !request.publicContext) {
@@ -860,6 +881,8 @@ export class SourceStatus {
         // Status shows the same deadline the router benches by: the provider's 429 hint, or at most fifteen minutes.
         const shown = code === 'quota' && error instanceof SourceError ? quotaHintSeconds(error) : typeof retry === 'number' ? retry : undefined;
         this.failed(source.id, code, shown, classifySourceError(error), status, wasOpenBefore);
+        const local = code === 'quota' ? localLimitOf(error) : undefined;
+        if (local) entry.localLimit = local;
         if (guard) guard.acceptedRevision = entry.revision;
         this.report(source.id, code, this.now() - started, failureKind === 'tool_fault', undefined, undefined, needsFunctionTools(request));
         if (code !== 'quota') await this.performance(source.id, false, this.now() - started, request, failureKind);
@@ -918,7 +941,8 @@ export class SourceStatus {
       if (entry.availabilityCheckedAt !== undefined) row.checkedAgoSeconds = Math.max(0, Math.floor((now - entry.availabilityCheckedAt) / 1000));
       row.routable = row.state === 'available' || row.state === 'ready' || row.state === 'answering';
       row.probeFresh = row.routable && this.routingAvailability(id, AVAILABILITY_POSITIVE_MS, AVAILABILITY_NEGATIVE_MS) === true;
-      const problem = row.state === 'unavailable' || row.state === 'error' || row.state === 'approval' ? this.routeProblem(id, row.errorCode) : undefined;
+      const local = (row.state === 'limited' || row.state === 'unavailable') && entry.localLimit ? localLimitText[entry.localLimit] : undefined;
+      const problem = local ?? (row.state === 'unavailable' || row.state === 'error' || row.state === 'approval' ? this.routeProblem(id, row.errorCode) : undefined);
       row.detail = `${problem ?? detail[row.state]}${model ? '; model label comes from the registry, not response attestation' : ''}`;
       if (entry.performance?.bandit) {
         const p = posterior(this.localEvidence(id));

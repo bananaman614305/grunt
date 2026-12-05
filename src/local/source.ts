@@ -30,6 +30,7 @@ import {
   answeredBy,
   bridgedTools,
   canReplay,
+  failureLabel,
   effectiveReasoningEffort,
   estimatedInputTokens,
   estimatedRequestBytes,
@@ -111,8 +112,11 @@ export class Sources {
   }
   private observeRoute = (source: string, reason?: DiagnosticEvent['reason'], skipped = false) => {
     const context = currentDiagnosticContext();
+    // A skip for Grunt's own pacing or busy guard says so in the request log.
+    const local = skipped && (reason === 'cooldown' || reason === 'unavailable') ? this.observation.localLimit(source) : undefined;
     context?.sink?.record({ version: 1, id: randomUUID(), at: Date.now(), requestId: context.requestId, kind: context.kind,
-      type: skipped ? 'route.skip' : 'route.selection', source, ...(reason ? { reason } : {}), ...(skipped ? { outcome: 'skipped' } : {}) });
+      type: skipped ? 'route.skip' : 'route.selection', source, ...(reason ? { reason } : {}), ...(skipped ? { outcome: 'skipped' } : {}),
+      ...(local ? { failureReason: local } : {}) });
   };
   // One routed call to one source, with the first-output deadline. A failure
   // (not a cancellation) is logged and reported to the source.
@@ -130,7 +134,7 @@ export class Sources {
     catch (error) {
       if (!signal.aborted && error instanceof SourceError && error.code !== 'cancelled') {
         // The fixed chain below logs its own failures.
-        if (this.router && !this.unrouted(source.id)) console.error(`grunt source: ${source.id} failed (${error.code}) for model ${this.safeModel(request.model)}`);
+        if (this.router && !this.unrouted(source.id)) console.error(`grunt source: ${source.id} failed (${failureLabel(error)}) for model ${this.safeModel(request.model)}`);
         try { source.failed?.(error); } catch { /* Diagnostics must never affect routing. */ }
       }
       throw error;
@@ -718,7 +722,7 @@ export class Sources {
         } : { detail: this.observation.routeFailure(source.id, failure.code) ?? 'request failed' });
         await this.chainRouter?.recordFailure(source.id, failure, false, admittedAt);
         signal.throwIfAborted();
-        console.error(`grunt source: ${source.id} failed (${failure.code}) for model ${this.safeModel(request.model)}`);
+        console.error(`grunt source: ${source.id} failed (${failureLabel(failure)}) for model ${this.safeModel(request.model)}`);
         if (!canReplay(failure)) throw failure;
         if (failure.code === 'quota' && (!quota || (failure.retryAfter ?? Infinity) < (quota.retryAfter ?? Infinity))) quota = failure;
         if (!(routedFailure instanceof RequestError) || !(localRequestRefusal(failure) || ['not_installed', 'logged_out'].includes(failure.code))) {

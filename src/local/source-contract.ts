@@ -58,6 +58,12 @@ export class PoolExhaustedError extends SourceError {
   }
 }
 
+// Log label for a failure: Grunt's own pacing or busy guard is named as such instead of 'quota'.
+export function failureLabel(error: SourceError): string {
+  const reason = error.diagnostics?.failureReason;
+  return error.code === 'quota' && (reason === 'local_pacing' || reason === 'local_busy') ? reason : error.code;
+}
+
 export function canReplay(error: SourceError) {
   return error.code !== 'cancelled' && !(error instanceof RequestError)
     && (error.replay === 'safe' || error.replay === undefined && error.code !== 'timeout');

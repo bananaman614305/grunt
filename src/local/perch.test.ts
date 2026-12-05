@@ -21,6 +21,7 @@ import { openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreF
 import { recordDataSharingConsent } from './data-sharing.js';
 import { decode, encode } from './api.js';
 import { SourceError, Sources } from './source.js';
+import { withAvailabilityFailureCapture } from './provider-error.js';
 
 let directory: string;
 const own: Perch[] = [];
@@ -246,6 +247,8 @@ it('cancels a running turn, preserves entitlement, cleans private state and reje
   const f = fake({ pause: true }), s = source(f.processes), controller = new AbortController(); const running = s.complete(request(), controller.signal); const rejected = expect(running).rejects.toMatchObject({ code: 'cancelled' });
   await vi.waitFor(() => expect(f.requests.some(r => r.method === 'session/prompt')).toBe(true));
   await expect(s.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 1, diagnostics: { failureReason: 'local_busy' } });
+  await expect(withAvailabilityFailureCapture(async slot => ({ available: await s.available(), problem: slot.error })))
+    .resolves.toMatchObject({ available: false, problem: { code: 'quota', diagnostics: { failureReason: 'local_busy' } } });
   controller.abort(); await rejected; expect((await readPerchFreePlanReceipt(directory)).plan).toBe('Starter'); expect(await readdir(perchPaths(directory).work)).toEqual([]);
 });
 it('shuts down in-flight native work without deleting valid account verification', async () => {

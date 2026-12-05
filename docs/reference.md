@@ -885,9 +885,11 @@ credits must remain zero and the wallet balance must match the verified zero or 
 baseline. A changed balance stops routing for repair with `usegrunt add beatapi`.
 Both models share one successful request per minute. Grunt can immediately use
 another eligible source during BeatAPI's cooldown. Grunt enforces this pacing
-itself, so the request log records it as `local_pacing` (or `local_busy` while a
-request is running) rather than as provider quota. Perch's one-request guard is
-recorded as `local_busy`. Both keep `Retry-After`. Qualification observed
+itself, so it is reported as `local_pacing` (or `local_busy` while a request is
+running) rather than as provider quota. Perch's one-request guard is reported as
+`local_busy`. The request log, `usegrunt observe`, status, route skips and the
+daemon log name the local reason, routing still moves on to another source, and
+`Retry-After` is kept. Qualification observed
 210,081 input tokens on DeepSeek and 201,679 on GLM. A small GLM tool call
 took about 86 seconds.
 

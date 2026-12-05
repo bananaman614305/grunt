@@ -518,7 +518,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             durationMs: Math.max(0, performance.now() - startedMono), outcome: (cancelled || c.req.raw.signal.aborted) ? 'cancelled' : httpStatus >= 400 || context.errorCode ? 'failed' : 'passed',
             ...(source ? { source } : {}), ...(model ? { model } : {}), ...(context.local ? { reason: 'local' } : {}), ...(context.errorCode ? { errorCode: context.errorCode } : {}),
             ...(context.responseBytes === undefined ? {} : { responseBytes: context.responseBytes }),
-            ...(context.incomplete ? { failureReason: 'length' } : {}) });
+            ...(context.incomplete ? { failureReason: 'length' } : context.localLimit ? { failureReason: context.localLimit } : {}) });
         };
         if (tracked) {
           const pending = c.get('streamFinished');
@@ -662,6 +662,8 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const failure = (e: unknown) => {
         const err = e instanceof SourceError ? e : new SourceError('upstream', 'grunt source failed');
         if (context) context.errorCode = signal.aborted ? 'cancelled' : err.code;
+        const reason = err.diagnostics?.failureReason;
+        if (context && !signal.aborted && err.code === 'quota' && (reason === 'local_pacing' || reason === 'local_busy')) context.localLimit = reason;
         const invalid = err instanceof RequestError;
         const exhausted = err instanceof PoolExhaustedError && err.terminal;
         const type = invalid ? 'invalid_request_error' : exhausted ? 'pool_exhausted' : api === 'messages' ? 'api_error' : 'server_error';

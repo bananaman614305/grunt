@@ -12,6 +12,7 @@ import type { DiagnosticEvent } from './diagnostics.js';
 import { Sources, SourceError, preventReplay } from './source.js';
 import type { ModelRequest, Source, Completion } from './source.js';
 import { createLocalApp } from './api.js';
+import { observeAvailabilityFailure } from './provider-error.js';
 import { bundledRegistry } from '../registry.js';
 import { buildRecoveryAudit } from '../recovery-audit.js';
 
@@ -502,6 +503,40 @@ it.each(['local_pacing', 'local_busy'] as const)('records Grunt %s in the reques
   expect(response.status).toBe(429); expect(response.headers.get('Retry-After')).toBe('7');
   const events = (await value.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
   expect(events.find(row => row.type === 'attempt.finish')).toMatchObject({ source: 'paced', errorCode: 'quota', failureReason, retryAfterSeconds: 7 });
+  expect(sources.status().sources.find(row => row.id === 'paced')?.detail).toContain('not provider quota');
+  const observed = await (await createLocalApp(sources).request('http://127.0.0.1:8788/v1/observe')).text();
+  expect(observed).toContain('not provider quota'); expect(observed).not.toContain('Provider quota or rate limit was reached');
+});
+
+it.each(['local_pacing', 'local_busy'] as const)('falls back past a route whose availability check reports Grunt %s, and says so', async failureReason => {
+  const value = await store();
+  const paced: Source = { id: 'kilo', available: vi.fn(async () => {
+    observeAvailabilityFailure(new SourceError('quota', 'local wait', 30, undefined, { failureReason }));
+    return false;
+  }), complete: vi.fn(async () => ({ text: 'must not answer' })) };
+  const good = source('livekit', async () => ({ text: 'answered' }));
+  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [paced.id, good.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
+  const sources = new Sources([paced, good], { registry: () => registry, random: () => 0 }); sources.setDiagnostics(value);
+  const app = createLocalApp(sources);
+  try {
+    const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'grunt', cwd: await directory(), messages: [{ role: 'user', content: 'hello' }] }) });
+    expect(response.status).toBe(200); expect(response.headers.get('x-grunt-source')).toBe('livekit');
+    expect(paced.complete).not.toHaveBeenCalled();
+    const events = (await value.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
+    expect(events.find(row => row.type === 'route.skip' && row.source === 'kilo')).toMatchObject({ failureReason });
+    expect(sources.status().sources.find(row => row.id === 'kilo')).toMatchObject({ routable: false, detail: expect.stringContaining('not provider quota') });
+  } finally { await sources.close(); }
+});
+
+it('names Grunt pacing in the daemon log instead of quota', async () => {
+  const paced = source('paced', async () => { throw new SourceError('quota', 'local wait', 7, undefined, { failureReason: 'local_pacing' }); });
+  const sources = new Sources([paced]);
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await expect(sources.complete({ model: 'paced', cwd: '/tmp', messages: [{ role: 'user', content: 'hello' }], tools: [], stream: false }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: 7 });
+    expect(logged.mock.calls.flat().join('\n')).toContain('failed (local_pacing)');
+    expect(logged.mock.calls.flat().join('\n')).not.toContain('failed (quota)');
+  } finally { logged.mockRestore(); await sources.close(); }
 });
 
 it('allowlists actor identities without guessing legacy or accepting secret-bearing worker IDs', () => {

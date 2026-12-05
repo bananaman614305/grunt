@@ -14,6 +14,7 @@ import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
 import type { PerchProcessOptions, PerchProcesses } from './perch-process.js';
 import { privateDirFixCommand } from './dependency-hints.js';
+import { observeAvailabilityFailure } from './provider-error.js';
 export { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings } from './perch-process.js';
 export type { PerchACP, PerchProcessOptions, PerchProcesses } from './perch-process.js';
 
@@ -67,6 +68,8 @@ export interface PerchInstallReceipt {
   version: 1; packageVersion: typeof PERCH_VERSION; tarballSha256: typeof PERCH_TARBALL_SHA256;
   npmIntegrity: typeof PERCH_NPM_INTEGRITY;
 }
+// Grunt runs one Perch turn at a time; this is local, not the provider's quota.
+const perchBusy = () => new SourceError('quota', 'Perch is serving another Grunt request (local busy, not provider quota); use another free source', 1, undefined, { failureReason: 'local_busy' });
 const eligibilityError = () => new SourceError('logged_out', 'Perch Starter verification is missing or expired; rerun usegrunt setup');
 function receipt(value: unknown): PerchFreePlanReceipt {
   const r = object(value), checked = typeof r.checkedAt === 'string' ? Date.parse(r.checkedAt) : NaN;
@@ -296,7 +299,11 @@ export class Perch implements Source {
     await verifyPerchStartupIsolation(perchPaths(this.directory).work);
     return readPerchFreePlanReceipt(this.directory);
   }
-  async available() { return this.track((async () => { try { await this.ready(AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15000)])); return !this.shutdown.signal.aborted && !this.busy; } catch { return false; } })()); }
+  async available() { return this.track((async () => { try {
+    await this.ready(AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15000)]));
+    if (this.busy) observeAvailabilityFailure(perchBusy());
+    return !this.shutdown.signal.aborted && !this.busy;
+  } catch { return false; } })()); }
   async healthCheck() {
     return this.track((async () => { try {
       const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(30000)]), r = await this.ready(signal);
@@ -306,7 +313,7 @@ export class Perch implements Source {
   }
   async complete(request: ModelRequest, caller: AbortSignal): Promise<Completion> { return this.track(this.completeOnce(request, caller)); }
   private async completeOnce(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
-    if (this.busy) throw new SourceError('quota', 'Perch is serving another Grunt request (local busy, not provider quota); use another free source', 1, undefined, { failureReason: 'local_busy' });
+    if (this.busy) throw perchBusy();
     this.busy = true;
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(Math.min(this.options.timeout ?? PERCH_TIMEOUT_MS, PERCH_TIMEOUT_MS))]);
     let workspace: Awaited<ReturnType<typeof requestWorkspace>> | undefined, session: Awaited<ReturnType<typeof openSession>> | undefined, inferenceStarted = false;
