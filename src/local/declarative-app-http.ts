@@ -148,14 +148,15 @@ export class LocalHttpApp {
 
   async complete(options: {
     id: string; key: string; program: string; transport: Transport; paths: AppSandboxPaths; spec: SandboxMountSpec;
-    backend: SandboxBackend; sandboxNode: string; request: ModelRequest; model: string; signal: AbortSignal;
+    backend: SandboxBackend; sandboxNode: string; request: ModelRequest; model: string; signal: AbortSignal; hasProjectInstructions: boolean;
     dispatch(): void; retainWorkspace(): void; classify(text: string): SourceError;
   }) {
     const { id, transport, request, signal } = options;
     const validators = compileToolSchemas(request.tools, `${id} rejected a function tool schema`);
     clearTimeout(this.idle);
     try {
-      if (this.server?.key !== options.key || this.server.stopped.aborted) await this.close();
+      // The app can load and cache project instructions at startup.
+      if (options.hasProjectInstructions || this.server?.key !== options.key || this.server.stopped.aborted) await this.close();
       const server = this.server ?? await this.start(options);
       const active = AbortSignal.any([signal, server.stopped]);
       active.throwIfAborted();
@@ -199,8 +200,11 @@ export class LocalHttpApp {
         historyMessages: [request.messages],
         onInvalidCalls() { throw new SourceError('upstream', `${id} returned an invalid native tool call`); }
       });
-      this.idle = setTimeout(() => { void server.stop(); }, transport.idleTimeoutMs ?? 60000);
-      this.idle.unref();
+      if (options.hasProjectInstructions) await server.stop();
+      else {
+        this.idle = setTimeout(() => { void server.stop(); }, transport.idleTimeoutMs ?? 60000);
+        this.idle.unref();
+      }
       result.free = true;
       result.servedModel = options.model;
       return result;

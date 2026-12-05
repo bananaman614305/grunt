@@ -328,7 +328,10 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
   const context = messages.filter(m => ['system', 'developer'].includes(m.role) || /<environment_context>|# Environment/.test(messageText(m.content))).map(m => messageText(m.content)).join('\n');
   const namedCwd = typeof body.cwd === 'string' ? body.cwd : workingDirectory(context);
   const rawTurns = api === 'responses' ? (typeof original.input === 'string' ? [{ role: 'user', content: original.input }] : array(original.input)) : array(original.messages);
-  const userMessages = rawTurns.map(object).filter(m => (m.role === 'user' || (api === 'responses' && !m.role && !m.type))).map(m => typeof m.content === 'string' ? userText(m.content) : array(m.content).map(object).filter(b => b.type === 'text' || b.type === 'input_text').map(b => userText(String(b.text ?? ''))).filter(t => t.length > 0).join('\n')).filter(t => t.length > 0);
+  const userMessages = rawTurns.map(object).filter(m => (m.role === 'user' || (api === 'responses' && !m.role && !m.type)))
+    .map(m => userText(typeof m.content === 'string' ? m.content : array(m.content).map(object)
+      .filter(b => b.type === 'text' || b.type === 'input_text').map(b => String(b.text ?? ''))))
+    .filter(t => t.length > 0);
   const sessionId = bodySessionId(original);
   const cwdSource = namedCwd !== undefined ? 'request' : fallback !== undefined ? 'fallback' : 'scratch';
   const cwd = namedCwd ?? fallback ?? scratchCwd(sessionId ? `session:${sessionId}` : (userMessages[0] ?? ''));

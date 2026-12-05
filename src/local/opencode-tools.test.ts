@@ -18,7 +18,9 @@ beforeEach(async () => {
   await writeFile(join(directory, 'opencode'), '#!' + process.execPath + '\n' + `
     const { OPENCODE_CONFIG, OPENCODE_CONFIG_CONTENT, OPENCODE_AUTH_CONTENT, OPENCODE_DB,
       OPENCODE_DISABLE_PROJECT_CONFIG, OPENCODE_DISABLE_DEFAULT_PLUGINS, XDG_CONFIG_HOME } = process.env;
-    require('node:fs').appendFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2),
+    const fs = require('node:fs');
+    const agents = fs.existsSync('AGENTS.md') ? {text: fs.readFileSync('AGENTS.md', 'utf8'), mode: fs.statSync('AGENTS.md').mode & 511} : null;
+    fs.appendFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2), agents,
       OPENCODE_CONFIG, OPENCODE_CONFIG_CONTENT, OPENCODE_AUTH_CONTENT, OPENCODE_DB,
       OPENCODE_DISABLE_PROJECT_CONFIG, OPENCODE_DISABLE_DEFAULT_PLUGINS, XDG_CONFIG_HOME }) + '\\n');
     console.log('http://127.0.0.1:19780');
@@ -87,6 +89,27 @@ it('sends one isolated inference request for a plain completion', async () => {
   await expect(driver.complete({ ...request, messages, tools: [] }, AbortSignal.timeout(3000))).resolves.toEqual({ text: 'Plain answer.' });
   expect(prompts.map(p => p.text)).toEqual(['  My latest question.\n']);
   expect(sessions).toEqual([{ title: 'grunt', permission: [{ permission: '*', pattern: '*', action: 'deny' }] }]);
+  const launch = JSON.parse((await readFile(join(directory, 'launches'), 'utf8')).trim());
+  expect(launch.agents).toBeNull();
+});
+
+it('starts parallel workers with only their own project instructions', async () => {
+  const first = backend(() => reply('First answer.'));
+  const second = backend(() => reply('Second answer.'));
+  const signal = AbortSignal.timeout(5000);
+  const run = (driver: OpenCode, text: string) => driver.complete({ ...request, tools: [], messages: [
+    { role: 'user', content: `# AGENTS.md instructions for /tmp\n\n<INSTRUCTIONS>\n${text}\n</INSTRUCTIONS>` },
+    { role: 'user', content: 'Greet me.' }
+  ] }, signal);
+  try {
+    await Promise.all([run(first.driver, ' First rule.\n'), run(second.driver, 'Second rule.  ')]);
+    const launches = (await readFile(join(directory, 'launches'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(launches).toHaveLength(2);
+    expect(launches.find(launch => launch.cwd === first.prompts[0]?.cwd)?.agents).toEqual({ text: ' First rule.\n', mode: 0o600 });
+    expect(launches.find(launch => launch.cwd === second.prompts[0]?.cwd)?.agents).toEqual({ text: 'Second rule.  ', mode: 0o600 });
+    for (const launch of launches) expect(JSON.parse(launch.OPENCODE_CONFIG_CONTENT).instructions).toEqual([join(launch.cwd, 'AGENTS.md')]);
+    expect([...first.prompts, ...second.prompts].map(p => p.text)).toEqual(['Greet me.', 'Greet me.']);
+  } finally { await Promise.all([first.driver.close(), second.driver.close()]); }
 });
 
 it('surfaces Retry-After on a quota refusal without trying another model', async () => {

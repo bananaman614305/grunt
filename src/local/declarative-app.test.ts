@@ -184,10 +184,11 @@ process.stdin.on('data', chunk => {
 
 const httpFixture = `#!/usr/bin/env node
 const { createServer } = require('node:http');
-const { writeFileSync } = require('node:fs');
+const { existsSync, readFileSync, writeFileSync } = require('node:fs');
 const { randomUUID } = require('node:crypto');
 const [port, host] = process.argv.slice(2);
 const id = randomUUID();
+const agents = existsSync('AGENTS.md') ? readFileSync('AGENTS.md', 'utf8') : null;
 let turn = 0;
 const server = createServer(async (req, res) => {
   if (req.url === '/health') { res.writeHead(204).end(); return; }
@@ -195,6 +196,11 @@ const server = createServer(async (req, res) => {
   for await (const part of req) raw += part;
   const body = JSON.parse(raw);
   const prompt = body.messages.at(-1).content;
+  if (prompt === 'inspect project rules') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({model:body.model,choices:[{message:{content:JSON.stringify({agents, messages:body.messages})},finish_reason:'stop'}]}));
+    return;
+  }
   if (prompt === 'policy refusal') {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { refusal: 'Refused' } }] }) + '\\n\\n');
@@ -322,6 +328,27 @@ it.skipIf(!realBwrap)('stops on native SSE refusal and falls back on an HTTP acc
     expect(backup.complete).toHaveBeenCalledOnce();
     expect(complete.mock.calls.map(([request]) => request.messages[0]?.content)).toEqual(['policy refusal', 'access denial']);
   } finally { await pool.close(); }
+});
+
+it.skipIf(!realBwrap)('starts a fresh HTTP app for each set of project rules and discards that workspace', async () => {
+  const { source, chat, paths } = await setupTransport(localHttp, httpFixture, realBwrap!);
+  const run = async (rules?: string) => {
+    const user = { role: 'user', content: 'inspect project rules' };
+    const messages = rules === undefined ? [user] : [
+      { role: 'user', content: `# AGENTS.md instructions for /project\n\n<INSTRUCTIONS>\n${rules}\n</INSTRUCTIONS>` }, user
+    ];
+    const response = await chat(user.content, { messages });
+    expect(response.status).toBe(200);
+    expect(JSON.parse((await response.json()).choices[0].message.content)).toEqual({ agents: rules ?? null, messages: [user] });
+  };
+  try {
+    await run();
+    await run('  First rule.\n');
+    expect(await readdir(paths.tmp)).toEqual([]);
+    await run('Second rule.');
+    expect(await readdir(paths.tmp)).toEqual([]);
+    await run();
+  } finally { await source.close(); }
 });
 
 it.skipIf(!realBwrap)('rejects a wildcard listener even when the sandbox app announces a loopback address', async () => {
@@ -780,9 +807,10 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       'if (prompt === "FAIL_AFTER_DISPATCH") { console.error("unexpected crash"); process.exit(1); }',
       'if (prompt === "QUOTA_HIT") { console.error("Daily quota exceeded"); process.exit(1); }',
       `const leakedProject = fs.existsSync(${JSON.stringify(join(hostProjectDir, '.env'))});`,
+      'const rules = fs.existsSync("AGENTS.md") ? fs.readFileSync("AGENTS.md", "utf8") : null;',
       'console.log(JSON.stringify({',
       '  session_id: resume || "sess_001",',
-      '  reply: { text: `echo:${prompt}|resume:${resume || "none"}|leaked:${leakedProject}` }',
+      '  reply: { text: `echo:${prompt}|resume:${resume || "none"}|leaked:${leakedProject}|rules:${JSON.stringify(rules)}` }',
       '}));'
     ].join('\n') + '\n';
     const archiveBytes = await packCliTarGz('mock-cli', cliScript);
@@ -865,11 +893,14 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     const r1 = await source.complete({
       model: adapter.id,
       cwd: hostProjectDir,
-      messages: [{ role: 'user', content: 'first task' }],
+      messages: [
+        { role: 'user', content: '# AGENTS.md instructions for /project\n\n<INSTRUCTIONS>\nFirst-turn instructions.\n</INSTRUCTIONS>' },
+        { role: 'user', content: 'first task' }
+      ],
       tools: [],
       stream: false
     }, AbortSignal.timeout(15000));
-    expect(r1.text).toBe('echo:first task|resume:none|leaked:false');
+    expect(r1.text).toBe('echo:first task|resume:none|leaked:false|rules:"First-turn instructions."');
 
     // Turn 2: continues with session_id sess_001
     const r2 = await source.complete({
@@ -878,12 +909,13 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       messages: [
         { role: 'user', content: 'first task' },
         { role: 'assistant', content: r1.text },
+        { role: 'user', content: '# AGENTS.md instructions for /project\n\n<INSTRUCTIONS>\nSecond-turn instructions.\n</INSTRUCTIONS>' },
         { role: 'user', content: 'follow up' }
       ],
       tools: [],
       stream: false
     }, AbortSignal.timeout(15000));
-    expect(r2.text).toBe('echo:follow up|resume:sess_001|leaked:false');
+    expect(r2.text).toBe('echo:follow up|resume:sess_001|leaked:false|rules:"Second-turn instructions."');
 
     // Delegated post-dispatch crash is marked replay-unsafe
     try {
