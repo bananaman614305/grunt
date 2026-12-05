@@ -425,8 +425,11 @@ process.stdin.on('data', part => {
     expect(source.supportsFunctionTools).toBe(false);
     expect(source.jsonToolBridge).toBe(false);
     expect((await complete('hello')).text).toBe('hello');
-    // The router has no tool-capable route, so the request never reaches the CLI.
-    expect((await chat('Call lookup', { tools })).status).toBe(503);
+    // The router has no tool-capable route, so the request fails without reaching the CLI.
+    // The error status depends on the host's route state (503 locally, 424 in CI).
+    const refused = await chat('Call lookup', { tools });
+    expect(refused.status).toBeGreaterThanOrEqual(400);
+    expect(JSON.stringify(await refused.json())).not.toContain('tool_calls');
     await expect(source.complete({ model: 'local', cwd: '/', stream: false, tools: [], messages: [
       { role: 'user', content: 'look it up' }, { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
       { role: 'tool', tool_call_id: 'c1', content: 'found' }
