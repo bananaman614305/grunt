@@ -8,6 +8,7 @@ import type { FreeApiGrant } from './free-api.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 import { MetadataFlights } from './metadata-flight.js';
+import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 
 const { model, prefix } = FREE_API_PROVIDERS.numes;
 export const NUMES_DEEPSEEK_FLASH_MODEL = 'deepseek/deepseek-v4.1-flash:free';
@@ -92,7 +93,11 @@ export class Numes implements Source {
     const response = await diagnosticFetch(this.fetcher, this.id, 'account')(`${base}${prefix}/key`, {
       headers, redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(5000), ...(signal ? [signal] : [])])
     });
-    if (!response.ok) { await response.body?.cancel(); return undefined; }
+    if (!response.ok) {
+      await response.body?.cancel();
+      observeAvailabilityFailure(classifyHttpFailure({ source: 'Numes', status: response.status, endpointLabel: 'account', httpMethod: 'GET' }));
+      return undefined;
+    }
     const { data } = await response.json() as { data?: Key };
     // Owner, 22 Nov: an uncapped key is fine. Every request still pins zero
     // prices and is rejected unless Numes reports a zero cost.
@@ -125,7 +130,11 @@ export class Numes implements Source {
       const response = await diagnosticFetch(this.fetcher, this.id, 'models')(`${base}${prefix}/models`, {
         headers, redirect: 'error', signal
       });
-      if (!response.ok) { await response.body?.cancel(); return undefined; }
+      if (!response.ok) {
+        await response.body?.cancel();
+        observeAvailabilityFailure(classifyHttpFailure({ source: 'Numes', status: response.status, endpointLabel: 'models', httpMethod: 'GET' }));
+        return undefined;
+      }
       const { data } = await response.json() as { data?: Offer[] };
       return Array.isArray(data) ? data : [];
     }, caller);
@@ -147,7 +156,13 @@ export class Numes implements Source {
       if (!data) return false;
       return admitted.includes(model) && data.some(entry => entry.id === model && freeOffer(entry))
         || (admitted.includes(NUMES_DEEPSEEK_FLASH_MODEL) && deepSeekKey(key) && await this.deepSeekAvailable(base, headers, signal));
-    } catch { return false; }
+    } catch (error) {
+      observeAvailabilityFailure(error instanceof SourceError ? error : new SourceError(
+        error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'upstream',
+        'Numes verification failed'
+      ));
+      return false;
+    }
   }
 
   private async checkedCompletion(input: RequestInfo | URL, init?: RequestInit) {

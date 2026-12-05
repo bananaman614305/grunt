@@ -103,7 +103,7 @@ it.each([
 
 it('uses the local Squire browser driver and approved vault capture', async () => {
   const squire = new BrowserSquire();
-  const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', session_id: 'signup' });
+  const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', captured: true, session_id: 'signup' });
   await squire.runs.start({ service: 'groq', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
   expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ url: 'https://console.groq.com/keys', goal: expect.stringContaining('operate_extract') }));
   call.mockResolvedValue({ base_url: 'https://egress.squire.test/v1', token: 'synthetic-grant' });
@@ -157,7 +157,7 @@ it.each([true, false])('explicit Kilo setup connects once, provisioning only whe
 
 it('uses the Kilo profile and gateway grant metadata for explicit signup', async () => {
   const squire = new BrowserSquire();
-  const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', session_id: 'signup' });
+  const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', captured: true, session_id: 'signup' });
   await squire.runs.start({ service: 'kilo', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
   expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({
     url: 'https://app.kilo.ai/profile', goal: expect.stringContaining('api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"]')

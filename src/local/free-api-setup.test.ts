@@ -89,7 +89,7 @@ it.each(['runcrate'] as const)('opens %s in the browser only after the provider 
     expect(goal).not.toMatch(/free tokens|allowance|DeepSeek-V4.1-Flash/);
     expect(goal).toContain('["api.runcrate.ai", "www.runcrate.ai"]');
     expect(goal).toContain('Capture an existing key where the site shows its value');
-    return { session_id: `${provider}-session`, status: 'complete' };
+    return { session_id: `${provider}-session`, status: 'complete', captured: true };
   });
   const lines: string[] = [];
   await expect(setup(line => lines.push(line), [provider], { directory })).resolves.toEqual({});

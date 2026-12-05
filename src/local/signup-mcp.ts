@@ -677,6 +677,7 @@ export async function persistCapturedCredential(input: {
   registry?: Registry;
   fallbackUrl?: string;
   stageInMemory?: boolean;
+  stagedMeta?: { service?: string; label?: string; allowed_hosts?: readonly string[] };
   storeInMemory?: (grant: InMemoryCapturedGrant) => void;
 }): Promise<PersistedCaptureSummary | undefined> {
   if (input.credential.kind !== 'api_key') return undefined;
@@ -693,7 +694,13 @@ export async function persistCapturedCredential(input: {
     const origin = validateDirectOrigin(vaultProvider, defaultProviderOrigin(vaultProvider));
     if (input.stageInMemory) {
       if (!input.storeInMemory) throw new Error('Free account key capture requires an in-process signup');
-      input.storeInMemory({ provider: vaultProvider, base_url: origin, token: secret, label: 'grunt', allowed_hosts: [new URL(origin).hostname] });
+      input.storeInMemory({
+        provider: vaultProvider,
+        base_url: origin,
+        token: secret,
+        label: input.stagedMeta?.label ?? 'grunt',
+        allowed_hosts: input.stagedMeta?.allowed_hosts ? [...input.stagedMeta.allowed_hosts] : [new URL(origin).hostname]
+      });
       return { provider: vaultProvider, origin, storedInVault: false };
     }
     await writeVaultEntry(vaultProvider, { api_key: secret, origin, source: 'squire' }, directory);
@@ -867,6 +874,7 @@ export async function openEmbeddedSignupSession(
     registry?: Registry;
     signal?: AbortSignal;
     stageInMemory?: boolean;
+    stagedMeta?: { service?: string; label?: string; allowed_hosts?: readonly string[] };
     storeInMemory?: (grant: InMemoryCapturedGrant) => void;
     onCaptured?: (summary: PersistedCaptureSummary) => void;
     onProgress?: (message: string, data?: Record<string, unknown>) => Promise<void> | void;
@@ -906,6 +914,7 @@ export async function openEmbeddedSignupSession(
             ...(options.registry ? { registry: options.registry } : {}),
             ...(options.url ? { fallbackUrl: options.url } : {}),
             ...(options.stageInMemory ? { stageInMemory: true } : {}),
+            ...(options.stagedMeta ? { stagedMeta: options.stagedMeta } : {}),
             ...(options.storeInMemory ? { storeInMemory: options.storeInMemory } : {})
           });
           if (summary) options.onCaptured?.(summary);
@@ -1223,10 +1232,80 @@ export async function signupMcp(input: Parameters<SignupAgent>[0]) {
   };
 }
 
-export function guardedSignupChoice(key: string, label: unknown) {
+export interface GuardedSignupChoiceOptions {
+  allowKeyReplacement?: boolean;
+  /** Exact full key name(s)/label(s) of the rejected credential. Required before any rotation is permitted. */
+  replacementKeyNames?: readonly string[];
+  /** Optional observed row label when the control button itself is a bare rotation action inside a specific key row. */
+  rowText?: string;
+}
+
+const UNSAFE_REPLACEMENT_WORDS = /\b(?:password|passcode|passphrase|account|2fa|mfa|totp|email|phone|profile|workspace|org|organization|team|session|settings|preferences|production|prod|staging|personal|primary|default|master|live|close|cancel)\b/i;
+
+function normalizeKeyIdentity(value: string): string {
+  return value
+    .trim()
+    .replace(/^["'`({\[]+|["'`)}\]]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+const BARE_ROTATION_LABEL = /^(?:rotate|regenerate|roll|reset)\s+(?:the\s+)?(?:api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|key|token)$/i;
+
+function visibleControlLabel(rawLabel: string): string {
+  const firstSegment = rawLabel.split('|')[0]!.trim();
+  return firstSegment.startsWith('@') ? firstSegment.slice(1).trim() : firstSegment;
+}
+
+function extractRotationKeyIdentity(rawLabel: string): string | undefined {
+  const visible = visibleControlLabel(rawLabel);
+  if (!visible || BARE_ROTATION_LABEL.test(visible)) return undefined;
+  const patterns = [
+    // "Rotate API key for grunt-free-kilo", "Reset key: grunt-free-kilo", "Roll access token of grunt"
+    /^(?:rotate|regenerate|roll|reset)\s+(?:the\s+)?(?:api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|key|token)\s*(?:for|of|:|\s+-\s+|\s*—\s*)\s*(?:the\s+)?(.+?)$/i,
+    // "Regenerate grunt-free-kilo API key", "Reset grunt key"
+    /^(?:rotate|regenerate|roll|reset)\s+(?:the\s+)?(.+?)\s+(?:api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|key|token)$/i,
+    // "grunt-free-kilo: Rotate API key", "grunt-free-kilo - Regenerate key"
+    /^(.+?)\s*(?::|\s+-\s+|\s*—\s*)\s*(?:rotate|regenerate|roll|reset)\s+(?:the\s+)?(?:api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|key|token)$/i
+  ];
+  for (const pattern of patterns) {
+    const match = visible.match(pattern);
+    if (match?.[1]) {
+      const identity = normalizeKeyIdentity(match[1]);
+      if (identity) return identity;
+    }
+  }
+  return undefined;
+}
+
+export function guardedSignupChoice(key: string, label: unknown, options: GuardedSignupChoiceOptions = {}) {
   if (typeof label !== 'string' || !label.trim()) return false;
   const text = label.replace(/[_|-]/g, ' ');
   const choice = `${key} ${text}`.replace(/[_-]/g, ' ');
-  // Only spending money or changing an existing key is refused.
-  return !/\b(?:billing|payment|credit card|upgrade|premium|subscription|paid|purchase|buy|top up|revoke|rotate|regenerate|roll|reset|delete)\b/i.test(choice);
+  if (/\b(?:billing|payment|credit card|upgrade|premium|subscription|paid|purchase|buy|top up|delete|revoke|close account|cancel plan)\b/i.test(choice)) {
+    return false;
+  }
+  if (/\b(?:rotate|regenerate|roll|reset)\b/i.test(choice)) {
+    if (!options.allowKeyReplacement) return false;
+    const expectedNames = (options.replacementKeyNames ?? [])
+      .map(normalizeKeyIdentity)
+      .filter(Boolean);
+    // Without an established full rejected key identity, block rotation (creating a new key remains allowed).
+    if (!expectedNames.length) return false;
+    if (UNSAFE_REPLACEMENT_WORDS.test(choice)) return false;
+    // Key identity must come from the observed control label or explicit key row, never from the control ID (`key`).
+    const extracted = extractRotationKeyIdentity(label);
+    if (extracted !== undefined) {
+      return expectedNames.includes(extracted);
+    }
+    const visible = visibleControlLabel(label);
+    if (options.rowText && BARE_ROTATION_LABEL.test(visible)) {
+      const rowNorm = normalizeKeyIdentity(options.rowText);
+      if (!rowNorm || UNSAFE_REPLACEMENT_WORDS.test(rowNorm.replace(/[_-]+/g, ' '))) return false;
+      return expectedNames.includes(rowNorm);
+    }
+    return false;
+  }
+  return true;
 }

@@ -99,10 +99,11 @@ export function start(env = process.env) {
   const port = positive(gruntEnv('PORT', env), 8788);
   if (port > 65535) throw new Error('GRUNT_PORT must be at most 65535. Set GRUNT_PORT to 1-65535 (or unset it), then run: usegrunt setup');
   // Open routes (docs/router.md): listed, not scout-retired or router-retired, and configured.
-  const routable = (id: string) => {
+  const listedAndSupported = (id: string) => {
     const adapter = registry.adapters.find(adapter => adapter.id === id);
-    return !!adapter && isSupportedAdapter(adapter) && !scoutRetired(adapter) && !sources.pending.has(id) && !sources.retired(id);
+    return !!adapter && isSupportedAdapter(adapter) && !scoutRetired(adapter) && !sources.retired(id);
   };
+  const routable = (id: string) => listedAndSupported(id) && !sources.pending.has(id);
   const configuredAccess = async (source: Source) => {
     if (!routable(source.id)) return false;
     try { return await sources.available(source); }
@@ -114,6 +115,7 @@ export function start(env = process.env) {
   const firstSignals = refreshSignals();
   const recovery = new SourceRecovery({ directory, signupWeight: id => signals.signup(id), registry: () => registry, maxOpenRoutes,
     eligible: id => routable(id) && recommendedAdapters(registry).some(adapter => adapter.id === id),
+    resignupEligible: id => listedAndSupported(id) && sources.sources.some(source => source.id === id && !source.refusalRecorded?.()),
     candidates: async () => {
       await firstSignals;
       const ids: string[] = [];
@@ -157,7 +159,11 @@ export function start(env = process.env) {
     if (options?.exhausted) recovery.exhausted();
     else recovery.trigger();
   });
-  sources.setRouteDropped(() => { if (acquireAccounts) void recovery.lowRoutes(); });
+  sources.setRouteDropped(id => {
+    if (!acquireAccounts) return;
+    if (sources.needsKeyReplacement(id)) recovery.queueResignup(id);
+    void recovery.lowRoutes();
+  });
   sources.setDemandPressure(({ reason, source, activeRequests }) => {
     if (!acquireAccounts) return;
     if (reason === 'low_quota') {

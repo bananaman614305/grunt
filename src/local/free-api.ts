@@ -12,6 +12,7 @@ import { quotaObject, quotaRetryAfter } from './quota-timing.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch, extractErrorName, extractNetworkCode } from './diagnostic-types.js';
 import { createActivityTimeout } from './http-transport.js';
 import { isVaultProvider, readVaultGrant } from './vault.js';
+import { attachCredentialFingerprint } from './dead-key.js';
 
 // Low-level pinned clients. Production wrappers add provider-specific access
 // receipts, quota checks and data-sharing consent before enabling a route.
@@ -152,13 +153,13 @@ export class FreeApi implements Source {
         if (response.status === 429 && this.options.parseQuotaDelay) {
           retry = await this.options.parseQuotaDelay(response, retry);
         } else await response.body?.cancel();
-        throw classifyHttpFailure({
+        throw attachCredentialFingerprint(classifyHttpFailure({
           source: this.id,
           status: response.status,
           ...(retry === undefined ? {} : { retryAfter: retry }),
           httpMethod: 'POST',
           endpointLabel: 'chat.completions'
-        });
+        }), grant);
       }
       const verifyModel = this.options.verifyModel;
       const verifyUsage = this.options.verifyUsage;

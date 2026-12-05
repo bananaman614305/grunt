@@ -131,12 +131,16 @@ export async function setupBeatAPI(options: BeatAPISetupOptions): Promise<'reuse
       try { await connectCredential(before[0]); return; }
       catch (error) { if (signal.aborted) throw failure(); if (isAccountRefusal(error)) throw error; }
     }
-    await bounded(() => options.squire.signup('beatapi', 'https://beatapi.io/dashboard/apikeys',
-      `Use the personal Google identity already connected to Squire, or the same user's already linked GitHub identity, to sign in to the ordinary BeatAPI account. Reuse this account; never create another account, rotate a key or reset it. Go straight to API keys; do not open Credits & billing. Never change billing, top up, add a card or buy anything; stop on refusal. Reuse the Grunt-owned key named grunt where available. Stop if more than one key has that name. Create one grunt key only if no key with that name exists. For that owned key, set Usage restrictions to allow exactly ${BEATAPI_MODELS.join(' and ')} if both are offered; if the free GLM ID is unavailable, allow only ${BEATAPI_MODEL}. Leave all other key settings alone. Never modify an unrelated key. Read the saved restrictions back in the normal dashboard and confirm no other model is allowed. Reuse the corresponding existing vault credential or capture the new key using operate_extract directly into this user's Squire vault with service beatapi, label ${BEATAPI_STORE.label}, api_hosts ["${BEATAPI_STORE.api_hosts[0]}"], auth_shape bearer. Never display, return, fetch or log any raw credential. The user approved BeatAPI's current grouped data-sharing policy; accept required ordinary terms and sharing disclosures only, leave optional marketing off. No Discord, school approval or payment verification. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Complete only after verifying the saved allowlist and confirming that the Grunt-owned credential is in the vault.`), signal);
-    const credentials = await fresh();
-    const credential = credentials[0];
-    if (!credential || credentials.length !== 1 || (before[0] && before[0].reference !== credential.reference)) throw failure();
-    await connectCredential(credential);
+    const runSignup = async () => {
+      await bounded(() => options.squire.signup('beatapi', 'https://beatapi.io/dashboard/apikeys',
+        `Use the personal Google identity already connected to Squire, or the same user's already linked GitHub identity, to sign in to the ordinary BeatAPI account. Reuse this account; never create another account, rotate a key or reset it. Go straight to API keys; do not open Credits & billing. Never change billing, top up, add a card or buy anything; stop on refusal. Reuse the Grunt-owned key named grunt where available. Stop if more than one key has that name. Create one grunt key only if no key with that name exists. For that owned key, set Usage restrictions to allow exactly ${BEATAPI_MODELS.join(' and ')} if both are offered; if the free GLM ID is unavailable, allow only ${BEATAPI_MODEL}. Leave all other key settings alone. Never modify an unrelated key. Read the saved restrictions back in the normal dashboard and confirm no other model is allowed. Reuse the corresponding existing vault credential or capture the new key using operate_extract directly into this user's Squire vault with service beatapi, label ${BEATAPI_STORE.label}, api_hosts ["${BEATAPI_STORE.api_hosts[0]}"], auth_shape bearer. Never display, return, fetch or log any raw credential. The user approved BeatAPI's current grouped data-sharing policy; accept required ordinary terms and sharing disclosures only, leave optional marketing off. No Discord, school approval or payment verification. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Complete only after verifying the saved allowlist and confirming that the Grunt-owned credential is in the vault.`), signal);
+      const credentials = await fresh();
+      const credential = credentials[0];
+      if (!credential || credentials.length !== 1 || (before[0] && before[0].reference !== credential.reference)) throw failure();
+      await connectCredential(credential);
+    };
+    if (options.squire.withStagedCapture) await options.squire.withStagedCapture('beatapi', runSignup);
+    else await runSignup();
   } catch (error) {
     if (isAccountRefusal(error) && !signal.aborted) throw await recordProviderRefusal(options.directory, 'beatapi', error);
     throw failure();

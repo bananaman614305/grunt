@@ -12,6 +12,7 @@ import { SourceError } from './source-contract.js';
 import { acceptedDataSharing, DATA_SHARING_POLICIES, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
 import type { Source } from './source-contract.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { hasDeadKey } from './dead-key.js';
 import { setupFailureReason } from './setup-failure.js';
 import { SQUIRE_CONNECT_COMMAND, gitInstallCommand, python312InstallCommand, uvInstallCommand } from './dependency-hints.js';
 
@@ -263,9 +264,9 @@ export async function setupFallbacks(options: {
         options.notify('OpenCode free model check failed or signup was refused. Rerun usegrunt setup after repairing OpenCode; other routes remain available.');
       } },
       kilo: async () => { try {
-        if (options.kiloAccount) {
+        if (options.kiloAccount || await hasDeadKey(options.directory, 'kilo')) {
           await connect();
-          await bootstrapKilo(squire as SetupSquire, options.directory, options.notify);
+          await bootstrapKilo(squire as SetupSquire, options.directory, options.notify, { ...(options.signal ? { signal: options.signal } : {}) });
           return;
         }
         await (options.setupProvider ?? setup)(options.notify, ['kilo'], { squire: squire as SetupSquire, directory: options.directory, dataSharingApproved: approved, ...(options.registry ? { registry: options.registry } : {}), ...(options.signal ? { signal: options.signal } : {}) });

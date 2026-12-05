@@ -9,7 +9,7 @@ afterEach(() => { vi.restoreAllMocks(); });
 
 async function driveCalls(provider: string, url: string, options: { facts?: Record<string, string>; registry?: Registry; goal?: string } = {}) {
   const squire = new BrowserSquire({ registry: () => options.registry ?? historicalRegistry() });
-  const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', session_id: `${provider}-session` } : {});
+  const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', captured: true, session_id: `${provider}-session` } : {});
   await squire.signup(provider, url, options.goal ?? 'Sign in and capture one API key.', options.facts);
   return call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => args as Record<string, unknown>);
 }
@@ -106,7 +106,7 @@ it('gives each Zro creation a readable UTC minute key name with no random suffix
   vi.useFakeTimers({ toFake: ['Date'] });
   try {
     const squire = new BrowserSquire();
-    const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', session_id: 'zro-session' } : {});
+    const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', captured: true, session_id: 'zro-session' } : {});
     const facts = () => call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => (args as Record<string, unknown>).facts);
     vi.setSystemTime(new Date('2026-11-23T14:13:02Z'));
     await squire.runs.start({ service: 'zro', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none', idempotency_key: 'grunt-free-zro' });
@@ -142,7 +142,7 @@ it.each(['complete', 'dropped', 'error'])('reports one actual signup outcome for
 
 it('reports legacy provisioning outcomes through the same browser lifecycle', async () => {
   const signedUp = vi.fn(), squire = new BrowserSquire({ signedUp });
-  vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', session_id: 'synthetic-session' } : {});
+  vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', captured: true, session_id: 'synthetic-session' } : {});
   await squire.runs.start({ service: 'zro', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none', idempotency_key: 'synthetic' });
   expect(signedUp.mock.calls).toEqual([['zro', true]]);
 });

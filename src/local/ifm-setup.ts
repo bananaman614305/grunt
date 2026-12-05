@@ -35,7 +35,8 @@ export async function setupIfm({ directory, squire, notify, connect, signal, bac
     label: IFM_STORE.label,
     host: IFM_HOST,
     exactHost: true,
-    displayName: 'IFM'
+    displayName: 'IFM',
+    directory
   });
   if (!matches.length) throw new Error('IFM needs a key you created yourself, stored in Trusty Squire as service ifm, label Grunt Free, host api.ifm.ai');
   signal?.throwIfAborted();

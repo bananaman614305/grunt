@@ -68,6 +68,7 @@ export interface RecoveryOptions {
   maxOpenRoutes?: number;
   signupWeight?: (id: string) => number;
   eligible?: (id: string) => boolean;
+  resignupEligible?: (id: string) => boolean;
   // Signup driver selection follows docs/router.md.
   driver?: () => Promise<SignupAgent | undefined>;
   notify?: (line: string) => void;
@@ -101,7 +102,31 @@ export class SourceRecovery {
   private readonly abort = new AbortController();
   private failed = new Set<string>();
   private failedSinceSync = new Set<string>();
+  private resignupQueue = new Set<string>();
+  private activeResignup: string | undefined;
+  private syncEpoch = 0;
   constructor(private options: RecoveryOptions) {}
+  queuedResignups(): readonly string[] { return [...this.resignupQueue]; }
+  private hasReadyResignup(): boolean {
+    for (const id of this.resignupQueue) {
+      if (!this.failedSinceSync.has(id)) return true;
+    }
+    return false;
+  }
+  /**
+   * Queue one deduped background re-signup for a source whose saved key was
+   * rejected. Runs on the existing background recovery loop without blocking requests.
+   * Keeps the source pending through its attempt and retires it only after
+   * verified installation; failed attempts stay queued for the next sync pass.
+   */
+  queueResignup(id: string): boolean {
+    if (this.abort.signal.aborted || this.resignupQueue.has(id) || this.activeResignup === id) return false;
+    this.resignupQueue.add(id);
+    this.failedSinceSync.delete(id);
+    this.demandEmptyUntil = 0;
+    this.start('demand');
+    return true;
+  }
   private reserveTarget(): number {
     return this.options.maxOpenRoutes !== undefined && Number.isInteger(this.options.maxOpenRoutes) && this.options.maxOpenRoutes > 0
       ? this.options.maxOpenRoutes : RESERVE_CODING_ROUTES;
@@ -118,6 +143,7 @@ export class SourceRecovery {
   exhausted(): void { this.trigger({ exhausted: true }); }
   // After each registry sync: a full pass, and failed signups may be tried again.
   synced(): void {
+    this.syncEpoch++;
     this.failedSinceSync.clear();
     this.demandEmptyUntil = 0;
     this.trigger();
@@ -164,8 +190,8 @@ export class SourceRecovery {
       console.error(`grunt recovery stopped: ${error instanceof Error ? error.message : 'unknown error'}`);
     }).finally(() => {
       this.running = undefined;
-      if (this.hasUnhandledExhaustion() && !this.abort.signal.aborted) {
-        this.launch('exhausted');
+      if ((this.hasUnhandledExhaustion() || this.hasReadyResignup()) && !this.abort.signal.aborted) {
+        this.launch(this.hasUnhandledExhaustion() ? 'exhausted' : 'demand');
       }
     });
   }
@@ -181,8 +207,17 @@ export class SourceRecovery {
   private async recover(mode: RecoveryMode): Promise<void> {
     const notify = this.options.notify ?? console.error;
     const passEpoch = mode === 'exhausted' ? this.exhaustionEpoch : 0;
+    const passSyncEpoch = this.syncEpoch;
+    const passResignups = [...this.resignupQueue].filter(id => !this.failedSinceSync.has(id));
+    const deferPendingResignups = () => {
+      if (this.syncEpoch !== passSyncEpoch) return;
+      for (const id of passResignups) {
+        if (this.resignupQueue.has(id)) this.failedSinceSync.add(id);
+      }
+    };
     const session = await (this.options.beginSession ?? beginSetupSession)(this.options.directory, []).catch(() => undefined);
     if (!session) {
+      deferPendingResignups();
       if (passEpoch > this.handledExhaustionEpoch) this.handledExhaustionEpoch = passEpoch;
       return;
     }
@@ -191,9 +226,29 @@ export class SourceRecovery {
     try {
       signal.throwIfAborted();
       const skipFailedSinceSync = mode !== 'reserve';
+      const extraPolicies = this.options.registry ? registryDataSharingPolicies(this.options.registry()) : [];
+      const canResignup = (id: string) =>
+        dataSharingAccepted(id, extraPolicies)
+        && (this.options.resignupEligible
+          ? this.options.resignupEligible(id)
+          : (this.options.signupWeight?.(id) !== 0 && (!this.options.eligible || this.options.eligible(id))));
+      const queuedEligible: string[] = [];
+      for (const id of [...this.resignupQueue]) {
+        if (!canResignup(id)) {
+          this.resignupQueue.delete(id);
+          continue;
+        }
+        if (skipFailedSinceSync && this.failedSinceSync.has(id)) continue;
+        queuedEligible.push(id);
+      }
+      const queuedSet = new Set(queuedEligible);
       const eligible = await this.eligible(skipFailedSinceSync);
       if (!skipFailedSinceSync) this.failed = new Set([...this.failed].filter(id => eligible.includes(id)));
-      const ordered = [...eligible.filter(id => !this.failed.has(id)), ...[...this.failed].filter(id => eligible.includes(id))];
+      const ordered = [
+        ...queuedEligible,
+        ...eligible.filter(id => !queuedSet.has(id) && !this.failed.has(id)),
+        ...[...this.failed].filter(id => eligible.includes(id) && !queuedSet.has(id))
+      ];
       const reserveTarget = this.reserveTarget();
       let attempts = 0;
       let stoppedEarly = false;
@@ -201,7 +256,8 @@ export class SourceRecovery {
       const needsExhaustionOpen = () => this.hasUnhandledExhaustion() && this.openedSinceExhaustion === 0;
       for (const id of ordered) {
         if (signal.aborted) { stoppedEarly = true; break; }
-        if (!needsExhaustionOpen()) {
+        const replaceKey = queuedSet.has(id);
+        if (!needsExhaustionOpen() && !replaceKey) {
           if (attempts >= reserveTarget) {
             stoppedEarly = true;
             break;
@@ -217,14 +273,22 @@ export class SourceRecovery {
         // Re-checked per signup: the first route that opens drives the rest.
         const agent = await this.options.driver?.();
         signal.throwIfAborted();
-        if (this.options.signupWeight?.(id) === 0 || this.options.eligible && !this.options.eligible(id)) continue;
+        if (!replaceKey && (this.options.signupWeight?.(id) === 0 || this.options.eligible && !this.options.eligible(id))) continue;
+        if (replaceKey && this.options.resignupEligible && !this.options.resignupEligible(id)) {
+          this.resignupQueue.delete(id);
+          continue;
+        }
         attempts++;
+        const attemptSyncEpoch = this.syncEpoch;
+        if (replaceKey) this.activeResignup = id;
         notify(`grunt routes: opening ${id}${agent ? ' with the fallback operator' : ''}`);
         this.options.opening?.(id);
         let reason: string | undefined;
         let reused = false;
         const outcome = await (this.options.setup ?? setupFallbacks)({
-          directory: this.options.directory, adapters: [id], background: true, acquire: true, notify, signal,
+          directory: this.options.directory, adapters: [id], background: true, acquire: true,
+          ...(id === 'kilo' && replaceKey ? { kiloAccount: true } : {}),
+          notify, signal,
           onSettled: (_id, available, failure) => { if (!available) reason = failure; },
           onAccessReused: () => { reused = true; },
           ...(agent ? { agent } : {}), ...(this.options.registry ? { registry: this.options.registry } : {}),
@@ -236,15 +300,19 @@ export class SourceRecovery {
         }).catch(error => {
           reason ??= setupFailureReason(error);
           return { unavailable: [id] };
-        }).finally(() => this.options.opening?.(undefined));
+        }).finally(() => {
+          if (this.activeResignup === id) this.activeResignup = undefined;
+          this.options.opening?.(undefined);
+        });
         const failure = outcome.unavailable.includes(id) ? reason ?? 'setup failed' : undefined;
         if (!signal.aborted) this.options.settled?.(id, failure);
         this.failed.delete(id);
         this.failedSinceSync.delete(id);
         if (failure !== undefined) {
           this.failed.add(id);
-          this.failedSinceSync.add(id);
+          if (this.syncEpoch === attemptSyncEpoch) this.failedSinceSync.add(id);
         } else if (!signal.aborted) {
+          this.resignupQueue.delete(id);
           if (reused) attempts--;
           else {
             opened = true;
@@ -264,8 +332,10 @@ export class SourceRecovery {
       }
     } catch (error) {
       failed = true;
+      if (!this.abort.signal.aborted) deferPendingResignups();
       throw error;
     } finally {
+      if (session.signal.aborted && !this.abort.signal.aborted) deferPendingResignups();
       if (signal.aborted) this.handledExhaustionEpoch = this.exhaustionEpoch;
       else if (failed && passEpoch > this.handledExhaustionEpoch) this.handledExhaustionEpoch = passEpoch;
       await session.close();
