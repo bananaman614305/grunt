@@ -1329,6 +1329,10 @@ so the user sees the cause. Grunt never answers its own exhaustion with HTTP 402
 benches are short, and clients such as Claude Code and Codex stop on 402. Agent
 adapters return final text, so streaming headers are sent after completion;
 quota and exhaustion failures retain their HTTP status.
+A source that refused the request, is retired or disabled, is not installed, or
+is not signed in returns HTTP 424 with `error.code` `refused`, `not_installed`
+or `logged_out`, so it does not read as an outage. Upstream failures keep
+HTTP 503 and timeouts keep HTTP 504.
 
 On handoff, the next adapter receives the original task, working-tree status,
 the diff against a task-start `git stash create` checkpoint, the previous

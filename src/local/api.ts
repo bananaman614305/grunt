@@ -22,6 +22,9 @@ const object = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray
 const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
 // Retry time sent with an exhausted pool when no route reported its own reset.
 const EXHAUSTED_RETRY_AFTER_SECONDS = 60;
+// A source that refused, is not installed or is not signed in is a setup problem, not an outage.
+// 424 keeps it out of 5xx retry loops while the body code names the cause.
+const sourceConfigurationCodes = new Set<string>(['refused', 'logged_out', 'not_installed']);
 const SESSION_ID_MAX = 256;
 const SESSION_ID_CONTROL = /[\u0000-\u001f\u007f]/;
 const SESSION_HEADERS = [
@@ -883,7 +886,8 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           return c.json(body, 429);
         }
         if (err.retryAfter !== undefined) c.header('Retry-After', String(Math.max(1, Math.ceil(err.retryAfter))));
-        return c.json(body, err instanceof RequestError ? 400 : err.code === 'quota' ? 429 : err.code === 'timeout' ? 504 : 503);
+        return c.json(body, err instanceof RequestError ? 400 : err.code === 'quota' ? 429 : err.code === 'timeout' ? 504
+          : sourceConfigurationCodes.has(err.code) ? 424 : 503);
       }
     });
   }

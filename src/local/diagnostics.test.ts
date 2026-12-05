@@ -485,11 +485,11 @@ it('keeps upstream HTTP failure distinct from final API failure and rejects meta
   Object.assign(error.diagnostics!, { requestId: randomUUID(), source: 'attacker', kind: 'maintenance', inputTokens: 9999999 });
   const provider = source('good', async () => { throw error; }), sources = new Sources([provider]); sources.setDiagnostics(value); const app = createLocalApp(sources);
   const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'good', cwd: '/tmp', messages: [{ role: 'user', content: 'hello' }] }) });
-  expect(response.status).toBe(503);
+  expect(response.status).toBe(424);
   const events = (await value.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
   expect(events.find(row => row.type === 'attempt.finish')).toMatchObject({ source: 'good', httpStatus: 403, kind: 'user', errorCode: 'refused' });
   expect(events.find(row => row.type === 'attempt.finish')).not.toHaveProperty('inputTokens');
-  expect(events.at(-1)).toMatchObject({ type: 'request.finish', httpStatus: 503, errorCode: 'refused' });
+  expect(events.at(-1)).toMatchObject({ type: 'request.finish', httpStatus: 424, errorCode: 'refused' });
   expect(JSON.stringify(events)).not.toMatch(/SECRET|attacker/);
   expect((await value.summary()).requests).toMatchObject({ total: 1, failed: 1 });
 });
