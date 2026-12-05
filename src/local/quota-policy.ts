@@ -1,3 +1,6 @@
+import { isDeclarativeAppAdapter } from '../registry.js';
+import type { Adapter, Registry } from '../registry.js';
+
 // Waits at or below this threshold are treated as short transient rate limits (HTTP 429).
 // Longer waits or pools with zero recoverable routes fail fast as global exhaustion (HTTP 402).
 export const TRANSIENT_RETRY_WINDOW_SECONDS = 60;
@@ -95,8 +98,6 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
   nvidia: { refill: 'provider-reported', detail: 'NVIDIA lists a free endpoint. The exact quota depends on the active entitlement.',
     documentation: 'https://build.nvidia.com/deepseek-ai/deepseek-v4.1-flash/build' },
   freebuff: { refill: 'disabled', detail: 'Routing is disabled.', documentation: 'https://www.freebuff.com/' },
-  'freebuff-cli': { refill: 'daily', detail: 'Free mode allows a set number of session hours per day by country (US up to 30, many other countries 12 to 21, limited mode 5). Hours reset at local midnight and do not roll over.',
-    documentation: 'https://freebuff.com/' },
   apinex: { refill: 'disabled', detail: 'The recurring free offer was retired from Grunt routing.', documentation: 'https://apinex.ai/' },
   exaone: { refill: 'provider-reported',
     detail: 'EXAONE enforces per-second, per-minute, and per-day request limits reported via x-{window}-rate-limit and x-{window}-rate-limit-remaining headers, with optional retry-after headers on HTTP 429. Opting into training-data analysis raises the daily allowance but is not required.',
@@ -120,6 +121,31 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
 
 export function providerQuotaPolicy(id: string): QuotaPolicy | undefined {
   return Object.hasOwn(policies, id) ? policies[id] : undefined;
+}
+
+// Default for a registry CLI app without its own entry: no published schedule, and the
+// route pauses when the CLI reports that its allowance is used up.
+export function declarativeAppQuotaPolicy(adapter: Adapter | undefined): QuotaPolicy | undefined {
+  if (!isDeclarativeAppAdapter(adapter)) return undefined;
+  const name = adapter.declarativeApp.name ?? adapter.id;
+  return {
+    refill: 'unpublished',
+    detail: `Grunt has no published quota schedule for ${name}. The route pauses when the CLI reports that its free allowance is used up.`,
+    documentation: adapter.signup?.startsWith('https://') ? adapter.signup : adapter.declarativeApp.policyUrl
+  };
+}
+
+export function quotaPolicyFor(id: string, registry?: Pick<Registry, 'adapters'>): QuotaPolicy | undefined {
+  return providerQuotaPolicy(id) ?? declarativeAppQuotaPolicy(registry?.adapters.find(adapter => adapter.id === id));
+}
+
+// Accepts a quota policy reported by a local daemon in the default app shape.
+export function reportedAppQuotaPolicy(value: unknown): QuotaPolicy | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const { refill, detail, documentation, ...rest } = value as Record<string, unknown>;
+  if (Object.keys(rest).length || refill !== 'unpublished' || typeof detail !== 'string' || detail.length > 500
+    || typeof documentation !== 'string' || !/^https:\/\/[^\s]{1,300}$/.test(documentation)) return undefined;
+  return { refill, detail, documentation };
 }
 
 export function scheduledQuotaRefill(id: string, now = Date.now()): number | undefined {

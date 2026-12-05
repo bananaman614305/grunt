@@ -2,7 +2,7 @@ import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import type { Socket } from 'node:net';
-import { mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -435,32 +435,112 @@ process.stdin.on('data', part => {
       { role: 'tool', tool_call_id: 'c1', content: 'found' }
     ] }, AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
     expect(await readFile(join(paths.home, 'prompts.log'), 'utf8')).toBe('hello\n');
+
+    // A multi-turn request sends the caller's conversation and nothing else.
+    const conversation = [{ role: 'system', content: 'Be brief.' }, { role: 'user', content: 'first' },
+      { role: 'assistant', content: 'one' }, { role: 'user', content: 'second' }];
+    const turn = { model: 'local', cwd: '/', stream: false, tools: [] };
+    await source.complete({ ...turn, messages: conversation }, AbortSignal.timeout(5000));
+    // On fallback the router appends its own handoff; the CLI still gets only the caller's conversation.
+    const handoffPrompt = 'Continue the task described in the handoff notes.';
+    await source.complete({ ...turn, messages: [...conversation, { role: 'user', content: handoffPrompt }], handoffPrompt }, AbortSignal.timeout(5000));
+    const prompts = (await readFile(join(paths.home, 'prompts.log'), 'utf8')).split('\n');
+    expect(prompts.slice(1, 3)).toEqual([JSON.stringify(conversation), JSON.stringify(conversation)]);
   } finally { await source.close(); }
 });
 
-it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an MCP config file in the app home', async () => {
-  const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
-  const { source, chat, complete, paths } = await setupTransport({ type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
-    fixture, realBwrap!, 5000, undefined, { mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' } });
-  const config = join(paths.home, '.agents/mcp.json');
+const mcpConfigFile = { mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' } } satisfies Pick<DeclarativeAppConfig, 'mcpToolProxy'>;
+const foreignConfig = JSON.stringify({ mcpServers: { mine: { command: 'my-server' } } });
+const staleConfig = JSON.stringify({ mcpServers: { grunt: { type: 'http', url: 'http://127.0.0.1:9/mcp', headers: { Authorization: 'Bearer ' + 'a'.repeat(64) } } } });
+const settledWithin = (promise: Promise<unknown>, ms: number) =>
+  Promise.race([promise.then(() => true, () => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), ms))]);
+
+// Runs one MCP tool session next to plain runs on the same config-file app.
+async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: string) => Promise<{ text: string }>, home: string,
+  plainReply: (prompt: string) => string) {
+  const config = join(home, '.agents/mcp.json');
+  await mkdir(join(home, '.agents'), { recursive: true, mode: 0o700 });
   const request = { model: 'local', cwd: '/', stream: false, sessionId: 'mcp-fixture', messages: [{ role: 'user', content: 'MCP' }],
     tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
+  expect(source.supportsFunctionTools).toBe(true);
+  expect(source.jsonToolBridge).toBe(false);
+
+  // A config file Grunt did not write is kept: tool sessions are refused and plain runs leave it.
+  await writeFile(config, foreignConfig, { mode: 0o600 });
+  await expect(source.complete(request, AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
+  expect((await complete('plain one')).text).toBe(plainReply('plain one'));
+  expect(await readFile(config, 'utf8')).toBe(foreignConfig);
+
+  // A config file left by an interrupted Grunt session is removed before a plain run.
+  await writeFile(config, staleConfig, { mode: 0o600 });
+  expect((await complete('plain two')).text).toBe('plain two');
+  await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+  // A plain run waits while a tool session holds the config file.
+  const paused = await source.complete(request, AbortSignal.timeout(5000));
+  expect(paused.calls?.map(call => [call.function.name, JSON.parse(call.function.arguments)])).toEqual([['read', { path: 'a.txt' }]]);
+  const live = await readFile(config, 'utf8');
+  expect(JSON.parse(live).mcpServers.grunt).toMatchObject({ type: 'http', headers: { Authorization: expect.stringMatching(/^Bearer /) } });
+  const overlapping = complete('plain three');
+  expect(await settledWithin(overlapping, 800)).toBe(false);
+  expect(await readFile(config, 'utf8')).toBe(live);
+  const resumed = await source.complete({ ...request, messages: [...request.messages,
+    { role: 'assistant', content: '', tool_calls: paused.calls }, { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'contents of a' }] }, AbortSignal.timeout(5000));
+  expect(resumed.text).toBe('tool said contents of a');
+  expect((await overlapping).text).toBe('plain three');
+  await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+}
+
+it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an MCP config file in the app home', async () => {
+  const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
+  const { source, complete, paths } = await setupTransport({ type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
+    fixture, realBwrap!, 5000, undefined, mcpConfigFile);
   try {
-    expect(source.supportsFunctionTools).toBe(true);
-    expect(source.jsonToolBridge).toBe(false);
-    const paused = await source.complete(request, AbortSignal.timeout(5000));
-    expect(paused.calls?.map(call => [call.function.name, JSON.parse(call.function.arguments)])).toEqual([['read', { path: 'a.txt' }]]);
-    expect(JSON.parse(await readFile(config, 'utf8')).mcpServers.grunt).toMatchObject({ type: 'http', headers: { Authorization: expect.stringMatching(/^Bearer /) } });
-    const resumed = await source.complete({ ...request, messages: [...request.messages,
-      { role: 'assistant', content: '', tool_calls: paused.calls }, { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'contents of a' }] }, AbortSignal.timeout(5000));
-    expect(resumed.text).toBe('tool said contents of a');
-    await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
-    // Plain chat on the same app runs without the tool server.
-    expect((await complete('plain')).text).toBe('plain');
-    const response = await chat('plain over HTTP');
-    expect((await response.json()).choices[0].message.content).toBe('plain over HTTP');
+    await checkMcpConfigFile(source, complete, paths.home, prompt => prompt);
   } finally { await source.close(); }
-}, 20000);
+}, 30000);
+
+it.skipIf(!realBwrap)('hands one-shot tool calls to the client through an MCP config file and serializes plain runs', async () => {
+  const fixture = `#!/usr/bin/env node
+const fs = require('node:fs');
+const config = process.env.HOME + '/.agents/mcp.json';
+const prompt = process.argv[2];
+(async () => {
+  if (prompt !== 'MCP') { console.log((fs.existsSync(config) ? 'config visible: ' : '') + prompt); return; }
+  const { url, headers } = JSON.parse(fs.readFileSync(config, 'utf8')).mcpServers.grunt;
+  const rpc = async (method, params) => (await (await fetch(url, { method: 'POST',
+    headers: { ...headers, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()).result;
+  await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } });
+  const { tools } = await rpc('tools/list', {});
+  console.log('tool said ' + (await rpc('tools/call', { name: tools[0].name, arguments: { path: 'a.txt' } })).content[0].text);
+})().catch(() => process.exit(1));
+`;
+  const { source, complete, paths } = await setupTransport({ type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+    fixture, realBwrap!, 5000, undefined, mcpConfigFile);
+  try {
+    await checkMcpConfigFile(source, complete, paths.home, prompt => 'config visible: ' + prompt);
+  } finally { await source.close(); }
+}, 30000);
+
+it.skipIf(!realBwrap || !hasTmux)('returns a policy refusal saved by the CLI at once and never falls back to another route', async () => {
+  const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
+  const { source } = await setupTransport({
+    type: 'pty-tui', args: [], settleMs: 100, output: { ...freebuffOutput, errorPath: 'last.userError' },
+    errors: { refused: 'usage policy' }
+  }, fixture, realBwrap!, 20000);
+  const next = { id: 'next-route', supportsFunctionTools: true, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'fallback' })) };
+  try {
+    const started = performance.now();
+    const failure = await new Sources([source, next]).complete({ model: 'grunt', cwd: '/', stream: false, tools: [],
+      messages: [{ role: 'user', content: 'REFUSE' }] }, AbortSignal.timeout(15000)).catch(error => error);
+    expect(failure).toMatchObject({ code: 'refused', replay: 'unsafe' });
+    expect(canReplay(failure)).toBe(false);
+    expect(next.complete).not.toHaveBeenCalled();
+    // The saved report ends the turn well before the 20s request deadline.
+    expect(performance.now() - started).toBeLessThan(10000);
+  } finally { await source.close(); }
+}, 30000);
 
 it.skipIf(!realBwrap || !hasTmux)('reads the settled screen, classifies terminal errors, and cleans up a hung TUI', async () => {
   const fixture = `#!/usr/bin/env node

@@ -8,7 +8,7 @@ import { createServer } from 'node:http';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { removeAppHomeFile, writeAppHomeFile } from './app-sandbox.js';
+import { removeAppHomeFileIf, writeAppHomeFile } from './app-sandbox.js';
 import { SourceError, messageText, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
 import { canonicalJson, compileToolSchemas } from './tool-schema.js';
@@ -43,25 +43,45 @@ export async function withCopilotMcpConfig<T>(directory: string, visible: string
   } finally { watcher.close(); }
 }
 
+// True for a config file in the shape withMcpConfigFile writes, such as one left
+// behind when Grunt stopped during a tool session.
+export function isGruntMcpConfig(text: string): boolean {
+  try {
+    const value = JSON.parse(text) as { mcpServers?: Record<string, unknown> };
+    const servers = value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 1 ? value.mcpServers : undefined;
+    const grunt = servers && Object.keys(servers).length === 1 ? servers.grunt as Record<string, unknown> | undefined : undefined;
+    const headers = grunt?.headers as Record<string, unknown> | undefined;
+    return !!grunt && Object.keys(grunt).length === 3 && grunt.type === 'http'
+      && typeof grunt.url === 'string' && /^http:\/\/127\.0\.0\.1:\d{1,5}\/mcp$/.test(grunt.url)
+      && !!headers && Object.keys(headers).length === 1 && typeof headers.Authorization === 'string'
+      && /^Bearer [0-9a-f]{64}$/.test(headers.Authorization);
+  } catch { return false; }
+}
+
+// Removes a config file that an interrupted tool session left in the app home.
+export const removeStaleMcpConfig = (home: string, path: string) => removeAppHomeFileIf(home, path, isGruntMcpConfig);
+
 // Writes the server as a standard `mcpServers` HTTP entry to a home-relative file
-// for the length of the run. Removing the file or the app cancels the run.
+// for the length of the run. Removing the file or the app cancels the run. A file
+// Grunt did not write is kept, and the session is refused.
 export async function withMcpConfigFile<T>(home: string, path: string, config: CopilotMcpConfig, signal: AbortSignal,
   run: (signal: AbortSignal) => Promise<T>) {
   const removed = new AbortController();
   const cancel = () => removed.abort(new SourceError('cancelled', 'MCP configuration removed'));
   const { tools: _tools, ...server } = config.mcpServers.grunt;
-  const file = await writeAppHomeFile(home, path, JSON.stringify({ mcpServers: { grunt: server } }));
+  const content = JSON.stringify({ mcpServers: { grunt: server } });
+  const file = await writeAppHomeFile(home, path, content, isGruntMcpConfig);
   const watcher = watch(file, cancel);
   watcher.once('error', cancel);
   try {
     return await run(AbortSignal.any([signal, removed.signal]));
   } finally {
     watcher.close();
-    await removeAppHomeFile(home, path);
+    await removeAppHomeFileIf(home, path, text => text === content);
   }
 }
 
-function callerMessages(request: ModelRequest) {
+export function callerMessages(request: ModelRequest) {
   const last = request.messages.at(-1);
   if (request.handoffPrompt !== undefined && last?.role === 'user' && last.content === request.handoffPrompt) {
     return request.messages.slice(0, -1);

@@ -26,7 +26,6 @@ import {
   resolveAppHomeOutputPath,
   readAppState,
   registerAppTransport,
-  removeAppHomeFile,
   requireSandboxBackend,
   resolveInstalledBinary,
   runSandboxedCommand,
@@ -42,7 +41,7 @@ import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sha
 import { LocalHttpApp } from './declarative-app-http.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { userTurns } from './harness.js';
-import { McpToolProxy, withCopilotMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
+import { McpToolProxy, callerMessages, removeStaleMcpConfig, withCopilotMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
 import { JsonToolBridge } from './json-tool-bridge.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
 import { SetupRefusal } from './setup-failure.js';
@@ -183,17 +182,24 @@ async function runTui(
       const freshPrompt = idlePrompt !== undefined && recentOutputLines.includes(idlePrompt)
         && screen.split('\n').some(line => line.trimEnd() === idlePrompt);
       const completed = state.exited ? state.succeeded : freshPrompt;
-      // A completion flag ends the reply even while the TUI keeps redrawing.
-      const marked = out.type === 'persisted-json' && out.completePath !== undefined;
+      // A completion flag or an error report ends the reply even while the TUI keeps redrawing.
+      const marked = out.type === 'persisted-json' && (out.completePath !== undefined || out.errorPath !== undefined);
+      let reportedError: string | undefined;
       if (marked || idle >= settle || state.exited) {
         if (out.type === 'persisted-json' && file !== undefined && file !== initialOutput) {
           try {
             const parsed: unknown = JSON.parse(file);
+            const reported = out.errorPath === undefined ? undefined : getByDotPath(parsed, out.errorPath, true);
+            if (typeof reported === 'string' && reported.trim()) reportedError = reported;
             const value = getByDotPath(parsed, out.textPath, true);
-            const complete = out.completePath === undefined || Boolean(getByDotPath(parsed, out.completePath, true));
+            const complete = out.completePath === undefined ? idle >= settle || state.exited : Boolean(getByDotPath(parsed, out.completePath, true));
             if (complete && typeof value === 'string' && value.trim()) return value;
           } catch { /* A CLI can be between writes. Wait for a complete reply. */ }
         }
+      }
+      if (reportedError !== undefined) {
+        const classified = classifyCliError(id, reportedError, transport.errors);
+        throw classified.code === 'upstream' ? new SourceError('upstream', `${id} reported an error`) : classified;
       }
       if (idle >= settle || state.exited) {
         if (textPattern && screen !== baseline && completed) {
@@ -269,7 +275,8 @@ function classifyCliError(id: string, combined: string, patterns?: DeclarativeAp
   const sample = stripAnsi(combined).slice(0, 16384);
   if (patterns?.quota && new RegExp(patterns.quota, 'i').test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
   if (patterns?.loggedOut && new RegExp(patterns.loggedOut, 'i').test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
-  if (patterns?.refused && new RegExp(patterns.refused, 'i').test(sample)) return new SourceError('refused', `${id} refused the request`);
+  // A refusal the CLI reports comes from the provider. It is returned as is and never retried elsewhere.
+  if (patterns?.refused && new RegExp(patterns.refused, 'i').test(sample)) return preventReplay(new SourceError('refused', `${id} refused the request`), '');
   if (/quota|rate.?limit|usage.?limit|too many requests|credits?.*exhaust/i.test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
   if (/not logged in|logged out|sign.?in|unauthorized|authentication required|login required|\b401\b/i.test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
   return new SourceError('upstream', `${id} CLI request failed`);
@@ -451,7 +458,9 @@ export class DeclarativeApp implements Source {
 
     const timeoutMs = initial.declarativeApp.timeoutMs ?? 180000;
     const signal = deadline ?? AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(timeoutMs)]);
-    if (!locked && !nativeSession && (transportType === 'local-http' || transportType === 'pty-tui')) {
+    // A config-file MCP app shares one config path in its home, so its plain runs are serialized too.
+    if (!locked && !nativeSession && (transportType === 'local-http' || transportType === 'pty-tui'
+      || typeof initial.declarativeApp.mcpToolProxy === 'object')) {
       return withAppLock(`${resolve(this.directory)}:${this.id}`, () => this.completeOnce(request, caller, true, signal));
     }
     if (signal.aborted) {
@@ -480,10 +489,14 @@ export class DeclarativeApp implements Source {
           throw err instanceof SourceError ? err : requestRefusal(`${this.id} rejected unsupported tool definitions`);
         }
         prompt = bridge.prompt(false, `native ${this.id} tools`);
-      } else {
+      } else if (initial.declarativeApp.jsonToolBridge) {
         prompt = request.handoffPrompt ?? (request.messages.length === 1 && request.messages[0]?.role === 'user'
           ? messageText(request.messages[0].content)
           : `Continue this conversation and answer the latest user request:\n${JSON.stringify(stripReasoningHistory(request.messages))}`);
+      } else {
+        // Only the caller's own conversation: no router handoff and no added instructions.
+        const own = callerMessages(request);
+        prompt = own.length === 1 && own[0]?.role === 'user' ? messageText(own[0].content) : JSON.stringify(stripReasoningHistory(own));
       }
     } else if (execution === 'delegated') {
       const turns = userTurns(request);
@@ -558,6 +571,7 @@ export class DeclarativeApp implements Source {
           return await this.nativeSession(request, signal, timeoutMs, adapter, paths.home, reqDir, visible.work,
             async (extraArgs, runSignal) => (await run([...finalArgs, ...extraArgs], runSignal)).text);
         }
+        if (typeof native === 'object') await removeStaleMcpConfig(paths.home, native.path);
         const extracted = await run(finalArgs, signal);
         rawText = extracted.text;
         newSessionId = extracted.sessionId;
@@ -584,7 +598,7 @@ export class DeclarativeApp implements Source {
             (_extraArgs, runSignal) => tui(runSignal));
         }
         // A config file left by an interrupted tool session would point the CLI at a closed server.
-        if (typeof native === 'object') await removeAppHomeFile(paths.home, native.path);
+        if (typeof native === 'object') await removeStaleMcpConfig(paths.home, native.path);
         rawText = await tui(signal);
       } else {
         // ACP over stdio inside sandbox

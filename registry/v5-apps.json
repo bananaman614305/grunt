@@ -139,12 +139,13 @@
             "type": "persisted-json",
             "path": ".config/manicode/projects/*/chats/*/chat-messages.json",
             "textPath": "last.blocks.last.content",
-            "completePath": "last.isComplete"
+            "completePath": "last.isComplete",
+            "errorPath": "last.userError"
           },
           "errors": {
             "quota": "0/\\d+ hours? remaining|no (free )?hours? (left|remaining)|daily limit|out of free time",
             "loggedOut": "Press ENTER to login|not logged in|log ?in again",
-            "refused": "403|forbidden|refused"
+            "refused": "usage policy|relaying requests|did not send this message|403|forbidden|refused"
           }
         },
         "env": {

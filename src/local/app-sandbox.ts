@@ -2,7 +2,7 @@ import { spawn, execFile } from 'node:child_process';
 import type { ChildProcess, StdioOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, openSync, watch } from 'node:fs';
-import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -124,8 +124,10 @@ export async function prepareAppDirectories(id: string, directory = configRoot()
 }
 
 /** Write non-secret initial configuration files into the sandbox home if absent. */
-// Creates the private parent directories of a home-relative file and returns its host path.
-async function appHomeFileTarget(homeDir: string, relPath: string): Promise<string> {
+// Returns the host path of a home-relative file after checking that every parent is a
+// private directory inside the home. Missing parents are created, or with
+// `create: false` the result is undefined.
+async function appHomeFileTarget(homeDir: string, relPath: string, create = true): Promise<string | undefined> {
   if (!safeRelFilePath(relPath)) {
     throw new SourceError('refused', `Unsafe declarative app home file path: ${relPath}`);
   }
@@ -134,12 +136,19 @@ async function appHomeFileTarget(homeDir: string, relPath: string): Promise<stri
   let current = realHome;
   for (const dirSeg of segments.slice(0, -1)) {
     current = join(current, dirSeg);
-    try {
-      await mkdir(current, { mode: 0o700 });
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    if (create) {
+      try {
+        await mkdir(current, { mode: 0o700 });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
     }
-    const st = await lstat(current);
+    let st;
+    try { st = await lstat(current); }
+    catch (err) {
+      if (!create && (err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw err;
+    }
     if (!st.isDirectory() || st.isSymbolicLink() || !hasOwnerMode(st, 0, 0o077)) {
       throw new SourceError('not_installed', `Unsafe private app directory: ${current}. Run: ${privateDirFixCommand(current)}`);
     }
@@ -151,17 +160,45 @@ async function appHomeFileTarget(homeDir: string, relPath: string): Promise<stri
   return target;
 }
 
-// Replaces any entry at the path (a symlink is removed, not followed) with a private file.
-export async function writeAppHomeFile(homeDir: string, relPath: string, content: string): Promise<string> {
-  const target = await appHomeFileTarget(homeDir, relPath);
-  await rm(target, { force: true });
+// Reads a regular file without following a symlink. Undefined when absent.
+async function readOwnRegularFile(target: string): Promise<string | undefined> {
+  let file;
+  try { file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new SourceError('refused', `Unsafe declarative app home file: ${target}`);
+  }
+  try {
+    const st = await file.stat();
+    if (!st.isFile() || st.size > 65536) throw new SourceError('refused', `Unsafe declarative app home file: ${target}`);
+    return await file.readFile('utf8');
+  } finally { await file.close(); }
+}
+
+// Writes a private file. An existing entry is replaced only when it is a regular
+// file that `replaceable` accepts; anything else is kept and the write is refused.
+export async function writeAppHomeFile(homeDir: string, relPath: string, content: string,
+  replaceable: (existing: string) => boolean = () => false): Promise<string> {
+  const target = (await appHomeFileTarget(homeDir, relPath))!;
+  let existing: string | undefined;
+  try { existing = await readOwnRegularFile(target); }
+  catch { existing = ''; }
+  if (existing !== undefined) {
+    if (!replaceable(existing)) throw new SourceError('refused', `${relPath} already exists in the app home; Grunt leaves it in place`);
+    await unlink(target);
+  }
   await writeFile(target, content, { mode: 0o600, flag: 'wx' });
   return target;
 }
 
-export async function removeAppHomeFile(homeDir: string, relPath: string): Promise<void> {
-  if (!safeRelFilePath(relPath)) return;
-  await rm(join(homeDir, relPath), { force: true }).catch(() => {});
+// Removes a file inside the app home only when it is a regular file that `owned` accepts.
+export async function removeAppHomeFileIf(homeDir: string, relPath: string, owned: (content: string) => boolean): Promise<void> {
+  try {
+    const target = await appHomeFileTarget(homeDir, relPath, false);
+    if (!target) return;
+    const content = await readOwnRegularFile(target);
+    if (content !== undefined && owned(content)) await unlink(target);
+  } catch { /* An unsafe or changed entry is left in place. */ }
 }
 
 export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<string, string>): Promise<void> {
@@ -169,7 +206,7 @@ export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<strin
   const entries = Object.entries(seedFiles);
   if (!entries.length) return;
   for (const [relPath, content] of entries) {
-    const target = await appHomeFileTarget(homeDir, relPath);
+    const target = (await appHomeFileTarget(homeDir, relPath))!;
     try {
       await writeFile(target, content, { mode: 0o600, flag: 'wx' });
     } catch (err) {

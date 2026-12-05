@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isQuotaLow, providerQuotaPolicy, scheduledQuotaRefill } from './quota-policy.js';
+import { isQuotaLow, quotaPolicyFor, scheduledQuotaRefill } from './quota-policy.js';
 import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
@@ -328,7 +328,7 @@ export class Sources {
         && row.acceptsPrivateContext !== false
         && activeToolHoldUntil <= snapshot.updatedAt
       );
-      const policy = providerQuotaPolicy(row.id);
+      const policy = quotaPolicyFor(row.id, this.routing?.registry());
       if (policy) row.quotaPolicy = policy;
       const refillAt = scheduledQuotaRefill(row.id, snapshot.updatedAt);
       if (refillAt !== undefined) row.scheduledQuotaRefillAt = refillAt;

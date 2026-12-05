@@ -275,8 +275,9 @@ export type DeclarativeAppTransport =
       answers?: DeclarativeAppExpectStep[];
       // `path` may use `*` for whole directory segments; each resolves to the
       // most recently modified directory. `completePath` must be truthy before
-      // the reply is accepted.
-      output: { type: 'persisted-json'; path: string; textPath: string; completePath?: string }
+      // the reply is accepted. A non-empty string at `errorPath` is the CLI's own
+      // error report; it is classified with `errors` as soon as it appears.
+      output: { type: 'persisted-json'; path: string; textPath: string; completePath?: string; errorPath?: string }
         | { type: 'screen-idle'; textPattern: string; completion?: 'prompt' | 'exit' };
       errors?: DeclarativeAppErrorPatterns;
     };
@@ -1093,10 +1094,12 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
     if (out?.type === 'persisted-json') {
       if (!safePersistedOutputPath(out.path)) push('transport.output.path', 'must be a safe relative path inside app home');
       if (typeof out.textPath !== 'string' || !SAFE_DOT_PATH_PATTERN.test(out.textPath)) push('transport.output.textPath', 'must be a safe dot path');
-      if (out.completePath !== undefined && (typeof out.completePath !== 'string' || !SAFE_DOT_PATH_PATTERN.test(out.completePath))) {
-        push('transport.output.completePath', 'must be a safe dot path');
+      for (const key of ['completePath', 'errorPath'] as const) {
+        if (out[key] !== undefined && (typeof out[key] !== 'string' || !SAFE_DOT_PATH_PATTERN.test(out[key]))) {
+          push(`transport.output.${key}`, 'must be a safe dot path');
+        }
       }
-      for (const key of Object.keys(out)) if (!['type', 'path', 'textPath', 'completePath'].includes(key)) push(`transport.output.${key}`, 'unknown output field');
+      for (const key of Object.keys(out)) if (!['type', 'path', 'textPath', 'completePath', 'errorPath'].includes(key)) push(`transport.output.${key}`, 'unknown output field');
     } else if (out?.type === 'screen-idle') {
       if (!safeRegexPattern(out.textPattern)) push('transport.output.textPattern', 'must identify the reply with a safe regular expression');
       if (out.completion !== undefined && out.completion !== 'prompt' && out.completion !== 'exit') {
@@ -1391,7 +1394,7 @@ export const requiresV8App = (adapter: Adapter) => {
   if (app.execution === 'inference' && transport.type !== 'local-http' && !app.mcpToolProxy && !app.jsonToolBridge) return true;
   if (transport.type !== 'pty-tui') return false;
   return transport.answers !== undefined || transport.output.type === 'persisted-json'
-    && (transport.output.completePath !== undefined || transport.output.path.split('/').includes('*'));
+    && (transport.output.completePath !== undefined || transport.output.errorPath !== undefined || transport.output.path.split('/').includes('*'));
 };
 // Older clients reject jsonToolBridge and apply the prompt to every inference app by default.
 export function withoutV8AppFields(registry: Registry): Registry {
