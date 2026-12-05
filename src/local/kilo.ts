@@ -216,6 +216,7 @@ export class Kilo implements Source {
     try { return validateProviderGrant(await readPrivateProviderGrant('kilo', this.options.directory ?? providerGrantDirectory())); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new SourceError('refused', 'Kilo vault grant is invalid'); }
   }
+  signInRejected() { return this.rejectedToken !== undefined; }
   hasConfiguredAccess() {
     return this.options.pinned || this.options.anonymous?.() ? Promise.resolve(false) : this.grant().then(Boolean, () => false);
   }
@@ -230,6 +231,8 @@ export class Kilo implements Source {
         return false;
       }
       await this.verify(this.shutdown.signal);
+      // A different saved key gets a fresh chance; the old rejection no longer applies.
+      if (this.rejectedToken !== undefined && (await this.grant().catch(() => undefined))?.token !== this.rejectedToken) this.rejectedToken = undefined;
       return !this.shutdown.signal.aborted;
     } catch (error) { observeAvailabilityFailure(error); return false; } })());
   }
@@ -282,6 +285,7 @@ export class Kilo implements Source {
       let grant = pinned || this.options.anonymous?.() ? undefined : await this.grant();
       // Kilo already rejected this saved token in this process; use the anonymous free route.
       if (grant && grant.token === this.rejectedToken) grant = undefined;
+      else if (grant) this.rejectedToken = undefined;
       const anonymousEndpoint = pinned ? `${pinned.declarative.baseUrl}${pinned.declarative.apiPath}` : `${KILO_ORIGIN}/chat/completions`;
       let endpoint = grant ? `${grant.base_url}/api/gateway/chat/completions` : anonymousEndpoint;
       const ordered = (current: KiloCatalog) => {
@@ -319,6 +323,7 @@ export class Kilo implements Source {
           if (grant && error instanceof SourceError && error.code === 'logged_out' && error.diagnostics?.httpStatus === 401
             && !signal.aborted && !hasEmittedStreamText()) {
             this.rejectedToken = grant.token; grant = undefined; endpoint = anonymousEndpoint; index--;
+            recordAttemptFailure(this.id, error.diagnostics, true);
             continue;
           }
           if (modelNotFound(error) && !signal.aborted && !hasEmittedStreamText()) {

@@ -22,6 +22,9 @@ const object = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray
 const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
 // Retry time sent with an exhausted pool when no route reported its own reset.
 const EXHAUSTED_RETRY_AFTER_SECONDS = 60;
+// A source that refused, is not installed or is not signed in is a setup problem, not an outage.
+// 424 keeps it out of 5xx retry loops while the body code names the cause.
+const sourceConfigurationCodes = new Set<string>(['refused', 'logged_out', 'not_installed']);
 const SESSION_ID_MAX = 256;
 const SESSION_ID_CONTROL = /[\u0000-\u001f\u007f]/;
 const SESSION_HEADERS = [
@@ -515,7 +518,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             durationMs: Math.max(0, performance.now() - startedMono), outcome: (cancelled || c.req.raw.signal.aborted) ? 'cancelled' : httpStatus >= 400 || context.errorCode ? 'failed' : 'passed',
             ...(source ? { source } : {}), ...(model ? { model } : {}), ...(context.local ? { reason: 'local' } : {}), ...(context.errorCode ? { errorCode: context.errorCode } : {}),
             ...(context.responseBytes === undefined ? {} : { responseBytes: context.responseBytes }),
-            ...(context.incomplete ? { failureReason: 'length' } : {}) });
+            ...(context.incomplete ? { failureReason: 'length' } : context.localLimit ? { failureReason: context.localLimit } : {}) });
         };
         if (tracked) {
           const pending = c.get('streamFinished');
@@ -659,6 +662,8 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const failure = (e: unknown) => {
         const err = e instanceof SourceError ? e : new SourceError('upstream', 'grunt source failed');
         if (context) context.errorCode = signal.aborted ? 'cancelled' : err.code;
+        const reason = err.diagnostics?.failureReason;
+        if (context && !signal.aborted && err.code === 'quota' && (reason === 'local_pacing' || reason === 'local_busy')) context.localLimit = reason;
         const invalid = err instanceof RequestError;
         const exhausted = err instanceof PoolExhaustedError && err.terminal;
         const type = invalid ? 'invalid_request_error' : exhausted ? 'pool_exhausted' : api === 'messages' ? 'api_error' : 'server_error';
@@ -883,7 +888,8 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           return c.json(body, 429);
         }
         if (err.retryAfter !== undefined) c.header('Retry-After', String(Math.max(1, Math.ceil(err.retryAfter))));
-        return c.json(body, err instanceof RequestError ? 400 : err.code === 'quota' ? 429 : err.code === 'timeout' ? 504 : 503);
+        return c.json(body, err instanceof RequestError ? 400 : err.code === 'quota' ? 429 : err.code === 'timeout' ? 504
+          : sourceConfigurationCodes.has(err.code) ? 424 : 503);
       }
     });
   }

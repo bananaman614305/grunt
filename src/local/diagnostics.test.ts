@@ -12,6 +12,7 @@ import type { DiagnosticEvent } from './diagnostics.js';
 import { Sources, SourceError, preventReplay } from './source.js';
 import type { ModelRequest, Source, Completion } from './source.js';
 import { createLocalApp } from './api.js';
+import { observeAvailabilityFailure } from './provider-error.js';
 import { bundledRegistry } from '../registry.js';
 import { buildRecoveryAudit } from '../recovery-audit.js';
 
@@ -485,15 +486,85 @@ it('keeps upstream HTTP failure distinct from final API failure and rejects meta
   Object.assign(error.diagnostics!, { requestId: randomUUID(), source: 'attacker', kind: 'maintenance', inputTokens: 9999999 });
   const provider = source('good', async () => { throw error; }), sources = new Sources([provider]); sources.setDiagnostics(value); const app = createLocalApp(sources);
   const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'good', cwd: '/tmp', messages: [{ role: 'user', content: 'hello' }] }) });
-  expect(response.status).toBe(503);
+  expect(response.status).toBe(424);
   const events = (await value.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
   expect(events.find(row => row.type === 'attempt.finish')).toMatchObject({ source: 'good', httpStatus: 403, kind: 'user', errorCode: 'refused' });
   expect(events.find(row => row.type === 'attempt.finish')).not.toHaveProperty('inputTokens');
-  expect(events.at(-1)).toMatchObject({ type: 'request.finish', httpStatus: 503, errorCode: 'refused' });
+  expect(events.at(-1)).toMatchObject({ type: 'request.finish', httpStatus: 424, errorCode: 'refused' });
   expect(JSON.stringify(events)).not.toMatch(/SECRET|attacker/);
   expect((await value.summary()).requests).toMatchObject({ total: 1, failed: 1 });
 });
 
+it.each(['local_pacing', 'local_busy'] as const)('records Grunt %s in the request log apart from provider quota', async failureReason => {
+  const value = await store();
+  const provider = source('paced', async () => { throw new SourceError('quota', 'local wait', 7, undefined, { failureReason }); });
+  const sources = new Sources([provider]); sources.setDiagnostics(value);
+  const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'paced', cwd: '/tmp', messages: [{ role: 'user', content: 'hello' }] }) });
+  expect(response.status).toBe(429); expect(response.headers.get('Retry-After')).toBe('7');
+  const events = (await value.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
+  expect(events.find(row => row.type === 'attempt.finish')).toMatchObject({ source: 'paced', errorCode: 'quota', failureReason, retryAfterSeconds: 7 });
+  expect(sources.status().sources.find(row => row.id === 'paced')?.detail).toContain('not provider quota');
+  const observed = await (await createLocalApp(sources).request('http://127.0.0.1:8788/v1/observe')).text();
+  expect(observed).toContain('not provider quota'); expect(observed).not.toContain('Provider quota or rate limit was reached');
+});
+
+it.each(['local_pacing', 'local_busy'] as const)('falls back past a route whose availability check reports Grunt %s, and says so', async failureReason => {
+  const value = await store();
+  const paced: Source = { id: 'kilo', available: vi.fn(async () => {
+    observeAvailabilityFailure(new SourceError('quota', 'local wait', 30, undefined, { failureReason }));
+    return false;
+  }), complete: vi.fn(async () => ({ text: 'must not answer' })) };
+  const good = source('livekit', async () => ({ text: 'answered' }));
+  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => [paced.id, good.id].includes(a.id)).map(a => ({ ...a, fit: 'possible' as const })) });
+  const sources = new Sources([paced, good], { registry: () => registry, random: () => 0 }); sources.setDiagnostics(value);
+  const app = createLocalApp(sources);
+  try {
+    const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'grunt', cwd: await directory(), messages: [{ role: 'user', content: 'hello' }] }) });
+    expect(response.status).toBe(200); expect(response.headers.get('x-grunt-source')).toBe('livekit');
+    expect(paced.complete).not.toHaveBeenCalled();
+    const events = (await value.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
+    expect(events.find(row => row.type === 'route.skip' && row.source === 'kilo')).toMatchObject({ failureReason });
+    expect(sources.status().sources.find(row => row.id === 'kilo')).toMatchObject({ routable: false, detail: expect.stringContaining('not provider quota') });
+  } finally { await sources.close(); }
+});
+
+it.each([
+  ['local_pacing', false, 7], ['local_busy', false, 7], ['local_pacing', true, 7], ['local_busy', true, 7], ['local_pacing', true, 90]
+] as const)('answers a sole route held by Grunt %s (function tools required: %s, wait %ss) with its own wait, not quota or missing setup', async (failureReason, tools, wait) => {
+  const value = await store();
+  const paced: Source = { id: 'kilo', supportsFunctionTools: true, available: vi.fn(async () => {
+    observeAvailabilityFailure(new SourceError('quota', 'local wait', wait, undefined, { failureReason }));
+    return false;
+  }), complete: vi.fn(async () => ({ text: 'must not answer' })) };
+  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(a => a.id === paced.id).map(a => ({ ...a, fit: 'possible' as const })) });
+  const sources = new Sources([paced], { registry: () => registry, random: () => 0 }); sources.setDiagnostics(value);
+  const app = createLocalApp(sources);
+  try {
+    const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'grunt', cwd: await directory(), messages: [{ role: 'user', content: 'hello' }],
+      ...(tools ? { tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }], tool_choice: 'required' } : {}) }) });
+    expect(response.status).toBe(429);
+    expect(Number(response.headers.get('Retry-After'))).toBeGreaterThanOrEqual(wait - 1); expect(Number(response.headers.get('Retry-After'))).toBeLessThanOrEqual(wait);
+    const body = await response.json();
+    expect(body.error.message).toContain('not provider quota'); expect(body.error.message).not.toMatch(/unconfigured|finish setup|quota resets/);
+    expect(paced.complete).not.toHaveBeenCalled();
+    const events = (await value.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
+    expect(events.find(row => row.type === 'route.skip' && row.source === 'kilo')).toMatchObject({ failureReason });
+    expect(events.at(-1)).toMatchObject({ type: 'request.finish', httpStatus: 429, errorCode: 'quota', failureReason });
+    const observed = await (await app.request('http://127.0.0.1:8788/v1/observe')).text();
+    expect(observed).toContain('not provider quota'); expect(observed).not.toContain('Provider quota or rate limit was reached');
+  } finally { await sources.close(); }
+});
+
+it('names Grunt pacing in the daemon log instead of quota', async () => {
+  const paced = source('paced', async () => { throw new SourceError('quota', 'local wait', 7, undefined, { failureReason: 'local_pacing' }); });
+  const sources = new Sources([paced]);
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await expect(sources.complete({ model: 'paced', cwd: '/tmp', messages: [{ role: 'user', content: 'hello' }], tools: [], stream: false }, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: 7 });
+    expect(logged.mock.calls.flat().join('\n')).toContain('failed (local_pacing)');
+    expect(logged.mock.calls.flat().join('\n')).not.toContain('failed (quota)');
+  } finally { logged.mockRestore(); await sources.close(); }
+});
 
 it('allowlists actor identities without guessing legacy or accepting secret-bearing worker IDs', () => {
   const base = event(), workerId = randomUUID();

@@ -392,6 +392,18 @@ it('enforces hard stop at expires cutoff, status retirement, hostile grant hosts
   await Promise.all([source.close(), hostile.close()]);
 });
 
+it('reports a missing stored key as sign-in required instead of an unverifiable offer', async () => {
+  const adapter = promoAdapter();
+  await approve(adapter);
+  const fetcher = vi.fn<typeof fetch>(async () => { throw new Error('unexpected network'); });
+  const source = new DeclarativeApi(adapter.id, { directory, adapter: () => adapter, fetcher, now: () => NOW });
+  await expect(source.complete(sampleRequest(), AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'logged_out', failureCause: 'unconfigured', message: `${adapter.id} access is not configured. Run: usegrunt add ${adapter.id}`
+  });
+  expect(fetcher).not.toHaveBeenCalled();
+  await source.close();
+});
+
 it('hot-adds a declarative adapter into an automatic pool without restart, routes tools, and retires immediately on status/expiry change', async () => {
   const promo = promoAdapter({ declarative: withoutCatalog() });
   await approve(promo);
