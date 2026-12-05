@@ -283,9 +283,9 @@ export type DeclarativeAppTransport =
     };
 
 // Native client-tool delivery over MCP. `copilot-http` passes the server through
-// Copilot CLI flags. `config-file` shows the CLI a standard `mcpServers` JSON file
-// with one HTTP server at `path` in its home for the length of the session. The file
-// is a read-only mount over a private in-memory copy of its directory (Linux only).
+// Copilot CLI flags. `config-file` writes a standard `mcpServers` JSON file with one
+// HTTP server at `path` inside the request's work directory (the CLI's project
+// folder), for CLIs that read project-level MCP config.
 export type DeclarativeAppMcpToolProxy = 'copilot-http' | { type: 'config-file'; path: string };
 
 export interface DeclarativeAppConfig {
@@ -882,8 +882,8 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
     else if (d.mcpToolProxy === 'copilot-http') {
       if (transportType !== 'oneshot-exec') push('mcpToolProxy', 'requires copilot-http on an inference oneshot-exec adapter');
     } else if (!proxy || proxy.type !== 'config-file' || Object.keys(proxy).some(key => key !== 'type' && key !== 'path')
-      || !safeRelFilePath(proxy.path) || !String(proxy.path).includes('/') || (transportType !== 'oneshot-exec' && transportType !== 'pty-tui')) {
-      push('mcpToolProxy', 'must be copilot-http or a config-file at a safe path inside a home subdirectory on a oneshot-exec or pty-tui adapter');
+      || !safeRelFilePath(proxy.path) || (transportType !== 'oneshot-exec' && transportType !== 'pty-tui')) {
+      push('mcpToolProxy', 'must be copilot-http or a config-file with a safe work-directory path on a oneshot-exec or pty-tui adapter');
     }
   }
   // Validate installer

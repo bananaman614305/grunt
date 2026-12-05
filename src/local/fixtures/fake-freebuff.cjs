@@ -9,9 +9,9 @@ if (process.argv.includes('doctor')) { setTimeout(() => { process.stdout.write(t
 const cwd = process.argv.includes('--cwd') ? process.argv[process.argv.indexOf('--cwd') + 1] : process.cwd();
 const continued = process.argv[process.argv.indexOf('--continue') + 1];
 const chatId = process.argv.includes('--continue') ? continued : crypto.randomUUID();
-// Calls the first tool of the MCP server in $HOME/.agents/mcp.json and returns its text.
+// Calls the first tool of the MCP server in the project's .agents/mcp.json and returns its text.
 async function mcpCall(args) {
-  const { url, headers } = JSON.parse(fs.readFileSync(path.join(process.env.HOME, '.agents/mcp.json'), 'utf8')).mcpServers.grunt;
+  const { url, headers } = JSON.parse(fs.readFileSync(path.join(process.cwd(), '.agents/mcp.json'), 'utf8')).mcpServers.grunt;
   const rpc = async (method, params) => (await (await fetch(url, { method: 'POST',
     headers: { ...headers, Accept: 'application/json, text/event-stream', 'Content-Type': 'application/json' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()).result;

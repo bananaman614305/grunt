@@ -394,9 +394,6 @@ export interface SandboxMountSpec {
   openerDir?: string;
   openerPipePath?: string;
   extraRuntimeMounts?: RuntimeMount[];
-  // A private host file shown read-only at a home-relative path without changing the
-  // host app home (bubblewrap only). Callers hold the app lock with no app process running.
-  homeFile?: { path: string; hostPath: string };
   env?: Record<string, string>;
   privateTerminal?: boolean;
   localHttp?: { bridgeDir?: string };
@@ -556,46 +553,6 @@ export async function collectHostRuntimeMounts(options: {
  * - Mounts resolved /etc/resolv.conf RO so systemd-resolved DNS works.
  * - Mounts only exact runtime files (never parent directories wholesale).
  */
-const MAX_HOME_FILE_SIBLINGS = 256;
-
-// Bubblewrap arguments that show `hostPath` read-only at `path` in the sandbox home.
-// The deepest existing directory on that path becomes an in-memory directory in the
-// sandbox. Each of its entries is bound back read-write (symlinks are recreated, not
-// followed), missing directories are created in memory, and the file at `path`, if
-// any, stays hidden for the session. Nothing on the host is created or changed. New
-// entries the app creates in that one directory during the session are discarded.
-export async function homeFileMounts(home: string, path: string, hostPath: string): Promise<string[]> {
-  const refuse = () => new SourceError('refused', `Unsafe sandbox home file path: ${path}`);
-  if (!safeRelFilePath(path)) throw refuse();
-  const segments = path.split('/');
-  const dirs = segments.slice(0, -1);
-  let base = home, depth = 0;
-  for (const segment of dirs) {
-    const next = join(base, segment);
-    const st = await lstat(next).catch((err: NodeJS.ErrnoException) => { if (err.code === 'ENOENT') return undefined; throw err; });
-    if (!st) break;
-    if (!st.isDirectory() || st.isSymbolicLink()) throw refuse();
-    base = next;
-    depth++;
-  }
-  const inSandbox = (count: number) => join(SANDBOX_HOME, ...dirs.slice(0, count));
-  const args = ['--tmpfs', inSandbox(depth)];
-  const entries = await readdir(base, { withFileTypes: true });
-  if (entries.length > MAX_HOME_FILE_SIBLINGS) throw new SourceError('refused', `Too many entries beside the sandbox home file: ${path}`);
-  for (const entry of entries) {
-    if (entry.name === (depth === dirs.length ? segments.at(-1) : dirs[depth])) continue;
-    const host = join(base, entry.name), target = join(inSandbox(depth), entry.name);
-    if (entry.isSymbolicLink()) args.push('--symlink', await readlink(host), target);
-    else if (entry.isDirectory() || entry.isFile()) args.push('--bind', host, target);
-  }
-  if (depth < dirs.length) {
-    // A missing directory is created in memory, after binding any existing entries beside it.
-    for (let count = depth + 1; count <= dirs.length; count++) args.push('--dir', inSandbox(count));
-  }
-  args.push('--ro-bind', hostPath, join(SANDBOX_HOME, path));
-  return args;
-}
-
 export async function buildBwrapInvocation(
   program: string,
   args: string[],
@@ -647,11 +604,6 @@ export async function buildBwrapInvocation(
     bwrapArgs.push('--bind', resolve(spec.homeDir), SANDBOX_HOME);
   } else {
     bwrapArgs.push('--dir', SANDBOX_HOME);
-  }
-
-  if (spec.homeFile) {
-    if (!spec.homeDir || spec.mode === 'install') throw new SourceError('refused', 'Unsafe sandbox home file');
-    bwrapArgs.push(...await homeFileMounts(resolve(spec.homeDir), spec.homeFile.path, resolve(spec.homeFile.hostPath)));
   }
 
   // Empty per-request / staging work directory.

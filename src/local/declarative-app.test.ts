@@ -482,10 +482,10 @@ async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: st
     tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
   const resume = (paused: Awaited<ReturnType<DeclarativeApp['complete']>>, signal = AbortSignal.timeout(5000)) => source.complete({ ...request, messages: [...request.messages,
     { role: 'assistant', content: '', tool_calls: paused.calls }, { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'contents of a' }] }, signal);
-  const leftovers = async () => (await readdir(paths.tmp)).filter(name => name.startsWith('mcp-'));
+  const leftovers = async () => readdir(paths.tmp);
   expect(source.supportsFunctionTools).toBe(true);
 
-  // An existing config file, in any shape, is never touched: the CLI sees Grunt's file only during the session.
+  // A config file in the app home, in any shape, is never touched: Grunt's file lives in the session's work directory.
   for (const [index, existing] of [foreignConfig, staleConfig].entries()) {
     await writeFile(config, existing, { mode: 0o600 });
     const paused = await source.complete(request, AbortSignal.timeout(5000));
@@ -497,14 +497,14 @@ async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: st
     await rm(config);
   }
 
-  // Grunt writes nothing into the app home, so an interrupted session leaves nothing for the CLI to find.
+  // An interrupted session leaves no config in the app home and no work directory behind.
   const interrupted = await source.complete(request, AbortSignal.timeout(5000));
   await expect(resume(interrupted, AbortSignal.abort())).rejects.toThrow();
   await expect.poll(leftovers, { timeout: 6000 }).toEqual([]);
   await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   expect((await complete('after interruption')).text).toBe('after interruption');
 
-  // Plain runs wait for the session and never see its config.
+  // Plain runs never see the session's config. A terminal app waits for the session; a one-shot app runs beside it.
   const paused = await source.complete(request, AbortSignal.timeout(5000));
   const overlapping = complete('plain three');
   expect(await settledWithin(overlapping, 800)).toBe(!plain.waits);
@@ -514,7 +514,7 @@ async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: st
   await expect.poll(leftovers, { timeout: 6000 }).toEqual([]);
 }
 
-it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an MCP config file in the app home', async () => {
+it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an MCP config file in the work directory', async () => {
   const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
   const { source, complete, paths } = await setupTransport({ type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
     fixture, realBwrap!, 5000, undefined, mcpConfigFile);
@@ -525,7 +525,7 @@ it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an
 
 const oneshotMcpFixture = `#!/usr/bin/env node
 const fs = require('node:fs');
-const config = process.env.HOME + '/.agents/mcp.json';
+const config = '.agents/mcp.json';
 const prompt = process.argv[2];
 (async () => {
   if (prompt !== 'MCP') { console.log((fs.existsSync(config) ? 'config visible: ' : '') + prompt); return; }
@@ -535,10 +535,14 @@ const prompt = process.argv[2];
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) })).json()).result;
   await rpc('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } });
   const { tools } = await rpc('tools/list', {});
-  // Report what the sandbox shows beside the config, and write to an existing home directory.
-  const sibling = process.env.HOME + '/.agents/skill.md';
-  if (fs.existsSync(process.env.HOME + '/.config')) fs.writeFileSync(process.env.HOME + '/.config/written.txt', 'kept');
-  if (fs.existsSync(sibling)) console.log('sibling: ' + fs.readFileSync(sibling, 'utf8'));
+  // Replace a home file atomically and add a new one, as CLIs do with their own state.
+  const agents = process.env.HOME + '/.agents';
+  if (fs.existsSync(agents + '/skill.md')) {
+    console.log('sibling: ' + fs.readFileSync(agents + '/skill.md', 'utf8'));
+    fs.writeFileSync(agents + '/skill.md.tmp', 'replaced');
+    fs.renameSync(agents + '/skill.md.tmp', agents + '/skill.md');
+    fs.writeFileSync(agents + '/new.md', 'created');
+  }
   console.log('tool said ' + (await rpc('tools/call', { name: tools[0].name, arguments: { path: 'a.txt' } })).content[0].text);
 })().catch(() => process.exit(1));
 `;
@@ -547,59 +551,28 @@ it.skipIf(!realBwrap)('hands one-shot tool calls to the client through an MCP co
   const fixture = oneshotMcpFixture;  const { source, complete, paths } = await setupTransport({ type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
     fixture, realBwrap!, 5000, undefined, mcpConfigFile);
   try {
-    await checkMcpConfigFile(source, complete, paths, { visible: prompt => 'config visible: ' + prompt, waits: true });
+    await checkMcpConfigFile(source, complete, paths, { visible: prompt => prompt, waits: false });
   } finally { await source.close(); }
 }, 30000);
 
-it.skipIf(!realBwrap)('shows the MCP config beside existing files and never changes the host app home', async () => {
+it.skipIf(!realBwrap)('keeps the MCP config in the work directory, so home writes during a session persist', async () => {
   const { source, paths } = await setupTransport({ type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
     oneshotMcpFixture, realBwrap!, 5000, undefined, mcpConfigFile);
-  const request = { model: 'local', cwd: '/', stream: false, sessionId: 'mcp-mounts', messages: [{ role: 'user', content: 'MCP' }],
+  const request = { model: 'local', cwd: '/', stream: false, sessionId: 'mcp-home', messages: [{ role: 'user', content: 'MCP' }],
     tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
-  const session = async () => {
-    const paused = await source.complete(request, AbortSignal.timeout(5000));
-    return (await source.complete({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: paused.calls },
-      { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'ok' }] }, AbortSignal.timeout(5000))).text;
-  };
-  const listing = async () => (await readdir(paths.home, { recursive: true })).sort();
   try {
-    // The config directory is missing: it exists only in the sandbox, and writes to other home directories persist.
-    await mkdir(join(paths.home, '.config'), { mode: 0o700 });
-    expect(await session()).toBe('tool said ok');
-    expect(await readFile(join(paths.home, '.config/written.txt'), 'utf8')).toBe('kept');
-    expect(await listing()).toEqual(['.config', '.config/written.txt']);
-
-    // The config directory exists with a sibling file: the CLI still sees it, and the host directory is unchanged.
     await mkdir(join(paths.home, '.agents'), { mode: 0o700 });
     await writeFile(join(paths.home, '.agents/skill.md'), 'sibling text');
-    const before = await listing();
-    expect(await session()).toBe('sibling: sibling text\ntool said ok');
-    expect(await listing()).toEqual(before);
+    const paused = await source.complete(request, AbortSignal.timeout(5000));
+    const text = (await source.complete({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: paused.calls },
+      { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'ok' }] }, AbortSignal.timeout(5000))).text;
+    expect(text).toBe('sibling: sibling text\ntool said ok');
+    // The atomic replacement and the new file are on the host after the session; no config was added there.
+    expect(await readFile(join(paths.home, '.agents/skill.md'), 'utf8')).toBe('replaced');
+    expect(await readFile(join(paths.home, '.agents/new.md'), 'utf8')).toBe('created');
+    expect((await readdir(join(paths.home, '.agents'))).sort()).toEqual(['new.md', 'skill.md']);
   } finally { await source.close(); }
 }, 30000);
-
-it('advertises config-file MCP tools only where the sandbox can mount the config', () => {
-  const adapter = { id: 'mount-check', kind: 'model', tier: 'experimental', weight: 0.1, modalities: ['text'], install: DECLARATIVE_APP_INSTALL,
-    declarativeApp: { execution: 'inference', ...mcpConfigFile, installer: { type: 'npm', package: '@example/cli', bin: 'cli' }, auth: { type: 'none' },
-      transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
-      disclosure: 'Fixture', policyUrl: 'https://example.org/privacy', policyVersion: '2026-12-05' } } as DeclarativeAppAdapter;
-  const seatbelt = { kind: 'sandbox-exec', binary: '/usr/bin/sandbox-exec' } as SandboxBackend;
-  const bwrapBackend = { kind: 'bwrap', binary: '/usr/bin/bwrap' } as SandboxBackend;
-  expect(new DeclarativeApp(adapter.id, { adapter: () => adapter, backend: seatbelt }).supportsFunctionTools).toBe(false);
-  expect(new DeclarativeApp(adapter.id, { adapter: () => adapter, backend: bwrapBackend }).supportsFunctionTools).toBe(true);
-});
-
-it.skipIf(!realSeatbelt)('serves plain chat for a config-file MCP app under Seatbelt and refuses its tools before dispatch', async () => {
-  const { source, complete } = await setupTransport({ type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
-    oneshotMcpFixture, realSeatbelt!, 5000, undefined, mcpConfigFile);
-  try {
-    expect(source.supportsFunctionTools).toBe(false);
-    expect((await complete('hello')).text).toBe('hello');
-    await expect(source.complete({ model: 'local', cwd: '/', stream: false, messages: [{ role: 'user', content: 'MCP' }],
-      tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: {} } } }] }, AbortSignal.timeout(5000)))
-      .rejects.toMatchObject({ code: 'refused' });
-  } finally { await source.close(); }
-});
 
 it.skipIf(!realBwrap || !hasTmux)('returns a policy refusal saved by the CLI at once and never falls back to another route', async () => {
   const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
