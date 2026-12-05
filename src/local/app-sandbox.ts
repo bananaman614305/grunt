@@ -2,7 +2,7 @@ import { spawn, execFile } from 'node:child_process';
 import type { ChildProcess, StdioOptions } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, openSync, watch } from 'node:fs';
-import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { access, chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { Socket } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
@@ -158,41 +158,6 @@ async function appHomeFileTarget(homeDir: string, relPath: string, create = true
     throw new SourceError('refused', `Home file escapes sandbox home: ${relPath}`);
   }
   return target;
-}
-
-// Identity of a file Grunt created in an app home and of its parent directory.
-export interface OwnedAppHomeFile { path: string; dev: string; ino: string; parentDev: string; parentIno: string }
-
-// Creates a new private file. An existing entry at the path, of any kind, is kept and
-// the write is refused. The returned identity proves later that Grunt made the file.
-export async function createOwnedAppHomeFile(homeDir: string, relPath: string, content: string): Promise<OwnedAppHomeFile> {
-  const target = (await appHomeFileTarget(homeDir, relPath))!;
-  let file;
-  try { file = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
-  catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new SourceError('refused', `${relPath} already exists in the app home; Grunt leaves it in place`);
-    throw err;
-  }
-  try {
-    await file.writeFile(content);
-    const [st, parent] = await Promise.all([file.stat({ bigint: true }), lstat(dirname(target), { bigint: true })]);
-    return { path: relPath, dev: String(st.dev), ino: String(st.ino), parentDev: String(parent.dev), parentIno: String(parent.ino) };
-  } finally { await file.close(); }
-}
-
-// Removes the file only when the path still leads, through the same private parent
-// directory, to the file Grunt created. Callers hold the app lock with no sandboxed
-// process of the app running, so nothing can swap the path between check and unlink.
-export async function removeOwnedAppHomeFile(homeDir: string, owned: OwnedAppHomeFile): Promise<void> {
-  try {
-    const target = await appHomeFileTarget(homeDir, owned.path, false);
-    if (!target) return;
-    const parent = await lstat(dirname(target), { bigint: true });
-    if (String(parent.dev) !== owned.parentDev || String(parent.ino) !== owned.parentIno) return;
-    const st = await lstat(target, { bigint: true });
-    if (!st.isFile() || String(st.dev) !== owned.dev || String(st.ino) !== owned.ino) return;
-    await unlink(target);
-  } catch { /* An unsafe or changed entry is left in place. */ }
 }
 
 export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<string, string>): Promise<void> {
@@ -429,6 +394,9 @@ export interface SandboxMountSpec {
   openerDir?: string;
   openerPipePath?: string;
   extraRuntimeMounts?: RuntimeMount[];
+  // A private host file shown read-only at a home-relative path. Its directory is a
+  // private in-memory directory in the sandbox, so nothing is written to the app home.
+  homeFile?: { path: string; hostPath: string };
   env?: Record<string, string>;
   privateTerminal?: boolean;
   localHttp?: { bridgeDir?: string };
@@ -639,6 +607,14 @@ export async function buildBwrapInvocation(
     bwrapArgs.push('--bind', resolve(spec.homeDir), SANDBOX_HOME);
   } else {
     bwrapArgs.push('--dir', SANDBOX_HOME);
+  }
+
+  if (spec.homeFile) {
+    if (!spec.homeDir || spec.mode === 'install' || !safeRelFilePath(spec.homeFile.path) || !spec.homeFile.path.includes('/')) {
+      throw new SourceError('refused', 'Unsafe sandbox home file');
+    }
+    const target = join(SANDBOX_HOME, spec.homeFile.path);
+    bwrapArgs.push('--tmpfs', dirname(target), '--ro-bind', resolve(spec.homeFile.hostPath), target);
   }
 
   // Empty per-request / staging work directory.

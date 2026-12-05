@@ -2,14 +2,12 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
 import { watch } from 'node:fs';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { createOwnedAppHomeFile, removeOwnedAppHomeFile } from './app-sandbox.js';
-import type { OwnedAppHomeFile } from './app-sandbox.js';
 import { SourceError, messageText, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
 import { canonicalJson, compileToolSchemas } from './tool-schema.js';
@@ -48,45 +46,24 @@ export async function withCopilotMcpConfig<T>(directory: string, visible: string
   } finally { watcher.close(); }
 }
 
-// Grunt records each config file it creates outside the sandbox, in `owner`, so it
-// never treats a file the app or the person wrote as its own, whatever its contents.
-async function readOwner(owner: string): Promise<OwnedAppHomeFile | undefined> {
-  try {
-    const value = JSON.parse(await readFile(owner, 'utf8')) as Record<string, unknown>;
-    const fields = ['path', 'dev', 'ino', 'parentDev', 'parentIno'] as const;
-    return fields.every(field => typeof value[field] === 'string') ? value as unknown as OwnedAppHomeFile : undefined;
-  } catch { return undefined; }
-}
-
-// Removes a config file that an interrupted tool session left in the app home.
-export async function removeStaleMcpConfig(home: string, owner: string, path: string) {
-  const owned = await readOwner(owner);
-  if (!owned) return;
-  if (owned.path === path) await removeOwnedAppHomeFile(home, owned);
-  await rm(owner, { force: true });
-}
-
-// Writes the server as a standard `mcpServers` HTTP entry to a home-relative file
-// for the length of the run. Removing the file or the app cancels the run. Any
-// existing entry at the path is kept, and the session is refused.
-export async function withMcpConfigFile<T>(home: string, owner: string, path: string, endpoint: McpToolEndpoint, signal: AbortSignal,
-  run: (signal: AbortSignal) => Promise<T>) {
-  await removeStaleMcpConfig(home, owner, path);
+// Writes the server as a standard `mcpServers` HTTP entry to a private host file in
+// `directory` (outside every sandbox mount) and passes it to `run`, which shows it to
+// the CLI read-only at its config path. Grunt never writes into the app home, so an
+// existing config there is kept and an interruption leaves nothing behind for the app.
+// Removing the file or the app cancels the run.
+export async function withMcpConfigFile<T>(directory: string, endpoint: McpToolEndpoint, signal: AbortSignal,
+  run: (hostPath: string, signal: AbortSignal) => Promise<T>) {
   const removed = new AbortController();
   const cancel = () => removed.abort(new SourceError('cancelled', 'MCP configuration removed'));
-  const content = JSON.stringify({ mcpServers: { grunt: { type: 'http', url: endpoint.url, headers: endpoint.headers } } });
-  const owned = await createOwnedAppHomeFile(home, path, content);
+  const file = join(directory, `mcp-${randomUUID()}.json`);
+  await writeFile(file, JSON.stringify({ mcpServers: { grunt: { type: 'http', url: endpoint.url, headers: endpoint.headers } } }), { mode: 0o600, flag: 'wx' });
   try {
-    await writeFile(owner, JSON.stringify(owned), { mode: 0o600 });
-    const watcher = watch(join(home, path), cancel);
+    const watcher = watch(file, cancel);
     watcher.once('error', cancel);
     try {
-      return await run(AbortSignal.any([signal, removed.signal]));
+      return await run(file, AbortSignal.any([signal, removed.signal]));
     } finally { watcher.close(); }
-  } finally {
-    await removeOwnedAppHomeFile(home, owned);
-    await rm(owner, { force: true });
-  }
+  } finally { await rm(file, { force: true }); }
 }
 
 function comparableCall(call: ToolCall) {

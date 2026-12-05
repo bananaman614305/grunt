@@ -2,14 +2,14 @@ import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import type { Socket } from 'node:net';
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { appSandboxPaths, cleanAppSandbox, createOwnedAppHomeFile, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
+import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
@@ -475,56 +475,43 @@ const settledWithin = (promise: Promise<unknown>, ms: number) =>
 
 // Runs one MCP tool session next to plain runs on the same config-file app.
 async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: string) => Promise<{ text: string }>, paths: ReturnType<typeof appSandboxPaths>,
-  plainReply: (prompt: string) => string) {
-  const home = paths.home;
-  const config = join(home, '.agents/mcp.json');
-  const owner = join(paths.root, 'mcp-config-owner.json');
-  await mkdir(join(home, '.agents'), { recursive: true, mode: 0o700 });
+  plain: { visible: (prompt: string) => string; waits: boolean }) {
+  const config = join(paths.home, '.agents/mcp.json');
+  await mkdir(join(paths.home, '.agents'), { recursive: true, mode: 0o700 });
   const request = { model: 'local', cwd: '/', stream: false, sessionId: 'mcp-fixture', messages: [{ role: 'user', content: 'MCP' }],
     tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
-  const resume = (paused: Awaited<ReturnType<DeclarativeApp['complete']>>) => source.complete({ ...request, messages: [...request.messages,
-    { role: 'assistant', content: '', tool_calls: paused.calls }, { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'contents of a' }] }, AbortSignal.timeout(5000));
+  const resume = (paused: Awaited<ReturnType<DeclarativeApp['complete']>>, signal = AbortSignal.timeout(5000)) => source.complete({ ...request, messages: [...request.messages,
+    { role: 'assistant', content: '', tool_calls: paused.calls }, { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'contents of a' }] }, signal);
+  const leftovers = async () => (await readdir(paths.tmp)).filter(name => name.startsWith('mcp-'));
   expect(source.supportsFunctionTools).toBe(true);
 
-  // Grunt never takes over a config file it has no record of creating, even one in its own shape.
+  // An existing config file, in any shape, is never touched: the CLI sees Grunt's file only during the session.
   for (const [index, existing] of [foreignConfig, staleConfig].entries()) {
     await writeFile(config, existing, { mode: 0o600 });
-    await expect(source.complete(request, AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
-    expect((await complete(`plain ${index}`)).text).toBe(plainReply(`plain ${index}`));
+    const paused = await source.complete(request, AbortSignal.timeout(5000));
+    expect(paused.calls?.map(call => [call.function.name, JSON.parse(call.function.arguments)])).toEqual([['read', { path: 'a.txt' }]]);
+    expect(await readFile(config, 'utf8')).toBe(existing);
+    expect((await resume(paused)).text).toBe('tool said contents of a');
+    expect((await complete(`plain ${index}`)).text).toBe(plain.visible(`plain ${index}`));
     expect(await readFile(config, 'utf8')).toBe(existing);
     await rm(config);
   }
 
-  // A file Grunt recorded creating, left by an interrupted session, is removed before a plain run.
-  const owned = await createOwnedAppHomeFile(home, '.agents/mcp.json', staleConfig);
-  await writeFile(owner, JSON.stringify(owned), { mode: 0o600 });
-  expect((await complete('plain two')).text).toBe('plain two');
+  // Grunt writes nothing into the app home, so an interrupted session leaves nothing for the CLI to find.
+  const interrupted = await source.complete(request, AbortSignal.timeout(5000));
+  await expect(resume(interrupted, AbortSignal.abort())).rejects.toThrow();
+  await expect.poll(leftovers, { timeout: 6000 }).toEqual([]);
   await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
-  await expect(readFile(owner, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  expect((await complete('after interruption')).text).toBe('after interruption');
 
-  // A plain run waits while a tool session holds the config file.
+  // Plain runs never see the session's config. A terminal app waits for the session; a one-shot app runs beside it.
   const paused = await source.complete(request, AbortSignal.timeout(5000));
-  expect(paused.calls?.map(call => [call.function.name, JSON.parse(call.function.arguments)])).toEqual([['read', { path: 'a.txt' }]]);
-  const live = await readFile(config, 'utf8');
-  expect(JSON.parse(live).mcpServers.grunt).toMatchObject({ type: 'http', headers: { Authorization: expect.stringMatching(/^Bearer /) } });
   const overlapping = complete('plain three');
-  expect(await settledWithin(overlapping, 800)).toBe(false);
-  expect(await readFile(config, 'utf8')).toBe(live);
+  expect(await settledWithin(overlapping, 800)).toBe(!plain.waits);
   expect((await resume(paused)).text).toBe('tool said contents of a');
   expect((await overlapping).text).toBe('plain three');
   await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
-
-  // If the parent directory is replaced during a session, cleanup leaves the new directory's file alone.
-  const second = await source.complete(request, AbortSignal.timeout(5000));
-  const secondConfig = await readFile(config, 'utf8');
-  await rename(join(home, '.agents'), join(home, '.agents-moved'));
-  await mkdir(join(home, '.agents'), { mode: 0o700 });
-  await writeFile(config, secondConfig, { mode: 0o600 });
-  await resume(second).catch(() => undefined);
-  await expect.poll(() => readFile(owner, 'utf8').catch(() => 'gone')).toBe('gone');
-  expect(await readFile(config, 'utf8')).toBe(secondConfig);
-  await rm(join(home, '.agents-moved'), { recursive: true, force: true });
-  await rm(config);
+  await expect.poll(leftovers, { timeout: 6000 }).toEqual([]);
 }
 
 it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an MCP config file in the app home', async () => {
@@ -532,11 +519,11 @@ it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an
   const { source, complete, paths } = await setupTransport({ type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
     fixture, realBwrap!, 5000, undefined, mcpConfigFile);
   try {
-    await checkMcpConfigFile(source, complete, paths, prompt => prompt);
+    await checkMcpConfigFile(source, complete, paths, { visible: prompt => prompt, waits: true });
   } finally { await source.close(); }
 }, 30000);
 
-it.skipIf(!realBwrap)('hands one-shot tool calls to the client through an MCP config file and serializes plain runs', async () => {
+it.skipIf(!realBwrap)('hands one-shot tool calls to the client through an MCP config file that plain runs never see', async () => {
   const fixture = `#!/usr/bin/env node
 const fs = require('node:fs');
 const config = process.env.HOME + '/.agents/mcp.json';
@@ -555,7 +542,7 @@ const prompt = process.argv[2];
   const { source, complete, paths } = await setupTransport({ type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
     fixture, realBwrap!, 5000, undefined, mcpConfigFile);
   try {
-    await checkMcpConfigFile(source, complete, paths, prompt => 'config visible: ' + prompt);
+    await checkMcpConfigFile(source, complete, paths, { visible: prompt => 'config visible: ' + prompt, waits: false });
   } finally { await source.close(); }
 }, 30000);
 
