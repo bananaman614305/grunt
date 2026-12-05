@@ -39,8 +39,8 @@ export interface SafeDiagnosticMetadata {
   httpStatus?: number; transport?: 'http' | 'cli'; httpMethod?: 'GET' | 'POST';
   endpointLabel?: typeof diagnosticEndpoints[number]; networkCode?: typeof diagnosticNetworks[number]; exitCode?: number;
   failureReason?: typeof diagnosticFailureReasons[number];
-  // Class name of the innermost thrown cause (for example SocketError). Never the message, which can hold hosts or keys.
-  errorName?: string;
+  // Fixed label for the class of the innermost thrown cause (for example SocketError). Never the message, which can hold hosts or keys.
+  errorName?: typeof diagnosticErrorNames[number];
 }
 export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   version: 1; id: string; at: number; type: typeof diagnosticTypes[number]; requestId: string;
@@ -105,11 +105,17 @@ export function isDiagnosticModel(value: unknown): value is string {
   return publicModel.test(id) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(id) && !secret.test(id);
 }
 
-const diagnosticErrorName = /^[A-Z][A-Za-z]{0,38}(?:Error|Exception)$/;
-export function extractErrorName(error: unknown): string | undefined {
-  let name: string | undefined, current = error;
+// Fixed set of JavaScript and undici (Node fetch) error classes. Any other name is
+// recorded as 'other' so a name set by a provider or library never reaches the log.
+export const diagnosticErrorNames = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError', 'DOMException',
+  'SocketError', 'ConnectTimeoutError', 'HeadersTimeoutError', 'BodyTimeoutError', 'HeadersOverflowError', 'ResponseExceededMaxSizeError',
+  'RequestAbortedError', 'ClientDestroyedError', 'ClientClosedError', 'InformationalError', 'RequestContentLengthMismatchError',
+  'ResponseContentLengthMismatchError', 'InvalidArgumentError', 'InvalidReturnValueError', 'NotSupportedError', 'SecureProxyConnectionError',
+  'other'] as const;
+export function extractErrorName(error: unknown): typeof diagnosticErrorNames[number] | undefined {
+  let name: typeof diagnosticErrorNames[number] | undefined, current = error;
   for (let depth = 0; depth < 4 && current instanceof Error; depth++, current = current.cause) {
-    if (diagnosticErrorName.test(current.name)) name = current.name;
+    name = member(diagnosticErrorNames, current.name) ? current.name : 'other';
   }
   return name;
 }
@@ -236,7 +242,7 @@ export function sanitizeSafeDiagnosticMetadata(input: unknown): SafeDiagnosticMe
   if (integer(value.httpStatus) && value.httpStatus >= 100 && value.httpStatus <= 599) result.httpStatus = value.httpStatus;
   if (Number.isInteger(value.exitCode) && Number(value.exitCode) >= -255 && Number(value.exitCode) <= 255) result.exitCode = Number(value.exitCode);
   if (member(diagnosticFailureReasons, value.failureReason)) result.failureReason = value.failureReason;
-  if (typeof value.errorName === 'string' && diagnosticErrorName.test(value.errorName)) result.errorName = value.errorName;
+  if (member(diagnosticErrorNames, value.errorName)) result.errorName = value.errorName;
   return result;
 }
 

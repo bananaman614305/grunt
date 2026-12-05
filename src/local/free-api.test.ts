@@ -170,24 +170,29 @@ it('distinguishes timeout and shutdown from generic transport failure without le
   await expect(closed.complete(request, new AbortController().signal)).rejects.toMatchObject({ code: 'cancelled', message: 'Free API probe closed' });
 });
 
-it('keeps the transport failure cause class in the request log without its message', async () => {
-  class SocketError extends Error { override name = 'SocketError'; code = 'ECONNRESET'; }
-  const fetcher = vi.fn<typeof fetch>(async () => {
-    throw new TypeError(`fetch failed ${grant.token}`, { cause: new SocketError(`other side closed ${grant.base_url} Bearer ${grant.token}`) });
-  });
+it.each([
+  ['an undici socket class', 'SocketError', 'SocketError'],
+  ['a plain Error', 'Error', 'Error'],
+  ['a secret set as the class name', 'SyntheticPrivateGrantLeakedError', 'other']
+] as const)('keeps a fixed label for %s in the request log without the error message', async (_label, causeName, recorded) => {
+  const cause = Object.assign(new Error(`other side closed ${grant.base_url} Bearer ${grant.token}`), { code: 'ECONNRESET' });
+  cause.name = causeName;
+  const fetcher = vi.fn<typeof fetch>(async () => { throw new TypeError(`fetch failed ${grant.token}`, { cause }); });
   const store = await DiagnosticsStore.open({ directory: await directory() });
   const sources = new Sources([new FreeApi('zro', { loadGrant: async () => grant, fetcher })]); sources.setDiagnostics(store);
+  const app = createLocalApp(sources);
   try {
-    const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
+    const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request)
     });
     expect(response.status).toBe(503);
     const body = await response.text();
     expect(JSON.parse(body)).toMatchObject({ error: { code: 'upstream', message: 'zro endpoint is unavailable' } });
     const events = (await store.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
-    expect(events.find(row => row.type === 'transport.finish')).toMatchObject({ errorName: 'SocketError', networkCode: 'ECONNRESET' });
-    expect(events.find(row => row.type === 'attempt.finish')).toMatchObject({ errorCode: 'upstream', errorName: 'SocketError', networkCode: 'ECONNRESET' });
-    expect(`${body}${JSON.stringify(events)}`).not.toMatch(/synthetic-private-grant|grant\.test|other side closed|Bearer/);
+    expect(events.find(row => row.type === 'transport.finish')).toMatchObject({ errorName: recorded, networkCode: 'ECONNRESET' });
+    expect(events.find(row => row.type === 'attempt.finish')).toMatchObject({ errorCode: 'upstream', errorName: recorded, networkCode: 'ECONNRESET' });
+    const observed = await (await app.request('http://127.0.0.1:8788/v1/observe')).text();
+    expect(`${body}${JSON.stringify(events)}${observed}`).not.toMatch(/synthetic-private-grant|SyntheticPrivateGrant|grant\.test|other side closed|Bearer/);
   } finally { await sources.close(); await store.close(); }
 });
 
