@@ -491,7 +491,7 @@ the provider batch finishes. Declining all tools that were already detected does
 not trigger another picker. Each choice adds a
 named **grunt** option and keeps your default model and provider:
 Pi gets a `grunt` provider in `models.json`; Codex gets its own
-`$CODEX_HOME/grunt.config.toml` for `codex --profile grunt` (`config.toml` is
+`$CODEX_HOME/grunt.config.toml` for `usegrunt codex` (`config.toml` is
 not edited); OpenCode gets a `grunt` provider in `opencode.json` (pick it with
 `/models`; an `opencode.jsonc` file is left alone) and a separate
 `grunt.opencode.json`; Claude Code gets its own `grunt.settings.json` in
@@ -1227,7 +1227,7 @@ See [Claude Code gateway configuration](https://code.claude.com/docs/en/llm-gate
 ### Codex
 
 Tested with Codex 0.170.0. Setup writes `$CODEX_HOME/grunt.config.toml` (default
-`~/.codex`); your `config.toml` is not edited. Run `codex --profile grunt`:
+`~/.codex`); your `config.toml` is not edited. Run `usegrunt codex` in the checkout or `usegrunt codex --cd <checkout>` from another directory. The launcher passes the selected directory to the local provider and forwards the arguments to Codex. The profile contains:
 
 ```toml
 model = "grunt"

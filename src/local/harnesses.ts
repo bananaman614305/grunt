@@ -4,7 +4,7 @@ import { configRoot } from '../brand.js';
 import { spawn } from 'node:child_process';
 import { randomInt } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, copyFile, lstat, mkdir, mkdtemp, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, copyFile, lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
@@ -1136,6 +1136,27 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
 // so grunt gets its own file and the user's config.toml is never edited. Native subagents
 // (spawn_agent) inherit the session's model, so `codex --profile grunt` puts them on grunt too.
 export const codexProfilePath = () => join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'grunt.config.toml');
+export async function launchCodex(args: string[]): Promise<number> {
+  let directory = process.cwd();
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--') break;
+    if (arg === '--cd' || arg === '-C') {
+      const next = args[++i];
+      if (!next) throw new Error(arg + ' requires a directory');
+      directory = next;
+    } else if (arg.startsWith('--cd=')) directory = arg.slice('--cd='.length);
+    else if (arg.startsWith('-C') && arg.length > 2) directory = arg.slice(2).replace(/^=/, '');
+  }
+  const cwd = await realpath(directory);
+  const child = spawn('codex', ['--profile', 'grunt', '-c',
+    'model_providers.grunt.env_http_headers={"x-grunt-cwd"="GRUNT_CODEX_CWD"}', ...args],
+  { stdio: 'inherit', env: { ...process.env, GRUNT_CODEX_CWD: cwd } });
+  return new Promise((done, reject) => {
+    child.once('error', reject);
+    child.once('exit', (code, signal) => done(code ?? (signal === 'SIGINT' ? 130 : 1)));
+  });
+}
 export async function configureCodex(port = 8788): Promise<Change> {
   return writeConfig(codexProfilePath(), `# Written by usegrunt setup for \`codex --profile grunt\`. Your config.toml is unchanged.
 model = "grunt"
@@ -1244,7 +1265,7 @@ export const HARNESSES: Harness[] = [
     check: port => ({ args: ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', '-c', 'model="grunt"',
       '-c', 'model_provider="grunt"', '-c', 'model_providers.grunt.name="grunt"', '-c', 'model_providers.grunt.wire_api="responses"',
       '-c', `model_providers.grunt.base_url="http://127.0.0.1:${port}/v1"`, '-c', 'model_providers.grunt.env_http_headers={"x-grunt-cwd"="PWD"}', '-c', 'model_providers.grunt.request_max_retries=0', prompt('Codex')] }),
-    launch: () => 'codex --profile grunt', profile: codexProfilePath,
+    launch: () => 'usegrunt codex', profile: codexProfilePath,
     prepareSignup: async ({ directory, port, endpoint, prompt: text }) => {
       await writeFile(join(directory, 'config.toml'), [
         'model = "grunt"', 'model_provider = "grunt"', 'approval_policy = "never"', 'web_search = "disabled"',

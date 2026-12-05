@@ -113,7 +113,7 @@ describe("grunt.run landing page", () => {
     expect(harnessesHtml).toContain("http://127.0.0.1:8788");
     expect(harnessesHtml).toContain("pi --provider grunt --model grunt");
     expect(harnessesHtml).toContain("claude --settings ~/.claude/grunt.settings.json --model grunt");
-    expect(harnessesHtml).toContain("codex --profile grunt");
+    expect(harnessesHtml).toContain("usegrunt codex");
     expect(harnessesHtml).toContain("OPENCODE_CONFIG=~/.config/opencode/grunt.opencode.json opencode");
     expect(harnessesHtml).toContain("OPENAI_BASE_URL");
     expect(harnessesHtml).toContain("ANTHROPIC_BASE_URL");

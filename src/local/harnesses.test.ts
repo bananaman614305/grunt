@@ -2,13 +2,13 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { serve } from '@hono/node-server';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
+import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -842,6 +842,21 @@ it('OpenCode: adds Grunt to JSONC and preserves comments and settings', async ()
   expect(change.changed && change.backup && await readFile(change.backup, 'utf8')).toBe(existing);
   await expect(configureOpenCode(19878)).resolves.toEqual({ changed: false });
 });
+it('passes the effective Codex directory for ordinary launches and relative --cd arguments', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-codex-launch-'));
+  const selected = join(dir, 'public checkout');
+  await mkdir(selected);
+  await writeFile(join(dir, 'codex'), '#!/bin/sh\n[ "$GRUNT_CODEX_CWD" = "$EXPECTED_CWD" ]\n', { mode: 0o755 });
+  vi.stubEnv('PATH', dir + delimiter + process.env.PATH);
+  vi.stubEnv('EXPECTED_CWD', process.cwd());
+  expect(await launchCodex(['exec', '--', '--cd'])).toBe(0);
+  vi.stubEnv('EXPECTED_CWD', selected);
+  const path = relative(process.cwd(), selected);
+  for (const args of [['--cd', path], ['exec', '-C', path], ['--cd=' + path]]) {
+    expect(await launchCodex(args)).toBe(0);
+  }
+});
+
 it('Codex: the profile root sets grunt, disables hosted web search and keeps the provider in its own table', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-codex-test-'));
   vi.stubEnv('CODEX_HOME', dir);
@@ -908,7 +923,7 @@ it('opt-in launch lines point each harness at its Grunt-owned profile, with the 
   vi.stubEnv('XDG_CONFIG_HOME', '/x y');
   const launch = (id: string) => HARNESSES.find(h => h.id === id)!.launch(19878);
   expect(launch('claude')).toContain('claude --settings /c/grunt.settings.json --model grunt');
-  expect(launch('codex')).toContain('codex --profile grunt');
+  expect(launch('codex')).toBe('usegrunt codex');
   expect(launch('opencode')).toContain('OPENCODE_CONFIG="/x y/opencode/grunt.opencode.json" opencode');
   const claude = HARNESSES.find(h => h.id === 'claude')!.check(19878).env!;
   expect(claude).toMatchObject({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:19878', CLAUDE_CODE_SUBAGENT_MODEL: 'grunt', ANTHROPIC_DEFAULT_HAIKU_MODEL: 'grunt' });
@@ -919,7 +934,7 @@ it('launch lines name each harness once, with only the command and the real conf
   vi.stubEnv('CODEX_HOME', '/codex');
   expect(launchLines(HARNESSES, 19878)).toEqual([
     '→ Pi on grunt: pi --provider grunt --model grunt',
-    '→ Codex on grunt: codex --profile grunt',
+    '→ Codex on grunt: usegrunt codex',
     '→ OpenCode on grunt: OPENCODE_CONFIG=/x/opencode/grunt.opencode.json opencode',
     '→ Claude Code on grunt: claude --settings /c/grunt.settings.json --model grunt'
   ]);
