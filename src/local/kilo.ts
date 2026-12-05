@@ -3,7 +3,9 @@ import { dispatchLane, MIN_SERVED_CONTEXT, noteServedContext } from '../model-ga
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { dataSharingAccepted } from './data-sharing.js';
-import { clearDeadKeys, hasDeadKeySync, isDeadGrantSync, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
+import { clearDeadKeys, hasDeadKeySync, isAuthRejectionText, isDeadGrantSync, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
+import { isAccountRefusalText } from './provider-refusal.js';
+import { credentialFingerprint } from './vault.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
 import { abortable, createActivityTimeout } from './http-transport.js';
@@ -60,8 +62,39 @@ function status(response: Response) {
   const error = new SourceError(response.status === 429 ? 'quota' : response.status === 401 ? 'logged_out' : [402, 403].includes(response.status) ? 'refused' : 'upstream',
     `Kilo returned HTTP ${response.status}`, response.status === 429 ? retry : undefined, undefined,
     { httpStatus: response.status, transport: 'http' });
+  if (response.status === 401) error.failureCause = 'auth_invalid';
   if (response.status === 429 && retry === undefined) rateLimit(error);
   throw error;
+}
+async function readBoundedErrorText(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return '';
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    while (size < 4096) {
+      const part = await reader.read();
+      if (part.done) break;
+      chunks.push(part.value.subarray(0, 4096 - size));
+      size += part.value.byteLength;
+    }
+  } catch { return ''; } finally { void reader.cancel().catch(() => {}); }
+  return Buffer.concat(chunks).toString('utf8');
+}
+async function checkStatus(response: Response) {
+  if (response.ok) return;
+  if (response.status === 403) {
+    const text = await readBoundedErrorText(response);
+    if (!isAccountRefusalText(text) && isAuthRejectionText(text)) {
+      const error = new SourceError('logged_out', 'Kilo returned HTTP 403', undefined, undefined, { httpStatus: 403, transport: 'http' });
+      error.failureCause = 'auth_invalid';
+      throw error;
+    }
+    const error = new SourceError('refused', 'Kilo returned HTTP 403', undefined, undefined, { httpStatus: 403, transport: 'http' });
+    if (isAccountRefusalText(text)) error.failureCause = 'banned';
+    throw error;
+  }
+  status(response);
 }
 export interface KiloCatalog {
   models: string[];
@@ -150,7 +183,7 @@ export async function verifyKiloGrant(
       signal,
       headers: { Authorization: `Bearer ${grant.token}`, Accept: 'application/json' }
     }), signal);
-    status(response);
+    await checkStatus(response);
     const body = await json(response, signal, 512 * 1024, 'models');
     if (body.success === false) {
       throw new SourceError('logged_out', 'Kilo rejected the API key', undefined, undefined, { httpStatus: 401, transport: 'http' });
@@ -355,9 +388,18 @@ export class Kilo implements Source {
           this.preferred = model; return completion;
         } catch (error) {
           // A revoked or expired saved token gets an auth rejection (401/403 on auth).
-          // Mark the key dead so background signup replaces it, and retry once anonymously.
+          // If a replacement key was already installed while this request was in flight,
+          // retry with the replacement without marking it dead.
           if (grant && isKeyAuthRejection(error) && !signal.aborted && !hasEmittedStreamText()) {
             const rejected = grant;
+            const current = await this.grant().catch(() => undefined);
+            if (current && credentialFingerprint(current) !== credentialFingerprint(rejected)) {
+              this.rejectedToken = undefined;
+              grant = current;
+              endpoint = `${current.base_url}/api/gateway/chat/completions`;
+              index--;
+              continue;
+            }
             this.rejectedToken = rejected.token; grant = undefined; endpoint = anonymousEndpoint; index--;
             await recordDeadKey(this.directory, this.id, {
               grant: rejected,
@@ -406,7 +448,7 @@ export class Kilo implements Source {
     resetUncommittedStreamReply();
     observeAttemptDispatch({ model, constrained, account: grant ? 'vaulted' : 'anonymous', ...(limit === undefined ? {} : { maxOutputTokens: limit }) });
     const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(endpoint, { method: 'POST', redirect: 'error', signal,
-      headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: `Bearer ${grant.token}` } : {}) }, body }), signal); status(response);
+      headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: `Bearer ${grant.token}` } : {}) }, body }), signal); await checkStatus(response);
     const fail = (code: 'upstream' | 'refused', message: string, reason: NonNullable<SafeDiagnosticMetadata['failureReason']>) =>
       responseFailure(response, 'chat.completions', code, message, reason);
     const unusable = (message: string, reason: 'response_content' | 'response_empty' | 'length') => {

@@ -425,7 +425,7 @@ async function setupCompatibleApi(adapter: DeclarativeAdapter, squire: SetupSqui
     try { await probe(candidate, 60000); }
     catch (error) {
       signal?.throwIfAborted();
-      if (!isQuota(error) && !transientFailure(error)) throw error;
+      if (!isQuota(error)) throw error;
     } finally { await candidate.close(); }
     if (transport === 'direct') {
       const vaulted = await readVaultGrant(id, directory).catch(() => undefined);
@@ -597,7 +597,10 @@ export class BrowserSquire implements SetupSquire {
   private signupSession: SignupSession | undefined;
   private connectionState: 'existing' | 'installed' = 'existing';
   private capturedInMemory = new Map<string, InMemoryCapturedGrant>();
+  private capturedThisSession = new Set<string>();
+  private knownRefs = new Set<string>();
   private preExistingRefs = new Map<string, Set<string>>();
+  private preExistingVaultFingerprint = new Map<string, string>();
   private stagedProviders = new Map<string, number>();
   private stageGeminiCapture = false;
   stagedGrant(provider: string) {
@@ -787,6 +790,7 @@ export class BrowserSquire implements SetupSquire {
                   this.metadata = undefined;
                 },
                 onCaptured: () => {
+                  if (!vaultTarget) this.capturedThisSession.add(provider);
                   this.metadata = undefined;
                 },
                 onClose: releaseSessionSlot
@@ -1066,10 +1070,13 @@ export class BrowserSquire implements SetupSquire {
   }
   credentials = {
     list: async (): Promise<Credential[]> => {
-      return structuredClone(await (this.metadata ??= this.call('list_credentials', { fields: 'summary' }).then(result => {
+      const list = await (this.metadata ??= this.call('list_credentials', { fields: 'summary' }).then(result => {
         if (!Array.isArray(result.credentials)) throw new Error('Squire did not return vault metadata');
-        return result.credentials as Credential[];
-      }).catch(error => { this.metadata = undefined; throw error; })));
+        const entries = result.credentials as Credential[];
+        for (const item of entries) if (item.reference) this.knownRefs.add(item.reference);
+        return entries;
+      }).catch(error => { this.metadata = undefined; throw error; }));
+      return structuredClone(list);
     },
     grant: async (reference: string) => {
       let grant = this.grants.get(reference);
@@ -1250,9 +1257,20 @@ export class BrowserSquire implements SetupSquire {
     // Recheck the current policy and opt-out for each signup; the shared list can be stale.
     const sharingApproved = this.options.dataSharingApproved?.includes(provider) === true
       && dataSharingAccepted(provider, registryDataSharingPolicies(currentRegistry));
+    const normalizedVaultProvider = vaultProviderForService(provider) ?? provider;
+    const replacingDeadKey = await hasDeadKey(this.directory, provider)
+      || (normalizedVaultProvider !== provider && await hasDeadKey(this.directory, normalizedVaultProvider));
     const compose = (hints: string) => {
     const customGoal = goal === undefined ? undefined : `${goal}${hints}${sharingApproved ? ' Grunt setup enables this free source by default. You may accept its required data-sharing disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; report any required consent for grouped setup approval.'}`;
-    return (customGoal ?? `Use the user's existing ${provider} account or sign up for one. ${compatible?.setup?.oauth === 'github' ? 'Use GitHub OAuth for the free path; do not use Google OAuth because that path requires billing.' : "Prefer Google OAuth using the user's Squire-connected identity."} Capture an existing working API key when the site can show its value; create one API key for grunt only when none can be captured. Store it in this user's Squire vault with service ${provider}. Use operate_extract to capture the key directly into the vault; never put its value in your answer.${provider === 'kilo' ? ' Reuse the existing profile API key without resetting it. Capture with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.' : ''}${provider === 'nvidia' ? ' Capture the API key with api_hosts ["integrate.api.nvidia.com"] and auth_shape "bearer". Never reset or rotate an existing key.' : ''}${capture}${hints}${sharingApproved ? ' Grunt setup enables this free source by default. You may accept its required prompt/response retention, staff review and provider training disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; if the API key requires that consent, report it for the grouped setup approval.'} No paid plan or payment method. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Stop on provider refusal.`) + termsInstruction;
+    const keyInstruction = replacingDeadKey
+      ? 'The previously saved API key was rejected. Do not recapture the rejected key; create a new free API key for grunt (or regenerate/rotate the rejected grunt key if the site only allows one key) without creating a second account or touching billing.'
+      : 'Capture an existing working API key when the site can show its value; create one API key for grunt only when none can be captured.';
+    const kiloInstruction = provider === 'kilo'
+      ? (replacingDeadKey
+        ? ' The previously saved Kilo API key was rejected (HTTP 401). Do not recapture the rejected key; create a new free API key (or regenerate/rotate the rejected profile key if Kilo only allows one key) without creating a second account or touching billing. Capture the newly issued key with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.'
+        : ' Reuse the existing profile API key without resetting it. Capture with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.')
+      : '';
+    return (customGoal ?? `Use the user's existing ${provider} account or sign up for one. ${compatible?.setup?.oauth === 'github' ? 'Use GitHub OAuth for the free path; do not use Google OAuth because that path requires billing.' : "Prefer Google OAuth using the user's Squire-connected identity."} ${keyInstruction} Store it in this user's Squire vault with service ${provider}. Use operate_extract to capture the key directly into the vault; never put its value in your answer.${kiloInstruction}${provider === 'nvidia' ? ' Capture the API key with api_hosts ["integrate.api.nvidia.com"] and auth_shape "bearer". Never reset or rotate an existing key.' : ''}${capture}${hints}${sharingApproved ? ' Grunt setup enables this free source by default. You may accept its required prompt/response retention, staff review and provider training disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; if the API key requires that consent, report it for the grouped setup approval.'} No paid plan or payment method. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Stop on provider refusal.`) + termsInstruction;
     };
     const includeHints = Boolean(hinted) && !(goal !== undefined && goal.includes(hinted!));
     const withHints = includeHints ? compose(`${PROVIDER_HINTS}${hinted}`) : undefined;
@@ -1289,29 +1307,63 @@ export class BrowserSquire implements SetupSquire {
     const checkCaptured = !goal && !['zro', 'tokenharbor', 'runcrate'].includes(provider);
     const expectsKeyCapture = (!goal || /\b(?:operate_extract|capture\b.*\bkey|api[_ ]?key)\b/i.test(goal))
       && !['freepi', 'nous', 'livekit', 'mistral-vibe', 'perch'].includes(provider);
-    const normalizedVaultProvider = vaultProviderForService(provider) ?? provider;
     if (!this.sessions.has(provider)) {
       this.capturedInMemory.delete(normalizedVaultProvider);
       this.capturedInMemory.delete(provider);
-      this.preExistingRefs.delete(provider);
-      if (checkCaptured && await hasDeadKey(this.directory, provider)) {
+      this.capturedThisSession.delete(normalizedVaultProvider);
+      this.capturedThisSession.delete(provider);
+      this.preExistingRefs.set(provider, new Set(this.knownRefs));
+      this.preExistingVaultFingerprint.delete(provider);
+      if (isVaultProvider(normalizedVaultProvider)) {
+        const beforeLocal = await readVaultGrant(normalizedVaultProvider, this.directory).catch(() => undefined);
+        if (beforeLocal) this.preExistingVaultFingerprint.set(provider, credentialFingerprint(beforeLocal));
+      }
+      if (checkCaptured && replacingDeadKey) {
         this.metadata = undefined;
         const before = await this.credentials.list().catch(() => []);
-        this.preExistingRefs.set(provider, new Set(before.map(item => item.reference)));
+        const existing = this.preExistingRefs.get(provider) ?? new Set<string>();
+        for (const item of before) if (item.reference) existing.add(item.reference);
+        this.preExistingRefs.set(provider, existing);
       }
     }
     const hasNewlyCapturedKey = async () => {
-      if (this.capturedInMemory.has(normalizedVaultProvider) || this.capturedInMemory.has(provider)) return true;
+      if (this.capturedThisSession.has(normalizedVaultProvider) || this.capturedThisSession.has(provider)) return true;
+      const inMemory = this.capturedInMemory.get(normalizedVaultProvider) ?? this.capturedInMemory.get(provider);
+      if (inMemory) {
+        const prevFp = this.preExistingVaultFingerprint.get(provider);
+        if ((!prevFp || credentialFingerprint(inMemory) !== prevFp) && !(await isDeadGrant(this.directory, provider, inMemory))) {
+          return true;
+        }
+      }
+      const prevLocalFp = this.preExistingVaultFingerprint.get(provider);
+      if (isVaultProvider(normalizedVaultProvider)) {
+        const afterLocal = await readVaultGrant(normalizedVaultProvider, this.directory).catch(() => undefined);
+        if (afterLocal && (!prevLocalFp || credentialFingerprint(afterLocal) !== prevLocalFp) && !(await isDeadGrant(this.directory, provider, afterLocal))) {
+          return true;
+        }
+      }
       const existing = this.preExistingRefs.get(provider);
       this.metadata = undefined;
       const list = await this.credentials.list().catch(() => []);
       for (const credential of list) {
         if (!sameService(credential, provider) || credential.auth_strategy === 'username_password' || !apiKeyField(credential, provider)) continue;
+        if (isLocalVaultReference(credential.reference)) {
+          if (!isVaultProvider(normalizedVaultProvider)) continue;
+          const afterLocal = await readVaultGrant(normalizedVaultProvider, this.directory).catch(() => undefined);
+          if (!afterLocal) continue;
+          if (prevLocalFp && credentialFingerprint(afterLocal) === prevLocalFp) continue;
+          if (await isDeadGrant(this.directory, provider, afterLocal)) continue;
+          return true;
+        }
         if (existing?.has(credential.reference)) continue;
         if (await isDeadReference(this.directory, provider, credential.reference)) continue;
         return true;
       }
       return false;
+    };
+    const hasCompletionCaptureEvidence = async (res: ObjectValue) => {
+      if (res.captured === true || Boolean(res.stored_credential)) return true;
+      return hasNewlyCapturedKey();
     };
     const lastStepReached = (res: ObjectValue) => {
       const obs = object(res.observation);
@@ -1360,7 +1412,7 @@ export class BrowserSquire implements SetupSquire {
       if (['pending_approval', 'approval_expired', 'card_incomplete'].includes(String(result.status))) return dropped('browser requested an approval');
       if (result.status === 'complete') {
         this.metadata = undefined; // A browser capture may have added a credential.
-        if (expectsKeyCapture && result.captured === false && !result.stored_credential && !(await hasNewlyCapturedKey())) {
+        if (expectsKeyCapture && !(await hasCompletionCaptureEvidence(result))) {
           const step = lastStepReached(result);
           return dropped(`signup completed without capturing a key${step ? ` (last step: ${step})` : ''}`);
         }
@@ -1491,7 +1543,7 @@ export class BrowserSquire implements SetupSquire {
       if (this.options.agent && url) {
         let agentResult = result;
         try {
-          agentResult = await this.harnessSignup(provider, url, instruction, result, active, signal);
+          agentResult = await this.harnessSignup(provider, url, instruction, result, active, signal, { allowKeyReplacement: replacingDeadKey });
         } catch (error) {
           signal.throwIfAborted();
           const failure = setupFailureReason(error);
@@ -1503,7 +1555,7 @@ export class BrowserSquire implements SetupSquire {
         if (['refused', 'rejected', 'denied', 'forbidden'].includes(String(agentResult.status))) return dropped('provider refused');
         if (agentResult.status === 'complete') {
           this.metadata = undefined;
-          if (expectsKeyCapture && agentResult.captured === false && !agentResult.stored_credential && !(await hasNewlyCapturedKey())) {
+          if (expectsKeyCapture && !(await hasCompletionCaptureEvidence(agentResult))) {
             const step = lastStepReached(agentResult);
             return dropped(`signup completed without capturing a key${step ? ` (last step: ${step})` : ''}`);
           }
@@ -1569,7 +1621,16 @@ export class BrowserSquire implements SetupSquire {
       return dropped(this.failures.get(provider) ?? 'browser could not continue');
     }
   }
-  private async harnessSignup(provider: string, url: string, goal: string, initial: ObjectValue, session: string, signal: AbortSignal) {
+  private async harnessSignup(
+    provider: string,
+    url: string,
+    goal: string,
+    initial: ObjectValue,
+    session: string,
+    signal: AbortSignal,
+    options: { allowKeyReplacement?: boolean } = {}
+  ) {
+    const choiceOptions = options.allowKeyReplacement ? { allowKeyReplacement: true } : {};
     const tools = await this.client.listTools();
     let latest = initial;
     let started = false;
@@ -1619,9 +1680,9 @@ export class BrowserSquire implements SetupSquire {
             if (refused) return finished();
             const control = observed();
             const answerLabel = answer !== undefined && Object.hasOwn(object(latest.options), answer) ? object(latest.options)[answer] : Array.isArray(control) ? control[2] : undefined;
-            if (answer !== undefined && !fixed && !guardedSignupChoice(answer, answerLabel))
+            if (answer !== undefined && !fixed && !guardedSignupChoice(answer, answerLabel, choiceOptions))
               return { status: 'invalid_answer', reason: 'Choose a safe, currently offered option or WAIT',
-                allowed_answers: [...Object.entries(object(latest.options)).filter(([key, label]) => guardedSignupChoice(key, label)).map(([key]) => key), 'WAIT'] };
+                allowed_answers: [...Object.entries(object(latest.options)).filter(([key, label]) => guardedSignupChoice(key, label, choiceOptions)).map(([key]) => key), 'WAIT'] };
             if (oauthRetry(latest)) await delay(3000, undefined, { signal });
             // Forward the operator's facts (e.g. "Key Name": "grunt"); Grunt's own facts win.
             const facts = Object.fromEntries(Object.entries(object(args.facts)).filter(([key, value]) => typeof value === 'string' && !password.test(key)));
@@ -1652,7 +1713,7 @@ export class BrowserSquire implements SetupSquire {
             if (refused) return finished();
             const control = find();
             const label = Array.isArray(control) ? String(control[2] ?? '') : '';
-            const safe = name === 'operate_type' ? Array.isArray(control) && !password.test(`${String(ref)} ${label}`.replace(/[_|-]/g, ' ')) : guardedSignupChoice(String(ref), label);
+            const safe = name === 'operate_type' ? Array.isArray(control) && !password.test(`${String(ref)} ${label}`.replace(/[_|-]/g, ' ')) : guardedSignupChoice(String(ref), label, choiceOptions);
             if (!safe) return { status: 'stopped', reason: name === 'operate_type' && control ? 'Type into a field other than a password; operate_drive fills passwords' : 'Observe and choose a safe browser control: use a ref from the latest operate_observe result' };
             if (name === 'operate_click') {
               const capture = signupCapture(args.capture, provider, { allowClipboard: true, allowWriteId: false });
@@ -1662,7 +1723,7 @@ export class BrowserSquire implements SetupSquire {
             if (name === 'operate_type') args = { ref, text };
             if (name === 'operate_select') {
               const values = Array.isArray(args.values) ? args.values : [];
-              if (values.some(value => !guardedSignupChoice(String(ref), value))) return { status: 'stopped', reason: 'Select a safe option' };
+              if (values.some(value => !guardedSignupChoice(String(ref), value, choiceOptions))) return { status: 'stopped', reason: 'Select a safe option' };
               args = { ref, values };
             }
           }

@@ -103,14 +103,24 @@ export class SourceRecovery {
   private failed = new Set<string>();
   private failedSinceSync = new Set<string>();
   private resignupQueue = new Set<string>();
+  private activeResignup: string | undefined;
+  private syncEpoch = 0;
   constructor(private options: RecoveryOptions) {}
   queuedResignups(): readonly string[] { return [...this.resignupQueue]; }
+  private hasReadyResignup(): boolean {
+    for (const id of this.resignupQueue) {
+      if (!this.failedSinceSync.has(id)) return true;
+    }
+    return false;
+  }
   /**
    * Queue one deduped background re-signup for a source whose saved key was
    * rejected. Runs on the existing background recovery loop without blocking requests.
+   * Keeps the source pending through its attempt and retires it only after
+   * verified installation; failed attempts stay queued for the next sync pass.
    */
   queueResignup(id: string): boolean {
-    if (this.abort.signal.aborted || this.resignupQueue.has(id)) return false;
+    if (this.abort.signal.aborted || this.resignupQueue.has(id) || this.activeResignup === id) return false;
     this.resignupQueue.add(id);
     this.failedSinceSync.delete(id);
     this.demandEmptyUntil = 0;
@@ -133,6 +143,7 @@ export class SourceRecovery {
   exhausted(): void { this.trigger({ exhausted: true }); }
   // After each registry sync: a full pass, and failed signups may be tried again.
   synced(): void {
+    this.syncEpoch++;
     this.failedSinceSync.clear();
     this.demandEmptyUntil = 0;
     this.trigger();
@@ -179,7 +190,7 @@ export class SourceRecovery {
       console.error(`grunt recovery stopped: ${error instanceof Error ? error.message : 'unknown error'}`);
     }).finally(() => {
       this.running = undefined;
-      if ((this.hasUnhandledExhaustion() || this.resignupQueue.size > 0) && !this.abort.signal.aborted) {
+      if ((this.hasUnhandledExhaustion() || this.hasReadyResignup()) && !this.abort.signal.aborted) {
         this.launch(this.hasUnhandledExhaustion() ? 'exhausted' : 'demand');
       }
     });
@@ -207,14 +218,20 @@ export class SourceRecovery {
       signal.throwIfAborted();
       const skipFailedSinceSync = mode !== 'reserve';
       const extraPolicies = this.options.registry ? registryDataSharingPolicies(this.options.registry()) : [];
-      const queued = [...this.resignupQueue];
-      this.resignupQueue.clear();
-      const queuedEligible = queued.filter(id =>
+      const canResignup = (id: string) =>
         dataSharingAccepted(id, extraPolicies)
         && (this.options.resignupEligible
           ? this.options.resignupEligible(id)
-          : (this.options.signupWeight?.(id) !== 0 && (!this.options.eligible || this.options.eligible(id))))
-      );
+          : (this.options.signupWeight?.(id) !== 0 && (!this.options.eligible || this.options.eligible(id))));
+      const queuedEligible: string[] = [];
+      for (const id of [...this.resignupQueue]) {
+        if (!canResignup(id)) {
+          this.resignupQueue.delete(id);
+          continue;
+        }
+        if (skipFailedSinceSync && this.failedSinceSync.has(id)) continue;
+        queuedEligible.push(id);
+      }
       const queuedSet = new Set(queuedEligible);
       const eligible = await this.eligible(skipFailedSinceSync);
       if (!skipFailedSinceSync) this.failed = new Set([...this.failed].filter(id => eligible.includes(id)));
@@ -248,8 +265,13 @@ export class SourceRecovery {
         const agent = await this.options.driver?.();
         signal.throwIfAborted();
         if (!replaceKey && (this.options.signupWeight?.(id) === 0 || this.options.eligible && !this.options.eligible(id))) continue;
-        if (replaceKey && this.options.resignupEligible && !this.options.resignupEligible(id)) continue;
+        if (replaceKey && this.options.resignupEligible && !this.options.resignupEligible(id)) {
+          this.resignupQueue.delete(id);
+          continue;
+        }
         attempts++;
+        const attemptSyncEpoch = this.syncEpoch;
+        if (replaceKey) this.activeResignup = id;
         notify(`grunt routes: opening ${id}${agent ? ' with the fallback operator' : ''}`);
         this.options.opening?.(id);
         let reason: string | undefined;
@@ -269,15 +291,19 @@ export class SourceRecovery {
         }).catch(error => {
           reason ??= setupFailureReason(error);
           return { unavailable: [id] };
-        }).finally(() => this.options.opening?.(undefined));
+        }).finally(() => {
+          if (this.activeResignup === id) this.activeResignup = undefined;
+          this.options.opening?.(undefined);
+        });
         const failure = outcome.unavailable.includes(id) ? reason ?? 'setup failed' : undefined;
         if (!signal.aborted) this.options.settled?.(id, failure);
         this.failed.delete(id);
         this.failedSinceSync.delete(id);
         if (failure !== undefined) {
           this.failed.add(id);
-          this.failedSinceSync.add(id);
+          if (this.syncEpoch === attemptSyncEpoch) this.failedSinceSync.add(id);
         } else if (!signal.aborted) {
+          this.resignupQueue.delete(id);
           if (reused) attempts--;
           else {
             opened = true;

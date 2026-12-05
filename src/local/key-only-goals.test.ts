@@ -10,7 +10,7 @@ const providers = [...new Set([...Object.keys(PROVIDERS), ...bundledRegistry.ada
 
 async function goals(provider: string, dataSharingApproved?: string[]) {
   const squire = new BrowserSquire(dataSharingApproved ? { dataSharingApproved } : {});
-  const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', session_id: `${provider}-session` } : {});
+  const call = vi.spyOn(squire, 'call').mockImplementation(async name => name === 'operate_drive' ? { status: 'complete', captured: true, session_id: `${provider}-session` } : {});
   await squire.runs.start({ service: provider, plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
   await squire.signup(provider, `https://${provider}.test/login`, 'Sign in and capture one API key.');
   return call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => String(args.goal));

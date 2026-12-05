@@ -28,7 +28,7 @@ it('offers Zro only its stamped key_name as the name, and resumes an unsure Alia
   vi.setSystemTime(new Date('2026-11-23T14:54:22Z'));
   const squire = new BrowserSquire({ registry: historicalRegistry });
   const calls = drives(squire, args => args.answer === 'kalias_ph_agent_prod_fm_1_t'
-    ? { status: 'complete', session_id: 'tab' } : unsure('https://zro.moonmath.ai/api-keys', 'Alias|ph=agent-prod|fm=1', 'kalias_ph_agent_prod_fm_1_t'));
+    ? { status: 'complete', captured: true, session_id: 'tab' } : unsure('https://zro.moonmath.ai/api-keys', 'Alias|ph=agent-prod|fm=1', 'kalias_ph_agent_prod_fm_1_t'));
   await expect(squire.runs.start(zroInput)).resolves.toMatchObject({ run: { state: 'completed' } });
   expect(calls).toHaveLength(2);
   expect(calls[0]!.facts).toEqual({ key_name: 'grunt-20261123-1454', plan: 'free', project_name: 'grunt-20261123-1454' });
@@ -82,7 +82,7 @@ it.each(['budget', 'evaluate_timeout'].flatMap(status => ['provisioning', 'signu
     if (step === 0) return unsure(`https://${service}.test/keys`, `${field}|fm=1`, 'kname');
     if (step === 1) return { status, session_id: 'tab' };
     return (args.facts as Record<string, string>)[field] === expectedName
-      ? { status: 'complete', session_id: 'tab' }
+      ? { status: 'complete', captured: true, session_id: 'tab' }
       : unsure(`https://${service}.test/keys`, `${field}|fm=1`, 'kname');
   });
   for (let attempt = 0; attempt < 2; attempt++) {

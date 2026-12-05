@@ -1,9 +1,12 @@
 import { rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { dataSharingAccepted } from './data-sharing.js';
-import { clearDeadKeys, recordDeadKey } from './dead-key.js';
+import { clearDeadKeys, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import { Numes } from './numes.js';
 import { writePrivateFileAtomic } from './private-file.js';
+import { withAvailabilityFailureCapture } from './provider-error.js';
+import { isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { SourceError } from './source-contract.js';
 
 import { firstWorkingGrant, listSquireApiKeyCredentials, resolveSquireGrant } from './provider-grant.js';
 import { validateDirectOrigin, writeVaultEntry } from './vault.js';
@@ -26,38 +29,75 @@ export async function setupNumes(options: {
   await options.connect?.();
   signal?.throwIfAborted();
 
-  const select = () => listSquireApiKeyCredentials(squire, {
+  const select = (includeDeadReferences = false) => listSquireApiKeyCredentials(squire, {
     service: id,
     label: 'Grunt Free',
     host: 'api.numes.ai',
     displayName: 'Numes',
     rejectMalformedMessage: 'Numes Grunt Free credential needs a single API key with api.numes.ai as its first host',
-    directory
+    ...(includeDeadReferences ? {} : { directory })
   });
-  const findWorking = (items: Awaited<ReturnType<typeof select>>) => firstWorkingGrant(
-    items.map(item => item.reference),
-    reference => resolveSquireGrant(id, reference, squire, {
-      directory,
-      ...(signal ? { signal } : {}),
-      ...(options.background !== undefined ? { background: options.background } : {}),
-      notify
-    }),
-    grant => new Numes({ directory, loadGrant: async () => grant }).available(),
-    signal
-  );
+  const findWorking = async (items: Awaited<ReturnType<typeof select>>) => {
+    const errors = new Map<string, unknown>();
+    const grants = new Map<string, Awaited<ReturnType<typeof resolveSquireGrant>>>();
+    let activeRef = '';
+    const grant = await firstWorkingGrant(
+      items.map(item => item.reference),
+      async reference => {
+        activeRef = reference;
+        const resolved = await resolveSquireGrant(id, reference, squire, {
+          directory,
+          ...(signal ? { signal } : {}),
+          ...(options.background !== undefined ? { background: options.background } : {}),
+          notify
+        });
+        grants.set(reference, resolved);
+        return resolved;
+      },
+      candidate => withAvailabilityFailureCapture(async slot => {
+        const ok = await new Numes({ directory, loadGrant: async () => candidate }).available();
+        if (!ok && slot.error !== undefined && activeRef) errors.set(activeRef, slot.error);
+        return ok;
+      }),
+      signal
+    );
+    return { grant, errors, grants };
+  };
   let matches = await select();
-  let grant = matches.length ? await findWorking(matches) : undefined;
+  const initial = matches.length
+    ? await findWorking(matches)
+    : { grant: undefined, errors: new Map<string, unknown>(), grants: new Map<string, Awaited<ReturnType<typeof resolveSquireGrant>>>() };
+  let { grant } = initial;
+  const { errors, grants } = initial;
   if (!grant) {
-    for (const dead of matches) await recordDeadKey(directory, id, { reference: dead.reference }).catch(() => {});
+    let authRejected = 0;
+    for (const item of matches) {
+      const failure = errors.get(item.reference);
+      if (isAccountRefusal(failure)) throw await recordProviderRefusal(directory, id, failure);
+      if (isKeyAuthRejection(failure)) {
+        authRejected++;
+        const resolved = grants.get(item.reference);
+        const status = failure instanceof SourceError ? failure.diagnostics?.httpStatus : undefined;
+        await recordDeadKey(directory, id, {
+          reference: item.reference,
+          ...(resolved ? { grant: resolved } : {}),
+          ...(status !== undefined ? { httpStatus: status } : {})
+        }).catch(() => {});
+      }
+    }
+    if (matches.length > 0 && authRejected < matches.length) {
+      throw new Error('Numes free routes are unavailable. Run: usegrunt add numes');
+    }
     if (!squire.signup) throw new Error(`Numes setup requires a browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
     signal?.throwIfAborted();
     const runSignup = async () => {
       await squire.signup!(id, 'https://numes.ai/dashboard',
         `Reuse this user's Numes account with the Google identity already connected to Squire, or create one ordinary free account if none exists. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. No duplicate account, payment method, top-up, or paid plan. Reuse or create one dedicated Grunt Free USD inference key with a numeric 0 spending limit and no reset. Verify the saved spending cap is exactly zero and keep it there. Capture the key directly into Squire under service numes, label Grunt Free, auth_shape bearer and api_hosts ["api.numes.ai"]. Never show, return or fetch the key.`);
       matches = await select();
+      if (!matches.length) matches = await select(true);
       if (!matches.length) throw new Error('Numes needs one unambiguous free-route vault credential. Run: usegrunt add numes');
       signal?.throwIfAborted();
-      return findWorking(matches);
+      return (await findWorking(matches)).grant;
     };
     grant = squire.withStagedCapture ? await squire.withStagedCapture(id, runSignup) : await runSignup();
   }

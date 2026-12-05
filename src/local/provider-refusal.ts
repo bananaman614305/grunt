@@ -2,7 +2,7 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { clearDeadKeys, hasDeadKeySync, isKeyAuthRejection, recordCurrentKeyDead } from './dead-key.js';
+import { clearDeadKeys, hasDeadKeySync, isKeyAuthRejection, markStaleAuthRejection, readSavedGrantSnapshot, recordCurrentKeyDead } from './dead-key.js';
 import { DelegatingSource } from './delegating-source.js';
 import { writePrivateFileAtomic } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
@@ -37,8 +37,10 @@ export function isAccountRefusalText(message: string): boolean {
 export function isAccountRefusal(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (error instanceof ProviderRefusedError) return true;
+  if (isAccountRefusalText(error.message)) return true;
+  if (isKeyAuthRejection(error)) return false;
   if (error instanceof SourceError && error.diagnostics?.httpStatus === 403) return true;
-  return isAccountRefusalText(error.message);
+  return false;
 }
 
 export class ProviderRefusedError extends SetupRefusal {
@@ -158,7 +160,12 @@ export class RefusalSource extends DelegatingSource {
   // Request order within this process: refusals this wrapper recorded, by the order their requests started.
   private sequence = 0;
   private recorded = new Map<string, number>();
-  private async run<T>(operation: () => Promise<T>, routed = false, startedSequence = ++this.sequence): Promise<T> {
+  private async run<T>(
+    operation: () => Promise<T>,
+    routed = false,
+    startedSequence = ++this.sequence,
+    sentGrant?: { base_url: string; token: string }
+  ): Promise<T> {
     try { return await operation(); }
     catch (error) {
       if (isAccountRefusal(error)) {
@@ -167,7 +174,8 @@ export class RefusalSource extends DelegatingSource {
         if (this.recorded.size > 64) this.recorded.delete(this.recorded.keys().next().value!);
         await recordProviderRefusal(this.directory, this.id, error, routed, id);
       } else if (isKeyAuthRejection(error)) {
-        await recordCurrentKeyDead(this.directory, this.id, error).catch(() => {});
+        const recorded = await recordCurrentKeyDead(this.directory, this.id, error, sentGrant).catch(() => false);
+        if (!recorded && sentGrant !== undefined) markStaleAuthRejection(error);
       }
       throw error;
     }
@@ -192,7 +200,8 @@ export class RefusalSource extends DelegatingSource {
     const routed = currentDiagnosticContext()?.kind !== 'maintenance';
     const startedSequence = ++this.sequence;
     const atStart = activeProviderRefusal(this.directory, this.id);
-    const result = await this.run(() => super.complete(request, signal, output, beforeNativeWork), routed, startedSequence);
+    const sentGrant = await readSavedGrantSnapshot(this.directory, this.id).catch(() => undefined);
+    const result = await this.run(() => super.complete(request, signal, output, beforeNativeWork), routed, startedSequence, sentGrant);
     // The provider served this account. Clear the refusal that was active when this request started (even one
     // written in the same clock tick), or one this process recorded for a request that started earlier. A
     // refusal recorded for a newer request, here or in another process, stays.

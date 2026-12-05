@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isQuotaLow, providerQuotaPolicy, scheduledQuotaRefill } from './quota-policy.js';
-import { isKeyAuthRejection } from './dead-key.js';
+import { isKeyAuthRejection, isStaleAuthRejection } from './dead-key.js';
 import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
@@ -151,7 +151,7 @@ export class Sources {
           if (!wasOpenBefore || this.openRoute(source.id)) {
             try { this.dropped?.(source.id); } catch { /* Signup triggers cannot change routing. */ }
           }
-        } else if (isKeyAuthRejection(error) && (!wasOpenBefore || this.openRoute(source.id))) {
+        } else if (isKeyAuthRejection(error) && !isStaleAuthRejection(error) && (!wasOpenBefore || this.openRoute(source.id))) {
           try { this.dropped?.(source.id); } catch { /* Signup triggers cannot change routing. */ }
         }
       }

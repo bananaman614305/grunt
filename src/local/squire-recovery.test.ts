@@ -145,7 +145,7 @@ it('dismisses the observed cookie overlay without treating echoed instructions a
   const squire = new BrowserSquire();
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
     if (name !== 'operate_drive') return {};
-    return args.answer ? { status: 'complete', session_id: 'cookie-tab' }
+    return args.answer ? { status: 'complete', captured: true, session_id: 'cookie-tab' }
       : { status: 'low_confidence', session_id: 'cookie-tab', reason: 'model confidence is below the drive threshold', remaining: args.goal, field: args.goal,
         options: { cookie_reject: 'Reject Optional', cookie_accept: 'Accept All' } };
   });
@@ -323,7 +323,7 @@ it.each([true, false])('Reproduction zro: lets a harness recover Jev and require
 it('resumes the same session when the Squire OAuth action was not dispatched', async () => {
   const squire = new BrowserSquire();
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => name !== 'operate_drive' ? {}
-    : args.answer === 'WAIT' ? { status: 'complete', session_id: 'oauth-tab' }
+    : args.answer === 'WAIT' ? { status: 'complete', captured: true, session_id: 'oauth-tab' }
       : { status: 'not_attempted', session_id: 'oauth-tab', reason: 'Retry oauth_login' });
   await expect(squire.runs.start(input)).resolves.toMatchObject({ run: { state: 'completed' } });
   expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'oauth-tab', answer: 'WAIT' }));
@@ -339,7 +339,7 @@ it.each([false, true])('uses the observed Zro Google button and resumes a terms 
     if (name !== 'operate_drive') return {};
     if (clicked) return termsRequired
       ? { status: 'budget', session_id: 'zro-tab', observation: { dom: 'Please read and accept the terms to continue' } }
-      : { status: 'complete', session_id: 'zro-tab' };
+      : { status: 'complete', captured: true, session_id: 'zro-tab' };
     expect(args.url).toBe('https://zro.moonmath.ai/overview');
     return { status: 'needs_value', session_id: 'zro-tab', field: 'Email address', options: {}, observation: {
       url: 'https://zro.moonmath.ai/sign-up', safe_table: [
@@ -401,7 +401,7 @@ it.each([
       return {};
     }
     if (name !== 'operate_drive') return {};
-    if (args.answer === 'terms' || accepted) return { status: 'complete', session_id: 'terms-tab' };
+    if (args.answer === 'terms' || accepted) return { status: 'complete', captured: true, session_id: 'terms-tab' };
     return {
       status: mode !== 'answer' ? 'budget' : 'low_confidence',
       session_id: 'terms-tab',
@@ -703,7 +703,7 @@ it.each(['return', 'timeout'] as const)('drains in-flight and queued operator ca
       events.push('drive');
       return ++drives === 1
         ? { status: 'low_confidence', session_id: 'zro-tab', options: {} }
-        : { status: 'complete', session_id: 'zro-tab' };
+        : { status: 'complete', captured: true, session_id: 'zro-tab' };
     }
     if (name === 'operate_observe') {
       events.push('observe started');

@@ -1232,10 +1232,16 @@ export async function signupMcp(input: Parameters<SignupAgent>[0]) {
   };
 }
 
-export function guardedSignupChoice(key: string, label: unknown) {
+export function guardedSignupChoice(key: string, label: unknown, options: { allowKeyReplacement?: boolean } = {}) {
   if (typeof label !== 'string' || !label.trim()) return false;
   const text = label.replace(/[_|-]/g, ' ');
   const choice = `${key} ${text}`.replace(/[_-]/g, ' ');
+  if (/\b(?:billing|payment|credit card|upgrade|premium|subscription|paid|purchase|buy|top up|delete account|close account|cancel plan)\b/i.test(choice)) return false;
+  if (options.allowKeyReplacement) {
+    // When replacing a rejected key, allow rotate/regenerate/roll/reset controls
+    // while still blocking billing, upgrades, deletion, or revocation.
+    return !/\b(?:revoke|delete)\b/i.test(choice);
+  }
   // Only spending money or changing an existing key is refused.
-  return !/\b(?:billing|payment|credit card|upgrade|premium|subscription|paid|purchase|buy|top up|revoke|rotate|regenerate|roll|reset|delete)\b/i.test(choice);
+  return !/\b(?:revoke|rotate|regenerate|roll|reset|delete)\b/i.test(choice);
 }

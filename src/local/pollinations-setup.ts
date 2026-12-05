@@ -1,5 +1,6 @@
 import { rm } from 'node:fs/promises';
 import { acceptedDataSharing, DATA_SHARING_POLICIES, dataSharingAccepted } from './data-sharing.js';
+import { clearDeadKeys, hasDeadKey, isDeadGrant, isDeadReference, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import {
   POLLINATIONS_MODEL, POLLINATIONS_ORIGIN, pollinationsGrantPath, readPollinationsGrant,
   verifyPollinationsAccess, writePollinationsGrant, writePollinationsVaultReceipt
@@ -8,6 +9,7 @@ import type { PollinationsGrant } from './pollinations.js';
 import { resolveSquireGrant } from './provider-grant.js';
 import type { SquireGrantSource } from './provider-grant.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
+import { SourceError } from './source-contract.js';
 import { readVaultGrant, writeVaultEntry } from './vault.js';
 
 export const POLLINATIONS_STORE = { service: 'pollinations', label: 'grunt-free-pollinations', api_hosts: ['gen.pollinations.ai'], auth_shape: 'bearer' };
@@ -54,7 +56,10 @@ async function bounded<T>(operation: () => Promise<T>, signal: AbortSignal): Pro
       signal.addEventListener('abort', aborted, { once: true });
       if (signal.aborted) aborted();
     })]);
-  } catch (error) { if (isAccountRefusal(error)) throw error; throw failure(); }
+  } catch (error) {
+    if (isAccountRefusal(error) || error instanceof SourceError) throw error;
+    throw failure();
+  }
   finally { if (aborted) signal.removeEventListener('abort', aborted); }
 }
 const eligible = (credential: Credential) => credential.service?.trim().toLowerCase() === 'pollinations'
@@ -92,17 +97,43 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
 
   // A refused account never leads to another signup until the person clears it.
   await assertProviderNotRefused(options.directory, 'pollinations');
+  const hadDeadKey = await hasDeadKey(options.directory, 'pollinations');
+  // Keep an existing receipt intact during dead-key or transient replacement
+  // attempts; only remove an expired receipt or one that failed paid/free-plan guards.
+  let shouldInvalidateSaved = false;
   try {
+    let saved: PollinationsGrant | undefined;
     try {
-      const saved = await bounded(() => readPollinationsGrant(options.directory), signal);
-      await bounded(() => verifyPollinationsAccess(saved, guards), signal);
-      options.notify?.('Pollinations: existing zero-budget free community GLM access verified');
-      return 'reused';
-    } catch (error) { if (signal.aborted) throw failure(); if (isAccountRefusal(error)) throw error; }
-    // A failed fresh verification must never leave an older receipt usable.
-    await invalidate();
+      saved = await bounded(() => readPollinationsGrant(options.directory), signal);
+    } catch {
+      if (signal.aborted) throw failure();
+      if (!hadDeadKey) shouldInvalidateSaved = true;
+    }
+    if (saved) {
+      try {
+        await bounded(() => verifyPollinationsAccess(saved, guards), signal);
+        await clearDeadKeys(options.directory, 'pollinations').catch(() => {});
+        options.notify?.('Pollinations: existing zero-budget free community GLM access verified');
+        return 'reused';
+      } catch (error) {
+        if (signal.aborted) throw failure();
+        if (isAccountRefusal(error)) { shouldInvalidateSaved = !hadDeadKey; throw error; }
+        if (isKeyAuthRejection(error)) {
+          const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
+          await recordDeadKey(options.directory, 'pollinations', {
+            grant: { base_url: saved.base_url, token: saved.token },
+            ...(status !== undefined ? { httpStatus: status } : {})
+          }).catch(() => {});
+        } else if (!hadDeadKey && error instanceof SourceError && (error.code === 'refused' || error.code === 'quota')) {
+          shouldInvalidateSaved = true;
+        }
+      }
+    }
+    // Remove an unsafe (paid/non-zero-budget) or expired receipt immediately,
+    // but keep the old receipt and dead-key marker until a replacement commits.
+    if (shouldInvalidateSaved) await invalidate();
     const localVault = await bounded(() => readVaultGrant('pollinations', options.directory), signal).catch(() => undefined);
-    if (localVault) {
+    if (localVault && !(await isDeadGrant(options.directory, 'pollinations', localVault))) {
       try {
         await bounded(() => verifyPollinationsAccess(localVault, guards), signal);
         if (signal.aborted) throw failure();
@@ -113,11 +144,22 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
           key_zero_budget_verified: true, quest_pollen_only: true
         }, options.directory);
         if (signal.aborted) throw failure();
+        await clearDeadKeys(options.directory, 'pollinations').catch(() => {});
         options.notify?.('Pollinations: zero-budget Quest-only free community GLM access connected through local Grunt vault');
         return;
-      } catch (error) { if (signal.aborted) throw failure(); if (isAccountRefusal(error)) throw error; }
+      } catch (error) {
+        if (signal.aborted) throw failure();
+        if (isAccountRefusal(error)) throw error;
+        if (isKeyAuthRejection(error)) {
+          const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
+          await recordDeadKey(options.directory, 'pollinations', {
+            grant: localVault,
+            ...(status !== undefined ? { httpStatus: status } : {})
+          }).catch(() => {});
+        }
+      }
     }
-    const connectCredential = async (credential: Credential) => {
+    const connectCredential = async (credential: Credential, newlyCaptured = false) => {
       const grant = await bounded(() => resolveSquireGrant('pollinations', credential.reference, options.squire, {
         directory: options.directory,
         signal,
@@ -125,7 +167,20 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
         ...(options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
         ...(options.notify ? { notify: options.notify } : {})
       }), signal);
-      await bounded(() => verifyPollinationsAccess(grant, guards), signal);
+      if (!newlyCaptured && await isDeadGrant(options.directory, 'pollinations', grant)) throw failure();
+      try {
+        await bounded(() => verifyPollinationsAccess(grant, guards), signal);
+      } catch (error) {
+        if (isKeyAuthRejection(error)) {
+          const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
+          await recordDeadKey(options.directory, 'pollinations', {
+            grant,
+            reference: credential.reference,
+            ...(status !== undefined ? { httpStatus: status } : {})
+          }).catch(() => {});
+        }
+        throw error;
+      }
       if (signal.aborted) throw failure();
       const receipt: PollinationsGrant = {
         version: 1, base_url: grant.base_url, token: grant.token,
@@ -137,15 +192,22 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
         await writeVaultEntry('pollinations', { api_key: grant.token, origin: POLLINATIONS_ORIGIN, source: 'squire' }, options.directory);
         await writePollinationsVaultReceipt(receipt, options.directory);
         if (signal.aborted) throw failure();
+        await clearDeadKeys(options.directory, 'pollinations').catch(() => {});
         options.notify?.('Pollinations: zero-budget Quest-only free community GLM access connected through local Grunt vault');
       } else {
         await writePollinationsGrant(receipt, options.directory);
         if (signal.aborted) throw failure();
+        await clearDeadKeys(options.directory, 'pollinations').catch(() => {});
         options.notify?.('Pollinations: zero-budget Quest-only free community GLM access connected through Squire');
       }
     };
-    const before = (await bounded(() => options.squire.credentials.list(), signal)).filter(eligible);
-    const references = new Set(before.map(credential => credential.reference));
+    const beforeAll = (await bounded(() => options.squire.credentials.list(), signal)).filter(eligible);
+    const references = new Set(beforeAll.map(credential => credential.reference));
+    const before: Credential[] = [];
+    for (const item of beforeAll) {
+      if (await isDeadReference(options.directory, 'pollinations', item.reference)) continue;
+      before.push(item);
+    }
     // A saved Squire key that passes the free-key guard is reused; no signup starts.
     for (const credential of [...before.filter(owned), ...before.filter(item => !owned(item))]) {
       try { await connectCredential(credential); return; }
@@ -159,12 +221,12 @@ export async function setupPollinations(options: PollinationsSetupOptions): Prom
       const credentials = (await bounded(() => options.squire.credentials.list(), signal)).filter(eligible);
       const credential = credentials.find(item => !references.has(item.reference)) ?? credentials.find(owned) ?? credentials[0];
       if (!credential) throw failure();
-      await connectCredential(credential);
+      await connectCredential(credential, true);
     };
     if (options.squire.withStagedCapture) await options.squire.withStagedCapture('pollinations', runSignup);
     else await runSignup();
   } catch (error) {
-    await invalidate().catch(() => {});
+    if (shouldInvalidateSaved) await invalidate().catch(() => {});
     if (isAccountRefusal(error) && !signal.aborted) throw await recordProviderRefusal(options.directory, 'pollinations', error);
     throw failure();
   } finally { clearTimeout(timeout); }

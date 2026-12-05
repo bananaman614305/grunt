@@ -7,6 +7,19 @@ import { credentialFingerprint, isVaultProvider, readVaultGrant } from './vault.
 
 const DIRECTORY = 'dead-keys';
 const MAX_TRACKED = 16;
+const staleAuthRejections = new WeakSet<object>();
+
+export function markStaleAuthRejection(error: unknown): void {
+  if (error && typeof error === 'object') staleAuthRejections.add(error);
+}
+
+export function isStaleAuthRejection(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && staleAuthRejections.has(error));
+}
+
+export function isAuthRejectionText(message: string): boolean {
+  return /\b(?:invalid|expired|revoked|unauthorized)\b[\s\S]{0,40}\b(?:api[ _-]?key|token|credentials?|auth(?:entication)?)\b|\b(?:api[ _-]?key|token|credentials?)\b[\s\S]{0,40}\b(?:invalid|expired|revoked|unauthorized)\b|\b(?:invalid_api_key|auth(?:entication)?[ _-](?:failed|invalid))\b/i.test(message);
+}
 
 export interface DeadKeyRecord {
   fingerprints: string[];
@@ -145,33 +158,72 @@ export async function isDeadReference(
   return record.references.includes(reference);
 }
 
+export async function readSavedGrantSnapshot(
+  directory: string,
+  provider: string
+): Promise<{ base_url: string; token: string } | undefined> {
+  if (isVaultProvider(provider)) {
+    const vaulted = await readVaultGrant(provider, directory).catch(() => undefined);
+    if (vaulted) return { base_url: vaulted.base_url, token: vaulted.token };
+  }
+  try {
+    const raw = JSON.parse(await readFile(join(directory, `${provider}.json`), 'utf8')) as { base_url?: unknown; token?: unknown } | null;
+    if (raw && typeof raw.base_url === 'string' && typeof raw.token === 'string' && raw.token.trim()) {
+      return { base_url: raw.base_url.replace(/\/$/, ''), token: raw.token };
+    }
+  } catch { /* No local grant file. */ }
+  return undefined;
+}
+
 /**
- * Records the provider's currently saved grant (local vault or private grant
- * file) as dead when a live request receives a 401/403 auth rejection.
+ * Records the credential actually sent by a failed request as dead when a live
+ * request receives a 401/403 auth rejection. If a different replacement key has
+ * already been installed on disk while the request was in flight, returns false
+ * without marking the replacement key dead.
  */
 export async function recordCurrentKeyDead(
   directory: string,
   provider: string,
-  error: unknown
+  error: unknown,
+  sentGrant?: { base_url: string; token: string } | string
 ): Promise<boolean> {
   if (!isKeyAuthRejection(error)) return false;
-  let grant: { base_url: string; token: string } | undefined;
-  if (isVaultProvider(provider)) {
-    const vaulted = await readVaultGrant(provider, directory).catch(() => undefined);
-    if (vaulted) grant = { base_url: vaulted.base_url, token: vaulted.token };
+  const current = await readSavedGrantSnapshot(directory, provider);
+  if (sentGrant !== undefined) {
+    const sentFp = typeof sentGrant === 'string' ? sentGrant : credentialFingerprint(sentGrant);
+    if (current && credentialFingerprint(current) !== sentFp) {
+      // A newer replacement key was installed before this late rejection arrived.
+      return false;
+    }
+    const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
+    if (typeof sentGrant === 'string') {
+      const existing = await readDeadKeys(directory, provider);
+      const fingerprints = [...(existing?.fingerprints ?? [])];
+      const idx = fingerprints.indexOf(sentFp);
+      if (idx !== -1) fingerprints.splice(idx, 1);
+      fingerprints.push(sentFp);
+      if (fingerprints.length > MAX_TRACKED) fingerprints.splice(0, fingerprints.length - MAX_TRACKED);
+      const record: DeadKeyRecord = {
+        fingerprints,
+        references: [...(existing?.references ?? [])],
+        ...(status !== undefined ? { http_status: status } : existing?.http_status !== undefined ? { http_status: existing.http_status } : {}),
+        rejected_at: new Date().toISOString(),
+        ...(error instanceof Error ? { reason: error.message.slice(0, 240) } : {})
+      };
+      await writePrivateFileAtomic(markerPath(directory, provider), JSON.stringify(record));
+      return true;
+    }
+    await recordDeadKey(directory, provider, {
+      grant: sentGrant,
+      ...(status !== undefined ? { httpStatus: status } : {}),
+      reason: error instanceof Error ? error.message : 'key rejected'
+    });
+    return true;
   }
-  if (!grant) {
-    try {
-      const raw = JSON.parse(await readFile(join(directory, `${provider}.json`), 'utf8')) as { base_url?: unknown; token?: unknown } | null;
-      if (raw && typeof raw.base_url === 'string' && typeof raw.token === 'string' && raw.token.trim()) {
-        grant = { base_url: raw.base_url.replace(/\/$/, ''), token: raw.token };
-      }
-    } catch { /* No local grant file. */ }
-  }
-  if (!grant) return false;
+  if (!current) return false;
   const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
   await recordDeadKey(directory, provider, {
-    grant,
+    grant: current,
     ...(status !== undefined ? { httpStatus: status } : {}),
     reason: error instanceof Error ? error.message : 'key rejected'
   });
