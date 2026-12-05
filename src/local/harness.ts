@@ -3,25 +3,34 @@ import { join } from 'node:path';
 import { messageText } from './source-contract.js';
 import type { ModelRequest } from './source-contract.js';
 
-const codexProject = /^# AGENTS\.md instructions for [^\r\n]+\r?\n(?:\r?\n)*<INSTRUCTIONS>\r?\n([\s\S]*?)\r?\n<\/INSTRUCTIONS>(?:\r?\n|$)/gm;
-const piProject = /^<project_context>\r?\nProject-specific instructions and guidelines:\r?\n([\s\S]*?)^<\/project_context>$/m;
-const piProjectFile = /^<project_instructions path="([^"\r\n]+)">\r?\n([\s\S]*?)\r?\n<\/project_instructions>$/gm;
+const codexHeader = String.raw`# AGENTS\.md instructions for [^\r\n]+\r?\n(?:\r?\n)*<INSTRUCTIONS>\r?\n`;
+const codexProject = new RegExp(String.raw`^${codexHeader}([\s\S]*?)\r?\n</INSTRUCTIONS>(?=(?:\r?\n)+${codexHeader}|\s*(?![\s\S]))`, 'gm');
+const codexEnvironment = /\r?\n<environment_context>\r?\n(?:(?!<\/?environment_context>)[\s\S])*\r?\n<\/environment_context>\s*$/;
+const piProject = /^<project_context>\r?\nProject-specific instructions and guidelines:\r?\n\r?\n([\s\S]*?\r?\n<\/project_instructions>)\r?\n<\/project_context>(?=\r?\n\r?\n<(?:skills|cwd)>|\s*(?![\s\S]))/m;
+const piFileHeader = String.raw`<project_instructions path="[^"\r\n]+">\r?\n`;
+const piProjectFile = new RegExp(String.raw`^<project_instructions path="([^"\r\n]+)">\r?\n([\s\S]*?)\r?\n</project_instructions>(?=\r?\n\r?\n${piFileHeader}|(?![\s\S]))`, 'gm');
+const leadingUserContext = /^(?:<(system-reminder|environment_context|user_instructions)>[\s\S]*?<\/\1>\r?\n?|# Environment\r?\n(?:[ \t]*- [^\n]*(?:\r?\n|$))+)+/;
+
+function codexProjectFiles(value: string): string[] {
+  if (!value.startsWith('# AGENTS.md instructions for ')) return [];
+  // Codex sends a separate context message, optionally followed by its environment block.
+  // A closing tag in the file is just text unless it ends an envelope at one of these boundaries.
+  const envelopes = [...value.replace(codexEnvironment, '').matchAll(codexProject)];
+  return envelopes[0]?.index === 0 ? envelopes.map(envelope => envelope[1]!) : [];
+}
 
 // Remove known harness context envelopes only; never rewrite the person's text.
-export function userText(value: string): string {
-  return value
-    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>\r?\n?/g, '')
-    .replace(/<environment_context>[\s\S]*?<\/environment_context>\r?\n?/g, '')
-    .replace(/<user_instructions>[\s\S]*?<\/user_instructions>\r?\n?/g, '')
-    .replace(codexProject, '')
-    .replace(/^# Environment\r?\n(?:[ \t]*- [^\n]*(?:\r?\n|$))+/g, '');
+export function userText(value: string | string[]): string {
+  const parts = typeof value === 'string' ? [value] : value;
+  if (codexProjectFiles(parts.join('\n')).length) return '';
+  return parts.map(part => part.replace(leadingUserContext, '')).filter(Boolean).join('\n');
 }
 
 export function projectInstructions(request: ModelRequest): string {
   const files: string[] = [];
   for (const { role, content } of request.messages) {
     if (role === 'user') {
-      for (const envelope of messageText(content).matchAll(codexProject)) files.push(envelope[1]!);
+      files.push(...codexProjectFiles(messageText(content)));
     } else if (role === 'system') {
       const section = piProject.exec(messageText(content))?.[1];
       if (!section) continue;

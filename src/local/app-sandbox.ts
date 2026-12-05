@@ -124,33 +124,48 @@ export async function prepareAppDirectories(id: string, directory = configRoot()
 }
 
 /** Write non-secret initial configuration files into the sandbox home if absent. */
-export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<string, string>): Promise<void> {
-  if (!seedFiles) return;
-  const entries = Object.entries(seedFiles);
-  if (!entries.length) return;
+// Returns the host path of a home-relative file after checking that every parent is a
+// private directory inside the home. Missing parents are created, or with
+// `create: false` the result is undefined.
+async function appHomeFileTarget(homeDir: string, relPath: string, create = true): Promise<string | undefined> {
+  if (!safeRelFilePath(relPath)) {
+    throw new SourceError('refused', `Unsafe declarative app home file path: ${relPath}`);
+  }
   const realHome = await realpath(homeDir);
-  for (const [relPath, content] of entries) {
-    if (!safeRelFilePath(relPath)) {
-      throw new SourceError('refused', `Unsafe declarative app seed file path: ${relPath}`);
-    }
-    const segments = relPath.split('/');
-    let current = realHome;
-    for (const dirSeg of segments.slice(0, -1)) {
-      current = join(current, dirSeg);
+  const segments = relPath.split('/');
+  let current = realHome;
+  for (const dirSeg of segments.slice(0, -1)) {
+    current = join(current, dirSeg);
+    if (create) {
       try {
         await mkdir(current, { mode: 0o700 });
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
       }
-      const st = await lstat(current);
-      if (!st.isDirectory() || st.isSymbolicLink() || !hasOwnerMode(st, 0, 0o077)) {
-        throw new SourceError('not_installed', `Unsafe private app directory: ${current}. Run: ${privateDirFixCommand(current)}`);
-      }
     }
-    const target = join(current, segments.at(-1)!);
-    if (!resolve(target).startsWith(`${realHome}${sep}`)) {
-      throw new SourceError('refused', `Seed file escapes sandbox home: ${relPath}`);
+    let st;
+    try { st = await lstat(current); }
+    catch (err) {
+      if (!create && (err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw err;
     }
+    if (!st.isDirectory() || st.isSymbolicLink() || !hasOwnerMode(st, 0, 0o077)) {
+      throw new SourceError('not_installed', `Unsafe private app directory: ${current}. Run: ${privateDirFixCommand(current)}`);
+    }
+  }
+  const target = join(current, segments.at(-1)!);
+  if (!resolve(target).startsWith(`${realHome}${sep}`)) {
+    throw new SourceError('refused', `Home file escapes sandbox home: ${relPath}`);
+  }
+  return target;
+}
+
+export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<string, string>): Promise<void> {
+  if (!seedFiles) return;
+  const entries = Object.entries(seedFiles);
+  if (!entries.length) return;
+  for (const [relPath, content] of entries) {
+    const target = (await appHomeFileTarget(homeDir, relPath))!;
     try {
       await writeFile(target, content, { mode: 0o600, flag: 'wx' });
     } catch (err) {
@@ -664,6 +679,42 @@ export async function spawnSandboxed(
   return spawn(built.binary, built.args, {
     cwd: built.cwd, env: built.env, stdio: options.stdio ?? ['pipe', 'pipe', 'pipe'], detached: true, shell: false
   });
+}
+
+const OUTPUT_SEGMENT = /^(?!\.\.?$)[A-Za-z0-9._-]{1,160}$/;
+
+// Resolves `*` directory segments of an app-home output path to the matching
+// regular file with the newest modification time. Symlinks are skipped.
+// Returns undefined when nothing matches. readAppHomeOutput still checks the result.
+export async function resolveAppHomeOutputPath(home: string, path: string, maxEntries = 20000): Promise<string | undefined> {
+  const segments = path.split('/');
+  if (!segments.slice(0, -1).includes('*')) return path;
+  let visited = 0;
+  let newest: { path: string; mtime: number } | undefined;
+  const walk = async (index: number, resolved: string[]): Promise<void> => {
+    const segment = segments[index]!;
+    if (index === segments.length - 1) {
+      const file = [...resolved, segment].join('/');
+      const stat = await lstat(join(home, file)).catch(() => undefined);
+      if (stat?.isFile() && (!newest || stat.mtimeMs > newest.mtime || stat.mtimeMs === newest.mtime && file > newest.path)) newest = { path: file, mtime: stat.mtimeMs };
+      return;
+    }
+    if (segment !== '*') return walk(index + 1, [...resolved, segment]);
+    let entries;
+    try { entries = await readdir(join(home, ...resolved), { withFileTypes: true }); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') return;
+      throw error;
+    }
+    visited += entries.length;
+    if (visited > maxEntries) throw new SourceError('upstream', 'Declarative app output directory has too many entries');
+    for (const entry of entries) {
+      if (entry.isDirectory() && OUTPUT_SEGMENT.test(entry.name)) await walk(index + 1, [...resolved, entry.name]);
+    }
+  };
+  await walk(0, []);
+  return newest?.path;
 }
 
 export async function readAppHomeOutput(home: string, path: string, maxBytes: number): Promise<string | undefined> {

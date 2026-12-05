@@ -2,12 +2,13 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
 import { watch } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { createServer } from 'node:http';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { safeRelFilePath } from '../registry.js';
 import { SourceError, messageText, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
 import { canonicalJson, compileToolSchemas } from './tool-schema.js';
@@ -43,6 +44,25 @@ export async function withCopilotMcpConfig<T>(directory: string, visible: string
   try {
     const tools = endpoint.tools.map(name => 'grunt-' + name);
     return await run(['--additional-mcp-config=@' + join(visible, 'mcp.json'), '--allow-tool=grunt', '--available-tools', ...tools], AbortSignal.any([signal, removed.signal]));
+  } finally { watcher.close(); }
+}
+
+// Writes the server as a standard `mcpServers` HTTP entry to `path` inside the
+// request's fresh work directory before the CLI starts. Grunt never writes to the app
+// home, and the work directory, with the file, is removed after the session. Removing
+// the file or the app cancels the run.
+export async function withMcpConfigFile<T>(workDir: string, path: string, endpoint: McpToolEndpoint, signal: AbortSignal,
+  run: (signal: AbortSignal) => Promise<T>) {
+  if (!safeRelFilePath(path)) throw new SourceError('refused', 'Unsafe MCP config path');
+  const file = join(workDir, path);
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  await writeFile(file, JSON.stringify({ mcpServers: { grunt: { type: 'http', url: endpoint.url, headers: endpoint.headers } } }), { mode: 0o600, flag: 'wx' });
+  const removed = new AbortController();
+  const cancel = () => removed.abort(new SourceError('cancelled', 'MCP configuration removed'));
+  const watcher = watch(file, cancel);
+  watcher.once('error', cancel);
+  try {
+    return await run(AbortSignal.any([signal, removed.signal]));
   } finally { watcher.close(); }
 }
 

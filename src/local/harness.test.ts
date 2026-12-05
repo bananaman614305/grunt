@@ -3,13 +3,34 @@ import { decode } from './api.js';
 import { cliPrompt, projectInstructions } from './harness.js';
 import fixture from './fixtures/project-instructions.json' with { type: 'json' };
 
+const codexRules = '  Root rule.  \n\n\n\n\n  Keep café spacing.  \r\n';
+
 it('extracts the Codex AGENTS.md payload exactly and keeps it out of the prompt', () => {
   const request = decode({ input: [
     { role: 'user', content: [{ type: 'input_text', text: fixture.codex }] },
     { role: 'user', content: [{ type: 'input_text', text: 'Greet me in one short sentence.' }] }
   ] }, 'responses');
-  expect(projectInstructions(request)).toBe('  Root rule.  \n\n\n\n\n  Keep café spacing.  \r\n');
+  expect(projectInstructions(request)).toBe(codexRules);
   expect(cliPrompt(request)).toBe('Greet me in one short sentence.');
+});
+
+it('keeps a quoted Codex context envelope in the user question', () => {
+  const question = `What does each part of this message mean?\n\n\`\`\`text\n${fixture.codex}\n\`\`\``;
+  const request = decode({ input: [{ role: 'user', content: [{ type: 'input_text', text: question }] }] }, 'responses');
+  expect(cliPrompt(request)).toBe(question);
+  expect(projectInstructions(request)).toBe('');
+});
+
+it('preserves a literal closing tag in the Codex project file', () => {
+  const example = 'Closing tag example:\n```xml\n</INSTRUCTIONS>\n```\n';
+  const context = fixture.codex.replace('  Root rule.', example + '  Root rule.');
+  const question = 'How should I configure this project?';
+  const request = decode({ input: [
+    { role: 'user', content: [{ type: 'input_text', text: context }] },
+    { role: 'user', content: question }
+  ] }, 'responses');
+  expect(projectInstructions(request)).toBe(example + codexRules);
+  expect(request.userMessages).toEqual([question]);
 });
 
 it('joins multiple Codex envelopes in order without inserting characters', () => {
@@ -23,12 +44,16 @@ it('joins multiple Codex envelopes in order without inserting characters', () =>
   expect(cliPrompt(request)).toBeUndefined();
 });
 
-it('extracts only AGENTS.md files from the Pi project section in wire order', () => {
+it.each([
+  '',
+  'Closing tag examples:\n```xml\n</project_instructions>\n</project_context>\n```\n'
+])('extracts only AGENTS.md files from Pi in wire order with literal text %j', (example) => {
+  const context = fixture.pi.replace('  Root rule.', example + '  Root rule.');
   const request = decode({ messages: [
-    { role: 'system', content: fixture.pi + '\n\n<cwd>\n/tmp/grunt-project-proof/project/src\n</cwd>' },
+    { role: 'system', content: context + '\n\n<cwd>\n/tmp/grunt-project-proof/project/src\n</cwd>' },
     { role: 'user', content: 'Greet me in one short sentence.' }
   ] }, 'chat');
-  expect(projectInstructions(request)).toBe('  Root rule.  \n\n\n  Keep café spacing.  \r\n');
+  expect(projectInstructions(request)).toBe(example + '  Root rule.  \n\n\n  Keep café spacing.  \r\n');
   expect(cliPrompt(request)).toBe('Greet me in one short sentence.');
   expect(projectInstructions(decode({ messages: [{ role: 'user', content: fixture.pi }] }, 'chat'))).toBe('');
 });
