@@ -2,14 +2,14 @@ import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import type { Socket } from 'node:net';
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
+import { appSandboxPaths, cleanAppSandbox, createOwnedAppHomeFile, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
@@ -448,6 +448,11 @@ process.stdin.on('data', part => {
     const refused = await chat('Call lookup', { tools });
     expect(refused.status).toBeGreaterThanOrEqual(400);
     expect(JSON.stringify(await refused.json())).not.toContain('tool_calls');
+    // Tool history without current tool definitions is refused before the CLI starts.
+    await expect(source.complete({ model: 'local', cwd: '/', stream: false, tools: [], messages: [
+      { role: 'user', content: 'look it up' }, { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'found' }
+    ] }, AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
     expect(await readFile(join(paths.home, 'prompts.log'), 'utf8')).toBe('hello\n');
 
     // A multi-turn request sends the caller's latest user text and nothing else.
@@ -469,24 +474,33 @@ const settledWithin = (promise: Promise<unknown>, ms: number) =>
   Promise.race([promise.then(() => true, () => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), ms))]);
 
 // Runs one MCP tool session next to plain runs on the same config-file app.
-async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: string) => Promise<{ text: string }>, home: string,
+async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: string) => Promise<{ text: string }>, paths: ReturnType<typeof appSandboxPaths>,
   plainReply: (prompt: string) => string) {
+  const home = paths.home;
   const config = join(home, '.agents/mcp.json');
+  const owner = join(paths.root, 'mcp-config-owner.json');
   await mkdir(join(home, '.agents'), { recursive: true, mode: 0o700 });
   const request = { model: 'local', cwd: '/', stream: false, sessionId: 'mcp-fixture', messages: [{ role: 'user', content: 'MCP' }],
     tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
+  const resume = (paused: Awaited<ReturnType<DeclarativeApp['complete']>>) => source.complete({ ...request, messages: [...request.messages,
+    { role: 'assistant', content: '', tool_calls: paused.calls }, { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'contents of a' }] }, AbortSignal.timeout(5000));
   expect(source.supportsFunctionTools).toBe(true);
 
-  // A config file Grunt did not write is kept: tool sessions are refused and plain runs leave it.
-  await writeFile(config, foreignConfig, { mode: 0o600 });
-  await expect(source.complete(request, AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
-  expect((await complete('plain one')).text).toBe(plainReply('plain one'));
-  expect(await readFile(config, 'utf8')).toBe(foreignConfig);
+  // Grunt never takes over a config file it has no record of creating, even one in its own shape.
+  for (const [index, existing] of [foreignConfig, staleConfig].entries()) {
+    await writeFile(config, existing, { mode: 0o600 });
+    await expect(source.complete(request, AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
+    expect((await complete(`plain ${index}`)).text).toBe(plainReply(`plain ${index}`));
+    expect(await readFile(config, 'utf8')).toBe(existing);
+    await rm(config);
+  }
 
-  // A config file left by an interrupted Grunt session is removed before a plain run.
-  await writeFile(config, staleConfig, { mode: 0o600 });
+  // A file Grunt recorded creating, left by an interrupted session, is removed before a plain run.
+  const owned = await createOwnedAppHomeFile(home, '.agents/mcp.json', staleConfig);
+  await writeFile(owner, JSON.stringify(owned), { mode: 0o600 });
   expect((await complete('plain two')).text).toBe('plain two');
   await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(readFile(owner, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
 
   // A plain run waits while a tool session holds the config file.
   const paused = await source.complete(request, AbortSignal.timeout(5000));
@@ -496,11 +510,21 @@ async function checkMcpConfigFile(source: DeclarativeApp, complete: (content: st
   const overlapping = complete('plain three');
   expect(await settledWithin(overlapping, 800)).toBe(false);
   expect(await readFile(config, 'utf8')).toBe(live);
-  const resumed = await source.complete({ ...request, messages: [...request.messages,
-    { role: 'assistant', content: '', tool_calls: paused.calls }, { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'contents of a' }] }, AbortSignal.timeout(5000));
-  expect(resumed.text).toBe('tool said contents of a');
+  expect((await resume(paused)).text).toBe('tool said contents of a');
   expect((await overlapping).text).toBe('plain three');
   await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+  // If the parent directory is replaced during a session, cleanup leaves the new directory's file alone.
+  const second = await source.complete(request, AbortSignal.timeout(5000));
+  const secondConfig = await readFile(config, 'utf8');
+  await rename(join(home, '.agents'), join(home, '.agents-moved'));
+  await mkdir(join(home, '.agents'), { mode: 0o700 });
+  await writeFile(config, secondConfig, { mode: 0o600 });
+  await resume(second).catch(() => undefined);
+  await expect.poll(() => readFile(owner, 'utf8').catch(() => 'gone')).toBe('gone');
+  expect(await readFile(config, 'utf8')).toBe(secondConfig);
+  await rm(join(home, '.agents-moved'), { recursive: true, force: true });
+  await rm(config);
 }
 
 it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an MCP config file in the app home', async () => {
@@ -508,7 +532,7 @@ it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an
   const { source, complete, paths } = await setupTransport({ type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
     fixture, realBwrap!, 5000, undefined, mcpConfigFile);
   try {
-    await checkMcpConfigFile(source, complete, paths.home, prompt => prompt);
+    await checkMcpConfigFile(source, complete, paths, prompt => prompt);
   } finally { await source.close(); }
 }, 30000);
 
@@ -531,7 +555,7 @@ const prompt = process.argv[2];
   const { source, complete, paths } = await setupTransport({ type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
     fixture, realBwrap!, 5000, undefined, mcpConfigFile);
   try {
-    await checkMcpConfigFile(source, complete, paths.home, prompt => 'config visible: ' + prompt);
+    await checkMcpConfigFile(source, complete, paths, prompt => 'config visible: ' + prompt);
   } finally { await source.close(); }
 }, 30000);
 
@@ -543,14 +567,17 @@ it.skipIf(!realBwrap || !hasTmux)('returns a policy refusal saved by the CLI at 
   }, fixture, realBwrap!, 20000);
   const next = { id: 'next-route', supportsFunctionTools: true, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'fallback' })) };
   try {
-    const started = performance.now();
-    const failure = await new Sources([source, next]).complete({ model: 'grunt', cwd: '/', stream: false, tools: [],
-      messages: [{ role: 'user', content: 'REFUSE' }] }, AbortSignal.timeout(15000)).catch(error => error);
-    expect(failure).toMatchObject({ code: 'refused', replay: 'unsafe' });
-    expect(canReplay(failure)).toBe(false);
-    expect(next.complete).not.toHaveBeenCalled();
-    // The saved report ends the turn well before the 20s request deadline.
-    expect(performance.now() - started).toBeLessThan(10000);
+    // A refusal record may also carry completed text; the saved error still wins.
+    for (const prompt of ['REFUSE', 'REFUSE_WITH_TEXT']) {
+      const started = performance.now();
+      const failure = await new Sources([source, next]).complete({ model: 'grunt', cwd: '/', stream: false, tools: [],
+        messages: [{ role: 'user', content: prompt }] }, AbortSignal.timeout(15000)).catch(error => error);
+      expect(failure, prompt).toMatchObject({ code: 'refused', replay: 'unsafe' });
+      expect(canReplay(failure)).toBe(false);
+      expect(next.complete).not.toHaveBeenCalled();
+      // The saved report ends the turn well before the 20s request deadline.
+      expect(performance.now() - started).toBeLessThan(10000);
+    }
   } finally { await source.close(); }
 }, 30000);
 

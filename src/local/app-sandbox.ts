@@ -160,44 +160,38 @@ async function appHomeFileTarget(homeDir: string, relPath: string, create = true
   return target;
 }
 
-// Reads a regular file without following a symlink. Undefined when absent.
-async function readOwnRegularFile(target: string): Promise<string | undefined> {
+// Identity of a file Grunt created in an app home and of its parent directory.
+export interface OwnedAppHomeFile { path: string; dev: string; ino: string; parentDev: string; parentIno: string }
+
+// Creates a new private file. An existing entry at the path, of any kind, is kept and
+// the write is refused. The returned identity proves later that Grunt made the file.
+export async function createOwnedAppHomeFile(homeDir: string, relPath: string, content: string): Promise<OwnedAppHomeFile> {
+  const target = (await appHomeFileTarget(homeDir, relPath))!;
   let file;
-  try { file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  try { file = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
   catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw new SourceError('refused', `Unsafe declarative app home file: ${target}`);
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new SourceError('refused', `${relPath} already exists in the app home; Grunt leaves it in place`);
+    throw err;
   }
   try {
-    const st = await file.stat();
-    if (!st.isFile() || st.size > 65536) throw new SourceError('refused', `Unsafe declarative app home file: ${target}`);
-    return await file.readFile('utf8');
+    await file.writeFile(content);
+    const [st, parent] = await Promise.all([file.stat({ bigint: true }), lstat(dirname(target), { bigint: true })]);
+    return { path: relPath, dev: String(st.dev), ino: String(st.ino), parentDev: String(parent.dev), parentIno: String(parent.ino) };
   } finally { await file.close(); }
 }
 
-// Writes a private file. An existing entry is replaced only when it is a regular
-// file that `replaceable` accepts; anything else is kept and the write is refused.
-export async function writeAppHomeFile(homeDir: string, relPath: string, content: string,
-  replaceable: (existing: string) => boolean = () => false): Promise<string> {
-  const target = (await appHomeFileTarget(homeDir, relPath))!;
-  let existing: string | undefined;
-  try { existing = await readOwnRegularFile(target); }
-  catch { existing = ''; }
-  if (existing !== undefined) {
-    if (!replaceable(existing)) throw new SourceError('refused', `${relPath} already exists in the app home; Grunt leaves it in place`);
-    await unlink(target);
-  }
-  await writeFile(target, content, { mode: 0o600, flag: 'wx' });
-  return target;
-}
-
-// Removes a file inside the app home only when it is a regular file that `owned` accepts.
-export async function removeAppHomeFileIf(homeDir: string, relPath: string, owned: (content: string) => boolean): Promise<void> {
+// Removes the file only when the path still leads, through the same private parent
+// directory, to the file Grunt created. Callers hold the app lock with no sandboxed
+// process of the app running, so nothing can swap the path between check and unlink.
+export async function removeOwnedAppHomeFile(homeDir: string, owned: OwnedAppHomeFile): Promise<void> {
   try {
-    const target = await appHomeFileTarget(homeDir, relPath, false);
+    const target = await appHomeFileTarget(homeDir, owned.path, false);
     if (!target) return;
-    const content = await readOwnRegularFile(target);
-    if (content !== undefined && owned(content)) await unlink(target);
+    const parent = await lstat(dirname(target), { bigint: true });
+    if (String(parent.dev) !== owned.parentDev || String(parent.ino) !== owned.parentIno) return;
+    const st = await lstat(target, { bigint: true });
+    if (!st.isFile() || String(st.dev) !== owned.dev || String(st.ino) !== owned.ino) return;
+    await unlink(target);
   } catch { /* An unsafe or changed entry is left in place. */ }
 }
 

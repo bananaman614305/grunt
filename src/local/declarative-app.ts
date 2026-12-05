@@ -194,7 +194,8 @@ async function runTui(
             if (typeof reported === 'string' && reported.trim()) reportedError = reported;
             const value = getByDotPath(parsed, out.textPath, true);
             const complete = out.completePath === undefined ? idle >= settle || state.exited : Boolean(getByDotPath(parsed, out.completePath, true));
-            if (complete && typeof value === 'string' && value.trim()) return value;
+            // A saved error report takes precedence over any text in the same record.
+            if (reportedError === undefined && complete && typeof value === 'string' && value.trim()) return value;
           } catch { /* A CLI can be between writes. Wait for a complete reply. */ }
         }
       }
@@ -271,6 +272,9 @@ function extractOneshotReply(stdout: string, output: DeclarativeAppOneshotOutput
   if (!text.trim()) throw new SourceError('upstream', 'Declarative app JSONL contained no assistant text');
   return { text, ...(sessionId ? { sessionId } : {}) };
 }
+
+// Grunt's record of the MCP config file it created, kept outside every sandbox mount.
+const mcpConfigOwner = (paths: AppSandboxPaths) => join(paths.root, 'mcp-config-owner.json');
 
 function classifyCliError(id: string, combined: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
   const sample = stripAnsi(combined).slice(0, 16384);
@@ -437,7 +441,9 @@ export class DeclarativeApp implements Source {
     }
     if (request.imageInput) throw new SourceError('refused', `${this.id} supports text input only`);
     const execution = initial.declarativeApp.execution;
-    if (execution === 'inference' && request.tools.length && !this.supportsFunctionTools) {
+    // A plain-chat route refuses tool definitions and tool history alike, so the CLI never gets a partial conversation.
+    if (execution === 'inference' && !this.supportsFunctionTools
+      && (request.tools.length || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length)))) {
       throw requestRefusal(`${this.id} supports text only`);
     }
     if (execution === 'inference' && request.tools.some(tool => tool.type !== 'function')) {
@@ -550,7 +556,7 @@ export class DeclarativeApp implements Source {
               return text;
             }, () => { if (priorSession) this.busySessions.delete(priorSession); });
         }
-        if (typeof native === 'object') await removeStaleMcpConfig(paths.home, native.path);
+        if (typeof native === 'object') await removeStaleMcpConfig(paths.home, mcpConfigOwner(paths), native.path);
         const extracted = await run(finalArgs, signal);
         rawText = extracted.text;
         newSessionId = extracted.sessionId;
@@ -580,7 +586,7 @@ export class DeclarativeApp implements Source {
             (_extraArgs, runSignal) => tui(runSignal));
         }
         // A config file left by an interrupted tool session would point the CLI at a closed server.
-        if (typeof native === 'object') await removeStaleMcpConfig(paths.home, native.path);
+        if (typeof native === 'object') await removeStaleMcpConfig(paths.home, mcpConfigOwner(paths), native.path);
         rawText = await tui(signal);
       } else {
         // ACP over stdio inside sandbox
@@ -674,7 +680,7 @@ export class DeclarativeApp implements Source {
         }
         // The config file lives in the shared app home, so one session uses it at a time.
         return reply(await withAppLock(`${resolve(this.directory)}:${this.id}`,
-          () => withMcpConfigFile(home, native.path, endpoint, lifetime, runSignal => run([], runSignal))));
+          () => withMcpConfigFile(home, mcpConfigOwner(appSandboxPaths(this.id, this.directory)), native.path, endpoint, lifetime, runSignal => run([], runSignal))));
       } finally {
         ended();
         await rm(reqDir, { recursive: true, force: true }).catch(() => {});

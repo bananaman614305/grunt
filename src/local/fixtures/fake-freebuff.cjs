@@ -53,9 +53,10 @@ process.stdin.on('data', async chunk => {
     const result = payload.messages.filter(m => m.role === 'tool').at(-1);
     reply = JSON.stringify(result ? {version:1,type:'final',text:result.content} : {version:1,type:'calls',calls:[{name:'read',arguments:{path:'nonce.txt'}}]});
   }
+  const refused = prompt === 'REFUSE' || prompt === 'REFUSE_WITH_TEXT';
   messages.push({ variant: 'user', content: '', textAttachments: [{content: prompt}] }, { variant: 'ai', content: '', blocks: prompt === 'REFUSE' ? [] : [{ type: 'text', content: reply }], isComplete: true });
   // Freebuff saves a policy refusal as an empty, complete message with a userError.
-  if (prompt === 'REFUSE') messages.at(-1).userError = 'Freebuff did not send this message to the model. It breaks the usage policy (Relaying requests for others).';
+  if (refused) messages.at(-1).userError = 'Freebuff did not send this message to the model. It breaks the usage policy (Relaying requests for others).';
   if (testEnv('REASONING')) messages.at(-1).blocks.unshift({ type: 'text', content: 'private deliberation' }, { type: 'tool', name: 'read_files' });
   if (prompt === 'REFUSE') fs.appendFileSync(path.join(dir, 'log.jsonl'), JSON.stringify({status:403, code:'prompt_policy_refused', message:'Freebuff is not a worker for other agents.'}) + '\n');
   if (prompt === 'STREAMED') {
