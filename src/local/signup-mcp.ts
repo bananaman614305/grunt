@@ -1234,7 +1234,47 @@ export async function signupMcp(input: Parameters<SignupAgent>[0]) {
 
 export interface GuardedSignupChoiceOptions {
   allowKeyReplacement?: boolean;
+  /** Exact full key name(s)/label(s) of the rejected credential. Required before any rotation is permitted. */
   replacementKeyNames?: readonly string[];
+  /** Optional observed row label when the control button itself is a bare rotation action inside a specific key row. */
+  rowText?: string;
+}
+
+const UNSAFE_REPLACEMENT_WORDS = /\b(?:password|passcode|passphrase|account|2fa|mfa|totp|email|phone|profile|workspace|org|organization|team|session|settings|preferences|production|prod|staging|personal|primary|default|master|live|close|cancel)\b/i;
+
+function normalizeKeyIdentity(value: string): string {
+  return value
+    .trim()
+    .replace(/^["'`({\[]+|["'`)}\]]+$/g, '')
+    .toLowerCase()
+    .replace(/[\s_-]+/g, ' ')
+    .trim();
+}
+
+const BARE_ROTATION_LABEL = /^(?:rotate|regenerate|roll|reset)\s+(?:the\s+)?(?:api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|key|token)$/i;
+
+function extractRotationKeyIdentity(rawLabel: string): string | undefined {
+  const firstSegment = rawLabel.split('|')[0]!.trim();
+  const visible = firstSegment.startsWith('@')
+    ? firstSegment.slice(1).replace(/[_-]+/g, ' ').trim()
+    : firstSegment;
+  if (!visible || BARE_ROTATION_LABEL.test(visible)) return undefined;
+  const patterns = [
+    // "Rotate API key for grunt-free-kilo", "Reset key: grunt-free-kilo", "Roll access token of grunt"
+    /^(?:rotate|regenerate|roll|reset)\s+(?:the\s+)?(?:api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|key|token)\s*(?:for|of|:|\s+-\s+|\s*—\s*)\s*(?:the\s+)?(.+?)$/i,
+    // "Regenerate grunt-free-kilo API key", "Reset grunt key"
+    /^(?:rotate|regenerate|roll|reset)\s+(?:the\s+)?(.+?)\s+(?:api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|key|token)$/i,
+    // "grunt-free-kilo: Rotate API key", "grunt-free-kilo - Regenerate key"
+    /^(.+?)\s*(?::|\s+-\s+|\s*—\s*)\s*(?:rotate|regenerate|roll|reset)\s+(?:the\s+)?(?:api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|key|token)$/i
+  ];
+  for (const pattern of patterns) {
+    const match = visible.match(pattern);
+    if (match?.[1]) {
+      const identity = normalizeKeyIdentity(match[1]);
+      if (identity) return identity;
+    }
+  }
+  return undefined;
 }
 
 export function guardedSignupChoice(key: string, label: unknown, options: GuardedSignupChoiceOptions = {}) {
@@ -1246,20 +1286,27 @@ export function guardedSignupChoice(key: string, label: unknown, options: Guarde
   }
   if (/\b(?:rotate|regenerate|roll|reset)\b/i.test(choice)) {
     if (!options.allowKeyReplacement) return false;
-    // During dead-key replacement, permit rotation/regeneration/reset ONLY when
-    // the control explicitly names the rejected Grunt key and never another key or account action.
-    if (/\b(?:password|passcode|passphrase|account|2fa|mfa|totp|email|phone|profile|workspace|org|organization|team|session|settings|preferences|production|prod|staging|personal|primary|default|master|live|close|cancel)\b/i.test(choice)) {
-      return false;
+    const expectedNames = (options.replacementKeyNames ?? [])
+      .map(normalizeKeyIdentity)
+      .filter(Boolean);
+    // Without an established full rejected key identity, block rotation (creating a new key remains allowed).
+    if (!expectedNames.length) return false;
+    if (UNSAFE_REPLACEMENT_WORDS.test(choice)) return false;
+    // Key identity must come from the observed control label or explicit key row, never from the control ID (`key`).
+    const extracted = extractRotationKeyIdentity(label);
+    if (extracted !== undefined) {
+      return expectedNames.includes(extracted);
     }
-    if (!/\b(?:api[ _-]?key|secret[ _-]?key|access[ _-]?token|key|token)\b/i.test(choice)) {
-      return false;
+    const firstSegment = label.split('|')[0]!.trim();
+    const visible = firstSegment.startsWith('@')
+      ? firstSegment.slice(1).replace(/[_-]+/g, ' ').trim()
+      : firstSegment;
+    if (options.rowText && /^(?:rotate|regenerate|roll|reset)\s+(?:the\s+)?(?:api[\s_-]?key|secret[\s_-]?key|access[\s_-]?token|key|token)$/i.test(visible)) {
+      const rowNorm = normalizeKeyIdentity(options.rowText);
+      if (!rowNorm || UNSAFE_REPLACEMENT_WORDS.test(rowNorm)) return false;
+      return expectedNames.includes(rowNorm);
     }
-    const allowedNames = [
-      'grunt',
-      ...(options.replacementKeyNames ?? []).map(name => name.trim().toLowerCase()).filter(Boolean)
-    ];
-    const normalized = choice.toLowerCase();
-    return allowedNames.some(name => new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[_-]+/g, '[ _-]+')}\\b`, 'i').test(normalized));
+    return false;
   }
   return true;
 }

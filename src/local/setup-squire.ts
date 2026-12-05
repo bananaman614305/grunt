@@ -37,6 +37,7 @@ export interface ProvisionInput {
 export interface SquireCredential {
   service: string | null;
   reference: string;
+  label?: string;
   field_names: string[];
   auth_strategy?: string | null;
 }

@@ -605,6 +605,7 @@ export class BrowserSquire implements SetupSquire {
   private preExistingRefs = new Map<string, Set<string>>();
   private preExistingRefsBaselined = new Set<string>();
   private preExistingVaultFingerprint = new Map<string, string>();
+  private deadKeyLabels = new Map<string, string[]>();
   recordCredentialBaseline(credentials: readonly Credential[]) {
     this.hasListedCredentials = true;
     for (const item of credentials) if (item.reference) this.knownRefs.add(item.reference);
@@ -1194,6 +1195,7 @@ export class BrowserSquire implements SetupSquire {
         this.preExistingRefs.delete(provider);
         this.preExistingRefsBaselined.delete(provider);
         this.preExistingVaultFingerprint.delete(provider);
+        this.deadKeyLabels.delete(provider);
       } catch { /* Preserve the original error; close retries a failed cleanup. */ }
     })();
     this.finishing.set(id, pending);
@@ -1273,11 +1275,11 @@ export class BrowserSquire implements SetupSquire {
     const compose = (hints: string) => {
     const customGoal = goal === undefined ? undefined : `${goal}${hints}${sharingApproved ? ' Grunt setup enables this free source by default. You may accept its required data-sharing disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; report any required consent for grouped setup approval.'}`;
     const keyInstruction = replacingDeadKey
-      ? 'The previously saved API key was rejected. Do not recapture the rejected key; create a new free API key for grunt (or regenerate/rotate the rejected grunt key if the site only allows one key) without creating a second account or touching billing.'
+      ? 'The previously saved API key was rejected. Do not recapture the rejected key; create a new free API key for grunt (or rotate only the exact rejected grunt key if its full key name matches and the site only allows one key) without touching any other key, creating a second account, or touching billing.'
       : 'Capture an existing working API key when the site can show its value; create one API key for grunt only when none can be captured.';
     const kiloInstruction = provider === 'kilo'
       ? (replacingDeadKey
-        ? ' The previously saved Kilo API key was rejected (HTTP 401). Do not recapture the rejected key; create a new free API key (or regenerate/rotate the rejected profile key if Kilo only allows one key) without creating a second account or touching billing. Capture the newly issued key with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.'
+        ? ' The previously saved Kilo API key was rejected (HTTP 401). Do not recapture the rejected key; create a new free API key for grunt (or rotate only the exact rejected grunt key if its full key name matches and Kilo only allows one key) without touching any other key, creating a second account, or touching billing. Capture the newly issued key with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.'
         : ' Reuse the existing profile API key without resetting it. Capture with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.')
       : '';
     return (customGoal ?? `Use the user's existing ${provider} account or sign up for one. ${compatible?.setup?.oauth === 'github' ? 'Use GitHub OAuth for the free path; do not use Google OAuth because that path requires billing.' : "Prefer Google OAuth using the user's Squire-connected identity."} ${keyInstruction} Store it in this user's Squire vault with service ${provider}. Use operate_extract to capture the key directly into the vault; never put its value in your answer.${kiloInstruction}${provider === 'nvidia' ? ' Capture the API key with api_hosts ["integrate.api.nvidia.com"] and auth_shape "bearer". Never reset or rotate an existing key.' : ''}${capture}${hints}${sharingApproved ? ' Grunt setup enables this free source by default. You may accept its required prompt/response retention, staff review and provider training disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; if the API key requires that consent, report it for the grouped setup approval.'} No paid plan or payment method. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Stop on provider refusal.`) + termsInstruction;
@@ -1330,6 +1332,7 @@ export class BrowserSquire implements SetupSquire {
         this.preExistingRefsBaselined.delete(provider);
       }
       this.preExistingVaultFingerprint.delete(provider);
+      this.deadKeyLabels.delete(provider);
       if (isVaultProvider(normalizedVaultProvider)) {
         const beforeLocal = await readVaultGrant(normalizedVaultProvider, this.directory).catch(() => undefined);
         if (beforeLocal) this.preExistingVaultFingerprint.set(provider, credentialFingerprint(beforeLocal));
@@ -1339,7 +1342,15 @@ export class BrowserSquire implements SetupSquire {
         try {
           const before = await this.credentials.list();
           const existing = this.preExistingRefs.get(provider) ?? new Set<string>();
-          for (const item of before) if (item.reference) existing.add(item.reference);
+          const matchedDeadLabels = new Set<string>();
+          for (const item of before) {
+            if (item.reference) existing.add(item.reference);
+            if (sameService(item, provider) && item.label && !/^default$/i.test(item.label.trim())
+              && await isDeadReference(this.directory, provider, item.reference)) {
+              matchedDeadLabels.add(item.label.trim());
+            }
+          }
+          if (matchedDeadLabels.size) this.deadKeyLabels.set(provider, [...matchedDeadLabels]);
           this.preExistingRefs.set(provider, existing);
           this.preExistingRefsBaselined.add(provider);
         } catch {
@@ -1562,8 +1573,10 @@ export class BrowserSquire implements SetupSquire {
       if (this.options.agent && url) {
         let agentResult = result;
         try {
-          const replacementKeyNames = [facts.key_name, store?.label]
-            .filter((value): value is string => typeof value === 'string' && /\bgrunt\b/i.test(value));
+          const observedDeadLabels = this.deadKeyLabels.get(provider);
+          const configuredLabels = [this.signupFacts.get(provider)?.key_name, store?.label]
+            .filter((value): value is string => typeof value === 'string' && value.trim().length > 0 && !/^default$/i.test(value.trim()));
+          const replacementKeyNames = observedDeadLabels?.length ? observedDeadLabels : configuredLabels;
           agentResult = await this.harnessSignup(provider, url, instruction, result, active, signal, {
             allowKeyReplacement: replacingDeadKey,
             replacementKeyNames
