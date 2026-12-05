@@ -588,8 +588,8 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         const contextHeader = c.req.header('x-grunt-context');
         // Only client metadata may identify the repository for public routing.
         const cwdHeader = c.req.header('x-grunt-cwd');
-        const marker = api === 'responses' ? takeCodexDirectoryMarker(request) : undefined;
-        const codexMetadata = marker !== undefined || c.req.header('x-grunt-cwd-source') === 'codex-hook';
+        const codexMetadata = api === 'responses' && c.req.header('x-grunt-cwd-source') === 'codex-hook';
+        const marker = codexMetadata ? takeCodexDirectoryMarker(request) : undefined;
         const clientCwd = cwdHeader ?? (typeof body.cwd === 'string' ? body.cwd : request.cwdSource === 'fallback' ? options.cwd
           : workingDirectory(request.messages.filter(m => ['system', 'developer'].includes(m.role)).map(m => messageText(m.content)).join('\n')));
         const matchesCwd = codexMetadata

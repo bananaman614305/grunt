@@ -101,6 +101,14 @@ it('routes the captured Codex Responses request as public only with matching har
     const fixture = readFileSync(new URL('./fixtures/codex.json', import.meta.url), 'utf8');
     const body = JSON.parse(fixture.replace('/tmp/grunt-harness-cwd', cwd));
     const marker = (path: string, role = 'developer') => ({ role, content: 'grunt-codex-cwd=' + Buffer.from(path).toString('base64url') });
+    const instruction = { role: 'developer', content: 'grunt-codex-cwd=example\nKeep this instruction intact.' };
+    const ordinary = await app.request('http://localhost:8788/v1/responses', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...body, input: [...body.input, instruction], model: 'probe' })
+    });
+    expect(ordinary.status).toBe(200);
+    await ordinary.text();
+    expect(complete.mock.lastCall?.[0].messages).toContainEqual(instruction);
     for (const { header, input, expected } of [
       { header: cwd, input: body.input, expected: true },
       { header: cwd + '-other', input: body.input, expected: false },
