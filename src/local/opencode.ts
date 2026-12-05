@@ -12,6 +12,8 @@ import { MetadataFlights } from './metadata-flight.js';
 import { DEFAULT_OPENCODE_MODELS, ModelNotFound, preferredLiveModel } from './model-catalog.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import type { OpenCodeCatalog } from './opencode-catalog.js';
+import { readBoundedJson } from './http-transport.js';
+import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { noModelRefusal, rateLimit, lengthLimited, preventReplay, replayTimeout, requestRefusal, validCachedInputTokens, withObservedEnding, SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
@@ -186,16 +188,20 @@ export class OpenCode implements Source {
     let watching: Promise<never> | undefined;
     let dispatched = false;
     const headers = new Headers({ 'Content-Type': 'application/json' });
-    const check = (res: Response) => {
+    const check = async (res: Response) => {
       if (res.ok) return;
       const retry = quotaRetryAfter(res.headers.get('Retry-After'));
       const failure = new SourceError(res.status === 403 ? 'refused' : res.status === 401 ? 'logged_out' : res.status === 429 ? 'quota' : 'upstream', `OpenCode returned HTTP ${res.status}`, retry, undefined,
         { httpStatus: res.status, transport: 'http', endpointLabel: 'local.opencode' });
-      throw res.status === 403 ? preventReplay(failure, failure.message) : failure;
+      if (res.status === 403 && hasPromptPolicySignal(await readBoundedJson(res, turnSignal, 16384).catch(() => ({})))) {
+        throw new PromptPolicyRefusal(failure.message, failure.diagnostics, retry);
+      }
+      void res.body?.cancel().catch(() => {});
+      throw failure;
     };
     const call = async (path: string, body: unknown) => {
       const res = await this.fetcher(`${base}${path}`, { method: 'POST', headers, redirect: 'error', signal: turnSignal, body: JSON.stringify(body) });
-      check(res);
+      await check(res);
       return await res.json();
     };
     try {
@@ -214,7 +220,7 @@ export class OpenCode implements Source {
       if (typeof created.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(created.id)) throw new SourceError('upstream', 'OpenCode returned an invalid session');
       session = created.id;
       const stream = await this.fetcher(`${base}/event`, { headers, redirect: 'error', signal: turnSignal });
-      check(stream);
+      await check(stream);
       if (!stream.headers.get('content-type')?.includes('text/event-stream') || !stream.body) {
         throw new SourceError('upstream', 'OpenCode permission event stream unavailable');
       }
@@ -232,15 +238,16 @@ export class OpenCode implements Source {
       const error = reply.info?.error;
       if (error) {
         if (missingModel(error)) throw new ModelNotFound('OpenCode');
+        if (hasPromptPolicySignal(error)) throw new PromptPolicyRefusal('OpenCode refused the prompt');
         const upstream = worker?.failure();
         if (upstream) throw upstream;
         if (error.name === 'ProviderAuthError' || error.data?.statusCode === 401) throw new SourceError('logged_out', 'OpenCode free model requires sign-in. Run: usegrunt add opencode');
         if (error.data?.statusCode === 429) throw new SourceError('quota', 'OpenCode free model quota exhausted',
           quotaRetryAfter(error.data.responseHeaders?.['retry-after'] ?? null), text, { httpStatus: 429 });
-        const refusal = new SourceError('refused', 'OpenCode provider refused the request');
-        throw error.data?.statusCode === 403 ? preventReplay(refusal, refusal.message) : refusal;
+        throw new SourceError('refused', 'OpenCode provider refused the request');
       }
       const finish = reply.info?.finish ?? parts.findLast(part => part.type === 'step-finish')?.reason;
+      if (hasPromptPolicySignal(finish)) throw new PromptPolicyRefusal('OpenCode refused the prompt');
       const { usage, reasoningTokens } = replyUsage(parts, reply.info?.tokens);
       const truncated = lengthLimited(finish) || request.maxTokens !== undefined && (usage.outputTokens ?? 0) > request.maxTokens;
       const details = { completion_tokens_details: { reasoning_tokens: reasoningTokens } };

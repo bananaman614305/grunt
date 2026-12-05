@@ -16,7 +16,8 @@ import { readBoundedJson } from './http-transport.js';
 import { killProcessGroup, stripAnsi } from './process-utils.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { object, selectedReply, selectedStatus } from './selected-chat.js';
-import { preventReplay, SourceError, stripReasoningHistory } from './source-contract.js';
+import { PromptPolicyRefusal } from './provider-error.js';
+import { SourceError, stripReasoningHistory } from './source-contract.js';
 import type { ModelRequest } from './source-contract.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 
@@ -176,10 +177,6 @@ export class LocalHttpApp {
       let result;
       if (!response.ok) {
         const payload = await readBoundedJson(response, active, MAX_BYTES).catch(() => ({}));
-        if (response.status === 403) {
-          const failure = new SourceError('refused', `${id} refused the request`, undefined, undefined, { httpStatus: 403 });
-          throw preventReplay(failure, failure.message);
-        }
         const classified = options.classify(JSON.stringify(payload) + '\n' + server.log());
         if (classified.code !== 'upstream') throw classified;
         await selectedStatus(id, new Response(null, { status: response.status, headers: response.headers }));
@@ -193,9 +190,8 @@ export class LocalHttpApp {
         const payload = await readBoundedJson(response, active, MAX_BYTES);
         if (payload.error) throw options.classify(JSON.stringify(payload.error));
         const choice = object(Array.isArray(payload.choices) ? payload.choices[0] : undefined);
-        if (object(choice.message).refusal) {
-          const failure = new SourceError('refused', `${id} refused the request`);
-          throw preventReplay(failure, failure.message);
+        if (object(choice.message).refusal || choice.finish_reason === 'content_filter') {
+          throw new PromptPolicyRefusal(`${id} refused the prompt`);
         }
         result = selectedReply(id, payload, request, () => true);
       }

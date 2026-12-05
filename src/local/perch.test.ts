@@ -223,6 +223,16 @@ it('reports plain chat support and refuses caller tools before native startup', 
   await expect(s.complete(request({ tools }), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
   expect(f.acp).not.toHaveBeenCalled();
 });
+it('keeps Perch available after a prompt-level policy refusal', async () => {
+  const options = { stopReason: 'refusal' };
+  const f = fake(options), s = source(f.processes);
+  const before = await readPerchFreePlanReceipt(directory);
+  await expect(s.complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+  expect(await readPerchFreePlanReceipt(directory)).toEqual(before);
+  expect(await s.available()).toBe(true);
+  options.stopReason = 'end_turn';
+  await expect(s.complete(request(), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Hello.' });
+});
 it('denies unexpected native actions and invalidates their free verification', async () => {
   const f = fake({ nativeTool: true }); await expect(source(f.processes).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' }); await expect(readPerchFreePlanReceipt(directory)).rejects.toThrow();
 });

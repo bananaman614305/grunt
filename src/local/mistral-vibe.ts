@@ -9,7 +9,8 @@ import { constants } from 'node:fs';
 import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { extractCachedInputTokens, preventReplay, replayTimeout, SourceError, requestRefusal } from './source-contract.js';
+import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { extractCachedInputTokens, replayTimeout, SourceError, requestRefusal } from './source-contract.js';
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
@@ -115,10 +116,10 @@ const invalidCompletion = (message: string, failureReason: SafeDiagnosticMetadat
 const nativeStopOutcomes = ['turn_limit', 'token_limit', 'price_limit', 'deadline', 'terminated', 'length', 'refusal'] as const;
 function nativeFailure(value: ObjectValue, exitCode?: number | null) {
   const error = object(value.error), hint = `${typeof error.code === 'string' ? error.code : ''} ${typeof error.message === 'string' ? error.message : ''}`;
-  const policyRefusal = value.outcome === 'refusal' || /prompt_policy_refused|content.policy|\b403\b/i.test(hint);
+  const policyRefusal = value.outcome === 'refusal' || hasPromptPolicySignal(error);
   const code = policyRefusal ? 'refused' : /quota|rate.?limit|budget|credits?.*(?:exhaust|insufficient)|payment.required|429|402/i.test(hint) ? 'quota'
     : /unauthori|authenticat|sign.?in|logged.?out|invalid.?key|401/i.test(hint) ? 'logged_out'
-      : value.outcome === 'deadline' ? 'timeout' : 'upstream';
+      : value.outcome === 'deadline' ? 'timeout' : /\b403\b/.test(hint) ? 'refused' : 'upstream';
   const reportedExitCode = exitCode ?? value.exit_code;
   const failureReason = reportedExitCode === 3 && value.exit_code === 3
     ? nativeStopOutcomes.find(outcome => outcome === value.outcome) : undefined;
@@ -126,7 +127,7 @@ function nativeFailure(value: ObjectValue, exitCode?: number | null) {
     { transport: 'cli', endpointLabel: 'cli',
       ...(typeof reportedExitCode === 'number' && Number.isInteger(reportedExitCode) ? { exitCode: reportedExitCode } : {}),
       ...(failureReason ? { failureReason } : {}) });
-  return policyRefusal ? preventReplay(failure, failure.message) : failure;
+  return policyRefusal ? new PromptPolicyRefusal(failure.message, failure.diagnostics) : failure;
 }
 export function parseMistralVibeCompletion(stdout: string, exported: unknown, mcpTools: readonly string[] = []): Completion {
   const run = object(exported), config = object(run.config), models = object(config.models), selected = object(models[MISTRAL_VIBE_MODEL]);

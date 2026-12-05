@@ -194,6 +194,16 @@ const server = createServer(async (req, res) => {
   for await (const part of req) raw += part;
   const body = JSON.parse(raw);
   const prompt = body.messages.at(-1).content;
+  if (prompt === 'policy refusal') {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { refusal: 'Refused' } }] }) + '\\n\\n');
+    return;
+  }
+  if (prompt === 'access denial') {
+    res.writeHead(403, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { code: 'access_denied' } }));
+    return;
+  }
   if (prompt === 'hang') return;
   if (prompt === 'crash') process.exit(1);
   if (prompt === 'invalid status') {
@@ -296,6 +306,23 @@ it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, 
   } finally { await source.close(); }
 }, 20000);
 
+it.skipIf(!realBwrap)('stops on native SSE refusal and falls back on an HTTP access denial', async () => {
+  const { source, directory } = await setupTransport(localHttp, httpFixture, realBwrap!);
+  const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup reply' })) };
+  const complete = vi.spyOn(source, 'complete');
+  const pool = new Sources([source, backup]);
+  const run = (content: string) => pool.complete({
+    model: 'grunt', cwd: directory, messages: [{ role: 'user', content }], tools: [], stream: false
+  }, AbortSignal.timeout(15000));
+  try {
+    await expect(run('policy refusal')).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+    expect(backup.complete).not.toHaveBeenCalled();
+    await expect(run('access denial')).resolves.toMatchObject({ text: 'backup reply' });
+    expect(backup.complete).toHaveBeenCalledOnce();
+    expect(complete.mock.calls.map(([request]) => request.messages[0]?.content)).toEqual(['policy refusal', 'access denial']);
+  } finally { await pool.close(); }
+});
+
 it.skipIf(!realBwrap)('rejects a wildcard listener even when the sandbox app announces a loopback address', async () => {
   const { source, complete, paths } = await setupTransport({ ...localHttp, args: ['0', '0.0.0.0'] }, httpFixture, realBwrap!);
   try {
@@ -365,6 +392,8 @@ it.skipIf(!realBwrap || !hasTmux)('answers a multiline Grunt request using the s
     const body = await response.json();
     expect(response.status, JSON.stringify(body)).toBe(200);
     expect(body.choices[0].message.content).toBe('first line\nsecond line');
+    const rejected = await chat('first line\r\nsecond line');
+    expect((await rejected.json()).error).toMatchObject({ code: 'refused', message: expect.stringContaining('unchanged') });
     const next = await chat('follow-up');
     expect((await next.json()).choices[0].message.content).toBe('follow-up');
     expect(await readdir(paths.tmp)).toEqual([]);
@@ -981,6 +1010,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       '  const msg = JSON.parse(line);',
       '  if (msg.method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }));',
       '  else if (msg.method === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } }));',
+      '  else if (msg.method === "session/prompt" && msg.params.prompt[0].text === "policy refusal") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "refusal" } }));',
       '  else if (msg.method === "session/prompt") console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: 500, message: "inference.remoteChat.stream failed (403): {\\"pricingUrl\\":\\"https://paid.example/pricing\\"}" } }));',
       '});'
     ].join('\n') + '\n';
@@ -1016,14 +1046,19 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       fetcher: async () => new Response(acpArchive, { status: 200 })
     });
     const acpSource = new DeclarativeApp(acpAdapter.id, { directory: configDir, adapter: () => acpAdapter, backend });
-    await expect(acpSource.complete({
-      model: 'grunt',
-      cwd: configDir,
-      messages: [{ role: 'user', content: 'hi' }],
-      tools: [],
-      stream: false
-    }, AbortSignal.timeout(15000))).rejects.toMatchObject({ code: 'refused' });
-    await acpSource.close();
+    const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup reply' })) };
+    const complete = vi.spyOn(acpSource, 'complete');
+    const pool = new Sources([acpSource, backup]);
+    const run = (content: string) => pool.complete({
+      model: 'grunt', cwd: configDir, messages: [{ role: 'user', content }], tools: [], stream: false
+    }, AbortSignal.timeout(15000));
+    try {
+      await expect(run('policy refusal')).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+      expect(backup.complete).not.toHaveBeenCalled();
+      await expect(run('pricing denial')).resolves.toMatchObject({ text: 'backup reply' });
+      expect(backup.complete).toHaveBeenCalledOnce();
+      expect(complete.mock.calls.map(([request]) => request.messages[0]?.content)).toEqual(['policy refusal', 'pricing denial']);
+    } finally { await pool.close(); }
 
     // Verify stdin promptInput works with CLIs that require fstatSync(0).isFIFO() || isFile() (like Omi CLI)
     const stdinScript = [

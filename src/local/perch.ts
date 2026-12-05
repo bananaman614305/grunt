@@ -8,6 +8,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { cliPrompt } from './harness.js';
 import { dataSharingAccepted } from './data-sharing.js';
+import { PromptPolicyRefusal } from './provider-error.js';
 import { completionEnding, preventReplay, replayTimeout, SourceError, requestRefusal, validCachedInputTokens, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { PERCH_VERSION, openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
@@ -321,10 +322,7 @@ export class Perch implements Source {
       observeAttemptDispatch({ account: 'local_session' });
       const result = object(await session.acp.request('session/prompt', { sessionId: session.sessionId, prompt: [{ type: 'text', text: prompt }] }));
       signal.throwIfAborted();
-      if (result.stopReason === 'refusal') {
-        const failure = new SourceError('refused', 'Perch refused the request');
-        throw preventReplay(failure, failure.message);
-      }
+      if (result.stopReason === 'refusal') throw new PromptPolicyRefusal('Perch refused the prompt');
       if (result.stopReason !== 'end_turn' && result.stopReason !== 'max_tokens') throw new SourceError('upstream', 'Perch did not return a complete response');
       let text = '';
       for (const notification of session.acp.notifications) {
@@ -345,7 +343,7 @@ export class Perch implements Source {
       if (!text.trim()) throw new SourceError('upstream', 'Perch returned no assistant text');
       return withEnding({ text, ...usage }, completionEnding(result.stopReason, undefined, false));
     } catch (error) {
-      if (!caller.aborted && !this.shutdown.signal.aborted && !signal.aborted && error instanceof SourceError && (error.code === 'logged_out' || (inferenceStarted && error.code === 'refused'))) await rm(perchPaths(this.directory).receipt, { force: true }).catch(() => {});
+      if (!caller.aborted && !this.shutdown.signal.aborted && !signal.aborted && error instanceof SourceError && (error.code === 'logged_out' || (inferenceStarted && error.code === 'refused' && !(error instanceof PromptPolicyRefusal)))) await rm(perchPaths(this.directory).receipt, { force: true }).catch(() => {});
       if (caller.aborted) throw new SourceError('cancelled', 'Perch request cancelled');
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Perch stopped during shutdown');
       if (signal.aborted) throw replayTimeout('Perch request timed out', true);

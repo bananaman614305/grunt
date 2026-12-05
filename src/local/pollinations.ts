@@ -19,8 +19,8 @@ import {
   validateVaultToken,
   writeVaultEntry
 } from './vault.js';
-import { classifyHttpFailure } from './provider-error.js';
-import { extractCachedInputTokens, lengthLimited, preventReplay, SourceError, requestRefusal, stripReasoningHistory } from './source-contract.js';
+import { classifyHttpFailure, hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { extractCachedInputTokens, lengthLimited, SourceError, requestRefusal, stripReasoningHistory } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 import { MetadataFlights } from './metadata-flight.js';
@@ -149,7 +149,7 @@ async function readJSON(response: Response, signal: AbortSignal, limit: number):
     throw error;
   }
 }
-function status(response: Response, dispatched = false) {
+function status(response: Response, policyRefusal = false) {
   if (response.ok) return;
   const retry = quotaRetryAfter(response.headers.get('retry-after'));
   void response.body?.cancel().catch(() => {});
@@ -158,7 +158,7 @@ function status(response: Response, dispatched = false) {
     status: response.status,
     ...(retry !== undefined ? { retryAfter: retry } : {})
   });
-  throw dispatched && response.status === 403 ? preventReplay(failure, failure.message) : failure;
+  throw policyRefusal ? new PromptPolicyRefusal(failure.message, failure.diagnostics, retry) : failure;
 }
 // Nonbillable metadata only. The authoritative server's zero-budget rule
 // rejects every non-free model even when account funds exist. Quest-only keys
@@ -274,7 +274,8 @@ export class Pollinations implements Source {
         body: JSON.stringify({ model: POLLINATIONS_WIRE_MODEL, messages: stripReasoningHistory(request.messages),
           tools: [], stream: false, max_tokens: request.maxTokens })
       });
-      status(response, true);
+      const policyRefusal = response.status === 403 && hasPromptPolicySignal(await readBoundedJson(response, signal, 16384).catch(() => ({})));
+      status(response, policyRefusal);
       if (response.headers.get('x-model-requested') !== POLLINATIONS_MODEL || response.headers.get('x-model-used') !== POLLINATIONS_MODEL) {
         void response.body?.cancel().catch(() => {});
         throw invalidCompletion('Pollinations did not acknowledge the pinned community route', 'completion_model');
@@ -284,10 +285,7 @@ export class Pollinations implements Source {
       if (body.model !== POLLINATIONS_RETURNED_MODEL) throw invalidCompletion('Pollinations returned an unverified model identity', 'completion_model');
       observeServedModel(body.model);
       const choices = body.choices, choice = object(Array.isArray(choices) && choices.length === 1 ? choices[0] : undefined), message = object(choice.message);
-      if (message.refusal) {
-        const failure = new SourceError('refused', 'Pollinations refused the request');
-        throw preventReplay(failure, failure.message);
-      }
+      if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal('Pollinations refused the prompt');
       if (message.function_call !== undefined || (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) {
         throw new SourceError('refused', 'Pollinations attempted unsupported native API tools', undefined, undefined,
           { transport: 'http', endpointLabel: 'chat.completions', failureReason: 'response_tools' });

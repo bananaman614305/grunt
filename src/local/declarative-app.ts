@@ -42,6 +42,7 @@ import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, userTurns } from './harness.js';
 import { McpToolProxy, withCopilotMcpConfig } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
+import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { SetupRefusal } from './setup-failure.js';
 import { SourceError, completionEnding, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
@@ -89,7 +90,9 @@ async function runTui(
   paths: AppSandboxPaths, spec: SandboxMountSpec, backend: SandboxBackend,
   prompt: string, signal: AbortSignal, dispatch: () => void
 ): Promise<string> {
-  const pasted = terminalPasteText(prompt);
+  if (terminalPasteText(prompt) !== prompt) {
+    throw requestRefusal(`${id} cannot send this text unchanged through its terminal`, 'request_body');
+  }
   const command = await sandboxInvocation(program, transport.args, {
     ...spec, privateTerminal: true, env: { ...spec.env, TERM: 'xterm-256color' }
   }, backend);
@@ -134,7 +137,7 @@ async function runTui(
     const initialOutput = await readOutput();
     active.throwIfAborted();
     dispatch();
-    await pane.submit(pasted);
+    await pane.submit(prompt);
     let previousFile = initialOutput;
     let lastChange = performance.now();
     while (true) {
@@ -236,10 +239,7 @@ function extractOneshotReply(stdout: string, output: DeclarativeAppOneshotOutput
 
 function classifyCliError(id: string, combined: string, patterns?: DeclarativeAppErrorPatterns): SourceError {
   const sample = stripAnsi(combined).slice(0, 16384);
-  if (/prompt_policy_refused|content.policy|\b403\b/i.test(sample)) {
-    const failure = new SourceError('refused', `${id} refused the request`);
-    return preventReplay(failure, failure.message);
-  }
+  if (hasPromptPolicySignal(sample)) return new PromptPolicyRefusal(`${id} refused the prompt`);
   if (patterns?.quota && new RegExp(patterns.quota, 'i').test(sample)) return new SourceError('quota', `${id} reported quota exhaustion`);
   if (patterns?.loggedOut && new RegExp(patterns.loggedOut, 'i').test(sample)) return new SourceError('logged_out', `${id} requires sign-in. Run: usegrunt add ${id}`);
   if (patterns?.refused && new RegExp(patterns.refused, 'i').test(sample)) return new SourceError('refused', `${id} refused the request`);
@@ -570,6 +570,7 @@ export class DeclarativeApp implements Source {
             sessionId: session.sessionId,
             prompt: [{ type: 'text', text: prompt }]
           }));
+          if (result.stopReason === 'refusal') throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
           if (result.stopReason !== 'end_turn' && result.stopReason !== 'max_tokens') {
             throw new SourceError('upstream', `${this.id} did not return a complete ACP response`);
           }

@@ -241,14 +241,19 @@ it('falls back to OpenCode for automatic tool requests when the native route is 
   } finally { await pool.close(); }
 });
 
-it('stops routing on an OpenCode policy refusal', async () => {
-  const { driver, prompts } = backend(() => Response.json({ error: { code: 'prompt_policy_refused' } }, { status: 403 }));
-  const other = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'wrong route' })) };
+it.each(['prompt_policy_refused', 'access_denied'])('distinguishes OpenCode policy refusals from access denials (%s)', async code => {
+  const { driver, prompts } = backend(() => Response.json({ error: { code } }, { status: 403 }));
+  const other = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup reply' })) };
   const pool = new Sources([driver, other]);
   try {
-    await expect(pool.complete({ ...request, model: 'grunt', tools: [] }, AbortSignal.timeout(3000)))
-      .rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+    const result = pool.complete({ ...request, model: 'grunt', tools: [] }, AbortSignal.timeout(3000));
+    if (code === 'prompt_policy_refused') {
+      await expect(result).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
+      expect(other.complete).not.toHaveBeenCalled();
+    } else {
+      await expect(result).resolves.toMatchObject({ text: 'backup reply' });
+      expect(other.complete).toHaveBeenCalledOnce();
+    }
     expect(prompts.map(p => p.text)).toEqual(['Echo ping.']);
-    expect(other.complete).not.toHaveBeenCalled();
   } finally { await pool.close(); }
 });

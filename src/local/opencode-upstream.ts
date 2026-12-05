@@ -4,7 +4,9 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { quotaRetryAfter } from './quota-timing.js';
-import { preventReplay, SourceError } from './source-contract.js';
+import { readBoundedJson } from './http-transport.js';
+import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { SourceError } from './source-contract.js';
 
 const hopHeaders = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate',
   'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'content-length', 'content-encoding']);
@@ -45,7 +47,12 @@ export async function oneOpenCodeCall(baseURL: string, signal: AbortSignal, comp
         const code = result.status === 429 ? 'quota' : result.status === 401 ? 'logged_out' : result.status === 403 ? 'refused' : 'upstream';
         failure = new SourceError(code, `OpenCode upstream returned HTTP ${result.status}`, retryAfter, undefined,
           { httpStatus: result.status, transport: 'http', endpointLabel: 'local.opencode' });
-        if (result.status === 403) preventReplay(failure, failure.message);
+        if (result.status === 403) {
+          const payload = await readBoundedJson(result, callSignal, 16384).catch(() => ({}));
+          if (hasPromptPolicySignal(payload)) failure = new PromptPolicyRefusal(failure.message, failure.diagnostics, retryAfter);
+          response.writeHead(result.status, { 'Content-Type': 'application/json' }).end(JSON.stringify(payload));
+          return;
+        }
       }
       result.headers.forEach((value, name) => { if (!hopHeaders.has(name)) response.setHeader(name, value); });
       response.writeHead(result.status);
