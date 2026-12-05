@@ -7,6 +7,8 @@ One TypeScript Node CLI and local inference router. Read README.md and docs/refe
 
 Route health belongs to the runtime. Never open a thread for one flaky, slow, quota-limited or size-limited provider. Open one only when a class of failures escapes cooldown, demotion, learned input limits or eviction. Fix the general detector or routing policy. Provider-specific patches and hardcoded workarounds are out of scope.
 
+Follow AGENTS.md for how grunt may phrase requests to providers.
+
 Run `pnpm lint`, `pnpm test`, and `pnpm build`. Use Node 22 or later.
 
 The operator-only provider scout, live upgrade, activity feed and Amazing Adventure maintenance tools
