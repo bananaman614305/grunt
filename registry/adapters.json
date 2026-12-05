@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-04T22:15:00Z",
+  "published": "2026-12-05T00:37:10Z",
   "adapters": [
     {
       "id": "opencode",
@@ -410,6 +410,22 @@
   ],
   "candidates": [
     {
+      "id": "freebuff",
+      "name": "Freebuff CLI",
+      "signup": "https://freebuff.com/",
+      "docs": "https://freebuff.com/terms-of-service",
+      "hints": "Pair through the official Freebuff CLI in a private terminal. Its free access is intended for use through the official app.",
+      "notes": "On Dec 4 browser pairing completed in a sandboxed PTY and the CLI displayed a reply, but Grunt did not return that reply and live tool calls did not qualify. The terms effective December 26, 2026 restrict automated and proxied free access without written permission."
+    },
+    {
+      "id": "ccode",
+      "name": "CCode CLI",
+      "signup": "https://app.ccode.si/signup",
+      "docs": "https://ccode.si/docs/plans/free-plan",
+      "hints": "Connect an eligible GitHub account to activate the free plan. Store the CCode key in the local Grunt vault and use the official CLI for free models.",
+      "notes": "On Dec 4 CCode rejected the connected GitHub account’s primary email. The free plan requires GitHub even for email signup. Setup obtained no key, so terminal sign-in and live tool calls remain unverified."
+    },
+    {
       "id": "inferbase",
       "signup": "https://inferbase.ai/register",
       "hints": "On inferbase.ai/register type the Squire email in the email field; name and company may be left empty. Type a new password in the password field (at least 8 characters, with an uppercase letter, a lowercase letter and a digit) and again in the confirm field, then create the account. Do not add a card. After submit, read the inbox now for the verification email from hello@inferbase.ai (valid 24 hours) and confirm the address before calling the API. On first login, skip any onboarding that can be skipped. Open /api-keys, create one key named grunt; the key is shown once: copy it so it is stored, then finish. Stay on the Free plan. Never press Upgrade, Billing, add credit, or add a payment method.",
@@ -640,7 +656,7 @@
       "catalog": {
         "equals": {
           "is_free": true,
-          "free_until": "2026-12-31",
+          "free_until": "2027-01-31",
           "quota_multiplier": 0,
           "capabilities.tool_calling": true
         },

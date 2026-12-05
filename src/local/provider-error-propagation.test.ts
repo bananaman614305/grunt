@@ -471,3 +471,59 @@ it('preserves HTTP 400 when the only configured route refuses the request shape 
   const json = await response.json();
   expect(json.error.message).toMatch(/1 adapter refused this conversation's tool definitions or tool history locally/);
 });
+
+it.each([
+  [{ maxRequestBytes: 1 }, 400, 'invalid_request_error', 'size limit'],
+  [{ acceptsRequest: () => false }, 503, 'server_error', 'approved request context']
+] as const)('reports a fixed-chain request skip through HTTP (%j)', async (limits, status, type, reason) => {
+  const source = { ...make('opencode'), ...limits };
+  const pool = new Sources([source]);
+  pools.push(pool);
+  const response = await createLocalApp(pool).request('http://localhost:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request)
+  });
+  expect(response.status).toBe(status);
+  expect(await response.json()).toMatchObject({ error: { type, code: 'refused', message: expect.stringContaining(reason) } });
+  expect(response.headers.has('Retry-After')).toBe(false);
+  expect(source.complete).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['size', { maxRequestBytes: 1 }, false],
+  ['approval', { acceptsRequest: () => false }, true],
+  ['system image', {}, false]
+] as const)('preserves a compatible route’s cooldown through HTTP for %s', async (scenario, limits, reverse) => {
+  const now = vi.spyOn(Date, 'now');
+  const start = Date.now();
+  now.mockReturnValue(start);
+  const incompatible = { ...make('opencode'), ...limits };
+  const kilo = make('kilo');
+  vi.mocked(kilo.complete).mockRejectedValueOnce(new SourceError('upstream', 'temporarily unavailable', 30, undefined, { httpStatus: 503 }));
+  const pool = new Sources(reverse ? [kilo, incompatible] : [incompatible, kilo]);
+  pools.push(pool);
+  const image = scenario === 'system image';
+  if (image) pool.pending.add('opencode');
+  pool.setChainRegistry(() => ({
+    ...twoRouteRegistry,
+    adapters: twoRouteRegistry.adapters.map(adapter => ({
+      ...adapter, modalities: adapter.id === 'kilo' ? ['text', 'image'] : ['text']
+    }))
+  }));
+  const messages = image ? [
+    { role: 'system', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] },
+    ...request.messages
+  ] : request.messages;
+  const app = createLocalApp(pool);
+  const send = (model: string) => app.request('http://localhost:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request, messages, model })
+  });
+  expect((await send('kilo')).status).toBe(503);
+  const waiting = await send('grunt');
+  expect(await waiting.json()).toMatchObject({ error: { type: 'server_error', code: 'upstream' } });
+  expect(waiting.status).toBe(503);
+  expect(kilo.complete).toHaveBeenCalledTimes(1);
+  now.mockReturnValue(start + 30000);
+  expect((await send('grunt')).status).toBe(200);
+  expect(kilo.complete).toHaveBeenCalledTimes(2);
+  expect(incompatible.complete).not.toHaveBeenCalled();
+});

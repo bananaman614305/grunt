@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { claudeCodeRequest } from './fixtures/claude-code-tools.js';
-import { DeclarativeApi } from './declarative-api.js';
+import { DeclarativeApi, setupDeclarativeApi } from './declarative-api.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
 
 const millionseekAdapter = migratedAdapter('millionseek');
@@ -29,6 +29,32 @@ function transport(options: { state?: unknown; model?: unknown; completion?: unk
 const source = (fetcher: typeof fetch, access = grant) => new DeclarativeApi('millionseek', { adapter: () => millionseekAdapter, directory, fetcher, now: () => now, loadGrant: async () => access });
 beforeEach(async () => { vi.spyOn(Date, 'now').mockReturnValue(now); directory = await mkdtemp(join(tmpdir(), 'millionseek-')); });
 afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
+
+it('replaces a rejected account key by email and completes chat with the installed replacement', async () => {
+  await recordDataSharingConsent(directory, ['millionseek']);
+  const upstream = transport();
+  const fetcher: typeof fetch = (input, init) =>
+    new Headers(init?.headers).get('authorization') === 'Bearer rejected'
+      ? Promise.resolve(new Response('Invalid API key.', { status: 401 }))
+      : upstream(input, init);
+  let token = 'rejected';
+  const squire = {
+    call: async () => ({ credentials: [{ service: '100milionseek', reference: 'vault://test/account',
+      allowed_hosts: ['100milionseek.top'], field_names: ['value'] }] }),
+    credentials: { list: async () => [], grant: async () => ({ ...grant, token }) },
+    signup: async (_service: string, url: string, goal: string) => {
+      expect(url).toBe('https://100milionseek.top/recover');
+      expect(goal).toContain('Make my new key');
+      expect(goal).not.toContain('Use the account’s existing key');
+      token = 'replacement';
+    }
+  };
+  await setupDeclarativeApi(millionseekAdapter, { directory, squire, fetcher, now: () => now,
+    background: false, notify: () => {} });
+  const installed = new DeclarativeApi('millionseek', { directory, adapter: () => millionseekAdapter, fetcher, now: () => now });
+  await expect(installed.complete(req(), AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'Hello' });
+  expect(new Headers(upstream.mock.calls.at(-1)?.[1]?.headers).get('authorization')).toBe('Bearer replacement');
+});
 
 it('pins the exact free endpoint and base recurring allowance independently of bonuses', async () => {
   await recordDataSharingConsent(directory, ['millionseek']); const fetcher = transport({ state: { ...status(), allowance: { ...status().allowance, daily_tokens: 400000000 } } });
@@ -68,18 +94,12 @@ it.each([
   const fetcher = transport({ response: () => Response.json({ error: { code } }, { status: 429, ...(hint ? { headers: { 'Retry-After': hint } } : {}) }) });
   const sources = new Sources([source(fetcher)]);
   try {
-    // A provider hint wins; a daily-quota error without one waits for the midnight reset.
     const response = await createLocalApp(sources).request('http://localhost:8788/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'millionseek', messages: req().messages })
     });
-    if (hint) {
-      expect(response.status).toBe(429);
-      expect(response.headers.get('retry-after')).toBe(hint);
-    } else {
-      // An exhausted pool is a wait: Grunt answers 429, never 402.
-      expect(response.status).toBe(429);
-      expect((await response.json()).error.message).toContain('earliest reset in 9h');
-    }
+    expect(response.status).toBe(429);
+    if (hint) expect(response.headers.get('retry-after')).toBe(hint);
+    else expect((await response.json()).error.message).not.toContain('earliest reset');
   } finally { await sources.close(); }
 });
 it.each([{ ...answer(), model: 'unverified' }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 129 } }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 2, cost: 1 } }])('rejects model, output-budget and charge attestation failures', async completion => {

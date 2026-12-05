@@ -46,6 +46,15 @@ it('stops when no scoped key passes the free check', async () => {
   await expect(setupDeclarativeApi(millionseekAdapter, options)).rejects.toThrow('could not be verified'); expect(squire.credentials.grant).toHaveBeenCalledTimes(2);
   await expect(stat(join(directory, 'millionseek.json'))).rejects.toThrow();
 });
+it('recaptures an existing account key once when every saved key returns unauthorized', async () => {
+  await recordDataSharingConsent(directory, ['millionseek']);
+  const { options, squire } = fixture();
+  const fetcher = vi.fn(async () => new Response('{}', { status: 401 }));
+  await expect(setupDeclarativeApi(millionseekAdapter, { ...options, fetcher })).rejects.toThrow('HTTP 401');
+  expect(squire.signup).toHaveBeenCalledOnce();
+  expect(squire.signup.mock.calls[0]).toContainEqual(expect.stringContaining('existing account only'));
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
 it('completes one guarded Squire signup then checks newly captured metadata', async () => {
   await recordDataSharingConsent(directory, ['millionseek']); vi.spyOn(DeclarativeApi.prototype, 'available').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
   const { options, squire } = fixture(); squire.call.mockResolvedValueOnce({ credentials: [] }).mockResolvedValueOnce({ credentials: [key()] });

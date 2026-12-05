@@ -5,7 +5,6 @@ import { NUMES_DEEPSEEK_FLASH_CONSENT, dataSharingAccepted } from './data-sharin
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FreeApi, FREE_API_PROVIDERS, readFreeApiGrant } from './free-api.js';
 import type { FreeApiGrant } from './free-api.js';
-import { quotaObject, readQuotaError } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
 import { MetadataFlights } from './metadata-flight.js';
@@ -60,14 +59,6 @@ export class Numes implements Source {
     this.client = new FreeApi(this.id, {
       allowStream: true,
       emitClientStream: false,
-      parseQuotaDelay: async (response, headerRetry) => {
-        if (headerRetry !== undefined) { await response.body?.cancel(); return headerRetry; }
-        // Numes documents a provider-side rate limit without Retry-After.
-        // Use a brief local backoff and keep trying other free routes.
-        const body = await readQuotaError(response);
-        const code = quotaObject(quotaObject(body.error).metadata).error_type;
-        return code === 'rate_limited' || code === 'provider_overloaded' ? 60 : undefined;
-      },
       verifyModel: (value, response) => {
         const selected = this.selectedModels.get(response);
         return selected !== undefined && matchesModel(value, selected);
@@ -184,7 +175,7 @@ export class Numes implements Source {
       body: JSON.stringify({ ...body, model: selectedModel, provider: { max_price: zeroPrice, require_parameters: true, ...routing } })
     });
     if (!response.ok) {
-      if (deepSeekFlash && !this.options.deepSeekFlash) this.deepSeekRetryAt = Date.now() + DEEPSEEK_BACKOFF_MS;
+      if (response.status !== 429 && deepSeekFlash && !this.options.deepSeekFlash) this.deepSeekRetryAt = Date.now() + DEEPSEEK_BACKOFF_MS;
       return response;
     }
     if (!response.headers.get('content-type')?.includes('text/event-stream')) {

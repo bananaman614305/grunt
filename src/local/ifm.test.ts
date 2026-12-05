@@ -144,22 +144,22 @@ it('stops on HTTP 402 and never treats it as quota', async () => {
   await expect(client.complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
 });
 
-it('uses Retry-After on a 429, and the next UTC midnight when the daily counter is empty', async () => {
+it('uses provider retry headers and displays an exhausted daily window', async () => {
   await approved();
   const now = Date.UTC(2026, 10, 25, 20, 0, 0);
   const limited = (headers: Record<string, string>) => source(api(() => new Response('{"error":{"type":"rate_limit_error"}}', { status: 429, headers })), () => now);
   await expect(limited({ 'retry-after': '37' }).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota', retryAfter: 37 });
   // Third-party day counters (seen only on the Cerebras route) are not the key's allowance.
-  await expect(limited({ 'x-ratelimit-remaining-tokens-day': '0' }).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota', retryAfter: 30 });
+  await expect(limited({ 'x-ratelimit-remaining-tokens-day': '0' }).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota', retryAfter: undefined });
   const daily = limited({ 'x-ratelimit-remaining-tokens-daily': '0' });
-  await expect(daily.complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota', retryAfter: 4 * 3600 });
+  await expect(daily.complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota', retryAfter: undefined });
   expect(daily.quotaWindow()).toEqual({ startedAt: Date.UTC(2026, 10, 25), resetAt: Date.UTC(2026, 10, 26) });
   await expect(limited({ 'x-ratelimit-remaining-requests': '0', 'x-ratelimit-reset-requests': '1s' }).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota', retryAfter: 1 });
 });
 
-it('gives a bare 429 only a short local back-off, never the default hour', async () => {
+it('returns a bare rate limit without a retry hint', async () => {
   await approved();
-  await expect(source(api(() => new Response('{}', { status: 429 }))).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota', retryAfter: 30 });
+  await expect(source(api(() => new Response('{}', { status: 429 }))).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota', retryAfter: undefined });
 });
 
 it('spaces request starts to the observed guard of two per second and stays cancellable', async () => {

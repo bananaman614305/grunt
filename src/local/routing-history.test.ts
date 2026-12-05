@@ -540,14 +540,13 @@ it('reads a retirement or a days-long bench written by an older version as one s
   } finally { client.close(); }
   const rows = (await store.snapshot(at + 1000)).backoff;
   expect(rows.find(row => row.source === 'runcrate')?.value).toEqual({ code: 'upstream', signature: 'outage:::', streak: 5, at, until: at + MAX_BENCH_SECONDS * 1000 });
-  expect(rows.find(row => row.source === 'tokenharbor')?.value).toEqual({ code: 'quota', signature: 'quota:::', streak: 1, at, until: at + MAX_BENCH_SECONDS * 1000, quotaUntil: at + MAX_BENCH_SECONDS * 1000 });
+  expect(rows.find(row => row.source === 'tokenharbor')).toBeUndefined();
   const status = new SourceStatus(['runcrate', 'tokenharbor'], () => at + MAX_BENCH_SECONDS * 1000 + 1);
   await status.setRoutingHistory(store);
   const value = router([source('runcrate'), source('tokenharbor')], status, () => at + MAX_BENCH_SECONDS * 1000 + 1);
-  for (const id of ['runcrate', 'tokenharbor']) {
-    expect(value.retired(id)).toBe(false);
-    expect(value.cooldown(id)!.until).toBeLessThan(at + MAX_BENCH_SECONDS * 1000 + 1);
-  }
+  expect(value.retired('runcrate')).toBe(false);
+  expect(value.cooldown('runcrate')!.until).toBeLessThan(at + MAX_BENCH_SECONDS * 1000 + 1);
+  expect(value.cooldown('tokenharbor')).toBeUndefined();
 });
 
 it.each([false, true])('counts five HTTP 502 failures after an admitted quota response without shortening its deadline or retiring (stored=%s)', async stored => {
@@ -898,7 +897,7 @@ it('does not let a reply to an older request clear a newer quota bench, in memor
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   one.complete.mockImplementationOnce(async () => { await held; return { text: 'older reply' }; })
-    .mockRejectedValueOnce(new SourceError('quota', 'Out of quota'));
+    .mockRejectedValueOnce(new SourceError('quota', 'Out of quota', 60));
   const value = router([one], status, () => now);
   const older = value.complete({ ...request, model: 'kilo', userMessages: ['older'] }, AbortSignal.timeout(2000));
   await vi.waitFor(() => expect(one.complete).toHaveBeenCalledTimes(1));
@@ -956,4 +955,27 @@ it('does not let a health promotion from an older request clear a newer hold on 
   await older;
   expect(status.routeHealth('kilo').state).toBe('healthy');
   expect((await history.snapshot(now)).backoff.find(row => row.source === 'kilo')?.value).toMatchObject({ code: 'quota' });
+});
+
+it('removes the quota component from mixed legacy holds on restart', async () => {
+  const path = await directory(), store = await open(path), at = Date.now();
+  await store.close();
+  stores.splice(stores.indexOf(store), 1);
+  const { createClient } = await import('@libsql/client');
+  const client = createClient({ url: pathToFileURL(join(path, 'routing-history.db')).href });
+  const quotaUntil = at + 780000;
+  const tool = { at, until: at + 20000, streak: 1 };
+  const row = { v: 2, code: 'quota', signature: 'outage:::', at, until: quotaUntil, quotaUntil, streak: 1 };
+  try {
+    for (const [id, value] of [['kilo', row], ['opencode', { ...row, until: quotaUntil + 1000, tool }]] as const) {
+      await client.execute({ sql: 'INSERT INTO routing_backoff VALUES (?,?,?)', args: [id, JSON.stringify(value), at] });
+    }
+  } finally { client.close(); }
+  const status = new SourceStatus(['kilo', 'opencode'], () => at);
+  await status.setRoutingHistory(await open(path));
+  const kilo = source('kilo');
+  await expect(router([kilo], status, () => at).complete(request, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'PRIVATE_ANSWER' });
+  expect(kilo.complete).toHaveBeenCalledOnce();
+  expect(status.routingBackoff('opencode')).toMatchObject({ code: 'upstream', until: quotaUntil + 1000, tool });
+  expect(status.routingBackoff('opencode')).not.toHaveProperty('quotaUntil');
 });

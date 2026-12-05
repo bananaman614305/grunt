@@ -8,7 +8,7 @@ import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { quotaObject, quotaRetryAfter, readQuotaError } from './quota-timing.js';
+import { quotaObject, quotaRetryAfter } from './quota-timing.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch, extractNetworkCode } from './diagnostic-types.js';
 import { createActivityTimeout } from './http-transport.js';
 import { isVaultProvider, readVaultGrant } from './vault.js';
@@ -87,7 +87,6 @@ export class FreeApi implements Source {
     contextWindow?: number;
     maxOutputTokens?: number;
     preserveFinish?: boolean;
-    dailyAllocationError?: number;
     parseQuotaDelay?: (response: Response, headerRetry: number | undefined) => Promise<number | undefined>;
     verifyModel?: (model: unknown, response: Response) => boolean;
     verifyUsage?: (usage: Record<string, unknown>) => boolean;
@@ -152,12 +151,6 @@ export class FreeApi implements Source {
         let retry = quotaRetryAfter(response.headers.get('Retry-After'));
         if (response.status === 429 && this.options.parseQuotaDelay) {
           retry = await this.options.parseQuotaDelay(response, retry);
-        } else if (response.status === 429 && !response.headers.has('Retry-After') && this.options.dailyAllocationError !== undefined) {
-          const { errors } = await readQuotaError(response);
-          if (Array.isArray(errors) && errors.some(error => quotaObject(error).code === this.options.dailyAllocationError)) {
-            const now = Date.now();
-            retry = Math.ceil((new Date(now).setUTCHours(24, 0, 0, 0) - now) / 1000);
-          }
         } else await response.body?.cancel();
         throw classifyHttpFailure({
           source: this.id,

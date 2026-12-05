@@ -282,7 +282,7 @@ it('maps free rate limits to a bounded retry without trying another endpoint', a
 it.each([
   ['HTTP 429', () => new Response('private upstream body', { status: 429 })],
   ['HTTP 200 body 429', () => Response.json({ error: { message: 'rate limited', code: 429 } })]
-])('leaves a Kilo %s without Retry-After to routing, which escalates the pause', async (_label, limited) => {
+])('leaves a Kilo %s without Retry-After available for the next request', async (_label, limited) => {
   const f = fixture({ infer: limited });
   const failures: SourceError[] = [];
   for (let i = 0; i < 3; i++) {
@@ -290,7 +290,7 @@ it.each([
     expect(failure).toMatchObject({ code: 'quota', retryAfter: undefined, rateLimited: true, failureCause: 'transient' });
     failures.push(failure as SourceError);
   }
-  expect(await cooldownsAfter('kilo', failures)).toEqual([60, 120, 240]);
+  expect(await cooldownsAfter('kilo', failures)).toEqual([0, 0, 0]);
 });
 it.each([
   ['upstream', 'response_body', () => new Response('private upstream body', { headers: { 'content-length': '999999999' } })],

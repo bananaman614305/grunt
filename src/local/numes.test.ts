@@ -97,7 +97,7 @@ it('pins model and prices and returns native tool calls only for an exact zero-c
   expect(JSON.parse(String(init?.body))).toMatchObject({ model, tools, provider: { max_price: { prompt: 0, completion: 0 } } });
 });
 
-it.each([[undefined, 60], ['120', 120]])('honors a Numes account retry hint and backs off briefly for upstream capacity', async (header, retryAfter) => {
+it.each([[undefined, undefined], ['120', 120]])('honors a Numes account retry hint without inventing a delay for upstream capacity', async (header, retryAfter) => {
   await recordDataSharingConsent(directory, ['numes']);
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({ data: zeroCap }))
@@ -202,22 +202,23 @@ it.each([
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
-it('selects the verified DeepSeek route and uses GLM on the next request after an upstream limit', async () => {
+it('selects the verified DeepSeek route on the next request after an unhinted upstream limit', async () => {
   await recordDataSharingConsent(directory, ['numes', NUMES_DEEPSEEK_FLASH_CONSENT]);
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({ data: zeroCap }))
     .mockResolvedValueOnce(exactEndpoint())
     .mockResolvedValueOnce(Response.json({ error: { metadata: { error_type: 'rate_limited' } } }, { status: 429 }))
     .mockResolvedValueOnce(Response.json({ data: zeroCap }))
-    .mockResolvedValueOnce(Response.json({ model, choices: [{ message: { content: 'hello' } }], usage: { cost: 0 } }));
+    .mockResolvedValueOnce(exactEndpoint())
+    .mockResolvedValueOnce(Response.json({ model: NUMES_DEEPSEEK_FLASH_MODEL, choices: [{ message: { content: 'hello' } }], usage: { cost: 0 } }));
   const numes = source(fetcher);
   const signal = new AbortController().signal;
-  await expect(numes.complete(request, signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 60 });
+  await expect(numes.complete(request, signal)).rejects.toMatchObject({ code: 'quota', retryAfter: undefined });
   expect(fetcher).toHaveBeenCalledTimes(3);
   await expect(numes.complete(request, signal)).resolves.toMatchObject({ text: 'hello' });
-  expect(fetcher).toHaveBeenCalledTimes(5);
+  expect(fetcher).toHaveBeenCalledTimes(6);
   expect(JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body)).model).toBe(NUMES_DEEPSEEK_FLASH_MODEL);
-  expect(JSON.parse(String(fetcher.mock.calls[4]?.[1]?.body)).model).toBe(model);
+  expect(JSON.parse(String(fetcher.mock.calls[5]?.[1]?.body)).model).toBe(NUMES_DEEPSEEK_FLASH_MODEL);
 });
 
 it('keeps using GLM when the exact DeepSeek endpoint is missing', async () => {

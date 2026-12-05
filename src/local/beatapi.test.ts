@@ -130,17 +130,13 @@ it('respects a shared GLM quota response without retrying or advancing the model
   await f.source.complete(request(), signal);
   f.advance(60_000);
   await expect(f.source.complete(request(), signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 91 });
-  f.advance(90_000);
-  await expect(f.source.complete(request(), signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 1 });
-  expect(f.dispatched).toEqual([BEATAPI_MODEL, BEATAPI_GLM_MODEL]);
-  f.advance(1_000);
   await expect(f.source.complete(request(), signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 91 });
   expect(f.dispatched).toEqual([BEATAPI_MODEL, BEATAPI_GLM_MODEL, BEATAPI_GLM_MODEL]);
 });
 it.each([
   ['HTTP 429', () => new Response(null, { status: 429 })],
   ['HTTP 200 body 429', () => Response.json({ error: { message: 'rate limited', code: 429 } })]
-])('leaves a BeatAPI %s without Retry-After to routing, which escalates the pause', async (_label, limited) => {
+])('leaves a BeatAPI %s without Retry-After available for the next request', async (_label, limited) => {
   await writeBeatAPIGrant(poolGrant(), directory);
   const f = rotatingFixture(limited);
   const failures: SourceError[] = [];
@@ -148,9 +144,8 @@ it.each([
     const failure = await f.source.complete(request(), new AbortController().signal).catch((error: unknown) => error);
     expect(failure).toMatchObject({ code: 'quota', retryAfter: undefined, rateLimited: true, failureCause: 'transient' });
     failures.push(failure as SourceError);
-    f.advance(61_000);
   }
-  expect(await cooldownsAfter('beatapi', failures)).toEqual([60, 120, 240]);
+  expect(await cooldownsAfter('beatapi', failures)).toEqual([0, 0, 0]);
 });
 it.each(
   [404, 410].flatMap(status => BEATAPI_MODELS.map(model => ({ status, model })))
@@ -217,12 +212,12 @@ it('rejects a change in balance after inference', async () => {
 it.each(['deepseek-v4.1-flash', 'deepseek-flash', 'glm-5.3-flash-free'])('rejects an unverified response model %s', async model => {
   const f = fixture(completion({ model })); await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'upstream' });
 });
-it('returns rate failures immediately, honors cooldown, and allows router fallback', async () => {
+it('returns rate failures immediately and allows router fallback', async () => {
   const fetcher = vi.fn(async (url: unknown) => String(url).endsWith('/usage') ? new Response(JSON.stringify(usage())) : new Response('upstream-secret-never-echo', { status: 429, headers: { 'Retry-After': '91' } }));
   const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher });
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 91 });
   const next = { id: 'next', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
-  expect(await new Sources([source, next]).complete({ ...request(), model: 'grunt' }, new AbortController().signal)).toEqual({ text: 'fallback' }); expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(await new Sources([source, next]).complete({ ...request(), model: 'grunt' }, new AbortController().signal)).toEqual({ text: 'fallback' }); expect(fetcher).toHaveBeenCalledTimes(4);
 });
 it('preserves native function IDs and validates returned JSON against tool schemas', async () => {
   const tool = { type: 'function', function: { name: 'nonce', parameters: { type: 'object', properties: { nonce: { type: 'string', const: 'synthetic' } }, required: ['nonce'], additionalProperties: false } } };

@@ -35,7 +35,6 @@ export const IFM_TOTAL_MS = 600000;
 // Each streamed token is one ~240-byte event, so a 32K-token reply is ~8 MB; allow far more than the shared 4 MiB.
 export const IFM_STREAM_BYTES = 64 * 1024 * 1024;
 export const IFM_REASONING_CHARS = 2 * 1024 * 1024;
-export const IFM_GUARD_BACKOFF_SECONDS = 30;
 // Every live response carried a request guard of 2 with a 1 s reset. Starts are spaced to stay inside it.
 export const IFM_GUARD_REQUESTS = 2;
 export const IFM_GUARD_WINDOW_MS = 1000;
@@ -57,16 +56,8 @@ export function ifmDuration(value: string | null): number | undefined {
   return quotaSeconds(seconds);
 }
 
-// How long to wait after an HTTP 429. Only signals IFM documents or actually sends count: Retry-After, a
-// dimension whose own remaining counter is zero, and the daily cap resetting at 00:00 UTC. A bare 429 has no
-// inferred reset.
 export function ifmRetryAfter(headers: Headers, now: number): number | undefined {
-  const midnight = Math.max(1, Math.ceil((new Date(now).setUTCHours(24, 0, 0, 0) - now) / 1000));
   const delays = [quotaRetryAfter(headers.get('retry-after'), now)];
-  // Only the daily counter IFM documents counts. Live Cerebras-routed replies also carried -day, -hour and -minute
-  // counters (34.56B tokens a day, 14.4M requests a day) that never appeared on the Nebius or AWS routes; they
-  // describe a third-party host's own account, not this key's allowance, so they are ignored.
-  if (headers.get('x-ratelimit-remaining-tokens-daily') === '0') delays.push(midnight);
   for (const [remaining, reset] of [['x-ratelimit-remaining-requests', 'x-ratelimit-reset-requests'], ['x-ratelimit-remaining-tokens', 'x-ratelimit-reset-tokens']] as const) {
     if (headers.get(remaining) === '0') delays.push(ifmDuration(headers.get(reset)));
   }
@@ -231,13 +222,11 @@ export class Ifm implements Source {
         if (response.status === 404) this.verified = undefined;
         // Payment or billing is never acceptable on a free-only route.
         if (response.status === 402) throw new SourceError('refused', 'IFM reported a payment or billing requirement; grunt will not continue', undefined, undefined, { httpStatus: 402, transport: 'http', endpointLabel: 'chat.completions' });
-        // A 429 with no usable signal (an unpublished per-second or per-minute guard) is a short local back-off, not
-        // a claim about when IFM resets, so a request-guard hit does not bench the source for the default hour.
         // A request IFM refuses for its shape (400, 413, 422) is not provider health: no cooldown, no retirement, and the
         // router moves this task to another source. The error body is never read or kept.
         if ([400, 413, 422].includes(response.status)) throw new SourceError('refused', `IFM rejected the request shape (HTTP ${response.status})`, undefined, undefined,
           { httpStatus: response.status, transport: 'http', endpointLabel: 'chat.completions', failureReason: response.status === 413 ? 'request_size' : 'request_body' });
-        const retry = response.status === 429 ? ifmRetryAfter(response.headers, this.now) ?? IFM_GUARD_BACKOFF_SECONDS : quotaRetryAfter(response.headers.get('retry-after'), this.now);
+        const retry = response.status === 429 ? ifmRetryAfter(response.headers, this.now) : quotaRetryAfter(response.headers.get('retry-after'), this.now);
         if (response.status === 429 && response.headers.get('x-ratelimit-remaining-tokens-daily') === '0') this.markExhausted();
         throw new SourceError(response.status === 401 ? 'logged_out' : response.status === 429 ? 'quota' : response.status === 403 ? 'refused' : 'upstream',
           `IFM returned HTTP ${response.status}`, retry, undefined, { httpStatus: response.status, transport: 'http', endpointLabel: 'chat.completions' });

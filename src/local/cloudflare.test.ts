@@ -82,13 +82,13 @@ it('keeps a private receipt and rejects an account ID that is not a valid cloudf
   expect(JSON.parse(await readFile(join(path, 'cloudflare.json'), 'utf8')).account_id).toBe(account);
 });
 
-it('rests until 00:00 UTC after the daily free Neuron allocation is used, but not on busy capacity', async () => {
+it('reports daily allocation and capacity errors without inventing a reset', async () => {
   vi.useFakeTimers({ now: Date.parse('2026-11-29T22:00:00Z'), toFake: ['Date'] });
   const path = await directory(); await writeCloudflareGrant(grant, path);
   const limited = (code: number) => async () => Response.json({ success: false, errors: [{ code, message: 'limited' }] }, { status: 429 });
   const request = { model: 'grunt', messages: [{ role: 'user' as const, content: 'hi' }], tools: [], cwd: path, stream: false };
   await expect(new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: path, fetcher: limited(3036) }).complete(request, AbortSignal.timeout(1000)))
-    .rejects.toMatchObject({ code: 'quota', retryAfter: 2 * 3600 });
+    .rejects.toMatchObject({ code: 'quota', retryAfter: undefined });
   const busy = await new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: path, fetcher: limited(3040) }).complete(request, AbortSignal.timeout(1000)).catch(error => error);
   expect(busy).toMatchObject({ code: 'quota' });
   expect(busy.retryAfter).not.toBe(2 * 3600);
