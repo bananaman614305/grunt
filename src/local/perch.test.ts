@@ -320,6 +320,14 @@ it.each([
   await expect(runPerchMemorySettings(native.path, { cwd: directory, env: process.env, signal: AbortSignal.timeout(2000) })).rejects.toMatchObject({ code: 'refused' });
   expect(JSON.parse(await readFile(native.seen, 'utf8'))).toEqual(['/settings memory']);
 });
+it('reports the native startup plan chooser before sending any settings commands', async () => {
+  const path = join(directory, 'plan-choice.cjs');
+  await writeFile(path, `process.stdout.write("Choose a plan\\nThis account doesn't have a plan yet. Choose one to start using Perch.\\n");
+    setImmediate(() => process.stdout.write("Choose 1, 2, 3 or q (Enter for not now): "));
+    process.stdin.resume();`);
+  await expect(runPerchMemorySettings(path, { cwd: directory, env: process.env, signal: AbortSignal.timeout(2000) }))
+    .rejects.toMatchObject({ code: 'refused', message: expect.stringContaining('Starter') });
+});
 it('cancels the owned PTY native group even when its child ignores terminal hangup', async () => {
   const path = join(directory, 'native-hang.cjs'), pidFile = join(directory, 'native.pid');
   await writeFile(path, `require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));process.on('SIGHUP',()=>{});process.on('SIGTERM',()=>{});setInterval(()=>{},1000);`);

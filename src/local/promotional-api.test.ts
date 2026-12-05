@@ -30,7 +30,7 @@ const gate = () => ({ active: true, model_id: PROMOTIONAL_PROVIDERS.fikra.model,
 const offer = (id: PromotionalProvider) => id === 'fikra' ? { id: PROMOTIONAL_PROVIDERS[id].model,
   pricing: { unit: 'USD_PER_1M_TOKENS', input: 0, output: 0 }, context_window: 1048576 } : {
   id: PROMOTIONAL_PROVIDERS[id].model, pricing: { prompt: '0', completion: '0', cache_read: '0' },
-  is_free: true, free_until: '2026-12-31', quota_multiplier: 0, context_length: 1048576, capabilities: { tool_calling: true }
+  is_free: true, free_until: '2027-01-31', quota_multiplier: 0, context_length: 1048576, capabilities: { tool_calling: true }
 };
 const request = (id: PromotionalProvider) => ({ model: id, messages: [{ role: 'user', content: 'Synthetic hello' }], tools: [], cwd: directory, stream: false });
 const grant = (id: PromotionalProvider) => ({ base_url: `https://${PROMOTIONAL_PROVIDERS[id].host}`, token: 'synthetic-key' });
