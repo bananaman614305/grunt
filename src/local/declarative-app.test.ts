@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
-import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppTransport } from '../registry.js';
+import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
@@ -45,7 +45,8 @@ let hasTmux = false;
 try { execFileSync('tmux', ['-V']); hasTmux = true; } catch { /* No tmux on this host. */ }
 
 async function setupTransport(transport: DeclarativeAppTransport, script: string, backend: SandboxBackend, timeoutMs = 5000,
-  login?: { auth: DeclarativeAppAuth; squire(paths: ReturnType<typeof appSandboxPaths>): DeclarativeAppSignupSquire }) {
+  login?: { auth: DeclarativeAppAuth; squire(paths: ReturnType<typeof appSandboxPaths>): DeclarativeAppSignupSquire },
+  tools: Pick<DeclarativeAppConfig, 'jsonToolBridge' | 'mcpToolProxy'> = {}) {
   const directory = await makeTemp('grunt-declarative-transport-');
   const binary = 'fixture';
   const id = 'phase-two-fixture';
@@ -58,7 +59,7 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
           'linux-x64': 'https://example.com/fixture.tar.gz', 'linux-arm64': 'https://example.com/fixture.tar.gz',
           'darwin-x64': 'https://example.com/fixture.tar.gz', 'darwin-arm64': 'https://example.com/fixture.tar.gz'
         }, bin: binary
-      }, auth: login?.auth ?? { type: 'none' }, transport, timeoutMs,
+      }, auth: login?.auth ?? { type: 'none' }, transport, timeoutMs, ...tools,
       disclosure: 'Offline transport fixture', policyVersion: '2026-12-03', policyUrl: 'https://example.com/privacy'
     }
   };
@@ -163,7 +164,7 @@ process.stdin.on('data', chunk => {
         await writeFile(join(home, 'browser-done'), '1');
       }
     })
-  });
+  }, { jsonToolBridge: true });
   if (scenario === 'missing save') {
     await expect(setup).rejects.toThrow('login completed but status check still reports signed out');
     return;
@@ -380,6 +381,83 @@ it.skipIf(!realBwrap || !hasTmux)('answers a multiline Grunt request using the s
     expect(await readdir(paths.tmp)).toEqual([]);
   } finally { await source.close(); }
 });
+
+const freebuffOutput = {
+  type: 'persisted-json', path: '.config/manicode/projects/*/chats/*/chat-messages.json',
+  textPath: 'last.blocks.last.content', completePath: 'last.isComplete'
+} as const;
+
+it.skipIf(!realBwrap || !hasTmux)('answers a terminal prompt, reads the newest wildcard output and waits for its completion flag', async () => {
+  const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
+  const { source, complete } = await setupTransport({
+    type: 'pty-tui', args: [], settleMs: 100, answers: [{ match: 'Enter: take over', send: '' }], output: freebuffOutput
+  }, fixture, realBwrap!, 3000);
+  try {
+    expect((await complete('first')).text).toBe('first');
+    expect((await complete('second')).text).toBe('second');
+    expect((await complete('TAKEOVER')).text).toBe('TAKEOVER');
+    // The TUI keeps redrawing past the deadline, so only the flag can end this reply.
+    expect((await complete('STREAMED')).text).toBe('final answer');
+  } finally { await source.close(); }
+}, 15000);
+
+it.skipIf(!realBwrap || !hasTmux)('serves plain chat only, and never sends the JSON tool prompt, unless the app opts in', async () => {
+  const fixture = `#!/usr/bin/env node
+const fs = require('node:fs');
+process.stdin.setRawMode(true);
+process.stdout.write('\\x1b[?2004hREADY\\n> ');
+let input = '';
+process.stdin.on('data', part => {
+  input += part;
+  const match = /\\x1b\\[200~([\\s\\S]*)\\x1b\\[201~\\r/.exec(input);
+  if (!match) return;
+  input = '';
+  fs.appendFileSync(process.env.HOME + '/prompts.log', match[1] + '\\n');
+  process.stdout.write('\\nANSWER: ' + match[1] + '\\n> ');
+});
+`;
+  const { source, chat, complete, paths } = await setupTransport({
+    type: 'pty-tui', args: [], readyPattern: 'READY', promptPattern: '^>', settleMs: 100,
+    submit: 'bracketed-paste', output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+  }, fixture, realBwrap!);
+  const tools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } }];
+  try {
+    expect(source.supportsFunctionTools).toBe(false);
+    expect(source.jsonToolBridge).toBe(false);
+    expect((await complete('hello')).text).toBe('hello');
+    // The router has no tool-capable route, so the request never reaches the CLI.
+    expect((await chat('Call lookup', { tools })).status).toBe(503);
+    await expect(source.complete({ model: 'local', cwd: '/', stream: false, tools: [], messages: [
+      { role: 'user', content: 'look it up' }, { role: 'assistant', content: '', tool_calls: [{ id: 'c1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: 'found' }
+    ] }, AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused' });
+    expect(await readFile(join(paths.home, 'prompts.log'), 'utf8')).toBe('hello\n');
+  } finally { await source.close(); }
+});
+
+it.skipIf(!realBwrap || !hasTmux)('hands TUI tool calls to the client through an MCP config file in the app home', async () => {
+  const fixture = await readFile(new URL('./fixtures/fake-freebuff.cjs', import.meta.url), 'utf8');
+  const { source, chat, complete, paths } = await setupTransport({ type: 'pty-tui', args: [], settleMs: 100, output: freebuffOutput },
+    fixture, realBwrap!, 5000, undefined, { mcpToolProxy: { type: 'config-file', path: '.agents/mcp.json' } });
+  const config = join(paths.home, '.agents/mcp.json');
+  const request = { model: 'local', cwd: '/', stream: false, sessionId: 'mcp-fixture', messages: [{ role: 'user', content: 'MCP' }],
+    tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }] };
+  try {
+    expect(source.supportsFunctionTools).toBe(true);
+    expect(source.jsonToolBridge).toBe(false);
+    const paused = await source.complete(request, AbortSignal.timeout(5000));
+    expect(paused.calls?.map(call => [call.function.name, JSON.parse(call.function.arguments)])).toEqual([['read', { path: 'a.txt' }]]);
+    expect(JSON.parse(await readFile(config, 'utf8')).mcpServers.grunt).toMatchObject({ type: 'http', headers: { Authorization: expect.stringMatching(/^Bearer /) } });
+    const resumed = await source.complete({ ...request, messages: [...request.messages,
+      { role: 'assistant', content: '', tool_calls: paused.calls }, { role: 'tool', tool_call_id: paused.calls![0]!.id, content: 'contents of a' }] }, AbortSignal.timeout(5000));
+    expect(resumed.text).toBe('tool said contents of a');
+    await expect(readFile(config, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    // Plain chat on the same app runs without the tool server.
+    expect((await complete('plain')).text).toBe('plain');
+    const response = await chat('plain over HTTP');
+    expect((await response.json()).choices[0].message.content).toBe('plain over HTTP');
+  } finally { await source.close(); }
+}, 20000);
 
 it.skipIf(!realBwrap || !hasTmux)('reads the settled screen, classifies terminal errors, and cleans up a hung TUI', async () => {
   const fixture = `#!/usr/bin/env node
@@ -730,6 +808,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       install: DECLARATIVE_APP_INSTALL,
       declarativeApp: {
         execution: 'inference',
+        jsonToolBridge: true,
         installer: {
           type: 'archive',
           urls: {

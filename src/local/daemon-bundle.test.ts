@@ -141,6 +141,7 @@ it('standalone daemon hot-adds a declarative:app from a synced registry without 
         install: 'declarative:app',
         declarativeApp: {
           execution: 'inference',
+          jsonToolBridge: true,
           installer: { type: 'npm', package: '@example/standalone-cli', bin: 'standalone-cli' },
           auth: { type: 'none' },
           transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },

@@ -270,13 +270,27 @@ export type DeclarativeAppTransport =
       promptPattern?: string;
       settleMs?: number;
       submit?: 'bracketed-paste';
-      output: { type: 'persisted-json'; path: string; textPath: string }
+      // After the prompt is sent, the first screen match of each step is
+      // answered once by typing `send` and pressing Enter (`send` may be empty).
+      answers?: DeclarativeAppExpectStep[];
+      // `path` may use `*` for whole directory segments; each resolves to the
+      // most recently modified directory. `completePath` must be truthy before
+      // the reply is accepted.
+      output: { type: 'persisted-json'; path: string; textPath: string; completePath?: string }
         | { type: 'screen-idle'; textPattern: string; completion?: 'prompt' | 'exit' };
       errors?: DeclarativeAppErrorPatterns;
     };
 
+// Native client-tool delivery over MCP. `copilot-http` passes the server through
+// Copilot CLI flags. `config-file` writes a standard `mcpServers` JSON file with
+// one HTTP server at `path` in the app home for the length of the session.
+export type DeclarativeAppMcpToolProxy = 'copilot-http' | { type: 'config-file'; path: string };
+
 export interface DeclarativeAppConfig {
-  mcpToolProxy?: 'copilot-http';
+  mcpToolProxy?: DeclarativeAppMcpToolProxy;
+  // Legacy opt-in for the JSON tool prompt. Inference apps without it or
+  // mcpToolProxy serve plain chat only.
+  jsonToolBridge?: true;
   execution: DeclarativeAppExecution;
   installer: DeclarativeAppInstaller;
   auth: DeclarativeAppAuth;
@@ -444,7 +458,7 @@ export const DECLARATIVE_FIELDS = [
   'streamFallback', 'relaxedStreamFinish', 'strictJsonFinish', 'timeoutMs', 'dailyQuota', 'preflightCacheMs', 'streamTiming',
   'maxRequestBytes', 'verifyToolSchema', 'verifyTokenUsage', 'rejectResponseHeaders', 'implicitConsent', 'compatibleApi', 'freeOfferGate', 'anonymousGateway', 'reasoning'
 ] as const;
-export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'mcpToolProxy', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
+export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'mcpToolProxy', 'jsonToolBridge', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes', 'blockedGate'] as const;
 export const TIER_TOTALS = { stable: 0.8, experimental: 0.2 } as const;
 export const installers: Readonly<Record<string, string>> = { freebuff: 'npm:freebuff', opencode: 'npm:opencode-ai', kilo: 'builtin:kilo', nvidia: 'builtin:nvidia', zro: 'builtin:zro', tokenharbor: 'builtin:tokenharbor', runcrate: 'builtin:runcrate', apinex: 'builtin:apinex', 'mistral-vibe': 'builtin:mistral-vibe', livekit: 'builtin:livekit', pollinations: 'builtin:pollinations', beatapi: 'builtin:beatapi', perch: 'builtin:perch', nous: 'builtin:nous', kenari: 'builtin:kenari', numes: 'builtin:numes', goedel: 'builtin:goedel', crowllm: 'builtin:crowllm', fikra: 'builtin:fikra', openference: 'builtin:openference', darus: 'builtin:darus', 'aperture-ai': 'builtin:aperture-ai', 'reflection-beam': 'builtin:reflection-beam', 'antseed-vikey': 'builtin:antseed-vikey', millionseek: 'builtin:millionseek', freepi: 'builtin:freepi', ifm: 'builtin:ifm', cloudflare: 'builtin:cloudflare', gemini: 'builtin:gemini' };
@@ -586,6 +600,14 @@ function safeAppTransportArgs(value: unknown): value is string[] {
 
 function safeBinPath(value: unknown): value is string {
   return typeof value === 'string' && SAFE_BIN_PATTERN.test(value) && !value.split('/').some(segment => segment === '.' || segment === '..');
+}
+
+// A relative path whose directory segments may each be the wildcard `*`.
+export function safePersistedOutputPath(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const segments = value.split('/');
+  if (segments.at(-1) === '*') return false;
+  return safeRelFilePath(segments.map(segment => segment === '*' ? 'x' : segment).join('/'));
 }
 
 export function safeRelFilePath(value: unknown): value is string {
@@ -854,8 +876,20 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
   if (!DECLARATIVE_APP_EXECUTIONS.includes(d.execution as never)) {
     push('execution', `must be one of ${DECLARATIVE_APP_EXECUTIONS.join(', ')}`);
   }
-  if (d.mcpToolProxy !== undefined && (d.mcpToolProxy !== 'copilot-http' || d.execution !== 'inference' || record(d.transport)?.type !== 'oneshot-exec')) {
-    push('mcpToolProxy', 'requires copilot-http on an inference oneshot-exec adapter');
+  const transportType = record(d.transport)?.type;
+  if (d.mcpToolProxy !== undefined) {
+    const proxy = record(d.mcpToolProxy);
+    if (d.execution !== 'inference') push('mcpToolProxy', 'requires an inference adapter');
+    else if (d.mcpToolProxy === 'copilot-http') {
+      if (transportType !== 'oneshot-exec') push('mcpToolProxy', 'requires copilot-http on an inference oneshot-exec adapter');
+    } else if (!proxy || proxy.type !== 'config-file' || Object.keys(proxy).some(key => key !== 'type' && key !== 'path')
+      || !safeRelFilePath(proxy.path) || (transportType !== 'oneshot-exec' && transportType !== 'pty-tui')) {
+      push('mcpToolProxy', 'must be copilot-http or a config-file with a safe home path on a oneshot-exec or pty-tui adapter');
+    }
+  }
+  if (d.jsonToolBridge !== undefined && (d.jsonToolBridge !== true || d.execution !== 'inference'
+    || d.mcpToolProxy !== undefined || transportType === 'local-http')) {
+    push('jsonToolBridge', 'must be true on an inference adapter without mcpToolProxy or local-http');
   }
   // Validate installer
   const inst = record(d.installer);
@@ -1033,20 +1067,36 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
       }
     }
   } else if (transport.type === 'pty-tui') {
-    for (const key of Object.keys(transport)) if (!['type', 'args', 'readyPattern', 'promptPattern', 'settleMs', 'submit', 'output', 'errors'].includes(key)) push(`transport.${key}`, 'unknown transport field');
+    for (const key of Object.keys(transport)) if (!['type', 'args', 'readyPattern', 'promptPattern', 'settleMs', 'submit', 'answers', 'output', 'errors'].includes(key)) push(`transport.${key}`, 'unknown transport field');
     if (!safeAppTransportArgs(transport.args)) push('transport.args', 'must be a list of safe CLI arguments');
     for (const key of ['readyPattern', 'promptPattern'] as const) {
       if (transport[key] !== undefined && !safeRegexPattern(transport[key])) push(`transport.${key}`, 'must be a safe regular expression');
     }
     if (transport.submit !== undefined && transport.submit !== 'bracketed-paste') push('transport.submit', 'must be bracketed-paste');
+    if (transport.answers !== undefined) {
+      if (!Array.isArray(transport.answers) || transport.answers.length > 8) {
+        push('transport.answers', 'must be at most 8 answer steps');
+      } else {
+        transport.answers.forEach((value, i) => {
+          const step = record(value);
+          if (!step || Object.keys(step).some(key => key !== 'match' && key !== 'send') || !safeRegexPattern(step.match)
+            || typeof step.send !== 'string' || step.send.length > 64 || /[\u0000-\u001f\u007f-\u009f]/u.test(step.send)) {
+            push(`transport.answers[${i}]`, 'must have a safe regex match and a short printable send string');
+          }
+        });
+      }
+    }
     if (transport.settleMs !== undefined && (typeof transport.settleMs !== 'number' || !Number.isSafeInteger(transport.settleMs) || transport.settleMs < 50 || transport.settleMs > 30000)) {
       push('transport.settleMs', 'must be an integer between 50 and 30000');
     }
     const out = record(transport.output);
     if (out?.type === 'persisted-json') {
-      if (!safeRelFilePath(out.path)) push('transport.output.path', 'must be a safe relative path inside app home');
+      if (!safePersistedOutputPath(out.path)) push('transport.output.path', 'must be a safe relative path inside app home');
       if (typeof out.textPath !== 'string' || !SAFE_DOT_PATH_PATTERN.test(out.textPath)) push('transport.output.textPath', 'must be a safe dot path');
-      for (const key of Object.keys(out)) if (!['type', 'path', 'textPath'].includes(key)) push(`transport.output.${key}`, 'unknown output field');
+      if (out.completePath !== undefined && (typeof out.completePath !== 'string' || !SAFE_DOT_PATH_PATTERN.test(out.completePath))) {
+        push('transport.output.completePath', 'must be a safe dot path');
+      }
+      for (const key of Object.keys(out)) if (!['type', 'path', 'textPath', 'completePath'].includes(key)) push(`transport.output.${key}`, 'unknown output field');
     } else if (out?.type === 'screen-idle') {
       if (!safeRegexPattern(out.textPattern)) push('transport.output.textPattern', 'must identify the reply with a safe regular expression');
       if (out.completion !== undefined && out.completion !== 'prompt' && out.completion !== 'exit') {
@@ -1330,6 +1380,27 @@ function legacyModalities(registry: Registry, supportedImages = legacyImageAdapt
   return { ...registry, adapters: registry.adapters.map(adapter => supportedImages.has(adapter.id) || !adapter.modalities.includes('image')
     ? adapter : { ...adapter, modalities: adapter.modalities.filter(modality => modality !== 'image') }) };
 }
+// v8 clients read terminal answers, persisted-output wildcards, completePath and
+// config-file MCP delivery. They also keep the JSON tool prompt off unless an app opts in,
+// so an inference app that would get the prompt from an older client is v8 only.
+export const requiresV8App = (adapter: Adapter) => {
+  if (!isDeclarativeAppAdapter(adapter)) return false;
+  const app = adapter.declarativeApp;
+  const transport = app.transport;
+  if (typeof app.mcpToolProxy === 'object') return true;
+  if (app.execution === 'inference' && transport.type !== 'local-http' && !app.mcpToolProxy && !app.jsonToolBridge) return true;
+  if (transport.type !== 'pty-tui') return false;
+  return transport.answers !== undefined || transport.output.type === 'persisted-json'
+    && (transport.output.completePath !== undefined || transport.output.path.split('/').includes('*'));
+};
+// Older clients reject jsonToolBridge and apply the prompt to every inference app by default.
+export function withoutV8AppFields(registry: Registry): Registry {
+  return { ...registry, adapters: registry.adapters.map(adapter => {
+    if (!isDeclarativeAppAdapter(adapter) || adapter.declarativeApp.jsonToolBridge === undefined) return adapter;
+    const { jsonToolBridge: _bridge, ...declarativeApp } = adapter.declarativeApp;
+    return { ...adapter, declarativeApp };
+  }) };
+}
 const requiresV5Transport = (adapter: Adapter) => isDeclarativeAppAdapter(adapter)
   && ['local-http', 'pty-tui'].includes(adapter.declarativeApp.transport.type);
 
@@ -1404,7 +1475,7 @@ function legacyLabels(registry: Registry, kiloPool = false): Registry {
 // v4 clients require their original installer and modality declarations.
 export function publishedV4Registry(registry: Registry, now = Date.now()): Registry {
   return legacyFeed(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postV4Adapters.has(adapter.id) && !requiresV5Transport(adapter)), v4ImageAdapters));
+    adapter => !postV4Adapters.has(adapter.id) && !requiresV5Transport(adapter) && !requiresV8App(adapter)), v4ImageAdapters));
 }
 function legacyFeed(registry: Registry): Registry {
   const { declarativeMigrations: _migrations, openAiMigrations: _openAiMigrations, nativeBrowserAuth: _nativeBrowserAuth, ...legacy } = registry;
@@ -1412,7 +1483,7 @@ function legacyFeed(registry: Registry): Registry {
   // catalog and credential checks intact in the feeds that support them.
   const compatible = projectPublishedRegistry(legacy, adapter => !isDeclarativeAdapter(adapter)
     || adapter.declarative.catalog === undefined && adapter.declarative.vaultHosts === undefined);
-  return previousCanonicalRegistry(legacyLabels(compatible));
+  return withoutV8AppFields(previousCanonicalRegistry(legacyLabels(compatible)));
 }
 
 export function previousCanonicalRegistry(registry: Registry): Registry {
@@ -1450,12 +1521,12 @@ function stripV4DeclarativeAppFields(registry: Registry): Registry {
 // Legacy v3 projection for daemons 0.10.26 to 0.10.27 (rejects declarativeApp.seedFiles, auth.logoutArgs, and auth.codeQueryParam).
 export function publishedV3Registry(registry: Registry, now = Date.now()): Registry {
   return legacyFeed(stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postV4Adapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter)), v4ImageAdapters)));
+    adapter => !postV4Adapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter) && !requiresV8App(adapter)), v4ImageAdapters)));
 }
 // Legacy v2 projection for daemons 0.10.22 to 0.10.25.
 export function publishedV2Registry(registry: Registry, now = Date.now()): Registry {
   return legacyFeed(stripV4DeclarativeAppFields(legacyModalities(projectPublishedRegistry(publishedRegistry(registry, now),
-    adapter => !postLegacyAdapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter)))));
+    adapter => !postLegacyAdapters.has(adapter.id) && !requiresV4DeclarativeApp(adapter) && !requiresV8App(adapter)))));
 }
 // Legacy v1 projection for daemons <= 0.10.21 that also reject `declarative:app`.
 export function publishedV1Registry(registry: Registry, now = Date.now()): Registry {
@@ -1556,7 +1627,8 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     const apps: unknown = JSON.parse(readFileSync(new URL('../registry/v5-apps.json', import.meta.url), 'utf8'));
     const base = withMcpToolProxies(validateLegacyRegistry(data));
     const v5 = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
-    const feed = poolFeed ? publishedV6Registry(v5) : v5;
+    const pooled = poolFeed ? publishedV6Registry(v5) : v5;
+    const feed = gateFeed ? pooled : withoutV8AppFields(projectPublishedRegistry(pooled, adapter => !requiresV8App(adapter)));
     // A v7 cache upgrades to the v8 feed of the same publication.
     const projected = gateFeed ? validateRegistry({ ...feed, modelFamilies: bundledModels, published: new Date(Date.parse(feed.published) + 1).toISOString() })
       : admissionFeed ? validateRegistry(releasedModelFeed({ ...feed, modelFamilies: bundledModels }))

@@ -1,5 +1,5 @@
 {
-  "published": "2026-12-04T02:20:01Z",
+  "published": "2026-12-05T00:52:00Z",
   "adapters": [
     {
       "id": "hermes",
@@ -15,6 +15,7 @@
       "hints": "On portal.nousresearch.com/manage-subscription?user_code=..., sign in with Google using the Squire-connected Google account (or Squire email + 6-digit code from no-reply@auth-mail.nousresearch.com) and press 'Connect as ...' to approve the Hermes device code shown in user_code. Leave the optional 'Use your ChatGPT plan' banner unused. Never press Buy credits, top-up, upgrade, or add a payment method.",
       "declarativeApp": {
         "execution": "inference",
+        "jsonToolBridge": true,
         "installer": {
           "type": "uv",
           "package": "hermes-agent",
@@ -89,6 +90,71 @@
         "policyUrl": "https://portal.nousresearch.com/privacy",
         "name": "Hermes Agent CLI",
         "timeoutMs": 90000
+      }
+    },
+    {
+      "id": "freebuff-cli",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:app",
+      "signup": "https://freebuff.com/",
+      "model": "deepseek-v4.1-flash",
+      "hints": "On freebuff.com/login?auth_code=... sign in with the existing Freebuff account (Continue with Google using the Squire-connected Google account, or the Squire email) and approve the CLI login. Done when the page says 'You're connected'. Never buy, upgrade or add a payment method.",
+      "declarativeApp": {
+        "execution": "inference",
+        "installer": {
+          "type": "npm",
+          "package": "freebuff",
+          "bin": "freebuff",
+          "version": "0.2.38"
+        },
+        "auth": {
+          "type": "browser-url",
+          "command": [
+            "login"
+          ],
+          "allowedOrigins": [
+            "https://freebuff.com"
+          ],
+          "urlPattern": "^https://freebuff\\.com/login\\?auth_code=",
+          "authFile": ".config/manicode/credentials.json"
+        },
+        "transport": {
+          "type": "pty-tui",
+          "args": [],
+          "readyPattern": "Enter a coding task",
+          "settleMs": 1200,
+          "submit": "bracketed-paste",
+          "answers": [
+            {
+              "match": "Enter: take over",
+              "send": ""
+            }
+          ],
+          "output": {
+            "type": "persisted-json",
+            "path": ".config/manicode/projects/*/chats/*/chat-messages.json",
+            "textPath": "last.blocks.last.content",
+            "completePath": "last.isComplete"
+          },
+          "errors": {
+            "quota": "0/\\d+ hours? remaining|no (free )?hours? (left|remaining)|daily limit|out of free time",
+            "loggedOut": "Press ENTER to login|not logged in|log ?in again",
+            "refused": "403|forbidden|refused"
+          }
+        },
+        "env": {
+          "NO_COLOR": "1"
+        },
+        "disclosure": "Prompts and responses go to Freebuff, pinned in the app to DeepSeek V4.1 Flash. Freebuff says prompt, code and project data may be retained and reviewed for safety and analyzed for advertising and ad-model training. For features marked for AI training, data may also be shared or sold for training and research.",
+        "policyVersion": "2026-11-15",
+        "policyUrl": "https://freebuff.com/privacy-policy",
+        "name": "Freebuff CLI",
+        "timeoutMs": 120000
       }
     }
   ]

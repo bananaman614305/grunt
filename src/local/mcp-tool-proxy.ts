@@ -8,6 +8,7 @@ import { createServer } from 'node:http';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { removeAppHomeFile, writeAppHomeFile } from './app-sandbox.js';
 import { SourceError, messageText, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
 import { canonicalJson, compileToolSchemas } from './tool-schema.js';
@@ -20,7 +21,7 @@ function deferred<T>() {
 }
 
 const mismatch = () => requestRefusal('Tool results do not match the paused CLI turn');
-interface CopilotMcpConfig {
+export interface CopilotMcpConfig {
   mcpServers: { grunt: { type: 'http'; url: string; headers: { Authorization: string }; tools: string[] } };
 }
 
@@ -40,6 +41,24 @@ export async function withCopilotMcpConfig<T>(directory: string, visible: string
     const tools = config.mcpServers.grunt.tools.map(name => 'grunt-' + name);
     return await run(['--additional-mcp-config=@' + join(visible, 'mcp.json'), '--allow-tool=grunt', '--available-tools', ...tools], AbortSignal.any([signal, removed.signal]));
   } finally { watcher.close(); }
+}
+
+// Writes the server as a standard `mcpServers` HTTP entry to a home-relative file
+// for the length of the run. Removing the file or the app cancels the run.
+export async function withMcpConfigFile<T>(home: string, path: string, config: CopilotMcpConfig, signal: AbortSignal,
+  run: (signal: AbortSignal) => Promise<T>) {
+  const removed = new AbortController();
+  const cancel = () => removed.abort(new SourceError('cancelled', 'MCP configuration removed'));
+  const { tools: _tools, ...server } = config.mcpServers.grunt;
+  const file = await writeAppHomeFile(home, path, JSON.stringify({ mcpServers: { grunt: server } }));
+  const watcher = watch(file, cancel);
+  watcher.once('error', cancel);
+  try {
+    return await run(AbortSignal.any([signal, removed.signal]));
+  } finally {
+    watcher.close();
+    await removeAppHomeFile(home, path);
+  }
 }
 
 function callerMessages(request: ModelRequest) {

@@ -410,14 +410,6 @@
   ],
   "candidates": [
     {
-      "id": "freebuff",
-      "name": "Freebuff CLI",
-      "signup": "https://freebuff.com/",
-      "docs": "https://freebuff.com/terms-of-service",
-      "hints": "Pair through the official Freebuff CLI in a private terminal. Its free access is intended for use through the official app.",
-      "notes": "On Dec 4 browser pairing completed in a sandboxed PTY and the CLI displayed a reply, but Grunt did not return that reply and live tool calls did not qualify. The terms effective December 26, 2026 restrict automated and proxied free access without written permission."
-    },
-    {
       "id": "ccode",
       "name": "CCode CLI",
       "signup": "https://app.ccode.si/signup",
