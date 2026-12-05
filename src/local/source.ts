@@ -6,6 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isQuotaLow, providerQuotaPolicy, scheduledQuotaRefill } from './quota-policy.js';
+import { isKeyAuthRejection } from './dead-key.js';
 import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
@@ -123,12 +124,18 @@ export class Sources {
   private attempt = async (source: Source, request: ModelRequest, signal: AbortSignal): Promise<Completion> => {
     const timed: Source = { id: source.id, supportsFunctionTools: toolCapable(source), available: () => source.available(), complete: (r, s, output) => this.firstOutput(source, r, s, output) };
     const requestKey = activeRequestScope.getStore() ?? Symbol('attempt');
+    const wasSignInRejected = source.signInRejected?.() === true;
+    const wasOpenBefore = this.observation.observedAvailable(source.id) === true;
     this.activeRequestAttempts.set(requestKey, (this.activeRequestAttempts.get(requestKey) ?? 0) + 1);
     this.activeBySource.set(source.id, (this.activeBySource.get(source.id) ?? 0) + 1);
     this.notifyDemand('dispatch', source);
     try {
       const result = await this.observation.complete(timed, request, signal);
       signal.throwIfAborted();
+      if (!wasSignInRejected && source.signInRejected?.() === true) {
+        console.error(`grunt source: ${source.id} saved API key rejected; queuing background signup`);
+        try { this.dropped?.(source.id); } catch { /* Signup triggers cannot change routing. */ }
+      }
       return result;
     }
     catch (error) {
@@ -136,6 +143,17 @@ export class Sources {
         // The fixed chain below logs its own failures.
         if (this.router && !this.unrouted(source.id)) console.error(`grunt source: ${source.id} failed (${failureLabel(error)}) for model ${this.safeModel(request.model)}`);
         try { source.failed?.(error); } catch { /* Diagnostics must never affect routing. */ }
+        // SourceStatus.failed notifies dropped() only when the route was previously observed open.
+        // A cold saved-key auth rejection (or a fallback that then failed, e.g. 401 -> anon 429)
+        // still needs to report the dead key and queue background re-signup.
+        if (!wasSignInRejected && source.signInRejected?.() === true) {
+          console.error(`grunt source: ${source.id} saved API key rejected; queuing background signup`);
+          if (!wasOpenBefore || this.openRoute(source.id)) {
+            try { this.dropped?.(source.id); } catch { /* Signup triggers cannot change routing. */ }
+          }
+        } else if (isKeyAuthRejection(error) && (!wasOpenBefore || this.openRoute(source.id))) {
+          try { this.dropped?.(source.id); } catch { /* Signup triggers cannot change routing. */ }
+        }
       }
       throw error;
     } finally {
@@ -240,7 +258,15 @@ export class Sources {
     }
     return true;
   }
+  needsKeyReplacement(id: string) {
+    const source = this.sources.find(candidate => candidate.id === id);
+    if (!source || source.refusalRecorded?.()) return false;
+    return source.signInRejected?.() === true
+      || this.observation.failureCause(id) === 'auth_invalid'
+      || this.observation.errorCode(id) === 'logged_out';
+  }
   async signupCandidate(source: Source) {
+    if (this.needsKeyReplacement(source.id)) return true;
     if (!this.needsSignup(source.id)) return false;
     try {
       if (await source.hasConfiguredAccess?.()) return false;

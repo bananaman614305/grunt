@@ -1,7 +1,10 @@
 import type { VaultProvider } from './vault.js';
+import { isDeadReference } from './dead-key.js';
 
 export interface SquireGrantSource {
   credentials: { grant(reference: string): Promise<{ base_url: string; token: string }> };
+  stagedGrant?(provider: string): { base_url: string; token: string } | undefined;
+  withStagedCapture?<T>(provider: string, work: () => Promise<T>): Promise<T>;
   materializeDirectVaultGrant?(
     provider: VaultProvider,
     reference: string,
@@ -97,10 +100,11 @@ export interface SquireApiKeyLookup {
   exactHost?: boolean;
   displayName?: string;
   rejectMalformedMessage?: string;
+  directory?: string;
 }
 
 export async function listSquireApiKeyCredentials(
-  squire: Pick<SquireSetupClient, 'call'>,
+  squire: Pick<SquireSetupClient, 'call' | 'stagedGrant'>,
   lookup: SquireApiKeyLookup
 ): Promise<SquireCredentialSummary[]> {
   const displayName = lookup.displayName ?? lookup.service;
@@ -123,5 +127,13 @@ export async function listSquireApiKeyCredentials(
   if (lookup.rejectMalformedMessage && labeled.some(item => !isValid(item))) {
     throw new Error(lookup.rejectMalformedMessage);
   }
-  return labeled.filter(isValid);
+  const valid = labeled.filter(isValid);
+  if (!lookup.directory) return valid;
+  const stagedGrant = squire.stagedGrant?.(lookup.service);
+  const alive: SquireCredentialSummary[] = [];
+  for (const item of valid) {
+    if (await isDeadReference(lookup.directory, lookup.service, item.reference, { stagedGrant })) continue;
+    alive.push(item);
+  }
+  return alive;
 }

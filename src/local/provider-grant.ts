@@ -106,6 +106,10 @@ export async function resolveSquireGrant(
 ): Promise<ResolvedSquireGrant> {
   options.signal?.throwIfAborted();
   if (isLocalVaultReference(reference)) {
+    const staged = squire.stagedGrant?.(provider);
+    if (staged) {
+      return { ...validateProviderGrant(staged), transport: 'direct', storedInVault: false };
+    }
     if (isVaultProvider(provider)) {
       const vaulted = await readVaultGrant(provider, options.directory ?? configRoot());
       if (!vaulted) throw new Error(`No stored local Grunt vault key for ${provider}`);

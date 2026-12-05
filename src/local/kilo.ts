@@ -3,6 +3,7 @@ import { dispatchLane, MIN_SERVED_CONTEXT, noteServedContext } from '../model-ga
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { dataSharingAccepted } from './data-sharing.js';
+import { clearDeadKeys, hasDeadKeySync, isDeadGrantSync, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
 import { abortable, createActivityTimeout } from './http-transport.js';
@@ -134,6 +135,33 @@ export async function verifyKiloAccess(options: { fetcher?: typeof fetch; signal
   }
   return catalog.models;
 }
+/** Cheap authenticated check of a Kilo API key before saving it. */
+export async function verifyKiloGrant(
+  grant: { base_url: string; token: string },
+  options: { fetcher?: typeof fetch; signal?: AbortSignal } = {}
+): Promise<void> {
+  const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(10000)]);
+  const url = `${grant.base_url.replace(/\/$/, '')}/api/profile`;
+  try {
+    signal.throwIfAborted();
+    const response = await abortable(diagnosticFetch(options.fetcher ?? fetch, 'kilo', 'models')(url, {
+      method: 'GET',
+      redirect: 'error',
+      signal,
+      headers: { Authorization: `Bearer ${grant.token}`, Accept: 'application/json' }
+    }), signal);
+    status(response);
+    const body = await json(response, signal, 512 * 1024, 'models');
+    if (body.success === false) {
+      throw new SourceError('logged_out', 'Kilo rejected the API key', undefined, undefined, { httpStatus: 401, transport: 'http' });
+    }
+  } catch (error) {
+    if (options.signal?.aborted) throw new SourceError('cancelled', 'Kilo key verification cancelled');
+    if (signal.aborted) throw new SourceError('timeout', 'Kilo key verification timed out');
+    if (error instanceof SourceError) throw error;
+    throw new SourceError('upstream', 'Kilo key verification failed');
+  }
+}
 function validContentPart(value: unknown): boolean {
   const part = object(value);
   if (part.type === 'text') return typeof part.text === 'string';
@@ -195,6 +223,7 @@ export class Kilo implements Source {
     this.id = options.pinned?.id ?? 'kilo';
   }
   private get now() { return (this.options.now ?? Date.now)(); }
+  private get directory() { return this.options.directory ?? providerGrantDirectory(); }
   private async verify(signal: AbortSignal): Promise<KiloCatalog> {
     // The catalog check grades every listed model with the context the fresh
     // catalog publishes, so a model that just reached the floor is admitted on
@@ -213,12 +242,13 @@ export class Kilo implements Source {
   }
   private async approved() { return dataSharingAccepted(this.id); }
   private async grant() {
-    try { return validateProviderGrant(await readPrivateProviderGrant('kilo', this.options.directory ?? providerGrantDirectory())); }
+    try { return validateProviderGrant(await readPrivateProviderGrant('kilo', this.directory)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new SourceError('refused', 'Kilo vault grant is invalid'); }
   }
   signInRejected() { return this.rejectedToken !== undefined; }
   hasConfiguredAccess() {
-    return this.options.pinned || this.options.anonymous?.() ? Promise.resolve(false) : this.grant().then(Boolean, () => false);
+    if (this.options.pinned || this.options.anonymous?.() || this.signInRejected()) return Promise.resolve(false);
+    return this.grant().then(grant => Boolean(grant && !isDeadGrantSync(this.directory, this.id, grant)), () => false);
   }
   private async track<T>(task: Promise<T>) { this.pending.add(task); try { return await task; } finally { this.pending.delete(task); } }
   async available() {
@@ -232,7 +262,9 @@ export class Kilo implements Source {
       }
       await this.verify(this.shutdown.signal);
       // A different saved key gets a fresh chance; the old rejection no longer applies.
-      if (this.rejectedToken !== undefined && (await this.grant().catch(() => undefined))?.token !== this.rejectedToken) this.rejectedToken = undefined;
+      const saved = await this.grant().catch(() => undefined);
+      if (saved && isDeadGrantSync(this.directory, this.id, saved)) this.rejectedToken = saved.token;
+      else if (this.rejectedToken !== undefined && saved?.token !== this.rejectedToken) this.rejectedToken = undefined;
       return !this.shutdown.signal.aborted;
     } catch (error) { observeAvailabilityFailure(error); return false; } })());
   }
@@ -283,8 +315,11 @@ export class Kilo implements Source {
         throw requestFailure('No Kilo :free model currently supports image input with at least 128K context', 'request_body');
       }
       let grant = pinned || this.options.anonymous?.() ? undefined : await this.grant();
-      // Kilo already rejected this saved token in this process; use the anonymous free route.
-      if (grant && grant.token === this.rejectedToken) grant = undefined;
+      // Kilo already rejected this saved token; use the anonymous free route while background signup replaces it.
+      if (grant && (grant.token === this.rejectedToken || isDeadGrantSync(this.directory, this.id, grant))) {
+        this.rejectedToken = grant.token;
+        grant = undefined;
+      }
       else if (grant) this.rejectedToken = undefined;
       const anonymousEndpoint = pinned ? `${pinned.declarative.baseUrl}${pinned.declarative.apiPath}` : `${KILO_ORIGIN}/chat/completions`;
       let endpoint = grant ? `${grant.base_url}/api/gateway/chat/completions` : anonymousEndpoint;
@@ -316,14 +351,20 @@ export class Kilo implements Source {
         }
         try {
           const completion = await this.ask(model, wire(model, catalog.toolChoiceModels.includes(model), catalog.reasoningModels.includes(model)), endpoint, grant, request, messages, validators, limit, signal, touchProgress);
+          if (grant && hasDeadKeySync(this.directory, this.id)) await clearDeadKeys(this.directory, this.id).catch(() => {});
           this.preferred = model; return completion;
         } catch (error) {
-          // A revoked or expired saved token gets HTTP 401. Anonymous free access
-          // does not use that token, so retry this model once without it.
-          if (grant && error instanceof SourceError && error.code === 'logged_out' && error.diagnostics?.httpStatus === 401
-            && !signal.aborted && !hasEmittedStreamText()) {
-            this.rejectedToken = grant.token; grant = undefined; endpoint = anonymousEndpoint; index--;
-            recordAttemptFailure(this.id, error.diagnostics, true);
+          // A revoked or expired saved token gets an auth rejection (401/403 on auth).
+          // Mark the key dead so background signup replaces it, and retry once anonymously.
+          if (grant && isKeyAuthRejection(error) && !signal.aborted && !hasEmittedStreamText()) {
+            const rejected = grant;
+            this.rejectedToken = rejected.token; grant = undefined; endpoint = anonymousEndpoint; index--;
+            await recordDeadKey(this.directory, this.id, {
+              grant: rejected,
+              ...(error instanceof SourceError && error.diagnostics?.httpStatus !== undefined ? { httpStatus: error.diagnostics.httpStatus } : {}),
+              reason: error instanceof Error ? error.message : 'Kilo rejected saved key'
+            }).catch(() => {});
+            recordAttemptFailure(this.id, error instanceof SourceError ? error.diagnostics : undefined, true);
             continue;
           }
           if (modelNotFound(error) && !signal.aborted && !hasEmittedStreamText()) {

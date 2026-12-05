@@ -2,6 +2,7 @@ import { mkdir, readFile, rm } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { clearDeadKeys, hasDeadKeySync, isKeyAuthRejection, recordCurrentKeyDead } from './dead-key.js';
 import { DelegatingSource } from './delegating-source.js';
 import { writePrivateFileAtomic } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
@@ -165,6 +166,8 @@ export class RefusalSource extends DelegatingSource {
         this.recorded.set(id, startedSequence);
         if (this.recorded.size > 64) this.recorded.delete(this.recorded.keys().next().value!);
         await recordProviderRefusal(this.directory, this.id, error, routed, id);
+      } else if (isKeyAuthRejection(error)) {
+        await recordCurrentKeyDead(this.directory, this.id, error).catch(() => {});
       }
       throw error;
     }
@@ -198,6 +201,9 @@ export class RefusalSource extends DelegatingSource {
     if (current && id !== undefined) {
       const earlier = (atStart !== undefined && refusalIdentity(atStart) === id) || (this.recorded.get(id) ?? Infinity) < startedSequence;
       if (earlier) await clearRefusalById(this.directory, this.id, id).catch(() => {});
+    }
+    if (!this.signInRejected() && hasDeadKeySync(this.directory, this.id)) {
+      await clearDeadKeys(this.directory, this.id).catch(() => {});
     }
     return result;
   }

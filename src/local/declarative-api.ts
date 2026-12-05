@@ -1,4 +1,6 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
@@ -49,7 +51,8 @@ import {
 import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import type { ObservedQuota } from './quota-policy.js';
 import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
-import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant } from './vault.js';
+import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant, validateDirectOrigin, writeVaultEntry } from './vault.js';
+import { clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
@@ -1328,13 +1331,23 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
   }
 
   await options.connect?.();
-  const select = async () => {
+  const select = async (includeDeadReferences = false) => {
+    const stagedGrant = squire.stagedGrant?.(adapter.id) ?? squire.stagedGrant?.(store.service);
+    const filterDead = async <T extends { reference?: string }>(items: T[]) => {
+      if (includeDeadReferences) return items;
+      const alive: T[] = [];
+      for (const item of items) {
+        if (item.reference && await isDeadReference(directory, adapter.id, item.reference, { stagedGrant })) continue;
+        alive.push(item);
+      }
+      return alive;
+    };
     if (!squire.call) {
       if (migratedAdapters.has(adapter.id)) throw new Error(`${adapter.id} requires scoped vault lookup`);
       const list = await squire.credentials.list();
-      return list.filter(item => item.service?.trim().toLowerCase() === store.service
+      return filterDead(list.filter(item => item.service?.trim().toLowerCase() === store.service
         && item.auth_strategy !== 'username_password'
-        && item.field_names.some(field => /^(?:value|api_?key|token|key)$/i.test(field)));
+        && item.field_names.some(field => /^(?:value|api_?key|token|key)$/i.test(field))));
     }
     const service = legacyCredential && legacyCredential.service !== store.service ? [store.service, legacyCredential.service] : store.service;
     const result = await squire.call('list_credentials', { service, fields: 'summary' });
@@ -1354,7 +1367,7 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     if (requirePrimaryHost && matched.length !== dedicated.length) {
       throw new Error(`${adapter.id} needs a single API key with ${apiHost} as its first host`);
     }
-    return matched;
+    return filterDead(matched);
   };
 
   const capture = async (recover: boolean) => {
@@ -1379,10 +1392,6 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
 
   let matches = await select();
   const hadSavedKeys = matches.length > 0;
-  if (!hadSavedKeys) {
-    await capture(false);
-    matches = await select();
-  }
   const verify = async () => {
     if (!matches.length) throw new Error(`${adapter.id} requires one unambiguous ${store.label} API key. Run: usegrunt add ${adapter.id}`);
     let unauthorized = 0;
@@ -1400,17 +1409,44 @@ export async function setupDeclarativeApi(adapter: DeclarativeAdapter, options: 
     );
     return { grant, keysRejected: unauthorized === matches.length };
   };
-  let { grant, keysRejected } = await verify();
-  if (!grant && keysRejected && adapter.id === 'millionseek' && hadSavedKeys && !options.background) {
-    await capture(true);
-    matches = await select();
-    ({ grant, keysRejected } = await verify());
+  let capturedStaged = false;
+  const captureAndVerify = async (recover: boolean) => {
+    const run = async () => {
+      await capture(recover);
+      matches = await select(true);
+      const outcome = await verify();
+      if (outcome.grant) {
+        const staged = squire.stagedGrant?.(adapter.id) ?? squire.stagedGrant?.(store.service);
+        capturedStaged = staged !== undefined && staged.token === outcome.grant.token;
+      }
+      return outcome;
+    };
+    return squire.withStagedCapture ? squire.withStagedCapture(adapter.id, run) : run();
+  };
+  let { grant, keysRejected } = hadSavedKeys ? await verify() : await captureAndVerify(false);
+  if (!grant && keysRejected && hadSavedKeys) {
+    for (const dead of matches) {
+      if (dead.reference) await recordDeadKey(directory, adapter.id, { reference: dead.reference, httpStatus: 401 }).catch(() => {});
+    }
+    if (!options.background || migratedAdapters.has(adapter.id)) {
+      ({ grant, keysRejected } = await captureAndVerify(adapter.id === 'millionseek' && !options.background));
+    }
   }
   if (!grant) {
     const reason = keysRejected ? 'returned HTTP 401 for every saved key' : 'free catalog/grant could not be verified';
     throw new Error(`${adapter.id} ${reason}. Run: usegrunt add ${adapter.id}`);
   }
   signal?.throwIfAborted();
-  if (!grant.storedInVault) await writeDeclarativeProviderGrant(adapter.id, { base_url: grant.base_url, token: grant.token }, directory);
-  notify(`${adapter.id}: declarative free route connected${grant.storedInVault ? ' through local Grunt vault' : ''}`);
+  await clearDeadKeys(directory, adapter.id).catch(() => {});
+  const directVault = grant.storedInVault || (capturedStaged && isVaultProvider(adapter.id));
+  if (directVault && isVaultProvider(adapter.id)) {
+    if (!grant.storedInVault) {
+      await writeVaultEntry(adapter.id, { api_key: grant.token, origin: validateDirectOrigin(adapter.id, grant.base_url), source: 'squire' }, directory);
+    }
+    await rm(join(directory, `${adapter.id}.json`), { force: true });
+    notify(`${adapter.id}: declarative free route connected through local Grunt vault`);
+    return;
+  }
+  await writeDeclarativeProviderGrant(adapter.id, { base_url: grant.base_url, token: grant.token }, directory);
+  notify(`${adapter.id}: declarative free route connected`);
 }

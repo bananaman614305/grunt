@@ -677,6 +677,7 @@ export async function persistCapturedCredential(input: {
   registry?: Registry;
   fallbackUrl?: string;
   stageInMemory?: boolean;
+  stagedMeta?: { service?: string; label?: string; allowed_hosts?: readonly string[] };
   storeInMemory?: (grant: InMemoryCapturedGrant) => void;
 }): Promise<PersistedCaptureSummary | undefined> {
   if (input.credential.kind !== 'api_key') return undefined;
@@ -693,7 +694,13 @@ export async function persistCapturedCredential(input: {
     const origin = validateDirectOrigin(vaultProvider, defaultProviderOrigin(vaultProvider));
     if (input.stageInMemory) {
       if (!input.storeInMemory) throw new Error('Free account key capture requires an in-process signup');
-      input.storeInMemory({ provider: vaultProvider, base_url: origin, token: secret, label: 'grunt', allowed_hosts: [new URL(origin).hostname] });
+      input.storeInMemory({
+        provider: vaultProvider,
+        base_url: origin,
+        token: secret,
+        label: input.stagedMeta?.label ?? 'grunt',
+        allowed_hosts: input.stagedMeta?.allowed_hosts ? [...input.stagedMeta.allowed_hosts] : [new URL(origin).hostname]
+      });
       return { provider: vaultProvider, origin, storedInVault: false };
     }
     await writeVaultEntry(vaultProvider, { api_key: secret, origin, source: 'squire' }, directory);
@@ -867,6 +874,7 @@ export async function openEmbeddedSignupSession(
     registry?: Registry;
     signal?: AbortSignal;
     stageInMemory?: boolean;
+    stagedMeta?: { service?: string; label?: string; allowed_hosts?: readonly string[] };
     storeInMemory?: (grant: InMemoryCapturedGrant) => void;
     onCaptured?: (summary: PersistedCaptureSummary) => void;
     onProgress?: (message: string, data?: Record<string, unknown>) => Promise<void> | void;
@@ -906,6 +914,7 @@ export async function openEmbeddedSignupSession(
             ...(options.registry ? { registry: options.registry } : {}),
             ...(options.url ? { fallbackUrl: options.url } : {}),
             ...(options.stageInMemory ? { stageInMemory: true } : {}),
+            ...(options.stagedMeta ? { stagedMeta: options.stagedMeta } : {}),
             ...(options.storeInMemory ? { storeInMemory: options.storeInMemory } : {})
           });
           if (summary) options.onCaptured?.(summary);

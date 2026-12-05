@@ -68,6 +68,7 @@ export interface RecoveryOptions {
   maxOpenRoutes?: number;
   signupWeight?: (id: string) => number;
   eligible?: (id: string) => boolean;
+  resignupEligible?: (id: string) => boolean;
   // Signup driver selection follows docs/router.md.
   driver?: () => Promise<SignupAgent | undefined>;
   notify?: (line: string) => void;
@@ -101,7 +102,21 @@ export class SourceRecovery {
   private readonly abort = new AbortController();
   private failed = new Set<string>();
   private failedSinceSync = new Set<string>();
+  private resignupQueue = new Set<string>();
   constructor(private options: RecoveryOptions) {}
+  queuedResignups(): readonly string[] { return [...this.resignupQueue]; }
+  /**
+   * Queue one deduped background re-signup for a source whose saved key was
+   * rejected. Runs on the existing background recovery loop without blocking requests.
+   */
+  queueResignup(id: string): boolean {
+    if (this.abort.signal.aborted || this.resignupQueue.has(id)) return false;
+    this.resignupQueue.add(id);
+    this.failedSinceSync.delete(id);
+    this.demandEmptyUntil = 0;
+    this.start('demand');
+    return true;
+  }
   private reserveTarget(): number {
     return this.options.maxOpenRoutes !== undefined && Number.isInteger(this.options.maxOpenRoutes) && this.options.maxOpenRoutes > 0
       ? this.options.maxOpenRoutes : RESERVE_CODING_ROUTES;
@@ -164,8 +179,8 @@ export class SourceRecovery {
       console.error(`grunt recovery stopped: ${error instanceof Error ? error.message : 'unknown error'}`);
     }).finally(() => {
       this.running = undefined;
-      if (this.hasUnhandledExhaustion() && !this.abort.signal.aborted) {
-        this.launch('exhausted');
+      if ((this.hasUnhandledExhaustion() || this.resignupQueue.size > 0) && !this.abort.signal.aborted) {
+        this.launch(this.hasUnhandledExhaustion() ? 'exhausted' : 'demand');
       }
     });
   }
@@ -191,9 +206,23 @@ export class SourceRecovery {
     try {
       signal.throwIfAborted();
       const skipFailedSinceSync = mode !== 'reserve';
+      const extraPolicies = this.options.registry ? registryDataSharingPolicies(this.options.registry()) : [];
+      const queued = [...this.resignupQueue];
+      this.resignupQueue.clear();
+      const queuedEligible = queued.filter(id =>
+        dataSharingAccepted(id, extraPolicies)
+        && (this.options.resignupEligible
+          ? this.options.resignupEligible(id)
+          : (this.options.signupWeight?.(id) !== 0 && (!this.options.eligible || this.options.eligible(id))))
+      );
+      const queuedSet = new Set(queuedEligible);
       const eligible = await this.eligible(skipFailedSinceSync);
       if (!skipFailedSinceSync) this.failed = new Set([...this.failed].filter(id => eligible.includes(id)));
-      const ordered = [...eligible.filter(id => !this.failed.has(id)), ...[...this.failed].filter(id => eligible.includes(id))];
+      const ordered = [
+        ...queuedEligible,
+        ...eligible.filter(id => !queuedSet.has(id) && !this.failed.has(id)),
+        ...[...this.failed].filter(id => eligible.includes(id) && !queuedSet.has(id))
+      ];
       const reserveTarget = this.reserveTarget();
       let attempts = 0;
       let stoppedEarly = false;
@@ -201,7 +230,8 @@ export class SourceRecovery {
       const needsExhaustionOpen = () => this.hasUnhandledExhaustion() && this.openedSinceExhaustion === 0;
       for (const id of ordered) {
         if (signal.aborted) { stoppedEarly = true; break; }
-        if (!needsExhaustionOpen()) {
+        const replaceKey = queuedSet.has(id);
+        if (!needsExhaustionOpen() && !replaceKey) {
           if (attempts >= reserveTarget) {
             stoppedEarly = true;
             break;
@@ -217,14 +247,17 @@ export class SourceRecovery {
         // Re-checked per signup: the first route that opens drives the rest.
         const agent = await this.options.driver?.();
         signal.throwIfAborted();
-        if (this.options.signupWeight?.(id) === 0 || this.options.eligible && !this.options.eligible(id)) continue;
+        if (!replaceKey && (this.options.signupWeight?.(id) === 0 || this.options.eligible && !this.options.eligible(id))) continue;
+        if (replaceKey && this.options.resignupEligible && !this.options.resignupEligible(id)) continue;
         attempts++;
         notify(`grunt routes: opening ${id}${agent ? ' with the fallback operator' : ''}`);
         this.options.opening?.(id);
         let reason: string | undefined;
         let reused = false;
         const outcome = await (this.options.setup ?? setupFallbacks)({
-          directory: this.options.directory, adapters: [id], background: true, acquire: true, notify, signal,
+          directory: this.options.directory, adapters: [id], background: true, acquire: true,
+          ...(id === 'kilo' && replaceKey ? { kiloAccount: true } : {}),
+          notify, signal,
           onSettled: (_id, available, failure) => { if (!available) reason = failure; },
           onAccessReused: () => { reused = true; },
           ...(agent ? { agent } : {}), ...(this.options.registry ? { registry: this.options.registry } : {}),
