@@ -1,6 +1,6 @@
 import type { ModelRequest } from './source.js';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -69,5 +69,45 @@ it('uses client cwd metadata and respects explicit visibility for completions', 
       if (!expected) expect(complete.mock.lastCall?.[0]).not.toHaveProperty('publicContext', true);
     }
     expect(fetcher).toHaveBeenCalledTimes(1);
+  } finally { fetcher.mockRestore(); await sources.close(); }
+});
+
+it('requires configured and rewritten origins to name the same GitHub repository', async () => {
+  const github = 'https://github.com/owner/repo';
+  const other = 'https://example.org/owner/repo';
+  const fetcher = vi.fn(async () => Response.json({ private: false }));
+  const lookup = publicRepositoryLookup(fetcher);
+  origin(github);
+  expect(await lookup(cwd)).toBe(true);
+  for (const [from, to] of [[other, github], [github, other], [github, github + '-different']] as const) {
+    origin(from);
+    const rule = 'url.' + to + '.insteadOf';
+    execFileSync('git', ['config', rule, from], { cwd });
+    expect(await lookup(cwd)).toBe(false);
+    execFileSync('git', ['config', '--unset', rule], { cwd });
+  }
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it('routes the captured Codex Responses request as public only with matching harness metadata', async () => {
+  const { Sources } = await import('./source.js');
+  const { createLocalApp } = await import('./api.js');
+  const complete = vi.fn(async (_request: ModelRequest) => ({ text: 'bridge works 42' }));
+  const sources = new Sources([{ id: 'probe', available: async () => true, complete }]);
+  origin('https://github.com/owner/repo.git');
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ private: false }));
+  try {
+    const app = createLocalApp(sources);
+    const fixture = readFileSync(new URL('./fixtures/codex.json', import.meta.url), 'utf8');
+    const body = JSON.parse(fixture.replace('/tmp/grunt-harness-cwd', cwd));
+    for (const harnessCwd of [cwd, cwd + '-other', undefined]) {
+      const response = await app.request('http://localhost:8788/v1/responses', {
+        method: 'POST', headers: { 'content-type': 'application/json', ...(harnessCwd ? { 'x-grunt-cwd': harnessCwd } : {}) },
+        body: JSON.stringify({ ...body, model: 'probe' })
+      });
+      expect(response.status).toBe(200);
+      await response.text();
+      expect(complete.mock.lastCall?.[0].publicContext === true).toBe(harnessCwd === cwd);
+    }
   } finally { fetcher.mockRestore(); await sources.close(); }
 });

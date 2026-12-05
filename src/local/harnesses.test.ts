@@ -851,6 +851,7 @@ it('Codex: the profile root sets grunt, disables hosted web search and keeps the
   expect(root).toContain('model_provider = "grunt"');
   expect(root).toContain('web_search = "disabled"');
   expect(profile.slice(root.length)).not.toContain('web_search');
+  expect(profile.slice(root.length)).toContain('env_http_headers = { "x-grunt-cwd" = "PWD" }');
 });
 it('OpenCode: the provider declares tool calls and limits, and a separate profile selects grunt for model and small_model', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-opencode-test-'));

@@ -1147,6 +1147,7 @@ web_search = "disabled"
 name = "grunt"
 base_url = "http://127.0.0.1:${port}/v1"
 wire_api = "responses"
+env_http_headers = { "x-grunt-cwd" = "PWD" }
 # Grunt manages provider failover itself; disable client retries so global exhaustion stops immediately.
 request_max_retries = 0
 `);
@@ -1242,7 +1243,7 @@ export const HARNESSES: Harness[] = [
   { id: 'codex', name: 'Codex', binary: 'codex', configure: configureCodex,
     check: port => ({ args: ['exec', '--skip-git-repo-check', '--ephemeral', '--sandbox', 'read-only', '-c', 'model="grunt"',
       '-c', 'model_provider="grunt"', '-c', 'model_providers.grunt.name="grunt"', '-c', 'model_providers.grunt.wire_api="responses"',
-      '-c', `model_providers.grunt.base_url="http://127.0.0.1:${port}/v1"`, '-c', 'model_providers.grunt.request_max_retries=0', prompt('Codex')] }),
+      '-c', `model_providers.grunt.base_url="http://127.0.0.1:${port}/v1"`, '-c', 'model_providers.grunt.env_http_headers={"x-grunt-cwd"="PWD"}', '-c', 'model_providers.grunt.request_max_retries=0', prompt('Codex')] }),
     launch: () => 'codex --profile grunt', profile: codexProfilePath,
     prepareSignup: async ({ directory, port, endpoint, prompt: text }) => {
       await writeFile(join(directory, 'config.toml'), [
