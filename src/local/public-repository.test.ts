@@ -1,3 +1,4 @@
+import type { ModelRequest } from './source.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -51,7 +52,7 @@ it('performs no network request for missing or non-GitHub origins', async () => 
 it('uses client cwd metadata and respects explicit visibility for completions', async () => {
   const { Sources } = await import('./source.js');
   const { createLocalApp } = await import('./api.js');
-  const complete = vi.fn(async (_request: import('./source.js').ModelRequest, _signal: AbortSignal) => ({ text: 'ok' }));
+  const complete = vi.fn(async (_request: ModelRequest, _signal: AbortSignal) => ({ text: 'ok' }));
   const sources = new Sources([{ id: 'probe', available: async () => true, complete }]);
   origin('https://github.com/owner/repo.git');
   const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({ private: false }));
