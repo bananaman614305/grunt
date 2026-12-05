@@ -306,7 +306,7 @@ export class Perch implements Source {
   }
   async complete(request: ModelRequest, caller: AbortSignal): Promise<Completion> { return this.track(this.completeOnce(request, caller)); }
   private async completeOnce(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
-    if (this.busy) throw new SourceError('quota', 'Perch is serving another request; use another free source', 1);
+    if (this.busy) throw new SourceError('quota', 'Perch is serving another Grunt request (local busy, not provider quota); use another free source', 1, undefined, { failureReason: 'local_busy' });
     this.busy = true;
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(Math.min(this.options.timeout ?? PERCH_TIMEOUT_MS, PERCH_TIMEOUT_MS))]);
     let workspace: Awaited<ReturnType<typeof requestWorkspace>> | undefined, session: Awaited<ReturnType<typeof openSession>> | undefined, inferenceStarted = false;

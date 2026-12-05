@@ -245,7 +245,7 @@ it('denies unexpected native actions and invalidates their free verification', a
 it('cancels a running turn, preserves entitlement, cleans private state and rejects concurrent turns', async () => {
   const f = fake({ pause: true }), s = source(f.processes), controller = new AbortController(); const running = s.complete(request(), controller.signal); const rejected = expect(running).rejects.toMatchObject({ code: 'cancelled' });
   await vi.waitFor(() => expect(f.requests.some(r => r.method === 'session/prompt')).toBe(true));
-  await expect(s.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 1 });
+  await expect(s.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 1, diagnostics: { failureReason: 'local_busy' } });
   controller.abort(); await rejected; expect((await readPerchFreePlanReceipt(directory)).plan).toBe('Starter'); expect(await readdir(perchPaths(directory).work)).toEqual([]);
 });
 it('shuts down in-flight native work without deleting valid account verification', async () => {

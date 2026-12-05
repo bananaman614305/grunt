@@ -280,7 +280,7 @@ export class BeatAPI implements Source {
   }
   async healthCheck() { return this.available(); }
   async complete(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
-    if (caller.aborted) throw new SourceError('cancelled', 'BeatAPI request cancelled'); if (this.busy || this.now() < this.next) throw new SourceError('quota', 'BeatAPI free requests are limited to one successful request per minute', Math.max(1, Math.ceil((this.next - this.now()) / 1000)));
+    if (caller.aborted) throw new SourceError('cancelled', 'BeatAPI request cancelled'); if (this.busy || this.now() < this.next) throw new SourceError('quota', 'Grunt paces BeatAPI free requests to one successful request per minute (local limit, not provider quota)', Math.max(1, Math.ceil((this.next - this.now()) / 1000)), undefined, { failureReason: this.busy ? 'local_busy' : 'local_pacing' });
     this.busy = true; try { return await this.track(this.once(request, caller)); } finally { this.busy = false; }
   }
   private async once(request: ModelRequest, caller: AbortSignal): Promise<Completion> {

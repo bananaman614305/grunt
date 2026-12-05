@@ -21,7 +21,9 @@ export const diagnosticFailureReasons = [
   'response_body', 'response_json', 'response_choices', 'response_content', 'response_empty', 'response_tools',
   'completion_model', 'completion_billing', 'completion_usage', 'completion_attestation', 'completion_protocol',
   'stream_read', 'stream_format', 'stream_incomplete', 'stream_cleanup',
-  'turn_limit', 'token_limit', 'price_limit', 'deadline', 'terminated', 'length', 'refusal'
+  'turn_limit', 'token_limit', 'price_limit', 'deadline', 'terminated', 'length', 'refusal',
+  // Grunt's own pacing or single-request guard, not a provider limit.
+  'local_pacing', 'local_busy'
 ] as const;
 // How a successful reply ended, as a fixed set. Any other provider value is recorded as 'other', never as text.
 export const diagnosticFinishReasons = ['stop', 'length', 'tool_calls', 'content_filter', 'function_call', 'other'] as const;

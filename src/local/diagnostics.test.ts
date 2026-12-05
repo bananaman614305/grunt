@@ -494,6 +494,15 @@ it('keeps upstream HTTP failure distinct from final API failure and rejects meta
   expect((await value.summary()).requests).toMatchObject({ total: 1, failed: 1 });
 });
 
+it.each(['local_pacing', 'local_busy'] as const)('records Grunt %s in the request log apart from provider quota', async failureReason => {
+  const value = await store();
+  const provider = source('paced', async () => { throw new SourceError('quota', 'local wait', 7, undefined, { failureReason }); });
+  const sources = new Sources([provider]); sources.setDiagnostics(value);
+  const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'paced', cwd: '/tmp', messages: [{ role: 'user', content: 'hello' }] }) });
+  expect(response.status).toBe(429); expect(response.headers.get('Retry-After')).toBe('7');
+  const events = (await value.trace(response.headers.get('X-Grunt-Request-Id')!)).events;
+  expect(events.find(row => row.type === 'attempt.finish')).toMatchObject({ source: 'paced', errorCode: 'quota', failureReason, retryAfterSeconds: 7 });
+});
 
 it('allowlists actor identities without guessing legacy or accepting secret-bearing worker IDs', () => {
   const base = event(), workerId = randomUUID();

@@ -878,7 +878,10 @@ Grunt checks nonbillable account metadata before and after inference. Settled
 credits must remain zero and the wallet balance must match the verified zero or signup-credit
 baseline. A changed balance stops routing for repair with `usegrunt add beatapi`.
 Both models share one successful request per minute. Grunt can immediately use
-another eligible source during BeatAPI's cooldown. Qualification observed
+another eligible source during BeatAPI's cooldown. Grunt enforces this pacing
+itself, so the request log records it as `local_pacing` (or `local_busy` while a
+request is running) rather than as provider quota. Perch's one-request guard is
+recorded as `local_busy`. Both keep `Retry-After`. Qualification observed
 210,081 input tokens on DeepSeek and 201,679 on GLM. A small GLM tool call
 took about 86 seconds.
 
