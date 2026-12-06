@@ -129,6 +129,37 @@ function nativeFailure(value: ObjectValue, exitCode?: number | null) {
       ...(failureReason ? { failureReason } : {}) });
   return policyRefusal ? new PromptPolicyRefusal(failure.message, failure.diagnostics) : failure;
 }
+function vibeSegment(name: string): string {
+  return name.replace(/[^A-Za-z0-9_$]/g, '_') || '_';
+}
+function vibeIdentifier(name: string): string {
+  const segment = vibeSegment(name);
+  return /^\d/.test(segment) ? `_${segment}` : segment;
+}
+function isPolicyDeniedEffect(entry: ObjectValue): boolean {
+  const state = object(entry.state), output = object(state.output);
+  return state.status === 'failed'
+    && state.decision === 'skip'
+    && state.approvalType === 'never'
+    && state.approvalSource === 'never'
+    && state.outputText === ''
+    && object(state.error).code === 'tool_denied'
+    && output.type === 'failure'
+    && Array.isArray(output.content) && output.content.length === 0
+    && object(output.error).code === 'tool_denied';
+}
+function isAllowedEffect(entry: ObjectValue, allowedTools: ReadonlySet<string>): boolean {
+  const detail = object(entry.detail), toolName = String(detail.toolName ?? '');
+  if (allowedTools.has(toolName)) return true;
+  if (!allowedTools.size) return false;
+  // Vibe 3.1.2 registers MCP tools programmatically, so Core emits a read-only
+  // catalog search effect before invoking mcp_grunt.<tool>.
+  if (detail.kind === 'tool' && toolName === 'search_tool_functions'
+      && (entry.id === undefined || String(entry.id).startsWith('effect-tool-discovery-'))) return true;
+  // Vibe 3.1.2 still advertises built-in file_system tools when disabled by
+  // --enabled-tools and blocks them before execution with tool_denied.
+  return isPolicyDeniedEffect(entry);
+}
 export function parseMistralVibeCompletion(stdout: string, exported: unknown, mcpTools: readonly string[] = []): Completion {
   const run = object(exported), config = object(run.config), models = object(config.models), selected = object(models[MISTRAL_VIBE_MODEL]);
   const providers = Array.isArray(config.providers) ? config.providers.map(object) : [];
@@ -142,9 +173,15 @@ export function parseMistralVibeCompletion(stdout: string, exported: unknown, mc
   let history: unknown;
   try { history = JSON.parse(stdout); } catch { throw invalidCompletion('Mistral Vibe returned invalid completion JSON', 'response_json'); }
   if (!Array.isArray(history)) throw invalidCompletion('Mistral Vibe returned invalid completion history', 'response_body');
+  const allowedTools = new Set<string>();
+  for (const tool of mcpTools) {
+    allowedTools.add(tool);
+    if (tool.startsWith('grunt_')) allowedTools.add(`mcp_grunt.${vibeIdentifier(tool.slice('grunt_'.length))}`);
+  }
   const entries = history.map(object);
-  if (entries.some(entry => entry.type === 'effect' && !mcpTools.includes(String(object(entry.detail).toolName)) || (Array.isArray(entry.content) && entry.content.map(object)
-    .some(part => /tool_call|tool_use/.test(String(part.type)) && !mcpTools.includes(String(part.name ?? part.toolName)))))) {
+  if (entries.some(entry => (entry.type === 'effect' && !isAllowedEffect(entry, allowedTools))
+      || (Array.isArray(entry.content) && entry.content.map(object)
+        .some(part => /tool_call|tool_use/.test(String(part.type)) && !allowedTools.has(String(part.name ?? part.toolName)))))) {
     throw new SourceError('refused', 'Mistral Vibe attempted an unexpected native tool', undefined, undefined,
       { transport: 'cli', endpointLabel: 'cli', failureReason: 'response_tools' });
   }
@@ -229,7 +266,7 @@ export class MistralVibe implements Source {
       const hasProjectInstructions = await stageProjectInstructions(request, temporary);
       await writeFile(promptFile, prompt, { mode: 0o600, flag: 'wx' });
       const cap = request.maxTokens;
-      const mcpTools = endpoint?.tools.map(name => 'grunt_' + name) ?? [];
+      const mcpTools = endpoint?.tools.map(name => `grunt_${vibeSegment(name)}`) ?? [];
       if (endpoint) {
         // Vibe merges MCP definitions by name. Start with only the CLI's native
         // login so no other configured server or hook can start in this run.
@@ -257,7 +294,7 @@ export class MistralVibe implements Source {
             auth: { type: 'static', headers: endpoint.headers }, tool_timeout_sec: Math.ceil(endpoint.timeoutMs / 1000) + 1 }]),
           VIBE_ENABLED_TOOLS: JSON.stringify(mcpTools)
         } : { VIBE_ENABLE_MCP: 'false', VIBE_DISABLED_TOOLS: '["*"]' }),
-        VIBE_ENABLE_CONNECTORS: 'false', VIBE_ENABLE_SUBAGENTS: 'false',
+        VIBE_ENABLE_CONNECTORS: 'false', VIBE_ENABLE_SUBAGENTS: 'false', VIBE_ENABLE_BACKGROUND_PROCESSES: 'false',
         VIBE_SESSION_LOGGING: '{"enabled":false,"generate_titles":false}' };
       const tools = endpoint ? ['--auto-approve', ...mcpTools.flatMap(name => ['--enabled-tools', name])] : ['--disabled-tools', '*'];
       observeAttemptDispatch({ model: MISTRAL_VIBE_WIRE_MODEL, account: 'local_session', maxOutputTokens: cap });
@@ -276,7 +313,8 @@ export class MistralVibe implements Source {
       } catch { throw new SourceError('upstream', 'Mistral Vibe produced no readable completion export'); }
       if (result.code !== object(exported).exit_code || (result.code !== 0 && result.code !== 3)) throw nativeFailure(object(exported), result.code);
       const completion = parseMistralVibeCompletion(result.stdout, exported, mcpTools);
-      if (cap !== undefined && completion.outputTokens! > cap) throw new SourceError('upstream', 'Mistral Vibe exceeded the aggregate output budget', undefined, undefined,
+      const budget = cap === undefined ? undefined : cap * (1 + (endpoint?.completedToolTurns() ?? 0));
+      if (budget !== undefined && completion.outputTokens! > budget) throw new SourceError('upstream', 'Mistral Vibe exceeded the aggregate output budget', undefined, undefined,
         { transport: 'cli', endpointLabel: 'cli', failureReason: 'token_limit' });
       return completion;
     } finally { if (temporary) await rm(temporary, { recursive: true, force: true }); }
