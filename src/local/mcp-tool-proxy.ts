@@ -89,6 +89,12 @@ const historyKey = (messages: ModelRequest['messages']) => createHash('sha256')
   .update(canonicalJson(messages.map(m => [m.role, m.content, m.tool_call_id, m.tool_calls?.map(comparableCall)]))).digest('hex');
 const conversationKey = (r: ModelRequest) => JSON.stringify([r.cwd, r.sessionId, r.model]);
 
+export interface McpToolProxyOptions {
+  // Restrict exposed MCP names to JS identifiers ([A-Za-z_][A-Za-z0-9_]*) so CLIs
+  // that normalize punctuation cannot collide distinct client tools (e.g. read-file vs read_file).
+  identifierToolNames?: boolean;
+}
+
 class Session {
   readonly lifetime = new AbortController();
   readonly key: string;
@@ -106,11 +112,14 @@ class Session {
   private readonly names = new Map<string, string>();
   private readonly tools;
   private completedToolTurns = 0;
+  private expected: ModelRequest['expectedFunctionCall'];
+  private turnHadCalls = false;
 
-  constructor(request: ModelRequest, private timeout: number) {
+  constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions) {
     this.key = conversationKey(request);
     this.scope = canonicalJson(request.tools);
     this.history = historyKey(request.messages);
+    this.expected = request.expectedFunctionCall;
     const normalized = request.tools.map(tool => {
       const fn = tool.function as { name: string; description?: string; parameters?: Record<string, unknown> };
       const schema = fn?.parameters === undefined ? {} : fn.parameters;
@@ -125,9 +134,10 @@ class Session {
     const selected = request.expectedFunctionCall?.name;
     if (selected && !this.validators.has(selected)) throw requestRefusal('Requested MCP tool is unavailable');
     const allowed = selected ? normalized.filter(({ function: fn }) => fn.name === selected) : normalized;
+    const validToolName = options?.identifierToolNames ? /^[A-Za-z_]\w{0,57}$/ : /^[\w-]{1,58}$/;
     this.tools = allowed.map(({ function: fn }, index) => {
       // The CLI prepends six characters before passing names to the model.
-      const name = /^[\w-]{1,58}$/.test(fn.name) && !/^(?:grunt_alias_|grunt-|mcp__grunt__)/.test(fn.name)
+      const name = validToolName.test(fn.name) && !/^(?:grunt_alias_|grunt-|mcp__grunt__)/.test(fn.name)
         ? fn.name : `grunt_alias_${index}`;
       this.names.set(name, fn.name);
       return { name, description: fn.description, inputSchema: mcpInputSchema(fn.parameters) };
@@ -140,7 +150,7 @@ class Session {
     this.idle = setTimeout(() => this.close(new SourceError('timeout', 'Paused MCP tool session expired')), this.timeout);
   }
 
-  async start(launch: Launch, requiresCall: boolean) {
+  async start(launch: Launch) {
     const token = randomBytes(32).toString('hex');
     const listener = this.listener = createServer(async (req, res) => {
       if (req.url !== '/mcp' || req.headers.authorization !== `Bearer ${token}`) {
@@ -148,7 +158,9 @@ class Session {
         return;
       }
       const server = new Server({ name: 'grunt', version: '1' }, { capabilities: { tools: {} } });
-      server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: this.tools }));
+      server.setRequestHandler(ListToolsRequestSchema, () => ({
+        tools: this.expected?.name ? this.tools.filter(tool => this.names.get(tool.name) === this.expected!.name) : this.tools
+      }));
       server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
         const name = this.names.get(params.name.replace(/^(?:mcp__grunt__|grunt-)/, ''));
         const args = params.arguments ?? {};
@@ -181,7 +193,7 @@ class Session {
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns
     }, this.lifetime.signal);
-    if (requiresCall && !this.completedToolTurns && result.finishReason !== 'length') {
+    if (this.expected && !this.turnHadCalls && result.finishReason !== 'length') {
       throw new SourceError('upstream', 'CLI did not satisfy tool choice');
     }
     this.terminal.resolve(result);
@@ -191,7 +203,14 @@ class Session {
     if (!this.queued.length || this.issued.length || this.batch) return;
     this.batch = setTimeout(() => {
       this.batch = undefined;
-      this.issued = this.queued.splice(0);
+      const calls = this.queued.splice(0);
+      const selected = this.expected?.name;
+      if (selected && !calls.every(call => call.function.name === selected)) {
+        this.close(new SourceError('upstream', 'CLI did not satisfy tool choice'));
+        return;
+      }
+      this.issued = calls;
+      this.turnHadCalls = true;
       this.turn.resolve({ text: '', calls: structuredClone(this.issued), finishReason: 'tool_calls', free: true });
       this.resetIdle();
     }, 10);
@@ -214,7 +233,20 @@ class Session {
       this.close(mismatch());
       throw mismatch();
     }
+    const selected = request.expectedFunctionCall?.name;
+    if (selected && !this.validators.has(selected)) {
+      const error = requestRefusal('Requested MCP tool is unavailable');
+      this.close(error);
+      throw error;
+    }
+    if (selected && ![...this.names.values()].includes(selected)) {
+      const error = new SourceError('upstream', 'CLI did not satisfy tool choice');
+      this.close(error);
+      throw error;
+    }
     this.history = historyKey(messages);
+    this.expected = request.expectedFunctionCall;
+    this.turnHadCalls = false;
     this.turn = deferred<Completion>();
     this.issued = [];
     this.completedToolTurns++;
@@ -240,6 +272,7 @@ class Session {
 
 export class McpToolProxy {
   private sessions = new Map<Session, Promise<void>>();
+  constructor(private readonly options?: McpToolProxyOptions) {}
 
   resume(request: ModelRequest, signal: AbortSignal): Promise<Completion> | undefined {
     const key = conversationKey(request);
@@ -269,8 +302,8 @@ export class McpToolProxy {
   }
 
   start(request: ModelRequest, signal: AbortSignal, timeout: number, launch: Launch) {
-    const session = new Session(request, timeout);
-    const done = session.start(launch, !!request.expectedFunctionCall).catch(error => session.close(error)).finally(() => {
+    const session = new Session(request, timeout, this.options);
+    const done = session.start(launch).catch(error => session.close(error)).finally(() => {
       session.close(new SourceError('cancelled', 'MCP session ended'));
       this.sessions.delete(session);
     });

@@ -129,13 +129,9 @@ function nativeFailure(value: ObjectValue, exitCode?: number | null) {
       ...(failureReason ? { failureReason } : {}) });
   return policyRefusal ? new PromptPolicyRefusal(failure.message, failure.diagnostics) : failure;
 }
-function vibeSegment(name: string): string {
-  return name.replace(/[^A-Za-z0-9_$]/g, '_') || '_';
-}
-function vibeIdentifier(name: string): string {
-  const segment = vibeSegment(name);
-  return /^\d/.test(segment) ? `_${segment}` : segment;
-}
+// Vibe 3.1.2 keeps these built-in tools in the model schema even when disabled via
+// --enabled-tools and denies them before execution with tool_denied.
+const VIBE_DENIED_BUILTINS = new Set(['file_system.read_file', 'file_system.write_file', 'file_system.edit', 'file_system.bash', 'skill.read']);
 function isPolicyDeniedEffect(entry: ObjectValue): boolean {
   const state = object(entry.state), output = object(state.output);
   return state.status === 'failed'
@@ -155,10 +151,8 @@ function isAllowedEffect(entry: ObjectValue, allowedTools: ReadonlySet<string>):
   // Vibe 3.1.2 registers MCP tools programmatically, so Core emits a read-only
   // catalog search effect before invoking mcp_grunt.<tool>.
   if (detail.kind === 'tool' && toolName === 'search_tool_functions'
-      && (entry.id === undefined || String(entry.id).startsWith('effect-tool-discovery-'))) return true;
-  // Vibe 3.1.2 still advertises built-in file_system tools when disabled by
-  // --enabled-tools and blocks them before execution with tool_denied.
-  return isPolicyDeniedEffect(entry);
+      && typeof entry.id === 'string' && /^effect-tool-discovery-.+/.test(entry.id)) return true;
+  return VIBE_DENIED_BUILTINS.has(toolName) && isPolicyDeniedEffect(entry);
 }
 export function parseMistralVibeCompletion(stdout: string, exported: unknown, mcpTools: readonly string[] = []): Completion {
   const run = object(exported), config = object(run.config), models = object(config.models), selected = object(models[MISTRAL_VIBE_MODEL]);
@@ -176,7 +170,7 @@ export function parseMistralVibeCompletion(stdout: string, exported: unknown, mc
   const allowedTools = new Set<string>();
   for (const tool of mcpTools) {
     allowedTools.add(tool);
-    if (tool.startsWith('grunt_')) allowedTools.add(`mcp_grunt.${vibeIdentifier(tool.slice('grunt_'.length))}`);
+    if (tool.startsWith('grunt_')) allowedTools.add(`mcp_grunt.${tool.slice('grunt_'.length)}`);
   }
   const entries = history.map(object);
   if (entries.some(entry => (entry.type === 'effect' && !isAllowedEffect(entry, allowedTools))
@@ -200,7 +194,7 @@ export class MistralVibe implements Source {
   readonly inferenceOnly = true;
   readonly id = 'mistral-vibe';
   get supportsFunctionTools() { return nativeMcpToolProxy(this.id); }
-  private readonly proxy = new McpToolProxy();
+  private readonly proxy = new McpToolProxy({ identifierToolNames: true });
   private shutdown = new AbortController();
   private pending = new Set<Promise<unknown>>();
   constructor(private options: { directory?: string; binary?: string; timeout?: number } = {}) {}
@@ -266,7 +260,7 @@ export class MistralVibe implements Source {
       const hasProjectInstructions = await stageProjectInstructions(request, temporary);
       await writeFile(promptFile, prompt, { mode: 0o600, flag: 'wx' });
       const cap = request.maxTokens;
-      const mcpTools = endpoint?.tools.map(name => `grunt_${vibeSegment(name)}`) ?? [];
+      const mcpTools = endpoint?.tools.map(name => 'grunt_' + name) ?? [];
       if (endpoint) {
         // Vibe merges MCP definitions by name. Start with only the CLI's native
         // login so no other configured server or hook can start in this run.

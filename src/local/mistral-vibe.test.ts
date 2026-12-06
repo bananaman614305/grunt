@@ -25,7 +25,7 @@ if(mode==='hang'){const child=cp.spawn(process.execPath,['-e','setInterval(()=>{
 const alias='zai-glm-5-3-flash',wire='zai-glm-5-3-flash-vibe-free';
 async function run() {
 let text='hello from GLM';
-if(mode==='tools'){
+if(mode==='tools'||mode==='tools-pair'){
   const [server]=JSON.parse(process.env.VIBE_MCP_SERVERS);
   const rpc=async (method,params)=>{
     const res=await fetch(server.url,{method:'POST',headers:{...server.auth.headers,'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
@@ -36,16 +36,24 @@ if(mode==='tools'){
   };
   const {tools}=await rpc('tools/list',{});
   if(serversMismatch(server,tools))throw new Error('unexpected MCP tool selection');
-  if(!process.env.MISTRAL_TEST_NATIVE_STOP)
-    text=(await rpc('tools/call',{name:tools[0].name,arguments:{path:'src/example.ts'}})).content[0].text;
+  if(!process.env.MISTRAL_TEST_NATIVE_STOP){
+    if(mode==='tools-pair'){
+      const first=(await rpc('tools/call',{name:tools[0].name,arguments:{path:'a.ts'}})).content[0].text;
+      const second=(await rpc('tools/call',{name:tools[1].name,arguments:{path:'b.ts'}})).content[0].text;
+      text=first+'|'+second;
+    }else text=(await rpc('tools/call',{name:tools[0].name,arguments:{path:'src/example.ts'}})).content[0].text;
+  }
 }
 function serversMismatch(server,tools){
-  const [tool]=tools;
-  return server.transport!=='streamable-http'||server.name!=='grunt'||tools.length!==1||!args.includes('grunt_'+tool.name)||!args.includes('--auto-approve');
+  const expectedCount=mode==='tools-pair'?2:1;
+  return server.transport!=='streamable-http'||server.name!=='grunt'||tools.length!==expectedCount
+    ||tools.some(tool=>!/^[A-Za-z_]\w*$/.test(tool.name)||!args.includes('grunt_'+tool.name))
+    ||!args.includes('--auto-approve');
 }
 if(mode==='empty')text='';
 const history=[{type:'message',role:'user',generationStatus:'completed',content:[{type:'text',text:prompt}]},{type:'reasoning',text:'private deliberation must not become the answer'},{type:'message',role:'assistant',generationStatus:'completed',content:[{type:'text',text}]}];
 if(mode==='tools'&&!process.env.MISTRAL_TEST_NATIVE_STOP)history.splice(1,0,{type:'effect',id:'effect-tool-discovery-tc_1',detail:{kind:'tool',toolName:'search_tool_functions'}},{type:'effect',id:'effect-1',detail:{kind:'tool',toolName:'mcp_grunt.read_file'},state:{status:'completed',decision:'execute'}});
+if(mode==='tools-pair')history.splice(1,0,{type:'effect',id:'effect-tool-discovery-tc_1',detail:{kind:'tool',toolName:'search_tool_functions'}},{type:'effect',id:'effect-1',detail:{kind:'tool',toolName:'mcp_grunt.grunt_alias_0'},state:{status:'completed',decision:'execute'}},{type:'effect',id:'effect-2',detail:{kind:'tool',toolName:'mcp_grunt.read_file'},state:{status:'completed',decision:'execute'}});
 if(mode==='native-tool')history.splice(1,0,{type:'effect',detail:{toolName:'bash'}});
 const config={active_model:alias,models:{[alias]:{name:mode==='wrong-model'?'mistral-medium-latest':wire,provider:'mistral',max_context_length:262144,auto_compact_threshold:202144}},providers:[{name:'mistral',api_base:mode==='wrong-host'?'https://example.com/v1':'https://api.mistral.ai/v1'}]};
 config.compaction_model={name:mode==='paid-compactor'?'mistral-medium-latest':wire,provider:'mistral'};
@@ -278,8 +286,36 @@ it('accepts Vibe 3.1.2 MCP discovery, mcp_grunt tool effects, and policy-denied 
     { type: 'effect', id: 'effect-2', detail: { kind: 'tool', toolName: 'mcp_grunt.apply_edit' }, state: { status: 'completed', decision: 'execute' } },
     { type: 'message', role: 'assistant', generationStatus: 'completed', outcome: { type: 'committed' }, content: [{ type: 'text', text: 'Verified.' }] }
   ];
-  expect(parseMistralVibeCompletion(JSON.stringify(history), exported, ['grunt_read_file', 'grunt_apply-edit']))
+  expect(parseMistralVibeCompletion(JSON.stringify(history), exported, ['grunt_read_file', 'grunt_apply_edit']))
     .toEqual({ text: 'Verified.', inputTokens: 100, outputTokens: 40 });
+});
+
+it('calls both read-file and read_file in the same Vibe session with collision-free aliases', async () => {
+  const f = await fixture('tools-pair');
+  const params = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false };
+  const tools = ['read-file', 'read_file'].map(name => ({ type: 'function', function: { name, parameters: params } }));
+  const payload = { ...request('Read both files.'), tools };
+  const pool = new Sources([f.source]);
+  const app = createLocalApp(pool);
+  const send = (value: ModelRequest) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(value)
+  });
+  try {
+    const first = await send(payload);
+    expect(first.status).toBe(200);
+    const [call1] = (await first.json()).choices[0].message.tool_calls;
+    expect(call1.function).toEqual({ name: 'read-file', arguments: '{"path":"a.ts"}' });
+    const afterFirst = [...payload.messages, { role: 'assistant', content: '', tool_calls: [call1] },
+      { role: 'tool', tool_call_id: call1.id, content: 'hyphenated' }];
+    const second = await send({ ...payload, messages: afterFirst });
+    expect(second.status).toBe(200);
+    const [call2] = (await second.json()).choices[0].message.tool_calls;
+    expect(call2.function).toEqual({ name: 'read_file', arguments: '{"path":"b.ts"}' });
+    const final = await send({ ...payload, messages: [...afterFirst, { role: 'assistant', content: '', tool_calls: [call2] },
+      { role: 'tool', tool_call_id: call2.id, content: 'underscored' }] });
+    expect(final.status).toBe(200);
+    expect((await final.json()).choices[0].message.content).toBe('hyphenated|underscored');
+  } finally { await pool.close(); }
 });
 
 it.each([
@@ -287,6 +323,9 @@ it.each([
   ['failed-after-execution builtin in MCP session', [{ type: 'effect', id: 'effect-1', detail: { kind: 'file_read', toolName: 'file_system.read_file' }, state: { status: 'failed', decision: 'execute', approvalType: 'always', approvalSource: 'bypass', outputText: '', error: { code: 'enoent' }, output: { type: 'failure', content: [], error: { code: 'enoent' } } } }], ['grunt_read_file']],
   ['unattested builtin effect in MCP session', [{ type: 'effect', detail: { kind: 'file_read', toolName: 'file_system.read_file' } }], ['grunt_read_file']],
   ['undeclared mcp_grunt tool', [{ type: 'effect', id: 'effect-1', detail: { kind: 'tool', toolName: 'mcp_grunt.bash' }, state: { status: 'completed', decision: 'execute' } }], ['grunt_read_file']],
+  ['denied undeclared mcp_grunt tool', [{ type: 'effect', id: 'effect-denied', detail: { kind: 'tool', toolName: 'mcp_grunt.delete_file' }, state: { status: 'failed', decision: 'skip', approvalType: 'never', approvalSource: 'never', outputText: '', error: { code: 'tool_denied' }, output: { type: 'failure', content: [], error: { code: 'tool_denied' } } } }], ['grunt_read_file']],
+  ['tool discovery missing id', [{ type: 'effect', detail: { kind: 'tool', toolName: 'search_tool_functions' } }], ['grunt_read_file']],
+  ['tool discovery with non-discovery id', [{ type: 'effect', id: 'effect-1', detail: { kind: 'tool', toolName: 'search_tool_functions' } }], ['grunt_read_file']],
   ['tool discovery in plain chat', [{ type: 'effect', id: 'effect-tool-discovery-tc_1', detail: { kind: 'tool', toolName: 'search_tool_functions' } }], []],
   ['denied builtin in plain chat', [{ type: 'effect', id: 'effect-denied', detail: { kind: 'file_read', toolName: 'file_system.read_file' }, state: { status: 'failed', decision: 'skip', approvalType: 'never', approvalSource: 'never', outputText: '', error: { code: 'tool_denied' }, output: { type: 'failure', content: [], error: { code: 'tool_denied' } } } }], []]
 ])('rejects %s with refused (response_tools)', (_label, effects, mcpTools) => {
