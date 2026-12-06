@@ -10,7 +10,7 @@ import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'nod
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
-import { extractCachedInputTokens, replayTimeout, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, replayTimeout, RequestError, SourceError, requestRefusal } from './source-contract.js';
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
@@ -224,6 +224,7 @@ export class MistralVibe implements Source {
     caller.throwIfAborted();
     if (request.imageInput) throw new SourceError('refused', 'Mistral Vibe does not support image inputs through this route');
     if (!this.supportsFunctionTools && (request.tools.length || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length)))) {
+      if (request.model === this.id) throw new RequestError('Mistral Vibe supports text only', { failureReason: 'request_tools' });
       throw requestRefusal('Mistral Vibe supports text only');
     }
     const timeout = this.options.timeout ?? 180000;

@@ -138,8 +138,8 @@ it('routes plain chat only by default, skips automatic tool routing, and refuses
     expect(backup.complete).toHaveBeenCalledOnce();
 
     const explicitTools = await send({ model: 'mistral-vibe', messages: [{ role: 'user', content: 'Read README.md' }], tools });
-    expect(explicitTools.status).toBe(424);
-    expect(await explicitTools.json()).toMatchObject({ error: { code: 'refused', message: expect.stringContaining('Mistral Vibe supports text only') } });
+    expect(explicitTools.status).toBe(400);
+    expect(await explicitTools.json()).toMatchObject({ error: { type: 'invalid_request_error', code: 'refused', message: 'Mistral Vibe supports text only' } });
 
     await expect(f.source.complete({
       ...request(),
@@ -165,11 +165,30 @@ it('routes plain chat only by default, skips automatic tool routing, and refuses
         { role: 'tool', tool_call_id: call.id, content: 'file contents' }
       ]
     });
-    expect(explicitHistory.status).toBe(424);
-    expect(await explicitHistory.json()).toMatchObject({ error: { code: 'refused', message: expect.stringContaining('Mistral Vibe supports text only') } });
+    expect(explicitHistory.status).toBe(400);
+    expect(await explicitHistory.json()).toMatchObject({ error: { type: 'invalid_request_error', code: 'refused', message: 'Mistral Vibe supports text only' } });
+
+    const autoHistory = await send({
+      model: 'grunt',
+      messages: [
+        { role: 'user', content: 'Read README.md' },
+        { role: 'assistant', content: '', tool_calls: [call] },
+        { role: 'tool', tool_call_id: call.id, content: 'file contents' }
+      ]
+    });
+    expect(autoHistory.status).toBe(200);
+    expect((await autoHistory.json()).choices[0].message.content).toBe('routed to backup');
+    expect(backup.complete).toHaveBeenCalledTimes(2);
 
     // None of the tool or tool-history requests spawned the Vibe CLI.
     await expect(readFile(f.snapshot, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const statusAfterRefusals = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as { sources: Record<string, unknown>[] };
+    expect(statusAfterRefusals.sources.find(row => row.id === 'mistral-vibe')).toMatchObject({
+      routable: true,
+      supportsFunctionTools: false,
+      toolRoutable: false
+    });
 
     const plain = await send({ model: 'mistral-vibe', messages: [{ role: 'user', content: 'Say hello.' }] });
     expect(plain.status).toBe(200);
