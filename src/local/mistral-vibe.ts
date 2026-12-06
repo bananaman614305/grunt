@@ -129,6 +129,31 @@ function nativeFailure(value: ObjectValue, exitCode?: number | null) {
       ...(failureReason ? { failureReason } : {}) });
   return policyRefusal ? new PromptPolicyRefusal(failure.message, failure.diagnostics) : failure;
 }
+// Vibe 3.1.2 keeps these built-in tools in the model schema even when disabled via
+// --enabled-tools and denies them before execution with tool_denied.
+const VIBE_DENIED_BUILTINS = new Set(['file_system.read_file', 'file_system.write_file', 'file_system.edit', 'file_system.bash', 'skill.read']);
+function isPolicyDeniedEffect(entry: ObjectValue): boolean {
+  const state = object(entry.state), output = object(state.output);
+  return state.status === 'failed'
+    && state.decision === 'skip'
+    && state.approvalType === 'never'
+    && state.approvalSource === 'never'
+    && state.outputText === ''
+    && object(state.error).code === 'tool_denied'
+    && output.type === 'failure'
+    && Array.isArray(output.content) && output.content.length === 0
+    && object(output.error).code === 'tool_denied';
+}
+function isAllowedEffect(entry: ObjectValue, allowedTools: ReadonlySet<string>): boolean {
+  const detail = object(entry.detail), toolName = String(detail.toolName ?? '');
+  if (allowedTools.has(toolName)) return true;
+  if (!allowedTools.size) return false;
+  // Vibe 3.1.2 registers MCP tools programmatically, so Core emits a read-only
+  // catalog search effect before invoking mcp_grunt.<tool>.
+  if (detail.kind === 'tool' && toolName === 'search_tool_functions'
+      && typeof entry.id === 'string' && /^effect-tool-discovery-.+/.test(entry.id)) return true;
+  return VIBE_DENIED_BUILTINS.has(toolName) && isPolicyDeniedEffect(entry);
+}
 export function parseMistralVibeCompletion(stdout: string, exported: unknown, mcpTools: readonly string[] = []): Completion {
   const run = object(exported), config = object(run.config), models = object(config.models), selected = object(models[MISTRAL_VIBE_MODEL]);
   const providers = Array.isArray(config.providers) ? config.providers.map(object) : [];
@@ -142,9 +167,15 @@ export function parseMistralVibeCompletion(stdout: string, exported: unknown, mc
   let history: unknown;
   try { history = JSON.parse(stdout); } catch { throw invalidCompletion('Mistral Vibe returned invalid completion JSON', 'response_json'); }
   if (!Array.isArray(history)) throw invalidCompletion('Mistral Vibe returned invalid completion history', 'response_body');
+  const allowedTools = new Set<string>();
+  for (const tool of mcpTools) {
+    allowedTools.add(tool);
+    if (tool.startsWith('grunt_')) allowedTools.add(`mcp_grunt.${tool.slice('grunt_'.length)}`);
+  }
   const entries = history.map(object);
-  if (entries.some(entry => entry.type === 'effect' && !mcpTools.includes(String(object(entry.detail).toolName)) || (Array.isArray(entry.content) && entry.content.map(object)
-    .some(part => /tool_call|tool_use/.test(String(part.type)) && !mcpTools.includes(String(part.name ?? part.toolName)))))) {
+  if (entries.some(entry => (entry.type === 'effect' && !isAllowedEffect(entry, allowedTools))
+      || (Array.isArray(entry.content) && entry.content.map(object)
+        .some(part => /tool_call|tool_use/.test(String(part.type)) && !allowedTools.has(String(part.name ?? part.toolName)))))) {
     throw new SourceError('refused', 'Mistral Vibe attempted an unexpected native tool', undefined, undefined,
       { transport: 'cli', endpointLabel: 'cli', failureReason: 'response_tools' });
   }
@@ -163,7 +194,7 @@ export class MistralVibe implements Source {
   readonly inferenceOnly = true;
   readonly id = 'mistral-vibe';
   get supportsFunctionTools() { return nativeMcpToolProxy(this.id); }
-  private readonly proxy = new McpToolProxy();
+  private readonly proxy = new McpToolProxy({ identifierToolNames: true, strictToolChoice: true });
   private shutdown = new AbortController();
   private pending = new Set<Promise<unknown>>();
   constructor(private options: { directory?: string; binary?: string; timeout?: number } = {}) {}
@@ -257,7 +288,7 @@ export class MistralVibe implements Source {
             auth: { type: 'static', headers: endpoint.headers }, tool_timeout_sec: Math.ceil(endpoint.timeoutMs / 1000) + 1 }]),
           VIBE_ENABLED_TOOLS: JSON.stringify(mcpTools)
         } : { VIBE_ENABLE_MCP: 'false', VIBE_DISABLED_TOOLS: '["*"]' }),
-        VIBE_ENABLE_CONNECTORS: 'false', VIBE_ENABLE_SUBAGENTS: 'false',
+        VIBE_ENABLE_CONNECTORS: 'false', VIBE_ENABLE_SUBAGENTS: 'false', VIBE_ENABLE_BACKGROUND_PROCESSES: 'false',
         VIBE_SESSION_LOGGING: '{"enabled":false,"generate_titles":false}' };
       const tools = endpoint ? ['--auto-approve', ...mcpTools.flatMap(name => ['--enabled-tools', name])] : ['--disabled-tools', '*'];
       observeAttemptDispatch({ model: MISTRAL_VIBE_WIRE_MODEL, account: 'local_session', maxOutputTokens: cap });
@@ -276,7 +307,8 @@ export class MistralVibe implements Source {
       } catch { throw new SourceError('upstream', 'Mistral Vibe produced no readable completion export'); }
       if (result.code !== object(exported).exit_code || (result.code !== 0 && result.code !== 3)) throw nativeFailure(object(exported), result.code);
       const completion = parseMistralVibeCompletion(result.stdout, exported, mcpTools);
-      if (cap !== undefined && completion.outputTokens! > cap) throw new SourceError('upstream', 'Mistral Vibe exceeded the aggregate output budget', undefined, undefined,
+      const budget = cap === undefined ? undefined : cap * (1 + (endpoint?.completedToolTurns() ?? 0));
+      if (budget !== undefined && completion.outputTokens! > budget) throw new SourceError('upstream', 'Mistral Vibe exceeded the aggregate output budget', undefined, undefined,
         { transport: 'cli', endpointLabel: 'cli', failureReason: 'token_limit' });
       return completion;
     } finally { if (temporary) await rm(temporary, { recursive: true, force: true }); }

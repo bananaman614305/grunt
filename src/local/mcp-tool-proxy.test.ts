@@ -151,4 +151,81 @@ describe('blocking MCP calls', () => {
     expect(lifetime.aborted).toBe(true);
     expect(await proxy.start(request, signal, 100, async () => ({ text: 'new turn' }))).toEqual({ text: 'new turn' });
   });
+
+  it.each(['wrong-tool', 'text-on-required', 'text-on-named', 'length-on-required', 'length-on-named', 'matching-named'] as const)(
+    'enforces opt-in strict tool choice on resumed turns (%s)', async outcome => {
+      const strictProxy = new McpToolProxy({ strictToolChoice: true });
+      const tools = ['read_file', 'edit_file'].map(name => ({ type: 'function', function: { name, parameters: { type: 'object' } } }));
+      const base = { ...request, tools };
+      let lifetime!: AbortSignal;
+      try {
+        const first = await strictProxy.start({ ...base, expectedFunctionCall: {} }, signal, 2000, async (config, runSignal) => {
+          lifetime = runSignal;
+          const rpc = client(config);
+          await rpc('tools/call', { name: 'read_file', arguments: {} });
+          if (outcome === 'wrong-tool') await rpc('tools/call', { name: 'read_file', arguments: {} });
+          if (outcome === 'matching-named') await rpc('tools/call', { name: 'edit_file', arguments: {} });
+          return outcome.startsWith('length-') ? { text: 'partial', finishReason: 'length' } : { text: 'done' };
+        });
+        const resumedMessages = [...base.messages, { role: 'assistant', content: '', tool_calls: first.calls },
+          { role: 'tool', content: 'ok', tool_call_id: first.calls![0]!.id }];
+        const expectedFunctionCall = outcome.endsWith('-required') ? {} : { name: 'edit_file' };
+        const resumed = strictProxy.resume({ ...base, messages: resumedMessages, expectedFunctionCall }, signal)!;
+        if (outcome === 'matching-named') {
+          const second = await resumed;
+          expect(second.calls?.map(call => call.function.name)).toEqual(['edit_file']);
+          const final = await strictProxy.resume({ ...base, messages: [...resumedMessages, { role: 'assistant', content: '', tool_calls: second.calls },
+            { role: 'tool', content: 'edited', tool_call_id: second.calls![0]!.id }] }, signal);
+          expect(final).toEqual({ text: 'done' });
+        } else {
+          await expect(resumed).rejects.toMatchObject({ code: 'upstream', message: expect.stringContaining('did not satisfy tool choice') });
+          expect(lifetime.aborted).toBe(true);
+        }
+      } finally { await strictProxy.close(); }
+    }
+  );
+
+  it('rejects initial-turn length cutoffs under opt-in strict tool choice while preserving default proxy behavior', async () => {
+    const tools = ['read_file', 'edit_file'].map(name => ({ type: 'function', function: { name, parameters: { type: 'object' } } }));
+    const base = { ...request, tools };
+    const strictProxy = new McpToolProxy({ strictToolChoice: true });
+    try {
+      await expect(strictProxy.start({ ...base, expectedFunctionCall: { name: 'read_file' } }, signal, 2000,
+        async () => ({ text: 'partial', finishReason: 'length' })))
+        .rejects.toMatchObject({ code: 'upstream', message: expect.stringContaining('did not satisfy tool choice') });
+    } finally { await strictProxy.close(); }
+
+    // Default proxy preserves existing behavior for other adapters (e.g. OpenCode) on resumed turns.
+    const first = await proxy.start({ ...base, expectedFunctionCall: {} }, signal, 2000, async config => {
+      await client(config)('tools/call', { name: 'read_file', arguments: {} });
+      return { text: 'final text' };
+    });
+    const resumed = await proxy.resume({
+      ...base,
+      expectedFunctionCall: { name: 'edit_file' },
+      messages: [...base.messages, { role: 'assistant', content: '', tool_calls: first.calls },
+        { role: 'tool', content: 'ok', tool_call_id: first.calls![0]!.id }]
+    }, signal);
+    expect(resumed).toEqual({ text: 'final text' });
+  });
+
+  it('gives colliding hyphenated and underscored tool names distinct identifier aliases when requested', async () => {
+    const idProxy = new McpToolProxy({ identifierToolNames: true });
+    const tools = ['read-file', 'read_file'].map(name => ({ type: 'function', function: { name, parameters: { type: 'object' } } }));
+    const pairRequest = { ...request, tools };
+    try {
+      const first = await idProxy.start(pairRequest, signal, 2000, async config => {
+        expect(config.tools).toEqual(['grunt_alias_0', 'read_file']);
+        const rpc = client(config);
+        const { tools: listed } = await rpc('tools/list', {});
+        expect(listed.map((tool: { name: string }) => tool.name)).toEqual(['grunt_alias_0', 'read_file']);
+        const replies = await Promise.all(listed.map(({ name }: { name: string }) => rpc('tools/call', { name, arguments: {} })));
+        return { text: replies.map(reply => reply.content[0].text).join(',') };
+      });
+      expect(first.calls?.map(call => call.function.name).sort()).toEqual(['read-file', 'read_file']);
+      const results = first.calls!.map(call => ({ role: 'tool', content: call.function.name, tool_call_id: call.id }));
+      expect(await idProxy.resume({ ...pairRequest, messages: [...pairRequest.messages, { role: 'assistant', content: '', tool_calls: first.calls }, ...results] }, signal))
+        .toEqual({ text: 'read-file,read_file' });
+    } finally { await idProxy.close(); }
+  });
 });
