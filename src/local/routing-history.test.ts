@@ -430,6 +430,20 @@ it('commits after startup schema DDL is refused by a sibling lock', async () => 
   expect((await history.snapshot(11000)).performance.find(row => row.profile === 'all')!.value.bandit.wins).toBe(1);
 });
 
+it('commits the next write exactly once after a sibling lock outlasts the BEGIN retry deadline', async () => {
+  const path = await directory(), history = await open(path);
+  const Database = createRequire(createRequire(import.meta.url).resolve('@libsql/client'))('libsql') as new (path: string) => { exec(sql: string): void, close(): void };
+  const sibling = new Database(join(path, 'routing-history.db'));
+  sibling.exec('BEGIN IMMEDIATE');
+  try { await expect(history.record('kilo', 'interactive-text', true, 10000)).rejects.toMatchObject({ code: 'SQLITE_BUSY' }); }
+  finally { sibling.exec('ROLLBACK'); sibling.close(); }
+  libsql.commitFailures = [];
+  await history.record('kilo', 'interactive-text', true, 10001);
+  // The last refused BEGIN must not stay attached to the connection that commits next.
+  expect(libsql.commitFailures).toEqual([]);
+  expect((await history.snapshot(11000)).performance.find(row => row.profile === 'all')!.value.bandit.wins).toBe(1);
+});
+
 it('retries startup metadata reads behind a short exclusive sibling writer without resetting observations', async () => {
   const path = await directory(), history = await open(path);
   await history.record('kilo', 'interactive-text', true, 10000);

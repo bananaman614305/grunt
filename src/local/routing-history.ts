@@ -375,14 +375,17 @@ export class RoutingHistory {
   // Retries a statement that a sibling process's lock refuses, for up to CONTENTION_RETRY_MS.
   // SQLite keeps a statement refused at its lock step resumable and libsql never resets it.
   // A refused write such as BEGIN or CREATE TABLE IF NOT EXISTS then fails every later COMMIT
-  // on that connection with "SQL statements in progress", so each retry uses a fresh connection.
+  // on that connection with "SQL statements in progress". Every refusal, including the last one
+  // before the deadline, therefore replaces the connection, so later writes on this store commit.
   private async contended<T>(statement: (client: Client) => Promise<T>, deadline = performance.now() + CONTENTION_RETRY_MS): Promise<T> {
     for (let attempt = 0; ; attempt++) {
       try { return await statement(this.client); }
       catch (error) {
-        if (performance.now() >= deadline || !contention(error)) throw error;
+        if (!contention(error)) throw error;
         this.client.close();
-        this.client = await connect(this.path);
+        // Report the lock refusal, not a failed reconnect.
+        try { this.client = await connect(this.path); } catch { throw error; }
+        if (performance.now() >= deadline) throw error;
         await pause(attempt);
       }
     }
