@@ -47,9 +47,10 @@ const realSeatbelt = bwrap?.kind === 'sandbox-exec' ? bwrap : undefined;
 let hasTmux = false;
 try { execFileSync('tmux', ['-V']); hasTmux = true; } catch { /* No tmux on this host. */ }
 
-async function setupTransport(transport: DeclarativeAppTransport, script: string, backend: SandboxBackend, timeoutMs = 5000,
+async function setupTransport(transport: DeclarativeAppTransport, script: string, backend: SandboxBackend, timeoutMs: number | null = 5000,
   login?: { auth: DeclarativeAppAuth; squire(paths: ReturnType<typeof appSandboxPaths>): DeclarativeAppSignupSquire },
-  tools: Pick<DeclarativeAppConfig, 'mcpToolProxy'> = {}) {
+  tools: Pick<DeclarativeAppConfig, 'mcpToolProxy'> = {},
+  timing: { firstOutputMs?: number; terminalTimeoutMs?: number } = {}) {
   const directory = await makeTemp('grunt-declarative-transport-');
   const binary = 'fixture';
   const id = 'phase-two-fixture';
@@ -62,7 +63,7 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
           'linux-x64': 'https://example.com/fixture.tar.gz', 'linux-arm64': 'https://example.com/fixture.tar.gz',
           'darwin-x64': 'https://example.com/fixture.tar.gz', 'darwin-arm64': 'https://example.com/fixture.tar.gz'
         }, bin: binary
-      }, auth: login?.auth ?? { type: 'none' }, transport, timeoutMs, ...tools,
+      }, auth: login?.auth ?? { type: 'none' }, transport, ...(timeoutMs === null ? {} : { timeoutMs }), ...tools,
       disclosure: 'Offline transport fixture', policyVersion: '2026-12-03', policyUrl: 'https://example.com/privacy'
     }
   };
@@ -70,8 +71,11 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
   await recordDataSharingConsent(directory, [id], [declarativeAppDataSharingPolicy(adapter)]);
   const paths = appSandboxPaths(id, directory);
   await setupDeclarativeApp(adapter, { directory, backend, squire: login?.squire(paths) ?? {}, notify() {}, background: false, fetcher: async () => new Response(archive) });
-  const source = new DeclarativeApp(id, { directory, adapter: () => adapter, backend });
-  const app = createLocalApp(new Sources([source]), { cwd: directory });
+  const source = new DeclarativeApp(id, {
+    directory, adapter: () => adapter, backend,
+    ...(timing.terminalTimeoutMs === undefined ? {} : { terminalTimeoutMs: timing.terminalTimeoutMs })
+  });
+  const app = createLocalApp(new Sources([source], undefined, new Set(), timing.firstOutputMs), { cwd: directory });
   const chat = (content: string, options: Record<string, unknown> = {}) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: id, messages: [{ role: 'user', content }], ...options })
@@ -1762,3 +1766,64 @@ it('honors configured timeoutMs on firstOutputMs for non-streaming declarative a
     await pool.close();
   }
 });
+
+it.skipIf(!realBwrap || !hasTmux)('bounds pty-tui startup and quiet replies by configured timeoutMs over streaming HTTP while keeping fallback terminal cutoffs when unconfigured', async () => {
+  const makeFixture = (bootDelayMs: number, replyDelayMs: number) => `#!/usr/bin/env node
+process.stdin.setRawMode(true);
+setTimeout(() => {
+  process.stdout.write('\\x1b[?2004hREADY\\n> ');
+  let input = '';
+  process.stdin.on('data', part => {
+    input += part;
+    const match = /\\x1b\\[200~([\\s\\S]*)\\x1b\\[201~\\r/.exec(input);
+    if (!match) return;
+    input = '';
+    setTimeout(() => process.stdout.write('\\nANSWER: ' + match[1].trim() + '\\n> '), ${replyDelayMs});
+  });
+}, ${bootDelayMs});
+`;
+  const transport: DeclarativeAppTransport = {
+    type: 'pty-tui', args: [], readyPattern: 'READY', promptPattern: '^>', settleMs: 100,
+    submit: 'bracketed-paste', output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+  };
+
+  // Configured timeoutMs supersedes both the default first-output deadline and the fallback terminal startup/idle cutoffs.
+  const configured = await setupTransport(transport, makeFixture(1000, 1000), realBwrap!, 15000, undefined, {}, {
+    firstOutputMs: 600,
+    terminalTimeoutMs: 600
+  });
+  try {
+    const response = await configured.chat('slow startup and quiet reply', { stream: true });
+    const body = await response.text();
+    expect(response.status, body).toBe(200);
+    expect(body).toContain('slow startup and quiet reply');
+    expect(await readdir(configured.paths.tmp)).toEqual([]);
+  } finally {
+    await configured.source.close();
+  }
+
+  // Without configured timeoutMs, fallback startup and idle cutoffs still guard against stalled TUIs.
+  const slowBoot = await setupTransport(transport, makeFixture(3000, 0), realBwrap!, null, undefined, {}, {
+    firstOutputMs: 10000,
+    terminalTimeoutMs: 1200
+  });
+  try {
+    const response = await slowBoot.chat('boot timeout', { stream: true });
+    expect(response.status).toBe(504);
+    expect(await response.json()).toMatchObject({ error: { code: 'timeout', message: expect.stringContaining('terminal did not become ready') } });
+  } finally {
+    await slowBoot.source.close();
+  }
+
+  const quietReply = await setupTransport(transport, makeFixture(0, 3000), realBwrap!, null, undefined, {}, {
+    firstOutputMs: 10000,
+    terminalTimeoutMs: 1200
+  });
+  try {
+    const response = await quietReply.chat('idle timeout', { stream: true });
+    expect(response.status).toBe(504);
+    expect(await response.json()).toMatchObject({ error: { code: 'timeout', message: expect.stringContaining('terminal stopped producing output') } });
+  } finally {
+    await quietReply.source.close();
+  }
+}, 30000);
