@@ -292,10 +292,32 @@ it('marks BeatAPI plain-chat-only, refuses tool requests and tool history before
     await pool.close();
   }
 
-  // Unsolicited upstream tool calls on a plain-text request are rejected.
-  const unexpected = fixture(completion({ choices: [{ message: { content: null, tool_calls: [history] } }] }));
-  await expect(unexpected.source.complete(request(), new AbortController().signal))
-    .rejects.toMatchObject({ code: 'upstream', message: 'BeatAPI returned unexpected function calls' });
+  // Upstream plain-text replies carrying explicit null tool_calls / function_call fields remain valid.
+  for (const nullFields of [{ tool_calls: null }, { function_call: null }, { tool_calls: null, function_call: null }]) {
+    const nullFixture = fixture(completion({ choices: [{ message: { content: 'READY', ...nullFields } }] }));
+    const nullSources = new Sources([nullFixture.source]);
+    try {
+      const res = await createLocalApp(nullSources).request('http://localhost:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'beatapi', messages: [{ role: 'user', content: 'hello' }] })
+      });
+      expect(res.status).toBe(200);
+      await expect(res.json()).resolves.toMatchObject({ choices: [{ message: { content: 'READY' } }] });
+    } finally {
+      await nullSources.close();
+    }
+  }
+
+  // Unsolicited upstream tool calls or legacy function_call payloads on a plain-text request are rejected.
+  for (const unsolicited of [
+    { content: null, tool_calls: [history] },
+    { content: 'READY', function_call: { name: 'read_file', arguments: '{"path":"a.ts"}' } }
+  ]) {
+    const unexpected = fixture(completion({ choices: [{ message: unsolicited }] }));
+    await expect(unexpected.source.complete(request(), new AbortController().signal))
+      .rejects.toMatchObject({ code: 'upstream', message: 'BeatAPI returned unexpected function calls' });
+  }
 });
 it('cancels stalled body reads and sanitizes upstream failures', async () => {
   const controller = new AbortController();

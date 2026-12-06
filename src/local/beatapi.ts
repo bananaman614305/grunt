@@ -345,7 +345,8 @@ export class BeatAPI implements Source {
       if (!(message.content === undefined || message.content === null || typeof message.content === 'string') || !Number.isSafeInteger(usage.prompt_tokens) || Number(usage.prompt_tokens) < 0
         || !Number.isSafeInteger(usage.completion_tokens) || Number(usage.completion_tokens) < 0 || ['cost', 'total_cost', 'credits_charged'].some(key => key in usage && usage[key] !== 0)) throw new SourceError('upstream', 'BeatAPI returned an invalid completion or usage');
       const truncated = lengthLimited(choice.finish_reason);
-      if (message.function_call !== undefined || (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) {
+      if ((message.function_call !== undefined && message.function_call !== null)
+        || (message.tool_calls !== undefined && message.tool_calls !== null && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) {
         throw new SourceError('upstream', 'BeatAPI returned unexpected function calls');
       }
       if (!truncated && !message.content) throw new SourceError('upstream', 'BeatAPI returned an empty completion');
