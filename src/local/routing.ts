@@ -697,8 +697,8 @@ export class StickyRouter {
           // active model gate (benchmark-admitted in vanilla; also trial when
           // GRUNT_EXPERIMENTAL_MODELS=1 is set).
           if (!explicit) {
-            const missUntil = this.gateMisses.get(source.id) ?? 0;
-            if (missUntil > this.now()) {
+            const missUntil = this.gateMissUntil(source.id);
+            if (missUntil > 0) {
               retryTimes.push(missUntil);
               transient = true;
               counts.errored++;
@@ -706,7 +706,6 @@ export class StickyRouter {
               skipped.set(source.id, { detail: 'no live model passed the model gate' });
               continue;
             }
-            if (missUntil > 0) this.gateMisses.delete(source.id);
             if (!this.gateEligible(adapter, currentRegistry)) {
               counts.errored++;
               this.options.observe?.(source.id, 'request_refused', true);
@@ -880,7 +879,7 @@ export class StickyRouter {
             const adapter = this.adapter(source.id);
             return adapter !== undefined && safeToRace(source) && !this.options.unrouted?.has(source.id)
               && !dispatchBlockReason(source) && !this.dueTrial(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
-              && (this.gateMisses.get(source.id) ?? 0) <= this.now()
+              && this.gateMissUntil(source.id) === 0
               && this.gateAdmittedAdapter(adapter, currentRegistry)
               && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
               && !exceedsSizeLimit(source, requestFor(source.id));

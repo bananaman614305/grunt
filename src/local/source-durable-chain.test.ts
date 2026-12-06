@@ -116,3 +116,107 @@ it('applies the model gate to registered sources in an ordered chain over HTTP w
   expect(autoExperimental.headers.get('X-Grunt-Source')).toBe('kenari');
   expect(experimental.local.complete).not.toHaveBeenCalled();
 });
+
+it.each(['ordered-chain', 'weighted'] as const)('applies active gate-miss holds to status and automatic readiness in %s mode while preserving named access', async mode => {
+  let now = 100_000;
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  let failGate = true;
+  const zro: Source = {
+    id: 'zro',
+    supportsFunctionTools: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async req => {
+      if (req.model === 'grunt' && failGate) {
+        throw new SourceError('refused', 'zro has no admitted live model', undefined, undefined, { failureReason: 'request_model' });
+      }
+      return { text: `zro:${req.model}` };
+    })
+  };
+  const fallback: Source = {
+    id: mode === 'ordered-chain' ? 'custom-local' : 'runcrate',
+    supportsFunctionTools: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => ({ text: 'fallback' }))
+  };
+  const reg = {
+    ...bundledRegistry,
+    adapters: bundledRegistry.adapters.filter(row => row.id === 'zro' || row.id === fallback.id)
+  };
+  const pool = mode === 'ordered-chain'
+    ? new Sources([zro, fallback])
+    : new Sources([zro, fallback], {
+      registry: () => reg,
+      now: () => now,
+      random: () => 0.5,
+      fleetPrior: id => id === 'zro'
+        ? { alpha: 50, beta: 1, toolAlpha: 50, toolBeta: 1, distinctInstalls: 10, ttftP50Ms: 100, tpsP50: 100 }
+        : { alpha: 1, beta: 50, toolAlpha: 1, toolBeta: 50, distinctInstalls: 10, ttftP50Ms: 5000, tpsP50: 5 }
+    });
+  pools.push(pool);
+  if (mode === 'ordered-chain') pool.setChainRegistry(() => reg);
+  const app = createLocalApp(pool);
+
+  // Prime positive availability on zro so it starts ready before the live gate miss.
+  expect(await pool.available(zro)).toBe(true);
+  expect(pool.readyRoute('zro')).toBe(true);
+
+  let turn = 0;
+  const post = (model: string) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-grunt-session-id': `gate-miss-${mode}-${++turn}` },
+    body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }] })
+  });
+  const readStatus = async () => await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {
+    pool: { readyCount: number; toolReadyCount: number };
+    sources: { id: string; routable?: boolean; toolRoutable?: boolean; retryAt?: number }[];
+  };
+
+  // First automatic request hits a live gate miss on zro and falls back.
+  const first = await post('grunt');
+  expect(first.status).toBe(200);
+  expect(first.headers.get('X-Grunt-Source')).toBe(fallback.id);
+  expect(zro.complete).toHaveBeenCalledTimes(1);
+
+  // During the 60s gate-miss hold: automatic readiness and /v1/status report zro non-routable and exclude it from readyCount.
+  expect(pool.readyRoute('zro')).toBe(false);
+  expect(pool.dispatchEligible('zro', request)).toBe(false);
+  expect(pool.dispatchEligible('zro', { ...request, model: 'zro' })).toBe(true);
+  const heldStatus = await readStatus();
+  expect(heldStatus.sources.find(row => row.id === 'zro')).toMatchObject({
+    routable: false,
+    toolRoutable: false,
+    retryAt: now + 60_000
+  });
+  expect(heldStatus.pool.readyCount).toBe(1); // fallback only, not zro
+  expect(heldStatus.pool.toolReadyCount).toBe(1);
+
+  // Next automatic request skips zro without calling it; named request still reaches zro.
+  const second = await post('grunt');
+  expect(second.status).toBe(200);
+  expect(second.headers.get('X-Grunt-Source')).toBe(fallback.id);
+  expect(zro.complete).toHaveBeenCalledTimes(1);
+
+  const named = await post('zro');
+  expect(named.status).toBe(200);
+  expect(named.headers.get('X-Grunt-Source')).toBe('zro');
+  expect(zro.complete).toHaveBeenCalledTimes(2);
+
+  // After the 60s gate-miss hold expires, zro returns to routable/toolRoutable/readyCount and serves automatic traffic once its model qualifies.
+  failGate = false;
+  now += 60_001;
+  expect(pool.readyRoute('zro')).toBe(true);
+  expect(pool.dispatchEligible('zro', request)).toBe(true);
+  const expiredStatus = await readStatus();
+  expect(expiredStatus.sources.find(row => row.id === 'zro')).toMatchObject({
+    routable: true,
+    toolRoutable: true
+  });
+  expect(expiredStatus.sources.find(row => row.id === 'zro')).not.toHaveProperty('retryAt');
+  expect(expiredStatus.pool.readyCount).toBe(2);
+  expect(expiredStatus.pool.toolReadyCount).toBe(2);
+
+  const restored = await post('grunt');
+  expect(restored.status).toBe(200);
+  expect(restored.headers.get('X-Grunt-Source')).toBe('zro');
+  expect(zro.complete).toHaveBeenCalledTimes(3);
+});

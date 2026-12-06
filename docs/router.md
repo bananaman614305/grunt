@@ -243,9 +243,11 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   On fresh automatic tool draws, failover and hedges, Grunt selects among
   tool-capable eligible routes by Thompson sampling. Invalid function-call
   replies set a short tool-scoped cooldown (30s base, doubling on repeat up to
-  15 minutes) and record a Thompson loss for the tool workload; any successful
-  tool reply clears the hold. A session pinned on an ineligible route during a
-  text turn switches with a handoff when tools are attached.
+  15 minutes) and record a Thompson loss for the tool workload; any newer
+  successful reply (including plain text) clears the hold in memory and SQLite,
+  while an older in-flight reply that started before the failure leaves the hold
+  in place. A session pinned on an ineligible route during a text turn switches
+  with a handoff when tools are attached.
 
   The scout can run the coding probe with `node scripts/qualify-tool-route.mjs --base-url https://provider.example/v1 --model <model-id>`,
   or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured
@@ -313,8 +315,10 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
     (`maxRequestBytes`) or an automatic conservative input-token ceiling
     (`maxInputTokens`) are skipped pre-flight when the prompt exceeds their
     limit; explicit source selections still reach token-guarded routes.
-  - Invalid function calls have their own tool hold; text turns can resume while
-    tool turns wait for it. Five identical sign-in failures in a row (five
+  - Invalid function calls set a tool-scoped hold so text turns can still use
+    the route while tool turns skip it; any newer successful reply (including
+    plain text) clears the hold, whereas a late reply from a request that
+    started before the failure leaves it in place. Five identical sign-in failures in a row (five
     missing installations or five expired logins, with no other outcome
     between them) bar the route until a successful health check or a
     successful routed request, a named one included.

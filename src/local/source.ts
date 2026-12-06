@@ -291,7 +291,7 @@ export class Sources {
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
       && (!request || maxInputTokens === Infinity || estimatedInputTokens(request) <= maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
-      && (!automatic || router.gateAdmitted(id))
+      && (!automatic || (router.gateAdmitted(id) && router.gateMissUntil(id) === 0))
       && !router.retired(id) && (router.cooldown(id)?.until ?? 0) <= (this.routing?.now ?? Date.now)();
   }
   retired(id: string) { return this.registeredRouter?.retired(id) ?? false; }
@@ -361,10 +361,14 @@ export class Sources {
       }
       const admission = router && router.registered(row.id) ? router.routeAdmission(row.id) : undefined;
       if (admission) row.admission = admission;
-      const gateBlocked = Boolean(router && router.registered(row.id) && !router.gateAdmitted(row.id));
+      const gateMissUntil = router && router.registered(row.id) ? router.gateMissUntil(row.id) : 0;
+      const gateBlocked = Boolean(router && router.registered(row.id) && (!router.gateAdmitted(row.id) || gateMissUntil > 0));
       if (gateBlocked) {
         row.routable = false;
         row.probeFresh = false;
+      }
+      if (gateMissUntil > snapshot.updatedAt && Number.isFinite(gateMissUntil) && row.retryAt === undefined) {
+        row.retryAt = gateMissUntil;
       }
       row.toolRoutable = Boolean(
         source
