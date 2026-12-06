@@ -194,7 +194,7 @@ export class MistralVibe implements Source {
   readonly inferenceOnly = true;
   readonly id = 'mistral-vibe';
   get supportsFunctionTools() { return nativeMcpToolProxy(this.id); }
-  private readonly proxy = new McpToolProxy({ identifierToolNames: true });
+  private readonly proxy = new McpToolProxy({ identifierToolNames: true, strictToolChoice: true });
   private shutdown = new AbortController();
   private pending = new Set<Promise<unknown>>();
   constructor(private options: { directory?: string; binary?: string; timeout?: number } = {}) {}

@@ -25,7 +25,7 @@ if(mode==='hang'){const child=cp.spawn(process.execPath,['-e','setInterval(()=>{
 const alias='zai-glm-5-3-flash',wire='zai-glm-5-3-flash-vibe-free';
 async function run() {
 let text='hello from GLM';
-if(mode==='tools'||mode==='tools-pair'){
+if(mode==='tools'||mode==='tools-pair'||mode==='tools-length'){
   const [server]=JSON.parse(process.env.VIBE_MCP_SERVERS);
   const rpc=async (method,params)=>{
     const res=await fetch(server.url,{method:'POST',headers:{...server.auth.headers,'Content-Type':'application/json',Accept:'application/json, text/event-stream'},
@@ -36,7 +36,7 @@ if(mode==='tools'||mode==='tools-pair'){
   };
   const {tools}=await rpc('tools/list',{});
   if(serversMismatch(server,tools))throw new Error('unexpected MCP tool selection');
-  if(!process.env.MISTRAL_TEST_NATIVE_STOP){
+  if(!process.env.MISTRAL_TEST_NATIVE_STOP||mode==='tools-length'){
     if(mode==='tools-pair'){
       const first=(await rpc('tools/call',{name:tools[0].name,arguments:{path:'a.ts'}})).content[0].text;
       const second=(await rpc('tools/call',{name:tools[1].name,arguments:{path:'b.ts'}})).content[0].text;
@@ -45,14 +45,14 @@ if(mode==='tools'||mode==='tools-pair'){
   }
 }
 function serversMismatch(server,tools){
-  const expectedCount=mode==='tools-pair'?2:1;
+  const expectedCount=mode==='tools-pair'||mode==='tools-length'?2:1;
   return server.transport!=='streamable-http'||server.name!=='grunt'||tools.length!==expectedCount
     ||tools.some(tool=>!/^[A-Za-z_]\w*$/.test(tool.name)||!args.includes('grunt_'+tool.name))
     ||!args.includes('--auto-approve');
 }
 if(mode==='empty')text='';
 const history=[{type:'message',role:'user',generationStatus:'completed',content:[{type:'text',text:prompt}]},{type:'reasoning',text:'private deliberation must not become the answer'},{type:'message',role:'assistant',generationStatus:'completed',content:[{type:'text',text}]}];
-if(mode==='tools'&&!process.env.MISTRAL_TEST_NATIVE_STOP)history.splice(1,0,{type:'effect',id:'effect-tool-discovery-tc_1',detail:{kind:'tool',toolName:'search_tool_functions'}},{type:'effect',id:'effect-1',detail:{kind:'tool',toolName:'mcp_grunt.read_file'},state:{status:'completed',decision:'execute'}});
+if((mode==='tools'&&!process.env.MISTRAL_TEST_NATIVE_STOP)||mode==='tools-length')history.splice(1,0,{type:'effect',id:'effect-tool-discovery-tc_1',detail:{kind:'tool',toolName:'search_tool_functions'}},{type:'effect',id:'effect-1',detail:{kind:'tool',toolName:'mcp_grunt.read_file'},state:{status:'completed',decision:'execute'}});
 if(mode==='tools-pair')history.splice(1,0,{type:'effect',id:'effect-tool-discovery-tc_1',detail:{kind:'tool',toolName:'search_tool_functions'}},{type:'effect',id:'effect-1',detail:{kind:'tool',toolName:'mcp_grunt.grunt_alias_0'},state:{status:'completed',decision:'execute'}},{type:'effect',id:'effect-2',detail:{kind:'tool',toolName:'mcp_grunt.read_file'},state:{status:'completed',decision:'execute'}});
 if(mode==='native-tool')history.splice(1,0,{type:'effect',detail:{toolName:'bash'}});
 const config={active_model:alias,models:{[alias]:{name:mode==='wrong-model'?'mistral-medium-latest':wire,provider:'mistral',max_context_length:262144,auto_compact_threshold:202144}},providers:[{name:'mistral',api_base:mode==='wrong-host'?'https://example.com/v1':'https://api.mistral.ai/v1'}]};
@@ -345,4 +345,43 @@ it.each([
   ];
   expect(() => parseMistralVibeCompletion(JSON.stringify(history), exported, mcpTools))
     .toThrowError(expect.objectContaining({ code: 'refused', diagnostics: { transport: 'cli', endpointLabel: 'cli', failureReason: 'response_tools' } }));
+});
+
+it.each([
+  ['initial required cutoff', 'initial', 'required'],
+  ['initial named cutoff', 'initial', { type: 'function', function: { name: 'read_file' } }],
+  ['resumed required cutoff', 'resumed', 'required'],
+  ['resumed named cutoff', 'resumed', { type: 'function', function: { name: 'apply_edit' } }]
+] as const)('returns 503 upstream when %s finishes without the forced tool call', async (_label, phase, toolChoice) => {
+  const f = await fixture(phase === 'initial' ? 'answer' : 'tools-length', 'length');
+  const params = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false };
+  const tools = ['read_file', 'apply_edit'].map(name => ({ type: 'function', function: { name, parameters: params } }));
+  const pool = new Sources([f.source]);
+  const app = createLocalApp(pool);
+  const send = (body: Record<string, unknown>) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  try {
+    if (phase === 'initial') {
+      const response = await send({ model: 'mistral-vibe', messages: [{ role: 'user', content: 'Read file.' }], tools, tool_choice: toolChoice });
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ error: { code: 'upstream', message: expect.stringContaining('CLI did not satisfy tool choice') } });
+    } else {
+      const first = await send({ model: 'mistral-vibe', messages: [{ role: 'user', content: 'Fix file.' }], tools, tool_choice: 'required' });
+      expect(first.status).toBe(200);
+      const [call] = (await first.json()).choices[0].message.tool_calls;
+      const resumed = await send({
+        model: 'mistral-vibe',
+        tools,
+        tool_choice: toolChoice,
+        messages: [
+          { role: 'user', content: 'Fix file.' },
+          { role: 'assistant', content: '', tool_calls: [call] },
+          { role: 'tool', tool_call_id: call.id, content: 'partial file' }
+        ]
+      });
+      expect(resumed.status).toBe(503);
+      expect(await resumed.json()).toMatchObject({ error: { code: 'upstream', message: expect.stringContaining('CLI did not satisfy tool choice') } });
+    }
+  } finally { await pool.close(); }
 });

@@ -93,6 +93,8 @@ export interface McpToolProxyOptions {
   // Restrict exposed MCP names to JS identifiers ([A-Za-z_][A-Za-z0-9_]*) so CLIs
   // that normalize punctuation cannot collide distinct client tools (e.g. read-file vs read_file).
   identifierToolNames?: boolean;
+  // Enforce expectedFunctionCall on both initial and resumed turns, including length cutoffs.
+  strictToolChoice?: boolean;
 }
 
 class Session {
@@ -114,12 +116,14 @@ class Session {
   private completedToolTurns = 0;
   private expected: ModelRequest['expectedFunctionCall'];
   private turnHadCalls = false;
+  private readonly strictToolChoice: boolean;
 
   constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions) {
     this.key = conversationKey(request);
     this.scope = canonicalJson(request.tools);
     this.history = historyKey(request.messages);
     this.expected = request.expectedFunctionCall;
+    this.strictToolChoice = options?.strictToolChoice === true;
     const normalized = request.tools.map(tool => {
       const fn = tool.function as { name: string; description?: string; parameters?: Record<string, unknown> };
       const schema = fn?.parameters === undefined ? {} : fn.parameters;
@@ -159,7 +163,8 @@ class Session {
       }
       const server = new Server({ name: 'grunt', version: '1' }, { capabilities: { tools: {} } });
       server.setRequestHandler(ListToolsRequestSchema, () => ({
-        tools: this.expected?.name ? this.tools.filter(tool => this.names.get(tool.name) === this.expected!.name) : this.tools
+        tools: this.strictToolChoice && this.expected?.name
+          ? this.tools.filter(tool => this.names.get(tool.name) === this.expected!.name) : this.tools
       }));
       server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
         const name = this.names.get(params.name.replace(/^(?:mcp__grunt__|grunt-)/, ''));
@@ -193,7 +198,9 @@ class Session {
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns
     }, this.lifetime.signal);
-    if (this.expected && !this.turnHadCalls && result.finishReason !== 'length') {
+    if (this.strictToolChoice
+      ? (this.expected && !this.turnHadCalls)
+      : (this.expected && !this.completedToolTurns && result.finishReason !== 'length')) {
       throw new SourceError('upstream', 'CLI did not satisfy tool choice');
     }
     this.terminal.resolve(result);
@@ -204,7 +211,7 @@ class Session {
     this.batch = setTimeout(() => {
       this.batch = undefined;
       const calls = this.queued.splice(0);
-      const selected = this.expected?.name;
+      const selected = this.strictToolChoice ? this.expected?.name : undefined;
       if (selected && !calls.every(call => call.function.name === selected)) {
         this.close(new SourceError('upstream', 'CLI did not satisfy tool choice'));
         return;
@@ -233,20 +240,22 @@ class Session {
       this.close(mismatch());
       throw mismatch();
     }
-    const selected = request.expectedFunctionCall?.name;
-    if (selected && !this.validators.has(selected)) {
-      const error = requestRefusal('Requested MCP tool is unavailable');
-      this.close(error);
-      throw error;
-    }
-    if (selected && ![...this.names.values()].includes(selected)) {
-      const error = new SourceError('upstream', 'CLI did not satisfy tool choice');
-      this.close(error);
-      throw error;
+    if (this.strictToolChoice) {
+      const selected = request.expectedFunctionCall?.name;
+      if (selected && !this.validators.has(selected)) {
+        const error = requestRefusal('Requested MCP tool is unavailable');
+        this.close(error);
+        throw error;
+      }
+      if (selected && ![...this.names.values()].includes(selected)) {
+        const error = new SourceError('upstream', 'CLI did not satisfy tool choice');
+        this.close(error);
+        throw error;
+      }
+      this.expected = request.expectedFunctionCall;
+      this.turnHadCalls = false;
     }
     this.history = historyKey(messages);
-    this.expected = request.expectedFunctionCall;
-    this.turnHadCalls = false;
     this.turn = deferred<Completion>();
     this.issued = [];
     this.completedToolTurns++;
