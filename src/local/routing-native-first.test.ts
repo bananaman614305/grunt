@@ -6,6 +6,7 @@ import { StickyRouter } from './routing.js';
 import { ConsentSource } from './consent-source.js';
 import { Kilo } from './kilo.js';
 import { MistralVibe } from './mistral-vibe.js';
+import { openCodeApp } from './opencode-app.js';
 import { Perch } from './perch.js';
 import { Pollinations } from './pollinations.js';
 import type { Completion, ModelRequest, Source } from './source.js';
@@ -59,10 +60,11 @@ it('spreads concurrent text-only tasks across all idle sources as before', async
 });
 
 it('keeps MCP and API tool routes eligible and skips plain chat sources for tools', async () => {
-  const native: Source[] = [new MistralVibe(), new Kilo(), new DeclarativeApi('zro')];
-  const plain: Source[] = [new Perch(), new Pollinations()];
+  const native: Source[] = [openCodeApp('/nonexistent'), new Kilo(), new DeclarativeApi('zro')];
+  const plain: Source[] = [new MistralVibe(), new Perch(), new Pollinations()];
   expect(native.every(source => source.supportsFunctionTools)).toBe(true);
   expect(plain.every(source => !source.supportsFunctionTools)).toBe(true);
   expect(new ConsentSource(native[0]!, '/nonexistent').supportsFunctionTools).toBe(true);
+  expect(new ConsentSource(plain[0]!, '/nonexistent').supportsFunctionTools).toBe(false);
   await Promise.all([...native, ...plain].map(source => source.close?.()));
 });

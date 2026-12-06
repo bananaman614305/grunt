@@ -110,7 +110,9 @@ export class CatalogSizeRefusal extends SourceError {
 // not a source failure: it is raised before routing, so no source is tried and
 // none gets a cooldown. The API answers it with HTTP 400.
 export class RequestError extends SourceError {
-  constructor(message: string) { super('refused', message); }
+  constructor(message: string, diagnostics?: SafeDiagnosticMetadata) {
+    super('refused', message, undefined, undefined, diagnostics);
+  }
 }
 
 export interface TextContentPart { type: 'text'; text: string }

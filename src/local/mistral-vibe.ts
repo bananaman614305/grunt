@@ -10,7 +10,7 @@ import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'nod
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
-import { extractCachedInputTokens, replayTimeout, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, replayTimeout, RequestError, SourceError, requestRefusal } from './source-contract.js';
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
@@ -193,11 +193,11 @@ export function parseMistralVibeCompletion(stdout: string, exported: unknown, mc
 export class MistralVibe implements Source {
   readonly inferenceOnly = true;
   readonly id = 'mistral-vibe';
-  get supportsFunctionTools() { return nativeMcpToolProxy(this.id); }
+  get supportsFunctionTools() { return this.options.mcpToolProxy ?? nativeMcpToolProxy(this.id); }
   private readonly proxy = new McpToolProxy({ identifierToolNames: true, strictToolChoice: true });
   private shutdown = new AbortController();
   private pending = new Set<Promise<unknown>>();
-  constructor(private options: { directory?: string; binary?: string; timeout?: number } = {}) {}
+  constructor(private options: { directory?: string; binary?: string; timeout?: number; mcpToolProxy?: boolean } = {}) {}
   private async configured(paths: ReturnType<typeof mistralVibePaths>) {
     await readMistralVibeFreePlanReceipt(this.options.directory);
     const home = await lstat(paths.home), auth = await lstat(join(paths.home, '.env'));
@@ -223,9 +223,12 @@ export class MistralVibe implements Source {
   async complete(request: ModelRequest, caller: AbortSignal) {
     caller.throwIfAborted();
     if (request.imageInput) throw new SourceError('refused', 'Mistral Vibe does not support image inputs through this route');
+    if (!this.supportsFunctionTools && (request.tools.length || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length)))) {
+      if (request.model === this.id) throw new RequestError('Mistral Vibe supports text only', { failureReason: 'request_tools' });
+      throw requestRefusal('Mistral Vibe supports text only');
+    }
     const timeout = this.options.timeout ?? 180000;
     const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(timeout)]);
-    if (!this.supportsFunctionTools && request.tools.length) throw requestRefusal('Mistral Vibe supports text only');
     const run = async (lifetime: AbortSignal, endpoint?: McpToolEndpoint) => this.rejectEmptyTruncation(request,
       request.maxTokens === 0 ? { text: '', finishReason: 'length', inputTokens: 0, outputTokens: 0 }
         : await this.completeText(request, lifetime, endpoint));
