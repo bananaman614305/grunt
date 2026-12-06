@@ -140,7 +140,7 @@ it('checks each successful settlement once and rejects a provider outside the se
   const stub = actions();
   stub.setupFallbacks.mockImplementation(async options => {
     await Promise.all([options.onSettled?.('kilo', true), options.onSettled?.('kilo', true)]);
-    await expect(options.onSettled?.('freebuff', true)).rejects.toThrow('Unexpected provider setup result');
+    await expect(options.onSettled?.('apinex', true)).rejects.toThrow('Unexpected provider setup result');
     return { unavailable: ['perch'] };
   });
   await wizard(undefined, stub);

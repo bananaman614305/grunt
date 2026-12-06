@@ -185,7 +185,7 @@ it.each(guardedProviders)('passes background mode to %s without opening a new Sq
   } finally { connect.mockRestore(); signup.mockRestore(); close.mockRestore(); }
 });
 
-it.each(['freebuff', 'apinex', 'clixad'])('refuses retired %s setup before account or credential operations', async provider => {
+it.each(['apinex', 'clixad'])('refuses retired %s setup before account or credential operations', async provider => {
   const location = await directory(), squire = client();
   await recordDataSharingConsent(location, [provider]);
   await expect(setup(vi.fn(), [provider], { directory: location, squire })).rejects.toThrow('routing is disabled');

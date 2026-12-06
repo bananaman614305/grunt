@@ -34,7 +34,7 @@ it.each<Completion>([
 });
 
 it('serves a cached status without probes, inference, private content, or mutable snapshot references', async () => {
-  const source = fake('kilo'), sources = new Sources([source], { registry: () => registry }, new Set(['freebuff']));
+  const source = fake('kilo'), sources = new Sources([source], { registry: () => registry }, new Set(['apinex']));
   const app = createLocalApp(sources);
   for (let i = 0; i < 4; i++) {
     const result = await app.request('http://127.0.0.1:8788/v1/status');
@@ -42,7 +42,7 @@ it('serves a cached status without probes, inference, private content, or mutabl
     expect(result.headers.get('cache-control')).toBe('no-store');
     expect((await result.json()).sources).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: 'kilo', state: 'unknown', modelKind: 'registry' }),
-      expect.objectContaining({ id: 'freebuff', state: 'disabled' })
+      expect.objectContaining({ id: 'apinex', state: 'disabled' })
     ]));
   }
   expect(source.available).not.toHaveBeenCalled(); expect(source.healthCheck).not.toHaveBeenCalled(); expect(source.complete).not.toHaveBeenCalled();
@@ -198,11 +198,11 @@ it('keeps a route eligible when the provider did not report a reset time', async
 
 it('renders setup gates and retired or removed sources without touching native clients', () => {
   let current = registry;
-  const a = fake('opencode'), b = fake('kilo'), sources = new Sources([a, b], { registry: () => current }, new Set(['freebuff', 'apinex']));
+  const a = fake('opencode'), b = fake('kilo'), sources = new Sources([a, b], { registry: () => current }, new Set(['clixad', 'apinex']));
   sources.pending.add('opencode'); sources.pending.add('kilo'); sources.verifying.add('kilo');
   expect(sources.status().sources).toEqual(expect.arrayContaining([
     expect.objectContaining({ id: 'opencode', state: 'connecting' }), expect.objectContaining({ id: 'kilo', state: 'verifying' }),
-    expect.objectContaining({ id: 'freebuff', state: 'disabled' }), expect.objectContaining({ id: 'apinex', state: 'disabled' })
+    expect.objectContaining({ id: 'clixad', state: 'disabled' }), expect.objectContaining({ id: 'apinex', state: 'disabled' })
   ]));
   current = { ...registry, adapters: [registry.adapters[1]!] };
   expect(sources.status().sources[0]).toMatchObject({ state: 'disabled' });

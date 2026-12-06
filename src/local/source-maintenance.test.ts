@@ -127,9 +127,9 @@ it.each(['pending', 'verifying'] as const)('defers foreground %s without touchin
 });
 
 it('never probes retired, missing or registry-removed sources', async () => {
-  const source = fake(), retired = fake('freebuff');
-  const sources = new Sources([source, retired], { registry: () => ({ ...bundledRegistry, adapters: [] }) }, new Set(['freebuff']));
-  for (const id of ['freebuff', 'kilo', 'missing']) expect(await sources.check(id, signal())).toEqual({ outcome: 'deferred', code: 'not_installed' });
+  const source = fake(), retired = fake('apinex');
+  const sources = new Sources([source, retired], { registry: () => ({ ...bundledRegistry, adapters: [] }) }, new Set(['apinex']));
+  for (const id of ['apinex', 'kilo', 'missing']) expect(await sources.check(id, signal())).toEqual({ outcome: 'deferred', code: 'not_installed' });
   expect(source.complete).not.toHaveBeenCalled(); expect(retired.complete).not.toHaveBeenCalled();
 });
 

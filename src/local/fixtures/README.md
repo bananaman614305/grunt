@@ -17,9 +17,7 @@ or account credentials are recorded. Provider IDs and working-directory labels
 are normalized to the current Grunt names. Each of the four real clients displayed
 “bridge works 42” using the adapter's SSE response (synthetic source, not Freebuff).
 
-freebuff.json is the exact supplied real chat sample from chad; SHA-256:
-dd9629852d3c6f45ca6ceabf8f37b24b217c7ed9a96b93bee2a05caf147da498.
-The fake TUI reads bracketed paste and writes this same user/ai/text-block format.
+The fake TUI (`fake-freebuff.cjs`) reads bracketed paste and writes the user/ai/text-block format used by `pty-tui` transport tests.
 
 claude-title.json was recorded on squire from the real interactive Claude Code
 (2.1.319) session through a loopback capture server with a synthetic Source.
