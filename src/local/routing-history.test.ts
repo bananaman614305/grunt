@@ -749,29 +749,44 @@ it('does not retry non-contention COMMIT failures or keep their uncommitted samp
   expect((await history.snapshot(13000)).performance.map(row => row.value.bandit.wins)).toEqual([1, 1]);
 });
 
-it('keeps the tool streak across text replies in memory and after restart', async () => {
+it('escalates consecutive bad tool replies and clears the hold on a newer text reply while ignoring a late pre-failure reply', async () => {
   let now = 10000;
-  const history = await open(await directory());
+  const path = await directory();
+  const history = await open(path);
   const status = new SourceStatus(['kilo'], () => now);
   await status.setRoutingHistory(history);
   const one = source('kilo'), value = router([one], status, () => now);
   const bad = new SourceError('upstream', 'Invalid tool call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' });
+  // Consecutive bad tool replies without an intervening success escalate [30s, 60s, 120s].
   for (const seconds of [30, 60, 120]) {
     await value.recordFailure('kilo', bad);
     const until = now + seconds * 1000;
-    now++;
-    await withRoutingWorkload('background-text', () => status.complete(one, request, new AbortController().signal));
-    await status.refreshRoutingHistory();
     expect(value.cooldown('kilo')?.until).toBe(until);
     expect((await history.snapshot(now)).backoff[0]?.value.until).toBe(until);
     now = until + 1;
   }
-  await withRoutingWorkload('interactive-tools', () => status.complete(one, request, new AbortController().signal));
+  // A late text reply that started BEFORE the failure must NOT clear the newer tool hold.
+  let releaseLate!: () => void;
+  const lateDone = new Promise<void>(resolve => { releaseLate = resolve; });
+  one.complete.mockImplementationOnce(async () => { await lateDone; return { text: 'late text' }; });
+  const lateCall = withRoutingWorkload('interactive-text', () => status.complete(one, request, new AbortController().signal));
+  now += 500;
+  await value.recordFailure('kilo', bad);
+  const heldUntil = now + 240_000;
+  now += 500;
+  releaseLate();
+  await lateCall;
+  expect(withRoutingWorkload('interactive-tools', () => value.cooldown('kilo')?.until)).toBe(heldUntil);
+  expect((await history.snapshot(now)).backoff[0]?.value.until).toBe(heldUntil);
+  // A newer text reply that starts AFTER the failure clears the bad-tool-reply hold in memory and SQLite.
+  now += 500;
+  await withRoutingWorkload('background-text', () => status.complete(one, request, new AbortController().signal));
   expect(status.routingBackoff('kilo')).toBeUndefined();
-  expect((await history.snapshot(now)).backoff).toEqual([]);
+  expect(withRoutingWorkload('interactive-tools', () => value.cooldown('kilo'))).toBeUndefined();
+  expect((await (await open(path)).snapshot(now)).backoff).toEqual([]);
 });
 
-it.each([false, true])('retains an independent tool streak across an outage and text recovery (stored=%s)', async stored => {
+it.each([false, true])('clears both general outage and bad-tool-reply holds on a newer text reply (stored=%s)', async stored => {
   const path = stored ? await directory() : undefined;
   let now = 10000;
   const one = source('kilo');
@@ -787,23 +802,17 @@ it.each([false, true])('retains an independent tool streak across an outage and 
   expect(withRoutingWorkload('interactive-text', () => routes.cooldown(one.id)?.until)).toBe(now + 5000);
   expect(withRoutingWorkload('interactive-tools', () => routes.cooldown(one.id)?.until)).toBe(tool.until);
   now++;
-  await status.complete(one, request, new AbortController().signal);
+  await withRoutingWorkload('interactive-text', () => status.complete(one, request, new AbortController().signal));
   if (path) {
     const reopened = await open(path);
-    expect((await reopened.snapshot(now)).backoff[0]?.value.tool).toEqual(tool);
+    expect((await reopened.snapshot(now)).backoff).toEqual([]);
     status = new SourceStatus([one.id], () => now);
     await status.setRoutingHistory(reopened);
     routes = router([one], status, () => now);
   }
-  expect(withRoutingWorkload('background-text', () => routes.cooldown(one.id))).toBeUndefined();
-  expect(withRoutingWorkload('background-tools', () => routes.cooldown(one.id)?.until)).toBe(tool.until);
-  now = tool.until + 1;
-  await routes.recordFailure(one.id, bad);
-  expect(status.routingBackoff(one.id)?.tool).toEqual({ at: now, until: now + 60000, streak: 2 });
-  now++;
-  await withRoutingWorkload('interactive-tools', () => status.complete(one, request, new AbortController().signal));
   expect(status.routingBackoff(one.id)).toBeUndefined();
-  if (path) expect((await (await open(path)).snapshot(now)).backoff).toEqual([]);
+  expect(withRoutingWorkload('background-text', () => routes.cooldown(one.id))).toBeUndefined();
+  expect(withRoutingWorkload('background-tools', () => routes.cooldown(one.id))).toBeUndefined();
 });
 
 it('keeps a tool hold separate when verification clears a quota bench, across reload', async () => {

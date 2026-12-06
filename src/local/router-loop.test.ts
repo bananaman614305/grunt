@@ -303,7 +303,7 @@ it.each(['freepi', 'goedel'] as const)('excludes %s from private signup traffic 
   const dir = await directory();
   const route = id === 'freepi' ? new FreePi({ directory: dir })
     : new DeclarativeApi('goedel', { directory: dir, adapter: () => migratedAdapter('goedel'), registry: () => legacyGoedelRegistry });
-  const sources = new Sources([route], { registry: () => id === 'goedel' ? legacyGoedelRegistry : bundledRegistry });
+  const sources = new Sources([route], { registry: () => admitListed(id === 'goedel' ? legacyGoedelRegistry : bundledRegistry) });
   const request = ask('Complete a provider signup', true);
   try {
     expect(sources.dispatchEligible(id)).toBe(true);
@@ -377,7 +377,7 @@ it('shares a bench from main failures across mixed-pool request paths; a named r
   vi.spyOn(Date, 'now').mockImplementation(() => now);
   const failing = source('kilo', () => new SourceError('upstream', 'Synthetic outage'));
   const custom = source('codex');
-  const listed: Registry = { ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] };
+  const listed: Registry = admitListed({ ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] });
   const sources = new Sources([failing, custom]);
   sources.setChainRegistry(() => listed);
   try {

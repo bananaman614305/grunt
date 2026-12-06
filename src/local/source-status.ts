@@ -7,7 +7,7 @@ import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { inputRefusal, quotaHintSeconds, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
+import { inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
 import type { InputLimit, InputLimitChange, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './provider-error.js';
@@ -451,10 +451,8 @@ export class SourceStatus {
       if (!entry.profiles[profile] || value.at >= entry.profiles[profile]!.at) entry.profiles[profile] = value;
     }
   }
-  routingRecoveryAt(id: string, signature?: string) {
-    const entry = this.entry(id);
-    if (toolFailureSignature(signature)) return Math.max(entry.profiles?.['interactive-tools']?.lastSuccessAt ?? 0, entry.profiles?.['background-tools']?.lastSuccessAt ?? 0);
-    return entry.performance?.lastSuccessAt;
+  routingRecoveryAt(id: string) {
+    return this.entry(id).performance?.lastSuccessAt;
   }
   routingBackoff(id: string) { return this.backoffs.get(id); }
   private setBackoff(id: string, value: RoutingBackoff | undefined) {
@@ -462,9 +460,8 @@ export class SourceStatus {
     else this.backoffs.delete(id);
   }
   private unrecovered(id: string, value: RoutingBackoff) {
-    const entry = this.entry(id);
-    const toolsAt = Math.max(entry.profiles?.['interactive-tools']?.lastSuccessAt ?? -1, entry.profiles?.['background-tools']?.lastSuccessAt ?? -1);
-    return afterRoutingSuccess(value, entry.performance?.lastSuccessAt ?? -1, toolsAt);
+    const lastSuccessAt = this.entry(id).performance?.lastSuccessAt ?? -1;
+    return afterRoutingSuccess(value, lastSuccessAt, lastSuccessAt);
   }
   clearRoutingBackoff(id: string, tools = true) {
     const value = this.backoffs.get(id), at = this.now();
@@ -473,7 +470,7 @@ export class SourceStatus {
   }
   async failureBackoff(id: string, error: SourceError, seconds: number, adaptive: boolean, toolProbe = false, admittedAt = this.now()) {
     const at = this.now();
-    const recovered = error.code !== 'quota' && (this.routingRecoveryAt(id, routingFailureSignature(error)) ?? 0) > at;
+    const recovered = error.code !== 'quota' && (this.routingRecoveryAt(id) ?? 0) > at;
     const candidate = recovered
       ? { code: error.code, signature: '', streak: 1, at, until: at }
       : nextRoutingBackoff(this.backoffs.get(id), error, seconds, adaptive, at, toolProbe, admittedAt);
@@ -506,15 +503,14 @@ export class SourceStatus {
     entry.performance = nextRoutingPerformance(entry.performance, success, at, speed, successAt);
     entry.profiles ??= {};
     entry.profiles[profile] = nextRoutingPerformance(entry.profiles[profile], success, at, speed, successAt);
-    const tools = profile.endsWith('-tools');
     const newerThanHold = success && !!backoff && startedSequence !== undefined && startedSequence > (this.holdSequence.get(id) ?? Infinity);
-    if (newerThanHold) this.setBackoff(id, afterRoutingSuccess(backoff, successAt, tools ? successAt : -1, true));
+    if (newerThanHold) this.setBackoff(id, afterRoutingSuccess(backoff, successAt, successAt, true));
     else if (success && backoff) this.setBackoff(id, this.unrecovered(id, backoff));
     try {
       const record = async (change?: InputLimitChange) => this.history?.record(id, profile, success, at, speed, change, successAt);
       const rows = acceptedInputTokens === undefined ? await record() : await this.observeLimit(id, { accepted: acceptedInputTokens }, record);
       if (entry.revision === revision) for (const row of rows ?? []) this.mergePerformance(entry, row.profile, row.value);
-      if (newerThanHold) await this.history?.recoverHolds(id, successAt, tools);
+      if (newerThanHold) await this.history?.recoverHolds(id, successAt, true);
     } catch { /* Local routing stays functional during contention, corruption or disk failure. */ }
   }
   isBusy(id: string) { return (this.observations.get(id)?.active ?? 0) > 0; }
@@ -816,7 +812,7 @@ export class SourceStatus {
     let readyCount = 0, toolReadyCount = 0, connectingCount = 0, unknownCount = 0, exhaustedCount = 0, errorCount = 0, unconfiguredCount = 0;
     let earliestResetAt: number | undefined;
     for (const source of enabled) {
-      if (source.state === 'ready' || source.state === 'available' || source.state === 'answering') {
+      if (source.routable !== false && (source.state === 'ready' || source.state === 'available' || source.state === 'answering')) {
         readyCount++;
         if (source.toolRoutable === true) toolReadyCount++;
       }

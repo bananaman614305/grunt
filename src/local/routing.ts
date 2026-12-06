@@ -10,7 +10,7 @@ import { textOnlyImageHistory } from './image-input.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { formatResetCountdown } from './provider-error.js';
 import type { Adapter, Registry } from '../registry.js';
-import { isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, modelGrades, scoutRetired } from '../registry.js';
+import { hasStaleContextRecheck, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, modelGrades, scoutRetired } from '../registry.js';
 import { SourceStatus } from './source-status.js';
 import type { LocalLimit } from './source-status.js';
 import { describeRouteAdmission, dispatchGate, type DispatchGateContext } from '../model-gate.js';
@@ -247,12 +247,33 @@ export class StickyRouter {
   routeAdmission(id: string) {
     return describeRouteAdmission(modelGrades(id, this.options.registry()), this.experimentalModels);
   }
-  private gateEligible(adapter: Adapter, registry: Registry) {
+  gateMissUntil(id: string) {
+    const until = this.gateMisses.get(id) ?? 0;
+    if (until > 0 && until <= this.now()) {
+      this.gateMisses.delete(id);
+      return 0;
+    }
+    return until;
+  }
+  recordGateMiss(id: string) { this.gateMisses.set(id, this.now() + GATE_MISS_MS); }
+  clearGateMiss(id: string) { this.gateMisses.delete(id); }
+  private gateAdmittedAdapter(adapter: Adapter, registry: Registry) {
     const grades = modelGrades(adapter, registry);
     if (!grades.length) return true;
     return grades.some(entry => entry.verdict.grade === 'admitted' || (this.experimentalModels && entry.verdict.grade === 'trial'));
   }
-  private gateContext(): DispatchGateContext {
+  gateAdmitted(id: string, registry = this.options.registry()) {
+    const adapter = registry.adapters.find(entry => entry.id === id);
+    return !adapter || this.gateAdmittedAdapter(adapter, registry);
+  }
+  private gateEligible(adapter: Adapter, registry: Registry) {
+    return this.gateAdmittedAdapter(adapter, registry) || hasStaleContextRecheck(adapter, registry);
+  }
+  gateEligibleForDispatch(id: string, registry = this.options.registry()) {
+    const adapter = registry.adapters.find(entry => entry.id === id);
+    return !adapter || this.gateEligible(adapter, registry);
+  }
+  gateContext(): DispatchGateContext {
     if (!this.experimentalModels) return { allowExperimental: false };
     let draw: number | undefined;
     return {
@@ -860,13 +881,21 @@ export class StickyRouter {
             return adapter !== undefined && safeToRace(source) && !this.options.unrouted?.has(source.id)
               && !dispatchBlockReason(source) && !this.dueTrial(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
               && (this.gateMisses.get(source.id) ?? 0) <= this.now()
-              && this.gateEligible(adapter, currentRegistry)
+              && this.gateAdmittedAdapter(adapter, currentRegistry)
               && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
               && !exceedsSizeLimit(source, requestFor(source.id));
           };
           const backup = () => {
-            const source = this.sources.find(source => !attempted.has(source.id) && !sizeRefused.has(source.id) && !this.busy(source.id) && backupEligible(source));
-            if (source) { attempted.add(source.id); hedged = true; }
+            const backups = this.sources.filter(source => !attempted.has(source.id) && !sizeRefused.has(source.id) && !this.busy(source.id) && backupEligible(source));
+            if (!backups.length) return undefined;
+            const random = this.options.random ?? Math.random;
+            const source = drawPosterior(backups, candidate => ({
+              weight: 1,
+              local: observation.localEvidence(candidate.id, workload),
+              prior: this.options.fleetPrior?.(candidate.id)
+            }), toolsRequired, random);
+            attempted.add(source.id);
+            hedged = true;
             return source;
           };
           const run = async (source: Source, child: AbortSignal, markAdmitted: () => void) => {

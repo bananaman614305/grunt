@@ -291,7 +291,7 @@ describe('low open routes', () => {
       id, supportsFunctionTools: true, available: async () => true,
       complete: async () => { if (id === 'zro') throw new SourceError('quota', 'Quota exhausted', 120); return { text: 'ok' }; },
     }));
-    const sources = new Sources(providers, { registry: () => bundledRegistry, now: () => now });
+    const sources = new Sources(providers, { registry: () => admitListed(bundledRegistry), now: () => now });
     const setup = vi.fn(async () => ({ unavailable: ['livekit'] }));
     const live = async (source: Source) => await sources.available(source) && sources.openRoute(source.id);
     const open = async () => (await Promise.all(providers.map(live))).filter(Boolean).length;

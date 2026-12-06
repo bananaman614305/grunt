@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Sources, SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
+import { createLocalApp } from './api.js';
 import { RoutingHistory } from './routing-history.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 
 const roots: string[] = [], stores: RoutingHistory[] = [], pools: Sources[] = [];
@@ -24,7 +26,7 @@ async function restarted(now: number, until: number) {
   const store = await RoutingHistory.open(directory); stores.push(store);
   const legacy = fake('codex'), held = fake('perch'), fallback = fake('kilo');
   const pool = new Sources([legacy, held, fallback]); pools.push(pool);
-  pool.setChainRegistry(() => ({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(row => ['perch', 'kilo'].includes(row.id)) }));
+  pool.setChainRegistry(() => admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(row => ['perch', 'kilo'].includes(row.id)) }));
   await pool.setRoutingHistory(store);
   return { pool, legacy, held, fallback, store };
 }
@@ -58,4 +60,59 @@ it('honors restored quota for automatic routing, lets a named request through, a
   now = until + 1; order.length = 0;
   expect((await pool.complete(request, new AbortController().signal)).text).toBe('perch');
   expect(order).toEqual(['codex', 'perch']);
+});
+
+it('applies the model gate to registered sources in an ordered chain over HTTP while preserving order and exact-name access', async () => {
+  const makePool = (experimentalModels: boolean) => {
+    const kenari = { ...fake('kenari'), supportsFunctionTools: true };
+    const local = { ...fake('custom-local'), supportsFunctionTools: true };
+    const pool = new Sources([kenari, local]);
+    pools.push(pool);
+    pool.setChainRegistry(
+      () => ({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(row => row.id === 'kenari') }),
+      undefined,
+      experimentalModels
+    );
+    return { pool, kenari, local, app: createLocalApp(pool) };
+  };
+
+  const vanilla = makePool(false);
+  const autoVanilla = await vanilla.app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+  });
+  expect(autoVanilla.status).toBe(200);
+  expect(autoVanilla.headers.get('X-Grunt-Source')).toBe('custom-local');
+  expect(vanilla.kenari.complete).not.toHaveBeenCalled();
+
+  const statusVanilla = await (await vanilla.app.request('http://127.0.0.1:8788/v1/status')).json() as {
+    pool?: { readyCount: number };
+    sources: { id: string; routable?: boolean; admission?: { grade: string; reason: string } }[];
+  };
+  expect(statusVanilla.sources.find(row => row.id === 'kenari')).toMatchObject({
+    routable: false,
+    admission: { grade: 'experimental', reason: expect.stringContaining('skipped in vanilla') }
+  });
+
+  // Explicit named requests still reach kenari even in vanilla.
+  const named = await vanilla.app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'kenari', messages: [{ role: 'user', content: 'hi' }] })
+  });
+  expect(named.status).toBe(200);
+  expect(named.headers.get('X-Grunt-Source')).toBe('kenari');
+  expect(vanilla.kenari.complete).toHaveBeenCalledOnce();
+
+  // With experimentalModels enabled, ordered-chain source order puts kenari ahead of custom-local.
+  const experimental = makePool(true);
+  const autoExperimental = await experimental.app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+  });
+  expect(autoExperimental.status).toBe(200);
+  expect(autoExperimental.headers.get('X-Grunt-Source')).toBe('kenari');
+  expect(experimental.local.complete).not.toHaveBeenCalled();
 });

@@ -159,7 +159,7 @@ export function configure(
     return new RegistrySource(guarded, registry);
   };
   const sources = new Sources(ids.map(id => build(id)), routing, disabledAdapters);
-  sources.setChainRegistry(routingRegistry, localOptIns);
+  sources.setChainRegistry(routingRegistry, localOptIns, experimentalModels);
   // The managed pool can enroll sources through its setup receipt or a registry publication.
   const adopt = (incoming: Registry) => {
     const current = resolveRegistryMigrations(incoming);

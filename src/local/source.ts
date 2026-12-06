@@ -1,4 +1,5 @@
 import { qualificationFingerprint, resolveRegistryMigrations } from '../registry.js';
+import { dispatchGate } from '../model-gate.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -90,10 +91,16 @@ export class Sources {
     });
     if (routing) this.router = this.createRouter(routing);
   }
-  setChainRegistry(registry: RoutingOptions['registry'], localOptIns?: RoutingOptions['localOptIns']) {
+  setChainRegistry(registry: RoutingOptions['registry'], localOptIns?: RoutingOptions['localOptIns'], experimentalModels = false) {
     // Mixed source configurations preserve their normal fixed route chain. This router never
-    // draws or dispatches; it only tracks retirement and back-off over the shared observations.
-    if (!this.router) this.chainRouter = this.createRouter({ registry, ...(localOptIns ? { localOptIns } : {}) });
+    // draws or dispatches; it only tracks retirement, model-gate policy, and back-off over the shared observations.
+    if (!this.router) {
+      this.chainRouter = this.createRouter({
+        registry,
+        ...(localOptIns ? { localOptIns } : {}),
+        ...(experimentalModels ? { experimentalModels } : {})
+      });
+    }
   }
   // A source outside the registry beside a routed pool (docs/router.md): it is
   // selectable by model id and tried only after every routed source fails.
@@ -278,11 +285,13 @@ export class Sources {
   dispatchEligible(id: string, request?: ModelRequest) {
     const router = this.registeredRouter;
     const source = this.sources.find(source => source.id === id);
+    const automatic = !request || request.model === 'grunt' || request.model !== id;
     const maxInputTokens = source && request && request.model !== id ? this.observation.inputLimit(source) : Infinity;
     return source !== undefined && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
       && (!request || maxInputTokens === Infinity || estimatedInputTokens(request) <= maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
+      && (!automatic || router.gateAdmitted(id))
       && !router.retired(id) && (router.cooldown(id)?.until ?? 0) <= (this.routing?.now ?? Date.now)();
   }
   retired(id: string) { return this.registeredRouter?.retired(id) ?? false; }
@@ -350,11 +359,17 @@ export class Sources {
       if (activeToolHoldUntil > snapshot.updatedAt && Number.isFinite(activeToolHoldUntil) && row.retryAt === undefined) {
         row.toolRetryAt = activeToolHoldUntil;
       }
-      const admission = this.router?.routeAdmission(row.id);
+      const admission = router && router.registered(row.id) ? router.routeAdmission(row.id) : undefined;
       if (admission) row.admission = admission;
+      const gateBlocked = Boolean(router && router.registered(row.id) && !router.gateAdmitted(row.id));
+      if (gateBlocked) {
+        row.routable = false;
+        row.probeFresh = false;
+      }
       row.toolRoutable = Boolean(
         source
         && row.routable === true
+        && !gateBlocked
         && !toolRouteBlockReason(source)
         && row.acceptsPrivateContext !== false
         && activeToolHoldUntil <= snapshot.updatedAt
@@ -666,7 +681,7 @@ export class Sources {
         : chain && this.disabledModels.has(source.id) ? 'disabled'
         : this.pending.has(source.id) ? 'pending_setup'
         : automatic && router?.trialBusy(source.id) ? 'trial_in_progress'
-        : automatic && chain && !this.dispatchEligible(source.id) ? 'cooldown' : undefined);
+        : automatic && chain && (chain.cooldown(source.id)?.until ?? 0) > (this.routing?.now ?? Date.now)() ? 'cooldown' : undefined);
       const temporary = blocked === 'pending_setup' || blocked === 'trial_in_progress' || blocked === 'cooldown';
       const payload = imageUnsupported && textRequest ? textRequest : request;
       if (!blocked || (automatic && temporary)) {
@@ -703,12 +718,35 @@ export class Sources {
         if (detail) skipped.set(source.id, { detail });
         continue;
       }
+      if (automatic && chain) {
+        const missUntil = chain.gateMissUntil(source.id);
+        if (missUntil > 0 || !chain.gateEligibleForDispatch(source.id)) {
+          this.observeRoute(source.id, 'request_refused', true);
+          const detail = missUntil > 0
+            ? 'no live model passed the model gate'
+            : 'model not admitted (set GRUNT_EXPERIMENTAL_MODELS=1 to enable experimental models)';
+          skipped.set(source.id, { detail });
+          if (!attempted && !routedFailure) {
+            last = new SourceError('refused', detail);
+            if (missUntil > 0) temporarySkip = last;
+          }
+          continue;
+        }
+      }
       this.observeRoute(source.id, !automatic ? 'explicit' : attempted || pool !== this.sources ? 'fallback' : undefined);
       attempted = true;
       let completion: Completion;
       const release = automatic ? this.registeredRouter?.claimTrial(source.id) ?? (() => {}) : () => {};
       const admittedAt = (this.routing?.now ?? Date.now)();
-      try { completion = await this.attempt(source, payload, signal); }
+      try {
+        completion = automatic && chain
+          ? await dispatchGate.run(chain.gateContext(), async () => {
+              const result = await this.attempt(source, payload, signal);
+              chain.clearGateMiss(source.id);
+              return result;
+            })
+          : await this.attempt(source, payload, signal);
+      }
       catch (error) {
         if (signal.aborted || (error instanceof SourceError && error.code === 'cancelled')) {
           console.error(`grunt source: ${source.id} cancelled for model ${this.safeModel(request.model)}`);
@@ -716,6 +754,12 @@ export class Sources {
           throw error;
         }
         const failure = error instanceof SourceError ? error : new SourceError('upstream', `Source ${source.id} failed`);
+        if (automatic && chain && failure.diagnostics?.failureReason === 'request_model') {
+          chain.recordGateMiss(source.id);
+          skipped.set(source.id, { detail: 'no live model passed the model gate' });
+          if (!(routedFailure instanceof RequestError)) last = failure;
+          continue;
+        }
         skipped.set(source.id, localRequestRefusal(failure) ? {
           detail: sizeRefusal(failure) ? 'prompt exceeds route context or size limit' : 'rejected the tool definitions or tool history',
           refusedRequest: true

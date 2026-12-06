@@ -359,3 +359,55 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
     expect(byId(recovered.sources, 'zro')).not.toHaveProperty('toolRetryAt');
   } finally { await sources.close(); }
 });
+
+it('marks vanilla-blocked routes non-routable in status and readyCount while keeping named requests available', async () => {
+  const kenariAdapter = bundledRegistry.adapters.find(adapter => adapter.id === 'kenari')!;
+  const kenariOnly = { ...bundledRegistry, adapters: [kenariAdapter] };
+
+  const vanillaSource = { ...fake('kenari'), supportsFunctionTools: true };
+  const vanillaPool = new Sources([vanillaSource], { registry: () => kenariOnly });
+  const vanillaApp = createLocalApp(vanillaPool);
+  try {
+    expect(await vanillaPool.available(vanillaSource)).toBe(true);
+    expect(vanillaPool.readyRoute('kenari')).toBe(false);
+    expect(vanillaPool.dispatchEligible('kenari', request)).toBe(false);
+    expect(vanillaPool.dispatchEligible('kenari', { ...request, model: 'kenari' })).toBe(true);
+
+    const status = await (await vanillaApp.request('http://127.0.0.1:8788/v1/status')).json() as {
+      pool: { readyCount: number; toolReadyCount: number };
+      sources: Record<string, unknown>[];
+    };
+    expect(status.pool.readyCount).toBe(0);
+    expect(status.pool.toolReadyCount).toBe(0);
+    expect(status.sources[0]).toMatchObject({
+      id: 'kenari',
+      routable: false,
+      toolRoutable: false,
+      admission: { grade: 'experimental', reason: expect.stringContaining('skipped in vanilla') }
+    });
+
+    // Named request still works through the HTTP API.
+    const named = await vanillaApp.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'kenari', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(named.status).toBe(200);
+    expect(named.headers.get('X-Grunt-Source')).toBe('kenari');
+  } finally { await vanillaPool.close(); }
+
+  const expSource = { ...fake('kenari'), supportsFunctionTools: true };
+  const expPool = new Sources([expSource], { registry: () => kenariOnly, experimentalModels: true });
+  const expApp = createLocalApp(expPool);
+  try {
+    expect(await expPool.available(expSource)).toBe(true);
+    expect(expPool.readyRoute('kenari')).toBe(true);
+    const status = await (await expApp.request('http://127.0.0.1:8788/v1/status')).json() as {
+      pool: { readyCount: number; toolReadyCount: number };
+      sources: Record<string, unknown>[];
+    };
+    expect(status.pool.readyCount).toBe(1);
+    expect(status.pool.toolReadyCount).toBe(1);
+    expect(status.sources[0]).toMatchObject({ id: 'kenari', routable: true, toolRoutable: true });
+  } finally { await expPool.close(); }
+});

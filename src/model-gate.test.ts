@@ -137,4 +137,31 @@ describe('model gate', () => {
     // Released records carry only the fields those clients read.
     expect(released.modelFamilies!.every(record => Object.keys(record).join() === 'family,aliases')).toBe(true);
   });
+
+  it('gates DeclarativeApp on its pinned adapter.model rather than unrelated adapter.models entries', () => {
+    const pinnedTrial: Adapter = {
+      id: 'pinned-app',
+      kind: 'model',
+      tier: 'experimental',
+      weight: 0.005,
+      modalities: ['text'],
+      install: 'declarative:app',
+      model: 'qoder-auto',
+      models: ['deepseek-v4.1-flash-free', 'qoder-auto'],
+      declarativeApp: {
+        execution: 'inference',
+        installer: { type: 'npm', package: '@example/pinned', bin: 'pinned' },
+        auth: { type: 'none' },
+        transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+        disclosure: 'Prompts go to Pinned App.',
+        policyVersion: '2026-12-01',
+        policyUrl: 'https://pinned.example/privacy',
+        name: 'Pinned App'
+      }
+    };
+    const registry = { ...bundledRegistry, adapters: [pinnedTrial] };
+    expect(modelGrades(pinnedTrial, registry).map(entry => [entry.model, entry.verdict.grade])).toEqual([['qoder-auto', 'trial']]);
+    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels(pinnedTrial, registry))).toEqual([]);
+    expect(dispatchGate.run({ allowExperimental: true }, () => admittedModels(pinnedTrial, registry))).toEqual(['qoder-auto']);
+  });
 });

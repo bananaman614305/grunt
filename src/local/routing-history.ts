@@ -478,7 +478,7 @@ export class RoutingHistory {
         result.push({ source, profile: key, value });
       }
       if (limitChange) await writeInputLimit(tx, source, limitChange);
-      if (success) await this.recover(tx, source, Math.min(successAt, now), profile.endsWith('-tools'));
+      if (success) await this.recover(tx, source, Math.min(successAt, now), true);
       await tx.execute({ sql: 'DELETE FROM routing_performance WHERE rowid NOT IN (SELECT rowid FROM routing_performance ORDER BY at DESC LIMIT 500)', args: [] });
       return result;
     }));
@@ -489,17 +489,15 @@ export class RoutingHistory {
       const row = (await tx.execute({ sql: 'SELECT value FROM routing_backoff WHERE source=?', args: [source] })).rows[0];
       let old; try { old = backoffValue(JSON.parse(String(row?.value))); } catch { /* Discard corrupt advisory state. */ }
       if (error.code !== 'quota') {
-        const matching = toolFailureSignature(routingFailureSignature(error)) ? "profile IN ('interactive-tools','background-tools')" : "profile='all'";
-        const rows = await tx.execute({ sql: `SELECT value FROM routing_performance WHERE source=? AND ${matching}`, args: [source] });
+        const rows = await tx.execute({ sql: "SELECT value FROM routing_performance WHERE source=? AND profile='all'", args: [source] });
         let recoveredAt = 0;
         for (const row of rows.rows) {
           try { recoveredAt = Math.max(recoveredAt, performanceValue(JSON.parse(String(row.value)))?.lastSuccessAt ?? 0); }
           catch { /* Invalid recovery is not authority. */ }
         }
         if (recoveredAt > now) {
-          if (toolHold(old) && old) return old;
           if (old?.code === 'quota' && old.until > now) return old;
-          if (old && old.at >= recoveredAt) return old;
+          if (old && Math.max(old.at, toolHold(old)?.at ?? 0) >= recoveredAt) return old;
           // Report no active hold without resurrecting a late pre-recovery failure.
           return { code: error.code, signature: routingFailureSignature(error), streak: 1, at: now, until: now };
         }

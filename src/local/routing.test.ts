@@ -12,6 +12,8 @@ import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from '
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
 import type { ModelRequest, Source } from './source.js';
 import { bundledRegistry } from '../registry.js';
+import { forgetServedContexts, noteServedContext, SERVED_CONTEXT_TTL_MS } from '../model-gate.js';
+import { observeAttemptDispatch } from './diagnostic-types.js';
 import { OpenCode } from './opencode.js';
 import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
@@ -1167,4 +1169,179 @@ it('ends a sign-in streak when the provider refuses the account between otherwis
     expect(sources.observationRoutes().find(row => row.id === 'opencode')?.cooldown?.until).not.toBeNull();
     await sources.close();
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+it('rereads a below-floor catalog once its reading is stale and admits the route only if the new limit qualifies', async () => {
+  forgetServedContexts();
+  let limit = 64000;
+  const start = Date.now();
+  let clock = start;
+  vi.spyOn(Date, 'now').mockImplementation(() => clock);
+  const model = 'deepseek/deepseek-v4.1-flash-free';
+  const zro = { ...bundledRegistry.adapters.find(entry => entry.id === 'zro')!, model, models: [model] };
+  const registry = { ...bundledRegistry, adapters: [zro] };
+  const catalogRoute: Source = {
+    id: 'zro',
+    inferenceOnly: true,
+    available: async () => true,
+    complete: vi.fn(async () => {
+      noteServedContext('zro', model, limit);
+      if (limit < 128000) throw new SourceError('refused', 'no model passed the gate', undefined, undefined, { failureReason: 'request_model' });
+      observeAttemptDispatch({ model });
+      return { text: 'zro', servedModel: model };
+    })
+  };
+  const router = new StickyRouter([catalogRoute], { registry: () => registry, random: () => 0.5, now: () => clock });
+  try {
+    await expect(router.complete(request, AbortSignal.timeout(20_000))).rejects.toThrow();
+    expect(vi.mocked(catalogRoute.complete)).toHaveBeenCalledTimes(1);
+    // Still below the floor after the reading goes stale: the reread refuses again without inference.
+    clock = start + SERVED_CONTEXT_TTL_MS + 61_000;
+    await expect(router.complete({ ...request, sessionId: 'again' }, AbortSignal.timeout(20_000))).rejects.toThrow();
+    expect(vi.mocked(catalogRoute.complete)).toHaveBeenCalledTimes(2);
+    // The provider raises its limit; once the reading is stale the route is read again and serves.
+    limit = 200000;
+    clock += SERVED_CONTEXT_TTL_MS + 61_000;
+    await expect(router.complete({ ...request, sessionId: 'raised' }, AbortSignal.timeout(20_000))).resolves.toEqual({ text: 'zro', servedModel: model });
+    expect(router.routeAdmission('zro')?.grade).toBe('admitted');
+  } finally {
+    forgetServedContexts();
+    await router.close();
+  }
+});
+
+it('clears a bad-tool-reply hold over HTTP once a newer text request succeeds on that route', async () => {
+  let clock = 50_000;
+  const zro: Source = {
+    id: 'zro',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async req => {
+      clock += 100;
+      return req.tools.length
+        ? { text: '', calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] }
+        : { text: 'zro text' };
+    })
+  };
+  const runcrate: Source = {
+    id: 'runcrate',
+    supportsFunctionTools: true,
+    inferenceOnly: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async req => {
+      clock += 100;
+      return req.tools.length
+        ? { text: '', calls: [{ id: 'c2', type: 'function', function: { name: 'read', arguments: '{}' } }] }
+        : { text: 'runcrate text' };
+    })
+  };
+  const registry = {
+    ...bundledRegistry,
+    adapters: ['zro', 'runcrate'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+  };
+  // Favor zro via deterministic draw once not held.
+  const pool = new Sources([zro, runcrate], { registry: () => registry, now: () => clock, random: () => 0.01 });
+  const app = createLocalApp(pool);
+  const post = (body: Record<string, unknown>) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  try {
+    // 1) Zro fails a named tool call with response_tools (30s bad-tool-reply hold).
+    vi.mocked(zro.complete).mockRejectedValueOnce(new SourceError('upstream', 'bad tool call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
+    const failed = await post({
+      model: 'zro',
+      messages: [{ role: 'user', content: 'run read' }],
+      tools: piTools
+    });
+    expect(failed.status).toBe(503);
+
+    // 2) While held, an automatic tool call skips zro and routes to runcrate.
+    const heldAuto = await post({
+      model: 'grunt',
+      messages: [{ role: 'user', content: 'run read' }],
+      tools: piTools
+    });
+    expect(heldAuto.status).toBe(200);
+    expect(heldAuto.headers.get('X-Grunt-Source')).toBe('runcrate');
+
+    // 3) Zro answers a newer text request, clearing the bad-tool-reply hold.
+    clock += 1000;
+    const textReply = await post({
+      model: 'zro',
+      messages: [{ role: 'user', content: 'say hi' }]
+    });
+    expect(textReply.status).toBe(200);
+    expect(textReply.headers.get('X-Grunt-Source')).toBe('zro');
+    expect(pool.status().sources.find(row => row.id === 'zro')).toMatchObject({ toolRoutable: true });
+    expect(pool.status().sources.find(row => row.id === 'zro')).not.toHaveProperty('toolRetryAt');
+
+    // 4) Next automatic tool request can route to zro again (before 30s has elapsed).
+    clock += 1000;
+    const recoveredAuto = await post({
+      model: 'grunt',
+      messages: [{ role: 'user', content: 'run read again' }],
+      tools: piTools
+    });
+    expect(recoveredAuto.status).toBe(200);
+    expect(recoveredAuto.headers.get('X-Grunt-Source')).toBe('zro');
+  } finally { await pool.close(); }
+});
+
+it('selects among eligible idle hedge backups with Thompson posterior rather than source order', async () => {
+  const clock = 100_000;
+  let releasePrimary!: () => void;
+  const primaryStalled = new Promise<void>(resolve => { releasePrimary = resolve; });
+  const primary: Source = {
+    id: 'zro',
+    inferenceOnly: true,
+    available: async () => true,
+    complete: vi.fn(async (_req, signal) => {
+      await primaryStalled;
+      signal.throwIfAborted();
+      return { text: 'zro' };
+    })
+  };
+  const weakFirst: Source = {
+    id: 'runcrate',
+    inferenceOnly: true,
+    available: async () => true,
+    complete: vi.fn(async () => ({ text: 'runcrate' }))
+  };
+  const strongSecond: Source = {
+    id: 'livekit',
+    inferenceOnly: true,
+    available: async () => true,
+    complete: vi.fn(async () => ({ text: 'livekit' }))
+  };
+  const registry = {
+    ...bundledRegistry,
+    adapters: ['zro', 'runcrate', 'livekit'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+  };
+  // Seed strong posterior for livekit (second backup in source order) and weak posterior for runcrate (first backup in source order).
+  const pool = new Sources([primary, weakFirst, strongSecond], {
+    registry: () => registry,
+    now: () => clock,
+    hedgeAfterMs: 15,
+    random: () => 0.5,
+    fleetPrior: id => id === 'zro'
+      ? { alpha: 50, beta: 1, toolAlpha: 50, toolBeta: 1, distinctInstalls: 10, ttftP50Ms: 100, tpsP50: 100 }
+      : id === 'runcrate'
+        ? { alpha: 1, beta: 50, toolAlpha: 1, toolBeta: 50, distinctInstalls: 10, ttftP50Ms: 5000, tpsP50: 5 }
+        : { alpha: 40, beta: 1, toolAlpha: 40, toolBeta: 1, distinctInstalls: 10, ttftP50Ms: 200, tpsP50: 80 }
+  });
+  try {
+    // Prime availability cache for all three routes so backups are eligible idle candidates.
+    await Promise.all([pool.available(primary), pool.available(weakFirst), pool.available(strongSecond)]);
+    const reply = await pool.complete({ ...request, sessionId: 'hedge-thompson' }, AbortSignal.timeout(5000));
+    expect(reply.text).toBe('livekit');
+    expect(primary.complete).toHaveBeenCalledOnce();
+    expect(strongSecond.complete).toHaveBeenCalledOnce();
+    expect(weakFirst.complete).not.toHaveBeenCalled();
+  } finally {
+    releasePrimary();
+    await pool.close();
+  }
 });
