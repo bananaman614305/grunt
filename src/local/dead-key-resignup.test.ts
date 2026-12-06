@@ -787,6 +787,7 @@ describe('dead key detection, background resignup queue, and verification before
     try {
       // Pre-signup failure 1: beginSession returns undefined -> attempts once and stops until next sync.
       recovery.queueResignup('kilo');
+      await vi.waitFor(() => expect(sessionCalls).toBe(1));
       await new Promise(resolve => setTimeout(resolve, 60));
       expect(sessionCalls).toBe(1);
       expect(setupCalls).toBe(0);
@@ -795,6 +796,7 @@ describe('dead key detection, background resignup queue, and verification before
       // Pre-signup failure 2: beginSession throws on next sync -> attempts once and stops until next sync.
       phase = 'session_throw';
       recovery.synced();
+      await vi.waitFor(() => expect(sessionCalls).toBe(2));
       await new Promise(resolve => setTimeout(resolve, 60));
       expect(sessionCalls).toBe(2);
       expect(setupCalls).toBe(0);
@@ -803,6 +805,7 @@ describe('dead key detection, background resignup queue, and verification before
       // Pre-signup failure 3: driver() throws after session creation -> attempts once and stops until next sync.
       phase = 'driver_throw';
       recovery.synced();
+      await vi.waitFor(() => expect(sessionCalls).toBe(3));
       await new Promise(resolve => setTimeout(resolve, 60));
       expect(sessionCalls).toBe(3);
       expect(setupCalls).toBe(0);
@@ -811,10 +814,9 @@ describe('dead key detection, background resignup queue, and verification before
       // Next sync succeeds -> installs verified replacement and retires queue entry.
       phase = 'succeed';
       recovery.synced();
-      await new Promise(resolve => setTimeout(resolve, 60));
+      await vi.waitFor(() => expect(recovery.queuedResignups()).toEqual([]));
       expect(sessionCalls).toBe(4);
       expect(setupCalls).toBe(1);
-      expect(recovery.queuedResignups()).toEqual([]);
       expect(await hasDeadKey(directory, 'kilo')).toBe(false);
     } finally {
       await recovery.close();
