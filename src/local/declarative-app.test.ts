@@ -980,7 +980,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       '      return;',
       '    }',
       '    let reply = text;',
-      '    if (server) {',
+      '    if (server && text !== "IGNORE_REQUIRED_TOOL") {',
       '      if (!pinned || server.type !== "http") throw new Error("Missing approved model or MCP server");',
       '      await new Promise(resolve => setTimeout(resolve, 1000));',
       '      const response = await fetch(server.url, { method: "POST", headers: { ...Object.fromEntries(server.headers.map(({name,value}) => [name,value])), Accept: "application/json, text/event-stream", "Content-Type": "application/json" },',
@@ -1062,6 +1062,21 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
         { role: 'assistant', content: '', tool_calls: mixedTurn.calls! },
         { role: 'tool', content: 'Mixed result', tool_call_id: mixedTurn.calls![0]!.id }] },
       AbortSignal.timeout(15000))).resolves.toMatchObject({ text: 'Mixed result' });
+      const api = createLocalApp(new Sources([source]), { cwd: configDir });
+      const respond = (input: string, toolChoice: unknown, instructions?: string) => api.request('http://127.0.0.1:8788/v1/responses', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: adapter.id, input, instructions, tool_choice: toolChoice,
+          tools: [{ type: 'web_search' }, { type: 'function', name: 'lookup', parameters: { type: 'object' } }] }),
+      });
+      const required = await respond('IGNORE_REQUIRED_TOOL', 'required');
+      expect(required.status).toBe(503);
+      expect(await required.json()).toMatchObject({ error: { message: expect.stringContaining('did not satisfy tool choice') } });
+      const hosted = await respond('IGNORE_REQUIRED_TOOL', { type: 'web_search' });
+      expect(hosted.status).toBe(400);
+      expect(await hosted.json()).toMatchObject({ error: { type: 'invalid_request_error', message: expect.stringContaining('"web_search"') } });
+      const callable = await respond('Lookup this', 'required', 'Generate a session title');
+      expect(callable.status).toBe(200);
+      expect(await callable.json()).toMatchObject({ output: [{ type: 'function_call', name: 'lookup' }] });
       await expect(source.complete({ ...request, tools: [{ type: 'web_search' }] },
         AbortSignal.timeout(15000))).rejects.toThrow(/"web_search"/);
       for (const [content, code] of [['QUOTA_HIT', 'quota'], ['LOGGED_OUT', 'logged_out']]) {

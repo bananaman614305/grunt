@@ -48,7 +48,7 @@ import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, completionEnding, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
+import { SourceError, completionEnding, isHostedSearchToolType, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS, runTerminalSignIn } from './terminal-sign-in.js';
@@ -466,7 +466,7 @@ export class DeclarativeApp implements Source {
       if (forwardsCustom && request.tools.some(tool => tool.type === 'function' || tool.type === 'custom')) {
         // Codex can execute the client tools locally. Its hosted search tools
         // have no client-side handler to expose over MCP.
-        request = { ...request, tools: request.tools.filter(tool => !['web_search', 'web_search_preview'].includes(tool.type)) };
+        request = { ...request, tools: request.tools.filter(tool => !isHostedSearchToolType(tool.type)) };
       }
       const unsupported = request.tools.find(tool => tool.type !== 'function' && !(forwardsCustom && tool.type === 'custom'));
       if (unsupported) {

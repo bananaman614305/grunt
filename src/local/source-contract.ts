@@ -588,6 +588,7 @@ export interface Source {
 // keeps the agent loop. Automatic selection skips sources that run their own
 // tools instead (OpenCode). A source the caller names explicitly stays eligible.
 export const needsFunctionTools = (request: ModelRequest) => request.tools.some(tool => tool.type === 'function');
+export const isHostedSearchToolType = (type: unknown) => type === 'web_search' || type === 'web_search_preview';
 // Hosted or native tool types (web_search, custom, ...) that no source can run.
 // Only the type name reaches the message, and only if it looks like a plain identifier.
 export const unsupportedToolTypes = (request: ModelRequest) =>
