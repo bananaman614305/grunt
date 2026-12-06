@@ -74,6 +74,18 @@ it.each(['healthy', 'ineligible', 'refused', 'not-installed', 'explicit'] as con
   } finally { await sources.close(); }
 });
 
+it('preserves the named tool in an explicit local request refusal', async () => {
+  const opencode = { ...source('opencode'), supportsFunctionTools: true };
+  const reason = 'opencode does not support tool "web_search"';
+  vi.mocked(opencode.complete).mockRejectedValue(requestRefusal(reason));
+  const sources = new Sources([opencode], { registry: () => launchRegistry });
+  try {
+    const completion = sources.complete({ ...request, model: 'opencode', tools: [{ type: 'web_search' }] }, AbortSignal.timeout(1000));
+    await expect(completion).rejects.toBeInstanceOf(RequestError);
+    await expect(completion).rejects.toThrow(reason);
+  } finally { await sources.close(); }
+});
+
 it.each(['quota-first', 'refusal-first', 'routed-quota'] as const)('preserves the earliest quota hint through mixed exhaustion (%s)', async order => {
   const primary = { ...source('kilo'), supportsFunctionTools: true };
   const quota = { ...source('legacy-quota'), supportsFunctionTools: true };

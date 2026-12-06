@@ -218,14 +218,7 @@ export class OpenCode implements Source {
         base = worker.base;
       }
       signal.throwIfAborted();
-      const permission = [...denyOpenCodeTools];
-      if (worker?.nativeText) {
-        // OpenCode's free route expects the native read tool in the request.
-        // Grunt aborts on a native tool or permission event and never approves a read.
-        permission.push({ permission: 'read', pattern: '*', action: 'ask' });
-      }
-      permission.push(...[...mcpTools].map(name => ({ permission: name, pattern: '*', action: 'allow' })));
-      const created = await call('/session', { title: 'grunt', permission });
+      const created = await call('/session', { title: 'grunt', permission: [...denyOpenCodeTools, ...[...mcpTools].map(permission => ({ permission, pattern: '*', action: 'allow' }))] });
       if (typeof created.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(created.id)) throw new SourceError('upstream', 'OpenCode returned an invalid session');
       session = created.id;
       const stream = await this.fetcher(`${base}/event`, { headers, redirect: 'error', signal: turnSignal });

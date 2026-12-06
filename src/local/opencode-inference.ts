@@ -52,10 +52,7 @@ export async function startOpenCodeInference(configFile: string | undefined, req
       join(configHome, 'opencode', 'opencode.jsonc'), configFile].filter(path => path !== undefined);
     const configs = await Promise.all(configFiles.map(readOptional));
     const options = Object.assign({}, ...configs.map(zenOptions), zenOptions(process.env.OPENCODE_CONFIG_CONTENT || '{}'));
-    const baseURL = options.baseURL ?? 'https://opencode.ai/zen/v1';
-    const nativeText = !endpoint && new URL(baseURL).origin === 'https://opencode.ai';
-    if (nativeText) await writeFile(join(cwd, 'bunfig.toml'), '');
-    upstream = await oneOpenCodeCall(baseURL, signal, () => endpoint?.completedToolTurns() ?? 0, nativeText ? { binary, cwd } : undefined);
+    upstream = await oneOpenCodeCall(options.baseURL ?? 'https://opencode.ai/zen/v1', signal, () => endpoint?.completedToolTurns() ?? 0);
     const auth = parse(process.env.OPENCODE_AUTH_CONTENT || await readOptional(join(dataHome, 'opencode', 'auth.json')))?.opencode;
     const modelsPath = join(cwd, 'models.json');
     if (catalog) await writeFile(modelsPath, JSON.stringify({
@@ -81,12 +78,7 @@ export async function startOpenCodeInference(configFile: string | undefined, req
         mcp: endpoint ? { grunt: { type: 'remote', url: endpoint.url, headers: endpoint.headers, oauth: false, timeout: endpoint.timeoutMs + 1000 } } : {},
         // Project config stays disabled. The native loader can read this one file by absolute path.
         instructions: hasProjectInstructions ? [join(cwd, 'AGENTS.md')] : [],
-        snapshot: false, share: 'disabled', agent: { title: { disable: true }, grunt: {
-          mode: 'primary', permission: { '*': 'deny' },
-          // A blank override suppresses OpenCode's interactive coding prompt
-          // while its native instructions loader still includes project rules.
-          ...(nativeText ? { prompt: ' ' } : {}),
-        } },
+        snapshot: false, share: 'disabled', agent: { title: { disable: true }, grunt: { mode: 'primary', permission: { '*': 'deny' } } },
       }),
     };
     delete env.OPENCODE_CONFIG;
@@ -115,7 +107,7 @@ export async function startOpenCodeInference(configFile: string | undefined, req
       });
       if (ready.aborted) aborted();
     });
-    return { base, cwd, close, password, nativeText, failure: upstream.failure };
+    return { base, cwd, close, password, failure: upstream.failure };
   } catch (error) {
     await close();
     throw error;

@@ -23,6 +23,8 @@ export interface AcpClientOptions {
   maxOutputBytes?: number;
   timeoutMs?: number;
   forbidToolCalls?: boolean;
+  classifyError?(message: string): SourceError;
+  classifyDiagnostics?(message: string): SourceError | undefined;
   onNotify?(notification: AcpJson): void;
   spawnChild?: () => ChildProcess;
 }
@@ -43,10 +45,12 @@ export async function openAcpClient(program: string, args: string[], options: Ac
   const notifications: AcpJson[] = [];
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: unknown): void }>();
   const decoder = new StringDecoder('utf8');
+  const stderrDecoder = new StringDecoder('utf8');
   const limit = options.maxOutputBytes ?? 2 * 1024 * 1024;
   const timeout = Math.min(options.timeoutMs ?? 175000, 600000);
   const forbidTools = options.forbidToolCalls !== false;
   let nextId = 1, bytes = 0, partial = '', closed = false, expectedClose = false, failure: unknown;
+  let stderrTail = '';
   let exit!: () => void;
   const exited = new Promise<void>(resolveExit => { exit = resolveExit; });
 
@@ -100,6 +104,11 @@ export async function openAcpClient(program: string, args: string[], options: Ac
         operation.reject(new PromptPolicyRefusal(`${label} ACP refused the prompt`));
         return;
       }
+      const classified = options.classifyError?.(text);
+      if (classified && classified.code !== 'upstream') {
+        operation.reject(classified);
+        return;
+      }
       const code = /quota|usage.?limit|rate.?limit|allowance/i.test(text) ? 'quota'
         : error.code === -32000 || /auth|sign.?in|logged.?out/i.test(text) ? 'logged_out'
           : error.code === 403 || /plan|required.*(?:starter|pro)|pricing|forbidden|refus|denied|\b403\b/i.test(text) ? 'refused' : 'upstream';
@@ -126,9 +135,17 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     } catch (error) { fail(error); }
   });
   child.stderr?.on('data', (chunk: Buffer) => {
-    // Count but never retain native diagnostics, which can contain pairing URLs or tokens.
+    // Count diagnostic bytes and keep a bounded partial line for classification.
     bytes += chunk.length;
     if (bytes > limit) fail(new SourceError('upstream', `${label} output exceeded the supported size`));
+    if (options.classifyDiagnostics && !failure) {
+      const lines = (stderrTail + stderrDecoder.write(chunk)).split('\n');
+      stderrTail = lines.pop()!.slice(-4096);
+      for (const line of lines) {
+        const classified = options.classifyDiagnostics(line);
+        if (classified) { fail(classified); break; }
+      }
+    }
   });
   child.once('error', () => fail(new SourceError('not_installed', `${label} CLI could not start; rerun usegrunt setup`)));
   child.once('close', code => {

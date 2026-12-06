@@ -1,5 +1,4 @@
 import type { Prior } from './bandit.js';
-import { join } from 'node:path';
 import { configRoot as configDir, gruntEnv } from '../brand.js';
 import {
   admittedModels,
@@ -33,7 +32,7 @@ import { MistralVibe } from './mistral-vibe.js';
 import { Nous } from './nous.js';
 import { Numes, NUMES_DEEPSEEK_FLASH_MODEL } from './numes.js';
 import { Nvidia } from './nvidia.js';
-import { OpenCode } from './opencode.js';
+import { openCodeApp } from './opencode-app.js';
 import { Perch } from './perch.js';
 import { Pollinations } from './pollinations.js';
 import { RefusalSource } from './provider-refusal.js';
@@ -72,7 +71,7 @@ export function configure(
     new Ifm({ directory }),
     new GeminiApi(directory),
     new FreePi({ directory }),
-    new OpenCode({ registry, models: opencodeModels, configFile: join(directory, 'opencode-free.json') })
+    openCodeApp(directory, opencodeModels, registryFeed)
   ];
   const declared = gruntEnv('SOURCES', env)?.split(',').map(id => id.trim()).filter(Boolean);
   const managed = gruntEnv('DAEMON', env) === '1';

@@ -262,7 +262,7 @@ export interface UpstreamReasoningCapabilities {
 // Keep client text boundaries available to the CLI harness without serializing them to providers.
 export const clientTextBlocks = Symbol('clientTextBlocks');
 export interface Message { role: string; content: MessageContent; tool_call_id?: string; tool_calls?: ToolCall[]; reasoning_content?: string; [clientTextBlocks]?: string[] }
-export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string } }
+export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string }; customInput?: string }
 export type Tool = { type: 'function'; function: { name: string; description?: string; parameters: unknown } } | { type: string; [key: string]: unknown };
 
 export interface ModelRequest {
@@ -460,8 +460,8 @@ export function guardToolCalls(
       }
       if (request.tools?.length) {
         const declared = new Set(request.tools
-          .filter(tool => tool.type === 'function')
-          .map(tool => (tool.function as { name?: unknown } | undefined)?.name)
+          .map(tool => tool.type === 'function' ? (tool.function as { name?: unknown } | undefined)?.name
+            : tool.type === 'custom' && 'name' in tool ? tool.name : undefined)
           .filter((name): name is string => typeof name === 'string' && name.length > 0));
         if (declared.size > 0 && !result.calls.some(call => declared.has(call.function.name))) {
           throw new SourceError('upstream', 'Source returned only undeclared tool calls for required tool choice', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });

@@ -70,7 +70,7 @@ function comparableCall(call: ToolCall) {
   const args = call.function?.arguments;
   let normalized = args;
   try { normalized = canonicalJson(JSON.parse(args)); } catch { /* Keep malformed historical arguments verbatim. */ }
-  return [call.id, call.type, call.function?.name, normalized];
+  return [call.id, call.type, call.function?.name, normalized, call.customInput];
 }
 
 function mcpInputSchema(schema: Record<string, unknown>) {
@@ -104,6 +104,7 @@ class Session {
   private listener?: ReturnType<typeof createServer>;
   private readonly validators: ReturnType<typeof compileToolSchemas>;
   private readonly names = new Map<string, string>();
+  private readonly custom = new Set<string>();
   private readonly tools;
   private completedToolTurns = 0;
 
@@ -112,6 +113,17 @@ class Session {
     this.scope = canonicalJson(request.tools);
     this.history = historyKey(request.messages);
     const normalized = request.tools.map(tool => {
+      if (tool.type === 'custom' && 'name' in tool && typeof tool.name === 'string') {
+        this.custom.add(tool.name);
+        return { type: 'function', function: {
+          name: tool.name, ...(typeof tool.description === 'string' ? { description: tool.description } : {}),
+          parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'], additionalProperties: false }
+        } };
+      }
+      if (tool.type !== 'function') {
+        const name = 'name' in tool && typeof tool.name === 'string' ? tool.name : tool.type;
+        throw requestRefusal(`Unsupported MCP tool "${name}"`);
+      }
       const fn = tool.function as { name: string; description?: string; parameters?: Record<string, unknown> };
       const schema = fn?.parameters === undefined ? {} : fn.parameters;
       if (tool.type !== 'function' || !fn || typeof fn.name !== 'string' || !schema || typeof schema !== 'object' || Array.isArray(schema)
@@ -157,7 +169,8 @@ class Session {
         const id = 'call_' + randomUUID();
         const result = deferred<string>();
         this.pending.set(id, result);
-        this.queued.push({ type: 'function', id, function: { name, arguments: JSON.stringify(args) } });
+        this.queued.push({ type: 'function', id, function: { name, arguments: JSON.stringify(args) },
+          ...(this.custom.has(name) ? { customInput: args.input as string } : {}) });
         this.schedule();
         return { content: [{ type: 'text', text: await result.promise }] };
       });
