@@ -9,8 +9,10 @@ import { DECLARATIVE_OPENAI_INSTALL, bundledRegistry, declarativeErrors } from '
 import type { DeclarativeAdapter, Registry } from '../registry.js';
 import { approveDataSharing, declarativeDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import {
+  CHAT_ONLY_DECLARATIVE_ADAPTERS,
   DECLARATIVE_STORE_LABEL,
   DeclarativeApi,
+  bundledDeclarativeEntry,
   createPublicHttpsFetcher,
   declarativeSquireStore,
   declarativeTransport,
@@ -1751,5 +1753,123 @@ it('surfaces upstream HTTP 400 and 422 tool_choice rejections on DeclarativeApi 
         await source.close();
       }
     }
+  }
+});
+
+it.each(['exaone', 'millionseek'] as const)('keeps chat-only declarative adapter %s out of tool routing while preserving plain chat', async id => {
+  expect(CHAT_ONLY_DECLARATIVE_ADAPTERS.has(id)).toBe(true);
+  const bundled = bundledDeclarativeEntry(id)!;
+  expect(bundled).toBeDefined();
+  const adapter: DeclarativeAdapter = {
+    ...bundled,
+    declarative: {
+      ...bundled.declarative,
+      stream: false
+    }
+  };
+  await approve(adapter);
+  const quotaReset = '2026-11-26T00:00:00.000Z';
+  const quotaHeaders = {
+    'x-quota-limit': '100000000',
+    'x-quota-used': '0',
+    'x-quota-remaining': '100000000',
+    'x-quota-reset': quotaReset
+  };
+  const fetcher = vi.fn<typeof fetch>(async input => {
+    const url = String(input);
+    if (url.endsWith('/api/status')) {
+      return Response.json({
+        updated_at: new Date(NOW).toISOString(),
+        base_daily_tokens: 100000000,
+        model: { id: adapter.model, context_length: 198000, max_output_tokens: 65536, tools: true },
+        allowance: { reset: '00:00 UTC', session_limit: 5, daily_tokens: 100000000 }
+      });
+    }
+    if (url.endsWith('/v1/models')) {
+      return Response.json({
+        data: [{
+          id: adapter.model,
+          ...(id === 'millionseek' ? { owned_by: '100milionseek', context_length: 198000, max_output_tokens: 65536, quota_multiplier: 1 } : {})
+        }]
+      }, id === 'millionseek' ? { headers: quotaHeaders } : undefined);
+    }
+    return Response.json({
+      model: adapter.model,
+      choices: [{ finish_reason: 'stop', message: { content: `${id}-plain-ok` } }],
+      usage: { prompt_tokens: 10, completion_tokens: 4 }
+    }, id === 'millionseek' ? { headers: quotaHeaders } : undefined);
+  });
+  const source = new DeclarativeApi(id, {
+    adapter: () => adapter,
+    directory,
+    fetcher,
+    now: () => NOW,
+    loadGrant: async () => ({ base_url: adapter.declarative.baseUrl, token: `synthetic-${id}-key` })
+  });
+  const backupComplete = vi.fn(async () => ({
+    text: '',
+    calls: [{ id: 'call_backup', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }]
+  }));
+  const backup = { id: 'backup-tools', supportsFunctionTools: true, available: async () => true, complete: backupComplete };
+  const sources = new Sources([source, backup]);
+  const app = createLocalApp(sources);
+  try {
+    expect(source.supportsFunctionTools).toBe(false);
+
+    // Explicit tool request and tool-history request fail locally before any upstream fetch.
+    const explicitTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: id, messages: [{ role: 'user', content: 'read a.ts' }], tools: [sampleTool], tool_choice: 'required' })
+    });
+    expect(explicitTool.status).toBe(424);
+    await expect(explicitTool.json()).resolves.toMatchObject({ error: { code: 'refused', message: expect.stringContaining(`${id} supports text only`) } });
+
+    const historyTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: id,
+        messages: [
+          { role: 'user', content: 'read a.ts' },
+          { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] },
+          { role: 'tool', tool_call_id: 'call_1', content: 'ok' }
+        ]
+      })
+    });
+    expect(historyTool.status).toBe(424);
+    expect(fetcher).not.toHaveBeenCalled();
+
+    // Automatic tool routing skips the chat-only adapter and selects the tool-capable fallback without touching upstream.
+    const autoTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'read a.ts' }], tools: [sampleTool], tool_choice: 'required' })
+    });
+    expect(autoTool.status).toBe(200);
+    expect(backupComplete).toHaveBeenCalledTimes(1);
+    expect(fetcher).not.toHaveBeenCalled();
+
+    // Plain text chat remains routable and succeeds cleanly, and /v1/status reports routable: true, toolRoutable: false.
+    const plainChat = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: id, messages: [{ role: 'user', content: 'hello' }] })
+    });
+    expect(plainChat.status).toBe(200);
+    await expect(plainChat.json()).resolves.toMatchObject({ choices: [{ message: { content: `${id}-plain-ok` } }] });
+    expect(fetcher).toHaveBeenCalled();
+
+    const statusRes = await app.request('http://127.0.0.1:8788/v1/status');
+    expect(statusRes.status).toBe(200);
+    const statusBody = await statusRes.json() as { sources: { id: string; routable?: boolean; supportsFunctionTools?: boolean; toolRoutable?: boolean }[] };
+    expect(statusBody.sources).toContainEqual(expect.objectContaining({
+      id,
+      routable: true,
+      supportsFunctionTools: false,
+      toolRoutable: false
+    }));
+  } finally {
+    await sources.close();
   }
 });

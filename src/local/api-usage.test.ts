@@ -420,15 +420,16 @@ it('throttles reasoningEffort to low on deep automatic tool-continuation turns w
     const adapter = registry.adapters.find(item => item.id === 'exaone')!;
     const reasoningAdapter = {
       ...adapter,
+      id: 'reasoning-decl',
       declarative: {
         ...(adapter as { declarative: Record<string, unknown> }).declarative,
         reasoning: { param: 'reasoning_effort' as const }
       }
     };
-    await recordDataSharingConsent(tempDir, ['exaone'], [declarativeDataSharingPolicy(reasoningAdapter as never)]);
-    await writeDeclarativeProviderGrant('exaone', { base_url: 'https://api.exaone.ai', token: 'tok' }, tempDir);
+    await recordDataSharingConsent(tempDir, ['reasoning-decl'], [declarativeDataSharingPolicy(reasoningAdapter as never)]);
+    await writeDeclarativeProviderGrant('reasoning-decl', { base_url: 'https://api.exaone.ai', token: 'tok' }, tempDir);
     const sentDecl: Record<string, unknown>[] = [];
-    const decl = new DeclarativeApi('exaone', {
+    const decl = new DeclarativeApi('reasoning-decl', {
       directory: tempDir,
       registry: () => ({ ...registry, adapters: [reasoningAdapter as typeof adapter] }),
       fetcher: async (input, init) => {

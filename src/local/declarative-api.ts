@@ -514,15 +514,27 @@ export function bundledDeclarativeEntry(id: string): DeclarativeAdapter | undefi
   return isDeclarativeAdapter(adapter) ? adapter : undefined;
 }
 
+// Declarative OpenAI adapters kept plain-chat-only because their upstreams
+// fail coding function-tool routing (ignored required/named tool_choice or
+// tool-turn timeouts/empty completions). Kept code-side rather than as a new
+// field in registry/adapters.json or v8/registry.json so released daemons
+// enforcing DECLARATIVE_FIELDS continue to validate published feeds.
+export const CHAT_ONLY_DECLARATIVE_ADAPTERS: ReadonlySet<string> = new Set([
+  'exaone',
+  'millionseek'
+]);
+
 // Generic OpenAI-compatible free-API source driven solely by validated registry
 // data. Enforces HTTPS origin pinning, connection-time public IP resolution,
 // Squire grant host checks, data-sharing receipts, optional live /models
 // zero-price verification, TOCTOU entry pinning, exact pinned model attestation,
 // zero-cost checks across completions and every SSE event, native function
-// tools, and enforcement of promotion deadlines.
+// tools (when enabled), and enforcement of promotion deadlines.
 export class DeclarativeApi implements Source {
   readonly inferenceOnly = true;
-  readonly supportsFunctionTools = true;
+  get supportsFunctionTools(): boolean {
+    return !CHAT_ONLY_DECLARATIVE_ADAPTERS.has(this.id);
+  }
   private readonly shutdown = new AbortController();
   private readonly metadata = new MetadataFlights();
   private quota?: DailyAllowance;
@@ -1087,6 +1099,10 @@ export class DeclarativeApi implements Source {
     if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
     if (![this.id, 'grunt'].includes(request.model)) {
       throw new SourceError('refused', `Unsupported declarative model request for ${this.id}`);
+    }
+    if (!this.supportsFunctionTools
+      && (request.tools.length || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length)))) {
+      throw requestRefusal(`${this.id} supports text only`);
     }
     if (request.tools.some(tool => tool.type !== 'function')) {
       throw requestRefusal(`${this.id} supports function tools only`, 'request_tools');
