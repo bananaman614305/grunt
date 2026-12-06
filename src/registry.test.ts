@@ -304,7 +304,12 @@ it('preserves signup hints for a candidate awaiting promotion', () => {
   expect(telnyx?.blockedGate).toBeUndefined();
   expect(telnyx?.notes).toContain('10038');
   expect(vectoree?.blockedGate).toBeUndefined();
+  expect(vectoree?.notes).toContain('Verified Dec 6');
+  expect(vectoree?.notes).toContain('1048576');
+  expect(vectoree?.notes).toContain('1310720');
+  expect(vectoree?.notes).toContain('Turnstile');
   expect(vectoree?.notes).toContain('HTTP 429');
+  expect(vectoree?.notes).toContain('PAYG wallet-only');
   expect(bundledRegistry.adapters.some(adapter => adapter.id === 'telnyx' || adapter.id === 'vectoree')).toBe(false);
 });
 it('never sends an explicit registry override to another host', async () => {
