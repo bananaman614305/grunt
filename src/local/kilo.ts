@@ -1,13 +1,12 @@
 import { admittedModels, modelGrades, type Registry } from '../registry.js';
 import { dispatchLane, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
-import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
+import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { dataSharingAccepted } from './data-sharing.js';
 import { attachCredentialFingerprint, clearDeadKeys, hasDeadKeySync, isAuthRejectionText, isDeadGrantSync, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import { isAccountRefusalText } from './provider-refusal.js';
 import { credentialFingerprint } from './vault.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
-import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
 import { abortable, createActivityTimeout } from './http-transport.js';
 import { KILO_PARTICLE, modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
@@ -236,8 +235,7 @@ function conversation(request: ModelRequest) {
         });
       }
     }
-    // Validate roles and actual correlated results; no JSON bridge or tool execution.
-    new JsonToolBridge({ ...request, messages: messages.map(message => ({ ...message, content: messageText(message.content) })) });
+    validateToolConversation({ ...request, messages: messages.map(message => ({ ...message, content: messageText(message.content) })) });
   } catch { throw requestFailure('Kilo rejected invalid function tools or an uncorrelated tool conversation', 'request_tools'); }
   return { messages, validators: compileToolSchemas(request.tools, 'Kilo rejected a function tool schema') };
 }

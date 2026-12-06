@@ -47,12 +47,6 @@ process.stdin.on('data', async chunk => {
   const messages = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
   let reply = (testEnv('UNIQUE') || prompt === 'UNIQUE_REPLY') ? chatId : prompt;
   if (prompt === 'MCP') reply = 'tool said ' + await mcpCall({ path: 'a.txt' });
-  if (testEnv('JSON_BRIDGE') && prompt.startsWith('You are answering a tool-calling request')) {
-    const payload = JSON.parse(prompt.slice(prompt.lastIndexOf('\n') + 1));
-    if (!JSON.stringify(payload.messages).includes('Never invent the nonce.')) throw new Error('Skill context was lost');
-    const result = payload.messages.filter(m => m.role === 'tool').at(-1);
-    reply = JSON.stringify(result ? {version:1,type:'final',text:result.content} : {version:1,type:'calls',calls:[{name:'read',arguments:{path:'nonce.txt'}}]});
-  }
   const refused = prompt === 'REFUSE' || prompt === 'REFUSE_WITH_TEXT';
   messages.push({ variant: 'user', content: '', textAttachments: [{content: prompt}] }, { variant: 'ai', content: '', blocks: prompt === 'REFUSE' ? [] : [{ type: 'text', content: reply }], isComplete: true });
   // Freebuff saves a policy refusal as an empty, complete message with a userError.

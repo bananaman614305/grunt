@@ -30,7 +30,6 @@ import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
 import { FreeApi, isDeepSeekV41Model } from './free-api.js';
 import { verifiedDeepSeekFetch } from './deepseek-response.js';
-import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
 import { ModelNotFound, modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
@@ -50,7 +49,7 @@ import {
 } from './provider-grant.js';
 import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import type { ObservedQuota } from './quota-policy.js';
-import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
+import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant, validateDirectOrigin, writeVaultEntry } from './vault.js';
 import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
 import type { SquireSetupClient } from './setup-squire.js';
@@ -1044,7 +1043,7 @@ export class DeclarativeApi implements Source {
 
     let validators: ReturnType<typeof compileToolSchemas> | undefined;
     if (initial.declarative.verifyToolSchema) {
-      try { new JsonToolBridge(request); } catch { throw requestRefusal(`Invalid ${this.id} tool definitions or conversation`); }
+      try { validateToolConversation(request); } catch { throw requestRefusal(`Invalid ${this.id} tool definitions or conversation`); }
       validators = compileToolSchemas(request.tools, `Invalid ${this.id} function schema`);
     }
     let verified: VerifiedAccess | undefined;

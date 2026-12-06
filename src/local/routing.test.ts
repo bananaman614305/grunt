@@ -17,7 +17,6 @@ import { OpenCode } from './opencode.js';
 import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
 import { RefusalSource } from './provider-refusal.js';
 // Router behavior is tested independently of the changing published pool and weights.
 const launchRegistry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({
@@ -886,30 +885,25 @@ it('skips routes whose maxInputTokens or maxRequestBytes cannot fit the prompt p
   }
 });
 
-it('fails over when a tool-capable route emits a tool-forbidding refusal and records only a tool-scoped cooldown', async () => {
+it('fails over when a tool-capable route reports invalid tool calls and records only a tool-scoped cooldown', async () => {
   const now = 1000;
-  const refusalEnvelope = JSON.stringify({
-    version: 1,
-    type: 'final',
-    text: 'Grunt: I can’t implement or verify Milestone 2 because this request forbids tool calls and command execution.'
-  });
-  const callEnvelope = JSON.stringify({
-    version: 1,
-    type: 'calls',
-    thought: 'Read the requested file first.',
-    calls: [{ name: 'read', arguments: { path: 'src/app.ts' } }]
-  });
   const refusingRoute: Source = {
     id: 'kilo',
     supportsFunctionTools: true,
     available: vi.fn(async () => true),
-    complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(refusalEnvelope) : { text: 'kilo text ok' })
+    complete: vi.fn(async input => {
+      if (input.tools.length) throw new SourceError('upstream', 'Kilo returned invalid tool calls', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' });
+      return { text: 'kilo text ok' };
+    })
   };
   const healthyRoute: Source = {
     id: 'numes',
     supportsFunctionTools: true,
     available: vi.fn(async () => true),
-    complete: vi.fn(async input => input.tools.length > 0 ? new JsonToolBridge(input).parse(callEnvelope) : { text: 'numes text ok' })
+    complete: vi.fn(async input => input.tools.length > 0 ? {
+      text: '',
+      calls: [{ id: 'call_read', type: 'function', function: { name: 'read', arguments: '{"path":"src/app.ts"}' } }]
+    } : { text: 'numes text ok' })
   };
   const routeRegistry = admitListed({
     ...bundledRegistry,
@@ -954,103 +948,6 @@ it('fails over when a tool-capable route emits a tool-forbidding refusal and rec
   } finally {
     await sources.close();
   }
-});
-
-it('routes tools to a listed JSON bridge and backs it off after a tool fault', async () => {
-  const bridge: Source = { ...source('opencode'), inferenceOnly: true, supportsFunctionTools: true, jsonToolBridge: true };
-  const adapters = bundledRegistry.adapters.filter(adapter => adapter.id === bridge.id);
-  const now = 10_000;
-  const pool = new Sources([bridge], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0, now: () => now });
-  const complete = (sessionId: string) => pool.complete({ ...request, tools: piTools, sessionId }, AbortSignal.timeout(1000));
-  try {
-    await pool.available(bridge);
-    await expect(complete('bridge-session')).resolves.toEqual({ text: 'opencode done' });
-
-    vi.mocked(bridge.complete).mockRejectedValueOnce(new SourceError('upstream', 'bad tool call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
-    await expect(complete('bridge-session')).rejects.toBeInstanceOf(PoolExhaustedError);
-    expect(pool.status().sources[0]).toMatchObject({ toolRoutable: false, retryAt: now + 30_000 });
-    await expect(complete('fresh-tool-session')).rejects.toBeInstanceOf(PoolExhaustedError);
-    expect(bridge.complete).toHaveBeenCalledTimes(2);
-    await expect(pool.complete({ ...request, sessionId: 'fresh-text' }, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'opencode done' });
-  } finally { await pool.close(); }
-});
-
-it('prefers a ready native route in the fixed chain only for automatic tool requests', async () => {
-  const bridged: Source = { ...source('opencode'), inferenceOnly: true, supportsFunctionTools: true, jsonToolBridge: true };
-  const native: Source = { ...source('kilo'), supportsFunctionTools: true };
-  const adapters = [native, bridged].map(provider => ({
-    ...bundledRegistry.adapters.find(a => a.id === provider.id)!, fit: 'possible' as const
-  }));
-  const pool = new Sources([bridged, native]);
-  pool.setChainRegistry(() => ({ ...bundledRegistry, adapters }));
-  const app = createLocalApp(pool);
-  const post = async (model: string, tools = piTools) => {
-    const response = await app.request('http://localhost:8788/v1/chat/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...request, model, tools })
-    });
-    expect(response.status).toBe(200);
-    return response.headers.get('x-grunt-source');
-  };
-  try {
-    await Promise.all([pool.available(native), pool.available(bridged)]);
-    await expect(post('grunt')).resolves.toBe('kilo');
-    expect(bridged.complete).not.toHaveBeenCalled();
-    await expect(post('grunt', [])).resolves.toBe('opencode');
-    await expect(post('opencode')).resolves.toBe('opencode');
-
-    vi.mocked(native.complete).mockRejectedValueOnce(new SourceError('quota', 'daily limit', 3600));
-    await expect(post('grunt')).resolves.toBe('opencode');
-    await expect(post('grunt')).resolves.toBe('opencode');
-    expect(native.complete).toHaveBeenCalledTimes(2);
-  } finally { await pool.close(); }
-});
-
-it.each([true, false])('preserves fixed-chain native tool preference (bridge accepts %s)', async bridgeAccepts => {
-  const bridge: Source = { ...source('opencode'), supportsFunctionTools: true, jsonToolBridge: true, acceptsRequest: () => bridgeAccepts };
-  const middle: Source = { ...source('zro'), supportsFunctionTools: true };
-  const nativePeer: Source = { ...source('kilo'), supportsFunctionTools: true };
-  const providers = [bridge, middle, nativePeer];
-  const adapters = providers.map(provider => bundledRegistry.adapters.find(adapter => adapter.id === provider.id)!);
-  const pool = new Sources(providers);
-  pool.setChainRegistry(() => ({ ...bundledRegistry, adapters }));
-  try {
-    await Promise.all(providers.map(provider => pool.available(provider)));
-    const response = await createLocalApp(pool).request('http://localhost:8788/v1/chat/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...request, tools: piTools })
-    });
-    expect(response.status).toBe(200);
-    expect(response.headers.get('x-grunt-source')).toBe('zro');
-    expect(nativePeer.complete).not.toHaveBeenCalled();
-    expect(bridge.complete).not.toHaveBeenCalled();
-  } finally { await pool.close(); }
-});
-
-it.each([true, false])('prefers a native peer for the first stalled-request hedge only with tools (%s)', async withTools => {
-  const primary: Source = { ...source('runcrate'), supportsFunctionTools: true };
-  const bridged: Source = { ...source('opencode'), inferenceOnly: true, supportsFunctionTools: true, jsonToolBridge: true };
-  const native: Source = { ...source('kilo'), supportsFunctionTools: true, inferenceOnly: true };
-  const providers = [primary, bridged, native];
-  const adapters = providers.map(provider => ({
-    ...bundledRegistry.adapters.find(a => a.id === provider.id)!, fit: 'possible' as const
-  }));
-  const pool = new Sources(providers, { registry: () => admitListed({ ...bundledRegistry, adapters }), random: () => 0, hedgeAfterMs: 10 });
-  const app = createLocalApp(pool);
-  vi.mocked(primary.complete).mockImplementationOnce((_input, signal) => new Promise((_, reject) => {
-    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-  }));
-  try {
-    await Promise.all(providers.map(provider => pool.available(provider)));
-    const response = await app.request('http://localhost:8788/v1/chat/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...request, tools: withTools ? piTools : [] })
-    });
-    expect(response.status).toBe(200);
-    expect(response.headers.get('x-grunt-source')).toBe(withTools ? native.id : bridged.id);
-    expect(primary.complete).toHaveBeenCalledOnce();
-    expect(withTools ? bridged.complete : native.complete).not.toHaveBeenCalled();
-  } finally { await pool.close(); }
 });
 
 it('carries preflight maxRequestBytes size-rejected route IDs on PoolExhaustedError when tool schemas exceed the byte cap', async () => {

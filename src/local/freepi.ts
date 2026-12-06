@@ -1,7 +1,6 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
-import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
+import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
-import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
 import { readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
@@ -191,8 +190,7 @@ export class FreePi implements Source {
 function prepareTools(request: ModelRequest) {
   const messages = coalesceParallelToolCalls(stripReasoningHistory(request.messages));
   try {
-    // Validation only: never render a bridge prompt or execute a tool.
-    new JsonToolBridge({ ...request, messages });
+    validateToolConversation({ ...request, messages });
   } catch { throw requestRefusal('Free-Pi rejected invalid tools or an uncorrelated conversation'); }
   return { messages, validators: compileToolSchemas(request.tools, 'Free-Pi rejected a function tool schema') };
 }

@@ -369,8 +369,7 @@ export class DeclarativeApp implements Source {
     return structuredClone(candidate);
   }
 
-  // Client tools reach the CLI only through its native API, its MCP support, or a
-  // registry opt-in to the JSON tool prompt. Other inference apps serve plain chat.
+  // Client tools reach inference apps through their native API or the MCP tool proxy.
   get supportsFunctionTools(): boolean {
     const config = this.entry()?.declarativeApp;
     return config?.execution === 'inference' && (config.transport.type === 'local-http' || Boolean(config.mcpToolProxy));

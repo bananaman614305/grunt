@@ -29,7 +29,6 @@ import {
   RequestError,
   SourceError,
   answeredBy,
-  bridgedTools,
   canReplay,
   failureLabel,
   effectiveReasoningEffort,
@@ -638,7 +637,7 @@ export class Sources {
     }
     return chain();
   }
-  // The fixed chain follows source order, with a native tie-break on automatic tool turns.
+  // The fixed chain follows source order and defers routes with tool anomalies on automatic tool turns.
   private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>, pool: Source[] = this.sources, routedFailure?: SourceError): Promise<Completion> {
     await this.observation.refreshRoutingHistory();
     signal.throwIfAborted();
@@ -652,18 +651,6 @@ export class Sources {
     const candidates = toolsRequired
       ? [...pool].sort((a, b) => Number(this.observation.hasToolAnomaly(a.id)) - Number(this.observation.hasToolAnomaly(b.id)))
       : automatic ? pool : pool.filter(s => s.id === request.model);
-    const workload = currentRoutingWorkload(request);
-    const nativePeerAfter = (source: Source, index: number) => {
-      if (!toolsRequired || !router || !bridgedTools(source)) return -1;
-      for (let position = index + 1; position < candidates.length; position++) {
-        const peer = candidates[position]!;
-        if (toolRouteBlockReason(peer)) continue;
-        const payload = textRequest !== request && !router.supportsInput(peer.id, true) ? textRequest : request;
-        if (!payload || !this.dispatchEligible(peer.id, payload)) continue;
-        if (!bridgedTools(peer) && this.readyRoute(peer.id) && this.observation.routeHealth(peer.id, workload).state === 'healthy') return position;
-      }
-      return -1;
-    };
     let last = routedFailure ?? new SourceError(toolsRequired ? 'refused' : 'not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
     // A routed pool may report quota for general exhaustion without a retry
     // hint. A concrete hint or an actual quota failure can guide the client.
@@ -672,9 +659,8 @@ export class Sources {
     let imageBlocked = false;
     let requestSkip: SourceError | undefined;
     let temporarySkip: SourceError | undefined;
-    for (let index = 0; index < candidates.length; index++) {
+    for (const source of candidates) {
       signal.throwIfAborted();
-      const source = candidates[index]!;
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
@@ -720,13 +706,6 @@ export class Sources {
           if (temporary) temporarySkip = last;
         }
         if (detail) skipped.set(source.id, { detail });
-        continue;
-      }
-      const preferred = nativePeerAfter(source, index);
-      if (preferred !== -1) {
-        const [peer] = candidates.splice(preferred, 1);
-        candidates.splice(index, 0, peer!);
-        index--;
         continue;
       }
       this.observeRoute(source.id, !automatic ? 'explicit' : attempted || pool !== this.sources ? 'fallback' : undefined);
