@@ -7,11 +7,12 @@ import { quotaRetryAfter } from './quota-timing.js';
 import { readBoundedText } from './http-transport.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { SourceError } from './source-contract.js';
+import { openCodeNativeFetch } from './opencode-native-fetch.js';
 
 const hopHeaders = new Set(['host', 'connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate',
   'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'content-length', 'content-encoding']);
 
-export async function oneOpenCodeCall(baseURL: string, signal: AbortSignal, completedToolTurns: () => number) {
+export async function oneOpenCodeCall(baseURL: string, signal: AbortSignal, completedToolTurns: () => number, native?: { binary: string; cwd: string }) {
   const upstream = new URL(baseURL);
   const prefix = '/' + randomUUID();
   let calls = 0;
@@ -40,8 +41,10 @@ export async function oneOpenCodeCall(baseURL: string, signal: AbortSignal, comp
       for (const [name, value] of Object.entries(request.headers)) {
         if (value && !hopHeaders.has(name)) headers.set(name, typeof value === 'string' ? value : value.join(', '));
       }
-      const init = { method: 'POST', headers, body: Readable.toWeb(request) as unknown as ReadableStream, duplex: 'half', redirect: 'error', signal: callSignal } as const;
-      const result = await fetch(target, init);
+      const result = native
+        ? await openCodeNativeFetch(native, target, headers, request, callSignal)
+        : await fetch(target, { method: 'POST', headers, body: Readable.toWeb(request) as unknown as ReadableStream,
+          ...{ duplex: 'half' }, redirect: 'error', signal: callSignal });
       let refusalBody: string | undefined;
       if (!result.ok) {
         const retryAfter = quotaRetryAfter(result.headers.get('Retry-After'));

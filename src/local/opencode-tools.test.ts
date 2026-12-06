@@ -16,9 +16,21 @@ beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'grunt-opencode-tools-test-'));
   const launchLog = join(directory, 'launches');
   await writeFile(join(directory, 'opencode'), '#!' + process.execPath + '\n' + `
+    const fs = require('node:fs');
+    if (process.env.BUN_BE_BUN === '1') {
+      const { Readable } = require('node:stream');
+      globalThis.Bun = { stdin: new Response(Readable.toWeb(process.stdin)) };
+      globalThis.fetch = async (url, init) => {
+        fs.appendFileSync(${JSON.stringify(join(directory, 'native-dispatches'))}, JSON.stringify({
+          url, headers: Object.fromEntries(init.headers), body: JSON.parse(init.body),
+        }) + '\\n');
+        return new Response('Native reply.');
+      };
+      import('data:text/javascript,' + encodeURIComponent(process.argv.at(-1)));
+      return;
+    }
     const { OPENCODE_CONFIG, OPENCODE_CONFIG_CONTENT, OPENCODE_AUTH_CONTENT, OPENCODE_DB,
       OPENCODE_DISABLE_PROJECT_CONFIG, OPENCODE_DISABLE_DEFAULT_PLUGINS, XDG_CONFIG_HOME } = process.env;
-    const fs = require('node:fs');
     const agents = fs.existsSync('AGENTS.md') ? {text: fs.readFileSync('AGENTS.md', 'utf8'), mode: fs.statSync('AGENTS.md').mode & 511} : null;
     fs.appendFileSync(${JSON.stringify(launchLog)}, JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2), agents,
       OPENCODE_CONFIG, OPENCODE_CONFIG_CONTENT, OPENCODE_AUTH_CONTENT, OPENCODE_DB,
@@ -88,9 +100,53 @@ it('sends one isolated inference request for a plain completion', async () => {
     { role: 'user', content: '  My latest question.\n' }];
   await expect(driver.complete({ ...request, messages, tools: [] }, AbortSignal.timeout(3000))).resolves.toEqual({ text: 'Plain answer.' });
   expect(prompts.map(p => p.text)).toEqual(['  My latest question.\n']);
-  expect(sessions).toEqual([{ title: 'grunt', permission: [{ permission: '*', pattern: '*', action: 'deny' }] }]);
+  expect(sessions).toEqual([{ title: 'grunt', permission: [
+    { permission: '*', pattern: '*', action: 'deny' },
+    { permission: 'read', pattern: '*', action: 'ask' },
+  ] }]);
   const launch = JSON.parse((await readFile(join(directory, 'launches'), 'utf8')).trim());
   expect(launch.agents).toBeNull();
+  expect(JSON.parse(launch.OPENCODE_CONFIG_CONTENT).agent.grunt.prompt).toBe(' ');
+});
+
+it('forwards one text completion with the native OpenCode transport and the worker headers', async () => {
+  const originalFetch = globalThis.fetch;
+  const providerFetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    if (new URL(String(input)).origin === 'https://opencode.ai') return new Response(null, { status: 429 });
+    return originalFetch(input, init);
+  });
+  const { driver } = backend(async (prompt, model) => {
+    const { baseURL } = (await workerConfig()).provider.opencode.options;
+    const send = () => fetch(`${baseURL}/chat/completions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer worker-key', 'User-Agent': 'opencode/fixture' },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], tool_choice: 'auto', tools: [{ type: 'function', function: { name: 'read' } }] }),
+    });
+    const upstream = await send();
+    expect((await send()).status).toBe(400);
+    return upstream.ok ? reply(await upstream.text()) : Response.json({ info: { error: { data: { statusCode: upstream.status } } } });
+  });
+  const pool = new Sources([driver]);
+  try {
+    const response = await createLocalApp(pool).request('http://127.0.0.1:8788/v1/responses', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Api-Key': 'caller-key' },
+      body: JSON.stringify({ model: 'opencode', input: 'Reply in text.', stream: false }),
+    });
+    expect(response.status).toBe(200);
+    expect((await response.json()).output[0].content[0].text).toBe('Native reply.');
+    const dispatches = (await readFile(join(directory, 'native-dispatches'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(dispatches).toEqual([{
+      url: 'https://opencode.ai/zen/v1/chat/completions',
+      headers: expect.objectContaining({ authorization: 'Bearer worker-key', 'user-agent': 'opencode/fixture' }),
+      body: {
+        model: 'deepseek-v4.1-flash-free', messages: [{ role: 'user', content: 'Reply in text.' }],
+        tool_choice: 'none', tools: [{ type: 'function', function: { name: 'read' } }],
+      },
+    }]);
+    expect(dispatches[0].headers).not.toHaveProperty('x-api-key');
+  } finally {
+    providerFetch.mockRestore();
+    await pool.close();
+  }
 });
 
 it('starts parallel workers with isolated project instructions, including context in a separate input_text block', async () => {
