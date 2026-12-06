@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-05T00:37:10Z",
+  "published": "2026-12-06T05:30:00Z",
   "adapters": [
     {
       "id": "opencode",
@@ -509,7 +509,7 @@
       ],
       "docs": "https://vectoree.ai/pricing",
       "hints": "Open https://vectoree.ai, press 'Get started', sign up with the Squire email OTP, and on /dashboard complete Getting Started Step 01 ('Link Google ->' with the Squire-connected Google account) to receive $1.00 wallet credit with no card. Do not click 'Add Card', never top up, and never buy Pro; Step 02 ('vectoree link') triggers Cloudflare Turnstile human verification and must never be bypassed. Open API Keys -> New Key, name it with key_name, press Create, and click Copy to store the sk-ve-v1- project key. Base URL https://vectoree.ai/api/v1.",
-      "notes": "Verified Dec 4: OTP signup, CLI device login, sk-ve-v1- key, and Google link (+$1 credit, no card) succeeded hands-free. Live onboarding splits credit into $3 ($1 OAuth, $1 vectoree link gated by Cloudflare Turnstile, $1 card; not $5). GET /api/v1/models returned 274 wallet-priced models (0 zero-priced, 0 exact matches in models.json; non-allowlisted deepseek/deepseek-v4.1-flash, z-ai/glm-5.3-flash, stepfun/step-3.7-flash). qualify-tool-route passed turns 1-3 then hit HTTP 429 (Tier 0 3 RPM)."
+      "notes": "Verified Dec 6: hands-free Step 01 account still holds $1.00 one-time credit ($1/$3; Step 02 vect link +$1 Turnstile-gated, Step 03 +$1 card). GET /api/v1/models lists 274 wallet-priced models (0 zero-priced); deepseek/deepseek-v4.1-flash (1M ctx) and z-ai/glm-5.3-flash (1.3M ctx) pass gradeModel. Paced qualify-tool-route passed all 8 turns on deepseek/deepseek-v4.1-flash, but unpaced hits HTTP 429 (Tier 0 3 RPM). Not promoted: PAYG wallet-only (no refill, no billing guard) + 3 RPM."
     },
     {
       "id": "omi",
