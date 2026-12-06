@@ -12,6 +12,7 @@ import {
   knownAdapters,
   localOptInAdapters,
   migratedAdapters,
+  removedAdapters,
   resolveRegistryMigrations
 } from '../registry.js';
 import type { Registry } from '../registry.js';
@@ -87,7 +88,7 @@ export function configure(
   const selection = select(registry());
   const retiredMigration = (id: string, current: Registry) =>
     Object.hasOwn(bundledRegistry.openAiMigrations ?? {}, id) && isRegistryRetired(current, id);
-  const supported = (id: string, current: Registry) => !disabledAdapters.has(id)
+  const supported = (id: string, current: Registry) => !disabledAdapters.has(id) && !removedAdapters.has(id)
     && (!migratedAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isDeclarativeAdapter(adapter))
       || retiredMigration(id, current) || bundledDeclarativeEntry(id)?.declarative.anonymousGateway && !isRegistryRetired(current, id))
     && (!managed || id === 'codex' || knownAdapters.has(id) || current.adapters.some(adapter => adapter.id === id && isSupportedAdapter(adapter)));

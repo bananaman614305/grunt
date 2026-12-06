@@ -530,6 +530,9 @@ export const localOptInAdapterIds = new Set(localOptInAdapters.map(adapter => ad
 // Clixad's installer/source are removed; its ID must not become an automatic
 // fallback alias or send an old setup request through legacy provisioning.
 export const disabledAdapters = new Set(['apinex', 'clixad']);
+// Removed adapter IDs stay out of knownAdapters, disabledAdapters, and /v1/status,
+// while remaining filtered from saved GRUNT_SOURCES lists and rejected if named as a model.
+export const removedAdapters = new Set(['freebuff']);
 const record = (value: unknown): Record<string, unknown> | undefined => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const nonBlank = (value: unknown): value is string => typeof value === 'string' && !!value.trim();
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;

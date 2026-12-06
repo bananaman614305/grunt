@@ -36,7 +36,7 @@ it('gates kilo under the setup opt-out before consulting installed credentials a
 });
 
 it('guards explicit vetted adapters while preserving a Codex source', async () => {
-  const sources = configure({ GRUNT_CONFIG_DIR: await directory(), GRUNT_SOURCES: 'apinex,opencode,kilo,codex,zro' });
+  const sources = configure({ GRUNT_CONFIG_DIR: await directory(), GRUNT_SOURCES: 'freebuff,apinex,opencode,kilo,codex,zro' });
   expect(sources.sources.filter(source => source instanceof RegistrySource && source.source instanceof RefusalSource
     && source.source.source instanceof ConsentSource).map(source => source.id)).toEqual(['opencode', 'kilo']);
   expect(sources.sources.map(source => source.id)).toEqual(['opencode', 'kilo', 'codex', 'zro']);
