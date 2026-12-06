@@ -16,7 +16,37 @@ import { RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 import type { Client } from '@libsql/client';
+import type * as LibsqlClient from '@libsql/client';
 import { bundledRegistry } from '../registry.js';
+
+// Lets a test make a sibling process's lock refuse one exact statement on the store's own
+// connection, and records each refused COMMIT. A statement left attached to the connection can be
+// finalized later by garbage collection, so an eventual commit alone does not prove it was never stuck.
+const libsql = vi.hoisted(() => ({ refuse: undefined as { sql: string, lock: () => () => void } | undefined, commitFailures: [] as string[] }));
+vi.mock('@libsql/client', async importOriginal => {
+  const actual = await importOriginal<typeof LibsqlClient>();
+  return { ...actual, createClient: (config: Parameters<typeof actual.createClient>[0]) => {
+    const client = actual.createClient(config), execute = client.execute.bind(client), transaction = client.transaction.bind(client);
+    client.execute = (async (statement: Parameters<typeof execute>[0]) => {
+      const refuse = libsql.refuse;
+      if (statement !== refuse?.sql) return execute(statement);
+      libsql.refuse = undefined;
+      // Load the schema first, so the lock refuses the statement's step, not its prepare.
+      await execute('SELECT 1 FROM sqlite_master LIMIT 1');
+      const unlock = refuse.lock();
+      try { return await execute(statement); } finally { unlock(); }
+    }) as typeof client.execute;
+    client.transaction = (async (mode?: Parameters<typeof transaction>[0]) => {
+      const tx = await transaction(mode), executeMultiple = tx.executeMultiple.bind(tx);
+      tx.executeMultiple = async (sql: string) => {
+        try { return await executeMultiple(sql); }
+        catch (error) { if (sql === 'COMMIT') libsql.commitFailures.push((error as Error).message); throw error; }
+      };
+      return tx;
+    }) as typeof client.transaction;
+    return client;
+  } };
+});
 
 const roots: string[] = [], stores: RoutingHistory[] = [], routers: StickyRouter[] = [];
 async function directory() { const path = await mkdtemp(join(tmpdir(), 'grunt-routing-history-')); roots.push(path); return path; }
@@ -381,6 +411,24 @@ it('replaces a connection poisoned by a failed BEGIN without replaying observati
   } finally { child.stdin.end(); await exited; }
 });
 
+
+it('commits after startup schema DDL is refused by a sibling lock', async () => {
+  const path = await directory();
+  await (await open(path)).close();
+  const Database = createRequire(createRequire(import.meta.url).resolve('@libsql/client'))('libsql') as new (path: string) => { exec(sql: string): void, close(): void };
+  libsql.refuse = { sql: "CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '')", lock: () => {
+    const sibling = new Database(join(path, 'routing-history.db'));
+    sibling.exec('BEGIN EXCLUSIVE');
+    return () => { sibling.exec('ROLLBACK'); sibling.close(); };
+  } };
+  const history = await open(path);
+  expect(libsql.refuse).toBeUndefined();
+  libsql.commitFailures = [];
+  await history.record('kilo', 'interactive-text', true, 10000);
+  // The refused DDL must not stay attached to the connection that later commits.
+  expect(libsql.commitFailures).toEqual([]);
+  expect((await history.snapshot(11000)).performance.find(row => row.profile === 'all')!.value.bandit.wins).toBe(1);
+});
 
 it('retries startup metadata reads behind a short exclusive sibling writer without resetting observations', async () => {
   const path = await directory(), history = await open(path);

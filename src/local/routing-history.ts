@@ -65,16 +65,14 @@ const backoffCodes = new Set<ErrorCode>(['quota', 'upstream', 'timeout', 'refuse
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const CONTENTION_RETRY_MS = 2000;
 const unsafe = () => new Error('Routing history requires bounded private local state');
-// Retries a read that a sibling process's write lock refuses, for up to CONTENTION_RETRY_MS.
-async function contended<T>(read: () => Promise<T>): Promise<T> {
-  const deadline = Date.now() + CONTENTION_RETRY_MS;
-  for (let attempt = 0; ; attempt++) {
-    try { return await read(); }
-    catch (error) {
-      if (Date.now() >= deadline || !['SQLITE_BUSY', 'SQLITE_LOCKED'].includes(String((error as { code?: unknown }).code))) throw error;
-      await new Promise(resolve => setTimeout(resolve, Math.min(25, 2 ** (attempt + 1))));
-    }
-  }
+const contention = (error: unknown) => ['SQLITE_BUSY', 'SQLITE_LOCKED'].includes(String((error as { code?: unknown }).code));
+// Yields instead of blocking the event loop while a sibling process holds the lock.
+const pause = (attempt: number) => new Promise(resolve => setTimeout(resolve, Math.min(25, 2 ** (attempt + 1))));
+async function connect(path: string): Promise<Client> {
+  const { createClient } = await import('@libsql/client');
+  const client = createClient({ url: pathToFileURL(path).href, concurrency: 1 });
+  try { await client.execute('PRAGMA busy_timeout=0'); } catch (error) { client.close(); throw error; }
+  return client;
 }
 
 export function nextRoutingPerformance(
@@ -333,43 +331,26 @@ export class RoutingHistory {
       const stat = await file.stat();
       if (!stat.isFile() || !hasOwnerMode(stat, 0o600) || stat.nlink !== 1 || stat.size > 2 * 1024 * 1024) throw unsafe();
     } finally { await file.close(); }
-    const { createClient } = await import('@libsql/client');
-    let client = createClient({ url: pathToFileURL(path).href, concurrency: 1 });
+    const history = new RoutingHistory(await connect(path), path);
     try {
-      await client.execute('PRAGMA busy_timeout=0');
-      const { version, journalMode } = await (async () => {
-        const deadline = Date.now() + CONTENTION_RETRY_MS;
-        for (let attempt = 0; ; attempt++) {
-          try {
-            const mode = (await client.execute('PRAGMA journal_mode')).rows[0]?.journal_mode;
-            const version = Number((await client.execute('PRAGMA user_version')).rows[0]?.user_version);
-            return { version, journalMode: String(mode).toLowerCase() };
-          } catch (error) {
-            if (Date.now() >= deadline || !['SQLITE_BUSY', 'SQLITE_LOCKED'].includes(String((error as { code?: unknown }).code))) throw error;
-            // Retry only idempotent metadata reads. A failed native read can
-            // leave a statement attached, so start with a fresh connection.
-            client.close();
-            client = createClient({ url: pathToFileURL(path).href, concurrency: 1 });
-            await client.execute('PRAGMA busy_timeout=0');
-            await new Promise(resolve => setTimeout(resolve, Math.min(25, 2 ** (attempt + 1))));
-          }
-        }
-      })();
-      if (journalMode !== 'delete') await client.execute('PRAGMA journal_mode=DELETE');
+      // Only idempotent statements are retried here.
+      const { version, journalMode } = await history.contended(async client => {
+        const mode = (await client.execute('PRAGMA journal_mode')).rows[0]?.journal_mode;
+        const version = Number((await client.execute('PRAGMA user_version')).rows[0]?.user_version);
+        return { version, journalMode: String(mode).toLowerCase() };
+      });
+      if (journalMode !== 'delete') await history.client.execute('PRAGMA journal_mode=DELETE');
       if (version !== 0 && version !== 1 && version !== 2) throw unsafe();
-      if (version < 2) await client.batch([
+      if (version < 2) await history.client.batch([
         'CREATE TABLE IF NOT EXISTS routing_performance (source TEXT NOT NULL, profile TEXT NOT NULL, value TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(source,profile))',
         'CREATE TABLE IF NOT EXISTS routing_backoff (source TEXT PRIMARY KEY, value TEXT NOT NULL, at REAL NOT NULL)',
         "DELETE FROM routing_backoff WHERE source='kilo' AND json_valid(value) AND json_extract(value,'$.code')='quota' AND (SELECT user_version FROM pragma_user_version)<2",
         'PRAGMA user_version=2'
       ], 'write');
       // A sibling process can hold the write lock briefly; these schema statements retry like the reads above.
-      await contended(() => client.execute("CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '')"));
-    } catch (error) { client.close(); throw error; }
-    const history = new RoutingHistory(client, path);
-    try {
+      await history.contended(client => client.execute("CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '')"));
       const columns = 'PRAGMA table_info(routing_input_limit)';
-      if (!(await contended(() => client.execute(columns))).rows.some(row => row.name === 'revision')) {
+      if (!(await history.contended(client => client.execute(columns))).rows.some(row => row.name === 'revision')) {
         await history.run(() => history.transaction(async tx => {
           // Another connection may have migrated the table while we waited for the write lock.
           if (!(await tx.execute(columns)).rows.some(row => row.name === 'revision')) {
@@ -377,8 +358,8 @@ export class RoutingHistory {
           }
         }));
       }
-      await contended(() => client.execute('CREATE TABLE IF NOT EXISTS routing_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'));
-      if (!(await contended(() => client.execute({ sql: 'SELECT 1 FROM routing_meta WHERE key=?', args: [INPUT_LIMIT_RESET] }))).rows.length) {
+      await history.contended(client => client.execute('CREATE TABLE IF NOT EXISTS routing_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'));
+      if (!(await history.contended(client => client.execute({ sql: 'SELECT 1 FROM routing_meta WHERE key=?', args: [INPUT_LIMIT_RESET] }))).rows.length) {
         await history.run(() => history.transaction(async tx => {
           // Earlier versions also learned limits from replies cut at the output
           // limit. Those rows cannot be told apart, so drop them all once; an
@@ -391,6 +372,21 @@ export class RoutingHistory {
       return history;
     } catch (error) { await history.close(); throw error; }
   }
+  // Retries a statement that a sibling process's lock refuses, for up to CONTENTION_RETRY_MS.
+  // SQLite keeps a statement refused at its lock step resumable and libsql never resets it.
+  // A refused write such as BEGIN or CREATE TABLE IF NOT EXISTS then fails every later COMMIT
+  // on that connection with "SQL statements in progress", so each retry uses a fresh connection.
+  private async contended<T>(statement: (client: Client) => Promise<T>, deadline = performance.now() + CONTENTION_RETRY_MS): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try { return await statement(this.client); }
+      catch (error) {
+        if (performance.now() >= deadline || !contention(error)) throw error;
+        this.client.close();
+        this.client = await connect(this.path);
+        await pause(attempt);
+      }
+    }
+  }
   private run<T>(work: () => Promise<T>): Promise<T> {
     if (this.closed) return Promise.reject(unsafe());
     const next = this.serial.pending.catch(() => {}).then(work);
@@ -398,23 +394,9 @@ export class RoutingHistory {
     return next;
   }
   private async transaction<T>(work: (tx: Transaction) => Promise<T>): Promise<T> {
-    let tx: Transaction | undefined;
     const deadline = performance.now() + CONTENTION_RETRY_MS;
-    for (let attempt = 0; ; attempt++) {
-      try { tx = await this.client.transaction('write'); break; }
-      catch (error) {
-        if (performance.now() >= deadline || !['SQLITE_BUSY', 'SQLITE_LOCKED'].includes(String((error as { code?: unknown }).code))) throw error;
-        // libsql can retain the failed BEGIN statement on this connection, so a
-        // later COMMIT reports statements in progress even after the lock ends.
-        // No work() has run: discard only the poisoned connection before retry.
-        this.client.close();
-        const { createClient } = await import('@libsql/client');
-        this.client = createClient({ url: pathToFileURL(this.path).href, concurrency: 1 });
-        await this.client.execute('PRAGMA busy_timeout=0');
-        // Yield instead of blocking the event loop while a sibling commits.
-        await new Promise(resolve => setTimeout(resolve, Math.min(25, 2 ** (attempt + 1))));
-      }
-    }
+    // No work() has run before BEGIN succeeds, so a refused BEGIN is safe to retry.
+    const tx = await this.contended(client => client.transaction('write'), deadline);
     try {
       const result = await work(tx);
       for (let attempt = 0; ; attempt++) {
@@ -425,10 +407,10 @@ export class RoutingHistory {
           await tx.executeMultiple('COMMIT');
           return result;
         } catch (error) {
-          if (performance.now() >= deadline || !['SQLITE_BUSY', 'SQLITE_LOCKED'].includes(String((error as { code?: unknown }).code))) throw error;
+          if (performance.now() >= deadline || !contention(error)) throw error;
           // DELETE-journal readers may outlive BEGIN IMMEDIATE and block only
           // the final exclusive lock. Never replay the completed observations.
-          await new Promise(resolve => setTimeout(resolve, Math.min(25, 2 ** (attempt + 1))));
+          await pause(attempt);
         }
       }
     } finally {
