@@ -22,7 +22,7 @@ import {
   servesEnoughContext,
   setupDeclarativeApi
 } from './declarative-api.js';
-import { servedContext } from '../model-gate.js';
+import { dispatchGate, forgetServedContexts, SERVED_CONTEXT_TTL_MS, servedContext } from '../model-gate.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { configure } from './main.js';
 import { readDeclarativeProviderGrant, writeDeclarativeProviderGrant } from './provider-grant.js';
@@ -1487,4 +1487,181 @@ it('reads the provider catalog context on both sides of the 128K floor and recor
   // A row without a published size falls back to the registry record.
   expect(servesEnoughContext({ id: 'other/model:free' }, 'promo-free')).toBe(true);
   expect(servedContext('promo-free', 'other/model:free')).toBeUndefined();
+});
+
+it('reuses cached preflight metadata while applying per-dispatch gate and model rotation', async () => {
+  const { migratedAdapter } = await import('./fixtures/declarative-transport.js');
+  const base: DeclarativeAdapter = {
+    ...migratedAdapter('millionseek'),
+    declarative: {
+      ...migratedAdapter('millionseek').declarative,
+      stream: false,
+      account: undefined,
+      catalog: undefined
+    }
+  };
+  const mixedAdapter: DeclarativeAdapter = {
+    ...base,
+    model: 'deepseek-v4.1-flash-free',
+    models: ['deepseek-v4.1-flash-free', 'big-pickle'],
+    declarative: { ...base.declarative, stream: false, preflightCacheMs: 60_000 }
+  };
+  const registry: Registry = {
+    ...bundledRegistry,
+    adapters: [mixedAdapter]
+  };
+  const clock = Date.parse('2026-12-02T15:00:00Z');
+  const headers = {
+    'x-quota-limit': '500000000',
+    'x-quota-used': '0',
+    'x-quota-remaining': '500000000',
+    'x-quota-reset': '2026-12-03T00:00:00.000Z'
+  };
+  const statusPayload = {
+    updated_at: new Date(clock).toISOString(),
+    base_daily_tokens: 100000000,
+    model: { id: 'deepseek-v4.1-flash-free', context_length: 198000, max_output_tokens: 65536, tools: true },
+    allowance: { reset: '00:00 UTC', session_limit: 5, daily_tokens: 500000000 }
+  };
+  await recordDataSharingConsent(directory, ['millionseek']);
+  let modelsFetches = 0;
+  const dispatchedModels: string[] = [];
+  const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/api/status')) return Response.json(statusPayload);
+    if (url.endsWith('/v1/models')) {
+      modelsFetches++;
+      return Response.json({
+        data: [
+          { id: 'deepseek-v4.1-flash-free', owned_by: '100milionseek', context_length: 198000, max_output_tokens: 65536, quota_multiplier: 1, price_label: '1x price' },
+          { id: 'big-pickle', owned_by: '100milionseek', context_length: 198000, max_output_tokens: 65536, quota_multiplier: 1, price_label: '1x price' }
+        ]
+      }, { headers });
+    }
+    if (url.endsWith('/v1/chat/completions')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { model?: string };
+      if (body.model) dispatchedModels.push(body.model);
+      return Response.json({
+        model: body.model,
+        choices: [{ message: { role: 'assistant', content: `ok:${body.model}` }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8, cost: 0 }
+      }, { headers });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const source = new DeclarativeApi('millionseek', {
+    adapter: () => mixedAdapter,
+    registry: () => registry,
+    directory,
+    fetcher,
+    now: () => clock,
+    loadGrant: async () => ({ base_url: 'https://100milionseek.top', token: 'synthetic-millionseek-key' })
+  });
+  const req: ModelRequest = { model: 'grunt', cwd: directory, messages: [{ role: 'user', content: 'hi' }], tools: [], stream: false };
+  try {
+    // First dispatch populates the preflight cache in vanilla mode (deepseek only).
+    const first = await dispatchGate.run({ allowExperimental: false }, () => source.complete(req, AbortSignal.timeout(2000)));
+    expect(first.text).toBe('ok:deepseek-v4.1-flash-free');
+    // Second dispatch hits the preflight cache under experimental mode with reversed pickOrder: must pick big-pickle without re-fetching /models.
+    const second = await dispatchGate.run({ allowExperimental: true, pickOrder: models => [...models].reverse() }, () => source.complete(req, AbortSignal.timeout(2000)));
+    expect(second.text).toBe('ok:big-pickle');
+    // Third dispatch hits the preflight cache in vanilla mode again: must stay on deepseek-v4.1-flash-free.
+    const third = await dispatchGate.run({ allowExperimental: false }, () => source.complete(req, AbortSignal.timeout(2000)));
+    expect(third.text).toBe('ok:deepseek-v4.1-flash-free');
+    expect(modelsFetches).toBe(1);
+    expect(dispatchedModels).toEqual(['deepseek-v4.1-flash-free', 'big-pickle', 'deepseek-v4.1-flash-free']);
+  } finally {
+    await source.close();
+  }
+});
+
+it('rechecks a stale below-floor catalog reading in vanilla HTTP routing without sending inference before context qualifies', async () => {
+  forgetServedContexts();
+  const { migratedAdapter } = await import('./fixtures/declarative-transport.js');
+  const base: DeclarativeAdapter = {
+    ...migratedAdapter('millionseek'),
+    declarative: {
+      ...migratedAdapter('millionseek').declarative,
+      stream: false,
+      account: undefined,
+      catalog: undefined
+    }
+  };
+  let clock = Date.parse('2026-12-02T15:00:00Z');
+  vi.spyOn(Date, 'now').mockImplementation(() => clock);
+  const registry: Registry = { ...bundledRegistry, adapters: [base] };
+  const headers = {
+    'x-quota-limit': '500000000',
+    'x-quota-used': '0',
+    'x-quota-remaining': '500000000',
+    'x-quota-reset': '2026-12-03T00:00:00.000Z'
+  };
+  await recordDataSharingConsent(directory, ['millionseek']);
+  let contextLength = 64000;
+  let modelsReads = 0;
+  let chatCalls = 0;
+  const fetcher = vi.fn<typeof fetch>(async input => {
+    const url = String(input);
+    if (url.endsWith('/api/status')) {
+      return Response.json({
+        updated_at: new Date(clock).toISOString(),
+        base_daily_tokens: 100000000,
+        model: { id: base.model, context_length: contextLength, max_output_tokens: 65536, tools: true },
+        allowance: { reset: '00:00 UTC', session_limit: 5, daily_tokens: 500000000 }
+      });
+    }
+    if (url.endsWith('/v1/models')) {
+      modelsReads++;
+      return Response.json({
+        data: [{ id: base.model, owned_by: '100milionseek', context_length: contextLength, max_output_tokens: 65536, quota_multiplier: 1, price_label: '1x price' }]
+      }, { headers });
+    }
+    if (url.endsWith('/v1/chat/completions')) {
+      chatCalls++;
+      return Response.json({
+        model: base.model,
+        choices: [{ message: { role: 'assistant', content: 'restored' }, finish_reason: 'stop' }],
+        usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8, cost: 0 }
+      }, { headers });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const source = new DeclarativeApi('millionseek', {
+    adapter: () => base,
+    registry: () => registry,
+    directory,
+    fetcher,
+    now: () => clock,
+    loadGrant: async () => ({ base_url: 'https://100milionseek.top', token: 'synthetic-millionseek-key' })
+  });
+  const pool = new Sources([source], { registry: () => registry, now: () => clock });
+  const app = createLocalApp(pool);
+  const send = () => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }] })
+  });
+  try {
+    // Initial below-floor reading blocks inference.
+    expect((await send()).status).toBe(429);
+    expect(modelsReads).toBe(1);
+    expect(chatCalls).toBe(0);
+
+    // Once the below-floor reading goes stale, vanilla refreshes /v1/models on demand and still blocks inference while < 128K.
+    clock += SERVED_CONTEXT_TTL_MS + 61_000;
+    expect((await send()).status).toBe(429);
+    expect(modelsReads).toBe(2);
+    expect(chatCalls).toBe(0);
+
+    // Provider restores >= 128K context; after staleness, vanilla refreshes /v1/models and serves without needing a named request.
+    contextLength = 200000;
+    clock += SERVED_CONTEXT_TTL_MS + 61_000;
+    const restored = await send();
+    expect(restored.status).toBe(200);
+    expect(modelsReads).toBe(3);
+    expect(chatCalls).toBe(1);
+  } finally {
+    forgetServedContexts();
+    await pool.close();
+  }
 });

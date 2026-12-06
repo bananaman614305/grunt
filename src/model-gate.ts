@@ -1,10 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Model admission by measured quality (docs/router.md, "Model gate").
-// A model routes at full weight only when a public coding leaderboard scores it
-// within BENCHMARK_MARGIN points of DeepSeek V4.1 Flash on the same board and
-// it serves at least MIN_SERVED_CONTEXT tokens. A model with no score routes on
-// a small trial share; live outcomes then promote or demote it (src/local/live-admission.ts).
+// Vanilla automatic routing admits only models scored by a public coding
+// leaderboard within BENCHMARK_MARGIN points of DeepSeek V4.1 Flash with at
+// least MIN_SERVED_CONTEXT tokens of served context. Setting
+// GRUNT_EXPERIMENTAL_MODELS=1 also admits unbenchmarked/trial models while
+// keeping rejected models blocked and explicit named requests unaffected.
 
 export const MIN_SERVED_CONTEXT = 128_000;
 export const BENCHMARK_MARGIN = 10;
@@ -175,17 +176,40 @@ export function gradeModel(model: string, records: readonly ModelRecord[], serve
   return withRecord({ grade: 'admitted', reason: `${benchmark.board} ${benchmark.score} (DeepSeek V4.1 Flash ${benchmark.reference})` });
 }
 
-// The lane an automatic dispatch runs in. A full-weight dispatch may serve only
-// models in the full lane, a trial dispatch only trial models, so a route never
-// serves an unscored model on full-weight traffic. Explicit requests, probes and
-// setup run outside any lane and may use every routable model.
-export type DispatchLane = 'full' | 'trial';
-export interface LaneContext {
-  lane: DispatchLane;
-  laneOf: (route: string, model: string) => DispatchLane | undefined;
-  // Called for every provider request the dispatch makes, with the model it asked for.
-  dispatched?: (model: string) => void;
-  // Called when an adapter verifies the model that actually answered.
-  served?: (model: string) => void;
+// Gate for an automatic dispatch. Vanilla automatic routing serves only
+// benchmark-admitted models (`grade === 'admitted'`). When
+// GRUNT_EXPERIMENTAL_MODELS=1 is enabled, `allowExperimental` also admits
+// unbenchmarked/trial models (`grade === 'trial'`), and `pickOrder` lets
+// mixed multi-model routes sample across all eligible models so experimental
+// models receive real traffic. Explicit requests, probes and setup run outside
+// any gate and may use every non-rejected model.
+export interface DispatchGateContext {
+  allowExperimental: boolean;
+  pickOrder?: (models: string[]) => string[];
 }
-export const dispatchLane = new AsyncLocalStorage<LaneContext>();
+export const dispatchGate = new AsyncLocalStorage<DispatchGateContext>();
+
+export const ADMISSION_REASON_MAX = 400;
+export function describeRouteAdmission(
+  grades: readonly { model: string; verdict: ModelVerdict }[],
+  experimentalModels = false
+): { grade: 'admitted' | 'experimental'; reason: string } | undefined {
+  const admitted = grades.filter(entry => entry.verdict.grade === 'admitted');
+  const trial = grades.filter(entry => entry.verdict.grade === 'trial');
+  if (!admitted.length && !trial.length) return undefined;
+  const format = (entries: readonly { model: string; verdict: ModelVerdict }[]) =>
+    entries.map(entry => entries.length === 1 && !(admitted.length && experimentalModels && trial.length)
+      ? entry.verdict.reason
+      : `${entry.model}: ${entry.verdict.reason}`).join('; ');
+  const truncate = (text: string) => text.length > ADMISSION_REASON_MAX ? `${text.slice(0, ADMISSION_REASON_MAX - 1)}…` : text;
+  if (admitted.length) {
+    const reason = experimentalModels && trial.length
+      ? `${format(admitted)}; experimental ${format(trial)}`
+      : format(admitted);
+    return { grade: 'admitted', reason: truncate(reason) };
+  }
+  const reason = experimentalModels
+    ? format(trial)
+    : `skipped in vanilla (${format(trial)}); set GRUNT_EXPERIMENTAL_MODELS=1 to enable`;
+  return { grade: 'experimental', reason: truncate(reason) };
+}

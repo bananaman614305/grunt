@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp, decode } from './api.js';
 import { idleEvents, opencodeCatalog } from './fixtures/opencode-events.js';
@@ -260,7 +261,7 @@ it('falls back to OpenCode for automatic tool requests when the native route is 
   const { driver, prompts } = backend(async () => reply((await callEcho()).content[0].text));
   const native = { id: 'kilo', supportsFunctionTools: true, available: async () => true,
     complete: vi.fn(async () => { throw new SourceError('quota', 'Synthetic quota', 60); }) };
-  const pool = new Sources([driver, native], { registry: () => bundledRegistry, random: () => 0.99 });
+  const pool = new Sources([driver, native], { registry: () => admitListed(bundledRegistry), experimentalModels: true, random: () => 0.99 });
   try {
     const fallback = await pool.complete({ ...request, model: 'grunt' }, AbortSignal.timeout(3000));
     expect(native.complete).toHaveBeenCalledOnce();

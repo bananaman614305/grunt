@@ -14,6 +14,7 @@ import {
   bundledModels,
   bundledRegistry,
   disabledAdapters,
+  hasStaleContextRecheck,
   isDeclarativeAdapter,
   isPublicDnsHostname,
   knownAdapters,
@@ -23,7 +24,7 @@ import {
   safePublicHttpsOrigin
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
-import { benchmarkRejects, dispatchLane, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
+import { benchmarkRejects, dispatchGate, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
 import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -466,6 +467,18 @@ function dailyAllowance(config: DeclarativeDailyQuota, body: unknown, headers: H
   return { startedAt, resetAt, limit, used, remaining };
 }
 
+interface PreflightEvidence {
+  adapter: DeclarativeAdapter;
+  grant: FreeApiGrant;
+  candidates?: { model: string; limits?: ModelTokenLimits }[];
+  fixedModel?: string;
+  accountLimits?: ModelTokenLimits;
+  catalogBody?: Record<string, unknown>;
+  allowance?: DailyAllowance;
+  offerDeadline?: number;
+  checkedAvailability: boolean;
+}
+
 interface VerifiedAccess {
   adapter: DeclarativeAdapter;
   model: string;
@@ -514,7 +527,7 @@ export class DeclarativeApi implements Source {
   private readonly metadata = new MetadataFlights();
   private quota?: DailyAllowance;
   private observed?: ObservedQuota;
-  private cached: { key: string; at: number; access: VerifiedAccess } | undefined;
+  private cached: { key: string; at: number; evidence: PreflightEvidence } | undefined;
   private catalog: { key: string; until: number; metadata: { body: Record<string, unknown>; headers: Headers } } | undefined;
   private catalogCeiling: { adapter: DeclarativeAdapter; tokens: number; until: number } | undefined;
   private accountAllowance: { key: string; value: AccountAllowance } | undefined;
@@ -594,7 +607,7 @@ export class DeclarativeApi implements Source {
   private assertActiveEntry(expected: DeclarativeAdapter, model?: string): void {
     const current = this.entry();
     if (!current || declarativeRetired(current, this.now) || !sameDeclarativeEntry(expected, current)
-      || model !== undefined && !dispatchLane.exit(() => admittedModels(current, this.options.registry?.())).includes(model)) {
+      || model !== undefined && !dispatchGate.exit(() => admittedModels(current, this.options.registry?.())).includes(model)) {
       throw new SourceError('refused', `${this.id} declarative free offer expired or changed before connection`);
     }
     if (model !== undefined && !admittedModels(current, this.options.registry?.()).includes(model)) throw noModelRefusal(`${this.id} has no admitted live model`);
@@ -692,10 +705,15 @@ export class DeclarativeApi implements Source {
   private async compatibleModel(adapter: DeclarativeAdapter, grant: FreeApiGrant, signal?: AbortSignal, rejected?: string): Promise<{ model: string; limits?: ModelTokenLimits } | undefined> {
     const config = adapter.declarative.compatibleApi!;
     const path = config.catalogAvailabilityPath;
-    if (!path) return { model: adapter.model };
+    if (!path) {
+      if (dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(adapter.model)) {
+        throw noModelRefusal(`${this.id} has no admitted live model`);
+      }
+      return { model: adapter.model };
+    }
     const { body } = await this.readModelCatalog(adapter, grant, async shared => ({
       body: await this.readCompatibleMetadata(grant, path, 'models', shared), headers: new Headers()
-    }), signal, rejected !== undefined);
+    }), signal, rejected !== undefined || hasStaleContextRecheck(adapter, this.options.registry?.()));
     const { data } = body;
     if (!Array.isArray(data)) return;
     const liveRows = data.map(object).filter(row => {
@@ -741,7 +759,11 @@ export class DeclarativeApi implements Source {
     const grant = await this.compatibleGrant(adapter).catch(() => undefined);
     signal.throwIfAborted();
     if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
-    if (!grant) throw new SourceError('logged_out', `${this.id} access is not configured. Run: usegrunt add ${this.id}`);
+    if (!grant) {
+      const missing = new SourceError('logged_out', `${this.id} access is not configured. Run: usegrunt add ${this.id}`);
+      missing.failureCause = 'unconfigured';
+      throw missing;
+    }
     this.assertActiveEntry(adapter);
     // A cached allowance read never stops a request; the provider decides.
     const selected = await this.compatibleModel(adapter, grant, signal, rejected);
@@ -848,25 +870,70 @@ export class DeclarativeApi implements Source {
     if (config.directKeyPrefix && new URL(grant.base_url).hostname !== SQUIRE_EGRESS_HOST
       && (!grant.token.startsWith(config.directKeyPrefix) || !/^[A-Za-z0-9_-]+$/.test(grant.token.slice(config.directKeyPrefix.length)))) return undefined;
 
-    if (!config.dailyQuota) return this.checkMetadata(adapter, grant, availability, caller, rejected);
+    const staleContext = hasStaleContextRecheck(adapter, this.options.registry?.());
+    if (!config.dailyQuota) {
+      const evidence = await this.checkMetadata(adapter, grant, availability, caller, rejected !== undefined || staleContext);
+      return evidence && this.selectVerifiedAccess(evidence, rejected);
+    }
     const now = this.now;
     const key = JSON.stringify([credentialFingerprint(grant), declarativeFingerprint(adapter)]);
     const cached = this.cached;
-    if (!rejected && cached?.key === key && config.preflightCacheMs && now >= cached.at && now - cached.at < config.preflightCacheMs
-      && now < (cached.access.allowance?.resetAt ?? Infinity)) return cached.access;
-    const access = await this.metadata.run(JSON.stringify([key, rejected]), signal => this.checkMetadata(adapter, grant, availability, signal, rejected), caller,
+    if (!rejected && !staleContext && cached?.key === key && config.preflightCacheMs && now >= cached.at && now - cached.at < config.preflightCacheMs
+      && now < (cached.evidence.allowance?.resetAt ?? Infinity)
+      && (!availability || !config.account?.availabilityOnly || cached.evidence.checkedAvailability)) {
+      return this.selectVerifiedAccess(cached.evidence, rejected);
+    }
+    const flightKey = JSON.stringify([key, availability && Boolean(config.account?.availabilityOnly), rejected !== undefined || staleContext]);
+    const evidence = await this.metadata.run(flightKey, signal => this.checkMetadata(adapter, grant, availability, signal, rejected !== undefined || staleContext), caller,
       config.dailyQuota.from === 'modelsHeaders' ? 10000 : 5000);
-    if (access && config.preflightCacheMs) this.cached = { key, at: this.now, access };
-    return access;
+    if (evidence && config.preflightCacheMs) this.cached = { key, at: this.now, evidence };
+    return evidence && this.selectVerifiedAccess(evidence, rejected);
   }
 
-  private async checkMetadata(adapter: DeclarativeAdapter, grant: FreeApiGrant, availability: boolean, caller?: AbortSignal, rejected?: string): Promise<VerifiedAccess | undefined> {
+  private selectVerifiedAccess(evidence: PreflightEvidence, rejected?: string): VerifiedAccess | undefined {
+    const { adapter, grant, allowance, offerDeadline, accountLimits, catalogBody } = evidence;
+    // Recheck expiry, retirement, and entry identity on every dispatch so a
+    // cached preflight can never dispatch an expired or replaced entry.
+    const latest = this.entry();
+    if (!latest || declarativeRetired(latest, this.now) || this.now >= (offerDeadline ?? Infinity) || !sameDeclarativeEntry(adapter, latest)) return undefined;
+    if (allowance?.remaining === 0) throw this.exhausted(allowance);
+
+    let model: string;
+    let catalogLimits: ModelTokenLimits | undefined;
+    if (evidence.candidates !== undefined) {
+      const available = rejected ? evidence.candidates.filter(entry => entry.model !== rejected) : evidence.candidates;
+      const selected = preferredLiveModel(adapter, adapter.models ?? [adapter.model], available.map(entry => entry.model), this.options.registry?.());
+      if (!selected) throw noModelRefusal(`${this.id} has no admitted live model`);
+      model = selected;
+      catalogLimits = available.find(entry => entry.model === selected)?.limits;
+    } else {
+      model = evidence.fixedModel ?? adapter.model;
+      if (dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(model)) {
+        throw noModelRefusal(`${this.id} has no admitted live model`);
+      }
+    }
+
+    const catalogInputCeiling = inputCeiling(catalogLimits?.contextWindow);
+    this.observeCatalogCeiling(adapter, catalogInputCeiling, catalogBody);
+    const contextWindow = catalogLimits?.contextWindow ?? accountLimits?.contextWindow;
+    const maxOutputTokens = catalogLimits?.maxOutputTokens ?? accountLimits?.maxOutputTokens;
+    const limits: ModelTokenLimits | undefined = contextWindow !== undefined || maxOutputTokens !== undefined
+      ? {
+          ...(contextWindow === undefined ? {} : { contextWindow }),
+          ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
+        }
+      : undefined;
+    return { adapter, model, grant, ...(limits ? { limits } : {}), ...(catalogInputCeiling === undefined ? {} : { catalogInputCeiling }),
+      ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
+  }
+
+  private async checkMetadata(adapter: DeclarativeAdapter, grant: FreeApiGrant, availability: boolean, caller?: AbortSignal, refreshCatalog = false): Promise<PreflightEvidence | undefined> {
     const config = adapter.declarative;
     const quota = config.dailyQuota;
     let allowance: DailyAllowance | undefined;
-    let model = adapter.model;
+    let fixedModel = adapter.model;
+    let candidates: { model: string; limits?: ModelTokenLimits }[] | undefined;
     let accountLimits: ModelTokenLimits | undefined;
-    let catalogLimits: ModelTokenLimits | undefined;
     let catalogBody: Record<string, unknown> | undefined;
     const read = async (path: string, endpoint: 'account' | 'models', maxBytes?: number, requestSignal = caller) => {
       if (!safeApiPath(path)) throw new SourceError('refused', 'Invalid declarative metadata path');
@@ -894,13 +961,13 @@ export class DeclarativeApi implements Source {
     const publicOffer = config.freeOfferGate ? await this.checkPublicOffer(adapter, caller) : undefined;
     if (config.freeOfferGate && !publicOffer) return undefined;
     const offerDeadline = publicOffer?.deadline;
-    if (publicOffer) model = publicOffer.model;
+    if (publicOffer) fixedModel = publicOffer.model;
     if (quota?.from !== 'account' && !await checkAccount()) return undefined;
     const path = config.modelsEndpoint;
     if (path) {
       const { body: catalog, headers } = quota || config.catalog?.freshness
         ? await read(path, 'models', MODELS_MAX_BYTES)
-        : await this.readModelCatalog(adapter, grant, signal => read(path, 'models', MODELS_MAX_BYTES, signal), caller, rejected !== undefined);
+        : await this.readModelCatalog(adapter, grant, signal => read(path, 'models', MODELS_MAX_BYTES, signal), caller, refreshCatalog);
       if (!Array.isArray(catalog.data)) return undefined;
       catalogBody = catalog;
       const rows = catalog.data.map(object);
@@ -908,7 +975,7 @@ export class DeclarativeApi implements Source {
       for (const { id } of rows) counts.set(id, (counts.get(id) ?? 0) + 1);
       const offers = rows.filter(row => {
         const id = row.id;
-        if (typeof id !== 'string' || !id.trim() || id === rejected || counts.get(id) !== 1) return false;
+        if (typeof id !== 'string' || !id.trim() || counts.get(id) !== 1) return false;
         // Provider-specific offer gates and consent can bind a route to an exact alias.
         if (publicOffer && id !== publicOffer.model) return false;
         if (config.catalog && !matchesMetadata(config.catalog, row, headers, this.now)) return false;
@@ -923,10 +990,11 @@ export class DeclarativeApi implements Source {
         return (config.zeroPriceCheck === 'none' && row.is_free !== false && row.free !== false && !hasNonZeroMonetaryField(row))
           || isCatalogOfferZeroPrice(row, config.minContextLength, this.now, config.catalog?.equals?.['pricing.free'] === true);
       });
-      const selected = preferredLiveModel(adapter, adapter.models ?? [adapter.model], offers.map(offer => String(offer.id)), this.options.registry?.());
-      if (!selected) throw noModelRefusal(`${this.id} has no admitted live model`);
-      model = selected;
-      catalogLimits = extractCatalogTokenLimits(offers.find(offer => String(offer.id) === selected));
+      candidates = offers.map(offer => {
+        const limits = extractCatalogTokenLimits(offer);
+        return { model: String(offer.id), ...(limits ? { limits } : {}) };
+      });
+      if (!candidates.length) throw noModelRefusal(`${this.id} has no admitted live model`);
       if (quota?.from === 'modelsHeaders') allowance = this.observeDailyQuota(quota, catalog, headers);
     }
     if (quota?.from === 'account' && !await checkAccount()) return undefined;
@@ -937,18 +1005,16 @@ export class DeclarativeApi implements Source {
     if (!latest || declarativeRetired(latest, this.now) || this.now >= (offerDeadline ?? Infinity) || !sameDeclarativeEntry(adapter, latest)) return undefined;
     if (quota && !allowance) return undefined;
     if (allowance?.remaining === 0) throw this.exhausted(allowance);
-    const catalogInputCeiling = inputCeiling(catalogLimits?.contextWindow);
-    this.observeCatalogCeiling(adapter, catalogInputCeiling, catalogBody);
-    const contextWindow = catalogLimits?.contextWindow ?? accountLimits?.contextWindow;
-    const maxOutputTokens = catalogLimits?.maxOutputTokens ?? accountLimits?.maxOutputTokens;
-    const limits: ModelTokenLimits | undefined = contextWindow !== undefined || maxOutputTokens !== undefined
-      ? {
-          ...(contextWindow === undefined ? {} : { contextWindow }),
-          ...(maxOutputTokens === undefined ? {} : { maxOutputTokens })
-        }
-      : undefined;
-    return { adapter, model, grant, ...(limits ? { limits } : {}), ...(catalogInputCeiling === undefined ? {} : { catalogInputCeiling }),
-      ...(allowance ? { allowance } : {}), ...(offerDeadline !== undefined ? { offerDeadline } : {}) };
+    return {
+      adapter,
+      grant,
+      checkedAvailability: availability,
+      ...(candidates !== undefined ? { candidates } : { fixedModel }),
+      ...(accountLimits ? { accountLimits } : {}),
+      ...(catalogBody ? { catalogBody } : {}),
+      ...(allowance ? { allowance } : {}),
+      ...(offerDeadline !== undefined ? { offerDeadline } : {})
+    };
   }
 
   private async checkPublicOffer(adapter: DeclarativeAdapter, caller?: AbortSignal) {
@@ -1010,7 +1076,7 @@ export class DeclarativeApi implements Source {
     try { return await this.completeOnce(request, caller, progress); }
     catch (error) {
       if (!(error instanceof ModelNotFound) || !error.model || caller.aborted) throw error;
-      if (this.cached?.access.model === error.model) this.cached = undefined;
+      this.cached = undefined;
       resetUncommittedStreamReply();
       return this.completeOnce(request, caller, progress, error.model);
     }

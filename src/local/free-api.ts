@@ -110,7 +110,11 @@ export class FreeApi implements Source {
     if (request.tools.some(tool => tool.type !== 'function')) throw new SourceError('upstream', 'Free API probe requires function tools');
     let grant: FreeApiGrant;
     try { grant = verifiedGrant ?? await this.grant(); }
-    catch { throw new SourceError('logged_out', `${this.id} access is not configured`); }
+    catch {
+      const missing = new SourceError('logged_out', `${this.id} access is not configured`);
+      missing.failureCause = 'unconfigured';
+      throw missing;
+    }
     const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? 180000);
     const signal = deadline.signal;
     const wantStream = this.options.allowStream !== false;

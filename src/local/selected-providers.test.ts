@@ -150,7 +150,7 @@ it('uses a validated Kilo model pool in setup and inference when Particle is abs
   feed.modelFamilies!.push({ family: 'Test model', aliases: [promoted] });
   const registry = validateRegistry(feed);
   const directory = await mkdtemp(join(tmpdir(), 'grunt-promoted-kilo-'));
-  const pool = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'kilo' }, () => registry);
+  const pool = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'kilo', GRUNT_EXPERIMENTAL_MODELS: '1' }, () => registry);
   const rows = ['unknown/unvetted:free', promoted].map(id => ({ ...billed().data[0], id }));
   const posted: string[] = [];
   const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {

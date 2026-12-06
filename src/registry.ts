@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { benchmarkRejects, dispatchLane, findModelRecord, gradeModel, modelRecordWarnings, readModelRecords, servedContextReading, type ModelRecord, type ModelVerdict } from './model-gate.js';
+import { benchmarkRejects, dispatchGate, findModelRecord, gradeModel, MIN_SERVED_CONTEXT, modelRecordWarnings, readModelRecords, servedContextReading, type ModelRecord, type ModelVerdict } from './model-gate.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
 export const DECLARATIVE_APP_INSTALL = 'declarative:app';
@@ -397,25 +397,58 @@ export function qualificationFingerprint(adapter: Adapter): string {
 function adapterModels(adapter: Adapter | undefined): string[] {
   return adapter?.models ?? (adapter?.model ? [adapter.model] : []);
 }
-// Every model the adapter lists, graded with the context its provider serves
-// when that is known, else the registry's value.
+// The models an adapter can actually dispatch. A DeclarativeApp with a pinned
+// `model` always sends that model even if `models` also lists others, and a
+// DeclarativeApi without catalog or offer-gate selection always sends `model`.
+export function selectableModels(adapter: Adapter | undefined): string[] {
+  if (!adapter) return [];
+  if (isDeclarativeAppAdapter(adapter)) return adapter.model ? [adapter.model] : (adapter.models ?? []);
+  if (isDeclarativeAdapter(adapter)) {
+    const config = adapter.declarative;
+    if (!config.modelsEndpoint && !config.freeOfferGate && !config.compatibleApi?.catalogAvailabilityPath) {
+      return [adapter.model];
+    }
+  }
+  return adapterModels(adapter);
+}
+// Every model the adapter can dispatch, graded with the context its provider
+// serves when that is known, else the registry's value.
 export function modelGrades(source: string | Adapter, registry: Registry = bundledRegistry): { model: string; verdict: ModelVerdict }[] {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
   const records = registry.modelFamilies ?? bundledModels;
-  return adapterModels(adapter).map(model => {
+  return selectableModels(adapter).map(model => {
     const reading = adapter ? servedContextReading(adapter.id, model) : undefined;
     return { model, verdict: gradeModel(model, records, reading?.stale ? undefined : reading?.tokens, reading?.stale) };
   });
 }
+// True when a benchmark-qualified model on this adapter has a stale below-floor
+// provider context reading, so vanilla routing should refresh metadata/catalog
+// before deciding admission (inference stays gated until context is confirmed).
+export function hasStaleContextRecheck(source: string | Adapter, registry: Registry = bundledRegistry): boolean {
+  const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
+  if (!adapter) return false;
+  const records = registry.modelFamilies ?? bundledModels;
+  return selectableModels(adapter).some(model => {
+    const reading = servedContextReading(adapter.id, model);
+    return reading?.stale === true && gradeModel(model, records, MIN_SERVED_CONTEXT).grade === 'admitted';
+  });
+}
 // The adapter's routable models: benchmark-admitted ones first, then trial ones.
-// Rejected models never route. Inside an automatic dispatch only the models in
-// that dispatch's lane are offered (model-gate.ts, dispatchLane).
+// Rejected models never route. Inside an automatic dispatch (`dispatchGate`),
+// vanilla mode offers only `admitted` models; experimental mode offers both
+// `admitted` and `trial` models and lets `pickOrder` reorder mixed pools so
+// experimental models receive real traffic.
 export function admittedModels(source: string | Adapter, registry: Registry = bundledRegistry): string[] {
-  const id = typeof source === 'string' ? source : source.id;
   const graded = modelGrades(source, registry);
-  const ordered = [...graded.filter(entry => entry.verdict.grade === 'admitted'), ...graded.filter(entry => entry.verdict.grade === 'trial')].map(entry => entry.model);
-  const lane = dispatchLane.getStore();
-  return lane ? ordered.filter(model => lane.laneOf(id, model) === lane.lane) : ordered;
+  const gate = dispatchGate.getStore();
+  if (gate) {
+    const eligible = [
+      ...graded.filter(entry => entry.verdict.grade === 'admitted'),
+      ...(gate.allowExperimental ? graded.filter(entry => entry.verdict.grade === 'trial') : [])
+    ].map(entry => entry.model);
+    return gate.pickOrder && eligible.length > 1 ? gate.pickOrder(eligible) : eligible;
+  }
+  return [...graded.filter(entry => entry.verdict.grade === 'admitted'), ...graded.filter(entry => entry.verdict.grade === 'trial')].map(entry => entry.model);
 }
 // The aliases released clients (v7 and earlier feeds) already gave full weight
 // before the model gate. Their feeds keep these and add only models the gate

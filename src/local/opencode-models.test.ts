@@ -1,4 +1,5 @@
 import { registryWithPool } from './fixtures/model-registry.js';
+import { dispatchGate } from '../model-gate.js';
 import { admittedModels } from '../registry.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -177,5 +178,29 @@ it('uses the context the OpenCode catalog publishes on both sides of the 128K fl
     expect(fake.calls.map(call => call.model)).toEqual(['large-free']);
     // The served value decides the grade: the smaller model is rejected, the larger stays routable.
     expect(admittedModels('opencode', registry)).toEqual(['large-free']);
+  } finally { await driver.close(); }
+});
+
+it('keeps mixed OpenCode routes on admitted models in vanilla and samples experimental models when enabled', async () => {
+  const fake = backend();
+  const catalogFetcher = vi.fn(async () => opencodeCatalog(['deepseek-v4.1-flash-free', 'big-pickle']));
+  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: fake.fetcher, catalogFetcher });
+  try {
+    // Vanilla automatic dispatch only ever chooses the benchmark-admitted model.
+    await dispatchGate.run({ allowExperimental: false }, () => driver.complete(request('vanilla'), signal()));
+    // Experimental automatic dispatch with pickOrder samples across both admitted and trial models.
+    await dispatchGate.run({
+      allowExperimental: true,
+      pickOrder: models => [...models.slice(1), models[0]!]
+    }, () => driver.complete(request('experimental-trial'), signal()));
+    await dispatchGate.run({
+      allowExperimental: true,
+      pickOrder: models => models
+    }, () => driver.complete(request('experimental-admitted'), signal()));
+    expect(fake.calls.map(call => call.model)).toEqual([
+      'deepseek-v4.1-flash-free',
+      'big-pickle',
+      'deepseek-v4.1-flash-free'
+    ]);
   } finally { await driver.close(); }
 });

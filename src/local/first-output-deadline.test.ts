@@ -3,6 +3,7 @@ import { DEFAULT_IDLE_MS, FIRST_OUTPUT_MS, Sources, SourceError, emitStreamReaso
 import type { Completion, ModelRequest, Source } from './source.js';
 import { HEDGE_AFTER_MS, MAX_FAILED_ATTEMPT_BUDGET_MS } from './routing.js';
 import { createLocalApp } from './api.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 
 // Freebuff is not in the published pool; give the router a test entry for it.
@@ -224,7 +225,7 @@ it('bounds repeated deadline failover chains to failedAttemptBudgetMs while pres
     complete: vi.fn(async () => ({ text: 'kilo answered' }))
   };
   const fastPool = new Sources([quotaFail('beatapi'), quotaFail('zro'), quotaFail('runcrate'), tail], {
-    registry: () => ({ ...bundledRegistry, adapters }),
+    registry: () => admitListed({ ...bundledRegistry, adapters }),
     random: () => 0,
     failedAttemptBudgetMs: 1000
   });

@@ -9,6 +9,7 @@ import { serve } from '@hono/node-server';
 import { afterEach, expect, it, onTestFinished } from 'vitest';
 import { createLocalApp } from './api.js';
 import { DiagnosticsStore, observeAttemptDispatch } from './diagnostics.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 import { SourceError, Sources } from './source.js';
 
@@ -189,13 +190,13 @@ it('reports idle and keeps the last success separate from the configured model',
 });
 
 it('keeps usegrunt status out of provider exhausted when ready routes remain', async () => {
-  const twoRouteRegistry = {
+  const twoRouteRegistry = admitListed({
     ...bundledRegistry,
     adapters: ['opencode', 'kilo'].map(id => ({
       ...bundledRegistry.adapters.find(adapter => adapter.id === id)!,
       weight: 0.5
     }))
-  };
+  });
   const sources = new Sources([
     {
       id: 'opencode',

@@ -426,6 +426,29 @@ describe('dead key detection, background resignup queue, and verification before
       const auth403 = new SourceError('logged_out', '403 invalid api key', undefined, undefined, { httpStatus: 403 });
       auth403.failureCause = 'auth_invalid';
       expect(isKeyAuthRejection(auth403)).toBe(true);
+      const unconfigured = new SourceError('logged_out', 'zro access is not configured');
+      unconfigured.failureCause = 'unconfigured';
+      expect(isKeyAuthRejection(unconfigured)).toBe(false);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  it('does not queue key replacement when an unconfigured source fails a cold maintenance check', async () => {
+    const zro = new DeclarativeApi('zro', { directory, registry: () => bundledRegistry });
+    const wrapped = new RefusalSource(zro, directory);
+    const pool = new Sources([wrapped], { registry: () => bundledRegistry });
+    const queued: string[] = [];
+    pool.setRouteDropped(id => {
+      if (pool.needsKeyReplacement(id)) queued.push(id);
+    });
+
+    try {
+      const check = await pool.check('zro', AbortSignal.timeout(1000));
+      expect(check).toMatchObject({ outcome: 'failed', code: 'logged_out' });
+      expect(pool.failureCause('zro')).toBe('unconfigured');
+      expect(pool.needsKeyReplacement('zro')).toBe(false);
+      expect(queued).toEqual([]);
     } finally {
       await pool.close();
     }
@@ -764,6 +787,7 @@ describe('dead key detection, background resignup queue, and verification before
     try {
       // Pre-signup failure 1: beginSession returns undefined -> attempts once and stops until next sync.
       recovery.queueResignup('kilo');
+      await vi.waitFor(() => expect(sessionCalls).toBe(1));
       await new Promise(resolve => setTimeout(resolve, 60));
       expect(sessionCalls).toBe(1);
       expect(setupCalls).toBe(0);
@@ -772,6 +796,7 @@ describe('dead key detection, background resignup queue, and verification before
       // Pre-signup failure 2: beginSession throws on next sync -> attempts once and stops until next sync.
       phase = 'session_throw';
       recovery.synced();
+      await vi.waitFor(() => expect(sessionCalls).toBe(2));
       await new Promise(resolve => setTimeout(resolve, 60));
       expect(sessionCalls).toBe(2);
       expect(setupCalls).toBe(0);
@@ -780,6 +805,7 @@ describe('dead key detection, background resignup queue, and verification before
       // Pre-signup failure 3: driver() throws after session creation -> attempts once and stops until next sync.
       phase = 'driver_throw';
       recovery.synced();
+      await vi.waitFor(() => expect(sessionCalls).toBe(3));
       await new Promise(resolve => setTimeout(resolve, 60));
       expect(sessionCalls).toBe(3);
       expect(setupCalls).toBe(0);
@@ -788,10 +814,9 @@ describe('dead key detection, background resignup queue, and verification before
       // Next sync succeeds -> installs verified replacement and retires queue entry.
       phase = 'succeed';
       recovery.synced();
-      await new Promise(resolve => setTimeout(resolve, 60));
+      await vi.waitFor(() => expect(recovery.queuedResignups()).toEqual([]));
       expect(sessionCalls).toBe(4);
       expect(setupCalls).toBe(1);
-      expect(recovery.queuedResignups()).toEqual([]);
       expect(await hasDeadKey(directory, 'kilo')).toBe(false);
     } finally {
       await recovery.close();

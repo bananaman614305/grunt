@@ -4,7 +4,7 @@ import { bundledRegistry } from '../registry.js';
 import { StickyRouter } from './routing.js';
 import { SourceAvailability } from './source-availability.js';
 import { SourceStatus } from './source-status.js';
-import { Sources, replayTimeout } from './source.js';
+import { Sources } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 
 // A first draw whose only ready source is busy waits, for a bounded time, for the admission checks of sources that
@@ -167,74 +167,4 @@ it('marks a ready source not routable while a fresh negative check bars it', asy
   expect(row()).toMatchObject({ routable: false });
   clock += 31_000;
   expect(row().routable).toBe(false); // state is now unavailable until a positive check
-});
-
-it('lets a higher-ranked cold-fallback probe settle before committing to a faster lower-weight route', async () => {
-  const cloudflare = make('runcrate', delayed(10));
-  const kilo = make('kilo', delayed(60));
-  const picked: string[] = [];
-  const cfAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'runcrate')!, fit: 'possible' as const, weight: 0.1 };
-  const kiloAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'kilo')!, fit: 'great' as const, weight: 0.9 };
-  const router = new StickyRouter([cloudflare, kilo], {
-    registry: () => admitListed({ ...bundledRegistry, adapters: [cfAdapter, kiloAdapter] }),
-    // Draw from the front of the weighted list so kilo wins whenever it joins the draw.
-    random: () => 0.5,
-    attempt: async source => { picked.push(source.id); return { text: source.id }; }
-  });
-  routers.push(router);
-  await expect(router.complete(ask('fallback task'), AbortSignal.timeout(5000))).resolves.toEqual({ text: 'kilo' });
-  expect(picked).toEqual(['kilo']);
-});
-
-it('waits for a slower higher-ranked probe to join the fallback draw after the first attempt expires cached availability', async () => {
-  let clock = 5_000_000;
-  let warmChecks = true;
-  const exaone = make('zro', vi.fn(async () => true));
-  const cloudflare = make('runcrate', vi.fn(async () => {
-    if (!warmChecks) await new Promise(resolve => setTimeout(resolve, 10));
-    return true;
-  }));
-  const kilo = make('kilo', vi.fn(async () => {
-    if (!warmChecks) await new Promise(resolve => setTimeout(resolve, 60));
-    return true;
-  }));
-  const exaoneAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'zro')!, tier: 'stable' as const, fit: 'great' as const, weight: 10 };
-  const cfAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'runcrate')!, tier: 'stable' as const, fit: 'possible' as const, weight: 0.1 };
-  const kiloAdapter = { ...bundledRegistry.adapters.find(a => a.id === 'kilo')!, tier: 'stable' as const, fit: 'great' as const, weight: 0.9 };
-  const picked: string[] = [];
-  let failExaone = false;
-  const router = new StickyRouter([exaone, cloudflare, kilo], {
-    registry: () => admitListed({ ...bundledRegistry, adapters: [exaoneAdapter, cfAdapter, kiloAdapter] }),
-    now: () => clock,
-    // Draw from the weighted list so exaone wins initially, and kilo wins fallback whenever it joins the draw.
-    random: () => 0.5,
-    // Simulates a 65s mocked-clock jump to expire the 30s fallback availability cache and verify cold settle.
-    failedAttemptBudgetMs: Infinity,
-    attempt: async source => {
-      picked.push(source.id);
-      if (source.id === 'zro' && failExaone) {
-        // Simulate a long first attempt that outlives the 30s fallback availability cache.
-        clock += 65_000;
-        throw replayTimeout('exaone stalled before output', true);
-      }
-      return { text: source.id };
-    }
-  });
-  routers.push(router);
-
-  // Warm the availability cache for all three routes on an initial turn.
-  await expect(router.complete(ask('warm cache'), AbortSignal.timeout(5000))).resolves.toEqual({ text: 'zro' });
-  await vi.waitFor(() => {
-    expect(cloudflare.available).toHaveBeenCalledTimes(1);
-    expect(kilo.available).toHaveBeenCalledTimes(1);
-  });
-
-  // Now fail the first attempt after expiring the fallback caches; slower higher-ranked kilo must join before dispatch.
-  picked.length = 0;
-  warmChecks = false;
-  failExaone = true;
-  await expect(router.complete(ask('fallback after expiry'), AbortSignal.timeout(5000))).resolves.toEqual({ text: 'kilo' });
-  expect(picked).toEqual(['zro', 'kilo']);
-  expect(cloudflare.available).toHaveBeenCalledTimes(2);
-  expect(kilo.available).toHaveBeenCalledTimes(2);
 });

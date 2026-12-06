@@ -55,6 +55,7 @@ const markerPath = (directory: string, provider: string) => {
  */
 export function isKeyAuthRejection(error: unknown): boolean {
   if (!(error instanceof SourceError)) return false;
+  if (error.failureCause === 'unconfigured') return false;
   const status = error.diagnostics?.httpStatus;
   if (status === 401) return true;
   if (status === 403) return error.code === 'logged_out' || error.failureCause === 'auth_invalid';

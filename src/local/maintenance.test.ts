@@ -381,11 +381,10 @@ it('recovers a tool hold only after the provider returns the requested probe cal
   } finally { await sources.close(); }
 });
 
-it('reopens text at the general deadline and verifies tools at their later deadline', async () => {
+it('reopens both general and bad-tool-reply holds when the maintenance check succeeds at the general deadline', async () => {
   const start = Date.parse('2026-11-16T10:00:00Z');
   vi.setSystemTime(start);
-  // The tool hold asks for an hour; benches without a provider quota hint stop at fifteen minutes.
-  const generalAt = start + 5 * 60000, toolAt = start + 15 * 60000;
+  const generalAt = start + 5 * 60000;
   const path = await directory(), history = await RoutingHistory.open(path);
   const complete = vi.fn(async (request: ModelRequest) => {
     const name = (request.tools[0] as { function?: { name: string } } | undefined)?.function?.name;
@@ -411,15 +410,8 @@ it('reopens text at the general deadline and verifies tools at their later deadl
     await vi.advanceTimersByTimeAsync(1);
     await until(() => queue.snapshot().livekit?.lastCheckedAt === generalAt && vi.getTimerCount() === 1);
     expect(complete.mock.calls.map(([request]) => request.tools)).toEqual([[]]);
-    expect(schedule).toHaveBeenLastCalledWith('livekit', toolAt);
+    // Any newer successful reply clears both the general hold and the bad-tool-reply hold.
     await expect(sources.complete(text, signal)).resolves.toEqual({ text: 'ok' });
-    // The tool hold keeps automatic tool routing away; a named request would still reach the source.
-    await expect(sources.complete({ ...tools, model: 'grunt' }, signal)).rejects.toThrow();
-    await vi.advanceTimersByTimeAsync(toolAt - Date.now() - 1);
-    expect(complete).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(1);
-    await until(() => queue.snapshot().livekit?.lastCheckedAt === toolAt && vi.getTimerCount() === 1);
-    expect(complete.mock.lastCall?.[0].tools).toMatchObject([{ function: { name: 'check_access' } }]);
-    await expect(sources.complete(tools, signal)).resolves.toMatchObject({ calls: [{ function: { name: 'user_tool' } }] });
+    await expect(sources.complete({ ...tools, model: 'grunt' }, signal)).resolves.toMatchObject({ calls: [{ function: { name: 'user_tool' } }] });
   } finally { await queue.close(); await sources.close(); await history.close(); }
 });

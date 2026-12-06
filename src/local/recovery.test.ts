@@ -12,6 +12,7 @@ import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, legacyGoedelRegistry } from './fixtures/declarative-transport.js';
 import { Kilo } from './kilo.js';
 import { SourceError, Sources } from './source.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 import type { Source } from './source.js';
 
@@ -169,7 +170,7 @@ describe('low open routes', () => {
 
   it.each(['primary', 'fixed', 'maintenance'])('reports one quota hold before backoff in %s routing', async mode => {
     const ids = mode === 'primary' ? ['opencode', 'kilo'] : ['zro', 'livekit'];
-    const registry = { ...bundledRegistry, adapters: ids.map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) };
+    const registry = admitListed({ ...bundledRegistry, adapters: ids.map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) });
     const limited: Source = { id: ids[0]!, available: async () => true, complete: async () => { throw new SourceError('quota', 'Quota exhausted', 120); } };
     const healthy: Source = { id: ids[1]!, available: async () => true, complete: async () => ({ text: 'ok' }) };
     const fixed = mode === 'fixed';
@@ -194,7 +195,7 @@ describe('low open routes', () => {
   });
 
   it('reports a route once when a failure benches it', async () => {
-    const registry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) };
+    const registry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) });
     const quota = (id: string): Source => ({ id, available: async () => true, complete: async () => { throw new SourceError('quota', `${id} is out of quota`, 60); } });
     const sources = new Sources([quota('opencode'), quota('kilo')], { registry: () => registry, random: () => 0 });
     const dropped = vi.fn();
@@ -290,7 +291,7 @@ describe('low open routes', () => {
       id, supportsFunctionTools: true, available: async () => true,
       complete: async () => { if (id === 'zro') throw new SourceError('quota', 'Quota exhausted', 120); return { text: 'ok' }; },
     }));
-    const sources = new Sources(providers, { registry: () => bundledRegistry, now: () => now });
+    const sources = new Sources(providers, { registry: () => admitListed(bundledRegistry), now: () => now });
     const setup = vi.fn(async () => ({ unavailable: ['livekit'] }));
     const live = async (source: Source) => await sources.available(source) && sources.openRoute(source.id);
     const open = async () => (await Promise.all(providers.map(live))).filter(Boolean).length;

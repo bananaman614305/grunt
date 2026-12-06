@@ -7,6 +7,7 @@ import {
   DAY_PATTERN,
   DECLARATIVE_APP_PROMPT_FILE,
   ID_PATTERN,
+  admittedModels,
   disabledAdapters,
   isDeclarativeAppAdapter,
   knownAdapters,
@@ -14,6 +15,7 @@ import {
   safePublicHttpsUrl
 } from '../registry.js';
 import type { Adapter, DeclarativeAppAdapter, DeclarativeAppErrorPatterns, DeclarativeAppOneshotOutput, DeclarativeAppTransport, Registry } from '../registry.js';
+import { dispatchGate } from '../model-gate.js';
 import { openAcpClient } from './acp-client.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import {
@@ -46,7 +48,7 @@ import { McpToolProxy, withCopilotMcpConfig, withMcpConfigFile } from './mcp-too
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, completionEnding, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
+import { SourceError, completionEnding, noModelRefusal, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS, runTerminalSignIn } from './terminal-sign-in.js';
@@ -464,6 +466,9 @@ export class DeclarativeApp implements Source {
       throw replayTimeout(`${this.id} request timed out`, true);
     }
     const { adapter, binaryRelPath } = await this.ready(signal);
+    if (adapter.model && dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(adapter.model)) {
+      throw noModelRefusal(`${this.id} has no admitted live model`);
+    }
 
     const native = adapter.declarativeApp.mcpToolProxy;
     if (native) {

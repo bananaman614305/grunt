@@ -106,7 +106,7 @@ it('checks Zro availability from local grant presence without live inference, an
   expect(fetcher).toHaveBeenCalledOnce();
   // A real request on a paused key fails with 403, benches Zro, and fails over cleanly.
   const backup = { id: 'kilo', supportsFunctionTools: true, available: async () => true, complete: vi.fn(async () => ({ text: 'backup ok' })) };
-  const sources = new Sources([zro, backup], { registry: () => bundledRegistry, random: () => 0 });
+  const sources = new Sources([zro, backup], { registry: () => bundledRegistry, experimentalModels: true, random: () => 0 });
   try {
     const res = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)

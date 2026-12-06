@@ -26,16 +26,16 @@ function pool(items: Source[], attempt: (source: Source, request: ModelRequest, 
   return router;
 }
 const answer = async (item: Source) => ({ text: item.id });
-it('keeps relative native weights within each tool tier', async () => {
+it('draws cold tool routes on equal footing regardless of legacy tier or catalog weight', async () => {
   const picks = async (random: number) => {
     const picked: string[] = [];
     const items = [source('kilo'), source('livekit'), source('beatapi')];
-    const router = pool(items, async item => { picked.push(item.id); return answer(item); }, { random: () => random }, { kilo: 1, livekit: 3, beatapi: 1 });
+    const router = pool(items, async item => { picked.push(item.id); return answer(item); }, { random: () => random }, { kilo: 1, livekit: 3, beatapi: 0.01 });
     await router.complete(ask(`weights ${random}`), AbortSignal.timeout(2000));
     return picked[0];
   };
-  // Kilo gets the stable share. Cold experimental routes split their share in catalog weight order.
-  expect(await picks(0.1)).toBe('kilo'); expect(await picks(0.94)).toBe('livekit'); expect(await picks(0.96)).toBe('beatapi'); expect(await picks(0.99)).toBe('beatapi');
+  // All three eligible routes enter drawPosterior with uniform base weight 1 (1/3 share each).
+  expect(await picks(0.1)).toBe('kilo'); expect(await picks(0.5)).toBe('livekit'); expect(await picks(0.9)).toBe('beatapi');
 });
 
 it('spreads concurrent tool tasks across idle sources', async () => {
