@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Remove the unused JSON tool bridge and its routing rules. Keep request validation for native function tools and correct the documentation for text-only and MCP-backed routes.
+
 ## 0.10.44 — 2026-12-03
 
 - Detect stalled or failed requests faster, move unhealthy routes down the live routing order, improve recovery when routes degrade, and make route counts in `usegrunt status` more accurate (#357, `00b951e`).

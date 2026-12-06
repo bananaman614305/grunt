@@ -63,13 +63,9 @@ placeholders for earlier images. See the [routing details](router.md#2-switching
 Automatic selection (`grunt`) sends requests containing function tools
 only to sources that return tool calls to the caller's harness. API sources
 forward function definitions through the provider's native tool interface.
-Supported CLI apps use the MCP tool proxy. OpenCode runs its own delegate tools
-and returns final text, so it receives only requests without function tools,
-unless the caller names `opencode` explicitly. A task bound to OpenCode moves,
-with a handoff, to a tool-capable source when the harness attaches tools. When
-no tool-capable source is usable, grunt returns an error instead of a text-only
-answer. grunt
-extracts cwd from harness context (including environment
+Supported CLI apps, including OpenCode and Mistral Vibe, use the MCP tool
+proxy for client tools. When no tool-capable source is usable, grunt returns
+an error. Grunt extracts cwd from harness context (including environment
 blocks), accepts an explicit absolute `cwd`, and otherwise uses the daemon's
 working directory. It logs the chosen directory. Check it before asking for edits.
 Text and function-tool turns are translated across APIs. Native Responses tools
@@ -897,7 +893,7 @@ pins the one vetted community route. The source rechecks key validity and expiry
 budget, permissions, balance and the route's zero-price catalog entry before
 inference. An explicit one-candidate request prevents provider fallback, and
 the response must identify both the requested community route and
-`poe/GLM-5.3-Flash-T`. This route serves text requests.
+`poe/GLM-5.3-Flash-T`. This route serves text-only requests.
 
 The ordinary first-key reward of 0.25 Quest Pollen supplies the positive balance
 required for access. The zero-priced community route leaves it unused; it does
@@ -929,7 +925,7 @@ active with the Data Program and both memory switches off.
 The Perch backend pins `deepseek-flash-starter`, the official
 `DeepSeek V4.1 Flash 1017 (Starter)` option and its corresponding DeepSeek model
 identifier. These are aliases for the same provider-selected route, rather than
-independent physical-model attestation. The route serves text requests in a
+independent physical-model attestation. The route serves text-only requests in a
 private, checked context with native actions disabled. Owned
 PTY/process cleanup runs on completion, cancellation and timeout. Perch
 is a backend source: Pi, Codex, OpenCode and Claude Code remain the frontend choices.
@@ -1291,7 +1287,7 @@ Darus, Aperture, Fikra, Openference, Reflection Beam,
 100milionseek and Free-Pi forward function tool definitions and return
 tool calls for the harness to execute.
 Mistral Vibe uses the MCP tool proxy for harness tool calls. Pollinations and
-Perch serve text requests. Providers with data-sharing policies require current
+Perch serve text-only requests. Providers with data-sharing policies require current
 approval before they can be selected.
 LiveKit's [inference data-retention policy](https://docs.livekit.io/agents/models/inference/)
 states zero retention and no training by LiveKit or its underlying providers on
@@ -1516,11 +1512,11 @@ every routed source fails.
 
 ### Retired sources
 
-Freebuff and APInex cannot be selected or routed through grunt in 0.6.6. Saved
-source selections and environment values are filtered, old consent receipts do
-not reactivate them. The person's native Freebuff application and account
-are preserved. The prior DeepSeek-selection experiment received an explicit
-relaying-policy refusal; no pin shipped.
+The legacy `freebuff` and `apinex` sources are retired. Grunt filters them out
+of saved source selections and environment values, and old consent receipts
+cannot reactivate them. Grunt preserves the native Freebuff application and
+account. The separate `freebuff-cli` registry entry uses the terminal app
+transport for text-only requests.
 
 APInex changed its recurring 25-million-unit daily entitlement to require a $5
 top-up. Grunt does not make that purchase; a one-time Telegram reward does not

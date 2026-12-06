@@ -218,7 +218,7 @@ failover and shared free-limit handling. Grunt does not purchase credits.
 
 See the [setup reference](docs/reference.md#free-api-and-account-setup) for Zro, Token Harbor and Runcrate saved-key reuse and Zro's free-account requirements. Token Harbor uses its explicit `:free` model ID. Runcrate requires no paid balance, no card and automatic top-ups off; Mistral Vibe keeps pay-as-you-go off. Setup saves current provider data policies in a private receipt. Background setup never prompts, and signup and routing require the current receipt where required.
 
-Freebuff and APInex are retired from all grunt routing in 0.6.6. Freebuff's native application is preserved; its saved source selection and legacy fallback no longer enable routing, and no port-8789 bridge starts. APInex changed its recurring daily entitlement to require a $5 top-up; grunt makes no purchase, and a one-time Telegram reward is excluded. Old sharing receipts cannot reactivate either source.
+The legacy `freebuff` and `apinex` sources are retired. Grunt preserves the native Freebuff application and account. The separate `freebuff-cli` registry entry supports text-only requests. APInex changed its recurring daily entitlement to require a $5 top-up; grunt makes no purchase, and a one-time Telegram reward is excluded. Old sharing receipts cannot reactivate either retired source.
 
 Kilo can try other verified free models when its preferred model is rate-limited. See the [Kilo reference](docs/reference.md#kilo-free-models) for model selection, anonymous limits and data-sharing terms.
 
