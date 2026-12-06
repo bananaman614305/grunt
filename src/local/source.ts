@@ -415,7 +415,7 @@ export class Sources {
     if (!source) return { outcome: 'deferred', code: 'not_installed' };
     const recoveryEvidence = (state: PoolSnapshot['sources'][number]): MaintenanceResult | undefined => {
       const deadline = this.registeredRouter?.nextRecoveryAt(id);
-      const retryAt = deadline ?? state.retryAt;
+      const retryAt = deadline ?? this.observation.retryAt(id);
       if (retryAt !== undefined && retryAt > now()) return { outcome: 'deferred', code: state.errorCode ?? 'quota', retryAt };
       if (deadline === undefined && state.state === 'ready' && !state.errorCode && state.lastSuccessAt !== undefined && state.lastSuccessAt > now() - 24 * 60 * 60 * 1000) {
         return { outcome: 'passed', evidence: 'reply', lastSuccessAt: state.lastSuccessAt };

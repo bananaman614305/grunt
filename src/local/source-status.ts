@@ -455,6 +455,7 @@ export class SourceStatus {
     return this.entry(id).performance?.lastSuccessAt;
   }
   routingBackoff(id: string) { return this.backoffs.get(id); }
+  retryAt(id: string) { return this.observations.get(id)?.retryAt; }
   private setBackoff(id: string, value: RoutingBackoff | undefined) {
     if (value) this.backoffs.set(id, value);
     else this.backoffs.delete(id);

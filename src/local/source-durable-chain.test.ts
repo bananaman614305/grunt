@@ -190,16 +190,28 @@ it.each(['ordered-chain', 'weighted'] as const)('applies active gate-miss holds 
   expect(heldStatus.pool.readyCount).toBe(1); // fallback only, not zro
   expect(heldStatus.pool.toolReadyCount).toBe(1);
 
-  // Next automatic request skips zro without calling it; named request still reaches zro.
+  // Next automatic request skips zro without calling it; maintenance and named requests still reach zro.
   const second = await post('grunt');
   expect(second.status).toBe(200);
   expect(second.headers.get('X-Grunt-Source')).toBe(fallback.id);
   expect(zro.complete).toHaveBeenCalledTimes(1);
 
+  // Exact-source maintenance check must NOT defer as quota during a model-gate miss.
+  const maint = await pool.check('zro', AbortSignal.timeout(2000));
+  expect(maint).toMatchObject({ outcome: 'passed', evidence: 'reply' });
+  expect(zro.complete).toHaveBeenCalledTimes(2);
+  // Gate-miss hold remains scoped to automatic routing until expiry.
+  expect(pool.readyRoute('zro')).toBe(false);
+  expect((await readStatus()).sources.find(row => row.id === 'zro')).toMatchObject({
+    routable: false,
+    toolRoutable: false,
+    retryAt: now + 60_000
+  });
+
   const named = await post('zro');
   expect(named.status).toBe(200);
   expect(named.headers.get('X-Grunt-Source')).toBe('zro');
-  expect(zro.complete).toHaveBeenCalledTimes(2);
+  expect(zro.complete).toHaveBeenCalledTimes(3);
 
   // After the 60s gate-miss hold expires, zro returns to routable/toolRoutable/readyCount and serves automatic traffic once its model qualifies.
   failGate = false;
@@ -218,5 +230,12 @@ it.each(['ordered-chain', 'weighted'] as const)('applies active gate-miss holds 
   const restored = await post('grunt');
   expect(restored.status).toBe(200);
   expect(restored.headers.get('X-Grunt-Source')).toBe('zro');
-  expect(zro.complete).toHaveBeenCalledTimes(3);
+  expect(zro.complete).toHaveBeenCalledTimes(4);
+
+  // Genuine quota holds still defer maintenance with code: 'quota'.
+  vi.mocked(zro.complete).mockRejectedValueOnce(new SourceError('quota', 'zro quota exhausted', 120));
+  const quotaFailed = await post('zro');
+  expect(quotaFailed.status).toBe(429);
+  const deferred = await pool.check('zro', AbortSignal.timeout(2000));
+  expect(deferred).toMatchObject({ outcome: 'deferred', code: 'quota', retryAt: now + 120_000 });
 });
