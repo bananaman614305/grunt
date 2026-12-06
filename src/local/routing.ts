@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, bridgedTools, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
+import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -49,10 +49,8 @@ export const SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 const DEGRADED_HEALTH_RANK = 1.5;
 // How long a route's missing lane model keeps it out of that lane (model gate).
 const LANE_MISS_MS = 60_000;
-// Draw weight multipliers. A degraded route keeps a small share of traffic next to healthy peers, and an
-// emulated-tool route a reduced share next to open native tool routes, so each can show it recovered.
+// A degraded route keeps a small share of traffic next to healthy peers so it can show it recovered.
 export const DEGRADED_SHARE = 0.1;
-export const EMULATED_TOOLS_SHARE = 0.25;
 const compareRouteQuality = (a: Candidate, b: Candidate) =>
   a.healthRank - b.healthRank || b.weight - a.weight;
 const backupUnavailable = Symbol('backup eligibility changed');
@@ -883,13 +881,8 @@ export class StickyRouter {
         const boundIsDemoted = boundCandidate !== undefined
           && boundCandidate.healthRank === DEGRADED_HEALTH_RANK;
         const boundMain = boundCandidate !== undefined && (!boundIsDemoted || bestRank >= boundCandidate.healthRank);
-        // On a fresh draw, open native tool sources in the winning health rank are preferred.
-        // A bound task keeps its healthy source to avoid an unnecessary handoff.
-        const native = toolsRequired && !boundMain && eligible.some(candidate => candidate.healthRank === bestRank && !bridgedTools(candidate.source));
-        // Degraded, emulated-tool and tool-anomaly routes stay in the draw with a smaller share instead of
-        // being skipped, so a recovered route gets traffic again without waiting for every peer to fail.
+        // Degraded and tool-anomaly routes keep a smaller share so they can receive traffic as they recover.
         const share = (candidate: Candidate) => (candidate.healthRank > bestRank || candidate.metadataDenied ? DEGRADED_SHARE : 1)
-          * (native && bridgedTools(candidate.source) ? EMULATED_TOOLS_SHARE : 1)
           * (toolsRequired && observation.hasToolAnomaly(candidate.source.id) ? DEGRADED_SHARE : 1);
         const draw = eligible;
         // When a cold/fallback draw or a demoted/last-resort pin is ready while a strictly
@@ -902,8 +895,7 @@ export class StickyRouter {
             this.availability.isPending(candidate.source.id)
             && (boundMain
               ? candidate.healthRank < bestEligible.healthRank
-              : (candidate.healthRank < bestEligible.healthRank || !native || !bridgedTools(candidate.source))
-                && compareRouteQuality(candidate, bestEligible) < 0)
+              : compareRouteQuality(candidate, bestEligible) < 0)
           );
           if (betterPending) {
             const nowMs = Date.now();
@@ -924,10 +916,9 @@ export class StickyRouter {
         // admission metadata is still being fetched may be idle, so wait for those checks (each is deadline bounded;
         // a first draw's total wait is FIRST_DRAW_IDLE_WAIT_MS) before sharing a source that is busy with another
         // task. A healthy bound source never waits.
-        // A first draw waits too, but only a bounded time, and only for sources that would join the draw (same or better
-        // quality tier, and native tool sources when a native tool route is already in the draw).
+        // A first draw waits for a bounded time for sources at the same or better quality tier.
         const joining = unknownCandidates
-          .filter(candidate => candidate.healthRank <= bestRank && (!native || !bridgedTools(candidate.source)))
+          .filter(candidate => candidate.healthRank <= bestRank)
           .map(candidate => candidate.source);
         if (!boundMain && !idle.length && joining.length && this.availability.hasPending()) {
           idleWaitEnds ??= Date.now() + (task.source === undefined ? FIRST_DRAW_IDLE_WAIT_MS : Infinity);
@@ -1002,13 +993,7 @@ export class StickyRouter {
             && (!lanes || lanes.get(source.id)?.full === true)
             && backupRank(source) <= primaryRank;
           const backup = () => {
-            const ready = (source: Source) => !attempted.has(source.id) && !sizeRefused.has(source.id) && !this.busy(source.id) && backupEligible(source);
-            let source = this.sources.find(ready);
-            if (toolsRequired && source && bridgedTools(source)) {
-              const rank = backupRank(source);
-              source = this.sources.find(peer => !bridgedTools(peer) && backupRank(peer) === rank
-                && observation.routeHealth(peer.id, workload).state === 'healthy' && ready(peer)) ?? source;
-            }
+            const source = this.sources.find(source => !attempted.has(source.id) && !sizeRefused.has(source.id) && !this.busy(source.id) && backupEligible(source));
             if (source) { attempted.add(source.id); hedged = true; }
             return source;
           };

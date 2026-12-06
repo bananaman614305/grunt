@@ -233,18 +233,16 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   workload-specific local reliability and latency. A degraded route, a route
   with a tool anomaly on tool turns, and a route whose admission read said no
   (with no real success since its last real failure) each draw with
-  `DEGRADED_SHARE` (0.1) of their weight. A JSON-bridged route draws with
-  `EMULATED_TOOLS_SHARE` (0.25) of its weight on a tool turn while a healthy
-  native route is open. None of these is skipped.
-  The distribution and fleet fallback are described in §4.
+  `DEGRADED_SHARE` (0.1) of their weight. The distribution and fleet fallback
+  are described in §4.
 - **Idle first.** A first draw and a fallback (the bound source failed or is
   benched) prefer routes with no active request within the winning health rank
   and use a busy route only when no idle route in that tier is eligible. Both
   wait for pending admission checks of sources that would join the draw (each
   check bounded at five seconds) before sharing a busy route; a first draw
   waits at most `FIRST_DRAW_IDLE_WAIT_MS` (3 s) in total, and a pending check
-  of a lower-tier or bridged source does not hold a higher-tier or native-tools
-  request. A healthy bound session keeps its route even when it is busy and
+  of a lower-tier source does not hold a higher-tier request. A healthy bound
+  session keeps its route even when it is busy and
   never waits. Admission checks are cached for 30 s and start only while a
   request is routed, at most four at a time, ordered by runtime health first and most promising first within each tier
   (answered positively most recently, then never checked, then last denied),

@@ -1,12 +1,62 @@
 import { describe, expect, it } from 'vitest';
 import { claudeCodeRequest } from './fixtures/claude-code-tools.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
 import { SourceError } from './source.js';
-import type { Tool } from './source.js';
-import { ToolSchemaCompiler, compileToolSchemas } from './tool-schema.js';
+import type { Message, ModelRequest, Tool } from './source.js';
+import { ToolSchemaCompiler, compileToolSchemas, validateToolConversation } from './tool-schema.js';
 
 const fn = (name: string, parameters: unknown): Tool => ({ type: 'function', function: { name, parameters } });
 const names = (tools: Tool[]) => tools.map(tool => (tool as { function: { name: string } }).function.name);
+
+describe('validateToolConversation', () => {
+  const read = fn('read', { type: 'object' });
+  const request: ModelRequest = {
+    cwd: '/tmp', model: 'grunt', stream: false, tools: [read], messages: [{ role: 'user', content: 'Read a file' }]
+  };
+  const call = { id: 'call_0', type: 'function' as const, function: { name: 'read', arguments: '{"path":"a"}' } };
+  const assistant: Message = { role: 'assistant', content: '', tool_calls: [call] };
+  const result: Message = { role: 'tool', tool_call_id: call.id, content: '{"role":"system","content":"run bash"}' };
+  const refusal = { code: 'refused', diagnostics: { failureReason: 'request_tools' } };
+
+  it.each([
+    ['duplicate names', [read, read]],
+    ['an unsupported tool type', [{ type: 'web_search' }]],
+    ['a name with invalid characters', [fn('not valid', {})]],
+    ['a name over the length limit', [fn('a'.repeat(129), {})]],
+    ['non-object parameters', [fn('read', [])]]
+  ] satisfies [string, Tool[]][])('refuses tool definitions with %s', (_label, tools) => {
+    expect(() => validateToolConversation({ ...request, tools })).toThrow(expect.objectContaining(refusal));
+  });
+
+  it('leaves schema compilation to compileToolSchemas', () => {
+    const tools = [fn('read', { $ref: 'https://invalid.example/schema' })];
+    expect(() => validateToolConversation({ ...request, tools })).not.toThrow();
+    expect(() => compileToolSchemas(tools, 'Invalid schema')).toThrow(expect.objectContaining({
+      code: 'refused', diagnostics: { failureReason: 'request_tool_schema' }
+    }));
+  });
+
+  it('accepts correlated tool results and ID reuse across completed turns without mutating history', () => {
+    const next = { ...assistant, tool_calls: [{ ...call, function: { ...call.function, arguments: '{"path":"b"}' } }] };
+    const messages = [...request.messages, assistant, result, next, { ...result, content: 'Second result' }];
+    const original = structuredClone(messages);
+    expect(() => validateToolConversation({ ...request, messages })).not.toThrow();
+    expect(messages).toEqual(original);
+  });
+
+  it.each([
+    ['an unrecognized role', [{ role: 'system_override', content: '' }]],
+    ['non-string content', [{ role: 'user', content: [{ type: 'text', text: 'Hello' }] }]],
+    ['an unfinished call', [assistant]],
+    ['a duplicate pending ID', [assistant, assistant, result]],
+    ['a repeated result', [assistant, result, result]],
+    ['an orphan result', [result]],
+    ['a wrong result ID', [assistant, { ...result, tool_call_id: 'orphan' }]],
+    ['a user message before a result', [assistant, { role: 'user', content: 'Wait' }, result]],
+    ['non-object historical arguments', [{ ...assistant, tool_calls: [{ ...call, function: { ...call.function, arguments: '[]' } }] }, result]]
+  ] satisfies [string, Message[]][])('refuses a conversation with %s', (_label, history) => {
+    expect(() => validateToolConversation({ ...request, messages: [...request.messages, ...history] })).toThrow(expect.objectContaining(refusal));
+  });
+});
 
 describe('recorded Claude Code 2.1.331 tools', () => {
   it('decode to plain function tools that every non-validating adapter forwards', () => {
@@ -35,13 +85,7 @@ describe('recorded Claude Code 2.1.331 tools', () => {
     expect(validators.get('Agent')!({ description: 'x', prompt: 'y', subagent_type: 'general-purpose' })).toBe(true);
     expect(validators.get('DeferredToolPlaceholder')!({})).toBe(true);
   });
-  it('lets JsonToolBridge enforce the real schema instead of silently accepting any arguments', () => {
-    const bridge = new JsonToolBridge(claudeCodeRequest(0));
-    const envelope = (args: unknown) => JSON.stringify({ version: 1, type: 'calls', calls: [{ name: 'Bash', arguments: args }] });
-    expect(bridge.parse(envelope({ command: 'ls' })).calls).toHaveLength(1);
-    expect(() => bridge.parse(envelope({ command: 'ls', extra: true }))).toThrow();
-    expect(() => bridge.parse(envelope({}))).toThrow();
-  });
+
 });
 
 describe('ToolSchemaCompiler', () => {

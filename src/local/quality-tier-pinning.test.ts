@@ -28,12 +28,11 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function makeSource(id: string, opts: { available?: Source['available']; complete?: Source['complete']; bridged?: boolean } = {}): Source & { available: ReturnType<typeof vi.fn>; complete: ReturnType<typeof vi.fn> } {
+function makeSource(id: string, opts: { available?: Source['available']; complete?: Source['complete'] } = {}): Source & { available: ReturnType<typeof vi.fn>; complete: ReturnType<typeof vi.fn> } {
   return {
     id,
     supportsFunctionTools: true,
     inferenceOnly: true,
-    ...(opts.bridged ? { jsonToolBridge: true } : {}),
     available: vi.fn(opts.available ?? (async () => true)),
     complete: vi.fn(opts.complete ?? (async () => ({ text: id })))
   };

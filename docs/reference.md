@@ -61,14 +61,9 @@ to act on requires an image-capable adapter. Text-only adapters get short
 placeholders for earlier images. See the [routing details](router.md#2-switching-model-score-back-off).
 
 Automatic selection (`grunt`) sends requests containing function tools
-only to sources that return tool calls to the caller's harness. Native API
-sources forward function definitions; validated JSON bridges return correlated
-calls for the caller's harness to execute. Native sources are drawn first and a
-JSON bridge (Mistral Vibe, Perch, Pollinations) only when none is eligible, see
-[native tool sources first](router.md#2-switching-model-score-back-off). A bridge tells the
-model that every listed tool can be called in this reply, several at once, and that
-the caller's harness runs them. It names no particular harness, and its call ids
-keep their opaque `pi_` prefix. OpenCode runs its own delegate tools
+only to sources that return tool calls to the caller's harness. API sources
+forward function definitions through the provider's native tool interface.
+Supported CLI apps use the MCP tool proxy. OpenCode runs its own delegate tools
 and returns final text, so it receives only requests without function tools,
 unless the caller names `opencode` explicitly. A task bound to OpenCode moves,
 with a handoff, to a tool-capable source when the harness attaches tools. When
@@ -902,8 +897,7 @@ pins the one vetted community route. The source rechecks key validity and expiry
 budget, permissions, balance and the route's zero-price catalog entry before
 inference. An explicit one-candidate request prevents provider fallback, and
 the response must identify both the requested community route and
-`poe/GLM-5.3-Flash-T`. Function calls use a validated JSON bridge with correlated
-tool results; the upstream route does not receive native function definitions.
+`poe/GLM-5.3-Flash-T`. This route serves text requests.
 
 The ordinary first-key reward of 0.25 Quest Pollen supplies the positive balance
 required for access. The zero-priced community route leaves it unused; it does
@@ -935,8 +929,8 @@ active with the Data Program and both memory switches off.
 The Perch backend pins `deepseek-flash-starter`, the official
 `DeepSeek V4.1 Flash 1017 (Starter)` option and its corresponding DeepSeek model
 identifier. These are aliases for the same provider-selected route, rather than
-independent physical-model attestation. Each request uses a private, checked
-context and a validated JSON tool bridge; native actions are denied. Owned
+independent physical-model attestation. The route serves text requests in a
+private, checked context with native actions disabled. Owned
 PTY/process cleanup runs on completion, cancellation and timeout. Perch
 is a backend source: Pi, Codex, OpenCode and Claude Code remain the frontend choices.
 Existing installations can run `usegrunt add perch` to
@@ -1296,10 +1290,9 @@ Kilo, Zro, Token Harbor, Runcrate, LiveKit, BeatAPI, Nous, Kenari, Numes,
 Darus, Aperture, Fikra, Openference, Reflection Beam,
 100milionseek and Free-Pi forward function tool definitions and return
 tool calls for the harness to execute.
-Mistral Vibe uses a validated
-text bridge for harness tool calls while its native tools remain disabled.
-Pollinations and Perch also use validated JSON tool bridges for their fixed routes. Providers
-with data-sharing policies require current approval before they can be selected.
+Mistral Vibe uses the MCP tool proxy for harness tool calls. Pollinations and
+Perch serve text requests. Providers with data-sharing policies require current
+approval before they can be selected.
 LiveKit's [inference data-retention policy](https://docs.livekit.io/agents/models/inference/)
 states zero retention and no training by LiveKit or its underlying providers on
 all plans; it does not add a policy to the existing approval group.
@@ -1531,9 +1524,7 @@ relaying-policy refusal; no pin shipped.
 
 APInex changed its recurring 25-million-unit daily entitlement to require a $5
 top-up. Grunt does not make that purchase; a one-time Telegram reward does not
-qualify as ongoing free access. Historical Freebuff bridge experiments and their
-limitations remain in [the recorded evidence](../proof/freebuff-json-bridge.md),
-not as supported routing instructions for this release.
+qualify as ongoing free access.
 
 ## Curated sources and explicit selections
 

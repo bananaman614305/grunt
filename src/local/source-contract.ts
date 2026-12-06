@@ -533,10 +533,6 @@ export interface Source {
   maxRequestBytes?: number | undefined;
   // Optional verified input-token ceiling used as a conservative automatic-routing guard.
   maxInputTokens?: number | undefined;
-  // Function tools reach the model as a JSON envelope inside a prompt (JsonToolBridge) instead of the provider's own
-  // tool-calling interface. Such a model can only be told, not made, to call tools, so routing tries sources with
-  // native tool calling first. See docs/router.md.
-  jsonToolBridge?: boolean | undefined;
   // Receives inference and returns buffered text or caller-owned tool calls.
   // Aborting may consume quota but cannot execute the caller's tools.
   inferenceOnly?: boolean;
@@ -593,7 +589,6 @@ export const needsFunctionTools = (request: ModelRequest) => request.tools.some(
 export const unsupportedToolTypes = (request: ModelRequest) =>
   [...new Set(request.tools.filter(tool => tool.type !== 'function').map(tool => /^[\w.-]{1,64}$/.test(String(tool.type)) ? String(tool.type) : 'unknown'))].slice(0, 5);
 export const toolCapable = (source: Source) => source.supportsFunctionTools === true;
-export const bridgedTools = (source: Source) => source.jsonToolBridge === true;
 export function toolRouteBlockReason(source: Source) {
   if (!toolCapable(source)) return 'tools_unsupported';
 }

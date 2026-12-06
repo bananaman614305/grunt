@@ -19,8 +19,8 @@ const read = { type: 'function' as const, function: { name: 'read', parameters: 
 const ask = (content: string, tools = true): ModelRequest => ({ model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: tools ? [read] : [], stream: false });
 const delayed = (ms: number, result = true) => vi.fn(async () => { await new Promise(resolve => setTimeout(resolve, ms)); return result; });
 const hang = () => vi.fn(() => new Promise<boolean>(() => {}));
-function make(id: string, available: Source['available'] | undefined = undefined, bridged = false): Source {
-  return { id, supportsFunctionTools: true, ...(bridged ? { jsonToolBridge: true } : {}), available: available ?? vi.fn(async () => true), complete: vi.fn(async () => ({ text: id })) };
+function make(id: string, available: Source['available'] | undefined = undefined): Source {
+  return { id, supportsFunctionTools: true, available: available ?? vi.fn(async () => true), complete: vi.fn(async () => ({ text: id })) };
 }
 function gate() { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; }
 function pool(items: Source[], attempt: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>) {
@@ -41,12 +41,11 @@ async function busyMain(items: Source[]) {
 }
 
 it('spreads cold-cache subagents over idle sources instead of the busy ready one', async () => {
-  const items = [make('kilo'), make('livekit', delayed(50)), make('runcrate', delayed(80)), make('mistral-vibe', undefined, true)];
+  const items = [make('kilo'), make('livekit', delayed(50)), make('runcrate', delayed(80))];
   const { picked, hold, router, main } = await busyMain(items);
   const subagents = [1, 2].map(n => router.complete(ask(`subagent ${n}`), AbortSignal.timeout(10000)));
   await vi.waitFor(() => expect(picked).toHaveLength(3), { timeout: 2000 });
   await vi.waitFor(() => expect(new Set(picked.slice(1)).size).toBe(2), { timeout: 2000 });
-  // An emulated-tool route keeps a reduced share, so either idle route can take a subagent; never the busy one.
   expect(picked.slice(1)).not.toContain('kilo');
   hold.open();
   await Promise.all([main, ...subagents]);
@@ -81,20 +80,6 @@ it('shares the busy source as soon as every pending check has settled negatively
   expect(Date.now() - started).toBeLessThan(1500);
   hold.open();
   await Promise.all([main, sub]);
-});
-
-it('does not wait on a bridged check for a tools request, but does for a text-only one', async () => {
-  const items = [make('kilo'), make('mistral-vibe', delayed(200), true)];
-  const { picked, hold, router, main } = await busyMain(items);
-  const started = Date.now();
-  const tools = router.complete(ask('tools task'), AbortSignal.timeout(10000));
-  await vi.waitFor(() => expect(picked).toEqual(['kilo', 'kilo']), { timeout: 2000 });
-  expect(Date.now() - started).toBeLessThan(180);
-  const plain = router.complete(ask('plain task', false), AbortSignal.timeout(10000));
-  await vi.waitFor(() => expect(picked).toHaveLength(3), { timeout: 2000 });
-  expect(picked[2]).toBe('mistral-vibe');
-  hold.open();
-  await Promise.all([main, tools, plain]);
 });
 
 it('never makes a healthy bound task wait for pending checks', async () => {

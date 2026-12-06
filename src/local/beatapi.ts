@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
+import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { providerGrantDirectory } from './provider-grant.js';
 import {
@@ -17,7 +17,6 @@ import {
   validateVaultToken,
   writeVaultEntry
 } from './vault.js';
-import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
 import { abortable, readBoundedJson } from './http-transport.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { preferredLiveModel } from './model-catalog.js';
@@ -220,8 +219,7 @@ export async function verifyBeatAPIModelAccess(grant: BeatAPIAccess, options: { 
 function tools(request: ModelRequest) {
   try {
     const messages = coalesceParallelToolCalls(stripReasoningHistory(request.messages));
-    // Validation only; this does not prompt a bridge or execute a function.
-    new JsonToolBridge({ ...request, messages });
+    validateToolConversation({ ...request, messages });
     return { validators: compileToolSchemas(request.tools, 'BeatAPI rejected a function tool schema'), messages };
   } catch (error) { throw error instanceof SourceError ? error : requestRefusal('BeatAPI rejected invalid function tools or an uncorrelated tool conversation'); }
 }

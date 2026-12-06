@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
+import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import { readBoundedJson } from './http-transport.js';
 import { configRoot } from '../brand.js';
 import { isSquireEgressEndpoint } from '../registry.js';
@@ -8,7 +8,6 @@ import { diagnosticFetch, diagnosticNetworks, observeAttemptDispatch, observeAtt
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { readPromotionalStream } from './promotional-api.js';
 import type { FreeApiGrant } from './free-api.js';
-import { coalesceParallelToolCalls, JsonToolBridge } from './json-tool-bridge.js';
 import { readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { quotaRetryAfter, quotaSeconds } from './quota-timing.js';
 import { completionEnding, endingOf, extractCachedInputTokens, extractReasoningText, messageText, withEnding, lengthLimited, truncatedCompletion, SourceError, requestRefusal } from './source-contract.js';
@@ -185,7 +184,7 @@ export class Ifm implements Source {
   async complete(request: ModelRequest, caller: AbortSignal, progress?: () => void): Promise<Completion> {
     caller.throwIfAborted();
     if (!['ifm', 'grunt'].includes(request.model) || request.imageInput || request.tools.some(t => t.type !== 'function')) throw new SourceError('refused', 'IFM requires its exact K2 Horizon text route');
-    try { new JsonToolBridge(request); } catch { throw requestRefusal('Invalid IFM function definitions or tool conversation'); }
+    try { validateToolConversation(request); } catch { throw requestRefusal('Invalid IFM function definitions or tool conversation'); }
     const validators = compileToolSchemas(request.tools, 'Invalid IFM function schema');
     let grant: FreeApiGrant | undefined;
     try { grant = await this.checked(caller); } catch (e) { caller.throwIfAborted(); if (e instanceof SourceError) throw e; }

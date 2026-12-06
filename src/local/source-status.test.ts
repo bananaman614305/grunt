@@ -284,11 +284,11 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
     complete: vi.fn(async () => new Promise<Completion>(resolve => { releaseActive = () => resolve({ text: 'text ok' }); }))
   };
   const limited: Source = { ...fake('numes'), supportsFunctionTools: true, maxInputTokens: 28000 };
-  const bridged: Source = { ...fake('mistral-vibe'), supportsFunctionTools: true, jsonToolBridge: true };
+  const mcp: Source = { ...fake('mistral-vibe'), supportsFunctionTools: true };
   const native: Source = { ...fake('beatapi'), supportsFunctionTools: true };
   const publicOnly: Source = { ...fake('freepi'), supportsFunctionTools: true, acceptsRequest: req => req.publicContext === true };
   const noTools: Source = { ...fake('opencode'), supportsFunctionTools: false };
-  const routes = [zro, limited, bridged, native, publicOnly, noTools];
+  const routes = [zro, limited, mcp, native, publicOnly, noTools];
   const adapters = routes.map(source => bundledRegistry.adapters.find(adapter => adapter.id === source.id)!);
   const sources = new Sources(routes, {
     registry: () => ({ ...bundledRegistry, adapters }),
