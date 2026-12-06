@@ -6,17 +6,20 @@ import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
-import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
+import { bundledRegistry, DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
+import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport, Registry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
+import { ConsentSource } from './consent-source.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
 import type { DeclarativeAppSignupSquire } from './declarative-app.js';
 import { loopbackHttpOrigin } from './declarative-app-http.js';
 import { openSandboxPane } from './multiplexer.js';
-import { canReplay, Sources } from './source.js';
+import { RefusalSource } from './provider-refusal.js';
+import { RegistrySource } from './registry-source.js';
+import { canReplay, DEFAULT_IDLE_MS, FIRST_OUTPUT_MS, Sources } from './source.js';
 
 const tempDirs: string[] = [];
 async function makeTemp(prefix: string): Promise<string> {
@@ -44,9 +47,10 @@ const realSeatbelt = bwrap?.kind === 'sandbox-exec' ? bwrap : undefined;
 let hasTmux = false;
 try { execFileSync('tmux', ['-V']); hasTmux = true; } catch { /* No tmux on this host. */ }
 
-async function setupTransport(transport: DeclarativeAppTransport, script: string, backend: SandboxBackend, timeoutMs = 5000,
+async function setupTransport(transport: DeclarativeAppTransport, script: string, backend: SandboxBackend, timeoutMs: number | null = 5000,
   login?: { auth: DeclarativeAppAuth; squire(paths: ReturnType<typeof appSandboxPaths>): DeclarativeAppSignupSquire },
-  tools: Pick<DeclarativeAppConfig, 'mcpToolProxy'> = {}) {
+  tools: Pick<DeclarativeAppConfig, 'mcpToolProxy'> = {},
+  timing: { firstOutputMs?: number; terminalTimeoutMs?: number } = {}) {
   const directory = await makeTemp('grunt-declarative-transport-');
   const binary = 'fixture';
   const id = 'phase-two-fixture';
@@ -59,7 +63,7 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
           'linux-x64': 'https://example.com/fixture.tar.gz', 'linux-arm64': 'https://example.com/fixture.tar.gz',
           'darwin-x64': 'https://example.com/fixture.tar.gz', 'darwin-arm64': 'https://example.com/fixture.tar.gz'
         }, bin: binary
-      }, auth: login?.auth ?? { type: 'none' }, transport, timeoutMs, ...tools,
+      }, auth: login?.auth ?? { type: 'none' }, transport, ...(timeoutMs === null ? {} : { timeoutMs }), ...tools,
       disclosure: 'Offline transport fixture', policyVersion: '2026-12-03', policyUrl: 'https://example.com/privacy'
     }
   };
@@ -67,8 +71,11 @@ async function setupTransport(transport: DeclarativeAppTransport, script: string
   await recordDataSharingConsent(directory, [id], [declarativeAppDataSharingPolicy(adapter)]);
   const paths = appSandboxPaths(id, directory);
   await setupDeclarativeApp(adapter, { directory, backend, squire: login?.squire(paths) ?? {}, notify() {}, background: false, fetcher: async () => new Response(archive) });
-  const source = new DeclarativeApp(id, { directory, adapter: () => adapter, backend });
-  const app = createLocalApp(new Sources([source]), { cwd: directory });
+  const source = new DeclarativeApp(id, {
+    directory, adapter: () => adapter, backend,
+    ...(timing.terminalTimeoutMs === undefined ? {} : { terminalTimeoutMs: timing.terminalTimeoutMs })
+  });
+  const app = createLocalApp(new Sources([source], undefined, new Set(), timing.firstOutputMs), { cwd: directory });
   const chat = (content: string, options: Record<string, unknown> = {}) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: id, messages: [{ role: 'user', content }], ...options })
@@ -1653,3 +1660,170 @@ async function rpc(method, params) {
     }
   } finally { await source.close(); }
 }, 25000);
+
+it('honors configured timeoutMs on firstOutputMs for non-streaming declarative apps while keeping the default deadline for local-http', async () => {
+  const directory = await makeTemp('grunt-dapp-first-output-');
+  const makeAdapter = (id: string, transport: DeclarativeAppTransport, timeoutMs?: number): DeclarativeAppAdapter => ({
+    id, kind: 'model', tier: 'experimental', weight: 0.2, modalities: ['text'], model: 'fixture-model',
+    install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference',
+      installer: { type: 'archive', bin: 'fixture', urls: { 'linux-x64': 'https://example.org/fixture.tar.gz', 'linux-arm64': 'https://example.org/fixture.tar.gz' } },
+      auth: { type: 'none' },
+      transport,
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      disclosure: 'Deadline fixture', policyVersion: '2026-12-03', policyUrl: 'https://example.org/privacy'
+    }
+  });
+  const ptyAdapter = makeAdapter('slow-pty', {
+    type: 'pty-tui', args: [], readyPattern: 'READY', promptPattern: '^>', settleMs: 100,
+    output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+  }, 90000);
+  const oneshotAdapter = makeAdapter('slow-oneshot', {
+    type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' }
+  }, 60000);
+  const defaultPtyAdapter = makeAdapter('default-pty', {
+    type: 'pty-tui', args: [], readyPattern: 'READY', promptPattern: '^>', settleMs: 100,
+    output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+  });
+  const httpAdapter = makeAdapter('stream-http', localHttp, 180000);
+
+  const registry: Registry = {
+    ...bundledRegistry,
+    adapters: [ptyAdapter, oneshotAdapter, defaultPtyAdapter, httpAdapter]
+  };
+  const ptySource = new DeclarativeApp(ptyAdapter.id, { directory, registry: () => registry });
+  const oneshotSource = new DeclarativeApp(oneshotAdapter.id, { directory, registry: () => registry });
+  const defaultPtySource = new DeclarativeApp(defaultPtyAdapter.id, { directory, registry: () => registry });
+  const httpSource = new DeclarativeApp(httpAdapter.id, { directory, registry: () => registry });
+
+  expect(ptySource.firstOutputMs).toBe(90000);
+  expect(oneshotSource.firstOutputMs).toBe(60000);
+  expect(defaultPtySource.firstOutputMs).toBeUndefined();
+  expect(httpSource.reportsOutput).toBe(true);
+  expect(httpSource.firstOutputMs).toBeUndefined();
+
+  const wrap = (source: DeclarativeApp) =>
+    new RegistrySource(new RefusalSource(new ConsentSource(source, directory), directory), () => registry);
+  const wrappedPty = wrap(ptySource);
+  const wrappedHttp = wrap(httpSource);
+  expect(wrappedPty.firstOutputMs).toBe(90000);
+  expect(wrappedHttp.firstOutputMs).toBeUndefined();
+
+  const pool = new Sources([wrappedPty, wrappedHttp]);
+  expect(pool.observationConfig().configuredSources).toEqual([
+    { id: ptyAdapter.id, firstOutputMs: 90000, idleMs: 90000 },
+    { id: httpAdapter.id, firstOutputMs: FIRST_OUTPUT_MS, idleMs: DEFAULT_IDLE_MS }
+  ]);
+
+  vi.useFakeTimers();
+  try {
+    let onDispatch: (() => void) | undefined;
+    const waitDispatched = () => new Promise<void>(resolve => { onDispatch = resolve; });
+    vi.spyOn(ConsentSource.prototype, 'available').mockResolvedValue(true);
+    vi.spyOn(ConsentSource.prototype, 'complete').mockImplementation(function (this: ConsentSource, request, signal) {
+      const id = this.id;
+      onDispatch?.();
+      onDispatch = undefined;
+      return new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        if (id === ptyAdapter.id && request.messages[0]?.content === 'slow-ok') {
+          const timer = setTimeout(() => resolve({ text: '42', free: true }), 30000);
+          signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+        }
+      });
+    });
+
+    // A pty-tui app with timeoutMs: 90000 survives past the 25s default deadline on stream: true.
+    let dispatched = waitDispatched();
+    const okRun = pool.complete({
+      model: ptyAdapter.id, cwd: directory, messages: [{ role: 'user', content: 'slow-ok' }], tools: [], stream: true
+    }, new AbortController().signal);
+    await dispatched;
+    await vi.advanceTimersByTimeAsync(26000);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await okRun).toMatchObject({ text: '42' });
+
+    // A hung pty-tui app still times out at its configured 90s deadline.
+    dispatched = waitDispatched();
+    const ptyHang = pool.complete({
+      model: ptyAdapter.id, cwd: directory, messages: [{ role: 'user', content: 'hang' }], tools: [], stream: true
+    }, new AbortController().signal).catch(error => error);
+    await dispatched;
+    await vi.advanceTimersByTimeAsync(90000);
+    expect(await ptyHang).toMatchObject({ code: 'timeout', message: `${ptyAdapter.id} produced no output within 90 seconds` });
+
+    // A stalled local-http streaming app keeps the default 25s first-output deadline instead of waiting 180s.
+    dispatched = waitDispatched();
+    const httpHang = pool.complete({
+      model: httpAdapter.id, cwd: directory, messages: [{ role: 'user', content: 'hang' }], tools: [], stream: true
+    }, new AbortController().signal).catch(error => error);
+    await dispatched;
+    await vi.advanceTimersByTimeAsync(FIRST_OUTPUT_MS);
+    expect(await httpHang).toMatchObject({ code: 'timeout', message: `${httpAdapter.id} produced no output within ${FIRST_OUTPUT_MS / 1000} seconds` });
+  } finally {
+    vi.useRealTimers();
+    await pool.close();
+  }
+});
+
+it.skipIf(!realBwrap || !hasTmux)('bounds pty-tui startup and quiet replies by configured timeoutMs over streaming HTTP while keeping fallback terminal cutoffs when unconfigured', async () => {
+  const makeFixture = (bootDelayMs: number, replyDelayMs: number) => `#!/usr/bin/env node
+process.stdin.setRawMode(true);
+setTimeout(() => {
+  process.stdout.write('\\x1b[?2004hREADY\\n> ');
+  let input = '';
+  process.stdin.on('data', part => {
+    input += part;
+    const match = /\\x1b\\[200~([\\s\\S]*)\\x1b\\[201~\\r/.exec(input);
+    if (!match) return;
+    input = '';
+    setTimeout(() => process.stdout.write('\\nANSWER: ' + match[1].trim() + '\\n> '), ${replyDelayMs});
+  });
+}, ${bootDelayMs});
+`;
+  const transport: DeclarativeAppTransport = {
+    type: 'pty-tui', args: [], readyPattern: 'READY', promptPattern: '^>', settleMs: 100,
+    submit: 'bracketed-paste', output: { type: 'screen-idle', textPattern: '^ANSWER: (.*)$' }
+  };
+
+  // Configured timeoutMs supersedes both the default first-output deadline and the fallback terminal startup/idle cutoffs.
+  const configured = await setupTransport(transport, makeFixture(1000, 1000), realBwrap!, 15000, undefined, {}, {
+    firstOutputMs: 600,
+    terminalTimeoutMs: 600
+  });
+  try {
+    const response = await configured.chat('slow startup and quiet reply', { stream: true });
+    const body = await response.text();
+    expect(response.status, body).toBe(200);
+    expect(body).toContain('slow startup and quiet reply');
+    expect(await readdir(configured.paths.tmp)).toEqual([]);
+  } finally {
+    await configured.source.close();
+  }
+
+  // Without configured timeoutMs, fallback startup and idle cutoffs still guard against stalled TUIs.
+  const slowBoot = await setupTransport(transport, makeFixture(3000, 0), realBwrap!, null, undefined, {}, {
+    firstOutputMs: 10000,
+    terminalTimeoutMs: 1200
+  });
+  try {
+    const response = await slowBoot.chat('boot timeout', { stream: true });
+    expect(response.status).toBe(504);
+    expect(await response.json()).toMatchObject({ error: { code: 'timeout', message: expect.stringContaining('terminal did not become ready') } });
+  } finally {
+    await slowBoot.source.close();
+  }
+
+  const quietReply = await setupTransport(transport, makeFixture(0, 3000), realBwrap!, null, undefined, {}, {
+    firstOutputMs: 10000,
+    terminalTimeoutMs: 1200
+  });
+  try {
+    const response = await quietReply.chat('idle timeout', { stream: true });
+    expect(response.status).toBe(504);
+    expect(await response.json()).toMatchObject({ error: { code: 'timeout', message: expect.stringContaining('terminal stopped producing output') } });
+  } finally {
+    await quietReply.source.close();
+  }
+}, 30000);

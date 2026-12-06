@@ -1,5 +1,5 @@
 {
-  "published": "2026-12-05T00:52:00Z",
+  "published": "2026-12-06T15:00:00Z",
   "adapters": [
     {
       "id": "hermes",
@@ -11,7 +11,7 @@
       ],
       "install": "declarative:app",
       "signup": "https://portal.nousresearch.com/manage-subscription",
-      "model": "stepfun/step-3.7-flash:free",
+      "model": "upstage/solar-mini-4-5:free",
       "hints": "On portal.nousresearch.com/manage-subscription?user_code=..., sign in with Google using the Squire-connected Google account (or Squire email + 6-digit code from no-reply@auth-mail.nousresearch.com) and press 'Connect as ...' to approve the Hermes device code shown in user_code. Leave the optional 'Use your ChatGPT plan' banner unused. Never press Buy credits, top-up, upgrade, or add a payment method.",
       "declarativeApp": {
         "execution": "inference",
@@ -58,7 +58,7 @@
             "--provider",
             "nous",
             "-m",
-            "stepfun/step-3.7-flash:free",
+            "upstage/solar-mini-4-5:free",
             "--toolsets",
             "none"
           ],
@@ -77,14 +77,14 @@
           }
         },
         "seedFiles": {
-          ".hermes/config.yaml": "model:\n  provider: nous\n  default: stepfun/step-3.7-flash:free\nsecurity:\n  tirith_enabled: false\n  allow_lazy_installs: false\nauxiliary:\n  title_generation:\n    enabled: false\ndisplay:\n  show_reasoning: false\n  compact: true\n"
+          ".hermes/config.yaml": "model:\n  provider: nous\n  default: upstage/solar-mini-4-5:free\nsecurity:\n  tirith_enabled: false\n  allow_lazy_installs: false\nauxiliary:\n  title_generation:\n    enabled: false\ndisplay:\n  show_reasoning: false\n  compact: true\n"
         },
         "env": {
           "NO_COLOR": "1",
           "TIRITH_ENABLED": "false",
           "PYTHONUNBUFFERED": "1"
         },
-        "disclosure": "Prompts and responses go to Nous Research (Nous Portal) via Hermes Agent CLI pinned to the $0 free model stepfun/step-3.7-flash:free. Nous Research states prompts, outputs and tool context may be retained, shared with model providers and partners, and used for training, product improvement and support unless Privacy Mode applies; upstream retention and training limits are unverified.",
+        "disclosure": "Prompts and responses go to Nous Research (Nous Portal) via Hermes Agent CLI pinned to the $0 free model upstage/solar-mini-4-5:free. Nous Research states prompts, outputs and tool context may be retained, shared with model providers and partners, and used for training, product improvement and support unless Privacy Mode applies; upstream retention and training limits are unverified.",
         "policyVersion": "2026-12-03",
         "policyUrl": "https://portal.nousresearch.com/privacy",
         "name": "Hermes Agent CLI",

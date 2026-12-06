@@ -56,6 +56,7 @@ import { readTerminalVaultKey } from './vault.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SIGNUP_BACKOFF_MS = 12 * 60 * 60 * 1000;
+const DEFAULT_TUI_TIMEOUT_MS = 30000;
 const SAFE_SESSION_ID = /^[A-Za-z0-9._:][A-Za-z0-9._:-]{0,127}$/;
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -92,7 +93,8 @@ function getByDotPath(root: unknown, path: string, allowArrays = false): unknown
 async function runTui(
   id: string, program: string, transport: Extract<DeclarativeAppTransport, { type: 'pty-tui' }>,
   paths: AppSandboxPaths, spec: SandboxMountSpec, backend: SandboxBackend,
-  prompt: string, signal: AbortSignal, dispatch: () => void
+  prompt: string, signal: AbortSignal, dispatch: () => void,
+  fallbackTimeoutMs?: number
 ): Promise<string> {
   if (terminalPasteText(prompt) !== prompt) {
     throw requestRefusal(`${id} cannot send this text unchanged through its terminal`, 'request_body');
@@ -146,7 +148,9 @@ async function runTui(
         idlePrompt = needsPrompt ? promptLine?.trimEnd() : undefined;
         break;
       }
-      if (performance.now() - startup > 30000) throw new SourceError('timeout', `${id} terminal did not become ready`);
+      if (fallbackTimeoutMs !== undefined && performance.now() - startup > fallbackTimeoutMs) {
+        throw new SourceError('timeout', `${id} terminal did not become ready`);
+      }
       await delay(50, undefined, { signal: active });
     }
     const baseline = screen;
@@ -221,7 +225,9 @@ async function runTui(
         }
       }
       if (state.exited) throw terminalError(diagnostics);
-      if (idle > 30000) throw new SourceError('timeout', `${id} terminal stopped producing output`);
+      if (fallbackTimeoutMs !== undefined && idle > fallbackTimeoutMs) {
+        throw new SourceError('timeout', `${id} terminal stopped producing output`);
+      }
       await delay(50, undefined, { signal: active });
     }
   } catch (error) {
@@ -339,6 +345,7 @@ export interface DeclarativeAppOptions {
   adapter?: () => DeclarativeAppAdapter | undefined;
   now?: () => number;
   backend?: SandboxBackend;
+  terminalTimeoutMs?: number;
 }
 
 /**
@@ -383,6 +390,14 @@ export class DeclarativeApp implements Source {
 
   get inferenceOnly(): boolean {
     return this.entry()?.declarativeApp.execution === 'inference';
+  }
+
+  // Non-streaming CLI apps emit no incremental tokens, so honor their configured
+  // request timeout instead of cutting them off at the 25s first-output default.
+  get firstOutputMs(): number | undefined {
+    const config = this.entry()?.declarativeApp;
+    if (!config || config.transport.type === 'local-http') return undefined;
+    return config.timeoutMs;
   }
 
   async hasConfiguredAccess() {
@@ -578,8 +593,12 @@ export class DeclarativeApp implements Source {
         });
       } else if (adapter.declarativeApp.transport.type === 'pty-tui') {
         const transport = adapter.declarativeApp.transport;
+        // When timeoutMs is configured, the request deadline governs startup and reply waits.
+        const fallbackTimeoutMs = adapter.declarativeApp.timeoutMs === undefined
+          ? (this.options.terminalTimeoutMs ?? DEFAULT_TUI_TIMEOUT_MS)
+          : undefined;
         const tui = (runSignal: AbortSignal) => runTui(this.id, binInSandbox, transport, paths,
-          spec, backend, prompt, runSignal, () => { dispatched = true; });
+          spec, backend, prompt, runSignal, () => { dispatched = true; }, fallbackTimeoutMs);
         if (native && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,

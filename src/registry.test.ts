@@ -656,7 +656,7 @@ it('validates and publishes the shipped v5-apps overlay with Hermes CLI only in 
   expect(Date.parse(v5.published)).toBeGreaterThan(Date.parse(bundledRegistry.published));
   const hermes = v5.adapters.find(adapter => adapter.id === 'hermes');
   expect(isDeclarativeAppAdapter(hermes)).toBe(true);
-  expect(hermes?.model).toBe('stepfun/step-3.7-flash:free');
+  expect(hermes?.model).toBe('upstage/solar-mini-4-5:free');
   expect(hermes?.declarativeApp?.installer).toEqual({ type: 'uv', package: 'hermes-agent', bin: 'hermes', version: '0.19.0' });
   expect(hermes?.declarativeApp?.transport.type).toBe('pty-tui');
   expect(hermes?.declarativeApp?.auth.type).toBe('device-code');
