@@ -9,10 +9,18 @@ import { SourceError } from './source-contract.js';
 
 export type AcpJson = Record<string, unknown>;
 
+export const ACP_NATIVE_TOOL_NAMES = ['bash', 'edit', 'glob', 'grep', 'read', 'skill', 'task', 'todowrite', 'webfetch', 'websearch', 'write'];
+const acpToolKinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']);
+const toolLabel = (kind: unknown) => typeof kind === 'string' && acpToolKinds.has(kind) ? ` (${kind})` : '';
+
 export function acpDiagnosticError(source: string, line: string): SourceError | undefined {
   if (line === 'GRUNT_ACP_POLICY_REFUSAL') return new PromptPolicyRefusal(`${source} refused the prompt`);
   if (line === 'GRUNT_ACP_AUTH_REQUIRED') return new SourceError('logged_out', `${source} requires sign-in. Run: usegrunt add ${source}`);
-  if (line === 'GRUNT_ACP_NATIVE_ACTION') return new SourceError('refused', `${source} attempted an unexpected native action`);
+  const native = /^GRUNT_ACP_NATIVE_ACTION(?: ([a-z]+))?$/.exec(line);
+  if (native) {
+    const name = native[1] && ACP_NATIVE_TOOL_NAMES.includes(native[1]) ? ` (${native[1]})` : '';
+    return new SourceError('refused', `${source} attempted an unexpected native action${name}`);
+  }
   if (line === 'GRUNT_ACP_PROVIDER_ERROR') return new SourceError('upstream', `${source} model request failed`);
   const http = /^GRUNT_ACP_HTTP_([45]\d\d)(?: (.{0,128}))?$/.exec(line);
   if (!http) return;
@@ -96,13 +104,16 @@ export async function openAcpClient(program: string, args: string[], options: Ac
         // Deny before executing anything. This client exposes no filesystem, terminals or permissions.
         if (value.method === 'session/request_permission') send({ jsonrpc: '2.0', id: value.id, result: { outcome: { outcome: 'cancelled' } } });
         else send({ jsonrpc: '2.0', id: value.id, error: { code: -32601, message: 'No client tools are available' } });
-        if (forbidTools) throw new SourceError('refused', `${label} requested an unexpected native action`);
+        if (forbidTools) {
+          const tool = (value.params as { toolCall?: { kind?: unknown } } | undefined)?.toolCall;
+          throw new SourceError('refused', `${label} requested an unexpected native action${toolLabel(tool?.kind)}`);
+        }
         return;
       }
       if (value.method !== 'session/update') throw new SourceError('refused', `${label} returned an unexpected ACP notification`);
-      const update = (value.params as { update?: { sessionUpdate?: unknown } } | undefined)?.update;
+      const update = (value.params as { update?: { sessionUpdate?: unknown; kind?: unknown } } | undefined)?.update;
       if (forbidTools && (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update')) {
-        throw new SourceError('refused', `${label} attempted an unexpected native action`);
+        throw new SourceError('refused', `${label} attempted an unexpected native action${toolLabel(update.kind)}`);
       }
       options.onNotify?.(value);
       notifications.push(value);

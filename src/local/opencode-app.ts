@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { parse } from 'jsonc-parser';
 import { bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { Registry } from '../registry.js';
+import { ACP_NATIVE_TOOL_NAMES } from './acp-client.js';
 import { DeclarativeApp } from './declarative-app.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { preferredLiveModel } from './model-catalog.js';
@@ -23,6 +24,7 @@ import { writeFileSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 
 const report = line => writeSync(2, line + '\\n');
+const nativeToolNames = new Set(${JSON.stringify(ACP_NATIVE_TOOL_NAMES)});
 
 export default async ({ directory }) => {
   let nextRequestAllowed = true;
@@ -43,7 +45,7 @@ export default async ({ directory }) => {
     },
     'tool.execute.before'({ tool }) {
       if (tool.startsWith('grunt_')) return;
-      report('GRUNT_ACP_NATIVE_ACTION');
+      report('GRUNT_ACP_NATIVE_ACTION' + (nativeToolNames.has(tool) ? ' ' + tool : ''));
       throw new Error('OpenCode native tool denied');
     },
     'tool.execute.after'({ tool }) {

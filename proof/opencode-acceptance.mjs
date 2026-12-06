@@ -39,7 +39,7 @@ async function textCheck(endpoint, check, body) {
   return text;
 }
 
-async function codexCheck(codex, cwd, baseUrl) {
+async function codexCheck(codex, cwd, baseUrl, responseStatuses) {
   const provider = 'grunt_acceptance';
   const options = [
     `model_provider="${provider}"`,
@@ -54,7 +54,7 @@ async function codexCheck(codex, cwd, baseUrl) {
     'exec', '--json', '--ephemeral', '--ignore-user-config', '--sandbox', 'read-only',
     '--disable', 'plugins', '--disable', 'remote_plugin', '--disable', 'api_key_model_discovery',
     '-C', cwd, '-m', source, ...options.flatMap(option => ['-c', option]),
-    'Use the local exec tool to run cat package.json. Then tell me how to add lodash to this project.',
+    'Use the client exec_command tool to run cat package.json. Then tell me how to add lodash to this project.',
   ], { timeout: 90000, maxBuffer: 1024 * 1024 });
   execution.child.stdin.end();
   const result = await execution.catch(error => ({ stdout: error.stdout ?? '', error }));
@@ -63,14 +63,15 @@ async function codexCheck(codex, cwd, baseUrl) {
   const commands = items.filter(item => item.type === 'command_execution');
   const reply = items.filter(item => item.type === 'agent_message').at(-1)?.text;
   const readPackage = commands.some(item => item.exit_code === 0 && item.command.includes('cat package.json'));
-  await record('Codex tool round trip', readPackage ? 'read package.json' : 'package.json read missing',
+  const statuses = responseStatuses.map(status => `HTTP ${status}`).join(', ') || 'no Responses request';
+  await record('Codex tool round trip', `${statuses}; ${readPackage ? 'read package.json' : 'package.json read missing'}`,
     reply ?? 'No final reply.');
   assert.ok(!result.error, 'Codex did not complete the turn');
   assert.ok(readPackage, 'Codex did not read package.json');
   assert.match(reply ?? '', /\bpnpm add lodash\b/);
 }
 
-async function main(packageRoot, codex) {
+async function main(packageRoot, codex, mode) {
   assert.ok(packageRoot && codex, 'Usage: node proof/opencode-acceptance.mjs <installed usegrunt directory> <codex executable>');
   const dist = pathToFileURL(resolve(packageRoot, 'dist') + '/');
   const { serve } = createRequire(dist)('@hono/node-server');
@@ -95,16 +96,26 @@ async function main(packageRoot, codex) {
   // Serve the installed inference API without background maintenance probes.
   const appOptions = { cwd, port: 0 };
   const app = createLocalApp(sources, appOptions);
-  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: app.fetch });
+  const responseStatuses = [];
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: async request => {
+    const response = await app.fetch(request);
+    if (request.method === 'POST' && new URL(request.url).pathname === '/v1/responses') responseStatuses.push(response.status);
+    return response;
+  } });
 
   try {
     if (!server.listening) await once(server, 'listening');
     appOptions.port = server.address().port;
     const api = `http://127.0.0.1:${appOptions.port}/v1`;
+    if (mode === '--codex-only') {
+      await codexCheck(codex, cwd, api, responseStatuses);
+      return;
+    }
     const minimal = await textCheck(`${api}/responses`, 'Minimal Responses request',
       JSON.stringify({ model: source, input: 'Say OK', stream: false }));
     const pnpm = await textCheck(`${api}/responses`, 'Original pnpm request', pnpmRequest);
-    await codexCheck(codex, cwd, api);
+    responseStatuses.length = 0;
+    await codexCheck(codex, cwd, api, responseStatuses);
     assert.match(minimal, /\bOK\b/);
     assert.match(pnpm, /\bpnpm add lodash\b/);
   } finally {

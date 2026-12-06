@@ -199,7 +199,8 @@ async function stockRun(sandbox, installed, workspace, plugin, fixture, prompt, 
     if (http && status >= 400) reason = status === 429 ? `quota (Retry-After: ${http[2] || 'absent'})` : 'OpenCode HTTP error';
     if (line === 'GRUNT_ACP_POLICY_REFUSAL') reason = 'OpenCode refused the prompt';
     if (line === 'GRUNT_ACP_PROVIDER_ERROR') reason = 'OpenCode provider error';
-    if (line === 'GRUNT_ACP_NATIVE_ACTION') reason = 'OpenCode native action denied';
+    const native = /^GRUNT_ACP_NATIVE_ACTION(?: ([a-z]+))?$/.exec(line);
+    if (native) reason = `OpenCode native action denied${native[1] ? ` (${native[1]})` : ''}`;
     if (reason) child.kill('SIGKILL');
   });
   const timer = setTimeout(() => child.kill('SIGKILL'), 45000);
@@ -290,6 +291,12 @@ async function main() {
     if (pnpm) {
       assert.equal(recorder.receipts.length, 2, 'Expected one OpenCode provider response per path');
       assert.equal(gruntReceipt.status, 200, 'Grunt did not receive a successful provider response');
+      // A local tool denial can fail its own check while the independent
+      // Codex check still runs. A provider refusal leaves this output unset.
+      if (!capture && process.env.GITHUB_OUTPUT
+        && (response.ok || response.status === 424 && reply.includes('unexpected native action'))) {
+        await appendFile(process.env.GITHUB_OUTPUT, 'codex_eligible=true\n');
+      }
       assert.equal(response.status, 200);
       assert.match(stock.reply, /\bpnpm add lodash\b/);
       assert.match(reply, /\bpnpm add lodash\b/);
@@ -313,7 +320,7 @@ async function main() {
       fixture.respondWith('native-tool');
       const denied = await request([{ type: 'function', name: 'client_tool', parameters: { type: 'object' } }]);
       assert.equal(denied.status, 424);
-      assert.match((await denied.json()).error.message, /unexpected native action/);
+      assert.match((await denied.json()).error.message, /unexpected native action \(bash\)/);
       assert.equal(fixture.requests.length, 3, 'Denied tool caused another provider request');
       fixture.respondWith('quota');
       const limited = await request();

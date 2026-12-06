@@ -64,15 +64,19 @@ jobs:
           if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - name: Install the PR build
+      - name: Install the PR build and Codex
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm build
           pnpm pack --pack-destination "$RUNNER_TEMP"
-          npm install --prefix "$RUNNER_TEMP/acceptance" --no-audit --no-fund --ignore-scripts "$RUNNER_TEMP"/usegrunt-*.tgz
+          npm install --prefix "$RUNNER_TEMP/acceptance" --no-audit --no-fund --ignore-scripts "$RUNNER_TEMP"/usegrunt-*.tgz @openai/codex@0.171.0
       - name: Compare OpenCode requests on loopback
         run: |
           node proof/opencode-wire.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt" --capture
           node proof/opencode-wire.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt" --capture-pnpm
-      - name: Compare the original pnpm request once per OpenCode path
+      - id: pnpm
+        name: Compare the original pnpm request once per OpenCode path
         run: node proof/opencode-wire.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt" --pnpm
+      - name: Run one Codex tool round trip
+        if: ${{ !cancelled() && steps.pnpm.outputs.codex_eligible == 'true' }}
+        run: node proof/opencode-acceptance.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt" "$RUNNER_TEMP/acceptance/node_modules/.bin/codex" --codex-only
