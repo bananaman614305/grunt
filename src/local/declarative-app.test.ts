@@ -982,6 +982,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       '    let reply = text;',
       '    if (server) {',
       '      if (!pinned || server.type !== "http") throw new Error("Missing approved model or MCP server");',
+      '      await new Promise(resolve => setTimeout(resolve, 1000));',
       '      const response = await fetch(server.url, { method: "POST", headers: { ...Object.fromEntries(server.headers.map(({name,value}) => [name,value])), Accept: "application/json, text/event-stream", "Content-Type": "application/json" },',
       '        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "lookup", arguments: { query: text } } }) });',
       '      reply = (await response.json()).result.content[0].text;',
@@ -1015,6 +1016,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
         transport: { type: 'acp', args: ['acp'], ...(native ? { modelProvider: 'mock-provider',
           errors: { quota: 'free usage limit reached', loggedOut: 'native account missing' } } : {}) },
         ...(native ? { mcpToolProxy: 'acp-http' } : {}),
+        ...(native ? { timeoutMs: 2600 } : {}),
         disclosure: 'Prompts go to Mock ACP.',
         policyVersion: '2026-11-27',
         policyUrl: 'https://mockacp.example/privacy',
@@ -1047,9 +1049,19 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     if (native) {
       const first = await source.complete(toolRequest, AbortSignal.timeout(15000));
       expect(first.calls).toEqual([expect.objectContaining({ function: { name: 'lookup', arguments: JSON.stringify({ query: '  Latest turn\n' }) } })]);
+      // The time to request the tool and the time to run it exceed the ACP
+      // budget together, while each is within its own window.
+      await new Promise(resolve => setTimeout(resolve, 2000));
       const resumed = { ...toolRequest, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: first.calls! },
         { role: 'tool', content: 'Client result', tool_call_id: first.calls![0]!.id }] };
       await expect(source.complete(resumed, AbortSignal.timeout(15000))).resolves.toMatchObject({ text: 'Client result', servedModel: 'mock-free' });
+      const mixed = { ...toolRequest, tools: [...toolRequest.tools, { type: 'web_search' }] };
+      const mixedTurn = await source.complete(mixed, AbortSignal.timeout(15000));
+      expect(mixedTurn.calls?.map(call => call.function.name)).toEqual(['lookup']);
+      await expect(source.complete({ ...mixed, messages: [...request.messages,
+        { role: 'assistant', content: '', tool_calls: mixedTurn.calls! },
+        { role: 'tool', content: 'Mixed result', tool_call_id: mixedTurn.calls![0]!.id }] },
+      AbortSignal.timeout(15000))).resolves.toMatchObject({ text: 'Mixed result' });
       await expect(source.complete({ ...request, tools: [{ type: 'web_search' }] },
         AbortSignal.timeout(15000))).rejects.toThrow(/"web_search"/);
       for (const [content, code] of [['QUOTA_HIT', 'quota'], ['LOGGED_OUT', 'logged_out']]) {

@@ -11,6 +11,15 @@ import { executable } from './multiplexer.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import { hasOwnerMode } from './private-file.js';
 import { noModelRefusal } from './source-contract.js';
+import type { Source } from './source-contract.js';
+import { Sources } from './source.js';
+
+export async function verifyOpenCode(source: Source, signal = AbortSignal.timeout(120000)) {
+  const sources = new Sources([source]);
+  try {
+    await sources.complete({ model: 'opencode', cwd: process.cwd(), messages: [{ role: 'user', content: 'Reply only: grunt is ready. Do not use tools or change files.' }], tools: [], stream: false }, signal);
+  } finally { await sources.close(); }
+}
 
 async function readOptional(path: string) {
   try { return await readFile(path, 'utf8'); }

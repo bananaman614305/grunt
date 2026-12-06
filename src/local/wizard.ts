@@ -814,6 +814,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
         }, { tty: true, log: false });
         const unavailable: string[] = [];
         await table.wait(`Verifying ${add}`, () => actions.checkFallbackServices(unavailable, port, notify, [add]), { tty: true, log: false });
+        if (add === 'opencode' && unavailable.includes(add)) throw new Error('OpenCode did not answer through the local service. Run: usegrunt add opencode');
         table.set('source', add, unavailable.includes(add) ? 'skipped (key test failed)' : '✓ ready');
       } catch (error) { table.set('source', add, `skipped (${squire?.signupFailure(add) ?? setupFailureReason(error)})`); throw error; }
       table.finish();

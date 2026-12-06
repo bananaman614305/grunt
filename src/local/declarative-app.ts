@@ -463,6 +463,11 @@ export class DeclarativeApp implements Source {
     }
     if (execution === 'inference') {
       const forwardsCustom = initial.declarativeApp.mcpToolProxy === 'acp-http';
+      if (forwardsCustom && request.tools.some(tool => tool.type === 'function' || tool.type === 'custom')) {
+        // Codex can execute the client tools locally. Its hosted search tools
+        // have no client-side handler to expose over MCP.
+        request = { ...request, tools: request.tools.filter(tool => !['web_search', 'web_search_preview'].includes(tool.type)) };
+      }
       const unsupported = request.tools.find(tool => tool.type !== 'function' && !(forwardsCustom && tool.type === 'custom'));
       if (unsupported) {
         const name = 'name' in unsupported && typeof unsupported.name === 'string' ? unsupported.name : unsupported.type;
@@ -617,7 +622,9 @@ export class DeclarativeApp implements Source {
             cwd: reqDir,
             env: {},
             signal: runSignal,
-            timeoutMs,
+            // The proxy bounds each request and owns the idle timeout while
+            // the client is running a tool between requests.
+            timeoutMs: endpoint ? false : timeoutMs,
             forbidToolCalls: execution === 'inference' && !endpoint,
             ...(transport.errors ? {
               classifyError: sample => classifyCliError(this.id, sample, transport.errors),
@@ -765,6 +772,7 @@ export async function setupDeclarativeApp(
     connect?: () => Promise<void>;
     signal?: AbortSignal;
     background: boolean;
+    verifyAccess?(signal: AbortSignal): Promise<void>;
     force?: boolean;
     fetcher?: typeof fetch;
     now?: () => number;
@@ -800,6 +808,12 @@ export async function setupDeclarativeApp(
       throw new Error(`${adapter.id} CLI installation changed during setup. Run: usegrunt add ${adapter.id}`);
     }
     await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
+
+    if (auth.type === 'none' && options.verifyAccess) {
+      await options.verifyAccess(signal);
+      notify(`${adapter.id}: free model answered`);
+      return;
+    }
 
     // Strict single-login reuse: recheck under the lock so concurrent setup calls
     // never launch a second login.

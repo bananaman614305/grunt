@@ -21,7 +21,7 @@ export interface AcpClientOptions {
   env: NodeJS.ProcessEnv;
   signal: AbortSignal;
   maxOutputBytes?: number;
-  timeoutMs?: number;
+  timeoutMs?: number | false;
   forbidToolCalls?: boolean;
   classifyError?(message: string): SourceError;
   classifyDiagnostics?(message: string): SourceError | undefined;
@@ -47,7 +47,6 @@ export async function openAcpClient(program: string, args: string[], options: Ac
   const decoder = new StringDecoder('utf8');
   const stderrDecoder = new StringDecoder('utf8');
   const limit = options.maxOutputBytes ?? 2 * 1024 * 1024;
-  const timeout = Math.min(options.timeoutMs ?? 175000, 600000);
   const forbidTools = options.forbidToolCalls !== false;
   let nextId = 1, bytes = 0, partial = '', closed = false, expectedClose = false, failure: unknown;
   let stderrTail = '';
@@ -61,7 +60,8 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     killGroup(child);
   };
   const abort = () => fail(options.signal.reason);
-  const timer = setTimeout(() => fail(new SourceError('timeout', `${label} ACP timed out`)), timeout);
+  const timer = options.timeoutMs === false ? undefined : setTimeout(
+    () => fail(new SourceError('timeout', `${label} ACP timed out`)), Math.min(options.timeoutMs ?? 175000, 600000));
   const send = (value: unknown) => {
     if (closed || !child.stdin || child.stdin.destroyed) throw new SourceError('upstream', `${label} ACP is closed`);
     child.stdin.write(JSON.stringify(value) + '\n');

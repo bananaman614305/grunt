@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { gruntEnv } from '../brand.js';
-import { bundledRegistry, isDeclarativeAdapter, migratedAdapters, resolveRegistryMigrations, isDeclarativeAppAdapter } from '../registry.js';
+import { bundledRegistry, hasShippedAppMigration, isDeclarativeAdapter, migratedAdapters, resolveRegistryMigrations, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAdapter, DeclarativeAppAdapter, DeclarativeOpenAiConfig, Registry } from '../registry.js';
 
 export interface DataSharingPolicy {
@@ -38,7 +38,7 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
 }, {
   provider: 'opencode', name: 'OpenCode free model pool', version: '2026-11-15',
   disclosure: 'DeepSeek and GLM free routes have zero-retention and no-training policies. The pool also includes Big Pickle, whose collected data may be used for model improvement.',
-  url: 'https://opencode.ai/docs/console/models/#privacy'
+  url: 'https://opencode.ai/docs/console/models/#privacy', approval: 'explicit'
 }, {
   provider: 'kilo', name: 'Kilo free models', version: '2026-11-21-free-models',
   disclosure: 'Prompts, code and tool results pass through Kilo Gateway and the upstream hosting whichever listed free model answers: Particle AI by default, or another free model such as Reflection Beam, NVIDIA Nemotron or Baidu ERNIE when Particle is rate-limited. Free models may train on prompts; retention, staff-review and training practices vary by upstream and are not established. Do not submit personal or confidential data.',
@@ -134,15 +134,16 @@ export function declarativeAppDataSharingPolicy(adapter: DeclarativeAppAdapter):
 }
 
 export function registryDataSharingPolicies(registry: Registry): DataSharingPolicy[] {
+  const { adapters } = resolveRegistryMigrations(registry);
   return [
-    ...resolveRegistryMigrations(registry).adapters.filter(isDeclarativeAdapter).filter(adapter => !adapter.declarative.compatibleApi?.noConsent).map(declarativeDataSharingPolicy),
-    ...registry.adapters.filter(isDeclarativeAppAdapter).map(declarativeAppDataSharingPolicy)
+    ...adapters.filter(isDeclarativeAdapter).filter(adapter => !adapter.declarative.compatibleApi?.noConsent).map(declarativeDataSharingPolicy),
+    ...adapters.filter(isDeclarativeAppAdapter).map(declarativeAppDataSharingPolicy)
   ];
 }
 
 function allDataSharingPolicies(extraPolicies: readonly DataSharingPolicy[] = []): readonly DataSharingPolicy[] {
   if (!extraPolicies.length) return DATA_SHARING_POLICIES;
-  const defaults = DATA_SHARING_POLICIES.map(policy => migratedAdapters.has(policy.provider)
+  const defaults = DATA_SHARING_POLICIES.map(policy => migratedAdapters.has(policy.provider) || hasShippedAppMigration(policy.provider)
     ? extraPolicies.find(extra => extra.provider === policy.provider) ?? policy : policy);
   const known = new Set(defaults.map(policy => policy.provider));
   const extra: DataSharingPolicy[] = [];
