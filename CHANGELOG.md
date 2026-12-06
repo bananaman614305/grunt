@@ -2,7 +2,17 @@
 
 ## [Unreleased]
 
-- Remove the unused JSON tool bridge and its routing rules. Keep request validation for native function tools and correct the documentation for text-only and MCP-backed routes.
+## 0.10.45 — 2026-12-06
+
+- Route with pure Thompson sampling and add an experimental model gate: `GRUNT_EXPERIMENTAL_MODELS=1` also routes to trial-graded models (#395, `386ebb2`).
+- Admit models by measured benchmark quality instead of a fixed family list, and restore offers that the old list had retired (#380, #385).
+- Bench a provider only after a real request fails, only until the provider's own retry time, and clear the bench on success. A request that names a source always reaches it, and skipped routes report their real reason, such as quota, instead of "not installed" (#381, #382, #386).
+- Pause bare 429s briefly, stop false context-limit refusals, learn input limits from size refusals and reject empty truncations (#369, #370, #379).
+- Send user text to CLI providers, deliver tools over MCP, add registry-driven terminal sign-in for sandboxed CLIs, and admit Freebuff for plain chat (#384, #388, #389).
+- Enable Free-Pi for public GitHub work. Handle Perch plan prompts, recover MillionSeek keys, match the Openference offer, and replace rejected saved API keys in the background (#383, #385, #390).
+- Route tool requests through listed providers and stop the tool qualifier from failing routes for the model's tool choice (#374, #378).
+- Accept every provider's data-sharing policy by default, reserve Pi reply headroom before compaction, and remove the unused JSON tool bridge (#371, #377, #394).
+- Registry: onboard Hermes Agent CLI, close autonomous candidate intake, audit built-in adapters, record Dec 4 and Dec 6 qualification findings, and deploy fleet signals on its custom domain (#364, #366, #367, #373, #376, #392, #396).
 
 ## 0.10.44 — 2026-12-03
 
