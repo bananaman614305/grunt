@@ -318,6 +318,17 @@ export function upstreamReasoningParams(
   return {};
 }
 
+export type UpstreamToolChoice = 'required' | { type: 'function'; function: { name: string } };
+
+export function upstreamToolChoice(
+  request: Pick<ModelRequest, 'tools' | 'expectedFunctionCall'>
+): UpstreamToolChoice | undefined {
+  if (!request.tools.length || !request.expectedFunctionCall) return undefined;
+  return request.expectedFunctionCall.name
+    ? { type: 'function', function: { name: request.expectedFunctionCall.name } }
+    : 'required';
+}
+
 export function isDeepToolContinuation(request: Pick<ModelRequest, 'messages' | 'tools'>): boolean {
   if (!request.tools.some(tool => tool.type === 'function') || request.messages.length <= 8) return false;
   for (let i = request.messages.length - 1; i >= 0; i--) {

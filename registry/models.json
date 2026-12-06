@@ -229,5 +229,19 @@
       "url": "https://openrouter.ai/api/v1/models",
       "checkedAt": "2026-12-04"
     }
+  },
+  {
+    "family": "Solar Mini 4.5",
+    "aliases": [
+      "upstage/solar-mini-4-5:free"
+    ],
+    "publishers": [
+      "upstage"
+    ],
+    "context": {
+      "tokens": 524288,
+      "url": "https://inference-api.nousresearch.com/v1/models",
+      "checkedAt": "2026-12-06"
+    }
   }
 ]

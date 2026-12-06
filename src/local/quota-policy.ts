@@ -44,7 +44,7 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
     documentation: 'https://cli.builditomi.com/' },
   copilot: { refill: 'utc-monthly', detail: 'GitHub Copilot Free ($0/mo, no credit card) includes a monthly allowance for Copilot chat and CLI requests, resetting monthly. Exact CLI request caps depend on the model multiplier.',
     documentation: 'https://docs.github.com/en/copilot/get-started/plans#github-copilot-free' },
-  hermes: { refill: 'provider-reported', detail: 'Nous Portal free-tier models (explicit :free IDs such as stepfun/step-3.7-flash:free at $0/token) enforce adaptive fair-share rate limits with Retry-After delays.',
+  hermes: { refill: 'provider-reported', detail: 'Nous Portal free-tier models (explicit :free IDs such as upstage/solar-mini-4-5:free at $0/token) enforce adaptive fair-share rate limits with Retry-After delays.',
     documentation: 'https://portal.nousresearch.com/models' },
   livekit: { refill: 'monthly', limits: [{ amount: 100, unit: 'requests', period: 'minute', scope: 'free projects' },
     { amount: 600000, unit: 'tokens', period: 'minute', scope: 'free projects' }], detail: 'Build allowances reset on the first day of the month. Inference rate limits use sliding 60-second windows shared across the account’s free projects.',

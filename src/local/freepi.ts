@@ -13,7 +13,7 @@ import { acquireFreePiAccountLease } from './freepi-lock.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch } from './diagnostic-types.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamToolChoice, withObservedEnding, SourceError, requestRefusal } from './source-contract.js';
 import type { Completion, ModelRequest, QuotaWindow, Source, ToolCall } from './source-contract.js';
 import type { ObservedQuota } from './quota-policy.js';
 
@@ -155,8 +155,11 @@ export class FreePi implements Source {
     try {
       await this.guard(token, signal);
       observeAttemptDispatch({ model: FREEPI_MODEL, account: 'local_session', maxOutputTokens: request.maxTokens });
+      const toolChoice = upstreamToolChoice(request);
       const body = await this.read('/v1/chat/completions', signal, token, { model: FREEPI_MODEL, messages: prepared.messages,
-        ...(request.tools.length ? { tools: request.tools } : {}), stream: false, max_tokens: request.maxTokens });
+        ...(request.tools.length ? { tools: request.tools } : {}),
+        ...(toolChoice ? { tool_choice: toolChoice } : {}),
+        stream: false, max_tokens: request.maxTokens });
       // Preserve provider-sponsored text exactly; never hide or rewrite ads.
       assertFreePiAccount(await this.read('/me/stats', signal, token), (this.options.now ?? Date.now)(), true);
       if (body.model !== 'deepseek-ai/deepseek-v41-flash-1017' || !Array.isArray(body.choices) || body.choices.length !== 1) throw new Error('Unexpected Free-Pi model');

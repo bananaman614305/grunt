@@ -22,7 +22,7 @@ import { quotaRetryAfter } from './quota-timing.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, withObservedEnding, SourceError, requestRefusal, rateLimit } from './source-contract.js';
+import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamToolChoice, withObservedEnding, SourceError, requestRefusal, rateLimit } from './source-contract.js';
 import { bannedResponse } from './provider-refusal.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 
@@ -305,9 +305,12 @@ export class BeatAPI implements Source {
         signal.throwIfAborted();
         awaitingInferenceResponse = true;
         observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: request.maxTokens });
+        const toolChoice = upstreamToolChoice(request);
         const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` }, body: JSON.stringify({ model: selected, messages,
-            ...(request.tools.length ? { tools: request.tools } : {}), stream: false, max_tokens: request.maxTokens }) }), signal);
+            ...(request.tools.length ? { tools: request.tools } : {}),
+            ...(toolChoice ? { tool_choice: toolChoice } : {}),
+            stream: false, max_tokens: request.maxTokens }) }), signal);
         awaitingInferenceResponse = false;
         if (response.ok || response.status >= 500) this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
         return response;
