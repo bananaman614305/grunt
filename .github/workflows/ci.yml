@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      opencode_acceptance:
+        description: Run the OpenCode Zen free acceptance checks
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -40,3 +45,30 @@ jobs:
       - name: Start the daemon offline without node_modules
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: node scripts/smoke-daemon.mjs
+  opencode-acceptance:
+    if: github.event_name == 'workflow_dispatch' && inputs.opencode_acceptance && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Enable the OpenCode sandbox
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Install the PR build and Codex
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm build
+          pnpm pack --pack-destination "$RUNNER_TEMP"
+          npm install --prefix "$RUNNER_TEMP/acceptance" --no-audit --no-fund --ignore-scripts "$RUNNER_TEMP"/usegrunt-*.tgz @openai/codex@0.171.0
+      - name: Run OpenCode free acceptance once
+        run: node proof/opencode-acceptance.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt" "$RUNNER_TEMP/acceptance/node_modules/.bin/codex"
