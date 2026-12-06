@@ -15,7 +15,7 @@ import {
   safePublicHttpsUrl
 } from '../registry.js';
 import type { Adapter, DeclarativeAppAdapter, DeclarativeAppErrorPatterns, DeclarativeAppOneshotOutput, DeclarativeAppTransport, Registry } from '../registry.js';
-import { acpRateLimitError, openAcpClient } from './acp-client.js';
+import { acpDiagnosticError, openAcpClient } from './acp-client.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import {
   appSandboxPaths,
@@ -342,6 +342,7 @@ export interface DeclarativeAppOptions {
   installOnDemand?: () => Promise<boolean>;
   prepare?: (adapter: DeclarativeAppAdapter, signal: AbortSignal) => Promise<DeclarativeAppAdapter>;
   launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean, hostWorkspace: string) => Promise<Record<string, string>>;
+  beforeAcpPrompt?: (hostWorkspace: string) => Promise<void>;
 }
 
 /**
@@ -633,8 +634,8 @@ export class DeclarativeApp implements Source {
             ...(transport.errors ? { classifyError: sample => classifyCliError(this.id, sample, transport.errors) } : {}),
             classifyDiagnostics: sample => {
               if (!dispatched) return;
-              const limit = acpRateLimitError(this.id, sample);
-              if (limit || !transport.errors) return limit;
+              const diagnostic = acpDiagnosticError(this.id, sample);
+              if (diagnostic || !transport.errors) return diagnostic;
               const error = classifyCliError(this.id, sample, transport.errors);
               return error.code === 'upstream' ? undefined : error;
             },
@@ -663,6 +664,7 @@ export class DeclarativeApp implements Source {
                 sessionId: session.sessionId, configId: 'model', value: `${transport.modelProvider}/${adapter.model}`,
               });
             }
+            await this.options.beforeAcpPrompt?.(reqDir);
             dispatched = true;
             const result = object(await client.request('session/prompt', {
               sessionId: session.sessionId,

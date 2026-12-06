@@ -9,12 +9,19 @@ import { SourceError } from './source-contract.js';
 
 export type AcpJson = Record<string, unknown>;
 
-export const ACP_RATE_LIMIT_DIAGNOSTIC = 'GRUNT_ACP_HTTP_429 ';
-
-export function acpRateLimitError(source: string, line: string): SourceError | undefined {
-  if (!line.startsWith(ACP_RATE_LIMIT_DIAGNOSTIC)) return;
-  const header = line.slice(ACP_RATE_LIMIT_DIAGNOSTIC.length).trim();
-  return new SourceError('quota', `${source} reported quota exhaustion`, quotaRetryAfter(header || null), undefined, { httpStatus: 429 });
+export function acpDiagnosticError(source: string, line: string): SourceError | undefined {
+  if (line === 'GRUNT_ACP_POLICY_REFUSAL') return new PromptPolicyRefusal(`${source} refused the prompt`);
+  if (line === 'GRUNT_ACP_AUTH_REQUIRED') return new SourceError('logged_out', `${source} requires sign-in. Run: usegrunt add ${source}`);
+  if (line === 'GRUNT_ACP_NATIVE_ACTION') return new SourceError('refused', `${source} attempted an unexpected native action`);
+  if (line === 'GRUNT_ACP_PROVIDER_ERROR') return new SourceError('upstream', `${source} model request failed`);
+  const http = /^GRUNT_ACP_HTTP_([45]\d\d)(?: (.{0,128}))?$/.exec(line);
+  if (!http) return;
+  const status = Number(http[1]);
+  const diagnostics = { httpStatus: status };
+  if (status === 429) return new SourceError('quota', `${source} reported quota exhaustion`, quotaRetryAfter(http[2]?.trim() || null), undefined, diagnostics);
+  if (status === 401) return new SourceError('logged_out', `${source} requires sign-in. Run: usegrunt add ${source}`, undefined, undefined, diagnostics);
+  if (status === 403) return new PromptPolicyRefusal(`${source} refused the prompt`, diagnostics);
+  return new SourceError('upstream', `${source} model request failed`, undefined, undefined, diagnostics);
 }
 
 export interface AcpClient {

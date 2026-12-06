@@ -1,41 +1,82 @@
-import { lstat, readFile, writeFile } from 'node:fs/promises';
+import { access, lstat, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'jsonc-parser';
 import { bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { ACP_RATE_LIMIT_DIAGNOSTIC } from './acp-client.js';
 import { DeclarativeApp } from './declarative-app.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { executable } from './multiplexer.js';
 import { readOpenCodeCatalog } from './opencode-catalog.js';
 import { hasOwnerMode } from './private-file.js';
-import { noModelRefusal } from './source-contract.js';
+import { noModelRefusal, SourceError } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { Sources } from './source.js';
 
-const quotaPluginFile = 'grunt-provider-quota.mjs';
-// ACP omits provider HTTP metadata while OpenCode sleeps between attempts.
-// Use its provider fetch hook to report rate limits on the original connection.
-const quotaPlugin = `
-import { writeSync } from 'node:fs';
+const runtimePluginFile = 'grunt-opencode-runtime.mjs';
+const runtimeReadyFile = '.grunt-opencode-ready';
+// This plugin runs inside OpenCode. Native tool schemas remain available to the
+// model, while the execution hook denies everything except Grunt's MCP tools.
+export const openCodeRuntimePlugin = `
+import { writeFileSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
 
-export default async () => ({
-  config(config) {
-    const provider = config.provider.opencode;
-    provider.options ??= {};
-    provider.options.fetch = async (input, init) => {
-      const response = await fetch(input, init);
-      if (response.status !== 429) return response;
-      const retryAfter = response.headers.get('retry-after') ?? '';
-      writeSync(2, ${JSON.stringify(ACP_RATE_LIMIT_DIAGNOSTIC)} + retryAfter.slice(0, 128) + '\\n');
-      // Grunt terminates the session on this diagnostic. Keep the response
-      // from reaching OpenCode's retry scheduler in the meantime.
-      return new Promise(() => {});
-    };
-  },
-});
+const report = line => writeSync(2, line + '\\n');
+
+export default async ({ directory }) => {
+  let nextRequestAllowed = true;
+  let received;
+  return {
+    config(config) {
+      const provider = config.provider.opencode;
+      provider.options ??= {};
+      provider.options.fetch = async (input, init) => {
+        if (!nextRequestAllowed) throw new Error('OpenCode retry stopped');
+        nextRequestAllowed = false;
+        received = undefined;
+        const response = await fetch(input, init);
+        received = { statusCode: response.status, responseHeaders: { 'retry-after': response.headers.get('retry-after') } };
+        return response;
+      };
+      writeFileSync(join(directory, ${JSON.stringify(runtimeReadyFile)}), '', { mode: 0o600 });
+    },
+    'tool.execute.before'({ tool }) {
+      if (tool.startsWith('grunt_')) return;
+      report('GRUNT_ACP_NATIVE_ACTION');
+      throw new Error('OpenCode native tool denied');
+    },
+    'tool.execute.after'({ tool }) {
+      if (tool.startsWith('grunt_')) nextRequestAllowed = true;
+    },
+    event({ event }) {
+      const status = event.properties.status;
+      if (event.type === 'session.status' && status?.type === 'idle' && received?.statusCode < 400) {
+        report('GRUNT_ACP_HTTP_' + received.statusCode);
+        return;
+      }
+      const retry = event.type === 'session.status' && status?.type === 'retry';
+      if (event.type !== 'session.error' && !retry) return;
+      const error = event.properties.error;
+      if (error?.name === 'ContentFilterError') {
+        report('GRUNT_ACP_POLICY_REFUSAL');
+        return;
+      }
+      if (error?.name === 'ProviderAuthError') {
+        report('GRUNT_ACP_AUTH_REQUIRED');
+        return;
+      }
+      // Retry events omit the HTTP fields carried by the terminal error event.
+      const data = error?.data?.statusCode ? error.data : received;
+      if (data?.statusCode >= 400) {
+        const retryAfter = data.responseHeaders?.['retry-after'] ?? '';
+        report('GRUNT_ACP_HTTP_' + data.statusCode + ' ' + retryAfter.slice(0, 128));
+      } else if (retry) {
+        report('GRUNT_ACP_PROVIDER_ERROR');
+      }
+    },
+  };
+};
 `;
 
 export async function verifyOpenCode(source: Source, signal = AbortSignal.timeout(120000)) {
@@ -82,7 +123,7 @@ export function openCodeApp(directory: string, models?: () => readonly string[],
     },
     launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace) => {
       const env = adapter.declarativeApp.env!;
-      await writeFile(join(hostWorkspace, quotaPluginFile), quotaPlugin, { mode: 0o600, flag: 'wx' });
+      await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin, { mode: 0o600, flag: 'wx' });
       return {
         ...env,
         OPENCODE_AUTH_CONTENT: JSON.stringify(await openCodeLogin(directory)),
@@ -95,10 +136,15 @@ export function openCodeApp(directory: string, models?: () => readonly string[],
         npm_config_offline: 'true',
         OPENCODE_CONFIG_CONTENT: JSON.stringify({
           ...JSON.parse(env.OPENCODE_CONFIG_CONTENT!),
-          plugin: [join(workspace, quotaPluginFile)],
+          plugin: [join(workspace, runtimePluginFile)],
           ...(hasProjectInstructions ? { instructions: [join(workspace, 'AGENTS.md')] } : {}),
         }),
       };
+    },
+    beforeAcpPrompt: async hostWorkspace => {
+      await access(join(hostWorkspace, runtimeReadyFile)).catch(() => {
+        throw new SourceError('upstream', 'OpenCode did not load its native tool guard');
+      });
     },
     prepare: async (adapter, signal) => {
       const catalog = await catalogReads.run('models', readOpenCodeCatalog, signal);
@@ -117,9 +163,11 @@ export function openCodeApp(directory: string, models?: () => readonly string[],
         OPENCODE_CONFIG_CONTENT: JSON.stringify({
           model: selected, small_model: selected, enabled_providers: ['opencode'],
           provider: { opencode: { whitelist: [model] } },
-          permission: { '*': 'deny', read: 'ask', 'grunt_*': 'allow' },
-          agent: { title: { disable: true }, grunt: { mode: 'primary', prompt: ' ' } },
-          default_agent: 'grunt', snapshot: false, share: 'disabled',
+          // Keep the final deny rule path-scoped so OpenCode retains its tool
+          // schemas. The wildcard and the execution hook deny native actions.
+          permission: { '*': { '*': 'deny', './**': 'deny' }, 'grunt_*': 'allow' },
+          agent: { title: { disable: true } },
+          snapshot: false, share: 'disabled',
         }),
       } } };
     },

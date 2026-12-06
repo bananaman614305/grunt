@@ -481,12 +481,7 @@ const shippedApps: Readonly<Record<string, DeclarativeAppConfig>> = {
     installer: { type: 'npm', package: 'opencode-ai', bin: 'opencode', version: '1.19.6', allowPostinstall: true },
     auth: { type: 'none' },
     transport: {
-      type: 'acp', args: ['acp', '--print-logs'], modelProvider: 'opencode',
-      errors: {
-        quota: 'FreeUsageLimitError|free usage limit|rate limit|HTTP 429',
-        loggedOut: 'authentication required|sign.in|unauthorized|HTTP 401',
-        refused: 'prompt.policy|content.policy|usage.policy|HTTP 403',
-      },
+      type: 'acp', args: ['acp'], modelProvider: 'opencode',
     },
     mcpToolProxy: 'acp-http',
     disclosure: 'DeepSeek and GLM free routes have zero-retention and no-training policies. The pool also includes Big Pickle, whose collected data may be used for model improvement.',

@@ -64,11 +64,13 @@ jobs:
           if sysctl kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - name: Install the PR build and Codex
+      - name: Install the PR build
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
           pnpm build
           pnpm pack --pack-destination "$RUNNER_TEMP"
-          npm install --prefix "$RUNNER_TEMP/acceptance" --no-audit --no-fund --ignore-scripts "$RUNNER_TEMP"/usegrunt-*.tgz @openai/codex@0.171.0
-      - name: Run OpenCode free acceptance once
-        run: node proof/opencode-acceptance.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt" "$RUNNER_TEMP/acceptance/node_modules/.bin/codex"
+          npm install --prefix "$RUNNER_TEMP/acceptance" --no-audit --no-fund --ignore-scripts "$RUNNER_TEMP"/usegrunt-*.tgz
+      - name: Compare OpenCode requests on loopback
+        run: node proof/opencode-wire.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt" --capture
+      - name: Compare stock and Grunt OpenCode once on Zen free
+        run: node proof/opencode-wire.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt"
