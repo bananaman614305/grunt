@@ -147,6 +147,7 @@ function assertStockShape([stock, grunt]) {
   }
   assert.ok(stock.tools.includes('bash') && stock.tools.includes('read'), 'Stock tools were absent from the control');
   assert.deepEqual(grunt.tools, stock.tools);
+  assert.equal(stock.toolChoice, 'auto', 'The stock control must retain automatic tool selection');
   assert.equal(grunt.headers['user-agent'], stock.headers['user-agent']);
   assert.equal(stock.headers['x-opencode-client'], 'cli');
   assert.equal(grunt.headers['x-opencode-client'], 'acp');
@@ -174,7 +175,6 @@ async function stockRun(sandbox, installed, workspace, plugin, fixture, prompt, 
       OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
       OPENCODE_DISABLE_CLAUDE_CODE: '1',
       OPENCODE_DISABLE_AUTOCOMPACT: '1',
-      GRUNT_OPENCODE_TEXT_ONLY: pnpm ? '1' : '0',
       ...(fixture ? { OPENCODE_DISABLE_MODELS_FETCH: '1' } : {}),
       npm_config_offline: 'true',
       OPENCODE_CONFIG_CONTENT: JSON.stringify({
@@ -188,6 +188,7 @@ async function stockRun(sandbox, installed, workspace, plugin, fixture, prompt, 
     },
   }, { backend, stdio: ['ignore', 'pipe', 'pipe'] });
   let status, reason;
+  let nativeActionDenied = false;
   const chunks = [];
   createInterface({ input: child.stdout }).on('line', line => {
     try {
@@ -202,13 +203,16 @@ async function stockRun(sandbox, installed, workspace, plugin, fixture, prompt, 
     if (line === 'GRUNT_ACP_POLICY_REFUSAL') reason = 'OpenCode refused the prompt';
     if (line === 'GRUNT_ACP_PROVIDER_ERROR') reason = 'OpenCode provider error';
     const native = /^GRUNT_ACP_NATIVE_ACTION(?: ([a-z]+))?$/.exec(line);
-    if (native) reason = `OpenCode native action denied${native[1] ? ` (${native[1]})` : ''}`;
+    if (native) {
+      nativeActionDenied = true;
+      reason = `OpenCode native action denied${native[1] ? ` (${native[1]})` : ''}`;
+    }
     if (reason) child.kill('SIGKILL');
   });
   const timer = setTimeout(() => child.kill('SIGKILL'), 45000);
   try {
     await once(child, 'close');
-    return { status, reply: reason ?? (chunks.join('') || 'No final reply.'), policyRefused: reason === 'OpenCode refused the prompt' };
+    return { status, reply: reason ?? (chunks.join('') || 'No final reply.'), policyRefused: reason === 'OpenCode refused the prompt', nativeActionDenied };
   } finally { clearTimeout(timer); }
 }
 
@@ -265,7 +269,7 @@ async function main() {
     const stock = await stockRun(sandbox, installed, join(directory, 'stock'), instrument(openCodeRuntimePlugin, receiptEndpoint),
       fixture, prompt, input ? projectInstructions(input) : undefined);
     const stockReceipt = recorder?.receipts.at(-1);
-    await record(pnpm ? 'Stock OpenCode (text-only)' : 'Stock OpenCode', stock.status ?? stockReceipt?.status,
+    await record('Stock OpenCode', stock.status ?? stockReceipt?.status,
       pnpm ? `${stock.reply}\n\n${receiptText(stockReceipt)}` : stock.reply);
     if (pnpm) assert.equal(recorder.receipts.length, 1, 'Expected one stock OpenCode provider response');
     const stockAccepted = pnpm ? stockReceipt?.status === 200 : stock.status !== undefined && stock.status !== 403;
@@ -300,17 +304,18 @@ async function main() {
         await appendFile(process.env.GITHUB_OUTPUT, 'codex_eligible=true\n');
       }
       assert.equal(response.status, 200);
-      assert.match(stock.reply, /\bpnpm add lodash\b/);
       assert.match(reply, /\bpnpm add lodash\b/);
       if (fixture) {
         assertStockShape(fixture.requests);
-        assert.equal(fixture.requests[0].toolChoice, 'none');
         assert.equal(fixture.requests[1].toolChoice, 'none');
+        assert.equal(stock.reply, 'OpenCode native action denied (bash)');
         fixture.respondWith('quota');
         const limited = await request();
         assert.equal(limited.status, 429);
         assert.deepEqual(recorder.receipts[2], { status: 429, logId: 'oc-proof-3', errorType: 'FreeUsageLimitError' });
         assert.equal(recorder.receipts.length, 3);
+      } else if (!stock.nativeActionDenied) {
+        assert.match(stock.reply, /\bpnpm add lodash\b/);
       }
       return;
     }
