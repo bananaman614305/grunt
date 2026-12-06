@@ -223,16 +223,79 @@ it('returns rate failures immediately and allows router fallback', async () => {
   const next = { id: 'next', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
   expect(await new Sources([source, next]).complete({ ...request(), model: 'grunt' }, new AbortController().signal)).toEqual({ text: 'fallback' }); expect(fetcher).toHaveBeenCalledTimes(4);
 });
-it('preserves native function IDs and validates returned JSON against tool schemas', async () => {
-  const tool = { type: 'function', function: { name: 'nonce', parameters: { type: 'object', properties: { nonce: { type: 'string', const: 'synthetic' } }, required: ['nonce'], additionalProperties: false } } };
-  const call = { id: 'native_call', type: 'function', function: { name: 'nonce', arguments: '{"nonce":"synthetic"}' } };
-  const f = fixture(completion({ choices: [{ message: { content: null, tool_calls: [call] } }] }));
-  expect((await f.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).calls).toEqual([call]);
-  const invalid = fixture(completion({ choices: [{ message: { content: null, tool_calls: [{ ...call, function: { ...call.function, arguments: '{"nonce":"wrong"}' } }] } }] }));
-  await expect(invalid.source.complete({ ...request(), tools: [tool] }, new AbortController().signal)).rejects.toMatchObject({ code: 'upstream' });
-});
-it('rejects uncorrelated tool results before network calls', async () => {
-  const f = fixture(); await expect(f.source.complete({ ...request(), messages: [{ role: 'tool', content: 'fake', tool_call_id: 'invented' }] }, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' }); expect(f.calls).toHaveLength(0);
+it('marks BeatAPI plain-chat-only, refuses tool requests and tool history before network I/O, and rejects unexpected upstream tool calls', async () => {
+  const tool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } };
+  const history = { id: 'call_1', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
+  const f = fixture();
+  expect(f.source.supportsFunctionTools).toBe(false);
+  const sources = new Sources([f.source]);
+  const app = createLocalApp(sources);
+  try {
+    expect(await sources.available(f.source)).toBe(true);
+    const statusRes = await app.request('http://localhost:8788/v1/status');
+    const statusJson = await statusRes.json() as { sources: Array<{ id: string; routable: boolean; supportsFunctionTools: boolean; toolRoutable: boolean }> };
+    expect(statusJson.sources.find(s => s.id === 'beatapi')).toMatchObject({
+      routable: true,
+      supportsFunctionTools: false,
+      toolRoutable: false
+    });
+
+    const callsBefore = f.calls.length;
+    await expect(f.source.complete({ ...request(), tools: [tool], expectedFunctionCall: { name: 'read_file' } }, new AbortController().signal))
+      .rejects.toMatchObject({ code: 'refused', message: 'BeatAPI supports text only' });
+    await expect(f.source.complete({ ...request(), messages: [{ role: 'user', content: 'read' }, { role: 'assistant', content: '', tool_calls: [history] }, { role: 'tool', content: 'ok', tool_call_id: 'call_1' }] }, new AbortController().signal))
+      .rejects.toMatchObject({ code: 'refused', message: 'BeatAPI supports text only' });
+    await expect(f.source.complete({ ...request(), messages: [{ role: 'tool', content: 'fake', tool_call_id: 'invented' }] }, new AbortController().signal))
+      .rejects.toMatchObject({ code: 'refused', message: 'BeatAPI supports text only' });
+    await expect(f.source.complete(claudeCodeRequest(0, 'beatapi'), new AbortController().signal))
+      .rejects.toMatchObject({ code: 'refused', message: 'BeatAPI supports text only' });
+
+    const chatToolRes = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'beatapi', messages: [{ role: 'user', content: 'hello' }], tools: [tool], tool_choice: 'required' })
+    });
+    expect(chatToolRes.status).toBe(424);
+    await expect(chatToolRes.json()).resolves.toMatchObject({ error: { code: 'refused', message: expect.stringContaining('BeatAPI supports text only') } });
+    const responsesToolRes = await app.request('http://localhost:8788/v1/responses', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'beatapi', input: [{ role: 'user', content: 'hello' }], tools: [{ type: 'function', name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }] })
+    });
+    expect(responsesToolRes.status).toBe(424);
+    expect(f.calls).toHaveLength(callsBefore);
+
+    // Plain text chat remains routable and unaffected after local tool refusals.
+    const plainRes = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'beatapi', messages: [{ role: 'user', content: 'hello' }] })
+    });
+    expect(plainRes.status).toBe(200);
+    const post = f.calls.find(c => c.init?.method === 'POST')!;
+    const payload = JSON.parse(String(post.init!.body)) as Record<string, unknown>;
+    expect(payload).not.toHaveProperty('tools');
+    expect(payload).not.toHaveProperty('tool_choice');
+  } finally {
+    await sources.close();
+  }
+
+  // Automatic tool routing skips BeatAPI and falls through to a tool-capable backup.
+  const skipped = fixture();
+  const backup = { id: 'backup', supportsFunctionTools: true, available: async () => true, complete: vi.fn(async () => ({ text: 'tool ok' })) };
+  const pool = new Sources([skipped.source, backup]);
+  try {
+    expect(await pool.complete({ ...request(), model: 'grunt', tools: [tool] }, new AbortController().signal)).toEqual({ text: 'tool ok' });
+    expect(skipped.calls).toHaveLength(0);
+    expect(backup.complete).toHaveBeenCalledTimes(1);
+  } finally {
+    await pool.close();
+  }
+
+  // Unsolicited upstream tool calls on a plain-text request are rejected.
+  const unexpected = fixture(completion({ choices: [{ message: { content: null, tool_calls: [history] } }] }));
+  await expect(unexpected.source.complete(request(), new AbortController().signal))
+    .rejects.toMatchObject({ code: 'upstream', message: 'BeatAPI returned unexpected function calls' });
 });
 it('cancels stalled body reads and sanitizes upstream failures', async () => {
   const controller = new AbortController();
@@ -289,14 +352,6 @@ it('accepts direct verified HTTPS origin api.beatapi.io without copying the raw 
   } finally { await source.close(); }
 });
 
-it('forwards a matching native tool result unchanged and rejects reused response IDs', async () => {
-  const history = { id: 'old_call', type: 'function', function: { name: 'nonce', arguments: '{"nonce":"synthetic"}' } };
-  const messages = [{ role: 'user', content: 'get nonce' }, { role: 'assistant', content: '', tool_calls: [history] }, { role: 'tool', content: '{"result":"synthetic"}', tool_call_id: 'old_call' }];
-  const f = fixture(); await f.source.complete({ ...request(), messages }, new AbortController().signal);
-  expect(JSON.parse(String(f.calls.find(c => c.init?.method === 'POST')!.init!.body)).messages).toEqual(messages);
-  const repeated = fixture(completion({ choices: [{ message: { content: null, tool_calls: [history] } }] }));
-  await expect(repeated.source.complete({ ...request(), messages, tools: [{ type: 'function', function: { name: 'nonce', parameters: { type: 'object' } } }] }, new AbortController().signal)).rejects.toMatchObject({ code: 'upstream' });
-});
 it('sanitizes cancellation reasons and times out a stalled inference fetch', async () => {
   const cancelled = new AbortController(); cancelled.abort('sk-cancel-secret'); const f = fixture();
   await expect(f.source.complete(request(), cancelled.signal)).rejects.toThrow('BeatAPI request cancelled'); expect(f.calls).toHaveLength(0);
@@ -310,9 +365,9 @@ it('rejects expired account verification before inference', async () => {
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'logged_out' }); expect(fetcher).not.toHaveBeenCalled();
 });
 
-it('configures tighter first-output cutoff, slowUpstream escalation, and HTTP 200 error envelope detection', async () => {
+it('configures non-streaming first-output cutoff, slowUpstream escalation, and HTTP 200 error envelope detection', async () => {
   const f = fixture(completion({ error: { message: 'upstream failed', code: 502 } } as Record<string, unknown>));
-  expect(f.source.firstOutputMs).toBe(25000);
+  expect(f.source.firstOutputMs).toBe(45000);
   expect(f.source.slowUpstream).toEqual({ baseSeconds: 180, maxSeconds: 7200 });
   await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({
     code: 'upstream',
@@ -329,55 +384,3 @@ it.skipIf(process.platform === 'win32')('rejects FIFO grants promptly so availab
   const cancelled = expect(pending).rejects.toMatchObject({ code: 'cancelled' }); controller.abort('synthetic cancellation');
   await cancelled; await source.close(); expect(fetcher).not.toHaveBeenCalled();
 }, 1000);
-it('roundtrips parallel Responses function calls as one native assistant turn with both correlated outputs', async () => {
-  const f = fixture(), app = createLocalApp(new Sources([f.source]));
-  const input = [{ role: 'user', content: 'read two files' }, ...['a', 'b'].map(id => ({ type: 'function_call', call_id: id, name: 'read', arguments: JSON.stringify({ path: id }) })),
-    ...['a', 'b'].map(id => ({ type: 'function_call_output', call_id: id, output: `result-${id}` }))];
-  const response = await app.request('http://localhost:8788/v1/responses', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: 'beatapi', input, tools: [{ type: 'function', name: 'read', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }] }) });
-  expect(response.status).toBe(200); expect((await response.json()).output[0].content[0].text).toBe('hello');
-  const posts = f.calls.filter(c => c.init?.method === 'POST'); expect(posts).toHaveLength(1);
-  expect(JSON.parse(String(posts[0]!.init!.body)).messages).toEqual([{ role: 'user', content: 'read two files' },
-    { role: 'assistant', content: '', tool_calls: ['a', 'b'].map(id => ({ id, type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: id }) } })) },
-    ...['a', 'b'].map(id => ({ role: 'tool', content: `result-${id}`, tool_call_id: id }))]);
-});
-it('rejects duplicate parallel call IDs and incomplete or duplicated results before network access', async () => {
-  const call = (id: string) => ({ role: 'assistant', content: '', tool_calls: [{ id, type: 'function', function: { name: 'read', arguments: '{}' } }] });
-  const result = (id: string) => ({ role: 'tool', content: 'result', tool_call_id: id });
-  for (const messages of [[call('a'), call('a'), result('a')], [call('a'), call('b'), result('a')], [call('a'), call('b'), result('a'), result('a'), result('b')]]) {
-    const f = fixture(); await expect(f.source.complete({ ...request(), messages }, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' }); expect(f.calls).toHaveLength(0);
-  }
-});
-it('accepts every tool of a recorded Claude Code request', async () => {
-  for (const index of [0, 1, 2] as const) {
-    const f = fixture(completion({ choices: [{ message: { content: 'Done' } }] }));
-    await expect(f.source.complete(claudeCodeRequest(index, 'beatapi'), new AbortController().signal)).resolves.toMatchObject({ text: 'Done' });
-    expect(f.calls.some(call => call.url.endsWith('/chat/completions') && JSON.parse(String(call.init?.body)).tools.length === claudeCodeRequest(0).tools.length)).toBe(true);
-  }
-});
-
-it('forwards required and named tool_choice upstream on BeatAPI and omits it for auto or empty tools', async () => {
-  const tool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } };
-  const call = { id: 'call_beat_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
-  for (const [choice, expected] of [
-    ['required', 'required'],
-    [{ type: 'function', function: { name: 'read_file' } }, { type: 'function', function: { name: 'read_file' } }],
-    ['auto', undefined]
-  ] as const) {
-    const f = fixture(completion({ choices: [{ finish_reason: expected ? 'tool_calls' : 'stop', message: expected ? { content: null, tool_calls: [call] } : { content: 'ok' } }] }));
-    const app = createLocalApp(new Sources([f.source]));
-    const res = await app.request('http://localhost:8788/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'beatapi', messages: [{ role: 'user', content: 'hello' }], tools: [tool], tool_choice: choice })
-    });
-    expect(res.status).toBe(200);
-    const post = f.calls.find(c => c.init?.method === 'POST')!;
-    const payload = JSON.parse(String(post.init!.body)) as Record<string, unknown>;
-    if (expected === undefined) expect(payload).not.toHaveProperty('tool_choice');
-    else expect(payload.tool_choice).toEqual(expected);
-  }
-  const fEmpty = fixture();
-  await fEmpty.source.complete({ ...request(), tools: [], expectedFunctionCall: { name: 'read_file' } }, new AbortController().signal);
-  const emptyPost = fEmpty.calls.find(c => c.init?.method === 'POST')!;
-  expect(JSON.parse(String(emptyPost.init!.body))).not.toHaveProperty('tool_choice');
-});

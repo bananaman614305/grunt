@@ -5,7 +5,6 @@ import { constants } from 'node:fs';
 import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { providerGrantDirectory } from './provider-grant.js';
 import {
@@ -22,7 +21,7 @@ import { quotaRetryAfter } from './quota-timing.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
-import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamToolChoice, withObservedEnding, SourceError, requestRefusal, rateLimit } from './source-contract.js';
+import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, withObservedEnding, SourceError, requestRefusal, rateLimit } from './source-contract.js';
 import { bannedResponse } from './provider-refusal.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 
@@ -216,17 +215,18 @@ export async function verifyBeatAPIModelAccess(grant: BeatAPIAccess, options: { 
   }
   return true;
 }
-function tools(request: ModelRequest) {
-  try {
-    const messages = coalesceParallelToolCalls(stripReasoningHistory(request.messages));
-    validateToolConversation({ ...request, messages });
-    return { validators: compileToolSchemas(request.tools, 'BeatAPI rejected a function tool schema'), messages };
-  } catch (error) { throw error instanceof SourceError ? error : requestRefusal('BeatAPI rejected invalid function tools or an uncorrelated tool conversation'); }
-}
 export class BeatAPI implements Source {
   readonly inferenceOnly = true;
-  readonly id = 'beatapi'; readonly supportsFunctionTools = true;
-  readonly firstOutputMs = 25000;
+  readonly id = 'beatapi';
+  // BeatAPI's free DeepSeek endpoint intermittently hangs 9-19s and returns
+  // HTTP 400 BadRequest ("inference request is invalid") on both single-turn
+  // required and multi-turn coding tool requests. Keep it plain-chat-only.
+  readonly supportsFunctionTools = false;
+  // BeatAPI runs non-streaming reasoning completions (stream: false), so no
+  // output arrives until the entire reply and post-usage check finish. Live
+  // healthy replies regularly take 18-28s; 45s avoids false 504 aborts and
+  // cascade 429s while still failing fast on hung connections.
+  readonly firstOutputMs = 45000;
   readonly slowUpstream = { baseSeconds: 180, maxSeconds: 7200 };
   private shutdown = new AbortController(); private pending = new Set<Promise<unknown>>(); private next = 0; private busy = false;
   private metadata = new MetadataFlights();
@@ -292,7 +292,11 @@ export class BeatAPI implements Source {
     let awaitingInferenceResponse = false;
     try {
       signal.throwIfAborted(); if (![this.id, 'grunt'].includes(request.model) || request.imageInput) throw new SourceError('refused', 'BeatAPI requires its pinned text-only free route');
-      const { validators, messages } = tools(request); if (!await this.approved()) throw new SourceError('refused', 'BeatAPI data sharing is not approved; rerun usegrunt setup');
+      if (request.tools.length || request.messages.some(message => message.role === 'tool' || Boolean(message.tool_calls?.length))) {
+        throw requestRefusal('BeatAPI supports text only');
+      }
+      const messages = stripReasoningHistory(request.messages);
+      if (!await this.approved()) throw new SourceError('refused', 'BeatAPI data sharing is not approved; rerun usegrunt setup');
       const grant = await this.grant(), guards = { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), signal };
       const before = await this.preflightUsage(grant, signal); if (before.credit_balance !== grant.baseline_balance) throw new SourceError('refused', 'BeatAPI account balance changed; rerun usegrunt setup');
       const candidates: string[] = grant.version === 2 ? [...grant.models] : [BEATAPI_MODEL];
@@ -305,11 +309,8 @@ export class BeatAPI implements Source {
         signal.throwIfAborted();
         awaitingInferenceResponse = true;
         observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: request.maxTokens });
-        const toolChoice = upstreamToolChoice(request);
         const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` }, body: JSON.stringify({ model: selected, messages,
-            ...(request.tools.length ? { tools: request.tools } : {}),
-            ...(toolChoice ? { tool_choice: toolChoice } : {}),
             stream: false, max_tokens: request.maxTokens }) }), signal);
         awaitingInferenceResponse = false;
         if (response.ok || response.status >= 500) this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
@@ -344,20 +345,18 @@ export class BeatAPI implements Source {
       if (!(message.content === undefined || message.content === null || typeof message.content === 'string') || !Number.isSafeInteger(usage.prompt_tokens) || Number(usage.prompt_tokens) < 0
         || !Number.isSafeInteger(usage.completion_tokens) || Number(usage.completion_tokens) < 0 || ['cost', 'total_cost', 'credits_charged'].some(key => key in usage && usage[key] !== 0)) throw new SourceError('upstream', 'BeatAPI returned an invalid completion or usage');
       const truncated = lengthLimited(choice.finish_reason);
-      const calls = truncated ? [] : validateReturnedToolCalls(message.tool_calls, validators, {
-        historyMessages: [request.messages],
-        onInvalidArguments: () => { throw new SourceError('upstream', 'BeatAPI returned invalid function arguments'); },
-        onInvalidCalls: () => { throw new SourceError('upstream', 'BeatAPI returned invalid function calls'); }
-      });
-      if (!truncated && !message.content && !calls.length) throw new SourceError('upstream', 'BeatAPI returned an empty completion');
+      if (message.function_call !== undefined || (message.tool_calls !== undefined && (!Array.isArray(message.tool_calls) || message.tool_calls.length))) {
+        throw new SourceError('upstream', 'BeatAPI returned unexpected function calls');
+      }
+      if (!truncated && !message.content) throw new SourceError('upstream', 'BeatAPI returned an empty completion');
       this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;
       this.nextModel = grant.version === 2 && model === BEATAPI_MODEL ? 1 : 0;
       const reasoning = extractReasoningText(message);
       if (truncated) return truncatedCompletion(message.content, usage, choice.finish_reason, reasoning ? { reasoning } : undefined);
       const inputTokens = usage.prompt_tokens as number, outputTokens = usage.completion_tokens as number;
       const cachedInputTokens = extractCachedInputTokens(usage, inputTokens);
-      return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(reasoning ? { reasoning } : {}), ...(calls.length ? { calls } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
-        choice.finish_reason, usage, calls.length > 0);
+      return withObservedEnding({ text: typeof message.content === 'string' ? message.content : '', ...(reasoning ? { reasoning } : {}), inputTokens, ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }), outputTokens },
+        choice.finish_reason, usage, false);
     } catch (error) {
       // A transport failure can still leave an inference completing upstream.
       if (awaitingInferenceResponse) this.next = this.now() + FREE_REQUEST_COOLDOWN_MS;

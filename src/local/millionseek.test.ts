@@ -105,26 +105,61 @@ it.each([
 it.each([{ ...answer(), model: 'unverified' }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 129 } }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 2, cost: 1 } }])('rejects model, output-budget and charge attestation failures', async completion => {
   await recordDataSharingConsent(directory, ['millionseek']); await expect(source(transport({ completion })).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
 });
-it('accepts only requested, schema-valid inert native function calls', async () => {
+it('marks millionseek plain-chat-only and refuses tool definitions and tool history before network I/O', async () => {
   await recordDataSharingConsent(directory, ['millionseek']);
-  const call = { id: 'call-test', type: 'function', function: { name: 'record_probe', arguments: '{"marker":"ok"}' } };
-  const completion = { ...answer(), choices: [{ message: { content: null, tool_calls: [call] }, finish_reason: 'tool_calls' }] };
-  const request = { ...req(), tools: [{ type: 'function', function: { name: 'record_probe', parameters: { type: 'object', properties: { marker: { type: 'string' } }, required: ['marker'], additionalProperties: false } } }] };
-  await expect(source(transport({ completion })).complete(request, AbortSignal.timeout(1000))).resolves.toMatchObject({ text: '', calls: [call] });
-  call.function.arguments = '{"marker":42}'; await expect(source(transport({ completion })).complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
-});
-it('accepts every tool of a recorded Claude Code request', async () => {
-  await recordDataSharingConsent(directory, ['millionseek']);
-  const completion = { ...answer(), choices: [{ message: { content: null, tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'Bash', arguments: '{"command":"echo hi"}' } }] }, finish_reason: 'tool_calls' }] };
-  for (const index of [0, 1, 2] as const) {
-    const fetcher = transport({ completion });
-    await expect(source(fetcher).complete({ ...claudeCodeRequest(index, 'millionseek'), cwd: directory }, AbortSignal.timeout(1000))).resolves.toMatchObject({ calls: [{ function: { name: 'Bash' } }] });
-    const sent = JSON.parse(String(fetcher.mock.calls.at(-1)![1]!.body));
-    expect(sent.tools.map((t: { function: { name: string } }) => t.function.name)).toEqual(claudeCodeRequest(index).tools.map(t => (t as { function: { name: string } }).function.name));
+  const fetcher = transport();
+  const s = source(fetcher);
+  expect(s.supportsFunctionTools).toBe(false);
+  const tool = { type: 'function', function: { name: 'record_probe', parameters: { type: 'object', properties: { marker: { type: 'string' } }, required: ['marker'], additionalProperties: false } } };
+  await expect(s.complete({ ...req(), tools: [tool] }, AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'refused',
+    message: 'millionseek supports text only',
+    diagnostics: { failureReason: 'request_tools' }
+  });
+  await expect(s.complete({ ...claudeCodeRequest(0, 'millionseek'), cwd: directory }, AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'refused',
+    diagnostics: { failureReason: 'request_tools' }
+  });
+  const history = [
+    { role: 'user', content: 'run tool' },
+    { role: 'assistant', content: '', tool_calls: [{ id: 'call-1', type: 'function' as const, function: { name: 'record_probe', arguments: '{"marker":"ok"}' } }] },
+    { role: 'tool', content: 'ok', tool_call_id: 'call-1' }
+  ];
+  await expect(s.complete({ ...req(), messages: history }, AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'refused',
+    diagnostics: { failureReason: 'request_tools' }
+  });
+  expect(fetcher).not.toHaveBeenCalled();
+
+  const sources = new Sources([s]);
+  try {
+    const app = createLocalApp(sources);
+    const toolRes = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'millionseek', messages: req().messages, tools: [tool], tool_choice: 'required' })
+    });
+    expect(toolRes.status).toBe(424);
+    expect(fetcher).not.toHaveBeenCalled();
+
+    const chatRes = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'millionseek', messages: req().messages })
+    });
+    expect(chatRes.status).toBe(200);
+    const statusRes = await app.request('http://localhost:8788/v1/status');
+    expect(statusRes.status).toBe(200);
+    const statusBody = await statusRes.json() as { sources: { id: string; routable?: boolean; supportsFunctionTools?: boolean; toolRoutable?: boolean }[] };
+    expect(statusBody.sources).toContainEqual(expect.objectContaining({
+      id: 'millionseek',
+      routable: true,
+      supportsFunctionTools: false,
+      toolRoutable: false
+    }));
+  } finally {
+    await sources.close();
   }
-  // The completion is still validated against the Claude Code schema.
-  completion.choices[0]!.message.tool_calls[0]!.function.arguments = '{"command":"echo hi","unknown":1}';
-  await expect(source(transport({ completion })).complete({ ...claudeCodeRequest(0, 'millionseek'), cwd: directory }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
 });
 
 it('records a content-free ending, and a tool_calls ending without a call is an invalid sample for the shared gate', async () => {
