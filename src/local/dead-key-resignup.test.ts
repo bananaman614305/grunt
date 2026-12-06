@@ -426,6 +426,29 @@ describe('dead key detection, background resignup queue, and verification before
       const auth403 = new SourceError('logged_out', '403 invalid api key', undefined, undefined, { httpStatus: 403 });
       auth403.failureCause = 'auth_invalid';
       expect(isKeyAuthRejection(auth403)).toBe(true);
+      const unconfigured = new SourceError('logged_out', 'zro access is not configured');
+      unconfigured.failureCause = 'unconfigured';
+      expect(isKeyAuthRejection(unconfigured)).toBe(false);
+    } finally {
+      await pool.close();
+    }
+  });
+
+  it('does not queue key replacement when an unconfigured source fails a cold maintenance check', async () => {
+    const zro = new DeclarativeApi('zro', { directory, registry: () => bundledRegistry });
+    const wrapped = new RefusalSource(zro, directory);
+    const pool = new Sources([wrapped], { registry: () => bundledRegistry });
+    const queued: string[] = [];
+    pool.setRouteDropped(id => {
+      if (pool.needsKeyReplacement(id)) queued.push(id);
+    });
+
+    try {
+      const check = await pool.check('zro', AbortSignal.timeout(1000));
+      expect(check).toMatchObject({ outcome: 'failed', code: 'logged_out' });
+      expect(pool.failureCause('zro')).toBe('unconfigured');
+      expect(pool.needsKeyReplacement('zro')).toBe(false);
+      expect(queued).toEqual([]);
     } finally {
       await pool.close();
     }

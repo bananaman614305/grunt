@@ -741,7 +741,11 @@ export class DeclarativeApi implements Source {
     const grant = await this.compatibleGrant(adapter).catch(() => undefined);
     signal.throwIfAborted();
     if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} source closed`);
-    if (!grant) throw new SourceError('logged_out', `${this.id} access is not configured. Run: usegrunt add ${this.id}`);
+    if (!grant) {
+      const missing = new SourceError('logged_out', `${this.id} access is not configured. Run: usegrunt add ${this.id}`);
+      missing.failureCause = 'unconfigured';
+      throw missing;
+    }
     this.assertActiveEntry(adapter);
     // A cached allowance read never stops a request; the provider decides.
     const selected = await this.compatibleModel(adapter, grant, signal, rejected);

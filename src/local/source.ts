@@ -259,9 +259,10 @@ export class Sources {
   needsKeyReplacement(id: string) {
     const source = this.sources.find(candidate => candidate.id === id);
     if (!source || source.refusalRecorded?.()) return false;
-    return source.signInRejected?.() === true
-      || this.observation.failureCause(id) === 'auth_invalid'
-      || this.observation.errorCode(id) === 'logged_out';
+    if (source.signInRejected?.() === true) return true;
+    const cause = this.observation.failureCause(id);
+    if (cause === 'unconfigured') return false;
+    return cause === 'auth_invalid' || this.observation.errorCode(id) === 'logged_out';
   }
   async signupCandidate(source: Source) {
     if (this.needsKeyReplacement(source.id)) return true;
@@ -482,7 +483,7 @@ export class Sources {
       const retryAfter = failure.code === 'quota' ? quotaHintSeconds(failure) : undefined;
       // A maintenance check is not a routed request: its failure is shown in status but never benches the
       // route or extends a bench. The next real request decides.
-      this.observation.failed(id, failure.code, retryAfter);
+      this.observation.failed(id, failure.code, retryAfter, classifySourceError(failure), failure.diagnostics?.httpStatus);
       const retryAt = retryAfter === undefined ? undefined : now() + retryAfter * 1000;
       return { outcome: 'failed', code: failure.code, ...(retryAt !== undefined && Number.isFinite(retryAt) ? { retryAt } : {}) };
     } finally {
