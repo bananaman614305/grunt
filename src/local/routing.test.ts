@@ -1,7 +1,6 @@
 import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { estimatedInputTokens } from './source-contract.js';
-import { FleetSignals } from './signals.js';
 import { idleEvents } from './fixtures/opencode-events.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -221,7 +220,7 @@ it('fails over from a RunCrate 529 and honors its four-second retry hint on late
   let now = 1000;
   const runcrate = source('runcrate'), kilo = source('kilo');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Unavailable', 4, undefined, { httpStatus: 529 }));
-  const sources = new Sources([runcrate, kilo], { registry: () => bundledRegistry, random: () => 0, now: () => now });
+  const sources = new Sources([runcrate, kilo], { registry: () => admitListed(bundledRegistry), random: () => 0, now: () => now });
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'kilo done' });
   expect(sources.status().sources[0]).toMatchObject({ id: 'runcrate', errorCode: 'upstream', state: 'error', retryAt: 5000 });
   now = 4999;
@@ -256,7 +255,7 @@ it.each([
   const now = 1000;
   const runcrate = source('runcrate'), kilo = source('kilo');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Unavailable', hint, undefined, { httpStatus }));
-  const sources = new Sources([runcrate, kilo], { registry: () => bundledRegistry, random: () => 0, now: () => now });
+  const sources = new Sources([runcrate, kilo], { registry: () => admitListed(bundledRegistry), random: () => 0, now: () => now });
   await sources.complete(request, AbortSignal.timeout(1000));
   expect(sources.status().sources[0]).toMatchObject({ id: 'runcrate', state: 'error', retryAt: now + expectedSeconds * 1000 });
 });
@@ -264,7 +263,7 @@ it('benches a source only briefly when its reply held an invalid function call',
   const now = 1000;
   const runcrate = source('runcrate'), kilo = source('kilo');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Invalid function calls', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
-  const sources = new Sources([runcrate, kilo], { registry: () => bundledRegistry, random: () => 0, now: () => now });
+  const sources = new Sources([runcrate, kilo], { registry: () => admitListed(bundledRegistry), random: () => 0, now: () => now });
   await sources.complete(request, AbortSignal.timeout(1000));
   expect(sources.status().sources[0]).toMatchObject({ id: 'runcrate', state: 'error', retryAt: now + 30 * 1000 });
 });
@@ -272,7 +271,7 @@ it('does not report another source cooldown and reaches an explicitly named sour
   const runcrate = source('runcrate'), kilo = source('kilo'), opencode = source('opencode');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Unavailable', 4, undefined, { httpStatus: 529 }));
   vi.mocked(opencode.available).mockResolvedValue(false);
-  const sources = new Sources([runcrate, kilo, opencode], { registry: () => bundledRegistry, random: () => 0, now: () => 1000 });
+  const sources = new Sources([runcrate, kilo, opencode], { registry: () => admitListed(bundledRegistry), random: () => 0, now: () => 1000 });
   expect(await sources.complete(request, AbortSignal.timeout(1000))).toEqual({ text: 'kilo done' });
   await expect(sources.complete({ ...request, model: 'opencode', userMessages: ['explicit task'] }, AbortSignal.timeout(1000)))
     .resolves.toEqual({ text: 'opencode done' });
@@ -287,7 +286,7 @@ it.each([[false, '4'], [true, null]] as const)('reports the actionable retry aft
     throw new SourceError('upstream', 'Fallback failed');
   });
   const sources = new Sources(slowFallback ? [runcrate, kilo] : [runcrate],
-    { registry: () => bundledRegistry, random: () => 0, now: () => now });
+    { registry: () => admitListed(bundledRegistry), random: () => 0, now: () => now });
   const response = await createLocalApp(sources).request('http://localhost:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request)
   });
@@ -426,9 +425,9 @@ it('does not hand off a turn with partial output and an unsafe-replay quota fail
   expect(next.complete).not.toHaveBeenCalled();
 });
 
-it('includes vetted Kilo in weighted default routing and falls through after its quota', async () => {
+it('includes vetted Kilo in experimental automatic routing and falls through after its quota', async () => {
   const kilo = source('kilo'), opencode = source('opencode');
-  const sources = new Sources([opencode, kilo], { registry: () => bundledRegistry, random: () => 0.99 });
+  const sources = new Sources([opencode, kilo], { registry: () => bundledRegistry, experimentalModels: true, random: () => 0.99 });
   const input = { ...request, model: 'grunt' };
   expect(await sources.complete(input, AbortSignal.timeout(1000))).toEqual({ text: 'kilo done' });
   expect(await sources.models()).toContain('kilo');
@@ -587,7 +586,7 @@ it.each(['primary', 'backup'])('binds first stream text from the %s and mutes la
 it.each(['quota', 'upstream'] as const)('never forwards raw image pixels to an unregistered legacy fallback when kilo fails (%s)', async code => {
   const kilo = source('kilo'), legacy = source('legacy');
   vi.mocked(kilo.complete).mockRejectedValue(new SourceError(code, 'kilo retryable failure', code === 'quota' ? 60 : undefined));
-  const pool = new Sources([kilo, legacy], { registry: () => bundledRegistry, unrouted: new Set([legacy.id]), random: () => 0 });
+  const pool = new Sources([kilo, legacy], { registry: () => bundledRegistry, experimentalModels: true, unrouted: new Set([legacy.id]), random: () => 0 });
   const systemImageRequest: ModelRequest = {
     ...request,
     imageInput: true,
@@ -635,7 +634,7 @@ it('returns a vision-specific refusal without cooling down Kilo for text request
   });
   const kilo = new Kilo({ directory, fetcher, anonymous: () => true });
   const legacy = source('legacy');
-  const pool = new Sources([kilo, legacy], { registry: () => bundledRegistry, unrouted: new Set([legacy.id]), random: () => 0 });
+  const pool = new Sources([kilo, legacy], { registry: () => bundledRegistry, experimentalModels: true, unrouted: new Set([legacy.id]), random: () => 0 });
   const systemImageRequest: ModelRequest = {
     ...request,
     cwd: directory,
@@ -694,13 +693,13 @@ it('resets per-draw probe budgets after replay-safe failover attempts (GRUNT-FAI
   const first = asyncToolSource('tokenharbor');
   const second = asyncToolSource('runcrate');
   const third = asyncToolSource('kilo');
-  const threeRouteRegistry = {
+  const threeRouteRegistry = admitListed({
     ...bundledRegistry,
     adapters: ['tokenharbor', 'runcrate', 'kilo'].map((id, index) => ({
       ...bundledRegistry.adapters.find(adapter => adapter.id === id)!,
       weight: 3 - index
     }))
-  };
+  });
   const router = new StickyRouter([first, second, third], {
     registry: () => threeRouteRegistry,
     random: () => 0,
@@ -982,41 +981,163 @@ it('carries preflight maxRequestBytes size-rejected route IDs on PoolExhaustedEr
   }
 });
 
-it('keeps a route recovered after cooldown when the fleet republishes the same outage', async () => {
-  let clock = Date.now(), draw = 0, sequence = 0;
-  const fast = { distinctInstalls: 3, transientFail: 20, transientBucket: 10, toolFault: 3, toolBucket: 5 };
-  const signals = new FleetSignals('https://example.invalid', async () => Response.json({
-    generatedAt: new Date(clock).toISOString(), routes: { kilo: { fast, fleetMultiplier: .01, toolMultiplier: .1, signupWeight: 1 } }
-  }), () => clock);
-  const primary = source('kilo'), peer = source('opencode');
-  const pool = new Sources([primary, peer], { registry: () => launchRegistry, now: () => clock, random: () => draw,
-    fleetWeight: (id, tools) => signals.weight(id, tools) });
-  pool.setFeedback((id, outcome, _ms, tool) => signals.observe(id, outcome === 'ok', tool === true));
-  const ask = () => pool.complete({ ...request, sessionId: 'fleet-' + sequence++ }, AbortSignal.timeout(2000));
+it('gates vanilla automatic routing to admitted models while explicit named requests still reach trial routes', async () => {
+  const admitted = { ...source('zro'), supportsFunctionTools: true };
+  const trial = { ...source('kilo'), supportsFunctionTools: true };
+  const registry = {
+    ...bundledRegistry,
+    adapters: ['zro', 'kilo'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+  };
+  const pool = new Sources([admitted, trial], { registry: () => registry, random: () => 0.99 });
   try {
-    vi.mocked(primary.complete).mockRejectedValueOnce(new SourceError('upstream', 'busy', 60, undefined, { httpStatus: 503 }));
-    await expect(ask()).resolves.toMatchObject({ text: 'opencode done' });
-    expect(primary.complete).toHaveBeenCalledTimes(1);
-    await signals.refresh();
-    await expect(ask()).resolves.toMatchObject({ text: 'opencode done' });
-    expect(primary.complete).toHaveBeenCalledTimes(1);
-    clock += 61000;
-    // The first interval includes the suppressed route’s canary share.
-    for (let i = 0; i < 3; i++) {
-      await expect(ask()).resolves.toMatchObject({ text: 'kilo done' });
+    // Vanilla automatic routing skips trial-only kilo even on high RNG draws.
+    for (let i = 0; i < 10; i++) {
+      const reply = await pool.complete({ ...request, sessionId: `vanilla-${i}`, tools: piTools }, AbortSignal.timeout(2000));
+      expect(reply.text).toBe('zro done');
     }
-    expect(signals.weight('kilo', false)).toBe(1);
-    clock += 15 * 60000;
-    await signals.refresh();
-    expect(signals.weight('kilo', false)).toBe(1);
-    draw = .2;
-    await expect(ask()).resolves.toMatchObject({ text: 'kilo done' });
-    fast.toolBucket++;
-    await signals.refresh();
-    expect(signals.weight('kilo', false)).toBe(1);
-    fast.transientBucket++;
-    await signals.refresh();
-    expect(signals.weight('kilo', false)).toBe(.01);
+    expect(trial.complete).not.toHaveBeenCalled();
+    expect(pool.status().sources.find(row => row.id === 'kilo')?.admission).toMatchObject({
+      grade: 'experimental',
+      reason: expect.stringContaining('GRUNT_EXPERIMENTAL_MODELS=1')
+    });
+    // Explicit named request still reaches trial-only kilo unaffected by the automatic gate.
+    const named = await pool.complete({ ...request, model: 'kilo' }, AbortSignal.timeout(2000));
+    expect(named.text).toBe('kilo done');
+    expect(trial.complete).toHaveBeenCalledOnce();
+  } finally { await pool.close(); }
+});
+
+it('gives experimental routes equal Thompson footing under experimentalModels despite legacy weight and tier disparity', async () => {
+  let clock = 100_000;
+  const timed = (id: string): Source => ({
+    id,
+    supportsFunctionTools: true,
+    available: vi.fn(async () => true),
+    complete: vi.fn(async () => { clock += 500; return { text: `${id} done`, outputTokens: 20 }; })
+  });
+  const established = timed('tokenharbor');
+  const experimental = timed('kenari');
+  const registry = {
+    ...bundledRegistry,
+    adapters: [
+      { ...bundledRegistry.adapters.find(adapter => adapter.id === 'tokenharbor')!, tier: 'stable' as const, weight: 0.24 },
+      { ...bundledRegistry.adapters.find(adapter => adapter.id === 'kenari')!, tier: 'experimental' as const, weight: 0.009 }
+    ]
+  };
+  // Interleave low and high draws so Thompson doesn't snowball on one side from a monotonic RNG;
+  // under legacy weight (0.24 vs 0.009) or 80/20 tier split, 0.75/0.85 would still miss kenari.
+  const draws = [0.15, 0.85, 0.25, 0.75, 0.35, 0.65, 0.45, 0.55, 0.2, 0.8, 0.3, 0.7, 0.4, 0.6, 0.1, 0.9, 0.25, 0.75, 0.35, 0.65];
+  let index = 0;
+  const pool = new Sources([established, experimental], {
+    registry: () => registry,
+    experimentalModels: true,
+    now: () => clock,
+    random: () => draws[index++ % draws.length]!
+  });
+  try {
+    const counts = { tokenharbor: 0, kenari: 0 };
+    for (let i = 0; i < draws.length; i++) {
+      const reply = await pool.complete({ ...request, sessionId: `exp-draw-${i}`, tools: piTools }, AbortSignal.timeout(2000));
+      if (reply.text.startsWith('tokenharbor')) counts.tokenharbor++;
+      else counts.kenari++;
+    }
+    // Equal base weight (1 vs 1) instead of 0.24 vs 0.009 gives both routes real traffic.
+    expect(counts.kenari).toBeGreaterThanOrEqual(8);
+    expect(counts.tokenharbor).toBeGreaterThanOrEqual(8);
+    expect(pool.status().sources.find(row => row.id === 'kenari')?.admission).toEqual({
+      grade: 'experimental',
+      reason: 'no public coding benchmark score'
+    });
+  } finally { await pool.close(); }
+});
+
+it('samples experimental models inside mixed routes like OpenCode when experimentalModels is enabled', async () => {
+  const catalog = {
+    opencode: {
+      id: 'opencode',
+      models: {
+        'deepseek-v4.1-flash-free': { id: 'deepseek-v4.1-flash-free', cost: { input: 0, output: 0 }, limit: { context: 1048576, output: 32768 } },
+        'big-pickle': { id: 'big-pickle', cost: { input: 0, output: 0 }, limit: { context: 200000, output: 32768 } }
+      }
+    }
+  };
+  const served: string[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.pathname === '/event') return idleEvents();
+    if (url.pathname === '/session' && init?.method === 'POST') return Response.json({ id: 'ses-1' });
+    if (url.pathname.endsWith('/abort')) return Response.json(true);
+    if (url.pathname === '/session/ses-1/message' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body)) as { model: { modelID: string } };
+      served.push(body.model.modelID);
+      return Response.json({ parts: [{ type: 'text', text: body.model.modelID }] });
+    }
+    return new Response(null, { status: 404 });
+  };
+  const makePool = (experimentalModels: boolean, draws: number[]) => {
+    let i = 0;
+    const oc = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher, catalogFetcher: async () => Response.json(catalog) });
+    return new Sources([oc], {
+      registry: () => ({ ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!] }),
+      experimentalModels,
+      random: () => draws[i++ % draws.length]!
+    });
+  };
+  const vanillaPool = makePool(false, [0.1, 0.9]);
+  try {
+    await vanillaPool.complete({ ...request, sessionId: 'oc-v-1' }, AbortSignal.timeout(2000));
+    await vanillaPool.complete({ ...request, sessionId: 'oc-v-2' }, AbortSignal.timeout(2000));
+    expect(served).toEqual(['deepseek-v4.1-flash-free', 'deepseek-v4.1-flash-free']);
+  } finally { await vanillaPool.close(); }
+
+  served.length = 0;
+  // drawPosterior consumes one draw per request before pickOrder draws for model order.
+  const expPool = makePool(true, [0.1, 0.1, 0.9, 0.9]);
+  try {
+    await expPool.complete({ ...request, sessionId: 'oc-e-1' }, AbortSignal.timeout(2000));
+    await expPool.complete({ ...request, sessionId: 'oc-e-2' }, AbortSignal.timeout(2000));
+    expect(served).toEqual(['deepseek-v4.1-flash-free', 'big-pickle']);
+    expect(expPool.status().sources.find(row => row.id === 'opencode')?.admission).toMatchObject({
+      grade: 'admitted',
+      reason: expect.stringContaining('experimental big-pickle')
+    });
+  } finally { await expPool.close(); }
+});
+
+it('combines Option A failure cooldowns with Thompson sampling once cooldowns expire', async () => {
+  let clock = 100_000, drawIndex = 0;
+  const flaky = { ...source('zro'), supportsFunctionTools: true };
+  const steady = { ...source('runcrate'), supportsFunctionTools: true };
+  const registry = {
+    ...bundledRegistry,
+    adapters: ['zro', 'runcrate'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+  };
+  const pool = new Sources([flaky, steady], {
+    registry: () => registry,
+    now: () => clock,
+    random: () => ((drawIndex++ % 20) + 0.5) / 20
+  });
+  try {
+    // 503 with explicit 60s hint benches flaky during cooldown and records Thompson loss.
+    vi.mocked(flaky.complete).mockRejectedValueOnce(new SourceError('upstream', 'busy', 60, undefined, { httpStatus: 503 }));
+    const first = await pool.complete({ ...request, sessionId: 'opt-a-1', tools: piTools }, AbortSignal.timeout(2000));
+    expect(first.text).toBe('runcrate done');
+    // During the 60s bench, flaky is skipped completely.
+    for (let i = 0; i < 4; i++) {
+      const reply = await pool.complete({ ...request, sessionId: `opt-a-cool-${i}`, tools: piTools }, AbortSignal.timeout(2000));
+      expect(reply.text).toBe('runcrate done');
+    }
+    expect(flaky.complete).toHaveBeenCalledTimes(1);
+    // After cooldown expires, flaky re-enters the Thompson draw, with steady favored by its wins vs flaky's loss.
+    clock += 61_000;
+    const picks = { zro: 0, runcrate: 0 };
+    for (let i = 0; i < 20; i++) {
+      const reply = await pool.complete({ ...request, sessionId: `opt-a-post-${i}`, tools: piTools }, AbortSignal.timeout(2000));
+      if (reply.text.startsWith('zro')) picks.zro++;
+      else picks.runcrate++;
+    }
+    expect(picks.runcrate).toBeGreaterThan(picks.zro);
+    expect(picks.zro).toBeGreaterThan(0);
   } finally { await pool.close(); }
 });
 it('resets the sign-in streak when the failure changes, so mixed or interrupted sign-in failures never bar a route', async () => {

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { benchmarkRejects, dispatchLane, findModelRecord, gradeModel, modelRecordWarnings, readModelRecords, servedContextReading, type ModelRecord, type ModelVerdict } from './model-gate.js';
+import { benchmarkRejects, dispatchGate, findModelRecord, gradeModel, modelRecordWarnings, readModelRecords, servedContextReading, type ModelRecord, type ModelVerdict } from './model-gate.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
 export const DECLARATIVE_APP_INSTALL = 'declarative:app';
@@ -408,14 +408,21 @@ export function modelGrades(source: string | Adapter, registry: Registry = bundl
   });
 }
 // The adapter's routable models: benchmark-admitted ones first, then trial ones.
-// Rejected models never route. Inside an automatic dispatch only the models in
-// that dispatch's lane are offered (model-gate.ts, dispatchLane).
+// Rejected models never route. Inside an automatic dispatch (`dispatchGate`),
+// vanilla mode offers only `admitted` models; experimental mode offers both
+// `admitted` and `trial` models and lets `pickOrder` reorder mixed pools so
+// experimental models receive real traffic.
 export function admittedModels(source: string | Adapter, registry: Registry = bundledRegistry): string[] {
-  const id = typeof source === 'string' ? source : source.id;
   const graded = modelGrades(source, registry);
-  const ordered = [...graded.filter(entry => entry.verdict.grade === 'admitted'), ...graded.filter(entry => entry.verdict.grade === 'trial')].map(entry => entry.model);
-  const lane = dispatchLane.getStore();
-  return lane ? ordered.filter(model => lane.laneOf(id, model) === lane.lane) : ordered;
+  const gate = dispatchGate.getStore();
+  if (gate) {
+    const eligible = [
+      ...graded.filter(entry => entry.verdict.grade === 'admitted'),
+      ...(gate.allowExperimental ? graded.filter(entry => entry.verdict.grade === 'trial') : [])
+    ].map(entry => entry.model);
+    return gate.pickOrder && eligible.length > 1 ? gate.pickOrder(eligible) : eligible;
+  }
+  return [...graded.filter(entry => entry.verdict.grade === 'admitted'), ...graded.filter(entry => entry.verdict.grade === 'trial')].map(entry => entry.model);
 }
 // The aliases released clients (v7 and earlier feeds) already gave full weight
 // before the model gate. Their feeds keep these and add only models the gate

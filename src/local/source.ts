@@ -1,5 +1,4 @@
 import { qualificationFingerprint, resolveRegistryMigrations } from '../registry.js';
-import { describeLanes } from './live-admission.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -279,7 +278,7 @@ export class Sources {
     const router = this.registeredRouter;
     const source = this.sources.find(source => source.id === id);
     const maxInputTokens = source && request && request.model !== id ? this.observation.inputLimit(source) : Infinity;
-    return source !== undefined && !(request && needsFunctionTools(request) && this.observation.hasToolAnomaly(id)) && (!request || !source.acceptsRequest || source.acceptsRequest(request))
+    return source !== undefined && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
       && (!request || maxInputTokens === Infinity || estimatedInputTokens(request) <= maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
@@ -333,7 +332,6 @@ export class Sources {
       }
     });
     const maintenance = this.maintenance?.();
-    const lanes = this.router?.lanes();
     const privateRequest: ModelRequest = { model: 'grunt', cwd: '', messages: [], tools: [], stream: false };
     for (const row of snapshot.sources) {
       const source = this.sources.find(candidate => candidate.id === row.id);
@@ -351,12 +349,11 @@ export class Sources {
       if (activeToolHoldUntil > snapshot.updatedAt && Number.isFinite(activeToolHoldUntil) && row.retryAt === undefined) {
         row.toolRetryAt = activeToolHoldUntil;
       }
-      const routeLanes = lanes?.get(row.id);
-      const admission = routeLanes && describeLanes(routeLanes);
+      const admission = this.router?.routeAdmission(row.id);
       if (admission) row.admission = admission;
       row.toolRoutable = Boolean(
         source
-        && !row.toolQuarantined && row.routable === true
+        && row.routable === true
         && !toolRouteBlockReason(source)
         && row.acceptsPrivateContext !== false
         && activeToolHoldUntil <= snapshot.updatedAt
@@ -400,7 +397,7 @@ export class Sources {
       const deadline = this.registeredRouter?.nextRecoveryAt(id);
       const retryAt = deadline ?? state.retryAt;
       if (retryAt !== undefined && retryAt > now()) return { outcome: 'deferred', code: state.errorCode ?? 'quota', retryAt };
-      if (!state.toolQuarantined && deadline === undefined && state.state === 'ready' && !state.errorCode && state.lastSuccessAt !== undefined && state.lastSuccessAt > now() - 24 * 60 * 60 * 1000) {
+      if (deadline === undefined && state.state === 'ready' && !state.errorCode && state.lastSuccessAt !== undefined && state.lastSuccessAt > now() - 24 * 60 * 60 * 1000) {
         return { outcome: 'passed', evidence: 'reply', lastSuccessAt: state.lastSuccessAt };
       }
     };
@@ -428,7 +425,7 @@ export class Sources {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(MAINTENANCE_CHECK_TIMEOUT)]);
     try {
       const metadataOnly = source.metadataOnlyMaintenance || id === 'freepi';
-      probeTools = this.registeredRouter?.needsToolProbe(id) === true && (!metadataOnly || this.observation.hasToolAnomaly(id));
+      probeTools = !metadataOnly && this.registeredRouter?.needsToolProbe(id) === true;
       if (metadataOnly && !probeTools) {
         guard = this.observation.guard(id);
         // Routine idle checks use metadata. A quarantined tool route must prove recovery.
@@ -637,7 +634,7 @@ export class Sources {
     }
     return chain();
   }
-  // The fixed chain follows source order and defers routes with tool anomalies on automatic tool turns.
+  // The fixed chain follows source order.
   private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>, pool: Source[] = this.sources, routedFailure?: SourceError): Promise<Completion> {
     await this.observation.refreshRoutingHistory();
     signal.throwIfAborted();
@@ -647,10 +644,7 @@ export class Sources {
     const toolsRequired = automatic && needsFunctionTools(request);
     const router = this.registeredRouter;
     const textRequest = router ? textOnlyImageHistory(request) : request;
-    // On tool turns a route with a recent tool anomaly is tried after the others instead of being skipped.
-    const candidates = toolsRequired
-      ? [...pool].sort((a, b) => Number(this.observation.hasToolAnomaly(a.id)) - Number(this.observation.hasToolAnomaly(b.id)))
-      : automatic ? pool : pool.filter(s => s.id === request.model);
+    const candidates = automatic ? pool : pool.filter(s => s.id === request.model);
     let last = routedFailure ?? new SourceError(toolsRequired ? 'refused' : 'not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
     // A routed pool may report quota for general exhaustion without a retry
     // hint. A concrete hint or an actual quota failure can guide the client.

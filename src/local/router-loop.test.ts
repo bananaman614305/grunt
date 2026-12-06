@@ -33,7 +33,7 @@ async function finished(recovery: SourceRecovery) {
 }
 // Every candidate below has its data-sharing consent recorded, as setup would.
 const consented = async (ids: string[]) => { const dir = await directory(); await recordDataSharingConsent(dir, ids.filter(id => requiresDataSharing(id))); return dir; };
-const registry: Registry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) };
+const registry: Registry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) });
 const tools = [{ type: 'function' as const, function: { name: 'operate_drive', parameters: {} } }];
 const ask = (content: string, withTools = false): ModelRequest => ({ model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: withTools ? tools : [], stream: false });
 const source = (id: string, fail?: () => SourceError): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true),
@@ -424,43 +424,4 @@ it.each(['boot', 'hot-add', 'explicit', 'receipt'] as const)('refuses a removed 
       expect(completed).toHaveBeenCalledOnce();
     } finally { await sources.close(); }
   }
-});
-
-it.each([
-  [0.79, 'kilo'],
-  [0.81, 'livekit']
-] as const)('preserves the stable share for tool requests when a stable text route is unavailable to them (draw %s)', async (draw, expected) => {
-  const adapters = [['opencode', 0.6], ['kilo', 0.2], ['livekit', 0.2]] as const;
-  const registry = admitListed({ ...bundledRegistry, adapters: adapters.map(([id, weight]) => ({
-    ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight, fit: 'possible' as const
-  })) });
-  const pool = adapters.map(([id]) => ({ ...source(id), supportsFunctionTools: id !== 'opencode' }));
-  const sources = new Sources(pool, { registry: () => registry, random: () => draw });
-  try {
-    // Start with known availability and no reply samples that would adjust the configured weights.
-    await Promise.all(pool.map(source => sources.available(source)));
-    await expect(sources.complete(ask('tool request', true), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: `${expected} done` });
-  } finally { await sources.close(); }
-});
-
-it('tries a route with a tool anomaly after the others on the fixed chain instead of skipping it', async () => {
-  const badCall = { text: '', calls: [{ id: 'bad', type: 'function' as const, function: { name: 'operate_drive', arguments: '{' } }] };
-  const anomalous = source('kilo');
-  vi.mocked(anomalous.complete).mockResolvedValueOnce(badCall).mockResolvedValueOnce(badCall).mockResolvedValue({ text: 'kilo answered' });
-  const custom = source('codex', () => new SourceError('upstream', 'Synthetic outage'));
-  const listed: Registry = { ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!] };
-  let now = Date.parse('2026-11-20T00:00:00Z');
-  vi.spyOn(Date, 'now').mockImplementation(() => now);
-  const sources = new Sources([anomalous, custom]);
-  sources.setChainRegistry(() => listed);
-  try {
-    for (const turn of ['bad 1', 'bad 2']) {
-      await sources.complete(ask(turn, true), AbortSignal.timeout(1000)).catch(() => {});
-      now += 16 * 60 * 1000;
-    }
-    expect(sources.status().sources.find(row => row.id === 'kilo')?.toolQuarantined).toBe(true);
-    const calls = vi.mocked(custom.complete).mock.calls.length;
-    await expect(sources.complete(ask('after the anomaly', true), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'kilo answered' });
-    expect(vi.mocked(custom.complete).mock.calls.length).toBe(calls + 1);
-  } finally { await sources.close(); }
 });

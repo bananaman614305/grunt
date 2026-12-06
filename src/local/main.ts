@@ -229,12 +229,13 @@ export function start(env = process.env) {
     }
   }).catch(() => {});
   void ready.then(() => maintenance.start()).catch(() => console.error('Daily maintenance could not start; run usegrunt setup to repair local configuration'));
+  const experimentalModels = gruntEnv('EXPERIMENTAL_MODELS', env) === '1';
   const redactedSettings = ['OPENCODE_URL', 'CONFIG_DIR']
     .filter(name => gruntEnv(name, env) !== undefined);
   if (env.GRUNT_REGISTRY_URL) redactedSettings.push('REGISTRY_URL');
   const app = createLocalApp(sources, { port, log: cwd => console.error(`grunt working directory: ${cwd}`),
     observation: () => ({ version: runtimeVersion, startedAt, port, readiness, config: {
-      telemetry: telemetry.enabled, backgroundAccountAcquisition: acquireAccounts,
+      telemetry: telemetry.enabled, backgroundAccountAcquisition: acquireAccounts, experimentalModels,
       registry: env.GRUNT_REGISTRY_URL ? 'custom' : 'bundled_and_public', redactedSettings
     } }) });
   const server = serve({ fetch: async request => {

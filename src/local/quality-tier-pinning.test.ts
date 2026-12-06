@@ -10,8 +10,7 @@ import type { Adapter } from '../registry.js';
 import { createLocalApp, decode } from './api.js';
 import { configurePi, onPath } from './harnesses.js';
 import { SESSION_IDLE_TTL_MS, StickyRouter } from './routing.js';
-import { DEGRADED_MIN_SAMPLES, DEGRADED_TRIAL_COOLDOWN_MS, SourceStatus, ZERO_TOOL_ANOMALY_THRESHOLD } from './source-status.js';
-import { SourceError, Sources } from './source.js';
+import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
 import { serve } from '@hono/node-server';
 
@@ -46,90 +45,11 @@ function ask(content: string, patch: Partial<ModelRequest> = {}): ModelRequest {
   return { model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: [readTool], stream: false, ...patch };
 }
 
-it('demotes a degraded route to a small share behind healthy peers, unpins a degraded session, and recovers via a bounded half-open trial', async () => {
-  let now = 100_000, draw = 0;
-  const degradedGreat = makeSource('beatapi', { complete: async () => ({ text: 'beatapi' }) });
-  const healthyPossible = makeSource('kilo', { complete: async () => ({ text: 'kilo' }) });
-  const observation = new SourceStatus([degradedGreat.id, healthyPossible.id], () => now);
-  const router = new StickyRouter([degradedGreat, healthyPossible], {
-    observation,
-    registry: () => admitListed({
-      ...bundledRegistry,
-      adapters: [adapterOf('beatapi', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })]
-    }),
-    random: () => draw,
-    now: () => now
-  });
-  routers.push(router);
-
-  // Turn 1 binds the session to healthy beatapi.
-  expect((await router.complete(ask('turn 1', { sessionId: 'degrade-sess' }), AbortSignal.timeout(2000))).text).toBe('beatapi');
-  expect(observation.routeHealth('beatapi', 'interactive-tools').state).toBe('healthy');
-
-  // Seed repeated deadline timeouts on beatapi until it crosses DEGRADED_MIN_SAMPLES.
-  degradedGreat.complete.mockRejectedValue(new SourceError('timeout', 'beatapi deadline'));
-  for (let i = 0; i < DEGRADED_MIN_SAMPLES; i++) {
-    now += 1000;
-    await expect(observation.complete(degradedGreat, ask(`timeout-${i}`), AbortSignal.timeout(1000))).rejects.toThrow();
-  }
-  expect(observation.routeHealth('beatapi', 'interactive-tools')).toMatchObject({ state: 'degraded', trialDue: false });
-
-  // Clear beatapi's availability mark (simulating cooldown expiry) while its rolling health remains degraded.
-  degradedGreat.complete.mockResolvedValue({ text: 'beatapi-healed' });
-  observation.healthy('beatapi');
-  // A healthy peer takes over a degraded pin. The degraded route keeps only a small share of the draw:
-  // the lowest draws still reach it.
-  draw = 0.5;
-  expect((await router.complete(ask('turn 2', { sessionId: 'degrade-sess' }), AbortSignal.timeout(2000))).text).toBe('kilo');
-  expect((await router.complete(ask('fresh turn'), AbortSignal.timeout(2000))).text).toBe('kilo');
-  draw = 0;
-  expect((await router.complete(ask('small share'), AbortSignal.timeout(2000))).text).toBe('beatapi-healed');
-  expect(observation.routeHealth('beatapi', 'interactive-tools')).toMatchObject({ state: 'degraded' });
-
-  // After DEGRADED_TRIAL_COOLDOWN_MS, beatapi re-enters for one bounded half-open trial and recovers to healthy on clean pass.
-  now += DEGRADED_TRIAL_COOLDOWN_MS + 1;
-  expect(observation.routeHealth('beatapi', 'interactive-tools')).toMatchObject({ state: 'degraded', trialDue: true });
-  expect((await router.complete(ask('half-open trial'), AbortSignal.timeout(2000))).text).toBe('beatapi-healed');
-  expect(observation.routeHealth('beatapi', 'interactive-tools').state).toBe('healthy');
-  // Subsequent turns stay on recovered beatapi route.
-  expect((await router.complete(ask('post-recovery'), AbortSignal.timeout(2000))).text).toBe('beatapi-healed');
-});
-
-it('keeps legitimate tool_choice auto text finishes passing while flagging sustained zero-tool anomalies for tool probe verification', async () => {
-  const now = 50_000;
-  const silent = makeSource('kilo', { complete: async () => ({ text: 'Plain text final answer.' }) });
-  const observation = new SourceStatus([silent.id], () => now);
-  const router = new StickyRouter([silent], {
-    observation,
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('kilo', { weight: 1 })] }),
-    now: () => now
-  });
-  routers.push(router);
-
-  // Normal text-only replies when tools are merely offered (no expectedFunctionCall) must NEVER fail over falsely.
-  for (let i = 0; i < ZERO_TOOL_ANOMALY_THRESHOLD + 1; i++) {
-    const reply = await router.complete(ask(`auto turn ${i}`), AbortSignal.timeout(2000));
-    expect(reply.text).toBe('Plain text final answer.');
-  }
-  expect(observation.hasToolAnomaly('kilo')).toBe(true);
-  expect(router.needsToolProbe('kilo')).toBe(true);
-  // The anomaly lowers the route's share of tool draws; as the only route it still answers.
-  await expect(router.complete(ask('quarantined'), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Plain text final answer.' });
-  router.verified('kilo', false);
-  expect(observation.hasToolAnomaly('kilo')).toBe(true);
-  router.verified('kilo', true);
-  silent.complete.mockResolvedValueOnce({ text: '', calls: [{ id: 'c1', type: 'function', function: { name: 'read', arguments: '{}' } }] });
-  const toolReply = await router.complete(ask('real tool turn'), AbortSignal.timeout(2000));
-  expect(toolReply.calls).toHaveLength(1);
-  expect(observation.hasToolAnomaly('kilo')).toBe(false);
-  expect(router.needsToolProbe('kilo')).toBe(false);
-});
-
 it('does not hedge a healthy already-pinned session continuation onto another provider', async () => {
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const router = new StickyRouter([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => admitListed({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => 0,
     hedgeAfterMs: 10
   });
@@ -165,7 +85,7 @@ it('pins multi-turn sessions across Claude Code (/v1/messages), Codex (/v1/respo
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => admitListed({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);
@@ -270,7 +190,7 @@ it('preserves scratch cwd and session pin under daemon defaults (no cwd option) 
   const a = makeSource('zro', { complete: async req => { observedCwds.push(req.cwd); return { text: 'zro' }; } });
   const b = makeSource('kilo', { complete: async req => { observedCwds.push(req.cwd); return { text: 'kilo' }; } });
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => admitListed({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);
@@ -349,7 +269,7 @@ it('pins multi-turn HTTP conversations by X-Grunt-Session-Id and native headers,
   const a = makeSource('zro');
   const b = makeSource('kilo');
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => admitListed({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw,
     now: () => now
   });
@@ -430,7 +350,7 @@ it('end-to-end with real Pi CLI: pins follow-up turns in the same Pi session and
   const a = makeSource('zro', { complete: async () => ({ text: 'reply-from-zro' }) });
   const b = makeSource('kilo', { complete: async () => ({ text: 'reply-from-kilo' }) });
   const pool = new Sources([a, b], {
-    registry: () => ({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
+    registry: () => admitListed({ ...bundledRegistry, adapters: [adapterOf('zro', { weight: 0.5 }), adapterOf('kilo', { weight: 0.5 })] }),
     random: () => draw
   });
   pools.push(pool);

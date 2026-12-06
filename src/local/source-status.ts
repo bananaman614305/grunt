@@ -7,8 +7,8 @@ import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { inputRefusal, nextToolStrikes, liveToolStrikes, quotaHintSeconds, badToolReply, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff, ROUTING_HISTORY_TTL_MS } from './routing-history.js';
-import type { ToolOutcome, InputLimit, InputLimitChange, RoutingFailureKind, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
+import { inputRefusal, quotaHintSeconds, routingFailureSignature, toolFailureSignature, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
+import type { InputLimit, InputLimitChange, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './provider-error.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
@@ -18,28 +18,6 @@ import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 export const AVAILABILITY_NEGATIVE_MS = 30000;
 // A positive admission check is reused for routing this long.
 export const AVAILABILITY_POSITIVE_MS = 30000;
-
-// Rolling live route health thresholds: a primary route that repeatedly fails,
-// hits output deadlines, or returns semantic tool faults is demoted behind
-// healthy peers and re-enters via bounded half-open trials.
-export const DEGRADED_MIN_SAMPLES = 5;
-export const DEGRADED_RELIABILITY_THRESHOLD = 0.55;
-export const DEGRADED_DEADLINE_RATE_THRESHOLD = 0.4;
-export const DEGRADED_TOOL_FAULT_RATE_THRESHOLD = 0.4;
-export const DEGRADED_TRIAL_COOLDOWN_MS = 15 * 60 * 1000;
-export const DEGRADED_RECOVERY_STREAK = 2;
-// Consecutive coding-tool turns with zero tool calls before requesting a
-// probe-verified tool check (without failing legitimate text-only answers).
-export const ZERO_TOOL_ANOMALY_THRESHOLD = 8;
-
-export interface RouteHealth {
-  state: 'healthy' | 'degraded';
-  reliability: number;
-  samples: number;
-  deadlineRate: number;
-  toolFaultRate: number;
-  trialDue: boolean;
-}
 
 export type SourceState = 'unknown' | 'available' | 'ready' | 'answering' | 'connecting' | 'verifying' | 'approval' | 'limited' | 'error' | 'disabled' | 'unavailable';
 export type PoolState = 'idle' | 'working' | 'switching' | 'transient_error' | 'provider_exhausted' | 'globally_exhausted';
@@ -57,7 +35,6 @@ export interface PoolStateInfo {
 }
 export interface SourceSnapshot {
   posterior?: { alpha: number; beta: number; ttftP50Ms: number; tpsP50: number };
-  toolQuarantined?: boolean;
   id: string;
   state: SourceState;
   model?: string;
@@ -87,10 +64,9 @@ export interface SourceSnapshot {
   failureCause?: ProviderFailureCause;
   httpStatus?: number;
   detail?: string;
-  health?: { state: 'healthy' | 'degraded'; reliability: number; samples: number; deadlineRate?: number; toolFaultRate?: number };
   maintenance?: MaintenanceEntry;
-  // Model gate: full weight, or the bounded trial share, and why.
-  admission?: { grade: 'admitted' | 'trial'; reason: string };
+  // Model gate: benchmark-admitted, or experimental (requires GRUNT_EXPERIMENTAL_MODELS=1).
+  admission?: { grade: 'admitted' | 'experimental'; reason: string };
 }
 export interface PoolSnapshot { version: 1; updatedAt: number; poolState?: PoolState; pool?: PoolStateInfo; sources: SourceSnapshot[]; activeRequests: number }
 interface Observation {
@@ -116,12 +92,6 @@ interface Observation {
   needsHumanVerification?: boolean;
   performance?: RoutingPerformance;
   profiles?: Partial<Record<RoutingWorkload, RoutingPerformance>>;
-  recoveryStreak?: number;
-  healthResetAt?: number;
-  toolStrikes?: number;
-  toolStrikeAt?: number;
-  consecutiveZeroToolTurns?: number;
-  toolAnomaly?: boolean;
 }
 export interface ObservationGuard { revision: number; acceptedRevision?: number }
 const codes = new Set<ErrorCode>(['not_installed', 'logged_out', 'quota', 'timeout', 'upstream', 'refused', 'cancelled']);
@@ -158,7 +128,6 @@ export class SourceStatus {
   get schedulesRecovery() { return this.notifyRestoredHold !== undefined; }
   onRestoredBackoff(notify: (id: string, at: number) => void) {
     this.notifyRestoredHold = notify;
-    for (const [id, entry] of this.observations) if (entry.toolAnomaly) notify(id, this.now() + 30_000);
     for (const [id, hold] of this.backoffs) notify(id, recoveryDeadline(hold));
   }
   private backoffs = new Map<string, RoutingBackoff>();
@@ -235,10 +204,6 @@ export class SourceStatus {
   observedAvailable(id: string) { return this.entry(id).available; }
   failureCause(id: string) { return this.observations.get(id)?.failureCause; }
   errorCode(id: string) { return this.observations.get(id)?.failure; }
-  hasToolAnomaly(id: string) {
-    const entry = this.observations.get(id);
-    return entry?.toolAnomaly === true && liveToolStrikes(entry.toolStrikes ?? 0, entry.toolStrikeAt ?? 0, this.now()) >= 2;
-  }
   // True when the route answered a real request after its last real failure.
   servedSinceFailure(id: string) {
     const entry = this.observations.get(id);
@@ -452,15 +417,6 @@ export class SourceStatus {
         this.inputLimits = new Map(snapshot.inputLimits?.map(row => [row.source, row]));
         return snapshot;
       });
-      for (const gate of state.gates ?? []) {
-        const entry = this.observations.get(gate.source);
-        if (entry) {
-          if (gate.strikes >= 2 && !entry.toolAnomaly) this.notifyRestoredHold?.(gate.source, this.now() + 30_000);
-          entry.toolStrikes = gate.strikes;
-          entry.toolStrikeAt = gate.at;
-          entry.toolAnomaly = gate.strikes >= 2;
-        }
-      }
       for (const row of state.performance) {
         const entry = this.observations.get(row.source);
         if (!entry) continue;
@@ -513,66 +469,7 @@ export class SourceStatus {
   clearRoutingBackoff(id: string, tools = true) {
     const value = this.backoffs.get(id), at = this.now();
     if (value) this.setBackoff(id, afterRoutingSuccess(value, at, tools ? at : -1, true));
-    const entry = this.observations.get(id);
-    if (entry) {
-      if (tools) {
-        void this.history?.clearToolGate(id).catch(() => {});
-        entry.toolStrikes = 0;
-        entry.consecutiveZeroToolTurns = 0;
-        entry.toolAnomaly = false;
-      }
-      // Verified recovery (e.g. clean maintenance or health probe) restores a degraded route
-      // cleanly instead of leaving stale failure EMAs starving it.
-      this.promoteHealthRecovery(entry, at);
-    }
     void this.history?.clear(id, at, tools).catch(() => {});
-  }
-  private promoteHealthRecovery(entry: Observation, at: number) {
-    entry.healthResetAt = at;
-    entry.recoveryStreak = 0;
-    const lift = (perf: RoutingPerformance): RoutingPerformance => ({
-      ...perf,
-      bandit: evidence(perf.bandit, at - perf.at),
-      reliability: Math.max(perf.reliability, DEGRADED_RELIABILITY_THRESHOLD),
-      at: Math.max(perf.at, at),
-      lastSuccessAt: Math.max(perf.lastSuccessAt ?? 0, at),
-      ...(perf.deadlineRate !== undefined && perf.deadlineRate >= DEGRADED_DEADLINE_RATE_THRESHOLD
-        ? { deadlineRate: Math.min(perf.deadlineRate, DEGRADED_DEADLINE_RATE_THRESHOLD / 2) } : {}),
-      ...(perf.toolFaultRate !== undefined && perf.toolFaultRate >= DEGRADED_TOOL_FAULT_RATE_THRESHOLD
-        ? { toolFaultRate: Math.min(perf.toolFaultRate, DEGRADED_TOOL_FAULT_RATE_THRESHOLD / 2) } : {})
-    });
-    if (entry.performance) entry.performance = lift(entry.performance);
-    if (entry.profiles) {
-      for (const key of Object.keys(entry.profiles) as RoutingWorkload[]) {
-        const existing = entry.profiles[key];
-        if (existing) entry.profiles[key] = lift(existing);
-      }
-    }
-  }
-  routeHealth(id: string, workload?: RoutingWorkload): RouteHealth {
-    const entry = this.observations.get(id);
-    const now = this.now();
-    const workloadSample = workload ? entry?.profiles?.[workload] : undefined;
-    const sample = workloadSample && workloadSample.samples >= DEGRADED_MIN_SAMPLES
-      ? workloadSample
-      : entry?.performance;
-    if (!sample || sample.samples < DEGRADED_MIN_SAMPLES || now < sample.at || now - sample.at > ROUTING_HISTORY_TTL_MS) {
-      return { state: 'healthy', reliability: sample?.reliability ?? 1, samples: sample?.samples ?? 0, deadlineRate: sample?.deadlineRate ?? 0, toolFaultRate: sample?.toolFaultRate ?? 0, trialDue: false };
-    }
-    const deadlineRate = sample.deadlineRate ?? 0;
-    const toolFaultRate = sample.toolFaultRate ?? 0;
-    const degraded = sample.reliability < DEGRADED_RELIABILITY_THRESHOLD
-      || deadlineRate >= DEGRADED_DEADLINE_RATE_THRESHOLD
-      || toolFaultRate >= DEGRADED_TOOL_FAULT_RATE_THRESHOLD;
-    const trialDue = degraded && now - sample.at >= DEGRADED_TRIAL_COOLDOWN_MS;
-    return {
-      state: degraded ? 'degraded' : 'healthy',
-      reliability: sample.reliability,
-      samples: sample.samples,
-      deadlineRate,
-      toolFaultRate,
-      trialDue
-    };
   }
   async failureBackoff(id: string, error: SourceError, seconds: number, adaptive: boolean, toolProbe = false, admittedAt = this.now()) {
     const at = this.now();
@@ -601,69 +498,23 @@ export class SourceStatus {
     const sample = workload ? entry.profiles?.[workload] : entry.performance;
     return evidence(sample?.bandit, this.now() - (sample?.at ?? this.now()));
   }
-  private async toolOutcome(id: string, outcome: ToolOutcome) {
-    const entry = this.entry(id);
-    const now = this.now();
-    const apply = (strikes: number, at: number) => {
-      entry.toolStrikes = strikes;
-      entry.toolStrikeAt = at;
-      entry.toolAnomaly = strikes >= 2;
-    };
-    const wasQuarantined = this.hasToolAnomaly(id);
-    apply(nextToolStrikes(liveToolStrikes(entry.toolStrikes ?? 0, entry.toolStrikeAt ?? 0, now), outcome), outcome === 'bad' ? now : entry.toolStrikeAt ?? 0);
-    try {
-      if (this.history) { const gate = await this.history.toolOutcome(id, outcome, now); apply(gate.strikes, gate.at); }
-    } catch { /* Use the in-memory gate during storage contention. */ }
-    if (entry.toolAnomaly && !wasQuarantined) this.notifyRestoredHold?.(id, this.now() + 30_000);
-  }
-  routingWeight(id: string, _background = false, workload?: RoutingWorkload) {
-    if (workload?.endsWith('-tools') && this.hasToolAnomaly(id)) return 0;
-    const p = posterior(this.localEvidence(id, workload));
-    return 4 * p.alpha / (p.alpha + p.beta) / (Math.exp(p.ttft) / 1000 + 20 / Math.exp(p.tps));
-  }
-  private async performance(id: string, success: boolean, latencyMs: number, request: ModelRequest, failureKind?: RoutingFailureKind, speed?: Speed, acceptedInputTokens?: number, startedSequence?: number, startedAt?: number) {
+  private async performance(id: string, success: boolean, request: ModelRequest, speed?: Speed, acceptedInputTokens?: number, startedSequence?: number, startedAt?: number) {
     const entry = this.entry(id), profile = currentRoutingWorkload(request), at = this.now(), revision = entry.revision;
-    const priorHealth = this.routeHealth(id, profile);
-    const wasDegraded = priorHealth.state === 'degraded';
     const backoff = this.backoffs.get(id);
-    const retiredTrialRecovered = success && !!backoff && (backoff.streak >= 5 || (backoff.tool?.streak ?? 0) >= 5);
     // Recovery is ordered by when the successful request started, not when its reply arrived.
     const successAt = Math.min(startedAt ?? at, at);
-    entry.performance = nextRoutingPerformance(entry.performance, success, latencyMs, at, failureKind, speed, successAt);
+    entry.performance = nextRoutingPerformance(entry.performance, success, at, speed, successAt);
     entry.profiles ??= {};
-    entry.profiles[profile] = nextRoutingPerformance(entry.profiles[profile], success, latencyMs, at, failureKind, speed, successAt);
-    let promoted = false;
-    if (success) {
-      if (retiredTrialRecovered) {
-        this.promoteHealthRecovery(entry, at);
-        promoted = true;
-      } else if (wasDegraded) {
-        entry.recoveryStreak = (entry.recoveryStreak ?? 0) + 1;
-        if (priorHealth.trialDue || entry.recoveryStreak >= DEGRADED_RECOVERY_STREAK) {
-          this.promoteHealthRecovery(entry, at);
-          promoted = true;
-        }
-      } else {
-        entry.recoveryStreak = 0;
-      }
-    } else {
-      entry.recoveryStreak = 0;
-    }
+    entry.profiles[profile] = nextRoutingPerformance(entry.profiles[profile], success, at, speed, successAt);
     const tools = profile.endsWith('-tools');
     const newerThanHold = success && !!backoff && startedSequence !== undefined && startedSequence > (this.holdSequence.get(id) ?? Infinity);
     if (newerThanHold) this.setBackoff(id, afterRoutingSuccess(backoff, successAt, tools ? successAt : -1, true));
     else if (success && backoff) this.setBackoff(id, this.unrecovered(id, backoff));
     try {
-      const record = async (change?: InputLimitChange) => this.history?.record(id, profile, success, latencyMs, at, failureKind, speed, change, successAt);
+      const record = async (change?: InputLimitChange) => this.history?.record(id, profile, success, at, speed, change, successAt);
       const rows = acceptedInputTokens === undefined ? await record() : await this.observeLimit(id, { accepted: acceptedInputTokens }, record);
       if (entry.revision === revision) for (const row of rows ?? []) this.mergePerformance(entry, row.profile, row.value);
       if (newerThanHold) await this.history?.recoverHolds(id, successAt, tools);
-      if (promoted) {
-        this.promoteHealthRecovery(entry, at);
-        // Durable recovery follows the same request order: an older request never clears a newer hold.
-        const clearAt = newerThanHold ? successAt : successAt - 1;
-        await this.history?.clear(id, clearAt, profile.endsWith('-tools'));
-      }
     } catch { /* Local routing stays functional during contention, corruption or disk failure. */ }
   }
   isBusy(id: string) { return (this.observations.get(id)?.active ?? 0) > 0; }
@@ -854,19 +705,13 @@ export class SourceStatus {
         delete entry.failure; delete entry.failureCause; delete entry.httpStatus; delete entry.retryAt; delete entry.availabilityQuota; delete entry.setupFailure; delete entry.needsHumanVerification;
         delete entry.localLimit; delete entry.localRetryAt;
         const duration = this.now() - started, ttft = (firstOutput ?? this.now()) - started;
-        let zeroToolAnomaly = false;
-        if (needsFunctionTools(request) && toolCapable(source) && !request.publicContext) {
-          entry.consecutiveZeroToolTurns = result.calls?.length ? 0 : (entry.consecutiveZeroToolTurns ?? 0) + 1;
-          zeroToolAnomaly = entry.consecutiveZeroToolTurns >= ZERO_TOOL_ANOMALY_THRESHOLD;
-          await this.toolOutcome(source.id, zeroToolAnomaly ? 'bad' : 'success');
-        }
         if (guard) guard.acceptedRevision = entry.revision;
         const tokens = result.outputTokens ?? (Buffer.byteLength(result.text) + (result.calls?.length ? Buffer.byteLength(JSON.stringify(result.calls)) : 0)) / 4;
         const generationMs = firstOutput === undefined ? duration : duration - ttft;
         const speed = duration > 0 ? { ttft, tps: tokens / Math.max(.05, generationMs / 1000) } : undefined;
-        this.report(source.id, 'ok', this.now() - started, !!result.calls?.length, ttft, speed?.tps, needsFunctionTools(request), zeroToolAnomaly || result.finishReason === 'length');
+        this.report(source.id, 'ok', this.now() - started, !!result.calls?.length, ttft, speed?.tps, needsFunctionTools(request), result.finishReason === 'length');
         const acceptedTokens = (result.text.trim() || result.calls?.length) && (this.history || this.inputLimits.has(source.id)) ? estimatedInputTokens(request) : undefined;
-        await this.performance(source.id, !zeroToolAnomaly, duration, request, zeroToolAnomaly ? 'tool_fault' : undefined, speed, acceptedTokens, startedSequence, started);
+        await this.performance(source.id, true, request, speed, acceptedTokens, startedSequence, started);
       }
       return result;
     } catch (error) {
@@ -882,15 +727,7 @@ export class SourceStatus {
       if (!signal.aborted && code !== 'cancelled' && !local && (!guard || entry.revision === guard.revision)) {
         const retry = error && typeof error === 'object' && 'retryAfter' in error ? error.retryAfter : undefined;
         const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
-        const failureKind: RoutingFailureKind = code === 'timeout' || isOutputDeadlineFailure(error)
-          ? 'deadline'
-          : error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools'
-            ? 'tool_fault'
-            : 'other';
-        if (needsFunctionTools(request) && code !== 'quota' && !(error instanceof SourceError && error.diagnostics?.failureReason === 'length')) {
-          const badReply = error instanceof SourceError && badToolReply(error);
-          await this.toolOutcome(source.id, badReply ? 'bad' : 'other_failure');
-        }
+        const toolFault = error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools';
         entry.lastFailureAt = this.now();
         // Status shows the same deadline the router benches by: the provider's 429 hint, or at most fifteen minutes.
         const shown = code === 'quota' && error instanceof SourceError ? quotaHintSeconds(error) : typeof retry === 'number' ? retry : undefined;
@@ -898,8 +735,8 @@ export class SourceStatus {
         const local = code === 'quota' ? localLimitOf(error) : undefined;
         if (local) this.markLocal(entry, local, error);
         if (guard) guard.acceptedRevision = entry.revision;
-        this.report(source.id, code, this.now() - started, failureKind === 'tool_fault', undefined, undefined, needsFunctionTools(request));
-        if (code !== 'quota') await this.performance(source.id, false, this.now() - started, request, failureKind);
+        this.report(source.id, code, this.now() - started, toolFault, undefined, undefined, needsFunctionTools(request));
+        if (code !== 'quota') await this.performance(source.id, false, request);
       }
       throw error;
     } finally {
@@ -961,17 +798,6 @@ export class SourceStatus {
       if (entry.performance?.bandit) {
         const p = posterior(this.localEvidence(id));
         row.posterior = { alpha: p.alpha, beta: p.beta, ttftP50Ms: Math.exp(p.ttft), tpsP50: Math.exp(p.tps) };
-      }
-      if (this.hasToolAnomaly(id)) row.toolQuarantined = true;
-      const health = this.routeHealth(id);
-      if (health.samples > 0) {
-        row.health = {
-          state: health.state,
-          reliability: Math.round(health.reliability * 1000) / 1000,
-          samples: health.samples,
-          ...(health.deadlineRate > 0 ? { deadlineRate: Math.round(health.deadlineRate * 1000) / 1000 } : {}),
-          ...(health.toolFaultRate > 0 ? { toolFaultRate: Math.round(health.toolFaultRate * 1000) / 1000 } : {})
-        };
       }
       return row;
     });

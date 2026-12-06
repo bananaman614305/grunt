@@ -343,21 +343,21 @@ it.each([
   // An invalid function call is sampled once more; every other failure is final.
   expect(f.posts()).toHaveLength(failureReason === 'response_tools' ? 2 : 1);
 });
-it('quarantines automatic tools after repeated empty Kilo replies and keeps text available', async () => {
+it('sets a short tool cooldown after an empty Kilo tool reply while keeping text available', async () => {
   let now = Date.now();
   const f = fixture({ infer: init => JSON.parse(String(init?.body)).tools?.length
     ? Response.json(result({ choices: [{ message: { content: ' ' } }] })) : Response.json(result()) });
-  const pool = new Sources([f.source], { registry: () => bundledRegistry, now: () => now });
+  const pool = new Sources([f.source], { registry: () => bundledRegistry, now: () => now, experimentalModels: true });
   try {
-    for (let i = 0; i < 2; i++) {
-      await expect(pool.complete({ ...request(), tools: [tool] }, AbortSignal.timeout(2000))).rejects.toThrow();
-      await expect(pool.complete(request(), AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Hello.' });
-      now += 120000;
-    }
-    expect(pool.status().sources[0]?.toolQuarantined).toBe(true);
-    // A quarantine lowers the route's share of tool draws; as the only route it is still tried.
     await expect(pool.complete({ ...request(), model: 'grunt', tools: [tool] }, AbortSignal.timeout(2000))).rejects.toThrow();
-    expect(f.posts()).toHaveLength(5);
+    expect(pool.status().sources[0]?.retryAt).toBeGreaterThan(now);
+    expect(pool.status().sources[0]?.toolRoutable).toBe(false);
+    // Text turns remain available while the tool cooldown is active.
+    await expect(pool.complete({ ...request(), model: 'grunt' }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'Hello.' });
+    // After the 30s tool hold expires, automatic tool turns can test Kilo again.
+    now += 31_000;
+    await expect(pool.complete({ ...request(), model: 'grunt', tools: [tool] }, AbortSignal.timeout(2000))).rejects.toThrow();
+    expect(f.posts()).toHaveLength(3);
   } finally { await pool.close(); }
 });
 it.each([null, 'partial answer'])('keeps usable truncated text and falls back only for empty truncation (%s)', async text => {
@@ -853,7 +853,7 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
       available: async () => true,
       complete: vi.fn(async () => ({ text: '', calls: [call] }))
     };
-    const autoPool = new Sources([autoKilo.source, autoBackup], { registry: () => ({ ...bundledRegistry, adapters }), random: () => 0 });
+    const autoPool = new Sources([autoKilo.source, autoBackup], { registry: () => ({ ...bundledRegistry, adapters }), experimentalModels: true, random: () => 0 });
     const autoApp = createLocalApp(autoPool);
     try {
       const autoRes = await autoApp.request('http://127.0.0.1:8788/v1/chat/completions', {
@@ -876,7 +876,7 @@ it('detects Kilo HTTP 200 error envelopes and required-tool semantic lies, prefe
     infer: () => Response.json(result({ choices: [{ finish_reason: 'stop', message: { content: 'Done with plain text.' } }] }))
   });
   const textAdapters = ['kilo'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, fit: 'possible' as const, weight: 1 }));
-  const textPool = new Sources([autoTextKilo.source], { registry: () => ({ ...bundledRegistry, adapters: textAdapters }) });
+  const textPool = new Sources([autoTextKilo.source], { registry: () => ({ ...bundledRegistry, adapters: textAdapters }), experimentalModels: true });
   const textApp = createLocalApp(textPool);
   try {
     for (const modelName of ['grunt', 'kilo'] as const) {

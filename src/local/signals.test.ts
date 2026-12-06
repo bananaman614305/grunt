@@ -25,10 +25,12 @@ it('revalidates by ETag and drops missing, expired, malformed or unreachable sig
     tags.push(new Headers(init?.headers).get('if-none-match'));
     return new Response(status === 304 ? null : body, { status, headers: { etag: '"one"' } });
   }, () => clock);
-  expect(signals.weight('kilo', false)).toBe(1);
+  expect(signals.prior('kilo')).toBeUndefined();
   await signals.refresh();
-  expect(signals.weight('unknown', false)).toBe(1);
-  expect(signals.weight('kilo', false)).toBeLessThan(.1);
+  expect(signals.prior('unknown')).toBeUndefined();
+  const degraded = signals.prior('kilo');
+  expect(degraded).toBeDefined();
+  expect(degraded!.alpha / (degraded!.alpha + degraded!.beta)).toBeLessThan(.5);
   status = 304;
   await signals.refresh();
   expect(tags).toEqual([null, '"one"']);
@@ -37,19 +39,18 @@ it('revalidates by ETag and drops missing, expired, malformed or unreachable sig
   body = JSON.stringify({ generatedAt: now.toISOString(), routes: {} });
   await signals.refresh();
   expect(signals.prior('kilo')).toBeUndefined();
-  expect(signals.weight('kilo', true)).toBe(1);
   expect(signals.signup('kilo')).toBe(1);
   body = populated;
   await signals.refresh();
   clock += 2 * 60 * 60000 + 1;
-  expect(signals.weight('kilo', false)).toBe(1);
+  expect(signals.prior('kilo')).toBeUndefined();
   clock = +now;
   status = 503;
   await signals.refresh();
-  expect(signals.weight('kilo', false)).toBe(1);
+  expect(signals.prior('kilo')).toBeUndefined();
   status = 200; body = '{';
   await signals.refresh();
-  expect(signals.weight('kilo', false)).toBe(1);
+  expect(signals.prior('kilo')).toBeUndefined();
 });
 it('uses a bounded fleet prior at cold start and gives fresh local evidence immediate weight', () => {
   const local = evidence(undefined, 0), neutral = evidence(undefined, 0);
@@ -98,26 +99,6 @@ it('requires explicit zero price and generation capability for a frontier promot
     expect(frontierOffer({ ...offer, id })).toBe(false);
   }
 });
-it('keeps recovery independent for transport and tool faults', async () => {
-  let clock = +now;
-  const values = { installs: 4, transientInstalls: 4, transientFail: 30, transientBucket: 1, toolInstalls: 4, toolFault: 20, toolBucket: 1 };
-  const signals = new FleetSignals('https://example.invalid', async () => Response.json({ ...overlay(values), generatedAt: new Date(clock).toISOString() }), () => clock);
-  await signals.refresh();
-  for (let i = 0; i < 3; i++) signals.observe('kilo', true, true);
-  clock += 900000;
-  await signals.refresh();
-  expect(signals.weight('kilo', true)).toBe(1);
-  values.toolBucket++;
-  await signals.refresh();
-  expect(signals.weight('kilo', false)).toBe(1);
-  expect(signals.weight('kilo', true)).toBeLessThan(1);
-  for (let i = 0; i < 3; i++) signals.observe('kilo', true, true);
-  values.transientBucket++;
-  await signals.refresh();
-  expect(signals.weight('kilo', true)).toBe(signals.weight('kilo', false));
-  expect(signals.weight('kilo', false)).toBeLessThan(1);
-});
-
 it('revalidates the public R2 object and expires its original timestamp after publication stops', async () => {
   const object = 'https://signals.grunt.run/v4/signals.json';
   let clock = +now, reads = 0;
@@ -131,13 +112,13 @@ it('revalidates the public R2 object and expires its original timestamp after pu
     return Response.json(overlay({ installs: 3, transientInstalls: 3, transientFail: 30 }), { headers: { ETag: '"last-good"' } });
   }, () => clock);
   await signals.refresh();
-  expect(signals.weight('kilo', false)).toBeLessThan(.1);
+  expect(signals.prior('kilo')).toBeDefined();
   clock += 900000;
   await signals.refresh();
-  expect(signals.weight('kilo', false)).toBeLessThan(.1);
+  expect(signals.prior('kilo')).toBeDefined();
   clock += 7200000;
   await signals.refresh();
-  expect(signals.weight('kilo', false)).toBe(1);
+  expect(signals.prior('kilo')).toBeUndefined();
   expect(reads).toBe(3);
 });
 

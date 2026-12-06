@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApi } from './declarative-api.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { legacyGoedelRegistry } from './fixtures/declarative-transport.js';
 import { RegistrySource } from './registry-source.js';
 import { SourceError, Sources, type ModelRequest } from './source.js';
@@ -30,8 +31,9 @@ afterEach(async () => { vi.restoreAllMocks(); await rm(directory, { recursive: t
 
 it('allows public-context automatic requests and normalizes native tool calls', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => String(url).endsWith('/v1/key') ? key() : reply());
-  const source = new DeclarativeApi('goedel', { registry: () => legacyGoedelRegistry, directory, fetcher, loadGrant: async () => grant });
-  const sources = new Sources([source], { registry: () => legacyGoedelRegistry });
+  const goedelRegistry = admitListed(legacyGoedelRegistry);
+  const source = new DeclarativeApi('goedel', { registry: () => goedelRegistry, directory, fetcher, loadGrant: async () => grant });
+  const sources = new Sources([source], { registry: () => goedelRegistry });
   const app = createLocalApp(sources, { cwd: directory });
   const call = (headers: Record<string, string>, payload: object) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ ...request(), ...payload })
@@ -57,9 +59,10 @@ it('allows public-context automatic requests and normalizes native tool calls', 
 
 it.each([false, true])('skips Gödel before provider contact on unclassified traffic (mixed=%s)', async mixed => {
   const fetcher = vi.fn<typeof fetch>();
-  const source = new DeclarativeApi('goedel', { registry: () => legacyGoedelRegistry, directory, fetcher, loadGrant: async () => grant });
+  const goedelRegistry = admitListed(legacyGoedelRegistry);
+  const source = new DeclarativeApi('goedel', { registry: () => goedelRegistry, directory, fetcher, loadGrant: async () => grant });
   const complete = vi.spyOn(source, 'complete');
-  const registry = () => legacyGoedelRegistry;
+  const registry = () => goedelRegistry;
   const sources = new Sources([mixed ? new RegistrySource(source, registry) : source,
     { id: 'kilo', available: async () => true, complete: async () => ({ text: 'other' }) }],
   mixed ? undefined : { registry, random: () => 0 });
@@ -100,8 +103,9 @@ it('rejects a different upstream model', async () => {
 it('uses the fixed public probe for daily maintenance', async () => {
   const fetcher = vi.fn<typeof fetch>().mockImplementation(async url => String(url).endsWith('/v1/key') ? key()
     : Response.json({ model, choices: [{ message: { content: 'Hello.' } }] }));
-  const source = new DeclarativeApi('goedel', { registry: () => legacyGoedelRegistry, directory, fetcher, loadGrant: async () => grant });
-  const sources = new Sources([source], { registry: () => legacyGoedelRegistry });
+  const goedelRegistry = admitListed(legacyGoedelRegistry);
+  const source = new DeclarativeApi('goedel', { registry: () => goedelRegistry, directory, fetcher, loadGrant: async () => grant });
+  const sources = new Sources([source], { registry: () => goedelRegistry });
   try {
     await expect(sources.check('goedel', AbortSignal.timeout(5000))).resolves.toMatchObject({ outcome: 'passed', evidence: 'reply' });
     const [, init] = fetcher.mock.calls.at(-1)!;

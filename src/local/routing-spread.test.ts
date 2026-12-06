@@ -144,16 +144,16 @@ it('never lowers a source weight for historical request_* refusals, in memory or
   const refusing: Source = { id: 'millionseek', available: async () => true, complete: async () => { now += 100; throw requestRefusal('Synthetic tool refusal'); } };
   const input = { ...ask('refused work'), tools: [{ type: 'function' as const, function: { name: 'read', parameters: {} } }] };
   for (let i = 0; i < 28; i++) await expect(status.complete(refusing, input, new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
-  expect(status.routingWeight('millionseek', false, 'interactive-tools')).toBe(1);
-  expect(status.routingWeight('millionseek')).toBe(1);
+  expect(status.localEvidence('millionseek', 'interactive-tools')).toEqual({ wins: 0, losses: 0, speedCount: 0, logTtft: 0, logTps: 0 });
+  expect(status.localEvidence('millionseek')).toEqual({ wins: 0, losses: 0, speedCount: 0, logTtft: 0, logTps: 0 });
   expect(feedback).not.toHaveBeenCalled();
   expect(status.snapshot({ ids: ['millionseek'], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }).sources[0]).toMatchObject({ state: 'unknown' });
   await store.close(); stores.splice(0);
   const restarted = new SourceStatus(['millionseek'], () => now);
   await restarted.setRoutingHistory(await RoutingHistory.open(path).then(value => { stores.push(value); return value; }));
-  expect(restarted.routingWeight('millionseek', false, 'interactive-tools')).toBe(1);
+  expect(restarted.localEvidence('millionseek', 'interactive-tools')).toEqual({ wins: 0, losses: 0, speedCount: 0, logTtft: 0, logTps: 0 });
   // A real upstream failure still counts.
   const failing: Source = { id: 'millionseek', available: async () => true, complete: async () => { now += 100; throw new SourceError('upstream', 'down'); } };
   for (let i = 0; i < 3; i++) await restarted.complete(failing, input, new AbortController().signal).catch(() => {});
-  expect(restarted.routingWeight('millionseek', false, 'interactive-tools')).toBeLessThan(1);
+  expect(restarted.localEvidence('millionseek', 'interactive-tools').losses).toBeGreaterThan(2);
 });

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { dispatchLane } from '../model-gate.js';
+import { dispatchGate } from '../model-gate.js';
 import type { ObservedQuota, SellerQuota } from './quota-policy.js';
 import { currentDiagnosticContext, diagnosticFinishReasons, providerFinishReasons } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -96,10 +96,10 @@ export function rateLimit(error: SourceError) {
 }
 export const requestRefusal = (message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size' | 'request_context' | 'request_model' = 'request_tools') =>
   new SourceError('refused', message, undefined, undefined, { failureReason });
-// Inside a model-gate dispatch lane a pool can have no live model in that lane.
+// Inside a model-gate dispatch a pool can have no live model passing the gate.
 // That refuses this dispatch locally (the router tries another route) and never benches the route.
-export const noModelRefusal = (message: string) => dispatchLane.getStore()
-  ? requestRefusal(`${message} for this dispatch's model gate lane`, 'request_model') : new SourceError('refused', message);
+export const noModelRefusal = (message: string) => dispatchGate.getStore()
+  ? requestRefusal(`${message} for this dispatch's model gate`, 'request_model') : new SourceError('refused', message);
 
 // Catalog gates are refreshed per model and grant. Only an observed refusal should become a learned route limit.
 export class CatalogSizeRefusal extends SourceError {

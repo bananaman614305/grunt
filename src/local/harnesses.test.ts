@@ -1560,7 +1560,7 @@ it('Pi saves a screenshot, calls look via Grunt managed extension, gets the visi
       { ...bundledRegistry.adapters.find(a => a.id === 'kilo')!, weight: 1, modalities: ['text', 'image'] as const }
     ]
   } as typeof bundledRegistry;
-  const pool = new Sources([zroSource, kiloSource], { registry: () => registry, random: () => 0 });
+  const pool = new Sources([zroSource, kiloSource], { registry: () => registry, experimentalModels: true, random: () => 0 });
   const port = await new Promise<number>((resolve, reject) => {
     const probe = createServer();
     probe.listen(0, '127.0.0.1', () => {

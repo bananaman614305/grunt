@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { validateToolConversation } from './tool-schema.js';
@@ -9,7 +10,7 @@ import type { ModelRequest, Source } from './source.js';
 
 // Exercise provider health transitions through real route selection.
 afterEach(() => vi.restoreAllMocks());
-const registry: Registry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) };
+const registry: Registry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) });
 const ask = (content: string): ModelRequest => ({ model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: [], stream: false });
 const source = (id: string, fail?: () => SourceError): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true),
   complete: vi.fn(async () => { if (fail) throw fail(); return { text: `${id} done` }; }) });

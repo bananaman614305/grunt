@@ -128,38 +128,18 @@ grade (`src/model-gate.ts`):
 - **Trial** otherwise: an unnamed CLI house model, a model on neither board, an
   unverified revision, or one whose context is unknown.
 
-Every automatic dispatch runs in a lane (`src/local/live-admission.ts`). A route
-can have models in both lanes. When a dispatch has eligible routes in both
-lanes, one roll sends 5% of dispatches to the trial lane, picked evenly among
-its routes before health ranking, so a degraded or demoted route still collects
-outcomes. The other 95% draw among routes with a full-lane model. A dispatch can
-serve only models in its lane. A pool whose live catalog has none refuses that
-dispatch locally (`request_model`) without benching the route; the same request
-can then use the route's other lane, and the route is not offered the missing
-lane for a minute. A route that lists models but has none in
-either lane (a catalog miss, or every model below the context floor its
-provider now serves) is skipped, so no automatic dispatch runs without a lane.
-Hedges and backups are full-lane only. A full-lane session keeps its route, and
-stays on full-lane routes if that route misses; a session on a trial route gets the same 5% roll on every turn
-and moves to a full-lane route when the roll lands there. Explicit requests
-ignore lanes.
+Vanilla automatic routing admits only **Admitted** models (`grade === 'admitted'`).
+Setting `GRUNT_EXPERIMENTAL_MODELS=1` also admits **Trial** models (`grade === 'trial'`),
+while keeping **Rejected** models blocked. On mixed multi-model routes (such as OpenCode
+serving both `deepseek-v4.1-flash-free` and `big-pickle`), `GRUNT_EXPERIMENTAL_MODELS=1`
+samples across all eligible models so experimental models receive real traffic instead of
+sitting behind index 0. Explicit named source requests, probes, and setup run outside
+the automatic gate (`dispatchGate`) and may use any non-rejected model.
 
-Live evidence is kept per route and model, and only outcomes from the last six
-hours count. A success is charged to the model the adapter verified (a wire name
-such as Perch's `deepseek/deepseek-v4.1-flash` maps to the configured model of
-the same record), else the model the provider was last asked for. A failure is
-charged only to a model the provider was asked for, and only for a provider
-error; a failure before any provider request is charged to none.
-Peers are benchmark-admitted models with at least 20 fresh outcomes that are not
-themselves demoted; demotion is repeated against the remaining peers until no
-further model drops. A trial model is promoted to the full
-lane when its success rate is within 5 points of the peers' median, it succeeds
-at least 80% of the time, its tool-fault rate is no more than 5 points above the
-peers', and its served context is known and at least 128K; it returns to trial
-if it falls below. A benchmark-admitted model more than 20 points worse on
-either rate drops to the trial lane, which catches a weaker model served under a
-good label. Live evidence is kept in memory and starts over when the daemon
-restarts. `usegrunt status` shows each route's lanes and the reasons.
+A pool whose live catalog has no model passing the active gate refuses that dispatch
+locally (`request_model`) without benching the route, skips the route briefly for 60
+seconds, and fails over to the next eligible route. `usegrunt status` shows each route's
+admission status (`admitted` or `experimental`).
 
 Gate-aware clients read `https://grunt.run/v8/registry.json`, which carries the
 records and every adapter. The v7 and older feeds go to released clients, which
@@ -177,10 +157,11 @@ a route is listed. Grunt runs no synthetic coding tasks.
 
 Grunt uses one simple, failure-only switching model for automatic (`model: "grunt"`) routing:
 
-1. **Check admission and runtime health.** Each live catalog selection must belong
-   to the listed adapter's model pool and pass the model gate. An empty
-   intersection refuses the request before inference. The router prefers healthy
-   routes; a degraded route keeps a small share of traffic.
+1. **Check model admission and cooldown guards.** Each live catalog selection must
+   belong to the listed adapter's model pool and pass the active model gate. An empty
+   intersection refuses the request locally (`request_model`) without benching the route.
+   Routes in an active cooldown or 429 quota hold are skipped until the hold expires or a
+   newer request succeeds.
 2. **Pin each session to one provider.**
    Conversations across all three local API surfaces (`/v1/chat/completions`,
    `/v1/messages`, `/v1/responses`) are keyed by an explicit session ID when
@@ -208,53 +189,49 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
      is derived from the session ID (or preserved across Responses
      `previous_response_id` chains) so follow-ups keep both their scratch path
      and provider pin.
-3. **Switch only on failure, recovery from degradation, expiry, or a new session.**
-   Once a session is pinned to a healthy primary provider, it stays pinned
-   across turns without mid-session speed-chasing or performance switches. It
-   switches providers **only** when:
+3. **Switch only on failure, expiry, or a new session.**
+   Once a session is pinned to a provider, it stays pinned across turns without
+   mid-session speed-chasing or performance switches. It switches providers **only** when:
    - the pinned provider fails, hits quota, becomes unavailable or benched, or
      cannot satisfy the turn's required capability (function tools or image
      input) before stream commit;
-   - the bound route is degraded and a healthy route becomes eligible;
    - the session sits idle past `SESSION_IDLE_TTL_MS` (30 minutes), expiring
      the stale binding so the next request draws fresh; or
    - a new session ID starts.
-4. **Fail over cleanly within tier order.**
+4. **Fail over cleanly by Thompson sampling.**
    When a pinned provider fails before stream commit (replay-safe error), Grunt
    benches that provider according to its cooldown rules and draws the next
-   eligible idle route by weight. A CLI handoff uses the user's request verbatim.
-   Provider policy refusals stop the turn.
+   eligible idle route via Thompson sampling (`drawPosterior`). A CLI handoff uses
+   the user's request verbatim. Provider policy refusals stop the turn.
 
 ### Details
 
-- **Score.** Each success or failure updates the route's reliability, latency
-  and failure cost in `SourceStatus`, and this persists in routing history.
-  The draw combines the catalog weight, fresh fleet health and
-  workload-specific local reliability and latency. A degraded route, a route
-  with a tool anomaly on tool turns, and a route whose admission read said no
-  (with no real success since its last real failure) each draw with
-  `DEGRADED_SHARE` (0.1) of their weight. The distribution and fleet fallback
-  are described in §4.
+- **Score.** Each success or failure updates the route's decayed Thompson evidence
+  (`wins`, `losses`, time to first output, and generation throughput; 25-minute
+  half-life) in `SourceStatus`, persisted in routing history (`routing-history.db`).
+  Every eligible route enters `drawPosterior()` on equal footing (base weight `1`),
+  combined with local decayed evidence and any PostHog `FleetSignals.prior` cold-start
+  prior. Only a route whose admission read said no (with no real success since its
+  last real failure) draws at a reduced `0.1` base weight. The distribution and fleet
+  prior are described in §4.
 - **Idle first.** A first draw and a fallback (the bound source failed or is
-  benched) prefer routes with no active request within the winning health rank
-  and use a busy route only when no idle route in that tier is eligible. Both
-  wait for pending admission checks of sources that would join the draw (each
-  check bounded at five seconds) before sharing a busy route; a first draw
-  waits at most `FIRST_DRAW_IDLE_WAIT_MS` (3 s) in total, and a pending check
-  of a lower-tier source does not hold a higher-tier request. A healthy bound
-  session keeps its route even when it is busy and
-  never waits. Admission checks are cached for 30 s and start only while a
-  request is routed, at most four at a time, ordered by runtime health first and most promising first within each tier
-  (answered positively most recently, then never checked, then last denied),
-  so parallel subagents that start on a cold or half-expired cache still spread.
+  benched) prefer routes with no active request and use a busy route only when
+  no idle route is eligible. Both wait for pending admission checks of sources
+  that would join the draw (each check bounded at five seconds) before sharing
+  a busy route; a first draw waits at most `FIRST_DRAW_IDLE_WAIT_MS` (3 s) in
+  total. A bound session keeps its route even when it is busy and never waits.
+  Admission checks are cached for 30 s and start only while a request is routed,
+  at most four at a time, ordered most promising first (answered positively most
+  recently, then never checked, then last denied), so parallel subagents that
+  start on a cold or half-expired cache still spread.
   A draw claims its route in the same tick and holds it until the attempt ends, so tasks
   starting together spread over distinct idle routes; with fewer idle routes
   than tasks the rest share as before. The claim is released when the attempt
   succeeds, fails or is cancelled, or the selection is dropped.
 - **Stalled inference.** An unbound automatic inference request (first draw or
-  failover) that stays silent for `HEDGE_AFTER_MS` (20 seconds) may race one
-  idle backup with fresh positive availability in the same or higher quality
-  tier that supports the request's tools. Both routes retain their dispatch and
+  failover) that stays silent for `HEDGE_AFTER_MS` (10 seconds) may race one
+  idle backup with fresh positive availability that passes the active model gate
+  and supports the request's tools. Both routes retain their dispatch and
   consent guards. The first valid stream text or completion binds the session.
   Grunt cancels the other attempt without counting a failure. Named sources,
   already-pinned continuations, and agents that may perform local work keep a
@@ -263,15 +240,12 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
 - **Supported adapters.** APIs and `declarative:app` CLIs are supported under this policy. It applies to `oneshot-exec`, `acp`, `local-http` and `pty-tui` when their transports are implemented.
 - **Scope.** Browser-web-chat and desktop-IDE scraping are outside the adapter policy.
 
-  On fresh automatic tool draws, fixed-chain selection, failover and hedges,
-  Grunt prefers healthy native tools by weight. A tool-capable CLI
-  can carry a healthy pinned session and keeps a reduced share otherwise. Two
-  bad tool replies within an hour (`TOOL_FAULT_WINDOW_MS`, with no successful
-  turn between them) mark a tool anomaly, which lowers the route's share of
-  tool turns (the fixed chain tries it after the other routes); the next
-  successful turn clears it, and it lapses an hour after its last fault. A session pinned on an
-  ineligible route during a text turn switches with a handoff when tools are
-  attached.
+  On fresh automatic tool draws, failover and hedges, Grunt selects among
+  tool-capable eligible routes by Thompson sampling. Invalid function-call
+  replies set a short tool-scoped cooldown (30s base, doubling on repeat up to
+  15 minutes) and record a Thompson loss for the tool workload; any successful
+  tool reply clears the hold. A session pinned on an ineligible route during a
+  text turn switches with a handoff when tools are attached.
 
   The scout can run the coding probe with `node scripts/qualify-tool-route.mjs --base-url https://provider.example/v1 --model <model-id>`,
   or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured
@@ -541,16 +515,16 @@ For offline verification, pass a JSON array of aggregate query rows as the
 second argument to `node scripts/build-signals.mjs OUTPUT [FIXTURE]`.
 
 Personal quota starts a local cooldown and contributes no reliability evidence.
-Two consecutive malformed or empty tool replies, or repeated zero-tool anomalies,
-quarantine a route for automatic tool turns. A synthetic maintenance request must
-return the expected function call before the route reopens.
+Invalid function-call replies set a short tool-scoped cooldown (30s base) and
+record a Thompson loss for the tool workload.
 
-Eligible routes compete within the existing health, idle and session rules. Discounted
-Thompson sampling estimates each route's chance of winning on reliability, time
-to first output and generation throughput for the current workload. Local evidence
-halves every (25) minutes. Catalog weights and tool-tier shares supply the initial
-preference. The daemon revalidates signals by ETag every minute. Three distinct
-daily install hashes are required for a fleet prior, capped at three observations.
+Eligible routes compete on equal footing (uniform base weight `1`) within the
+existing idle, cooldown, and session rules. Discounted Thompson sampling
+(`drawPosterior`) estimates each route's chance of winning on reliability, time
+to first output, and generation throughput for the current workload. Local
+evidence halves every (25) minutes. The daemon revalidates signals by ETag every
+minute. Three distinct daily install hashes are required for a fleet prior,
+capped at three observations.
 
 When telemetry is enabled, the daemon batches listed route IDs, outcome and tool
 flags, and numeric speed measurements every (15) seconds. The install hash rotates

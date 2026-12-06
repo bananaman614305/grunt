@@ -76,7 +76,9 @@ it('lets the next real request reach a route whose maintenance check hit a quota
 it('does not bench a source when maintenance observes quota during a pending availability check', async () => {
   const limited = fake('zro'), fallback = fake('livekit');
   let finishAvailability!: (available: boolean) => void;
+  let finishFallback!: (available: boolean) => void;
   vi.mocked(limited.available).mockImplementationOnce(() => new Promise(resolve => { finishAvailability = resolve; }));
+  vi.mocked(fallback.available).mockImplementationOnce(() => new Promise(resolve => { finishFallback = resolve; }));
   vi.mocked(limited.complete).mockRejectedValueOnce(new SourceError('quota', 'Synthetic quota', 120));
   vi.mocked(fallback.complete).mockResolvedValue({ text: 'fallback' });
   const sources = new Sources([limited, fallback], { registry: () => bundledRegistry, now: () => 1000, random: () => 0 });
@@ -86,6 +88,7 @@ it('does not bench a source when maintenance observes quota during a pending ava
     expect(await sources.check('zro', signal())).toMatchObject({ outcome: 'failed', code: 'quota', retryAt: 121000 });
   } finally {
     finishAvailability(true);
+    finishFallback(true);
   }
   expect(await pending).toEqual({ text: 'hello' });
   expect(limited.complete).toHaveBeenCalledTimes(2);
@@ -240,24 +243,13 @@ it('does not let a late maintenance success erase a newer failed availability ob
   expect(sources.status().sources[0]).toMatchObject({ state: 'unavailable', active: 0 });
 });
 
-it('checks Free-Pi metadata while healthy and verifies a tool call to recover from quarantine', async () => {
-  let now = Date.now();
+it('checks Free-Pi metadata without issuing inference calls', async () => {
+  const now = Date.now();
   const source = { ...fake('freepi'), supportsFunctionTools: true };
   const sources = new Sources([source], { registry: () => bundledRegistry, now: () => now });
-  expect(await sources.check('freepi', signal())).toMatchObject({ outcome: 'passed', evidence: 'metadata' });
-  expect(source.healthCheck).toHaveBeenCalledOnce();
-  expect(source.complete).not.toHaveBeenCalled();
-  const input = { ...request('freepi'), tools: [{ type: 'function' as const, function: { name: 'read', parameters: {} } }] };
   try {
-    for (let i = 0; i < 2; i++) {
-      vi.mocked(source.complete).mockRejectedValueOnce(new SourceError('upstream', 'bad call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' }));
-      await expect(sources.complete(input, signal())).rejects.toThrow();
-      now += 120000;
-    }
-    expect(sources.status().sources[0]?.toolQuarantined).toBe(true);
-    vi.mocked(source.complete).mockResolvedValueOnce({ text: '', calls: [{ id: 'probe', type: 'function', function: { name: 'check_access', arguments: '{}' } }] });
-    expect(await sources.check('freepi', signal())).toMatchObject({ outcome: 'passed', evidence: 'reply' });
-    expect(vi.mocked(source.complete).mock.lastCall?.[0].tools[0]?.function.name).toBe('check_access');
-    expect(sources.status().sources[0]?.toolRoutable).toBe(true);
+    expect(await sources.check('freepi', signal())).toMatchObject({ outcome: 'passed', evidence: 'metadata' });
+    expect(source.healthCheck).toHaveBeenCalledOnce();
+    expect(source.complete).not.toHaveBeenCalled();
   } finally { await sources.close(); }
 });

@@ -2,6 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp, decode } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
@@ -140,7 +141,7 @@ it('answers every unparseable or non-object new call with an invalid-sample erro
 
 it('routes past an invalid sample through the sticky router with only a short bench', async () => {
   const bad = sourceReturning('kilo', { text: '', calls: calls(truncated) }), good = sourceReturning('livekit', { text: '', calls: calls('{"a":1}') });
-  const sources = new Sources([bad, good], { registry: () => ({ ...bundledRegistry, adapters: [bad, good].map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0 });
+  const sources = new Sources([bad, good], { registry: () => admitListed({ ...bundledRegistry, adapters: [bad, good].map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0 });
   const result = await sources.complete({ model: 'grunt', messages: [{ role: 'user', content: 'go' }], tools: [{ type: 'function', function: { name: 'Write', parameters: {} } }], cwd: '/tmp', stream: false }, AbortSignal.timeout(1000));
   expect(result.calls![0]!.function.arguments).toBe('{"a":1}');
   await sources.close();
@@ -158,7 +159,7 @@ function router(ids: string[], complete: (id: string) => Promise<Completion>, ex
     },
     complete: () => complete(id)
   }));
-  return new StickyRouter(items, { registry: () => ({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0,
+  return new StickyRouter(items, { registry: () => admitListed({ ...bundledRegistry, adapters: items.map(item => ({ ...bundledRegistry.adapters.find(a => a.id === item.id)!, weight: 1 })) }), random: () => 0,
     ...(extra.pending ? { pending: new Set(extra.pending) } : {}) });
 }
 const refusing = ['kilo', 'numes', 'millionseek', 'mistral-vibe', 'beatapi'];

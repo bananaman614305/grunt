@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { posterior } from './bandit.js';
 import { SourceStatus } from './source-status.js';
 import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -20,29 +21,34 @@ function fixture() {
   return { status, record };
 }
 
+const score = (status: SourceStatus, id: string, workload?: RoutingWorkload) => {
+  const p = posterior(status.localEvidence(id, workload));
+  return 4 * p.alpha / (p.alpha + p.beta) / (Math.exp(p.ttft) / 1000 + 20 / Math.exp(p.tps));
+};
+
 it.each(routingWorkloads)('does not borrow unrelated completed-call cost for a cold %s cohort', async workload => {
   const f = fixture(), unrelated = routingWorkloads.find(value => value !== workload)!;
   for (let i = 0; i < 5; i++) await f.record(unrelated, 1000);
-  expect(f.status.routingWeight('kilo')).toBeGreaterThan(1);
-  expect(f.status.routingWeight('kilo', workload.startsWith('background'), workload)).toBe(1);
+  expect(score(f.status, 'kilo')).toBeGreaterThan(1);
+  expect(score(f.status, 'kilo', workload)).toBe(1);
 });
 
 it('applies the first matching observation and discounts unrelated cohorts', async () => {
   const f = fixture();
   for (let i = 0; i < 5; i++) await f.record('interactive-text', 1000);
   await f.record('interactive-tools', 120000);
-  const first = f.status.routingWeight('kilo', false, 'interactive-tools');
+  const first = score(f.status, 'kilo', 'interactive-tools');
   expect(first).toBeLessThan(1);
   await f.record('interactive-tools', 120000);
-  expect(f.status.routingWeight('kilo', false, 'interactive-tools')).toBeLessThan(first);
+  expect(score(f.status, 'kilo', 'interactive-tools')).toBeLessThan(first);
 });
 
 it('keeps matching failure cost authoritative while excluding quota waits from performance', async () => {
   const f = fixture();
   for (let i = 0; i < 5; i++) await f.record('interactive-tools', 1000);
-  const healthy = f.status.routingWeight('kilo', false, 'interactive-tools');
+  const healthy = score(f.status, 'kilo', 'interactive-tools');
   await f.record('interactive-tools', 180000, 'upstream');
-  const failed = f.status.routingWeight('kilo', false, 'interactive-tools');
+  const failed = score(f.status, 'kilo', 'interactive-tools');
   expect(failed).toBeLessThan(healthy);
   const losses = f.status.localEvidence('kilo', 'interactive-tools').losses;
   await f.record('interactive-tools', 60000, 'quota');
@@ -62,7 +68,7 @@ it('prefers long high-throughput replies with prompt first output over short slo
   }, request, AbortSignal.timeout(1000));
   await record('fast', 12000, 100, 80);
   await record('slow', 4000, 2000, 5);
-  expect(status.routingWeight('fast')).toBeGreaterThan(status.routingWeight('slow'));
+  expect(score(status, 'fast')).toBeGreaterThan(score(status, 'slow'));
 });
 
 it('measures buffered throughput over the full reply for both local and fleet observations', async () => {

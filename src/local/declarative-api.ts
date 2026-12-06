@@ -23,7 +23,7 @@ import {
   safePublicHttpsOrigin
 } from '../registry.js';
 import type { Adapter, DeclarativeAdapter, DeclarativeAllowanceWindow, DeclarativeDailyQuota, DeclarativeMetadataCheck, Registry } from '../registry.js';
-import { benchmarkRejects, dispatchLane, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
+import { benchmarkRejects, dispatchGate, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
 import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -594,7 +594,7 @@ export class DeclarativeApi implements Source {
   private assertActiveEntry(expected: DeclarativeAdapter, model?: string): void {
     const current = this.entry();
     if (!current || declarativeRetired(current, this.now) || !sameDeclarativeEntry(expected, current)
-      || model !== undefined && !dispatchLane.exit(() => admittedModels(current, this.options.registry?.())).includes(model)) {
+      || model !== undefined && !dispatchGate.exit(() => admittedModels(current, this.options.registry?.())).includes(model)) {
       throw new SourceError('refused', `${this.id} declarative free offer expired or changed before connection`);
     }
     if (model !== undefined && !admittedModels(current, this.options.registry?.()).includes(model)) throw noModelRefusal(`${this.id} has no admitted live model`);
