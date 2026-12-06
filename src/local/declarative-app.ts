@@ -385,6 +385,14 @@ export class DeclarativeApp implements Source {
     return this.entry()?.declarativeApp.execution === 'inference';
   }
 
+  // Non-streaming CLI apps emit no incremental tokens, so honor their configured
+  // request timeout instead of cutting them off at the 25s first-output default.
+  get firstOutputMs(): number | undefined {
+    const config = this.entry()?.declarativeApp;
+    if (!config || config.transport.type === 'local-http') return undefined;
+    return config.timeoutMs;
+  }
+
   async hasConfiguredAccess() {
     const authFile = this.entry()?.declarativeApp.auth.authFile;
     if (!authFile) return false;
