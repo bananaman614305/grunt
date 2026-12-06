@@ -1,3 +1,4 @@
+import { dispatchGate } from '../model-gate.js';
 import { admittedModels, type Adapter, type Registry } from '../registry.js';
 import { SourceError } from './source-contract.js';
 
@@ -14,6 +15,12 @@ export const DEFAULT_OPENCODE_MODELS = admittedModels('opencode');
 export const KILO_PARTICLE = 'particle-ai/particle-1:free';
 
 export function preferredLiveModel(source: string | Adapter, preferred: readonly string[], live: readonly string[], registry?: Registry) {
-  const admitted = new Set(admittedModels(source, registry));
-  return preferred.find(model => admitted.has(model) && live.includes(model));
+  const admitted = admittedModels(source, registry);
+  const liveSet = new Set(live);
+  if (dispatchGate.getStore()?.pickOrder) {
+    const preferredSet = new Set(preferred);
+    return admitted.find(model => preferredSet.has(model) && liveSet.has(model));
+  }
+  const admittedSet = new Set(admitted);
+  return preferred.find(model => admittedSet.has(model) && liveSet.has(model));
 }

@@ -1,7 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { JsonToolBridge } from './json-tool-bridge.js';
+import { validateToolConversation } from './tool-schema.js';
 import { MAX_BENCH_SECONDS, nextRoutingBackoff, type RoutingBackoff } from './routing-history.js';
 import { RETIRE_AFTER_FAILURES } from './routing.js';
 import { SourceError, Sources, requestRefusal } from './source.js';
@@ -9,7 +10,7 @@ import type { ModelRequest, Source } from './source.js';
 
 // Exercise provider health transitions through real route selection.
 afterEach(() => vi.restoreAllMocks());
-const registry: Registry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) };
+const registry: Registry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(adapter => adapter.id === id)!, weight: 0.5 })) });
 const ask = (content: string): ModelRequest => ({ model: 'grunt', messages: [{ role: 'user', content }], cwd: '/tmp', tools: [], stream: false });
 const source = (id: string, fail?: () => SourceError): Source => ({ id, supportsFunctionTools: true, available: vi.fn(async () => true),
   complete: vi.fn(async () => { if (fail) throw fail(); return { text: `${id} done` }; }) });
@@ -36,10 +37,10 @@ it.each(['request_tools', 'request_tool_schema', 'request_body', 'request_size',
   } finally { await routes.sources.close(); }
 });
 
-it('marks the JsonToolBridge conversation refusal as a local request refusal', () => {
+it('marks an invalid tool conversation as a local request refusal', () => {
   const broken = { model: 'grunt', cwd: '/tmp', stream: false, tools: [], messages: [{ role: 'user', content: 'x' }, { role: 'tool', content: 'orphan', tool_call_id: 'nope' }] };
   let error: unknown;
-  try { new JsonToolBridge(broken); } catch (e) { error = e; }
+  try { validateToolConversation(broken); } catch (e) { error = e; }
   expect(error).toBeInstanceOf(SourceError);
   expect(error).toMatchObject({ code: 'refused', diagnostics: { failureReason: 'request_tools' } });
   expect(requestRefusal('x', 'request_tool_schema').diagnostics).toEqual({ failureReason: 'request_tool_schema' });

@@ -5,8 +5,6 @@ export class DelegatingSource implements Source {
   readonly acceptsRequest?: NonNullable<Source['acceptsRequest']>;
   private supportsFunctionToolsOverride?: boolean | undefined;
   private hasSupportsFunctionToolsOverride = false;
-  private jsonToolBridgeOverride?: boolean | undefined;
-  private hasJsonToolBridgeOverride = false;
   private metadataOnlyMaintenanceOverride?: boolean | undefined;
   private hasMetadataOnlyMaintenanceOverride = false;
 
@@ -17,8 +15,6 @@ export class DelegatingSource implements Source {
   get id() { return this.source.id; }
   get supportsFunctionTools() { return this.hasSupportsFunctionToolsOverride ? this.supportsFunctionToolsOverride : this.source.supportsFunctionTools; }
   set supportsFunctionTools(value: boolean | undefined) { this.supportsFunctionToolsOverride = value; this.hasSupportsFunctionToolsOverride = true; }
-  get jsonToolBridge() { return this.hasJsonToolBridgeOverride ? this.jsonToolBridgeOverride : this.source.jsonToolBridge; }
-  set jsonToolBridge(value: boolean | undefined) { this.jsonToolBridgeOverride = value; this.hasJsonToolBridgeOverride = true; }
   get metadataOnlyMaintenance() { return this.hasMetadataOnlyMaintenanceOverride ? this.metadataOnlyMaintenanceOverride : this.source.metadataOnlyMaintenance; }
   set metadataOnlyMaintenance(value: boolean | undefined) { this.metadataOnlyMaintenanceOverride = value; this.hasMetadataOnlyMaintenanceOverride = true; }
   get inferenceOnly() { return this.source.inferenceOnly ?? false; }

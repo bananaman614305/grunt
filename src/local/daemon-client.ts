@@ -223,7 +223,7 @@ export function parseStatus(value: unknown): PoolSnapshot {
     }
     if (source.admission !== undefined) {
       const admission = source.admission as Record<string, unknown> | null;
-      if (!admission || typeof admission !== 'object' || (admission.grade !== 'admitted' && admission.grade !== 'trial')
+      if (!admission || typeof admission !== 'object' || (admission.grade !== 'admitted' && admission.grade !== 'experimental')
         || typeof admission.reason !== 'string' || admission.reason.length > 512) throw new Error('Invalid local source status');
       result.admission = { grade: admission.grade, reason: sanitizeTerminalText(admission.reason) };
     }

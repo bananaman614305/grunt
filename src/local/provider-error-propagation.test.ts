@@ -8,6 +8,7 @@ import { observeDaemon } from './observe.js';
 import { classifyHttpFailure } from './provider-error.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { SourceStatus } from './source-status.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 import { withLegacyAdapters } from './fixtures/declarative-transport.js';
 import { Sources, SourceError, requestRefusal } from './source.js';
@@ -29,13 +30,13 @@ const make = (id: string, supportsFunctionTools = true): Source => ({
   available: vi.fn(async () => true),
   complete: vi.fn(async () => ({ text: `${id} ok` }))
 });
-const twoRouteRegistry = {
+const twoRouteRegistry = admitListed({
   ...bundledRegistry,
   adapters: ['opencode', 'kilo'].map(id => ({
     ...bundledRegistry.adapters.find(adapter => adapter.id === id)!,
     weight: 0.5
   }))
-};
+});
 
 const dirs: string[] = [];
 const pools: Sources[] = [];
@@ -366,10 +367,10 @@ it('enforces the 60s cutoff on image requests and bounds pending setup', async (
     stream: false,
     messages: [{ role: 'user', content: [{ type: 'text', text: 'describe' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,AA==' } }] }]
   };
-  const kiloOnly = {
+  const kiloOnly = admitListed({
     ...bundledRegistry,
     adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!]
-  };
+  });
   const img = make('kilo');
   vi.mocked(img.complete).mockRejectedValue(new SourceError('quota', 'image quota', 120));
   const imgPool = new Sources([img], { registry: () => kiloOnly, now: () => now });
@@ -451,10 +452,10 @@ it('preserves HTTP 400 when the only configured route refuses the request shape 
   const configured = make('kilo'), unconfigured = make('runcrate');
   vi.mocked(configured.complete).mockRejectedValue(requestRefusal('bad tool schema'));
   vi.mocked(unconfigured.available).mockResolvedValue(false);
-  const registry = {
+  const registry = admitListed({
     ...bundledRegistry,
     adapters: ['kilo', 'runcrate'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 0.5 }))
-  };
+  });
   const sources = new Sources([configured, unconfigured], { registry: () => registry, random: () => 0 });
   pools.push(sources);
   const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {

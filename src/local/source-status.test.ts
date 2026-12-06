@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { NO_TOOL_SOURCE, Sources, SourceError } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
 import { createLocalApp } from './api.js';
 import { parseStatus } from './daemon-client.js';
@@ -13,7 +14,7 @@ import { tmpdir } from 'node:os';
 
 const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', content: 'private prompt contents' }], cwd: '/tmp', tools: [], stream: false };
 const fake = (id: string): Source => ({ id, available: vi.fn(async () => true), healthCheck: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'private response' })) });
-const registry = { ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 0.5 })) };
+const registry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 0.5 })) });
 afterEach(() => vi.restoreAllMocks());
 
 it.each<Completion>([
@@ -284,11 +285,11 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
     complete: vi.fn(async () => new Promise<Completion>(resolve => { releaseActive = () => resolve({ text: 'text ok' }); }))
   };
   const limited: Source = { ...fake('numes'), supportsFunctionTools: true, maxInputTokens: 28000 };
-  const bridged: Source = { ...fake('mistral-vibe'), supportsFunctionTools: true, jsonToolBridge: true };
+  const mcp: Source = { ...fake('mistral-vibe'), supportsFunctionTools: true };
   const native: Source = { ...fake('beatapi'), supportsFunctionTools: true };
   const publicOnly: Source = { ...fake('freepi'), supportsFunctionTools: true, acceptsRequest: req => req.publicContext === true };
   const noTools: Source = { ...fake('opencode'), supportsFunctionTools: false };
-  const routes = [zro, limited, bridged, native, publicOnly, noTools];
+  const routes = [zro, limited, mcp, native, publicOnly, noTools];
   const adapters = routes.map(source => bundledRegistry.adapters.find(adapter => adapter.id === source.id)!);
   const sources = new Sources(routes, {
     registry: () => ({ ...bundledRegistry, adapters }),
@@ -357,4 +358,56 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
     expect(byId(recovered.sources, 'zro')).toMatchObject({ routable: true, toolRoutable: true });
     expect(byId(recovered.sources, 'zro')).not.toHaveProperty('toolRetryAt');
   } finally { await sources.close(); }
+});
+
+it('marks vanilla-blocked routes non-routable in status and readyCount while keeping named requests available', async () => {
+  const kenariAdapter = bundledRegistry.adapters.find(adapter => adapter.id === 'kenari')!;
+  const kenariOnly = { ...bundledRegistry, adapters: [kenariAdapter] };
+
+  const vanillaSource = { ...fake('kenari'), supportsFunctionTools: true };
+  const vanillaPool = new Sources([vanillaSource], { registry: () => kenariOnly });
+  const vanillaApp = createLocalApp(vanillaPool);
+  try {
+    expect(await vanillaPool.available(vanillaSource)).toBe(true);
+    expect(vanillaPool.readyRoute('kenari')).toBe(false);
+    expect(vanillaPool.dispatchEligible('kenari', request)).toBe(false);
+    expect(vanillaPool.dispatchEligible('kenari', { ...request, model: 'kenari' })).toBe(true);
+
+    const status = await (await vanillaApp.request('http://127.0.0.1:8788/v1/status')).json() as {
+      pool: { readyCount: number; toolReadyCount: number };
+      sources: Record<string, unknown>[];
+    };
+    expect(status.pool.readyCount).toBe(0);
+    expect(status.pool.toolReadyCount).toBe(0);
+    expect(status.sources[0]).toMatchObject({
+      id: 'kenari',
+      routable: false,
+      toolRoutable: false,
+      admission: { grade: 'experimental', reason: expect.stringContaining('skipped in vanilla') }
+    });
+
+    // Named request still works through the HTTP API.
+    const named = await vanillaApp.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'kenari', messages: [{ role: 'user', content: 'hi' }] })
+    });
+    expect(named.status).toBe(200);
+    expect(named.headers.get('X-Grunt-Source')).toBe('kenari');
+  } finally { await vanillaPool.close(); }
+
+  const expSource = { ...fake('kenari'), supportsFunctionTools: true };
+  const expPool = new Sources([expSource], { registry: () => kenariOnly, experimentalModels: true });
+  const expApp = createLocalApp(expPool);
+  try {
+    expect(await expPool.available(expSource)).toBe(true);
+    expect(expPool.readyRoute('kenari')).toBe(true);
+    const status = await (await expApp.request('http://127.0.0.1:8788/v1/status')).json() as {
+      pool: { readyCount: number; toolReadyCount: number };
+      sources: Record<string, unknown>[];
+    };
+    expect(status.pool.readyCount).toBe(1);
+    expect(status.pool.toolReadyCount).toBe(1);
+    expect(status.sources[0]).toMatchObject({ id: 'kenari', routable: true, toolRoutable: true });
+  } finally { await expPool.close(); }
 });

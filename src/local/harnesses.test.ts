@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { serve } from '@hono/node-server';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { createLocalApp } from './api.js';
 import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { FreeApi } from './free-api.js';
@@ -486,7 +487,7 @@ it.each([
     acceptsRequest: request => request.publicContext === true,
     complete: vi.fn(async () => ({ text: 'Public route answered' }))
   };
-  const registry = { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id)) };
+  const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id)) });
   const pool = new Sources([otherRoute, { id: 'zro', supportsFunctionTools: true,
     available: async () => resetsAt === undefined || Date.now() >= resetsAt,
     complete: async () => {
@@ -1560,7 +1561,7 @@ it('Pi saves a screenshot, calls look via Grunt managed extension, gets the visi
       { ...bundledRegistry.adapters.find(a => a.id === 'kilo')!, weight: 1, modalities: ['text', 'image'] as const }
     ]
   } as typeof bundledRegistry;
-  const pool = new Sources([zroSource, kiloSource], { registry: () => registry, random: () => 0 });
+  const pool = new Sources([zroSource, kiloSource], { registry: () => registry, experimentalModels: true, random: () => 0 });
   const port = await new Promise<number>((resolve, reject) => {
     const probe = createServer();
     probe.listen(0, '127.0.0.1', () => {

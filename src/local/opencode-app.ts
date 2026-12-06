@@ -123,6 +123,7 @@ export function openCodeApp(directory: string, models?: () => readonly string[],
   const catalogReads = new MetadataFlights(15000);
   return new DeclarativeApp('opencode', {
     directory,
+    registry: resolvedRegistry,
     installOnDemand: async () => Boolean(await executable('opencode').catch(() => undefined)),
     adapter: () => {
       const entry = resolvedRegistry().adapters.find(adapter => adapter.id === 'opencode');
@@ -160,7 +161,7 @@ export function openCodeApp(directory: string, models?: () => readonly string[],
         Object.keys(catalog.models), resolvedRegistry());
       if (!model) throw noModelRefusal('OpenCode currently offers no allowlisted free models');
       const selected = `opencode/${model}`;
-      return { ...adapter, model, declarativeApp: { ...adapter.declarativeApp, env: {
+      return { ...adapter, model, models: [model], declarativeApp: { ...adapter.declarativeApp, env: {
         ...adapter.declarativeApp.env,
         OPENCODE_DB: ':memory:',
         OPENCODE_DISABLE_PROJECT_CONFIG: '1',

@@ -3,13 +3,18 @@ import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { resolve, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { posterior } from '../src/local/bandit.js';
 import { SourceStatus } from '../src/local/source-status.js';
 import { SourceError } from '../src/local/source.js';
 import { withRoutingWorkload } from '../src/local/routing-history.js';
 import type { RoutingWorkload } from '../src/local/routing-history.js';
 import type { ModelRequest, Source } from '../src/local/source.js';
 
-type Observer = Pick<SourceStatus, 'complete' | 'routingWeight'>;
+type Observer = Pick<SourceStatus, 'complete' | 'localEvidence'>;
+function posteriorScore(status: Observer, id: string, workload: RoutingWorkload) {
+  const p = posterior(status.localEvidence(id, workload));
+  return 4 * p.alpha / (p.alpha + p.beta) / (Math.exp(p.ttft) / 1000 + 20 / Math.exp(p.tps));
+}
 export interface ReplayRuntime {
   SourceStatus: new (ids: readonly string[], now: () => number) => Observer;
   withRoutingWorkload: typeof withRoutingWorkload;
@@ -29,7 +34,7 @@ export async function replayRoutingCohorts(runtime: ReplayRuntime = current) {
     await runtime.withRoutingWorkload(workload, () => status.complete(source, request, new AbortController().signal)).catch(() => {});
   };
   const result = (scenario: string) => {
-    const weights = ids.map(id => status.routingWeight(id, false, 'interactive-tools'));
+    const weights = ids.map(id => posteriorScore(status, id, 'interactive-tools'));
     const selections = [0, 0], draws = 1000, heldOutCostsMs = [90000, 2000];
     for (let i = 0; i < draws; i++) {
       const choice = (i + .5) / draws < weights[0]! / (weights[0]! + weights[1]!) ? 0 : 1;
@@ -54,12 +59,12 @@ export async function replayRoutingCohorts(runtime: ReplayRuntime = current) {
   await observe(ids[0], 'interactive-tools', 90000);
   await observe(ids[1], 'interactive-tools', 2000);
   scenarios.push(result('two-matching-tool-observations'));
-  const beforeFailure = status.routingWeight(ids[1], false, 'interactive-tools');
+  const beforeFailure = posteriorScore(status, ids[1], 'interactive-tools');
   await observe(ids[1], 'interactive-tools', 180000, true);
-  const afterFailure = status.routingWeight(ids[1], false, 'interactive-tools');
+  const afterFailure = posteriorScore(status, ids[1], 'interactive-tools');
   for (let i = 0; i < 5; i++) await observe(ids[1], 'background-text', 250);
   return { scenarios, matchingFailureCost: { beforeFailure, afterFailure,
-    afterUnrelatedSuccesses: status.routingWeight(ids[1], false, 'interactive-tools') } };
+    afterUnrelatedSuccesses: posteriorScore(status, ids[1], 'interactive-tools') } };
 }
 export async function runRoutingReplay(args: string[]) {
   if (args.length && (args.length !== 2 || args[0] !== '--baseline')) throw new Error('Usage: routing-replay-benchmark.ts [--baseline /trusted/local/checkout]');

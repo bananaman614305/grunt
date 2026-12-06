@@ -7,6 +7,7 @@ import {
   DAY_PATTERN,
   DECLARATIVE_APP_PROMPT_FILE,
   ID_PATTERN,
+  admittedModels,
   disabledAdapters,
   hasShippedAppMigration,
   isDeclarativeAppAdapter,
@@ -15,6 +16,7 @@ import {
   safePublicHttpsUrl
 } from '../registry.js';
 import type { Adapter, DeclarativeAppAdapter, DeclarativeAppErrorPatterns, DeclarativeAppOneshotOutput, DeclarativeAppTransport, Registry } from '../registry.js';
+import { dispatchGate } from '../model-gate.js';
 import { acpDiagnosticError, openAcpClient } from './acp-client.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import {
@@ -48,7 +50,7 @@ import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, completionEnding, isHostedSearchToolType, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
+import { SourceError, completionEnding, isHostedSearchToolType, noModelRefusal, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS, runTerminalSignIn } from './terminal-sign-in.js';
@@ -376,8 +378,7 @@ export class DeclarativeApp implements Source {
     return structuredClone(candidate);
   }
 
-  // Client tools reach the CLI only through its native API, its MCP support, or a
-  // registry opt-in to the JSON tool prompt. Other inference apps serve plain chat.
+  // Client tools reach inference apps through their native API or the MCP tool proxy.
   get supportsFunctionTools(): boolean {
     const config = this.entry()?.declarativeApp;
     return config?.execution === 'inference' && (config.transport.type === 'local-http' || Boolean(config.mcpToolProxy));
@@ -503,6 +504,9 @@ export class DeclarativeApp implements Source {
       if (resumed) return resumed;
     }
     const { adapter, binaryRelPath } = await this.ready(signal);
+    if (adapter.model && dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(adapter.model)) {
+      throw noModelRefusal(`${this.id} has no admitted live model`);
+    }
     if (!binaryRelPath) throw new SourceError('not_installed', `${this.id} app is not installed`);
     const prompt = cliPrompt(request) ?? '';
     if (transportType !== 'local-http' && !prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);

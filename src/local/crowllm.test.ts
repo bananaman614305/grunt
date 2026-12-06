@@ -86,7 +86,7 @@ it.each(['crowllm', 'codex,crowllm'])('returns native calls through configured r
   vi.stubGlobal('fetch', fetcher);
   const { writePrivateProviderGrant } = await import('./provider-grant.js');
   await writePrivateProviderGrant('crowllm', grant, directory);
-  const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: ids }, () => ({ ...bundledRegistry, adapters: [localOptInAdapters.find(entry => entry.id === 'crowllm')!], modelFamilies: [{ family: 'GLM', aliases: [model] }] }));
+  const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: ids, GRUNT_EXPERIMENTAL_MODELS: '1' }, () => ({ ...bundledRegistry, adapters: [localOptInAdapters.find(entry => entry.id === 'crowllm')!], modelFamilies: [{ family: 'GLM', aliases: [model] }] }));
   try {
     const response = await createLocalApp(sources, { cwd: directory }).request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request(), model: ids === 'crowllm' ? 'grunt' : 'crowllm',

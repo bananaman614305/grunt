@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { dispatchLane } from '../model-gate.js';
+import { dispatchGate } from '../model-gate.js';
 import type { ObservedQuota, SellerQuota } from './quota-policy.js';
 import { currentDiagnosticContext, diagnosticFinishReasons, providerFinishReasons } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -96,10 +96,10 @@ export function rateLimit(error: SourceError) {
 }
 export const requestRefusal = (message: string, failureReason: 'request_body' | 'request_tools' | 'request_tool_schema' | 'request_size' | 'request_context' | 'request_model' = 'request_tools') =>
   new SourceError('refused', message, undefined, undefined, { failureReason });
-// Inside a model-gate dispatch lane a pool can have no live model in that lane.
+// Inside a model-gate dispatch a pool can have no live model passing the gate.
 // That refuses this dispatch locally (the router tries another route) and never benches the route.
-export const noModelRefusal = (message: string) => dispatchLane.getStore()
-  ? requestRefusal(`${message} for this dispatch's model gate lane`, 'request_model') : new SourceError('refused', message);
+export const noModelRefusal = (message: string) => dispatchGate.getStore()
+  ? requestRefusal(`${message} for this dispatch's model gate`, 'request_model') : new SourceError('refused', message);
 
 // Catalog gates are refreshed per model and grant. Only an observed refusal should become a learned route limit.
 export class CatalogSizeRefusal extends SourceError {
@@ -533,10 +533,6 @@ export interface Source {
   maxRequestBytes?: number | undefined;
   // Optional verified input-token ceiling used as a conservative automatic-routing guard.
   maxInputTokens?: number | undefined;
-  // Function tools reach the model as a JSON envelope inside a prompt (JsonToolBridge) instead of the provider's own
-  // tool-calling interface. Such a model can only be told, not made, to call tools, so routing tries sources with
-  // native tool calling first. See docs/router.md.
-  jsonToolBridge?: boolean | undefined;
   // Receives inference and returns buffered text or caller-owned tool calls.
   // Aborting may consume quota but cannot execute the caller's tools.
   inferenceOnly?: boolean;
@@ -596,7 +592,6 @@ export const isHostedSearchToolType = (type: unknown) => type === 'web_search' |
 export const unsupportedToolTypes = (request: ModelRequest) =>
   [...new Set(request.tools.filter(tool => tool.type !== 'function').map(tool => /^[\w.-]{1,64}$/.test(String(tool.type)) ? String(tool.type) : 'unknown'))].slice(0, 5);
 export const toolCapable = (source: Source) => source.supportsFunctionTools === true;
-export const bridgedTools = (source: Source) => source.jsonToolBridge === true;
 export function toolRouteBlockReason(source: Source) {
   if (!toolCapable(source)) return 'tools_unsupported';
 }

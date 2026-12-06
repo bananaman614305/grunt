@@ -15,15 +15,6 @@ const multiplier = (n: unknown): n is number => typeof n === 'number' && n >= 0 
 
 export class FleetSignals {
   private routes = new Map<string, RouteSignal>();
-  private greens = new Map<string, { general: number; tools: number; evidence: FastEvidence }>();
-  observe(id: string, ok: boolean, tool: boolean) {
-    const saved = this.greens.get(id), route = this.route(id);
-    if (!saved && !route) return;
-    const green = saved ?? { general: 0, tools: 0, evidence: route!.fast };
-    if (ok || !tool) green.general = ok ? Math.min(3, green.general + 1) : 0;
-    if (tool) green.tools = ok ? Math.min(3, green.tools + 1) : 0;
-    this.greens.set(id, green);
-  }
   private generated = -Infinity;
   private etag: string | undefined;
   constructor(private url = OBJECT_URL, private fetcher = fetch, private now = Date.now,
@@ -60,13 +51,6 @@ export class FleetSignals {
   private route(id: string) {
     if (this.now() - this.generated <= MAX_AGE) return this.routes.get(id);
   }
-  weight(id: string, tools: boolean) {
-    const route = this.route(id);
-    if (!route) return 1;
-    const green = this.greens.get(id);
-    const general = green?.general === 3 ? 1 : route.fleetMultiplier;
-    return general * (tools && green?.tools !== 3 ? route.toolMultiplier : 1);
-  }
   signup(id: string) { return this.route(id)?.signupWeight ?? 1; }
   async refresh() {
     try {
@@ -89,16 +73,6 @@ export class FleetSignals {
         if (multiplier(row.fleetMultiplier) && multiplier(row.signupWeight) && multiplier(toolMultiplier)) routes.set(id, { ...row, toolMultiplier });
       }
       if (generated < this.generated) return;
-      for (const [id, row] of routes) {
-        const green = this.greens.get(id);
-        if (!green) continue;
-        const previous = green.evidence;
-        if ((row.fast.transientBucket ?? 0) > (previous.transientBucket ?? 0)
-          || (row.fast.transientFail ?? 0) > (previous.transientFail ?? 0)) green.general = 0;
-        if ((row.fast.toolBucket ?? 0) > (previous.toolBucket ?? 0)
-          || (row.fast.toolFault ?? 0) > (previous.toolFault ?? 0)) green.tools = 0;
-        green.evidence = row.fast;
-      }
       this.routes = routes;
       this.generated = generated;
       this.etag = response.headers.get('etag') ?? undefined;

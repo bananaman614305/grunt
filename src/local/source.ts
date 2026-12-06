@@ -1,5 +1,5 @@
 import { qualificationFingerprint, resolveRegistryMigrations } from '../registry.js';
-import { describeLanes } from './live-admission.js';
+import { dispatchGate } from '../model-gate.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -29,7 +29,6 @@ import {
   RequestError,
   SourceError,
   answeredBy,
-  bridgedTools,
   canReplay,
   failureLabel,
   effectiveReasoningEffort,
@@ -92,10 +91,16 @@ export class Sources {
     });
     if (routing) this.router = this.createRouter(routing);
   }
-  setChainRegistry(registry: RoutingOptions['registry'], localOptIns?: RoutingOptions['localOptIns']) {
+  setChainRegistry(registry: RoutingOptions['registry'], localOptIns?: RoutingOptions['localOptIns'], experimentalModels = false) {
     // Mixed source configurations preserve their normal fixed route chain. This router never
-    // draws or dispatches; it only tracks retirement and back-off over the shared observations.
-    if (!this.router) this.chainRouter = this.createRouter({ registry, ...(localOptIns ? { localOptIns } : {}) });
+    // draws or dispatches; it only tracks retirement, model-gate policy, and back-off over the shared observations.
+    if (!this.router) {
+      this.chainRouter = this.createRouter({
+        registry,
+        ...(localOptIns ? { localOptIns } : {}),
+        ...(experimentalModels ? { experimentalModels } : {})
+      });
+    }
   }
   // A source outside the registry beside a routed pool (docs/router.md): it is
   // selectable by model id and tried only after every routed source fails.
@@ -261,9 +266,10 @@ export class Sources {
   needsKeyReplacement(id: string) {
     const source = this.sources.find(candidate => candidate.id === id);
     if (!source || source.refusalRecorded?.()) return false;
-    return source.signInRejected?.() === true
-      || this.observation.failureCause(id) === 'auth_invalid'
-      || this.observation.errorCode(id) === 'logged_out';
+    if (source.signInRejected?.() === true) return true;
+    const cause = this.observation.failureCause(id);
+    if (cause === 'unconfigured') return false;
+    return cause === 'auth_invalid' || this.observation.errorCode(id) === 'logged_out';
   }
   async signupCandidate(source: Source) {
     if (this.needsKeyReplacement(source.id)) return true;
@@ -279,11 +285,13 @@ export class Sources {
   dispatchEligible(id: string, request?: ModelRequest) {
     const router = this.registeredRouter;
     const source = this.sources.find(source => source.id === id);
+    const automatic = !request || request.model === 'grunt' || request.model !== id;
     const maxInputTokens = source && request && request.model !== id ? this.observation.inputLimit(source) : Infinity;
-    return source !== undefined && !(request && needsFunctionTools(request) && this.observation.hasToolAnomaly(id)) && (!request || !source.acceptsRequest || source.acceptsRequest(request))
+    return source !== undefined && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
       && (!request || maxInputTokens === Infinity || estimatedInputTokens(request) <= maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
+      && (!automatic || (router.gateAdmitted(id) && router.gateMissUntil(id) === 0))
       && !router.retired(id) && (router.cooldown(id)?.until ?? 0) <= (this.routing?.now ?? Date.now)();
   }
   retired(id: string) { return this.registeredRouter?.retired(id) ?? false; }
@@ -334,7 +342,6 @@ export class Sources {
       }
     });
     const maintenance = this.maintenance?.();
-    const lanes = this.router?.lanes();
     const privateRequest: ModelRequest = { model: 'grunt', cwd: '', messages: [], tools: [], stream: false };
     for (const row of snapshot.sources) {
       const source = this.sources.find(candidate => candidate.id === row.id);
@@ -352,12 +359,21 @@ export class Sources {
       if (activeToolHoldUntil > snapshot.updatedAt && Number.isFinite(activeToolHoldUntil) && row.retryAt === undefined) {
         row.toolRetryAt = activeToolHoldUntil;
       }
-      const routeLanes = lanes?.get(row.id);
-      const admission = routeLanes && describeLanes(routeLanes);
+      const admission = router && router.registered(row.id) ? router.routeAdmission(row.id) : undefined;
       if (admission) row.admission = admission;
+      const gateMissUntil = router && router.registered(row.id) ? router.gateMissUntil(row.id) : 0;
+      const gateBlocked = Boolean(router && router.registered(row.id) && (!router.gateAdmitted(row.id) || gateMissUntil > 0));
+      if (gateBlocked) {
+        row.routable = false;
+        row.probeFresh = false;
+      }
+      if (gateMissUntil > snapshot.updatedAt && Number.isFinite(gateMissUntil) && row.retryAt === undefined) {
+        row.retryAt = gateMissUntil;
+      }
       row.toolRoutable = Boolean(
         source
-        && !row.toolQuarantined && row.routable === true
+        && row.routable === true
+        && !gateBlocked
         && !toolRouteBlockReason(source)
         && row.acceptsPrivateContext !== false
         && activeToolHoldUntil <= snapshot.updatedAt
@@ -399,9 +415,9 @@ export class Sources {
     if (!source) return { outcome: 'deferred', code: 'not_installed' };
     const recoveryEvidence = (state: PoolSnapshot['sources'][number]): MaintenanceResult | undefined => {
       const deadline = this.registeredRouter?.nextRecoveryAt(id);
-      const retryAt = deadline ?? state.retryAt;
+      const retryAt = deadline ?? this.observation.retryAt(id);
       if (retryAt !== undefined && retryAt > now()) return { outcome: 'deferred', code: state.errorCode ?? 'quota', retryAt };
-      if (!state.toolQuarantined && deadline === undefined && state.state === 'ready' && !state.errorCode && state.lastSuccessAt !== undefined && state.lastSuccessAt > now() - 24 * 60 * 60 * 1000) {
+      if (deadline === undefined && state.state === 'ready' && !state.errorCode && state.lastSuccessAt !== undefined && state.lastSuccessAt > now() - 24 * 60 * 60 * 1000) {
         return { outcome: 'passed', evidence: 'reply', lastSuccessAt: state.lastSuccessAt };
       }
     };
@@ -429,7 +445,7 @@ export class Sources {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(MAINTENANCE_CHECK_TIMEOUT)]);
     try {
       const metadataOnly = source.metadataOnlyMaintenance || id === 'freepi';
-      probeTools = this.registeredRouter?.needsToolProbe(id) === true && (!metadataOnly || this.observation.hasToolAnomaly(id));
+      probeTools = !metadataOnly && this.registeredRouter?.needsToolProbe(id) === true;
       if (metadataOnly && !probeTools) {
         guard = this.observation.guard(id);
         // Routine idle checks use metadata. A quarantined tool route must prove recovery.
@@ -486,7 +502,7 @@ export class Sources {
       const retryAfter = failure.code === 'quota' ? quotaHintSeconds(failure) : undefined;
       // A maintenance check is not a routed request: its failure is shown in status but never benches the
       // route or extends a bench. The next real request decides.
-      this.observation.failed(id, failure.code, retryAfter);
+      this.observation.failed(id, failure.code, retryAfter, classifySourceError(failure), failure.diagnostics?.httpStatus);
       const retryAt = retryAfter === undefined ? undefined : now() + retryAfter * 1000;
       return { outcome: 'failed', code: failure.code, ...(retryAt !== undefined && Number.isFinite(retryAt) ? { retryAt } : {}) };
     } finally {
@@ -647,7 +663,7 @@ export class Sources {
     }
     return chain();
   }
-  // The fixed chain follows source order, with a native tie-break on automatic tool turns.
+  // The fixed chain follows source order.
   private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>, pool: Source[] = this.sources, routedFailure?: SourceError): Promise<Completion> {
     await this.observation.refreshRoutingHistory();
     signal.throwIfAborted();
@@ -657,22 +673,7 @@ export class Sources {
     const toolsRequired = automatic && needsFunctionTools(request);
     const router = this.registeredRouter;
     const textRequest = router ? textOnlyImageHistory(request) : request;
-    // On tool turns a route with a recent tool anomaly is tried after the others instead of being skipped.
-    const candidates = toolsRequired
-      ? [...pool].sort((a, b) => Number(this.observation.hasToolAnomaly(a.id)) - Number(this.observation.hasToolAnomaly(b.id)))
-      : automatic ? pool : pool.filter(s => s.id === request.model);
-    const workload = currentRoutingWorkload(request);
-    const nativePeerAfter = (source: Source, index: number) => {
-      if (!toolsRequired || !router || !bridgedTools(source)) return -1;
-      for (let position = index + 1; position < candidates.length; position++) {
-        const peer = candidates[position]!;
-        if (toolRouteBlockReason(peer)) continue;
-        const payload = textRequest !== request && !router.supportsInput(peer.id, true) ? textRequest : request;
-        if (!payload || !this.dispatchEligible(peer.id, payload)) continue;
-        if (!bridgedTools(peer) && this.readyRoute(peer.id) && this.observation.routeHealth(peer.id, workload).state === 'healthy') return position;
-      }
-      return -1;
-    };
+    const candidates = automatic ? pool : pool.filter(s => s.id === request.model);
     let last = routedFailure ?? new SourceError(toolsRequired ? 'refused' : 'not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
     // A routed pool may report quota for general exhaustion without a retry
     // hint. A concrete hint or an actual quota failure can guide the client.
@@ -681,9 +682,8 @@ export class Sources {
     let imageBlocked = false;
     let requestSkip: SourceError | undefined;
     let temporarySkip: SourceError | undefined;
-    for (let index = 0; index < candidates.length; index++) {
+    for (const source of candidates) {
       signal.throwIfAborted();
-      const source = candidates[index]!;
       // In the absence of a registry each source decides which input it accepts.
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
@@ -694,7 +694,7 @@ export class Sources {
         : chain && this.disabledModels.has(source.id) ? 'disabled'
         : this.pending.has(source.id) ? 'pending_setup'
         : automatic && router?.trialBusy(source.id) ? 'trial_in_progress'
-        : automatic && chain && !this.dispatchEligible(source.id) ? 'cooldown' : undefined);
+        : automatic && chain && (chain.cooldown(source.id)?.until ?? 0) > (this.routing?.now ?? Date.now)() ? 'cooldown' : undefined);
       const temporary = blocked === 'pending_setup' || blocked === 'trial_in_progress' || blocked === 'cooldown';
       const payload = imageUnsupported && textRequest ? textRequest : request;
       if (!blocked || (automatic && temporary)) {
@@ -731,19 +731,35 @@ export class Sources {
         if (detail) skipped.set(source.id, { detail });
         continue;
       }
-      const preferred = nativePeerAfter(source, index);
-      if (preferred !== -1) {
-        const [peer] = candidates.splice(preferred, 1);
-        candidates.splice(index, 0, peer!);
-        index--;
-        continue;
+      if (automatic && chain) {
+        const missUntil = chain.gateMissUntil(source.id);
+        if (missUntil > 0 || !chain.gateEligibleForDispatch(source.id)) {
+          this.observeRoute(source.id, 'request_refused', true);
+          const detail = missUntil > 0
+            ? 'no live model passed the model gate'
+            : 'model not admitted (set GRUNT_EXPERIMENTAL_MODELS=1 to enable experimental models)';
+          skipped.set(source.id, { detail });
+          if (!attempted && !routedFailure) {
+            last = new SourceError('refused', detail);
+            if (missUntil > 0) temporarySkip = last;
+          }
+          continue;
+        }
       }
       this.observeRoute(source.id, !automatic ? 'explicit' : attempted || pool !== this.sources ? 'fallback' : undefined);
       attempted = true;
       let completion: Completion;
       const release = automatic ? this.registeredRouter?.claimTrial(source.id) ?? (() => {}) : () => {};
       const admittedAt = (this.routing?.now ?? Date.now)();
-      try { completion = await this.attempt(source, payload, signal); }
+      try {
+        completion = automatic && chain
+          ? await dispatchGate.run(chain.gateContext(), async () => {
+              const result = await this.attempt(source, payload, signal);
+              chain.clearGateMiss(source.id);
+              return result;
+            })
+          : await this.attempt(source, payload, signal);
+      }
       catch (error) {
         if (signal.aborted || (error instanceof SourceError && error.code === 'cancelled')) {
           console.error(`grunt source: ${source.id} cancelled for model ${this.safeModel(request.model)}`);
@@ -751,6 +767,12 @@ export class Sources {
           throw error;
         }
         const failure = error instanceof SourceError ? error : new SourceError('upstream', `Source ${source.id} failed`);
+        if (automatic && chain && failure.diagnostics?.failureReason === 'request_model') {
+          chain.recordGateMiss(source.id);
+          skipped.set(source.id, { detail: 'no live model passed the model gate' });
+          if (!(routedFailure instanceof RequestError)) last = failure;
+          continue;
+        }
         skipped.set(source.id, localRequestRefusal(failure) ? {
           detail: sizeRefusal(failure) ? 'prompt exceeds route context or size limit' : 'rejected the tool definitions or tool history',
           refusedRequest: true

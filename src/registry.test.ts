@@ -304,7 +304,12 @@ it('preserves signup hints for a candidate awaiting promotion', () => {
   expect(telnyx?.blockedGate).toBeUndefined();
   expect(telnyx?.notes).toContain('10038');
   expect(vectoree?.blockedGate).toBeUndefined();
+  expect(vectoree?.notes).toContain('Verified Dec 6');
+  expect(vectoree?.notes).toContain('1048576');
+  expect(vectoree?.notes).toContain('1310720');
+  expect(vectoree?.notes).toContain('Turnstile');
   expect(vectoree?.notes).toContain('HTTP 429');
+  expect(vectoree?.notes).toContain('PAYG wallet-only');
   expect(bundledRegistry.adapters.some(adapter => adapter.id === 'telnyx' || adapter.id === 'vectoree')).toBe(false);
 });
 it('never sends an explicit registry override to another host', async () => {
@@ -838,7 +843,7 @@ it('accepts config-file MCP delivery and keeps apps that older clients would sen
   expect(adapterErrors(withApp(configFile))).toEqual([]);
   for (const bad of [
     { mcpToolProxy: { type: 'config-file', path: '../mcp.json' } }, { mcpToolProxy: { type: 'config-file', path: 'prompt.txt' } }, { mcpToolProxy: { type: 'config-file', path: 'prompt.txt/mcp.json' } }, { mcpToolProxy: { type: 'config-file', path: 'PROMPT.TXT' } }, { mcpToolProxy: { type: 'config-file', path: 'Prompt.Txt/mcp.json' } }, { mcpToolProxy: { type: 'config-file', path: 'mcp.json', format: 'toml' } },
-    { mcpToolProxy: { type: 'flags' } }, { execution: 'delegated', ...configFile }, { jsonToolBridge: true }
+    { mcpToolProxy: { type: 'flags' } }, { execution: 'delegated', ...configFile }
   ]) expect(adapterErrors(withApp(bad)), JSON.stringify(bad)).not.toEqual([]);
 
   expect(requiresV8App(withApp({}))).toBe(true);

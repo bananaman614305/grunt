@@ -2,8 +2,64 @@ import { Ajv } from 'ajv';
 import { Ajv2019 } from 'ajv/dist/2019.js';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import type { AnySchema, Options, ValidateFunction } from 'ajv';
-import { requestRefusal } from './source-contract.js';
-import type { Message, Tool, ToolCall } from './source-contract.js';
+import { requestRefusal, stripReasoningHistory } from './source-contract.js';
+import type { Message, ModelRequest, Tool, ToolCall } from './source-contract.js';
+
+/**
+ * Coalesce adjacent assistant messages that carry only parallel function tool_calls
+ * (as produced by the Responses wire format) into a single assistant turn.
+ */
+export function coalesceParallelToolCalls(messages: readonly Message[]): Message[] {
+  const coalesced: Message[] = [];
+  for (const message of messages) {
+    const previous = coalesced.at(-1);
+    if (message.role === 'assistant' && message.content === '' && Array.isArray(message.tool_calls) && message.tool_calls.length && !message.tool_call_id
+      && previous?.role === 'assistant' && previous.content === '' && Array.isArray(previous.tool_calls) && previous.tool_calls.length && !previous.tool_call_id) {
+      const reasoning = [previous.reasoning_content, message.reasoning_content].filter((value): value is string => typeof value === 'string' && value.length > 0).join('\n');
+      coalesced[coalesced.length - 1] = { ...previous, ...(reasoning ? { reasoning_content: reasoning } : {}), tool_calls: [...previous.tool_calls, ...message.tool_calls] };
+      continue;
+    }
+    coalesced.push(message);
+  }
+  return coalesced;
+}
+
+const isObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+
+export function validateToolConversation(request: ModelRequest): void {
+  const messages = coalesceParallelToolCalls(stripReasoningHistory(request.messages));
+  const refuse = () => requestRefusal('Invalid tool definition or tool conversation', 'request_tools');
+  const names = new Set<string>();
+  for (const tool of request.tools) {
+    const fn = tool.function;
+    if (tool.type !== 'function' || !isObject(fn) || typeof fn.name !== 'string'
+      || !/^[a-zA-Z0-9_-]{1,128}$/.test(fn.name) || names.has(fn.name) || !isObject(fn.parameters)) throw refuse();
+    names.add(fn.name);
+  }
+
+  const pending = new Set<string>();
+  for (const message of messages) {
+    if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(message.role) || typeof message.content !== 'string') throw refuse();
+    if (message.role === 'tool') {
+      if (!message.tool_call_id || !pending.delete(message.tool_call_id) || message.tool_calls?.length) throw refuse();
+      continue;
+    }
+    if (pending.size || message.tool_call_id) throw refuse();
+    if (message.tool_calls?.length) {
+      if (message.role !== 'assistant') throw refuse();
+      for (const call of message.tool_calls) {
+        // Providers can reuse an ID once its earlier call and result are paired.
+        if (call.type !== 'function' || !call.id || pending.has(call.id)) throw refuse();
+        // Historical tools may no longer be available, but their arguments must be JSON objects.
+        let args: unknown;
+        try { args = JSON.parse(call.function.arguments); } catch { throw refuse(); }
+        if (!isObject(args)) throw refuse();
+        pending.add(call.id);
+      }
+    }
+  }
+  if (pending.size) throw refuse();
+}
 
 // JSON object key order is insignificant in both tool arguments and schema definitions.
 export function canonicalJson(value: unknown): string {

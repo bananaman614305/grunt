@@ -8,9 +8,10 @@ import { once } from 'node:events';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire } from 'node:module';
-import { inputRefusal, quotaHintSeconds, RoutingHistory, MAX_BENCH_SECONDS, ROUTING_HISTORY_TTL_MS, TOOL_FAULT_WINDOW_MS, withRoutingWorkload } from './routing-history.js';
+import { inputRefusal, quotaHintSeconds, RoutingHistory, MAX_BENCH_SECONDS, ROUTING_HISTORY_TTL_MS, withRoutingWorkload } from './routing-history.js';
 import { MAX_QUOTA_DELAY_SECONDS } from './quota-timing.js';
-import { DEGRADED_MIN_SAMPLES, DEGRADED_TRIAL_COOLDOWN_MS, SourceStatus } from './source-status.js';
+import { posterior } from './bandit.js';
+import { SourceStatus } from './source-status.js';
 import { RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
 import { SourceError } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -32,10 +33,10 @@ it('restores completed-call weights across restart without granting availability
   await status.setRoutingHistory(store);
   const one = source('kilo'); one.complete.mockImplementation(async () => { now += 2000; return { text: 'PRIVATE_ANSWER', outputTokens: 100 }; });
   await status.complete(one, request, new AbortController().signal); await status.complete(one, request, new AbortController().signal);
-  const weight = status.routingWeight('kilo'); expect(weight).toBeGreaterThan(1);
+  const evidence = status.localEvidence('kilo'); expect(evidence.wins).toBeGreaterThan(1);
   await store.close(); stores.splice(stores.indexOf(store), 1);
   const restarted = new SourceStatus(['kilo'], () => now); await restarted.setRoutingHistory(await open(path));
-  expect(restarted.routingWeight('kilo')).toBe(weight);
+  expect(restarted.localEvidence('kilo')).toEqual(evidence);
   expect(restarted.routingAvailability('kilo', 30000, 5000)).toBeUndefined();
   expect(restarted.snapshot({ ids: ['kilo'], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }).sources[0]).toMatchObject({ state: 'unknown', active: 0 });
   expect(JSON.stringify(restarted.snapshot({ ids: ['kilo'], disabled: new Set(), pending: new Set(), verifying: new Set(), preparing: new Set() }))).not.toContain('lastSuccessAt');
@@ -130,7 +131,7 @@ it('persists the tightest refusal until a larger input succeeds', async () => {
 
 it.each(['quota', 'upstream'] as const)('migrates legacy Kilo %s holds once and preserves subsequent pool exhaustion', async code => {
   const path = await directory(), now = 10000, store = await open(path);
-  await store.record('kilo', 'interactive-tools', true, 1000, now);
+  await store.record('kilo', 'interactive-tools', true, now);
   await store.failure('kilo', new SourceError(code, 'legacy', 28800), 28800, false, now);
   await store.failure('reflection-beam', new SourceError('quota', 'legacy', 28800), 28800, false, now);
   await store.close();
@@ -139,7 +140,7 @@ it.each(['quota', 'upstream'] as const)('migrates legacy Kilo %s holds once and 
   try { await client.execute('PRAGMA user_version=1'); } finally { client.close(); }
   const migrated = await open(path), snapshot = await migrated.snapshot(now);
   expect(snapshot.backoff.map(row => row.source).sort()).toEqual(code === 'quota' ? ['reflection-beam'] : ['kilo', 'reflection-beam']);
-  expect(snapshot.performance.find(row => row.profile === 'interactive-tools')?.value.samples).toBe(1);
+  expect(snapshot.performance.find(row => row.profile === 'interactive-tools')?.value.bandit.wins).toBe(1);
   if (code === 'quota') {
     const status = new SourceStatus(['kilo'], () => now); await status.setRoutingHistory(migrated);
     const kilo = source('kilo');
@@ -154,9 +155,10 @@ it.each(['quota', 'upstream'] as const)('migrates legacy Kilo %s holds once and 
 
 it('serializes sibling writers without losing observations and projects only allowlisted numeric metadata', async () => {
   const path = await directory(), first = await open(path), second = await open(path);
-  await Promise.all(Array.from({ length: 20 }, (_, i) => (i % 2 ? first : second).record('kilo', 'interactive-text', true, 1200, 10000 + i)));
+  await Promise.all(Array.from({ length: 20 }, (_, i) => (i % 2 ? first : second).record('kilo', 'interactive-text', true, 10000 + i)));
   const value = (await first.snapshot(11000)).performance.find(x => x.profile === 'all')!.value;
-  expect(value.samples).toBe(20);
+  expect(value.bandit.wins).toBeGreaterThan(19.9);
+  expect(value.bandit.wins).toBeLessThanOrEqual(20);
   const failure = new SourceError('upstream', 'PRIVATE_ERROR sk-private-secret', undefined, 'PRIVATE_OUTPUT', { failureReason: 'response_json', httpStatus: 200 });
   await first.failure('kilo', failure, 900, true, 12000);
   const text = (await readFile(join(path, 'routing-history.db'))).toString('utf8');
@@ -166,12 +168,16 @@ it('serializes sibling writers without losing observations and projects only all
 
 it('penalizes slow failed attempts and keeps workload-specific suitability separate', async () => {
   let now = 10000; const status = new SourceStatus(['kilo'], () => now), one = source('kilo');
+  const meanSuccess = (workload?: Parameters<SourceStatus['localEvidence']>[1]) => {
+    const p = posterior(status.localEvidence('kilo', workload));
+    return p.alpha / (p.alpha + p.beta);
+  };
   for (let i = 0; i < 3; i++) await withRoutingWorkload('interactive-text', () => status.complete(one, request, new AbortController().signal));
-  const good = status.routingWeight('kilo');
+  const good = meanSuccess();
   one.complete.mockImplementation(async () => { now += 60000; throw new SourceError('upstream', 'PRIVATE_ERROR'); });
   for (let i = 0; i < 3; i++) await withRoutingWorkload('background-tools', () => status.complete(one, request, new AbortController().signal)).catch(() => {});
-  expect(status.routingWeight('kilo')).toBeLessThan(good);
-  expect(status.routingWeight('kilo', false, 'interactive-text')).toBeGreaterThan(status.routingWeight('kilo', true, 'background-tools'));
+  expect(meanSuccess()).toBeLessThan(good);
+  expect(meanSuccess('interactive-text')).toBeGreaterThan(meanSuccess('background-tools'));
 });
 
 it('benches repeated identical failures for at most fifteen minutes, never retires, and clears on an admitted reply', async () => {
@@ -202,10 +208,10 @@ it.each([['quota', 1234, 429], ['upstream', 4, 503]] as const)('preserves explic
 
 it('does not revive cooldowns or performance indefinitely and leaves explicit source guards authoritative', async () => {
   let now = 10000; const path = await directory(), store = await open(path);
-  await store.record('kilo', 'interactive-text', true, 1000, now); await store.record('kilo', 'interactive-text', true, 1000, now);
+  await store.record('kilo', 'interactive-text', true, now); await store.record('kilo', 'interactive-text', true, now);
   await store.failure('kilo', new SourceError('upstream', 'PRIVATE'), 900, true, now);
   now += ROUTING_HISTORY_TTL_MS + 1; const status = new SourceStatus(['kilo'], () => now); await status.setRoutingHistory(store);
-  expect(status.routingWeight('kilo')).toBe(1); expect(status.routingBackoff('kilo')).toBeUndefined();
+  expect(status.localEvidence('kilo')).toEqual({ wins: 0, losses: 0, speedCount: 0, logTtft: 0, logTps: 0 }); expect(status.routingBackoff('kilo')).toBeUndefined();
   const denied = source('kilo'); denied.acceptsRequest = () => false;
   await expect(router([denied], status, () => now).complete({ ...request, model: 'kilo' }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' }); expect(denied.complete).not.toHaveBeenCalled();
 });
@@ -223,9 +229,9 @@ it('ignores caller cancellations, and metadata cannot erase a repeated failure s
 it('observes a sibling admitted recovery that clears an upstream or a quota bench', async () => {
   let now = 10000; const path = await directory(), one = await open(path), two = await open(path), status = new SourceStatus(['kilo'], () => now); await status.setRoutingHistory(one);
   await status.failureBackoff('kilo', new SourceError('upstream', 'PRIVATE'), 900, true);
-  now += 1000; await two.record('kilo', 'interactive-text', true, 1000, now); await status.refreshRoutingHistory(); expect(status.routingBackoff('kilo')).toBeUndefined();
+  now += 1000; await two.record('kilo', 'interactive-text', true, now); await status.refreshRoutingHistory(); expect(status.routingBackoff('kilo')).toBeUndefined();
   await status.failureBackoff('kilo', new SourceError('quota', 'PRIVATE', 3600), 3600, false); expect(status.routingBackoff('kilo')).toMatchObject({ code: 'quota' });
-  now += 1000; await two.record('kilo', 'interactive-text', true, 1000, now); await status.refreshRoutingHistory(); expect(status.routingBackoff('kilo')).toBeUndefined();
+  now += 1000; await two.record('kilo', 'interactive-text', true, now); await status.refreshRoutingHistory(); expect(status.routingBackoff('kilo')).toBeUndefined();
 });
 
 it('rejects unsafe files and newer schemas without deleting them; malformed advisory rows are ignored', async () => {
@@ -255,9 +261,11 @@ it('keeps accepted replies and original errors intact when advisory persistence 
 
 it('keeps atomic samples across independent runtime processes sharing the private database', async () => {
   const path = await directory(), store = await open(path);
-  const script = `const {RoutingHistory}=await import(process.argv[1]); const store=await RoutingHistory.open(process.argv[2]); for(let i=0;i<8;i++)await store.record('kilo','interactive-text',true,1000,10000+i); await store.close();`;
+  const script = `const {RoutingHistory}=await import(process.argv[1]); const store=await RoutingHistory.open(process.argv[2]); for(let i=0;i<8;i++)await store.record('kilo','interactive-text',true,10000+i); await store.close();`;
   await Promise.all([0, 1].map(() => promisify(execFile)(process.execPath, ['--import', createRequire(import.meta.url).resolve('tsx'), '--input-type=module', '-e', script, new URL('./routing-history.ts', import.meta.url).href, path], { cwd: process.cwd(), timeout: 15000, env: { PATH: process.env.PATH ?? '/usr/bin:/bin' } })));
-  expect((await store.snapshot(11000)).performance.find(row => row.profile === 'all')!.value.samples).toBe(16);
+  const wins = (await store.snapshot(11000)).performance.find(row => row.profile === 'all')!.value.bandit.wins;
+  expect(wins).toBeGreaterThan(15.9);
+  expect(wins).toBeLessThanOrEqual(16);
 });
 
 it('preserves the outstanding absolute quota deadline against sibling failures and shorter quota hints', async () => {
@@ -284,13 +292,13 @@ it('ignores stale adaptive failures instead of rewinding or escalating a newer h
 
 it('does not let late admitted replies erase newer failures or fabricate a later recovery timestamp', async () => {
   const path = await directory(), first = await open(path), second = await open(path), error = new SourceError('upstream', 'PRIVATE');
-  await first.record('kilo', 'interactive-text', false, 1000, 30000);
+  await first.record('kilo', 'interactive-text', false, 30000);
   const failure = await first.failure('kilo', error, 900, true, 30000);
-  await second.record('kilo', 'interactive-text', true, 1000, 25000);
+  await second.record('kilo', 'interactive-text', true, 25000);
   const state = await first.snapshot(31000);
   expect(state.backoff[0]!.value).toEqual(failure);
   expect(state.performance.find(row => row.profile === 'all')!.value.lastSuccessAt).toBe(25000);
-  await second.record('kilo', 'interactive-text', true, 1000, 32000);
+  await second.record('kilo', 'interactive-text', true, 32000);
   expect((await first.snapshot(33000)).backoff).toEqual([]);
   const stale = await first.failure('kilo', error, 900, true, 31000);
   expect(stale.until).toBeLessThanOrEqual(32000);
@@ -331,7 +339,7 @@ it('preserves newer in-memory failure and recovery ordering for late completions
 it('returns the newer existing failure when a delayed pre-recovery failure is ignored', async () => {
   let now = 34000; const path = await directory(), first = await open(path), second = await open(path);
   const status = new SourceStatus(['kilo'], () => now); await status.setRoutingHistory(second);
-  await first.record('kilo', 'interactive-text', true, 1000, 32000);
+  await first.record('kilo', 'interactive-text', true, 32000);
   const error = new SourceError('upstream', 'PRIVATE');
   const latest = await status.failureBackoff('kilo', error, 900, true);
   now = 31000;
@@ -365,19 +373,19 @@ it('replaces a connection poisoned by a failed BEGIN without replaying observati
     await once(child.stdout, 'data');
     // Opening an existing schema must not demand a write lock or rerun DDL.
     expect((await (await open(path)).snapshot(11000)).performance).toEqual([]);
-    const pending = history.record('kilo', 'interactive-text', true, 1000, 10000);
+    const pending = history.record('kilo', 'interactive-text', true, 10000);
     // A healthy sibling can hold the database beyond the old ~110 ms retry budget.
     await new Promise(resolve => setTimeout(resolve, 250)); child.stdin.end();
     await pending;
-    expect((await history.snapshot(11000)).performance.find(row => row.profile === 'all')!.value.samples).toBe(1);
+    expect((await history.snapshot(11000)).performance.find(row => row.profile === 'all')!.value.bandit.wins).toBe(1);
   } finally { child.stdin.end(); await exited; }
 });
 
 
 it.each(['EXCLUSIVE', 'IMMEDIATE'])('opens a usable store behind a short %s sibling writer without resetting observations', async mode => {
   const path = await directory(), history = await open(path);
-  await history.record('kilo', 'interactive-text', true, 1000, 10000);
-  const script = `import {createRequire} from 'node:module'; const require=createRequire(import.meta.resolve('@libsql/client')); const Database=require('libsql'); const db=new Database(process.argv[1]); const mode=process.argv[2]; if (mode==='IMMEDIATE') db.exec('DROP TABLE routing_tool_gate'); db.exec('BEGIN ' + mode); console.log('locked'); for await(const chunk of process.stdin) {} db.exec('ROLLBACK'); db.close();`;
+  await history.record('kilo', 'interactive-text', true, 10000);
+  const script = `import {createRequire} from 'node:module'; const require=createRequire(import.meta.resolve('@libsql/client')); const Database=require('libsql'); const db=new Database(process.argv[1]); const mode=process.argv[2]; if (mode==='IMMEDIATE') db.exec('DROP TABLE routing_input_limit'); db.exec('BEGIN ' + mode); console.log('locked'); for await(const chunk of process.stdin) {} db.exec('ROLLBACK'); db.close();`;
   const child = spawn(process.execPath, ['--input-type=module', '-e', script, join(path, 'routing-history.db'), mode], { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'pipe'] });
   const exited = once(child, 'exit');
   try {
@@ -389,16 +397,16 @@ it.each(['EXCLUSIVE', 'IMMEDIATE'])('opens a usable store behind a short %s sibl
     await new Promise(resolve => setTimeout(resolve, 250)); child.stdin.end();
     const result = await opened;
     if ('error' in result) throw result.error;
-    expect((await result.value.snapshot(11000)).performance.find(row => row.profile === 'all')!.value.samples).toBe(1);
-    await result.value.record('kilo', 'interactive-text', true, 1000, 12000);
-    expect((await history.snapshot(13000)).performance.find(row => row.profile === 'all')!.value.samples).toBe(2);
+    expect((await result.value.snapshot(11000)).performance.find(row => row.profile === 'all')!.value.bandit.wins).toBe(1);
+    await result.value.record('kilo', 'interactive-text', true, 12000);
+    expect((await history.snapshot(13000)).performance.find(row => row.profile === 'all')!.value.bandit.wins).toBeGreaterThan(1.9);
   } finally { child.stdin.end(); await exited; }
 });
 
 
 it('rejects exhausted startup read contention without deleting durable observations', async () => {
   const path = await directory(), history = await open(path);
-  await history.record('kilo', 'interactive-text', true, 1000, 10000);
+  await history.record('kilo', 'interactive-text', true, 10000);
   const script = `import {createRequire} from 'node:module'; const require=createRequire(import.meta.resolve('@libsql/client')); const Database=require('libsql'); const db=new Database(process.argv[1]); db.exec('BEGIN EXCLUSIVE'); console.log('locked'); for await(const chunk of process.stdin) {} db.exec('ROLLBACK'); db.close();`;
   const child = spawn(process.execPath, ['--input-type=module', '-e', script, join(path, 'routing-history.db')], { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'pipe'] });
   const exited = once(child, 'exit');
@@ -406,7 +414,7 @@ it('rejects exhausted startup read contention without deleting durable observati
     await once(child.stdout, 'data');
     await expect(RoutingHistory.open(path)).rejects.toMatchObject({ code: 'SQLITE_BUSY' });
   } finally { child.stdin.end(); await exited; }
-  expect((await (await open(path)).snapshot(11000)).performance.find(row => row.profile === 'all')!.value.samples).toBe(1);
+  expect((await (await open(path)).snapshot(11000)).performance.find(row => row.profile === 'all')!.value.bandit.wins).toBe(1);
 });
 
 it.each([false, true])('keeps concurrent HTTP 529 stragglers in one episode and never retires on sequential post-cooldown 529s (stored=%s)', async stored => {
@@ -687,17 +695,17 @@ it('retries a real COMMIT reader lock without duplicating samples, then clears t
   });
   try {
     await once(child.stdout, 'data');
-    const outcome = history.record('kilo', 'interactive-text', true, 1000, 11000).then(value => ({ value }), error => ({ error }));
+    const outcome = history.record('kilo', 'interactive-text', true, 11000).then(value => ({ value }), error => ({ error }));
     expect(await commitBlocked).toMatchObject({ code: 'SQLITE_BUSY' });
     child.stdin.end(); await exited;
     const result = await outcome; if ('error' in result) throw result.error;
     expect(begin).toHaveBeenCalledTimes(1); // Retrying COMMIT must keep ownership and never replay the SQL unit.
     const snapshot = await history.snapshot(12000);
-    expect(snapshot.performance.map(row => row.value.samples)).toEqual([1, 1]);
+    expect(snapshot.performance.map(row => row.value.bandit.wins)).toEqual([1, 1]);
     expect(quota.until).toBeGreaterThan(11000);
     expect(snapshot.backoff).toEqual([]);
-    await history.record('kilo', 'interactive-text', true, 1000, 12000);
-    expect((await history.snapshot(13000)).performance.map(row => row.value.samples)).toEqual([2, 2]);
+    await history.record('kilo', 'interactive-text', true, 12000);
+    expect((await history.snapshot(13000)).performance.every(row => row.value.bandit.wins > 1.9)).toBe(true);
   } finally { child.stdin.end(); await exited; }
 });
 
@@ -711,12 +719,12 @@ it('bounds COMMIT reader retries and rolls back all uncommitted observations', a
     await once(child.stdout, 'data');
     // Advance only the bounded retry clock, without waiting two real seconds.
     const clock = vi.spyOn(performance, 'now').mockReturnValueOnce(1000).mockReturnValue(4000);
-    await expect(history.record('kilo', 'interactive-text', true, 1000, 11000)).rejects.toMatchObject({ code: 'SQLITE_BUSY' });
+    await expect(history.record('kilo', 'interactive-text', true, 11000)).rejects.toMatchObject({ code: 'SQLITE_BUSY' });
     clock.mockRestore(); child.stdin.end(); await exited;
     const snapshot = await history.snapshot(12000);
     expect(snapshot.performance).toEqual([]); expect(snapshot.backoff[0]!.value).toEqual(quota);
-    await history.record('kilo', 'interactive-text', true, 1000, 12000);
-    expect((await history.snapshot(13000)).performance.map(row => row.value.samples)).toEqual([1, 1]);
+    await history.record('kilo', 'interactive-text', true, 12000);
+    expect((await history.snapshot(13000)).performance.map(row => row.value.bandit.wins)).toEqual([1, 1]);
   } finally { child.stdin.end(); await exited; }
 });
 
@@ -733,37 +741,52 @@ it('does not retry non-contention COMMIT failures or keep their uncommitted samp
     });
     return tx;
   });
-  await expect(history.record('kilo', 'interactive-text', true, 1000, 10000)).rejects.toBe(failure);
+  await expect(history.record('kilo', 'interactive-text', true, 10000)).rejects.toBe(failure);
   expect(begin).toHaveBeenCalledTimes(1); expect(commits).toBe(1);
   expect((await history.snapshot(11000)).performance).toEqual([]);
   begin.mockRestore();
-  await history.record('kilo', 'interactive-text', true, 1000, 12000);
-  expect((await history.snapshot(13000)).performance.map(row => row.value.samples)).toEqual([1, 1]);
+  await history.record('kilo', 'interactive-text', true, 12000);
+  expect((await history.snapshot(13000)).performance.map(row => row.value.bandit.wins)).toEqual([1, 1]);
 });
 
-it('keeps the tool streak across text replies in memory and after restart', async () => {
+it('escalates consecutive bad tool replies and clears the hold on a newer text reply while ignoring a late pre-failure reply', async () => {
   let now = 10000;
-  const history = await open(await directory());
+  const path = await directory();
+  const history = await open(path);
   const status = new SourceStatus(['kilo'], () => now);
   await status.setRoutingHistory(history);
   const one = source('kilo'), value = router([one], status, () => now);
   const bad = new SourceError('upstream', 'Invalid tool call', undefined, undefined, { httpStatus: 200, failureReason: 'response_tools' });
+  // Consecutive bad tool replies without an intervening success escalate [30s, 60s, 120s].
   for (const seconds of [30, 60, 120]) {
     await value.recordFailure('kilo', bad);
     const until = now + seconds * 1000;
-    now++;
-    await withRoutingWorkload('background-text', () => status.complete(one, request, new AbortController().signal));
-    await status.refreshRoutingHistory();
     expect(value.cooldown('kilo')?.until).toBe(until);
     expect((await history.snapshot(now)).backoff[0]?.value.until).toBe(until);
     now = until + 1;
   }
-  await withRoutingWorkload('interactive-tools', () => status.complete(one, request, new AbortController().signal));
+  // A late text reply that started BEFORE the failure must NOT clear the newer tool hold.
+  let releaseLate!: () => void;
+  const lateDone = new Promise<void>(resolve => { releaseLate = resolve; });
+  one.complete.mockImplementationOnce(async () => { await lateDone; return { text: 'late text' }; });
+  const lateCall = withRoutingWorkload('interactive-text', () => status.complete(one, request, new AbortController().signal));
+  now += 500;
+  await value.recordFailure('kilo', bad);
+  const heldUntil = now + 240_000;
+  now += 500;
+  releaseLate();
+  await lateCall;
+  expect(withRoutingWorkload('interactive-tools', () => value.cooldown('kilo')?.until)).toBe(heldUntil);
+  expect((await history.snapshot(now)).backoff[0]?.value.until).toBe(heldUntil);
+  // A newer text reply that starts AFTER the failure clears the bad-tool-reply hold in memory and SQLite.
+  now += 500;
+  await withRoutingWorkload('background-text', () => status.complete(one, request, new AbortController().signal));
   expect(status.routingBackoff('kilo')).toBeUndefined();
-  expect((await history.snapshot(now)).backoff).toEqual([]);
+  expect(withRoutingWorkload('interactive-tools', () => value.cooldown('kilo'))).toBeUndefined();
+  expect((await (await open(path)).snapshot(now)).backoff).toEqual([]);
 });
 
-it.each([false, true])('retains an independent tool streak across an outage and text recovery (stored=%s)', async stored => {
+it.each([false, true])('clears both general outage and bad-tool-reply holds on a newer text reply (stored=%s)', async stored => {
   const path = stored ? await directory() : undefined;
   let now = 10000;
   const one = source('kilo');
@@ -779,23 +802,17 @@ it.each([false, true])('retains an independent tool streak across an outage and 
   expect(withRoutingWorkload('interactive-text', () => routes.cooldown(one.id)?.until)).toBe(now + 5000);
   expect(withRoutingWorkload('interactive-tools', () => routes.cooldown(one.id)?.until)).toBe(tool.until);
   now++;
-  await status.complete(one, request, new AbortController().signal);
+  await withRoutingWorkload('interactive-text', () => status.complete(one, request, new AbortController().signal));
   if (path) {
     const reopened = await open(path);
-    expect((await reopened.snapshot(now)).backoff[0]?.value.tool).toEqual(tool);
+    expect((await reopened.snapshot(now)).backoff).toEqual([]);
     status = new SourceStatus([one.id], () => now);
     await status.setRoutingHistory(reopened);
     routes = router([one], status, () => now);
   }
-  expect(withRoutingWorkload('background-text', () => routes.cooldown(one.id))).toBeUndefined();
-  expect(withRoutingWorkload('background-tools', () => routes.cooldown(one.id)?.until)).toBe(tool.until);
-  now = tool.until + 1;
-  await routes.recordFailure(one.id, bad);
-  expect(status.routingBackoff(one.id)?.tool).toEqual({ at: now, until: now + 60000, streak: 2 });
-  now++;
-  await withRoutingWorkload('interactive-tools', () => status.complete(one, request, new AbortController().signal));
   expect(status.routingBackoff(one.id)).toBeUndefined();
-  if (path) expect((await (await open(path)).snapshot(now)).backoff).toEqual([]);
+  expect(withRoutingWorkload('background-text', () => routes.cooldown(one.id))).toBeUndefined();
+  expect(withRoutingWorkload('background-tools', () => routes.cooldown(one.id))).toBeUndefined();
 });
 
 it('keeps a tool hold separate when verification clears a quota bench, across reload', async () => {
@@ -823,50 +840,39 @@ it('keeps a tool hold separate when verification clears a quota bench, across re
   expect((await history.snapshot(now)).backoff[0]?.value.tool).toBeUndefined();
 });
 
-it('restores a tool anomaly after two bad tool replies; the route stays drawable and one good tool turn clears it', async () => {
-  let now = 10_000;
-  const history = await open(await directory());
-  const one = { ...source('kilo'), supportsFunctionTools: true };
-  const toolRequest = { ...request, tools: [{ type: 'function' as const, function: { name: 'read', parameters: {} } }] };
-  const observed = new SourceStatus(['kilo'], () => ++now);
-  await observed.setRoutingHistory(history);
-  one.complete.mockResolvedValueOnce({ text: '' });
-  await expect(observed.complete(one, toolRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ diagnostics: { failureReason: 'response_empty' } });
-  expect(observed.hasToolAnomaly('kilo')).toBe(false);
-  one.complete.mockResolvedValueOnce({ text: '', calls: [{ id: 'bad', type: 'function', function: { name: 'read', arguments: '{' } }] });
-  await expect(observed.complete(one, toolRequest, AbortSignal.timeout(1000))).rejects.toMatchObject({ diagnostics: { failureReason: 'response_tools' } });
-  const restarted = new SourceStatus(['kilo'], () => ++now);
-  await restarted.setRoutingHistory(history);
-  const pool = router([one], restarted, () => ++now);
-  expect(restarted.hasToolAnomaly('kilo')).toBe(true);
-  one.complete.mockResolvedValueOnce({ text: '', calls: [{ id: 'good', type: 'function', function: { name: 'read', arguments: '{}' } }] });
-  await expect(pool.complete(toolRequest, AbortSignal.timeout(1000))).resolves.toMatchObject({ calls: [{ id: 'good' }] });
-  expect(one.complete).toHaveBeenCalledTimes(3);
-  expect(restarted.hasToolAnomaly('kilo')).toBe(false);
-  expect((await history.snapshot(now)).gates).toEqual([{ source: 'kilo', strikes: 0, at: expect.any(Number) }]);
-});
-
-it('expires tool strikes outside the fault window, so bad replies far apart never mark an anomaly', async () => {
-  let now = 10_000;
-  const history = await open(await directory());
-  const one = { ...source('kilo'), supportsFunctionTools: true };
-  const toolRequest = { ...request, tools: [{ type: 'function' as const, function: { name: 'read', parameters: {} } }] };
-  const observed = new SourceStatus(['kilo'], () => now);
-  await observed.setRoutingHistory(history);
-  const bad = () => { one.complete.mockResolvedValueOnce({ text: '', calls: [{ id: 'bad', type: 'function', function: { name: 'read', arguments: '{' } }] }); };
-  bad(); await observed.complete(one, toolRequest, AbortSignal.timeout(1000)).catch(() => {});
-  now += TOOL_FAULT_WINDOW_MS + 1;
-  bad(); await observed.complete(one, toolRequest, AbortSignal.timeout(1000)).catch(() => {});
-  expect(observed.hasToolAnomaly('kilo')).toBe(false);
-  now += 1000;
-  bad(); await observed.complete(one, toolRequest, AbortSignal.timeout(1000)).catch(() => {});
-  expect(observed.hasToolAnomaly('kilo')).toBe(true);
-  // An anomaly also lapses once its last fault leaves the window.
-  now += TOOL_FAULT_WINDOW_MS + 1;
-  expect(observed.hasToolAnomaly('kilo')).toBe(false);
-  const restarted = new SourceStatus(['kilo'], () => now);
-  await restarted.setRoutingHistory(history);
-  expect(restarted.hasToolAnomaly('kilo')).toBe(false);
+it('upgrades a legacy SQLite database with EMA columns and routing_tool_gate while keeping Thompson bandit evidence', async () => {
+  const now = 50_000, path = await directory(), initial = await open(path);
+  await initial.close();
+  stores.splice(stores.indexOf(initial), 1);
+  const { createClient } = await import('@libsql/client');
+  const client = createClient({ url: pathToFileURL(join(path, 'routing-history.db')).href });
+  const savedBandit = { wins: 7.5, losses: 1.25, speedCount: 5, logTtft: 30, logTps: 15 };
+  try {
+    await client.execute('CREATE TABLE IF NOT EXISTS routing_tool_gate (source TEXT PRIMARY KEY, strikes INTEGER NOT NULL, at REAL NOT NULL DEFAULT 0)');
+    await client.execute({ sql: 'INSERT INTO routing_tool_gate(source,strikes,at) VALUES (?,?,?)', args: ['kilo', 2, now] });
+    await client.execute({
+      sql: 'INSERT INTO routing_performance VALUES (?,?,?,?)',
+      args: ['kilo', 'interactive-tools', JSON.stringify({
+        bandit: savedBandit, samples: 12, reliability: 0.2, latencyMs: 5000, failureCostMs: 9000,
+        deadlineRate: 0.8, toolFaultRate: 0.6, at: now, lastSuccessAt: now - 1000
+      }), now]
+    });
+  } finally { client.close(); }
+  const upgraded = await open(path);
+  const snap = await upgraded.snapshot(now);
+  expect(snap.performance).toEqual([{
+    source: 'kilo',
+    profile: 'interactive-tools',
+    value: { bandit: savedBandit, at: now, lastSuccessAt: now - 1000 }
+  }]);
+  const status = new SourceStatus(['kilo'], () => now);
+  await status.setRoutingHistory(upgraded);
+  expect(status.localEvidence('kilo', 'interactive-tools')).toEqual(savedBandit);
+  // New writes use the simplified Thompson-only shape without legacy EMA keys.
+  await upgraded.record('kilo', 'interactive-tools', true, now + 1000);
+  const after = (await upgraded.snapshot(now + 1000)).performance.find(row => row.profile === 'interactive-tools')!.value;
+  expect(Object.keys(after).sort()).toEqual(['at', 'bandit', 'lastSuccessAt']);
+  expect(after.bandit.wins).toBeGreaterThan(8);
 });
 
 it('hydrates legacy reliability without inferring speed and isolates repeated personal quotas', async () => {
@@ -931,30 +937,6 @@ it('keeps a provider 429 retry deadline at the parser limit in routing, status a
   const restarted = new SourceStatus(['kilo'], () => now);
   await restarted.setRoutingHistory(await open(path));
   expect(router([source('kilo')], restarted, () => now).cooldown('kilo')?.until).toBe(now + seconds * 1000);
-});
-
-it('does not let a health promotion from an older request clear a newer hold on disk', async () => {
-  let now = 100_000;
-  const path = await directory(), history = await open(path);
-  const status = new SourceStatus(['kilo'], () => now);
-  await status.setRoutingHistory(history);
-  const one = source('kilo');
-  one.complete.mockRejectedValue(new SourceError('timeout', 'deadline'));
-  for (let i = 0; i < DEGRADED_MIN_SAMPLES; i++) { now += 1000; await status.complete(one, request, AbortSignal.timeout(1000)).catch(() => {}); }
-  expect(status.routeHealth('kilo').state).toBe('degraded');
-  now += DEGRADED_TRIAL_COOLDOWN_MS + 1;
-  let release!: () => void;
-  const held = new Promise<void>(resolve => { release = resolve; });
-  one.complete.mockImplementationOnce(async () => { await held; return { text: 'older reply' }; });
-  const older = status.complete(one, request, AbortSignal.timeout(2000));
-  await vi.waitFor(() => expect(one.complete).toHaveBeenCalledTimes(DEGRADED_MIN_SAMPLES + 1));
-  now += 1000;
-  await status.failureBackoff('kilo', new SourceError('quota', 'Out of quota'), 900, false);
-  now += 1000;
-  release();
-  await older;
-  expect(status.routeHealth('kilo').state).toBe('healthy');
-  expect((await history.snapshot(now)).backoff.find(row => row.source === 'kilo')?.value).toMatchObject({ code: 'quota' });
 });
 
 it('removes the quota component from mixed legacy holds on restart', async () => {

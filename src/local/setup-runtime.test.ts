@@ -82,7 +82,7 @@ it.each([false, true])('omits unresolved providers before availability or comple
   const cwd = await directory();
   const pending: Source = { id: 'opencode', available: vi.fn(() => new Promise<boolean>(() => {})), complete: vi.fn(() => new Promise(() => {})) };
   const ready: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'ready route' })) };
-  const sources = new Sources([pending, ready], weighted ? { registry: () => bundledRegistry } : undefined);
+  const sources = new Sources([pending, ready], weighted ? { registry: () => bundledRegistry, experimentalModels: true } : undefined);
   sources.pending.add('opencode'); sources.preparing.add('opencode');
   try {
     expect(await sources.models()).toContain('kilo');
@@ -97,7 +97,7 @@ it.each([false, true])('allows only exact-ID verification while keeping automati
   const cwd = await directory();
   const pending: Source = { id: 'opencode', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'verification only' })) };
   const ready: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'ready route' })) };
-  const sources = new Sources([pending, ready], weighted ? { registry: () => bundledRegistry } : undefined);
+  const sources = new Sources([pending, ready], weighted ? { registry: () => bundledRegistry, experimentalModels: true } : undefined);
   sources.pending.add('opencode'); sources.verifying.add('opencode');
   try {
     expect(await sources.models()).not.toContain('opencode');
@@ -148,7 +148,7 @@ it('preserves registry modality restrictions for an exact pending verification',
 it('admits a repaired source immediately after a successful exact-source probe despite an older router bar', async () => {
   const cwd = await directory();
   const source: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'repaired' })).mockRejectedValueOnce(new SourceError('logged_out', 'Old login expired')) };
-  const sources = new Sources([source], { registry: () => bundledRegistry });
+  const sources = new Sources([source], { registry: () => bundledRegistry, experimentalModels: true });
   try {
     await expect(sources.complete(request(cwd), AbortSignal.timeout(1000))).rejects.toThrow('No eligible adapter');
     sources.pending.add('kilo'); sources.verifying.add('kilo');
@@ -161,7 +161,7 @@ it('admits a repaired source immediately after a successful exact-source probe d
 it('routine background preparation does not displace an already usable coding route', async () => {
   const cwd = await directory();
   const source: Source = { id: 'kilo', available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'same route' })) };
-  const sources = new Sources([source], { registry: () => bundledRegistry });
+  const sources = new Sources([source], { registry: () => bundledRegistry, experimentalModels: true });
   try {
     await expect(sources.complete(request(cwd), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'same route' });
     sources.preparing.add('kilo');
@@ -183,7 +183,7 @@ it('serves the first ready source while another signup remains pending, then adm
   daemon.serve.mockImplementation((options: { fetch: typeof handler }) => { handler = options.fetch; return { close: daemon.close }; });
   const signals = ['SIGINT', 'SIGTERM'] as const;
   const previous = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
-  const running = start({ GRUNT_SOURCES: 'kilo,perch', GRUNT_CONFIG_DIR: path, GRUNT_PORT: '18792' });
+  const running = start({ GRUNT_SOURCES: 'kilo,perch', GRUNT_CONFIG_DIR: path, GRUNT_PORT: '18792', GRUNT_EXPERIMENTAL_MODELS: '1' });
   const complete = (model: string) => handler(new Request('http://localhost:18792/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request(path, model), messages: [{ role: 'user', content: `Hello from ${model}` }], max_tokens: 32 }) }));
   try {
     await vi.waitFor(() => expect(daemon.finished).toHaveBeenCalledOnce());

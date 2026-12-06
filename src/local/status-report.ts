@@ -62,7 +62,7 @@ function formatQuota(quota: RemainingUsage) {
 
 function admission(source: SourceSnapshot) {
   if (!source.admission) return '';
-  return source.admission.grade === 'trial' ? ` · trial share (${source.admission.reason})` : ` · admitted (${source.admission.reason})`;
+  return source.admission.grade === 'experimental' ? ` · experimental (${source.admission.reason})` : ` · admitted (${source.admission.reason})`;
 }
 
 function formatRoute(source: SourceSnapshot, quota: RemainingUsage, cooldown: Observation['routes'][number]['cooldown'] | undefined, now: number) {

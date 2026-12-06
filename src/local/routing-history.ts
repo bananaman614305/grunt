@@ -23,17 +23,10 @@ export const routingWorkloads = ['interactive-text', 'interactive-tools', 'backg
 export type RoutingWorkload = typeof routingWorkloads[number];
 export type RoutingProfile = RoutingWorkload | 'all';
 export interface RoutingPerformance {
-  bandit?: Evidence;
-  samples: number;
-  reliability: number;
-  latencyMs: number;
-  failureCostMs: number;
+  bandit: Evidence;
   at: number;
   lastSuccessAt?: number;
-  deadlineRate?: number;
-  toolFaultRate?: number;
 }
-export type RoutingFailureKind = 'deadline' | 'tool_fault' | 'other';
 interface Hold { streak: number; at: number; until: number; trials?: number }
 export interface RoutingBackoff extends Hold { code: ErrorCode; signature: string; quotaUntil?: number; tool?: Hold }
 export interface InputLimit { ceiling: number; revision: string }
@@ -51,7 +44,7 @@ async function writeInputLimit(tx: Transaction, source: string, change: InputLim
   }
 }
 
-export interface RoutingHistorySnapshot { inputLimits?: (InputLimit & { source: string })[]; gates?: { source: string; strikes: number; at: number }[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
+export interface RoutingHistorySnapshot { inputLimits?: (InputLimit & { source: string })[]; performance: { source: string; profile: RoutingProfile; value: RoutingPerformance }[]; backoff: { source: string; value: RoutingBackoff }[] }
 const workloads = new AsyncLocalStorage<RoutingWorkload>();
 export const activeRoutingWorkload = () => workloads.getStore();
 export function badToolReply(error: SourceError) {
@@ -59,13 +52,6 @@ export function badToolReply(error: SourceError) {
   return error.code === 'upstream' && error.diagnostics?.httpStatus === 200 &&
     (reason === 'response_tools' || reason === 'response_empty' || reason === 'response_content');
 }
-export type ToolOutcome = 'bad' | 'success' | 'other_failure';
-// Bad tool replies count toward a tool anomaly only while the last one is this recent.
-export const TOOL_FAULT_WINDOW_MS = 60 * 60 * 1000;
-export const liveToolStrikes = (strikes: number, at: number, now: number) =>
-  Number.isFinite(at) && now - at <= TOOL_FAULT_WINDOW_MS ? strikes : 0;
-export const nextToolStrikes = (strikes: number, outcome: ToolOutcome) =>
-  outcome === 'bad' ? Math.min(2, strikes + 1) : outcome === 'other_failure' && strikes >= 2 ? 2 : 0;
 export const toolFailureSignature = (signature?: string) => signature?.split(':')[2] === 'response_tools';
 export const withRoutingWorkload = <T>(workload: RoutingWorkload, run: () => T) => workloads.run(workload, run);
 export function routingWorkload(request: ModelRequest, background = false): RoutingWorkload {
@@ -83,9 +69,8 @@ const unsafe = () => new Error('Routing history requires bounded private local s
 export function nextRoutingPerformance(
   previous: RoutingPerformance | undefined,
   success: boolean,
-  durationMs: number,
   at: number,
-  failureKind?: RoutingFailureKind, speed?: Speed,
+  speed?: Speed,
   // When the successful request started. Recovery compares holds against this, so a reply to a request that
   // started before a failure never clears the hold that failure set.
   successAt = at
@@ -95,24 +80,11 @@ export function nextRoutingPerformance(
     ? { ...previous, lastSuccessAt: Math.max(Math.min(successAt, previous.at), previous.lastSuccessAt ?? 0) } : previous;
   const old = previous && at - previous.at <= ROUTING_HISTORY_TTL_MS ? previous : undefined;
   const observedAt = Math.max(at, old?.at ?? at);
-  const duration = Math.max(250, Math.min(30 * 60 * 1000, Number.isFinite(durationMs) ? durationMs : 10000));
-  const alpha = success ? .6 : .2;
-  const isDeadline = !success && failureKind === 'deadline';
-  const isToolFault = !success && failureKind === 'tool_fault';
-  const nextDeadlineRate = old?.deadlineRate !== undefined || isDeadline
-    ? (old ? (old.deadlineRate ?? 0) * .8 + Number(isDeadline) * .2 : Number(isDeadline))
-    : undefined;
-  const nextToolFaultRate = old?.toolFaultRate !== undefined || isToolFault
-    ? (old ? (old.toolFaultRate ?? 0) * .8 + Number(isToolFault) * .2 : Number(isToolFault))
-    : undefined;
-  return { bandit: update(evidence(old?.bandit, observedAt - (old?.at ?? observedAt)), success, speed), samples: Math.min(1000, (old?.samples ?? 0) + 1),
-    reliability: old ? old.reliability * (1 - alpha) + Number(success) * alpha : Number(success),
-    latencyMs: success ? old ? old.latencyMs * .7 + duration * .3 : duration : old?.latencyMs ?? 10000,
-    failureCostMs: old ? old.failureCostMs * (1 - alpha) + (success ? 0 : duration * alpha) : success ? 0 : duration,
+  return {
+    bandit: update(evidence(old?.bandit, observedAt - (old?.at ?? observedAt)), success, speed),
     at: observedAt,
-    ...(success ? { lastSuccessAt: Math.max(Math.min(successAt, observedAt), old?.lastSuccessAt ?? 0) } : old?.lastSuccessAt !== undefined ? { lastSuccessAt: old.lastSuccessAt } : {}),
-    ...(nextDeadlineRate !== undefined && nextDeadlineRate > 1e-6 ? { deadlineRate: nextDeadlineRate } : {}),
-    ...(nextToolFaultRate !== undefined && nextToolFaultRate > 1e-6 ? { toolFaultRate: nextToolFaultRate } : {}) };
+    ...(success ? { lastSuccessAt: Math.max(Math.min(successAt, observedAt), old?.lastSuccessAt ?? 0) } : old?.lastSuccessAt !== undefined ? { lastSuccessAt: old.lastSuccessAt } : {})
+  };
 }
 // An adapter can reject an input before dispatch or report an empty truncation upstream.
 export function sizeRefusal(error: SourceError) {
@@ -268,26 +240,21 @@ function nextGeneral(previous: RoutingBackoff | undefined, error: SourceError, s
 }
 function performanceValue(raw: unknown): RoutingPerformance | undefined {
   const value = object(raw);
-  if (!Number.isSafeInteger(value.samples) || Number(value.samples) < 1 || Number(value.samples) > 1000
-    || typeof value.reliability !== 'number' || !Number.isFinite(value.reliability) || value.reliability < 0 || value.reliability > 1
-    || typeof value.latencyMs !== 'number' || !Number.isFinite(value.latencyMs) || value.latencyMs < 250 || value.latencyMs > 1800000
-    || typeof value.failureCostMs !== 'number' || !Number.isFinite(value.failureCostMs) || value.failureCostMs < 0 || value.failureCostMs > 1800000 || !validTime(value.at) || value.lastSuccessAt !== undefined && (!validTime(value.lastSuccessAt) || value.lastSuccessAt > value.at)
-    || value.deadlineRate !== undefined && (typeof value.deadlineRate !== 'number' || !Number.isFinite(value.deadlineRate) || value.deadlineRate < 0 || value.deadlineRate > 1)
-    || value.toolFaultRate !== undefined && (typeof value.toolFaultRate !== 'number' || !Number.isFinite(value.toolFaultRate) || value.toolFaultRate < 0 || value.toolFaultRate > 1)) return;
+  if (!validTime(value.at) || value.lastSuccessAt !== undefined && (!validTime(value.lastSuccessAt) || value.lastSuccessAt > value.at)) return;
+  let bandit: Evidence | undefined;
+  if (validEvidence(value.bandit)) {
+    bandit = value.bandit;
+  } else if (Number.isSafeInteger(value.samples) && Number(value.samples) >= 1 && Number(value.samples) <= 1000
+    && typeof value.reliability === 'number' && Number.isFinite(value.reliability) && value.reliability >= 0 && value.reliability <= 1) {
+    // Legacy rows written before Thompson bandit fields existed hydrate wins/losses without inventing speed.
+    const n = Math.min(3, Number(value.samples));
+    bandit = { wins: n * value.reliability, losses: n * (1 - value.reliability), speedCount: 0, logTtft: 0, logTps: 0 };
+  }
+  if (!bandit) return;
   return {
-    bandit: validEvidence(value.bandit) ? value.bandit : {
-      wins: Math.min(3, Number(value.samples)) * value.reliability,
-      losses: Math.min(3, Number(value.samples)) * (1 - value.reliability),
-      speedCount: 0, logTtft: 0, logTps: 0
-    },
-    samples: Number(value.samples),
-    reliability: value.reliability as number,
-    latencyMs: value.latencyMs as number,
-    failureCostMs: value.failureCostMs as number,
-    at: value.at as number,
-    ...(value.lastSuccessAt !== undefined ? { lastSuccessAt: value.lastSuccessAt as number } : {}),
-    ...(typeof value.deadlineRate === 'number' && value.deadlineRate > 0 ? { deadlineRate: value.deadlineRate } : {}),
-    ...(typeof value.toolFaultRate === 'number' && value.toolFaultRate > 0 ? { toolFaultRate: value.toolFaultRate } : {})
+    bandit,
+    at: value.at,
+    ...(value.lastSuccessAt !== undefined ? { lastSuccessAt: value.lastSuccessAt } : {})
   };
 }
 function backoffValue(raw: unknown): RoutingBackoff | undefined {
@@ -369,7 +336,6 @@ export class RoutingHistory {
         "DELETE FROM routing_backoff WHERE source='kilo' AND json_valid(value) AND json_extract(value,'$.code')='quota' AND (SELECT user_version FROM pragma_user_version)<2",
         'PRAGMA user_version=2'
       ], 'write');
-      await history.startup('CREATE TABLE IF NOT EXISTS routing_tool_gate (source TEXT PRIMARY KEY, strikes INTEGER NOT NULL)');
       await history.startup("CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '')");
       const columns = 'PRAGMA table_info(routing_input_limit)';
       if (!(await history.startup(columns)).rows.some(row => row.name === 'revision')) {
@@ -377,17 +343,6 @@ export class RoutingHistory {
           // Another connection may have migrated the table while we waited for the write lock.
           if (!(await tx.execute(columns)).rows.some(row => row.name === 'revision')) {
             await tx.execute("ALTER TABLE routing_input_limit ADD COLUMN revision TEXT NOT NULL DEFAULT ''");
-          }
-        }));
-      }
-      const gateColumns = 'PRAGMA table_info(routing_tool_gate)';
-      // A sibling process can hold the database briefly: retry the schema read, and migrate only when the
-      // column is missing (rechecked inside the write transaction). Older rows get time 0, so strikes recorded
-      // before fault windows existed have already expired.
-      if (!(await history.startup(gateColumns)).rows.some(row => row.name === 'at')) {
-        await history.run(() => history.transaction(async tx => {
-          if (!(await tx.execute(gateColumns)).rows.some(row => row.name === 'at')) {
-            await tx.execute('ALTER TABLE routing_tool_gate ADD COLUMN at REAL NOT NULL DEFAULT 0');
           }
         }));
       }
@@ -470,21 +425,6 @@ export class RoutingHistory {
     if (!identifier.test(source) || change.refusal && (!Number.isSafeInteger(change.refusal.ceiling) || change.refusal.ceiling < -1)) return Promise.reject(unsafe());
     return this.run(() => this.transaction(tx => writeInputLimit(tx, source, change)));
   }
-  // A bad tool reply adds a strike (two mark a tool anomaly). A successful turn clears them. Another
-  // failure clears strikes below the threshold but leaves an anomaly for a success to clear.
-  toolOutcome(source: string, outcome: ToolOutcome, now = Date.now()): Promise<{ strikes: number; at: number }> {
-    return this.run(() => this.transaction(async tx => {
-      const row = (await tx.execute({ sql: 'SELECT strikes,at FROM routing_tool_gate WHERE source=?', args: [source] })).rows[0];
-      const previous = row ? liveToolStrikes(Number(row.strikes), Number(row.at), now) : 0;
-      const strikes = nextToolStrikes(previous, outcome);
-      const at = outcome === 'bad' ? now : row ? Number(row.at) : 0;
-      await tx.execute({ sql: 'INSERT INTO routing_tool_gate(source,strikes,at) VALUES (?,?,?) ON CONFLICT(source) DO UPDATE SET strikes=excluded.strikes,at=excluded.at', args: [source, strikes, at] });
-      return { strikes, at };
-    }));
-  }
-  clearToolGate(source: string) {
-    return this.run(() => this.client.execute({ sql: 'UPDATE routing_tool_gate SET strikes=0 WHERE source=?', args: [source] }));
-  }
   snapshot(now = Date.now()): Promise<RoutingHistorySnapshot> {
     return this.run(async () => {
       const cutoff = now - ROUTING_HISTORY_TTL_MS;
@@ -493,9 +433,6 @@ export class RoutingHistory {
         if (typeof row.source === 'string' && identifier.test(row.source) && typeof row.ceiling === 'number' && Number.isSafeInteger(row.ceiling) && row.ceiling >= -1 && typeof row.revision === 'string') {
           (result.inputLimits ??= []).push({ source: row.source, ceiling: row.ceiling, revision: row.revision });
         }
-      }
-      for (const row of (await this.client.execute('SELECT source,strikes,at FROM routing_tool_gate LIMIT 500')).rows) {
-        if (typeof row.source === 'string' && identifier.test(row.source)) (result.gates ??= []).push({ source: row.source, strikes: liveToolStrikes(Number(row.strikes), Number(row.at), now), at: Number(row.at) });
       }
       for (const row of (await this.client.execute({ sql: 'SELECT source,profile,value FROM routing_performance WHERE at>=? AND at<=? ORDER BY at DESC LIMIT 500', args: [cutoff, now] })).rows) {
         if (typeof row.source !== 'string' || !identifier.test(row.source) || typeof row.profile !== 'string' || !profiles.has(row.profile)) continue;
@@ -514,19 +451,19 @@ export class RoutingHistory {
       return result;
     });
   }
-  record(source: string, profile: RoutingWorkload, success: boolean, durationMs: number, now: number, failureKind?: RoutingFailureKind, speed?: Speed, limitChange?: InputLimitChange, successAt = now): Promise<RoutingHistorySnapshot['performance']> {
+  record(source: string, profile: RoutingWorkload, success: boolean, now: number, speed?: Speed, limitChange?: InputLimitChange, successAt = now): Promise<RoutingHistorySnapshot['performance']> {
     if (!identifier.test(source) || !(routingWorkloads as readonly string[]).includes(profile) || !validTime(now)) return Promise.reject(unsafe());
     return this.run(() => this.transaction(async tx => {
       const result: RoutingHistorySnapshot['performance'] = [];
       for (const key of ['all', profile] as const) {
         const row = (await tx.execute({ sql: 'SELECT value FROM routing_performance WHERE source=? AND profile=?', args: [source, key] })).rows[0];
         let old; try { old = performanceValue(JSON.parse(String(row?.value))); } catch { /* Corrupt observations are not routing authority. */ }
-        const value = nextRoutingPerformance(old, success, durationMs, now, failureKind, speed, successAt);
+        const value = nextRoutingPerformance(old, success, now, speed, successAt);
         await tx.execute({ sql: 'INSERT INTO routing_performance(source,profile,value,at) VALUES (?,?,?,?) ON CONFLICT(source,profile) DO UPDATE SET value=excluded.value,at=excluded.at', args: [source, key, JSON.stringify(value), value.at] });
         result.push({ source, profile: key, value });
       }
       if (limitChange) await writeInputLimit(tx, source, limitChange);
-      if (success) await this.recover(tx, source, Math.min(successAt, now), profile.endsWith('-tools'));
+      if (success) await this.recover(tx, source, Math.min(successAt, now), true);
       await tx.execute({ sql: 'DELETE FROM routing_performance WHERE rowid NOT IN (SELECT rowid FROM routing_performance ORDER BY at DESC LIMIT 500)', args: [] });
       return result;
     }));
@@ -537,17 +474,15 @@ export class RoutingHistory {
       const row = (await tx.execute({ sql: 'SELECT value FROM routing_backoff WHERE source=?', args: [source] })).rows[0];
       let old; try { old = backoffValue(JSON.parse(String(row?.value))); } catch { /* Discard corrupt advisory state. */ }
       if (error.code !== 'quota') {
-        const matching = toolFailureSignature(routingFailureSignature(error)) ? "profile IN ('interactive-tools','background-tools')" : "profile='all'";
-        const rows = await tx.execute({ sql: `SELECT value FROM routing_performance WHERE source=? AND ${matching}`, args: [source] });
+        const rows = await tx.execute({ sql: "SELECT value FROM routing_performance WHERE source=? AND profile='all'", args: [source] });
         let recoveredAt = 0;
         for (const row of rows.rows) {
           try { recoveredAt = Math.max(recoveredAt, performanceValue(JSON.parse(String(row.value)))?.lastSuccessAt ?? 0); }
           catch { /* Invalid recovery is not authority. */ }
         }
         if (recoveredAt > now) {
-          if (toolHold(old) && old) return old;
           if (old?.code === 'quota' && old.until > now) return old;
-          if (old && old.at >= recoveredAt) return old;
+          if (old && Math.max(old.at, toolHold(old)?.at ?? 0) >= recoveredAt) return old;
           // Report no active hold without resurrecting a late pre-recovery failure.
           return { code: error.code, signature: routingFailureSignature(error), streak: 1, at: now, until: now };
         }
@@ -583,13 +518,9 @@ export class RoutingHistory {
         try { perf = performanceValue(JSON.parse(String(row.value))); } catch { continue; }
         if (!perf) continue;
         const lifted: RoutingPerformance = {
-          ...perf,
           bandit: evidence(perf.bandit, at - perf.at),
-          reliability: Math.max(perf.reliability, 0.55),
           at: Math.max(perf.at, at),
-          lastSuccessAt: Math.max(perf.lastSuccessAt ?? 0, at),
-          ...(perf.deadlineRate !== undefined && perf.deadlineRate >= 0.4 ? { deadlineRate: Math.min(perf.deadlineRate, 0.2) } : {}),
-          ...(perf.toolFaultRate !== undefined && perf.toolFaultRate >= 0.4 ? { toolFaultRate: Math.min(perf.toolFaultRate, 0.2) } : {})
+          lastSuccessAt: Math.max(perf.lastSuccessAt ?? 0, at)
         };
         await tx.execute({
           sql: 'UPDATE routing_performance SET value=?,at=? WHERE source=? AND profile=?',

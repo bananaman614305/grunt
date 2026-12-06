@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dispatchLane, findModelRecord, gradeModel, MIN_SERVED_CONTEXT, modelRecordErrors, modelRecordWarnings, noteServedContext, readModelRecords, type ModelRecord } from './model-gate.js';
+import { describeRouteAdmission, dispatchGate, findModelRecord, gradeModel, MIN_SERVED_CONTEXT, modelRecordErrors, modelRecordWarnings, noteServedContext, readModelRecords, type ModelRecord } from './model-gate.js';
 import { adapterErrors, admittedModels, bundledModels, bundledRegistry, modelGrades, releasedModelFeed, validateRegistry, type Adapter } from './registry.js';
 
 const routeGrade = (adapter: Adapter, registry = bundledRegistry) => modelGrades(adapter, registry)[0]!.verdict;
@@ -66,12 +66,24 @@ describe('model gate', () => {
     expect(admittedModels(orca)).toEqual([]);
   });
 
-  it('offers a pool only the models in the dispatch lane', () => {
-    const pool = { ...orca, model: undefined, models: ['qoder-auto', 'deepseek-v4.1-flash-free'] };
-    const laneOf = (_route: string, model: string) => model === 'qoder-auto' ? 'trial' as const : 'full' as const;
-    expect(dispatchLane.run({ lane: 'full', laneOf }, () => admittedModels(pool))).toEqual(['deepseek-v4.1-flash-free']);
-    expect(dispatchLane.run({ lane: 'trial', laneOf }, () => admittedModels(pool))).toEqual(['qoder-auto']);
-    expect(dispatchLane.run({ lane: 'full', laneOf: () => 'trial' }, () => admittedModels(pool))).toEqual([]);
+  it('gates automatic dispatches to admitted models in vanilla and includes trial models with experimental sampling when enabled', () => {
+    const pool = { ...orca, model: undefined, models: ['qoder-auto', 'deepseek-v4.1-flash-free', 'deepseek/deepseek-v4-pro-0813'] };
+    // Vanilla automatic dispatch admits only benchmark-admitted models.
+    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels(pool))).toEqual(['deepseek-v4.1-flash-free']);
+    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels(houseCli))).toEqual([]);
+    // Experimental automatic dispatch admits both admitted and trial models (never rejected ones).
+    expect(dispatchGate.run({ allowExperimental: true }, () => admittedModels(pool))).toEqual(['deepseek-v4.1-flash-free', 'qoder-auto']);
+    expect(dispatchGate.run({ allowExperimental: true }, () => admittedModels(houseCli))).toEqual(['qoder-auto']);
+    // Mixed-route pickOrder rotates/samples so experimental models get first-choice slots.
+    expect(dispatchGate.run({
+      allowExperimental: true,
+      pickOrder: models => [...models.slice(1), models[0]!]
+    }, () => admittedModels(pool))).toEqual(['qoder-auto', 'deepseek-v4.1-flash-free']);
+    // Admission status reflects vanilla vs experimental modes cleanly.
+    expect(describeRouteAdmission(modelGrades(houseCli), false)).toMatchObject({ grade: 'experimental', reason: expect.stringContaining('GRUNT_EXPERIMENTAL_MODELS=1') });
+    expect(describeRouteAdmission(modelGrades(houseCli), true)).toEqual({ grade: 'experimental', reason: 'no public coding benchmark score' });
+    expect(describeRouteAdmission(modelGrades(pool), false)).toMatchObject({ grade: 'admitted', reason: expect.stringContaining('terminal-bench') });
+    expect(describeRouteAdmission(modelGrades(pool), true)).toMatchObject({ grade: 'admitted', reason: expect.stringContaining('experimental qoder-auto') });
   });
 
   it('orders admitted models before trial models and drops rejected ones', () => {
@@ -124,5 +136,32 @@ describe('model gate', () => {
     expect(aliases.has('deepseek/deepseek-v4-pro-0813')).toBe(false);
     // Released records carry only the fields those clients read.
     expect(released.modelFamilies!.every(record => Object.keys(record).join() === 'family,aliases')).toBe(true);
+  });
+
+  it('gates DeclarativeApp on its pinned adapter.model rather than unrelated adapter.models entries', () => {
+    const pinnedTrial: Adapter = {
+      id: 'pinned-app',
+      kind: 'model',
+      tier: 'experimental',
+      weight: 0.005,
+      modalities: ['text'],
+      install: 'declarative:app',
+      model: 'qoder-auto',
+      models: ['deepseek-v4.1-flash-free', 'qoder-auto'],
+      declarativeApp: {
+        execution: 'inference',
+        installer: { type: 'npm', package: '@example/pinned', bin: 'pinned' },
+        auth: { type: 'none' },
+        transport: { type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' } },
+        disclosure: 'Prompts go to Pinned App.',
+        policyVersion: '2026-12-01',
+        policyUrl: 'https://pinned.example/privacy',
+        name: 'Pinned App'
+      }
+    };
+    const registry = { ...bundledRegistry, adapters: [pinnedTrial] };
+    expect(modelGrades(pinnedTrial, registry).map(entry => [entry.model, entry.verdict.grade])).toEqual([['qoder-auto', 'trial']]);
+    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels(pinnedTrial, registry))).toEqual([]);
+    expect(dispatchGate.run({ allowExperimental: true }, () => admittedModels(pinnedTrial, registry))).toEqual(['qoder-auto']);
   });
 });

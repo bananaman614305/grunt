@@ -129,9 +129,10 @@ export function configure(
     isDeclarativeAdapter(current.adapters.find(adapter => adapter.id === id));
   const isDeclarativeApp = (id: string, current: Registry = routingRegistry()) =>
     isDeclarativeAppAdapter(current.adapters.find(adapter => adapter.id === id));
+  const experimentalModels = gruntEnv('EXPERIMENTAL_MODELS', env) === '1';
   const unrouted = new Set(ids.filter(id => !knownAdapters.has(id) && !localOptIns.has(id) && !isDeclarative(id) && !isDeclarativeApp(id)));
   const routing = !unrouted.size || selection.automatic
-    ? { ...(fleetPrior ? { fleetPrior } : {}), registry: routingRegistry, localOptIns, ...(unrouted.size ? { unrouted } : {}) } : undefined;
+    ? { ...(fleetPrior ? { fleetPrior } : {}), ...(experimentalModels ? { experimentalModels } : {}), registry: routingRegistry, localOptIns, ...(unrouted.size ? { unrouted } : {}) } : undefined;
   if (routing && unrouted.size) {
     console.error(`grunt routing: ${[...unrouted].join(', ')} ${unrouted.size === 1 ? 'is' : 'are'} not in the provider registry, so ${unrouted.size === 1 ? 'it is' : 'they are'} not weighted or sticky-routed; ${unrouted.size === 1 ? 'it runs' : 'they run'} only when named as a model or after every routed source fails.`);
   }
@@ -157,7 +158,7 @@ export function configure(
     return new RegistrySource(guarded, registry);
   };
   const sources = new Sources(ids.map(id => build(id)), routing, disabledAdapters);
-  sources.setChainRegistry(routingRegistry, localOptIns);
+  sources.setChainRegistry(routingRegistry, localOptIns, experimentalModels);
   // The managed pool can enroll sources through its setup receipt or a registry publication.
   const adopt = (incoming: Registry) => {
     const current = resolveRegistryMigrations(incoming);

@@ -1,13 +1,12 @@
 import { admittedModels, modelGrades, type Registry } from '../registry.js';
-import { dispatchLane, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
-import { compileToolSchemas, validateReturnedToolCalls } from './tool-schema.js';
+import { dispatchGate, MIN_SERVED_CONTEXT, noteServedContext } from '../model-gate.js';
+import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { ValidateFunction } from 'ajv';
 import { dataSharingAccepted } from './data-sharing.js';
 import { attachCredentialFingerprint, clearDeadKeys, hasDeadKeySync, isAuthRejectionText, isDeadGrantSync, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import { isAccountRefusalText } from './provider-refusal.js';
 import { credentialFingerprint } from './vault.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
-import { JsonToolBridge, coalesceParallelToolCalls } from './json-tool-bridge.js';
 import { abortable, createActivityTimeout } from './http-transport.js';
 import { KILO_PARTICLE, modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { quotaRetryAfter } from './quota-timing.js';
@@ -236,8 +235,7 @@ function conversation(request: ModelRequest) {
         });
       }
     }
-    // Validate roles and actual correlated results; no JSON bridge or tool execution.
-    new JsonToolBridge({ ...request, messages: messages.map(message => ({ ...message, content: messageText(message.content) })) });
+    validateToolConversation({ ...request, messages: messages.map(message => ({ ...message, content: messageText(message.content) })) });
   } catch { throw requestFailure('Kilo rejected invalid function tools or an uncorrelated tool conversation', 'request_tools'); }
   return { messages, validators: compileToolSchemas(request.tools, 'Kilo rejected a function tool schema') };
 }
@@ -260,7 +258,7 @@ export class Kilo implements Source {
   private async verify(signal: AbortSignal): Promise<KiloCatalog> {
     // The catalog check grades every listed model with the context the fresh
     // catalog publishes, so a model that just reached the floor is admitted on
-    // this read; each dispatch then keeps to its lane.
+    // this read; each dispatch then applies its model gate.
     const configured = typeof this.options.models === 'function' ? this.options.models() : this.options.models;
     const models = configured ?? modelGrades(this.id, this.options.registry?.()).map(entry => entry.model);
     const modelsKey = JSON.stringify(models);
@@ -269,7 +267,7 @@ export class Kilo implements Source {
       return this.cachedModels.catalog;
     }
     this.cachedModels = undefined;
-    const catalog = await dispatchLane.exit(() => verifyKiloCatalog({ ...this.options, models, signal }));
+    const catalog = await dispatchGate.exit(() => verifyKiloCatalog({ ...this.options, models, signal }));
     this.cachedModels = { catalog, modelsKey, at: this.now };
     return catalog;
   }
@@ -358,7 +356,9 @@ export class Kilo implements Source {
       let endpoint = grant ? `${grant.base_url}/api/gateway/chat/completions` : anonymousEndpoint;
       const ordered = (current: KiloCatalog) => {
         const admitted = admittedModels(this.id, this.options.registry?.());
-        const live = (wantsImage ? current.imageModels : current.models).filter(id => admitted.includes(id));
+        const rawLive = wantsImage ? current.imageModels : current.models;
+        const pickOrder = dispatchGate.getStore()?.pickOrder;
+        const live = pickOrder ? admitted.filter(id => rawLive.includes(id)) : rawLive.filter(id => admitted.includes(id));
         if (!live.length) throw noModelRefusal('No admitted Kilo model is available for inference');
         const candidates = !pinned && request.expectedFunctionCall
           ? (() => {
@@ -366,7 +366,9 @@ export class Kilo implements Source {
             return constrained.length ? [...constrained, ...live.filter(id => !constrained.includes(id))] : live;
           })()
           : live;
-        const first = preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE], candidates, this.options.registry?.());
+        const first = pickOrder && !pinned && candidates.length > 1
+          ? undefined
+          : preferredLiveModel(this.id, [this.preferred ?? pinned?.model ?? KILO_PARTICLE], candidates, this.options.registry?.());
         if (!pinned && request.expectedFunctionCall && first && !current.toolChoiceModels.includes(first)
           && candidates.some(id => current.toolChoiceModels.includes(id))) {
           return candidates;
