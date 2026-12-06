@@ -974,6 +974,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       '  } else if (msg.method === "session/prompt") {',
       '    const text = msg.params.prompt[0].text;',
       '    if (text === "QUOTA_HIT") { console.error("free usage limit reached"); return; }',
+      '    if (text === "RATE_LIMITED") { console.error("GRUNT_ACP_HTTP_429 7193"); return; }',
       '    if (text === "LOGGED_OUT") { console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "native account missing" } })); return; }',
       '    if (text.includes("TRIGGER_NATIVE_TOOL")) {',
       '      console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "tool_call", name: "bash" } } }));',
@@ -1062,7 +1063,9 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
         { role: 'assistant', content: '', tool_calls: mixedTurn.calls! },
         { role: 'tool', content: 'Mixed result', tool_call_id: mixedTurn.calls![0]!.id }] },
       AbortSignal.timeout(15000))).resolves.toMatchObject({ text: 'Mixed result' });
-      const api = createLocalApp(new Sources([source]), { cwd: configDir });
+      let now = Date.now();
+      const pool = new Sources([source], { registry: () => ({ version: 1, published: '2026-12-06T00:00:00Z', adapters: [adapter] }), now: () => now });
+      const api = createLocalApp(pool, { cwd: configDir });
       const respond = (input: string, toolChoice: unknown, instructions?: string) => api.request('http://127.0.0.1:8788/v1/responses', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ model: adapter.id, input, instructions, tool_choice: toolChoice,
@@ -1083,6 +1086,27 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
         await expect(source.complete({ ...request, messages: [{ role: 'user', content: content! }] },
           AbortSignal.timeout(15000))).rejects.toMatchObject({ code });
       }
+      const sendText = (input: string) => api.request('http://127.0.0.1:8788/v1/responses', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: adapter.id, input }),
+      });
+      const complete = vi.spyOn(source, 'complete');
+      const limited = await sendText('RATE_LIMITED');
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get('retry-after')).toBe('7193');
+      expect(await limited.json()).toMatchObject({ error: { code: 'quota' } });
+      expect(complete).toHaveBeenCalledOnce();
+
+      now += 7192_000;
+      const blocked = await sendText('Still on cooldown');
+      expect(blocked.status).toBe(429);
+      expect(blocked.headers.get('retry-after')).toBe('1');
+      expect(complete).toHaveBeenCalledOnce();
+
+      now += 1000;
+      const recovered = await sendText('Cooldown ended');
+      expect(recovered.status).toBe(200);
+      expect(await recovered.json()).toMatchObject({ output: [{ content: [{ text: 'Cooldown ended' }] }] });
+      expect(complete).toHaveBeenCalledTimes(2);
     } else {
       await expect(source.complete(toolRequest, AbortSignal.timeout(15000))).rejects.toMatchObject({ code: 'refused' });
     }

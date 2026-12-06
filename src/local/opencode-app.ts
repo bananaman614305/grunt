@@ -1,9 +1,10 @@
-import { lstat, readFile } from 'node:fs/promises';
+import { lstat, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'jsonc-parser';
 import { bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import type { Registry } from '../registry.js';
+import { ACP_RATE_LIMIT_DIAGNOSTIC } from './acp-client.js';
 import { DeclarativeApp } from './declarative-app.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { preferredLiveModel } from './model-catalog.js';
@@ -13,6 +14,29 @@ import { hasOwnerMode } from './private-file.js';
 import { noModelRefusal } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { Sources } from './source.js';
+
+const quotaPluginFile = 'grunt-provider-quota.mjs';
+// ACP omits provider HTTP metadata while OpenCode sleeps between attempts.
+// Use its provider fetch hook to report rate limits on the original connection.
+const quotaPlugin = `
+import { writeSync } from 'node:fs';
+
+export default async () => ({
+  config(config) {
+    const provider = config.provider.opencode;
+    provider.options ??= {};
+    provider.options.fetch = async (input, init) => {
+      const response = await fetch(input, init);
+      if (response.status !== 429) return response;
+      const retryAfter = response.headers.get('retry-after') ?? '';
+      writeSync(2, ${JSON.stringify(ACP_RATE_LIMIT_DIAGNOSTIC)} + retryAfter.slice(0, 128) + '\\n');
+      // Grunt terminates the session on this diagnostic. Keep the response
+      // from reaching OpenCode's retry scheduler in the meantime.
+      return new Promise(() => {});
+    };
+  },
+});
+`;
 
 export async function verifyOpenCode(source: Source, signal = AbortSignal.timeout(120000)) {
   const sources = new Sources([source]);
@@ -56,19 +80,24 @@ export function openCodeApp(directory: string, models?: () => readonly string[],
       const entry = resolvedRegistry().adapters.find(adapter => adapter.id === 'opencode');
       return isDeclarativeAppAdapter(entry) ? entry : undefined;
     },
-    launchEnv: async (adapter, workspace, hasProjectInstructions) => {
+    launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace) => {
       const env = adapter.declarativeApp.env!;
+      await writeFile(join(hostWorkspace, quotaPluginFile), quotaPlugin, { mode: 0o600, flag: 'wx' });
       return {
         ...env,
         OPENCODE_AUTH_CONTENT: JSON.stringify(await openCodeLogin(directory)),
-        // OpenCode writes its native logs even with --print-logs. Keep them
-        // inside the same disposable workspace as the staged instructions.
+        // Keep plugin discovery and native logs in the disposable workspace.
+        HOME: workspace,
+        XDG_CONFIG_HOME: join(workspace, 'config'),
         XDG_DATA_HOME: join(workspace, 'data'),
         XDG_STATE_HOME: join(workspace, 'state'),
-        ...(hasProjectInstructions ? { OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        // The bundled plugin has no npm dependencies.
+        npm_config_offline: 'true',
+        OPENCODE_CONFIG_CONTENT: JSON.stringify({
           ...JSON.parse(env.OPENCODE_CONFIG_CONTENT!),
-          instructions: [join(workspace, 'AGENTS.md')],
-        }) } : {}),
+          plugin: [join(workspace, quotaPluginFile)],
+          ...(hasProjectInstructions ? { instructions: [join(workspace, 'AGENTS.md')] } : {}),
+        }),
       };
     },
     prepare: async (adapter, signal) => {

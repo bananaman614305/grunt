@@ -561,6 +561,8 @@ export interface Source {
   // Opt-in cooldown policy for a congested provider whose failures are slow
   // (5xx gateway errors, resets, first-output timeouts). See SlowUpstreamPolicy.
   slowUpstream?: SlowUpstreamPolicy | undefined;
+  // Honor known quota resets even for requests that explicitly name this source.
+  respectQuotaCooldown?: boolean | undefined;
   availabilityTimeoutMs?: number | undefined;
   // Local access can remain configured when a live availability probe fails.
   hasConfiguredAccess?(): Promise<boolean>;

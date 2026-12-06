@@ -380,15 +380,18 @@ export class SourceStatus {
     const entry = this.entry(id);
     return entry.availabilityCheckedAt === undefined || entry.available === undefined ? undefined : { available: entry.available, at: entry.availabilityCheckedAt };
   }
+  quotaRetryAt(id: string): number {
+    const entry = this.entry(id), backoff = this.backoffs.get(id);
+    return Math.max(entry.failure === 'quota' ? entry.retryAt ?? 0 : 0,
+      backoff?.code === 'quota' ? backoff.quotaUntil ?? backoff.until : 0);
+  }
   routingAvailability(id: string, positiveAgeMs: number, negativeAgeMs: number): boolean | undefined {
     const entry = this.entry(id), now = this.now();
     if (entry.availabilityCheckedAt === undefined || entry.available === undefined) return;
     // Honor reset evidence restored from a sibling as well as local metadata.
     // Mixed failures can keep dispatch benched longer than the actual quota;
     // reading quotaUntil here must not shorten that separate dispatch backoff.
-    const backoff = this.backoffs.get(id);
-    const quotaUntil = Math.max(entry.failure === 'quota' ? entry.retryAt ?? 0 : 0,
-      backoff?.code === 'quota' ? backoff.quotaUntil ?? backoff.until : 0);
+    const quotaUntil = this.quotaRetryAt(id);
     // Only evidence older than a known reset expires at that reset. A fresh
     // denial with a zero/no hint still needs a bounded retry window.
     if (!entry.available && entry.availabilityCheckedAt < quotaUntil && quotaUntil <= now) return;

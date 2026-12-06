@@ -481,7 +481,7 @@ const shippedApps: Readonly<Record<string, DeclarativeAppConfig>> = {
     installer: { type: 'npm', package: 'opencode-ai', bin: 'opencode', version: '1.19.6', allowPostinstall: true },
     auth: { type: 'none' },
     transport: {
-      type: 'acp', args: ['acp', '--pure', '--print-logs'], modelProvider: 'opencode',
+      type: 'acp', args: ['acp', '--print-logs'], modelProvider: 'opencode',
       errors: {
         quota: 'FreeUsageLimitError|free usage limit|rate limit|HTTP 429',
         loggedOut: 'authentication required|sign.in|unauthorized|HTTP 401',

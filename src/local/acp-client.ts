@@ -4,9 +4,18 @@ import { StringDecoder } from 'node:string_decoder';
 import { recordTransport } from './diagnostic-types.js';
 import { killProcessGroup } from './process-utils.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { quotaRetryAfter } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
 
 export type AcpJson = Record<string, unknown>;
+
+export const ACP_RATE_LIMIT_DIAGNOSTIC = 'GRUNT_ACP_HTTP_429 ';
+
+export function acpRateLimitError(source: string, line: string): SourceError | undefined {
+  if (!line.startsWith(ACP_RATE_LIMIT_DIAGNOSTIC)) return;
+  const header = line.slice(ACP_RATE_LIMIT_DIAGNOSTIC.length).trim();
+  return new SourceError('quota', `${source} reported quota exhaustion`, quotaRetryAfter(header || null), undefined, { httpStatus: 429 });
+}
 
 export interface AcpClient {
   request(method: string, params: AcpJson): Promise<unknown>;

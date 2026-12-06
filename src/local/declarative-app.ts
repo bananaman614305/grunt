@@ -15,7 +15,7 @@ import {
   safePublicHttpsUrl
 } from '../registry.js';
 import type { Adapter, DeclarativeAppAdapter, DeclarativeAppErrorPatterns, DeclarativeAppOneshotOutput, DeclarativeAppTransport, Registry } from '../registry.js';
-import { openAcpClient } from './acp-client.js';
+import { acpRateLimitError, openAcpClient } from './acp-client.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import {
   appSandboxPaths,
@@ -341,7 +341,7 @@ export interface DeclarativeAppOptions {
   backend?: SandboxBackend;
   installOnDemand?: () => Promise<boolean>;
   prepare?: (adapter: DeclarativeAppAdapter, signal: AbortSignal) => Promise<DeclarativeAppAdapter>;
-  launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean) => Promise<Record<string, string>>;
+  launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean, hostWorkspace: string) => Promise<Record<string, string>>;
 }
 
 /**
@@ -383,6 +383,10 @@ export class DeclarativeApp implements Source {
 
   get reportsOutput(): boolean {
     return this.entry()?.declarativeApp.transport.type === 'local-http';
+  }
+
+  get respectQuotaCooldown(): boolean {
+    return this.entry()?.declarativeApp.transport.type === 'acp';
   }
 
   get inferenceOnly(): boolean {
@@ -534,7 +538,7 @@ export class DeclarativeApp implements Source {
         homeDir: paths.home,
         workDir: reqDir,
         extraRuntimeMounts: mounts,
-        env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions) ?? adapter.declarativeApp.env ?? {},
+        env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir) ?? adapter.declarativeApp.env ?? {},
       };
       const binInSandbox = join(visible.pkg, binaryRelPath);
 
@@ -626,14 +630,14 @@ export class DeclarativeApp implements Source {
             // the client is running a tool between requests.
             timeoutMs: endpoint ? false : timeoutMs,
             forbidToolCalls: execution === 'inference' && !endpoint,
-            ...(transport.errors ? {
-              classifyError: sample => classifyCliError(this.id, sample, transport.errors),
-              classifyDiagnostics: sample => {
-                if (!dispatched) return;
-                const error = classifyCliError(this.id, sample, transport.errors);
-                return error.code === 'upstream' ? undefined : error;
-              },
-            } : {}),
+            ...(transport.errors ? { classifyError: sample => classifyCliError(this.id, sample, transport.errors) } : {}),
+            classifyDiagnostics: sample => {
+              if (!dispatched) return;
+              const limit = acpRateLimitError(this.id, sample);
+              if (limit || !transport.errors) return limit;
+              const error = classifyCliError(this.id, sample, transport.errors);
+              return error.code === 'upstream' ? undefined : error;
+            },
             spawnChild: () => child
           });
           const unregister = registerAppTransport(paths, () => client.close());
