@@ -1,6 +1,6 @@
 {
   "name": "usegrunt",
-  "version": "0.10.45",
+  "version": "0.10.46",
   "type": "module",
   "engines": {
     "node": ">=22"
