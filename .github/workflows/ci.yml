@@ -71,6 +71,8 @@ jobs:
           pnpm pack --pack-destination "$RUNNER_TEMP"
           npm install --prefix "$RUNNER_TEMP/acceptance" --no-audit --no-fund --ignore-scripts "$RUNNER_TEMP"/usegrunt-*.tgz
       - name: Compare OpenCode requests on loopback
-        run: node proof/opencode-wire.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt" --capture
-      - name: Compare stock and Grunt OpenCode once on Zen free
-        run: node proof/opencode-wire.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt"
+        run: |
+          node proof/opencode-wire.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt" --capture
+          node proof/opencode-wire.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt" --capture-pnpm
+      - name: Compare the original pnpm request once per OpenCode path
+        run: node proof/opencode-wire.mjs "$RUNNER_TEMP/acceptance/node_modules/usegrunt" --pnpm
