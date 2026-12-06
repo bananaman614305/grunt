@@ -2,7 +2,6 @@ import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { estimatedInputTokens } from './source-contract.js';
 import { FleetSignals } from './signals.js';
-import { idleEvents } from './fixtures/opencode-events.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,7 +12,6 @@ import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from '
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
 import type { ModelRequest, Source } from './source.js';
 import { bundledRegistry } from '../registry.js';
-import { OpenCode } from './opencode.js';
 import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
@@ -390,25 +388,24 @@ it('hands off the exact request without serializing the dirty working tree', asy
   } finally { await rm(cwd, { recursive: true, force: true }); }
 });
 
-it('hands off the user text after an OpenCode quota reply with partial output', async () => {
-  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: async url => String(url).endsWith('/event') ? idleEvents() : Response.json(String(url).endsWith('/message')
-    ? { info: { error: { data: { statusCode: 429 } } }, parts: [{ type: 'text', text: 'partial work survives' }] }
-    : { id: 'quota_session' }) });
+it('hands off the user text after a quota reply with partial output', async () => {
+  const driver = source('opencode');
+  vi.mocked(driver.complete).mockRejectedValue(new SourceError('quota', 'quota', undefined, 'partial work survives', { httpStatus: 429 }));
   const next = source('kilo');
   const sources = new Sources([driver, next], { registry: () => launchRegistry, random: () => 0 });
   await sources.complete(request, AbortSignal.timeout(1000));
   expect(vi.mocked(next.complete).mock.calls[0]![0].handoffPrompt).toBe(request.messages.at(-1)!.content);
 });
 
-it('keeps actual OpenCode login bars through an unhealthy models check', async () => {
+it('keeps login bars through an unhealthy models check', async () => {
   let signedIn = false;
   const messages: string[] = [];
-  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: async (url, init) => {
-    if (String(url).endsWith('/event')) return idleEvents();
-    if (!String(url).endsWith('/message')) return Response.json({ id: 'health_session' });
-    messages.push(JSON.parse(String(init?.body)).parts[0].text);
-    return signedIn ? Response.json({ parts: [{ type: 'text', text: 'ready' }] }) : new Response('', { status: 401 });
-  } });
+  const driver = { ...source('opencode'), healthCheck: async () => signedIn };
+  vi.mocked(driver.complete).mockImplementation(async input => {
+    messages.push(input.userMessages?.at(-1) ?? '');
+    if (!signedIn) throw new SourceError('logged_out', 'sign-in required', undefined, undefined, { httpStatus: 401 });
+    return { text: 'ready' };
+  });
   const sources = new Sources([driver, source('kilo')], { registry: () => launchRegistry, random: () => 0 });
   const run = (text: string) => sources.complete({ ...request, userMessages: [text] }, AbortSignal.timeout(2000));
   const tries = Array.from({ length: RETIRE_AFTER_FAILURES }, (_, i) => `try ${i}`);

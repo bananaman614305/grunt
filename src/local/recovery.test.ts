@@ -6,7 +6,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { setupFallbacks } from './fallback-setup.js';
 import { beginSetupSession, readSetupSession } from './setup-session.js';
 import { LOW_OPEN_ROUTES, MAX_OPEN_ROUTES, RESERVE_CODING_ROUTES, SourceRecovery, countsTowardRecovery, isQuotaLow } from './recovery.js';
-import { OpenCode } from './opencode.js';
+import { openCodeApp } from './opencode-app.js';
 import { FreePi } from './freepi.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { migratedAdapter, legacyGoedelRegistry } from './fixtures/declarative-transport.js';
@@ -813,7 +813,7 @@ it('counts only healthy, unexhausted coding routes and excludes public-only and 
   expect(LOW_OPEN_ROUTES).toBe(4);
   const dir = await directory();
   const listed = (id: string) => bundledRegistry.adapters.find(entry => entry.id === id);
-  expect(countsTowardRecovery(new OpenCode(), dir, listed('opencode'))).toBe(true);
+  expect(countsTowardRecovery(openCodeApp(dir), dir, listed('opencode'))).toBe(true);
   expect(countsTowardRecovery(new Kilo({ directory: dir }), dir, listed('kilo'))).toBe(true);
   expect(countsTowardRecovery(new FreePi({ directory: dir }), dir, listed('freepi'))).toBe(false);
   expect(countsTowardRecovery(new DeclarativeApi('goedel', { registry: () => legacyGoedelRegistry, directory: dir }), dir, adapter)).toBe(false);

@@ -191,9 +191,9 @@ async function main() {
     server = serve({ hostname: '127.0.0.1', port: 0, fetch: app.fetch });
     if (!server.listening) await once(server, 'listening');
     options.port = server.address().port;
-    const request = () => fetch(`http://127.0.0.1:${options.port}/v1/responses`, {
+    const request = (tools = []) => fetch(`http://127.0.0.1:${options.port}/v1/responses`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: source, input: prompt, stream: false }), signal: AbortSignal.timeout(45000),
+      body: JSON.stringify({ model: source, input: prompt, stream: false, tools }), signal: AbortSignal.timeout(45000),
     });
     const response = await request();
     const body = await response.json();
@@ -208,7 +208,7 @@ async function main() {
       assert.equal(fixture.requests.length, 2);
       assertStockShape(fixture.requests);
       fixture.respondWith('native-tool');
-      const denied = await request();
+      const denied = await request([{ type: 'function', name: 'client_tool', parameters: { type: 'object' } }]);
       assert.equal(denied.status, 424);
       assert.match((await denied.json()).error.message, /unexpected native action/);
       assert.equal(fixture.requests.length, 3, 'Denied tool caused another provider request');

@@ -1555,15 +1555,15 @@ const mcpToolProxies = (typeof GRUNT_MCP_TOOL_PROXIES !== 'undefined' ? GRUNT_MC
   : JSON.parse(readFileSync(existsSync(packagedMcpToolProxies)
     ? packagedMcpToolProxies : new URL('../registry/mcp-tool-proxies.json', import.meta.url), 'utf8'))) as Record<string, unknown>;
 
-export function nativeMcpToolProxy(id: 'opencode' | 'mistral-vibe') {
-  return mcpToolProxies[id] === (id === 'opencode' ? 'opencode-http' : 'vibe-http');
+export function nativeMcpToolProxy(id: 'mistral-vibe') {
+  return mcpToolProxies[id] === 'vibe-http';
 }
 
 // The previous release fetches registry/adapters.json directly and rejects new adapter fields.
 function withMcpToolProxies(registry: Registry): Registry {
   const source = structuredClone(registry);
   for (const [id, mode] of Object.entries(mcpToolProxies)) {
-    if (id === 'opencode' || id === 'mistral-vibe') {
+    if (id === 'mistral-vibe') {
       if (!nativeMcpToolProxy(id)) throw new Error(`Invalid MCP proxy for ${id}`);
       continue;
     }
