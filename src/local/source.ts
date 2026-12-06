@@ -1,4 +1,4 @@
-import { qualificationFingerprint, resolveRegistryMigrations } from '../registry.js';
+import { qualificationFingerprint, removedAdapters, resolveRegistryMigrations } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
@@ -618,6 +618,10 @@ export class Sources {
     if (this.disabledModels.has(request.model)) {
       this.observeRoute(request.model, 'disabled', true);
       throw new SourceError('refused', `${request.model} routing is disabled`);
+    }
+    if (removedAdapters.has(request.model)) {
+      this.observeRoute(request.model, 'disabled', true);
+      throw new SourceError('refused', `${request.model} adapter was removed`);
     }
     if (this.registeredRouter?.isCandidate(request.model)) {
       throw new SourceError('not_installed', `${request.model} is a candidate without a qualified route`);

@@ -14,7 +14,7 @@ const snapshot = (): PoolSnapshot => ({ version: 1, updatedAt: now, activeReques
   { id: 'opencode', state: 'ready', active: 0, model: 'DeepSeek Flash / GLM Flash', lastReplyMs: 1800 },
   { id: 'perch', state: 'connecting', active: 0 },
   { id: 'runcrate', state: 'limited', active: 0, retryAt: now + 60000 },
-  { id: 'freebuff', state: 'disabled', active: 0 }
+  { id: 'apinex', state: 'disabled', active: 0 }
 ] });
 class Output extends EventEmitter {
   isTTY = true; columns = 80; rows = 40;
@@ -46,8 +46,8 @@ it('uses colors and text labels, collapses model columns, and preserves source d
   expect(detail).toContain('particle-ai/particle-1:free');
   expect(detail).toContain('Last success:');
   expect(detail).toContain('Free quota · The free gateway limit is shared by IP.');
-  expect(detail).not.toContain('Freebuff');
-  expect(renderDashboard(snapshot(), { width: 80, showDisabled: true, now })).toContain('Freebuff');
+  expect(detail).not.toContain('APInex');
+  expect(renderDashboard(snapshot(), { width: 80, showDisabled: true, now })).toContain('APInex');
 });
 it('keeps safe daily check evidence in JSON and shows last/next check in source details', async () => {
   const data = snapshot();
@@ -159,7 +159,7 @@ it('marks watch as offline after a fetch fails instead of continuing to show hea
 it('shows all ten sources in a normal 80 by 24 setup terminal', () => {
   const data = snapshot();
   data.sources = ['opencode', 'kilo', 'zro', 'tokenharbor', 'runcrate', 'mistral-vibe', 'livekit', 'pollinations', 'beatapi', 'perch'].map(id => ({ id, state: 'ready', active: 0 }));
-  data.sources.push({ id: 'freebuff', state: 'disabled', active: 0 });
+  data.sources.push({ id: 'apinex', state: 'disabled', active: 0 });
   const view = renderDashboard(data, { width: 80, height: 24, now, interactive: false });
   expect(view).toContain('Perch'); expect(view).toContain('OpenCode');
   expect(view).not.toContain('to scroll'); expect(view.split('\n').length).toBeLessThanOrEqual(24);

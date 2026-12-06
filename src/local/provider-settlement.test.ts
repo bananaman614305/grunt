@@ -118,12 +118,12 @@ it('settles retired and failed providers once without claiming readiness', async
     if (providers?.includes('zro')) throw new Error('Provider refused free access');
     return {};
   });
-  const options = await fixture({ adapters: ['kilo', 'kilo', 'zro', 'freebuff', 'apinex', 'beatapi', 'opencode'],
+  const options = await fixture({ adapters: ['kilo', 'kilo', 'zro', 'clixad', 'apinex', 'beatapi', 'opencode'],
     dataSharingApproved: ['kilo'], setupProvider, onSettled: (id, available) => { events.push([id, available]); }
   });
-  await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: ['zro', 'freebuff', 'apinex'] });
+  await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: ['zro', 'clixad', 'apinex'] });
   expect(events.sort()).toEqual([
-    ['apinex', false], ['beatapi', true], ['freebuff', false], ['kilo', true], ['opencode', true], ['zro', false]
+    ['apinex', false], ['beatapi', true], ['clixad', false], ['kilo', true], ['opencode', true], ['zro', false]
   ]);
   expect(setupProvider.mock.calls.map(([, providers]) => providers?.[0]).sort()).toEqual(['beatapi', 'kilo', 'zro']);
 });

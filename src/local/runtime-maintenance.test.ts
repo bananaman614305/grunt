@@ -29,7 +29,7 @@ async function settled(test: () => boolean) {
 
 it('covers every installed vetted source including additional runtime sources and keeps custom sources excluded', async () => {
   const ids = ['nous', 'kenari', 'numes', 'goedel', 'antseed-vikey', 'reflection-beam'];
-  const f = await fixture([...ids, 'freebuff', 'custom']); await f.queue.start();
+  const f = await fixture([...ids, 'apinex', 'custom']); await f.queue.start();
   expect(Object.keys(f.queue.snapshot())).toEqual(ids);
   expect(f.sources.status().sources.find(source => source.id === 'numes')?.maintenance).toBeDefined();
   expect(f.check).not.toHaveBeenCalled();

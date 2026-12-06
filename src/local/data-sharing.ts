@@ -32,10 +32,6 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   disclosure: 'Prompts, code, tool definitions and tool results go to IFM (MBZUAI), which forwards them to third-party inference hosts; live replies named Cerebras, Nebius and AWS. Grunt could not read IFM’s API terms of service, pricing, acceptable use or any statement about prompt retention, staff review or training: its platform and legal pages sit behind human verification, and the only linked privacy policy covers website data. Whether the key stays free, whether coding-agent use is permitted, and every data practice are unverified. Approve only after you have read IFM’s terms yourself, confirmed the account has no payment method, and accept that anything sent may be retained or trained on.',
   url: 'https://mbzuai.ac.ae/privacy-policy', approval: 'material', manual: true
 }, ...bundledMigrationPolicy('cloudflare'), {
-  provider: 'freebuff', name: 'Freebuff', version: '2026-11-15',
-  disclosure: 'Prompt, code, and project data may be retained and reviewed for safety, analyzed for advertising and ad-model training. For features marked for AI training, data may also be shared or sold for training and research.',
-  url: 'https://freebuff.com/privacy-policy'
-}, {
   provider: 'opencode', name: 'OpenCode free model pool', version: '2026-11-15',
   disclosure: 'DeepSeek and GLM free routes have zero-retention and no-training policies. The pool also includes Big Pickle, whose collected data may be used for model improvement.',
   url: 'https://opencode.ai/docs/console/models/#privacy', approval: 'explicit'

@@ -183,7 +183,7 @@ it('runs the broker Google sign-in when not yet connected', async () => {
   expect(seenOpen).toHaveLength(1);
 });
 
-it.each(['freebuff', 'apinex'])('skips retired %s installation and signup while continuing OpenCode', async retired => {
+it.each(['apinex', 'clixad'])('skips retired %s installation and signup while continuing OpenCode', async retired => {
   const { setupFallbacks } = await import('./fallback-setup.js');
   dir = await mkdtemp(join(tmpdir(), 'grunt-retired-fallback-'));
   const run = vi.fn(async (_binary: string, args: string[]) => { if (args[0] === '--version') throw new Error('missing'); });
@@ -205,7 +205,7 @@ it.each([true, false])('connects an account only when OpenCode requires it, reus
   const list = vi.fn().mockResolvedValueOnce(exists ? [entry] : []).mockResolvedValue([entry]);
   const squire = { signup: vi.fn(async () => {}), credentials: { list, grant: vi.fn(async () => ({ base_url: 'https://grant.test/opencode', token: 'synthetic-grant' })) } };
   const verify = vi.fn().mockRejectedValueOnce(new SourceError('logged_out', 'OpenCode returned HTTP 401')).mockResolvedValue(undefined);
-  const result = await setupFallbacks({ directory: dir, dataSharingApproved: ['freebuff', 'opencode'], run: async () => {}, notify: () => {}, squire, verify });
+  const result = await setupFallbacks({ directory: dir, dataSharingApproved: ['opencode'], run: async () => {}, notify: () => {}, squire, verify });
   expect(result.unavailable).toEqual([]);
   expect(squire.signup).toHaveBeenCalledTimes(exists ? 0 : 1);
   expect(squire.credentials.grant).toHaveBeenCalledWith('vault://test');
@@ -265,10 +265,10 @@ it('smoke-tests a real completion through model grunt and names a failure withou
 it('fails an adapter check when another source answered for it', async () => {
   const live = await service(new Sources([fake('freellmapi'), fake('opencode')]));
   const lines: string[] = [], unavailable: string[] = [];
-  try { await checkFallbackServices(unavailable, live.port, line => lines.push(line), ['freebuff', 'opencode']); }
+  try { await checkFallbackServices(unavailable, live.port, line => lines.push(line), ['kilo', 'opencode']); }
   finally { await live.close(); }
-  expect(lines).toEqual(['freebuff: FAIL — freellmapi answered instead of freebuff', 'opencode: PASS — opencode answered through the grunt service']);
-  expect(unavailable).toEqual(['freebuff']);
+  expect(lines).toEqual(['kilo: FAIL — freellmapi answered instead of kilo', 'opencode: PASS — opencode answered through the grunt service']);
+  expect(unavailable).toEqual(['kilo']);
 });
 it('waits while grunt still prepares an adapter, then passes', async () => {
   let ready = false, calls = 0;
@@ -286,7 +286,7 @@ it('keeps waiting while an adapter prepares and another source answers in its pl
   let ready = false;
   // Like the service: background setup clears the sign-in bar, then drops the preparing mark.
   const finish = () => setTimeout(() => { ready = true; sources.healthy('opencode'); sources.preparing.delete('opencode'); }, 150);
-  const sources = new Sources([fake('opencode', async () => { if (!ready) { finish(); throw new SourceError('logged_out', 'OpenCode is not signed in'); } return { text: 'ready' }; }), fake('freebuff')], { registry: () => bundledRegistry, random: () => 0 });
+  const sources = new Sources([fake('opencode', async () => { if (!ready) { finish(); throw new SourceError('logged_out', 'OpenCode is not signed in'); } return { text: 'ready' }; }), fake('kilo')], { registry: () => bundledRegistry, random: () => 0 });
   sources.preparing.add('opencode');
   const live = await service(sources);
   const lines: string[] = [], unavailable: string[] = [];
@@ -297,13 +297,13 @@ it('keeps waiting while an adapter prepares and another source answers in its pl
 });
 it('stops waiting at the limit and fails without retrying an adapter that is not preparing', async () => {
   let calls = 0;
-  const sources = new Sources([fake('opencode', async () => { calls++; throw new SourceError('upstream', 'down'); }), fake('freebuff', async () => { throw new SourceError('upstream', 'down'); })]);
+  const sources = new Sources([fake('opencode', async () => { calls++; throw new SourceError('upstream', 'down'); }), fake('kilo', async () => { throw new SourceError('upstream', 'down'); })]);
   sources.preparing.add('opencode');
   const live = await service(sources);
   const lines: string[] = [];
-  try { await checkFallbackServices([], live.port, line => lines.push(line), ['opencode', 'freebuff'], { limit: 300, interval: 50 }); }
+  try { await checkFallbackServices([], live.port, line => lines.push(line), ['opencode', 'kilo'], { limit: 300, interval: 50 }); }
   finally { await live.close(); }
-  expect(lines).toEqual(['opencode: grunt is still preparing this adapter; waiting', 'opencode: FAIL — grunt returned HTTP 503', 'freebuff: FAIL — grunt returned HTTP 503']);
+  expect(lines).toEqual(['opencode: grunt is still preparing this adapter; waiting', 'opencode: FAIL — grunt returned HTTP 503', 'kilo: FAIL — grunt returned HTTP 503']);
   expect(calls).toBeGreaterThan(1);
 });
 it('names a unit override whose GRUNT_SOURCES lacks an adapter and leaves it unchanged', async () => {
@@ -315,17 +315,17 @@ it('names a unit override whose GRUNT_SOURCES lacks an adapter and leaves it unc
     ? 'GRUNT_DAEMON=1 GRUNT_PORT=8788 GRUNT_SOURCES=codex,opencode,kilo PATH=/usr/bin\n'
     : `${other} ${dropIn}\n`);
   const lines: string[] = [], unavailable: string[] = [];
-  await checkServiceSources(unavailable, line => lines.push(line), ['freebuff', 'opencode'], () => serviceSources(run));
-  expect(lines).toEqual([`freebuff: FAIL — ${dropIn} sets GRUNT_SOURCES=codex,opencode,kilo, which lacks freebuff. Setup does not edit it; add freebuff there or remove that setting, then run: systemctl --user daemon-reload && systemctl --user restart grunt.service`]);
-  expect(unavailable).toEqual(['freebuff']);
+  await checkServiceSources(unavailable, line => lines.push(line), ['zro', 'opencode'], () => serviceSources(run));
+  expect(lines).toEqual([`zro: FAIL — ${dropIn} sets GRUNT_SOURCES=codex,opencode,kilo, which lacks zro. Setup does not edit it; add zro there or remove that setting, then run: systemctl --user daemon-reload && systemctl --user restart grunt.service`]);
+  expect(unavailable).toEqual(['zro']);
   expect(await readFile(dropIn, 'utf8')).toBe(content);
   expect(run.mock.calls.map(c => c[0])).toEqual([['show', 'grunt.service', '-p', 'Environment', '--value'], ['show', 'grunt.service', '-p', 'DropInPaths', '--value']]);
   await checkServiceSources(unavailable, line => lines.push(line), ['opencode'], async () => undefined);
   expect(lines).toHaveLength(1);
   // An adapter that setup already marked unavailable still gets the override named.
-  await checkServiceSources(unavailable, line => lines.push(line), ['freebuff'], () => serviceSources(run));
-  expect(lines[1]).toContain(`${dropIn} sets GRUNT_SOURCES=codex,opencode,kilo, which lacks freebuff`);
-  expect(unavailable).toEqual(['freebuff']);
+  await checkServiceSources(unavailable, line => lines.push(line), ['zro'], () => serviceSources(run));
+  expect(lines[1]).toContain(`${dropIn} sets GRUNT_SOURCES=codex,opencode,kilo, which lacks zro`);
+  expect(unavailable).toEqual(['zro']);
 });
 
 it('uses the primary Grunt source setting and names its overriding file', async () => {
@@ -342,7 +342,7 @@ it('uses the primary Grunt source setting and names its overriding file', async 
 });
 
 it('passes the live check when the model list takes longer than one second', async () => {
-  const slow: Source = { ...fake('freebuff'), available: async () => { await new Promise(resolve => setTimeout(resolve, 1500)); return true; } };
+  const slow: Source = { ...fake('opencode'), available: async () => { await new Promise(resolve => setTimeout(resolve, 1500)); return true; } };
   const live = await service(new Sources([slow]));
   try { await checkService(live.port, 10000); } finally { await live.close(); }
 }, 15000);
@@ -552,7 +552,7 @@ it('uses one Squire client across default setup and closes it after verification
   expect(close).toHaveBeenCalledOnce();
 });
 
-it.each(['freebuff', 'apinex'])('rejects explicitly adding retired %s before any sign-in', async id => {
+it.each(['apinex', 'clixad'])('rejects explicitly adding retired %s before any sign-in', async id => {
   const actions = stubActions([]);
   await expect(wizard(id, actions)).rejects.toThrow(`${id} routing is disabled`);
   expect(actions.connectSquire).not.toHaveBeenCalled();
@@ -606,7 +606,7 @@ it('gives add the live registry hints, as setup has', async () => {
 it('keeps an already approved sharing source when adding a supported provider', async () => {
   await recordDataSharingConsent(consentDir, sharingIds());
   const actions = stubActions([], {
-    installedSources: async () => 'freebuff,opencode,kilo,tokenharbor',
+    installedSources: async () => 'apinex,opencode,kilo,tokenharbor',
     approveDataSharing
   });
   await wizard('zro', actions);
@@ -626,7 +626,7 @@ it.each(['refused', 'quota'] as const)('does not retry a settled %s provider whi
   expect(unavailable).toEqual(['opencode']);
 });
 
-it.each(['https://example.test/v1', 'groq', 'cerebras', 'unknown'])('rejects an unsupported provider before setup (%s)', async input => {
+it.each(['https://example.test/v1', 'groq', 'cerebras', 'unknown', 'freebuff'])('rejects an unsupported provider before setup (%s)', async input => {
   const actions = stubActions([]);
   await expect(wizard(input, actions)).rejects.toThrow('Choose a supported provider');
   expect(actions.preflight).not.toHaveBeenCalled();

@@ -97,7 +97,6 @@ const policies: Readonly<Record<string, QuotaPolicy>> = {
     documentation: 'https://kilo.ai/docs/gateway/usage-and-billing' },
   nvidia: { refill: 'provider-reported', detail: 'NVIDIA lists a free endpoint. The exact quota depends on the active entitlement.',
     documentation: 'https://build.nvidia.com/deepseek-ai/deepseek-v4.1-flash/build' },
-  freebuff: { refill: 'disabled', detail: 'Routing is disabled.', documentation: 'https://www.freebuff.com/' },
   apinex: { refill: 'disabled', detail: 'The recurring free offer was retired from Grunt routing.', documentation: 'https://apinex.ai/' },
   exaone: { refill: 'provider-reported',
     detail: 'EXAONE enforces per-second, per-minute, and per-day request limits reported via x-{window}-rate-limit and x-{window}-rate-limit-remaining headers, with optional retry-after headers on HTTP 429. Opting into training-data analysis raises the daily allowance but is not required.',

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## 0.10.46 — 2026-12-06
+
+- Forward `tool_choice` constraints across OpenAI-compatible adapters (#398, `c46abe9`).
+- Honor a declarative app's `timeoutMs` for the first-output deadline, and update the Hermes free model (#399, `0c92e52`).
+- Accept Mistral Vibe 3.1.2 MCP tool effects and discovery entries (#400, `ae021c7`).
+
 ## 0.10.45 — 2026-12-06
 
 - Route with pure Thompson sampling and add an experimental model gate: `GRUNT_EXPERIMENTAL_MODELS=1` also routes to trial-graded models (#395, `386ebb2`).

@@ -70,15 +70,16 @@ it.each([
 
 it('ignores removed sources recorded by an older managed service and keeps its supported routes', async () => {
   const path = await directory();
-  const serviceSources = ['opencode', 'freellmapi', 'dots'];
+  const serviceSources = ['opencode', 'freebuff', 'freellmapi', 'dots'];
   await writeFile(join(path, AUTOMATIC_POOL_FILE), JSON.stringify({
     version: 1, mode: 'automatic', serviceSources,
-    selectedSources: ['opencode', 'freellmapi', 'dots', 'antseed-vikey']
+    selectedSources: ['opencode', 'freebuff', 'freellmapi', 'dots', 'antseed-vikey']
   }), { mode: 0o600 });
   const sources = configure({ GRUNT_CONFIG_DIR: path, GRUNT_DAEMON: '1', GRUNT_SOURCES: serviceSources.join(',') },
     () => ({ ...legacyReflectionBeamRegistry, adapters: legacyReflectionBeamRegistry.adapters.filter(adapter => curated.includes(adapter.id)) }));
   try {
     expect(sources.sources.map(source => source.id)).toEqual(['opencode', 'antseed-vikey', 'kilo', 'beatapi']);
+    expect(sources.status().sources.map(source => source.id)).not.toContain('freebuff');
   } finally { await sources.close(); }
 });
 
