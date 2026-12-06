@@ -56,7 +56,7 @@ import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDead
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
-import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, withEnding } from './source-contract.js';
+import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolChoice, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
@@ -1159,10 +1159,12 @@ export class DeclarativeApi implements Source {
       if (config.verifyTokenUsage && (!count(usage.prompt_tokens) || !usage.prompt_tokens || !count(usage.completion_tokens)
         || maxTokens !== undefined && usage.completion_tokens > maxTokens)) throw new Error('Invalid completion usage');
     };
+    const toolChoice = upstreamToolChoice(request);
     const payload = JSON.stringify({
       model: selected,
       messages,
       tools: request.tools.length ? request.tools : undefined,
+      ...(toolChoice ? { tool_choice: toolChoice } : {}),
       stream: Boolean(config.stream),
       ...(config.stream ? { stream_options: { include_usage: true } } : {}),
       max_tokens: maxTokens,

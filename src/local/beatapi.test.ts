@@ -354,3 +354,30 @@ it('accepts every tool of a recorded Claude Code request', async () => {
     expect(f.calls.some(call => call.url.endsWith('/chat/completions') && JSON.parse(String(call.init?.body)).tools.length === claudeCodeRequest(0).tools.length)).toBe(true);
   }
 });
+
+it('forwards required and named tool_choice upstream on BeatAPI and omits it for auto or empty tools', async () => {
+  const tool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } };
+  const call = { id: 'call_beat_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
+  for (const [choice, expected] of [
+    ['required', 'required'],
+    [{ type: 'function', function: { name: 'read_file' } }, { type: 'function', function: { name: 'read_file' } }],
+    ['auto', undefined]
+  ] as const) {
+    const f = fixture(completion({ choices: [{ finish_reason: expected ? 'tool_calls' : 'stop', message: expected ? { content: null, tool_calls: [call] } : { content: 'ok' } }] }));
+    const app = createLocalApp(new Sources([f.source]));
+    const res = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'beatapi', messages: [{ role: 'user', content: 'hello' }], tools: [tool], tool_choice: choice })
+    });
+    expect(res.status).toBe(200);
+    const post = f.calls.find(c => c.init?.method === 'POST')!;
+    const payload = JSON.parse(String(post.init!.body)) as Record<string, unknown>;
+    if (expected === undefined) expect(payload).not.toHaveProperty('tool_choice');
+    else expect(payload.tool_choice).toEqual(expected);
+  }
+  const fEmpty = fixture();
+  await fEmpty.source.complete({ ...request(), tools: [], expectedFunctionCall: { name: 'read_file' } }, new AbortController().signal);
+  const emptyPost = fEmpty.calls.find(c => c.init?.method === 'POST')!;
+  expect(JSON.parse(String(emptyPost.init!.body))).not.toHaveProperty('tool_choice');
+});
