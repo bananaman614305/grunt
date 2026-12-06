@@ -10,7 +10,7 @@ const directories: string[] = [];
 afterEach(async () => { vi.unstubAllEnvs(); await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 const receipt = () => ({ version: 1 as const, plan: 'Free' as const, payAsYouGo: false as const, paymentMethodPresent: false as const, purchasedCredits: 0 as const, checkedAt: new Date().toISOString() });
 const request = (text = 'hello'): ModelRequest => ({ model: 'mistral-vibe', messages: [{ role: 'user', content: text }], tools: [], cwd: tmpdir(), stream: false });
-async function fixture(mode = 'answer', nativeStop = '') {
+async function fixture(mode = 'answer', nativeStop = '', options: { mcpToolProxy?: boolean } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'mistral-vibe-test-')); directories.push(directory);
   const paths = mistralVibePaths(directory); await mkdir(join(paths.home, 'bin'), { recursive: true, mode: 0o700 }); await chmod(paths.home, 0o700);
   await writeFile(join(paths.home, '.env'), 'MISTRAL_API_KEY=synthetic-private-vibe-key\n', { mode: 0o600 }); await writeMistralVibeFreePlanReceipt(directory, receipt());
@@ -66,7 +66,7 @@ process.stdout.write(mode==='malformed'?'not json':JSON.stringify(history),()=>p
 }
 run().catch(()=>process.exit(1));
 `}`, { mode: 0o700 });
-  return { directory, paths, snapshot, source: new MistralVibe({ directory, timeout: 5000 }) };
+  return { directory, paths, snapshot, source: new MistralVibe({ directory, timeout: 5000, ...options }) };
 }
 it('uses only the fixed native Free model, private prompt files, and native usage for large prompts', async () => {
   const f = await fixture(); vi.stubEnv('MISTRAL_API_KEY', 'unrelated-paid-shell-key'); vi.stubEnv('VIBE_COMPACTION_MODEL', '{"name":"mistral-medium-latest","provider":"mistral"}');
@@ -107,8 +107,81 @@ it('starts in a fresh workspace with the project rules and sends only the latest
     expect(sent.args).toContain('--disabled-tools');
   } finally { await f.source.close(); }
 });
-it('uses MCP through Grunt to return a client tool result without prompt framing', async () => {
-  const f = await fixture('tools');
+it('routes plain chat only by default, skips automatic tool routing, and refuses explicit tools and tool history without spawning vibe', async () => {
+  const f = await fixture();
+  const backup = { id: 'backup', supportsFunctionTools: true, available: async () => true,
+    complete: vi.fn(async () => ({ text: 'routed to backup' })) };
+  const pool = new Sources([f.source, backup]);
+  const app = createLocalApp(pool);
+  const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: {
+    type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false
+  } } }];
+  const call = { id: 'call_1', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"README.md"}' } };
+  const send = (body: Record<string, unknown>) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+  });
+  try {
+    expect(f.source.supportsFunctionTools).toBe(false);
+    expect(await pool.available(f.source)).toBe(true);
+    expect(await pool.available(backup)).toBe(true);
+
+    const status = await (await app.request('http://127.0.0.1:8788/v1/status')).json() as { sources: Record<string, unknown>[] };
+    expect(status.sources.find(row => row.id === 'mistral-vibe')).toMatchObject({
+      routable: true,
+      supportsFunctionTools: false,
+      toolRoutable: false
+    });
+
+    const auto = await send({ model: 'grunt', messages: [{ role: 'user', content: 'Read README.md' }], tools });
+    expect(auto.status).toBe(200);
+    expect((await auto.json()).choices[0].message.content).toBe('routed to backup');
+    expect(backup.complete).toHaveBeenCalledOnce();
+
+    const explicitTools = await send({ model: 'mistral-vibe', messages: [{ role: 'user', content: 'Read README.md' }], tools });
+    expect(explicitTools.status).toBe(424);
+    expect(await explicitTools.json()).toMatchObject({ error: { code: 'refused', message: expect.stringContaining('Mistral Vibe supports text only') } });
+
+    await expect(f.source.complete({
+      ...request(),
+      messages: [
+        { role: 'user', content: 'Read README.md' },
+        { role: 'assistant', content: '', tool_calls: [call] }
+      ]
+    }, AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused', diagnostics: { failureReason: 'request_tools' } });
+
+    await expect(f.source.complete({
+      ...request(),
+      messages: [
+        { role: 'user', content: 'Read README.md' },
+        { role: 'tool', tool_call_id: call.id, content: 'file contents' }
+      ]
+    }, AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'refused', diagnostics: { failureReason: 'request_tools' } });
+
+    const explicitHistory = await send({
+      model: 'mistral-vibe',
+      messages: [
+        { role: 'user', content: 'Read README.md' },
+        { role: 'assistant', content: '', tool_calls: [call] },
+        { role: 'tool', tool_call_id: call.id, content: 'file contents' }
+      ]
+    });
+    expect(explicitHistory.status).toBe(424);
+    expect(await explicitHistory.json()).toMatchObject({ error: { code: 'refused', message: expect.stringContaining('Mistral Vibe supports text only') } });
+
+    // None of the tool or tool-history requests spawned the Vibe CLI.
+    await expect(readFile(f.snapshot, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const plain = await send({ model: 'mistral-vibe', messages: [{ role: 'user', content: 'Say hello.' }] });
+    expect(plain.status).toBe(200);
+    expect((await plain.json()).choices[0].message.content).toBe('hello from GLM');
+    const sent = JSON.parse(await readFile(f.snapshot, 'utf8'));
+    expect(sent.args.slice(0, 4)).toEqual(['--model', MISTRAL_VIBE_MODEL, '--disabled-tools', '*']);
+    expect(sent.enableMcp).toBe('false');
+  } finally { await pool.close(); }
+});
+
+it('uses MCP through Grunt to return a client tool result without prompt framing when opted in', async () => {
+  const f = await fixture('tools', '', { mcpToolProxy: true });
   const tools = [{ type: 'function', function: { name: 'read_file', parameters: {
     type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false
   } } }];
@@ -154,8 +227,7 @@ it('falls back when a native completion hits the output limit without usable tex
   const backup = { id: 'backup', supportsFunctionTools: true, available: async () => true,
     complete: vi.fn(async () => ({ text: 'usable answer' })) };
   const pool = new Sources([f.source, backup]);
-  const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object' } } }];
-  const payload = { ...request(' word'.repeat(35_000)), model: 'grunt', tools, maxTokens: 4096 };
+  const payload = { ...request(' word'.repeat(35_000)), model: 'grunt', maxTokens: 4096 };
   try {
     await expect(pool.complete(payload, AbortSignal.timeout(5000))).resolves.toEqual({ text: 'usable answer' });
     expect(backup.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ messages: payload.messages }), expect.any(AbortSignal));
@@ -248,7 +320,7 @@ it('scrubs case-insensitive native and nested environment overrides before setti
   expect(env.VIBE_HOME).toBe('/private/config/mistral-vibe');
 });
 it.each(['deadline', 'shutdown'])('classifies %s correctly during a pending native MCP turn', async mode => {
-  const f = await fixture('hang'), source = new MistralVibe({ directory: f.directory, timeout: mode === 'deadline' ? 150 : 5000 });
+  const f = await fixture('hang'), source = new MistralVibe({ directory: f.directory, timeout: mode === 'deadline' ? 150 : 5000, mcpToolProxy: true });
   const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object' } } }];
   try {
     const result = source.complete({ ...request(), tools }, AbortSignal.timeout(5000)).catch(error => error);
@@ -291,7 +363,7 @@ it('accepts Vibe 3.1.2 MCP discovery, mcp_grunt tool effects, and policy-denied 
 });
 
 it('calls both read-file and read_file in the same Vibe session with collision-free aliases', async () => {
-  const f = await fixture('tools-pair');
+  const f = await fixture('tools-pair', '', { mcpToolProxy: true });
   const params = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false };
   const tools = ['read-file', 'read_file'].map(name => ({ type: 'function', function: { name, parameters: params } }));
   const payload = { ...request('Read both files.'), tools };
@@ -353,7 +425,7 @@ it.each([
   ['resumed required cutoff', 'resumed', 'required'],
   ['resumed named cutoff', 'resumed', { type: 'function', function: { name: 'apply_edit' } }]
 ] as const)('returns 503 upstream when %s finishes without the forced tool call', async (_label, phase, toolChoice) => {
-  const f = await fixture(phase === 'initial' ? 'answer' : 'tools-length', 'length');
+  const f = await fixture(phase === 'initial' ? 'answer' : 'tools-length', 'length', { mcpToolProxy: true });
   const params = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false };
   const tools = ['read_file', 'apply_edit'].map(name => ({ type: 'function', function: { name, parameters: params } }));
   const pool = new Sources([f.source]);
