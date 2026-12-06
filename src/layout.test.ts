@@ -12,6 +12,9 @@ it("tracks only the local app, packaged skill, proof adapters, static site, regi
   files.add("registry/models.json");
   files.add("registry/mcp-tool-proxies.json");
   files.add("registry/v5-apps.json");
+  files.add("proof/opencode-acceptance.mjs");
+  files.add("proof/opencode-acceptance-request.json");
+  files.add("proof/opencode-wire.mjs");
   files.add("scripts/build.mjs");
   files.add("scripts/build-signals.mjs");
   files.add("scripts/fleet-report.mjs");

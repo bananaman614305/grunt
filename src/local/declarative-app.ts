@@ -9,6 +9,7 @@ import {
   ID_PATTERN,
   admittedModels,
   disabledAdapters,
+  hasShippedAppMigration,
   isDeclarativeAppAdapter,
   knownAdapters,
   safePublicHttpsOrigin,
@@ -16,7 +17,7 @@ import {
 } from '../registry.js';
 import type { Adapter, DeclarativeAppAdapter, DeclarativeAppErrorPatterns, DeclarativeAppOneshotOutput, DeclarativeAppTransport, Registry } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
-import { openAcpClient } from './acp-client.js';
+import { acpDiagnosticError, openAcpClient } from './acp-client.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import {
   appSandboxPaths,
@@ -45,10 +46,11 @@ import { LocalHttpApp } from './declarative-app-http.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
 import { McpToolProxy, withCopilotMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
+import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { SetupRefusal } from './setup-failure.js';
-import { SourceError, completionEnding, noModelRefusal, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
+import { SourceError, completionEnding, isHostedSearchToolType, noModelRefusal, preventReplay, replayTimeout, requestRefusal, withEnding } from './source-contract.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 import { stripAnsi as stripAnsiCodes } from './process-utils.js';
 import { DEFAULT_TERMINAL_SIGN_IN_TIMEOUT_MS, runTerminalSignIn } from './terminal-sign-in.js';
@@ -345,6 +347,11 @@ export interface DeclarativeAppOptions {
   adapter?: () => DeclarativeAppAdapter | undefined;
   now?: () => number;
   backend?: SandboxBackend;
+  installOnDemand?: () => Promise<boolean>;
+  prepare?: (adapter: DeclarativeAppAdapter, signal: AbortSignal) => Promise<DeclarativeAppAdapter>;
+  launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean, hostWorkspace: string,
+    hasClientTools: boolean) => Promise<Record<string, string>>;
+  beforeAcpPrompt?: (hostWorkspace: string) => Promise<void>;
   terminalTimeoutMs?: number;
 }
 
@@ -364,7 +371,7 @@ export class DeclarativeApp implements Source {
   private readonly http = new LocalHttpApp();
 
   constructor(readonly id: string, private options: DeclarativeAppOptions = {}) {
-    if (!ID_PATTERN.test(id) || knownAdapters.has(id) || disabledAdapters.has(id)) {
+    if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !hasShippedAppMigration(id) || disabledAdapters.has(id)) {
       throw new Error(`Invalid declarative app id: ${id}`);
     }
   }
@@ -388,6 +395,10 @@ export class DeclarativeApp implements Source {
     return this.entry()?.declarativeApp.transport.type === 'local-http';
   }
 
+  get respectQuotaCooldown(): boolean {
+    return this.entry()?.declarativeApp.transport.type === 'acp';
+  }
+
   get inferenceOnly(): boolean {
     return this.entry()?.declarativeApp.execution === 'inference';
   }
@@ -409,7 +420,7 @@ export class DeclarativeApp implements Source {
     } catch { return false; }
   }
 
-  private async ready(signal: AbortSignal): Promise<{ adapter: DeclarativeAppAdapter; binaryRelPath: string }> {
+  private async ready(signal: AbortSignal, probing = false): Promise<{ adapter: DeclarativeAppAdapter; binaryRelPath?: string }> {
     signal.throwIfAborted();
     const adapter = this.entry();
     if (!adapter || declarativeAppRetired(adapter, this.now)) {
@@ -419,20 +430,32 @@ export class DeclarativeApp implements Source {
     if (!dataSharingAccepted(this.id, [policy])) {
       throw new SourceError('refused', `${this.id} data sharing is not approved; rerun usegrunt setup`);
     }
-    const state = await readAppState(this.id, this.directory);
+    let state = await readAppState(this.id, this.directory);
     const paths = appSandboxPaths(this.id, this.directory);
+    const needsInstall = !state || state.installerFingerprint !== installerFingerprint(adapter.declarativeApp.installer)
+      || !(await resolveInstalledBinary(paths.pkg, state.binaryRelPath));
+    if (needsInstall && !await this.options.installOnDemand?.()) {
+      throw new SourceError('not_installed', `${this.id} sandboxed app is not installed; run usegrunt add ${this.id}`);
+    }
+    const prepared = this.options.prepare ? await this.options.prepare(adapter, signal) : adapter;
+    if (needsInstall) {
+      if (probing) return { adapter: prepared };
+      state = (await installDeclarativeApp(this.id, adapter.declarativeApp.installer, {
+        directory: this.directory, signal, ...(this.options.backend ? { backend: this.options.backend } : {}),
+      })).state;
+    }
     if (!state || state.installerFingerprint !== installerFingerprint(adapter.declarativeApp.installer)
       || !(await resolveInstalledBinary(paths.pkg, state.binaryRelPath))) {
       throw new SourceError('not_installed', `${this.id} sandboxed app is not installed; run usegrunt add ${this.id}`);
     }
     const authed = await checkAppAuth(adapter, this.directory, state.binaryRelPath, signal, this.options.backend);
     if (!authed) throw new SourceError('logged_out', `${this.id} app login is missing or expired; run usegrunt add ${this.id}`);
-    return { adapter, binaryRelPath: state.binaryRelPath };
+    return { adapter: prepared, binaryRelPath: state.binaryRelPath };
   }
 
   async available(caller?: AbortSignal): Promise<boolean> {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15000), ...(caller ? [caller] : [])]);
-    try { await this.ready(signal); return true; }
+    try { await this.ready(signal, true); return true; }
     catch { return false; }
   }
 
@@ -460,8 +483,18 @@ export class DeclarativeApp implements Source {
       && (request.tools.length || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length)))) {
       throw requestRefusal(`${this.id} supports text only`);
     }
-    if (execution === 'inference' && request.tools.some(tool => tool.type !== 'function')) {
-      throw requestRefusal(`${this.id} supports function tools only`, 'request_tools');
+    if (execution === 'inference') {
+      const forwardsCustom = initial.declarativeApp.mcpToolProxy === 'acp-http';
+      if (forwardsCustom && request.tools.some(tool => tool.type === 'function' || tool.type === 'custom')) {
+        // Codex can execute the client tools locally. Its hosted search tools
+        // have no client-side handler to expose over MCP.
+        request = { ...request, tools: request.tools.filter(tool => !isHostedSearchToolType(tool.type)) };
+      }
+      const unsupported = request.tools.find(tool => tool.type !== 'function' && !(forwardsCustom && tool.type === 'custom'));
+      if (unsupported) {
+        const name = 'name' in unsupported && typeof unsupported.name === 'string' ? unsupported.name : unsupported.type;
+        throw requestRefusal(`${this.id} does not support tool "${name}"`);
+      }
     }
 
     const transportType = initial.declarativeApp.transport.type;
@@ -480,16 +513,16 @@ export class DeclarativeApp implements Source {
       if (this.shutdown.signal.aborted) throw new SourceError('cancelled', `${this.id} stopped during shutdown`);
       throw replayTimeout(`${this.id} request timed out`, true);
     }
+    const native = initial.declarativeApp.mcpToolProxy;
+    if (native && dataSharingAccepted(this.id, [declarativeAppDataSharingPolicy(initial)])) {
+      const resumed = this.proxy.resume(request, signal);
+      if (resumed) return resumed;
+    }
     const { adapter, binaryRelPath } = await this.ready(signal);
     if (adapter.model && dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(adapter.model)) {
       throw noModelRefusal(`${this.id} has no admitted live model`);
     }
-
-    const native = adapter.declarativeApp.mcpToolProxy;
-    if (native) {
-      const resumed = this.proxy.resume(request, signal);
-      if (resumed) return resumed;
-    }
+    if (!binaryRelPath) throw new SourceError('not_installed', `${this.id} app is not installed`);
     const prompt = cliPrompt(request) ?? '';
     if (transportType !== 'local-http' && !prompt.trim()) throw new SourceError('upstream', `Empty prompt for ${this.id}`);
     const paths = await prepareAppDirectories(this.id, this.directory);
@@ -526,7 +559,8 @@ export class DeclarativeApp implements Source {
         homeDir: paths.home,
         workDir: reqDir,
         extraRuntimeMounts: mounts,
-        ...(adapter.declarativeApp.env ? { env: adapter.declarativeApp.env } : {})
+        env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir, request.tools.length > 0)
+          ?? adapter.declarativeApp.env ?? {},
       };
       const binInSandbox = join(visible.pkg, binaryRelPath);
 
@@ -606,65 +640,94 @@ export class DeclarativeApp implements Source {
         }
         rawText = await tui(signal);
       } else {
-        // ACP over stdio inside sandbox
         const transport = adapter.declarativeApp.transport;
-        const child = await spawnSandboxed(binInSandbox, transport.args, spec, {
-          stdio: ['pipe', 'pipe', 'pipe'],
-          backend
-        });
-        const client = await openAcpClient(binInSandbox, transport.args, {
-          source: this.id,
-          label: adapter.declarativeApp.name ?? this.id,
-          cwd: reqDir,
-          env: {},
-          signal,
-          timeoutMs,
-          forbidToolCalls: execution === 'inference',
-          spawnChild: () => child
-        });
-        try {
-          await client.request('initialize', {
-            protocolVersion: 1,
-            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-            clientInfo: { name: 'grunt', version: 'declarative-app-v1' }
+        const run = async (runSignal: AbortSignal, endpoint?: McpToolEndpoint): Promise<Completion> => {
+          const child = await spawnSandboxed(binInSandbox, transport.args, spec, {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            backend
           });
-          const session = object(await client.request('session/new', {
-            cwd: visible.work,
-            mcpServers: [],
-            ...(transport.mode ? { mode: transport.mode } : {}),
-            ...(transport.modelOption ? { modelOptionId: transport.modelOption } : {})
-          }));
-          if (typeof session.sessionId !== 'string' || !SAFE_SESSION_ID.test(session.sessionId)) {
-            throw new SourceError('upstream', `${this.id} returned an invalid ACP session`);
-          }
-          dispatched = true;
-          const result = object(await client.request('session/prompt', {
-            sessionId: session.sessionId,
-            prompt: [{ type: 'text', text: prompt }]
-          }));
-          if (result.stopReason === 'refusal') throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
-          if (result.stopReason !== 'end_turn' && result.stopReason !== 'max_tokens') {
-            throw new SourceError('upstream', `${this.id} did not return a complete ACP response`);
-          }
-          let collected = '';
-          for (const notification of client.notifications) {
-            const params = object(notification.params), update = object(params.update), content = object(update.content);
-            if (params.sessionId !== session.sessionId) continue;
-            if (update.sessionUpdate === 'agent_message_chunk' && content.type === 'text' && typeof content.text === 'string') {
-              collected += content.text;
+          const client = await openAcpClient(binInSandbox, transport.args, {
+            source: this.id,
+            label: adapter.declarativeApp.name ?? this.id,
+            cwd: reqDir,
+            env: {},
+            signal: runSignal,
+            // The proxy bounds each request and owns the idle timeout while
+            // the client is running a tool between requests.
+            timeoutMs: endpoint ? false : timeoutMs,
+            forbidToolCalls: execution === 'inference' && !endpoint,
+            ...(transport.errors ? { classifyError: sample => classifyCliError(this.id, sample, transport.errors) } : {}),
+            classifyDiagnostics: sample => {
+              if (!dispatched) return;
+              const diagnostic = acpDiagnosticError(this.id, sample);
+              if (diagnostic || !transport.errors) return diagnostic;
+              const error = classifyCliError(this.id, sample, transport.errors);
+              return error.code === 'upstream' ? undefined : error;
+            },
+            spawnChild: () => child
+          });
+          const unregister = registerAppTransport(paths, () => client.close());
+          try {
+            await client.request('initialize', {
+              protocolVersion: 1,
+              clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+              clientInfo: { name: 'grunt', version: 'declarative-app-v1' }
+            });
+            const session = object(await client.request('session/new', {
+              cwd: visible.work,
+              mcpServers: endpoint ? [{ type: 'http', name: 'grunt', url: endpoint.url,
+                headers: Object.entries(endpoint.headers).map(([name, value]) => ({ name, value })) }] : [],
+              ...(transport.mode ? { mode: transport.mode } : {}),
+              ...(transport.modelOption ? { modelOptionId: transport.modelOption } : {})
+            }));
+            if (typeof session.sessionId !== 'string' || !SAFE_SESSION_ID.test(session.sessionId)) {
+              throw new SourceError('upstream', `${this.id} returned an invalid ACP session`);
             }
+            if (transport.modelProvider) {
+              if (!adapter.model) throw new SourceError('refused', `${this.id} has no approved model`);
+              await client.request('session/set_config_option', {
+                sessionId: session.sessionId, configId: 'model', value: `${transport.modelProvider}/${adapter.model}`,
+              });
+            }
+            await this.options.beforeAcpPrompt?.(reqDir);
+            dispatched = true;
+            const result = object(await client.request('session/prompt', {
+              sessionId: session.sessionId,
+              prompt: [{ type: 'text', text: prompt }]
+            }));
+            if (result.stopReason === 'refusal') throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
+            if (result.stopReason !== 'end_turn' && result.stopReason !== 'max_tokens') {
+              throw new SourceError('upstream', `${this.id} did not return a complete ACP response`);
+            }
+            let collected = '';
+            for (const notification of client.notifications) {
+              const params = object(notification.params), update = object(params.update), content = object(update.content);
+              if (params.sessionId !== session.sessionId) continue;
+              if (update.sessionUpdate === 'agent_message_chunk' && content.type === 'text' && typeof content.text === 'string') {
+                collected += content.text;
+              }
+            }
+            if (!collected.trim() && result.stopReason !== 'max_tokens') {
+              throw new SourceError('upstream', `${this.id} returned no ACP assistant text`);
+            }
+            if (result.stopReason === 'max_tokens') {
+              return withEnding({ text: collected, finishReason: 'length', free: true }, completionEnding(result.stopReason, undefined, false));
+            }
+            return { text: collected, ...(adapter.model ? { servedModel: adapter.model } : {}), free: true };
+          } finally {
+            unregister();
+            await client.close().catch(() => {});
           }
-          if (!collected.trim() && result.stopReason !== 'max_tokens') {
-            throw new SourceError('upstream', `${this.id} returned no ACP assistant text`);
-          }
-          if (result.stopReason === 'max_tokens') {
-            return withEnding({ text: collected, finishReason: 'length', free: true }, completionEnding(result.stopReason, undefined, false));
-          }
-          rawText = collected;
-          newSessionId = session.sessionId;
-        } finally {
-          await client.close().catch(() => {});
+        };
+        if (native === 'acp-http' && request.tools.length) {
+          const completion = this.proxy.start(request, signal, timeoutMs, async (endpoint, lifetime) => {
+            try { return await run(lifetime, endpoint); }
+            finally { await rm(reqDir, { recursive: true, force: true }).catch(() => {}); }
+          });
+          proxyOwnsDirectory = true;
+          return await completion;
         }
+        return await run(signal);
       }
 
       saveSession(newSessionId);
@@ -695,6 +758,7 @@ export class DeclarativeApp implements Source {
         if (native === 'copilot-http') {
           return reply(await withCopilotMcpConfig(reqDir, visibleWork, endpoint, lifetime, run));
         }
+        if (typeof native !== 'object') throw new SourceError('upstream', 'MCP entry does not match its transport');
         const session = () => withMcpConfigFile(reqDir, native.path, endpoint, lifetime, runSignal => run([], runSignal));
         // A terminal app shares its home with plain runs, so one run uses it at a time.
         return reply(adapter.declarativeApp.transport.type === 'pty-tui'
@@ -739,6 +803,7 @@ export async function setupDeclarativeApp(
     connect?: () => Promise<void>;
     signal?: AbortSignal;
     background: boolean;
+    verifyAccess?(signal: AbortSignal): Promise<void>;
     force?: boolean;
     fetcher?: typeof fetch;
     now?: () => number;
@@ -774,6 +839,12 @@ export async function setupDeclarativeApp(
       throw new Error(`${adapter.id} CLI installation changed during setup. Run: usegrunt add ${adapter.id}`);
     }
     await seedAppHomeFiles(paths.home, adapter.declarativeApp.seedFiles);
+
+    if (auth.type === 'none' && options.verifyAccess) {
+      await options.verifyAccess(signal);
+      notify(`${adapter.id}: free model answered`);
+      return;
+    }
 
     // Strict single-login reuse: recheck under the lock so concurrent setup calls
     // never launch a second login.

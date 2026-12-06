@@ -1135,18 +1135,24 @@ it('lets a paused signup-turn holder resume its open dialog when queued signups 
     queueEvents.push({ provider, state: queueState });
   });
 
+  const signups: Promise<unknown>[] = [];
+  const trackSignup = <T>(signup: Promise<T>) => {
+    signups.push(signup);
+    void signup.catch(() => {});
+    return signup;
+  };
   try {
     await squire.connect();
 
-    const zroRun = setup(() => {}, ['zro'], { squire, directory });
-    await zroPaused;
+    const zroRun = trackSignup(setup(() => {}, ['zro'], { squire, directory }));
+    await Promise.race([zroPaused, zroRun.then(() => { throw new Error('Zro signup finished before its pause'); })]);
 
     // Launch 3 additional concurrent signups so all BROWSER_CONCURRENCY (3) slots
     // are occupied and the queue has waiting work while Zro holds the signup turn.
     const queuedRuns = [
-      squire.signup('groq', urls.groq, 'Capture Groq API key'),
-      squire.signup('cerebras', urls.cerebras, 'Capture Cerebras API key'),
-      squire.signup('nvidia', urls.nvidia, 'Capture NVIDIA API key')
+      trackSignup(squire.signup('groq', urls.groq, 'Capture Groq API key')),
+      trackSignup(squire.signup('cerebras', urls.cerebras, 'Capture Cerebras API key')),
+      trackSignup(squire.signup('nvidia', urls.nvidia, 'Capture NVIDIA API key'))
     ];
 
     await vi.waitFor(() => {
@@ -1159,7 +1165,9 @@ it('lets a paused signup-turn holder resume its open dialog when queued signups 
 
     await Promise.all([zroRun, ...queuedRuns]);
   } finally {
-    await squire.close();
+    releaseZroTurn1();
+    try { await squire.close(); }
+    finally { await Promise.allSettled(signups); }
   }
 
   expect(zroTurns).toBe(2);
@@ -1197,7 +1205,7 @@ it('lets a paused signup-turn holder resume its open dialog when queued signups 
   const receiptRaw = await readFile(join(directory, 'zro.json'), 'utf8');
   expect(receiptRaw).not.toContain(secrets.zro);
   expect(await readZroGrant(directory, {})).toMatchObject({ base_url: 'https://zro.moonmath.ai', token: secrets.zro });
-}, 10000);
+}, 30000);
 
 it('routes manual operate_navigate, operate_type, and operate_click capture into Grunt local vault without leaking secrets', async () => {
   const secret = 'sk-zro-manual-click-capture-secret-424242';

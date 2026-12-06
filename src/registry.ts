@@ -250,7 +250,9 @@ export type DeclarativeAppTransport =
       type: 'acp';
       args: string[];
       modelOption?: string;
+      modelProvider?: string;
       mode?: string;
+      errors?: DeclarativeAppErrorPatterns;
     }
   | {
       type: 'local-http';
@@ -289,7 +291,7 @@ export type DeclarativeAppTransport =
 // The file a oneshot-exec app with file input reads its prompt from, in the work directory.
 // Config paths compare against it case-insensitively for case-insensitive volumes.
 export const DECLARATIVE_APP_PROMPT_FILE = 'prompt.txt';
-export type DeclarativeAppMcpToolProxy = 'copilot-http' | { type: 'config-file'; path: string };
+export type DeclarativeAppMcpToolProxy = 'copilot-http' | 'acp-http' | { type: 'config-file'; path: string };
 
 export interface DeclarativeAppConfig {
   mcpToolProxy?: DeclarativeAppMcpToolProxy;
@@ -397,11 +399,11 @@ export function qualificationFingerprint(adapter: Adapter): string {
 function adapterModels(adapter: Adapter | undefined): string[] {
   return adapter?.models ?? (adapter?.model ? [adapter.model] : []);
 }
-// The models an adapter can actually dispatch. A DeclarativeApp with a pinned
-// `model` always sends that model even if `models` also lists others, and a
-// DeclarativeApi without catalog or offer-gate selection always sends `model`.
+// OpenCode selects from its live free pool. Other declarative apps and
+// declarative APIs without catalog or offer-gate selection use their pinned model.
 export function selectableModels(adapter: Adapter | undefined): string[] {
   if (!adapter) return [];
+  if (adapter.id === 'opencode') return adapterModels(adapter);
   if (isDeclarativeAppAdapter(adapter)) return adapter.model ? [adapter.model] : (adapter.models ?? []);
   if (isDeclarativeAdapter(adapter)) {
     const config = adapter.declarative;
@@ -503,6 +505,24 @@ export const knownAdapters = new Set(Object.keys(installers));
 const originalMigrations = new Set(['kenari', 'goedel', 'aperture-ai', 'openference', 'darus', 'millionseek']);
 const currentMigrations = new Set(['zro', 'tokenharbor', 'runcrate', 'cloudflare', 'fikra', 'reflection-beam']);
 export const migratedAdapters = new Set([...originalMigrations, ...currentMigrations]);
+// Ship app transitions in the client. Published legacy registries retain the
+// original installer so older daemons can continue to read the feed.
+const shippedApps: Readonly<Record<string, DeclarativeAppConfig>> = {
+  opencode: {
+    name: 'OpenCode free model pool',
+    execution: 'inference',
+    installer: { type: 'npm', package: 'opencode-ai', bin: 'opencode', version: '1.19.6', allowPostinstall: true },
+    auth: { type: 'none' },
+    transport: {
+      type: 'acp', args: ['acp'], modelProvider: 'opencode',
+    },
+    mcpToolProxy: 'acp-http',
+    disclosure: 'DeepSeek and GLM free routes have zero-retention and no-training policies. The pool also includes Big Pickle, whose collected data may be used for model improvement.',
+    policyVersion: '2026-11-15',
+    policyUrl: 'https://opencode.ai/docs/console/models/#privacy',
+  },
+};
+export const hasShippedAppMigration = (id: string) => Object.hasOwn(shippedApps, id);
 // Shipped adapters with kind "model"; the other shipped adapters are agents.
 export const modelAdapters = new Set(['kilo', 'nvidia', 'zro', 'tokenharbor', 'runcrate', 'apinex', 'livekit', 'pollinations', 'beatapi', 'nous', 'kenari', 'numes', 'goedel', 'crowllm', 'fikra', 'openference', 'darus', 'aperture-ai', 'reflection-beam', 'antseed-vikey', 'millionseek', 'freepi', 'ifm', 'cloudflare', 'gemini']);
 // Only the compatibility publishers use the capabilities of released validators.
@@ -917,6 +937,8 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
     if (d.execution !== 'inference') push('mcpToolProxy', 'requires an inference adapter');
     else if (d.mcpToolProxy === 'copilot-http') {
       if (transportType !== 'oneshot-exec') push('mcpToolProxy', 'requires copilot-http on an inference oneshot-exec adapter');
+    } else if (d.mcpToolProxy === 'acp-http') {
+      if (transportType !== 'acp') push('mcpToolProxy', 'requires an inference ACP adapter');
     } else if (!proxy || proxy.type !== 'config-file' || Object.keys(proxy).some(key => key !== 'type' && key !== 'path')
       || !safeRelFilePath(proxy.path) || String(proxy.path).split('/')[0]!.toLowerCase() === DECLARATIVE_APP_PROMPT_FILE
       || (transportType !== 'oneshot-exec' && transportType !== 'pty-tui')) {
@@ -1076,9 +1098,10 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
       if (out.eventTypeValue !== undefined && (!nonBlank(out.eventTypeValue) || out.eventTypeValue.length > 64 || CONTROL_CHARS.test(out.eventTypeValue))) push('transport.output.eventTypeValue', 'must be a short non-blank string');
     }
   } else if (transport.type === 'acp') {
-    for (const key of Object.keys(transport)) if (!['type', 'args', 'modelOption', 'mode'].includes(key)) push(`transport.${key}`, 'unknown transport field');
+    for (const key of Object.keys(transport)) if (!['type', 'args', 'modelOption', 'modelProvider', 'mode', 'errors'].includes(key)) push(`transport.${key}`, 'unknown transport field');
     if (!safeArgList(transport.args, 32)) push('transport.args', 'must be a list of safe CLI arguments');
     if (transport.modelOption !== undefined && (!nonBlank(transport.modelOption) || transport.modelOption.length > 128 || CONTROL_CHARS.test(transport.modelOption))) push('transport.modelOption', 'must be a non-blank string');
+    if (transport.modelProvider !== undefined && (typeof transport.modelProvider !== 'string' || !ID_PATTERN.test(transport.modelProvider))) push('transport.modelProvider', 'must be a provider ID');
     if (transport.mode !== undefined && (!nonBlank(transport.mode) || transport.mode.length > 64 || CONTROL_CHARS.test(transport.mode))) push('transport.mode', 'must be a non-blank string');
   } else if (transport.type === 'local-http') {
     for (const key of Object.keys(transport)) if (!['type', 'args', 'urlPattern', 'portPattern', 'apiPath', 'healthPath', 'startupTimeoutMs', 'idleTimeoutMs', 'errors'].includes(key)) push(`transport.${key}`, 'unknown transport field');
@@ -1146,7 +1169,7 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
   } else {
     push('transport.type', 'unknown declarative app transport');
   }
-  if (transport?.type !== 'acp' && transport?.errors !== undefined) {
+  if (transport?.errors !== undefined) {
     const errs = record(transport.errors);
     if (!errs) push('transport.errors', 'must be an object');
     else for (const [key, pattern] of Object.entries(errs)) {
@@ -1421,7 +1444,7 @@ export const requiresV8App = (adapter: Adapter) => {
   if (!isDeclarativeAppAdapter(adapter)) return false;
   const app = adapter.declarativeApp;
   const transport = app.transport;
-  if (typeof app.mcpToolProxy === 'object') return true;
+  if (typeof app.mcpToolProxy === 'object' || app.mcpToolProxy === 'acp-http' || transport.type === 'acp' && (transport.modelProvider || transport.errors)) return true;
   if (app.execution === 'inference' && transport.type !== 'local-http' && !app.mcpToolProxy) return true;
   if (transport.type !== 'pty-tui') return false;
   return transport.answers !== undefined || transport.output.type === 'persisted-json'
@@ -1565,15 +1588,15 @@ const mcpToolProxies = (typeof GRUNT_MCP_TOOL_PROXIES !== 'undefined' ? GRUNT_MC
   : JSON.parse(readFileSync(existsSync(packagedMcpToolProxies)
     ? packagedMcpToolProxies : new URL('../registry/mcp-tool-proxies.json', import.meta.url), 'utf8'))) as Record<string, unknown>;
 
-export function nativeMcpToolProxy(id: 'opencode' | 'mistral-vibe') {
-  return mcpToolProxies[id] === (id === 'opencode' ? 'opencode-http' : 'vibe-http');
+export function nativeMcpToolProxy(id: 'mistral-vibe') {
+  return mcpToolProxies[id] === 'vibe-http';
 }
 
 // The previous release fetches registry/adapters.json directly and rejects new adapter fields.
 function withMcpToolProxies(registry: Registry): Registry {
   const source = structuredClone(registry);
   for (const [id, mode] of Object.entries(mcpToolProxies)) {
-    if (id === 'opencode' || id === 'mistral-vibe') {
+    if (id === 'mistral-vibe') {
       if (!nativeMcpToolProxy(id)) throw new Error(`Invalid MCP proxy for ${id}`);
       continue;
     }
@@ -1592,6 +1615,13 @@ export const bundledRegistry = packageRegistry || typeof GRUNT_DAEMON_BUNDLE !==
 export function resolveRegistryMigrations(registry: Registry): Registry {
   let changed = false;
   const adapters = registry.adapters.map(adapter => {
+    if (hasShippedAppMigration(adapter.id) && adapter.install === installers[adapter.id] && !registry.retired?.includes(adapter.id)) {
+      const model = adapter.model ?? adapter.models?.[0];
+      if (model) {
+        changed = true;
+        return { ...adapter, model, install: DECLARATIVE_APP_INSTALL, declarativeApp: shippedApps[adapter.id]! };
+      }
+    }
     if (!migratedAdapters.has(adapter.id) || adapter.install !== installers[adapter.id]) return adapter;
     if (registry.retired?.includes(adapter.id)) return adapter;
     const migration = registry.declarativeMigrations?.[adapter.id];

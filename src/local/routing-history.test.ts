@@ -382,16 +382,16 @@ it('replaces a connection poisoned by a failed BEGIN without replaying observati
 });
 
 
-it('retries startup metadata reads behind a short exclusive sibling writer without resetting observations', async () => {
+it.each(['EXCLUSIVE', 'IMMEDIATE'])('opens a usable store behind a short %s sibling writer without resetting observations', async mode => {
   const path = await directory(), history = await open(path);
   await history.record('kilo', 'interactive-text', true, 10000);
-  const script = `import {createRequire} from 'node:module'; const require=createRequire(import.meta.resolve('@libsql/client')); const Database=require('libsql'); const db=new Database(process.argv[1]); db.exec('BEGIN EXCLUSIVE'); console.log('locked'); for await(const chunk of process.stdin) {} db.exec('ROLLBACK'); db.close();`;
-  const child = spawn(process.execPath, ['--input-type=module', '-e', script, join(path, 'routing-history.db')], { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'pipe'] });
+  const script = `import {createRequire} from 'node:module'; const require=createRequire(import.meta.resolve('@libsql/client')); const Database=require('libsql'); const db=new Database(process.argv[1]); const mode=process.argv[2]; if (mode==='IMMEDIATE') db.exec('DROP TABLE routing_input_limit'); db.exec('BEGIN ' + mode); console.log('locked'); for await(const chunk of process.stdin) {} db.exec('ROLLBACK'); db.close();`;
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script, join(path, 'routing-history.db'), mode], { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'pipe'] });
   const exited = once(child, 'exit');
   try {
     await once(child.stdout, 'data');
     const pending = open(path);
-    // Attach a handler immediately: the baseline must reject before release.
+    // The exclusive lock blocks metadata reads. The immediate lock lets reads through but blocks schema writes.
     const opened = pending.then(value => ({ value }), error => ({ error }));
     // A healthy sibling can hold the database beyond the old ~110 ms retry budget.
     await new Promise(resolve => setTimeout(resolve, 250)); child.stdin.end();

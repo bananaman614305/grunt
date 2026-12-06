@@ -626,6 +626,15 @@ export class Sources {
       this.observeRoute(request.model, 'retired', true);
       throw new SourceError('refused', `${request.model}: free offer is retired`);
     }
+    if (this.sources.find(source => source.id === request.model)?.respectQuotaCooldown) {
+      await this.observation.refreshRoutingHistory();
+      signal.throwIfAborted();
+      const remaining = this.observation.quotaRetryAt(request.model) - (this.routing?.now ?? Date.now)();
+      if (remaining > 0) {
+        this.observeRoute(request.model, 'cooldown', true);
+        throw new SourceError('quota', `${request.model} reported quota exhaustion`, Math.ceil(remaining / 1000), undefined, { httpStatus: 429 });
+      }
+    }
     if (this.pending.has(request.model)) {
       if (!this.verifying.has(request.model)) {
         this.observeRoute(request.model, 'pending_setup', true);

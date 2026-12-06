@@ -7,7 +7,7 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { codexProjectPrefix, housekeeping, taskTurns, userText } from './harness.js';
-import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, clientTextBlocks, effectiveReasoningEffort, endingOf, estimatedRequestBytes, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
+import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, clientTextBlocks, effectiveReasoningEffort, endingOf, estimatedRequestBytes, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, isHostedSearchToolType, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
 import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
 import type { Sources } from './source.js';
 import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, ReasoningEffort, Tool, ToolCall } from './source-contract.js';
@@ -248,13 +248,18 @@ function responsesMessages(items: unknown[]): Message[] {
   const flush = () => { if (!pending.size) out.push(...held.splice(0)); };
   for (const v of items) {
     const m = object(v);
-    if (m.type === 'function_call_output') {
+    if (m.type === 'function_call_output' || m.type === 'custom_tool_call_output') {
       pending.delete(String(m.call_id));
       const content = typeof m.output === 'string' ? m.output : hasImage(m.output) ? decodeContent(m.output) : JSON.stringify(m.output) ?? '';
       out.push({ role: 'tool', content, tool_call_id: String(m.call_id) });
       flush();
-    } else if (m.type === 'function_call') {
-      const call: ToolCall = { id: String(m.call_id), type: 'function', function: { name: typeof m.namespace === 'string' ? `${m.namespace}__${String(m.name)}` : String(m.name), arguments: historicalArguments(m.arguments) } };
+    } else if (m.type === 'function_call' || m.type === 'custom_tool_call') {
+      if (m.type === 'custom_tool_call' && (typeof m.call_id !== 'string' || typeof m.name !== 'string' || typeof m.input !== 'string')) continue;
+      const customInput = m.type === 'custom_tool_call' && typeof m.input === 'string' ? m.input : undefined;
+      const call: ToolCall = { id: String(m.call_id), type: 'function', function: {
+        name: typeof m.namespace === 'string' ? `${m.namespace}__${String(m.name)}` : String(m.name),
+        arguments: customInput === undefined ? historicalArguments(m.arguments) : JSON.stringify({ input: customInput }),
+      }, ...(customInput === undefined ? {} : { customInput }) };
       const last = out.at(-1);
       if (last?.role === 'assistant' && last.tool_calls?.length && !held.length && !last.content) last.tool_calls.push(call);
       else out.push({ role: 'assistant', content: '', tool_calls: [call] });
@@ -353,11 +358,15 @@ export function decode(original: Obj, api: string, fallback?: string, options: {
   const reasoningEffort = effectiveReasoningEffort({ model, messages, tools, reasoningEffort: decodeReasoningEffort(original) });
   const imageInput = !options.omitImages && messages.some(message => Array.isArray(message.content) && message.content.some(part => part.type === 'image_url'));
   const choice = object(body.tool_choice);
+  if (api === 'responses' && isHostedSearchToolType(choice.type)) throw new Error(`Unsupported tool choice "${choice.type}"`);
   const anyFunction = (body.tool_choice === 'required' || api === 'messages' && choice.type === 'any')
-    && tools.length > 0 && tools.every(tool => tool.type === 'function');
+    && (api === 'responses' ? tools.some(tool => tool.type === 'function' || tool.type === 'custom')
+      : tools.length > 0 && tools.every(tool => tool.type === 'function'));
   const selectedName = choice.type === 'function' ? object(choice.function).name ?? choice.name
-    : api === 'messages' && choice.type === 'tool' ? choice.name : undefined;
-  const namedFunction = typeof selectedName === 'string' && tools.some(tool => tool.type === 'function' && object(tool.function).name === selectedName);
+    : api === 'messages' && choice.type === 'tool' || api === 'responses' && choice.type === 'custom' ? choice.name : undefined;
+  const namedFunction = typeof selectedName === 'string' && tools.some(tool => choice.type === 'custom'
+    ? tool.type === 'custom' && 'name' in tool && tool.name === selectedName
+    : tool.type === 'function' && object(tool.function).name === selectedName);
   const expectedFunctionCall = namedFunction ? { name: selectedName } : anyFunction ? {} : undefined;
   return { model, messages, userMessages, tools, cwd, cwdSource, ...(sessionId ? { sessionId } : {}), ...(expectedFunctionCall ? { expectedFunctionCall } : {}), ...(responseNamespaces.size ? { responseNamespaces } : {}), stream: body.stream === true, ...(imageInput ? { imageInput: true } : {}), ...(typeof tokens === 'number' ? { maxTokens: tokens } : {}), ...(reasoningEffort !== undefined ? { reasoningEffort } : {}) };
 }
@@ -410,11 +419,17 @@ function responsesUsage(result: Completion) {
     output_tokens_details: { reasoning_tokens: reasoning }
   };
 }
+function responsesCallItem(call: ToolCall, status: string, namespaces?: ReadonlyMap<string, { namespace: string; name: string }>): Obj {
+  const name = namespaces?.get(call.function.name) ?? { name: call.function.name };
+  if (call.customInput !== undefined) return { id: `ctc_${call.id}`, type: 'custom_tool_call', status, call_id: call.id, ...name, input: call.customInput };
+  return { id: `fc_${call.id}`, type: 'function_call', status, call_id: call.id, ...name, arguments: call.function.arguments };
+}
+
 export function encode(result: Completion, model: string, api: string, namespaces?: ReadonlyMap<string, { namespace: string; name: string }>) {
   const id = randomUUID(), input = result.inputTokens ?? 0, output = result.outputTokens ?? 0;
   if (api === 'messages') return { id: `msg_${id}`, type: 'message', role: 'assistant', model, content: [...(result.text ? [{ type: 'text', text: result.text }] : []), ...(result.calls ?? []).map(c => ({ type: 'tool_use', id: c.id, name: c.function.name, input: toolInput(c.function.arguments) }))], stop_reason: result.finishReason === 'length' ? 'max_tokens' : result.calls?.length ? 'tool_use' : 'end_turn', stop_sequence: null, usage: { input_tokens: input, output_tokens: output } };
   const status = result.finishReason === 'length' ? 'incomplete' : 'completed';
-  if (api === 'responses') return { id: `resp_${id}`, object: 'response', created_at: Math.floor(Date.now() / 1000), status, error: null, incomplete_details: status === 'incomplete' ? { reason: 'max_output_tokens' } : null, model, output: [...(result.text ? [{ id: `msg_${id}`, type: 'message', status, role: 'assistant', content: [{ type: 'output_text', text: result.text, annotations: [] }] }] : []), ...(result.calls ?? []).map(c => ({ id: `fc_${c.id}`, type: 'function_call', status, call_id: c.id, ...(namespaces?.get(c.function.name) ?? { name: c.function.name }), arguments: c.function.arguments }))], usage: responsesUsage(result), parallel_tool_calls: true, tools: [], tool_choice: 'auto' };
+  if (api === 'responses') return { id: `resp_${id}`, object: 'response', created_at: Math.floor(Date.now() / 1000), status, error: null, incomplete_details: status === 'incomplete' ? { reason: 'max_output_tokens' } : null, model, output: [...(result.text ? [{ id: `msg_${id}`, type: 'message', status, role: 'assistant', content: [{ type: 'output_text', text: result.text, annotations: [] }] }] : []), ...(result.calls ?? []).map(c => responsesCallItem(c, status, namespaces))], usage: responsesUsage(result), parallel_tool_calls: true, tools: [], tool_choice: 'auto' };
   const cachedChat = measuredCachedTokens(result.cachedInputTokens, result.inputTokens);
   const reasoningTokens = completionReasoningTokens(result);
   const reasoningContent = typeof result.reasoning === 'string' && result.reasoning.length > 0 ? result.reasoning : undefined;
@@ -456,12 +471,14 @@ export function events(value: Obj, api: string, options: { includeUsage?: boolea
   } else {
     for (const type of ['response.created', 'response.in_progress']) push(type, { type, response: { ...value, status: 'in_progress', incomplete_details: null, output: [], usage: null } });
     array(value.output).forEach((v, output_index) => {
-      const item = object(v), tool = item.type === 'function_call';
-      push('response.output_item.added', { type: 'response.output_item.added', output_index, item: tool ? { ...item, status: 'in_progress', arguments: '' } : { ...item, status: 'in_progress', content: [] } });
+      const item = object(v), custom = item.type === 'custom_tool_call', tool = custom || item.type === 'function_call';
+      const field = custom ? 'input' : 'arguments';
+      push('response.output_item.added', { type: 'response.output_item.added', output_index, item: tool ? { ...item, status: 'in_progress', [field]: '' } : { ...item, status: 'in_progress', content: [] } });
       const common = { item_id: item.id, output_index, content_index: 0 };
       if (tool) {
-        push('response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', ...common, delta: item.arguments });
-        push('response.function_call_arguments.done', { type: 'response.function_call_arguments.done', ...common, arguments: item.arguments });
+        const event = custom ? 'response.custom_tool_call_input' : 'response.function_call_arguments';
+        push(`${event}.delta`, { type: `${event}.delta`, ...common, delta: item[field] });
+        push(`${event}.done`, { type: `${event}.done`, ...common, [field]: item[field] });
       } else {
         const part = object(array(item.content)[0]);
         push('response.content_part.added', { type: 'response.content_part.added', ...common, part: { ...part, text: '' } });
@@ -638,7 +655,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           if (request.cwdSource === 'scratch' && linked.scratchCwd) request.cwd = linked.scratchCwd;
         }
       }
-      const local = request.requireImage ? undefined : housekeeping(request);
+      const local = request.requireImage || request.expectedFunctionCall ? undefined : housekeeping(request);
       if (local !== undefined) { const context = currentDiagnosticContext(); if (context) context.local = true; }
       options.log?.(`${request.cwd}; cwd=${request.cwdSource}; classification=${local === undefined ? 'user' : 'housekeeping'}`);
       const complete = (signal: AbortSignal, onStreamText?: StreamTextObserver): Promise<Completion> => local === undefined ? sources.complete(request, signal, onStreamText) : Promise.resolve({ text: local });
@@ -867,12 +884,14 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               const outputItems: Obj[] = [msgItem];
               for (let i = 0; i < (completionResult.calls?.length ?? 0); i++) {
                 const call = completionResult.calls![i]!, outputIndex = i + 1;
-                const fcItem: Obj = { id: `fc_${call.id}`, type: 'function_call', status, call_id: call.id, ...(request.responseNamespaces?.get(call.function.name) ?? { name: call.function.name }), arguments: call.function.arguments };
+                const fcItem = responsesCallItem(call, status, request.responseNamespaces);
                 outputItems.push(fcItem);
-                await push('response.output_item.added', { type: 'response.output_item.added', output_index: outputIndex, item: { ...fcItem, status: 'in_progress', arguments: '' } });
+                const field = call.customInput === undefined ? 'arguments' : 'input';
+                const event = call.customInput === undefined ? 'response.function_call_arguments' : 'response.custom_tool_call_input';
+                await push('response.output_item.added', { type: 'response.output_item.added', output_index: outputIndex, item: { ...fcItem, status: 'in_progress', [field]: '' } });
                 const common = { item_id: fcItem.id, output_index: outputIndex, content_index: 0 };
-                await push('response.function_call_arguments.delta', { type: 'response.function_call_arguments.delta', ...common, delta: call.function.arguments });
-                await push('response.function_call_arguments.done', { type: 'response.function_call_arguments.done', ...common, arguments: call.function.arguments });
+                await push(`${event}.delta`, { type: `${event}.delta`, ...common, delta: fcItem[field] });
+                await push(`${event}.done`, { type: `${event}.done`, ...common, [field]: fcItem[field] });
                 await push('response.output_item.done', { type: 'response.output_item.done', output_index: outputIndex, item: fcItem });
               }
               const finalResponse = { ...inProgress, status, incomplete_details: status === 'incomplete' ? { reason: 'max_output_tokens' } : null, output: outputItems, usage: responsesUsage(completionResult) };

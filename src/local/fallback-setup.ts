@@ -6,11 +6,9 @@ import type { SignupAgent } from './signup-mcp.js';
 import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
 import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
-import { OpenCode } from './opencode.js';
-import { Sources } from './source.js';
+import { openCodeApp, verifyOpenCode } from './opencode-app.js';
 import { SourceError } from './source-contract.js';
 import { acceptedDataSharing, DATA_SHARING_POLICIES, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
-import type { Source } from './source-contract.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { hasDeadKey } from './dead-key.js';
 import { setupFailureReason } from './setup-failure.js';
@@ -125,12 +123,6 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
   }
 };
 
-export async function verifyOpenCode(source: Source = new OpenCode(), signal = AbortSignal.timeout(120000)) {
-  const sources = new Sources([source]);
-  try {
-    await sources.complete({ model: 'opencode', cwd: process.cwd(), messages: [{ role: 'user', content: 'Reply only: grunt is ready. Do not use tools or change files.' }], tools: [], stream: false }, signal);
-  } finally { await sources.close(); }
-}
 export async function setupFallbacks(options: {
   directory: string;
   run(binary: string, args: string[], interactive?: boolean): Promise<void>;
@@ -233,7 +225,8 @@ export async function setupFallbacks(options: {
       ...Object.fromEntries(Object.entries(FALLBACK_SPECS).map(([id, spec]) => [id, () => runSpec(id, spec)])),
       opencode: async () => { try {
         const installed = await installIfMissing('opencode', 'opencode-ai');
-        const verify = options.verify ?? (() => verifyOpenCode(new OpenCode(), options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000)));
+        const verify = options.verify ?? (() => verifyOpenCode(openCodeApp(options.directory, undefined, options.registry),
+          options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(120000)]) : AbortSignal.timeout(120000)));
         try {
           await verify();
           if (!installed) options.onAccessReused?.('opencode');

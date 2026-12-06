@@ -957,7 +957,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     await source.close();
   }, 15000);
 
-  it('sends only user text to a plain ACP app and refuses unexpected native actions', async () => {
+  it.each([false, true])('sends user text and enforces the ACP tool boundary (MCP: %s)', async native => {
     const backend = await detectSandboxBackend();
     if (!backend || backend.kind !== 'bwrap') return;
 
@@ -966,20 +966,35 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       '#!/usr/bin/env node',
       'const readline = require("node:readline");',
       'const rl = readline.createInterface({ input: process.stdin });',
-      'rl.on("line", line => {',
+      'let server, pinned = false;',
+      'rl.on("line", async line => {',
       '  if (!line.trim()) return;',
       '  const msg = JSON.parse(line);',
       '  if (msg.method === "initialize") {',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "mock-acp", version: "1.0.0" } } }));',
       '  } else if (msg.method === "session/new") {',
+      '    server = msg.params.mcpServers[0];',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp_sess_1" } }));',
+      '  } else if (msg.method === "session/set_config_option") {',
+      '    pinned = msg.params.configId === "model" && msg.params.value === "mock-provider/mock-free";',
+      '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));',
       '  } else if (msg.method === "session/prompt") {',
       '    const text = msg.params.prompt[0].text;',
+      '    if (text === "QUOTA_HIT") { console.error("free usage limit reached"); return; }',
+      '    if (text === "RATE_LIMITED") { console.error("GRUNT_ACP_HTTP_429 7193"); return; }',
+      '    if (text === "LOGGED_OUT") { console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "native account missing" } })); return; }',
       '    if (text.includes("TRIGGER_NATIVE_TOOL")) {',
       '      console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "tool_call", name: "bash" } } }));',
       '      return;',
       '    }',
-      '    const reply = text;',
+      '    let reply = text;',
+      '    if (server && text !== "IGNORE_REQUIRED_TOOL") {',
+      '      if (!pinned || server.type !== "http") throw new Error("Missing approved model or MCP server");',
+      '      await new Promise(resolve => setTimeout(resolve, 1000));',
+      '      const response = await fetch(server.url, { method: "POST", headers: { ...Object.fromEntries(server.headers.map(({name,value}) => [name,value])), Accept: "application/json, text/event-stream", "Content-Type": "application/json" },',
+      '        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "lookup", arguments: { query: text } } }) });',
+      '      reply = (await response.json()).result.content[0].text;',
+      '    }',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "acp_sess_1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } } }));',
       '    console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }));',
       '  }',
@@ -993,6 +1008,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
       tier: 'experimental',
       weight: 0.01,
       modalities: ['text'],
+      ...(native ? { model: 'mock-free' } : {}),
       install: DECLARATIVE_APP_INSTALL,
       declarativeApp: {
         execution: 'inference',
@@ -1005,7 +1021,10 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
           bin: 'mock-acp'
         },
         auth: { type: 'none' },
-        transport: { type: 'acp', args: ['acp'] },
+        transport: { type: 'acp', args: ['acp'], ...(native ? { modelProvider: 'mock-provider',
+          errors: { quota: 'free usage limit reached', loggedOut: 'native account missing' } } : {}) },
+        ...(native ? { mcpToolProxy: 'acp-http' } : {}),
+        ...(native ? { timeoutMs: 2600 } : {}),
         disclosure: 'Prompts go to Mock ACP.',
         policyVersion: '2026-11-27',
         policyUrl: 'https://mockacp.example/privacy',
@@ -1024,7 +1043,7 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
     });
 
     const source = new DeclarativeApp(adapter.id, { directory: configDir, adapter: () => adapter, backend });
-    expect(source.supportsFunctionTools).toBe(false);
+    expect(source.supportsFunctionTools).toBe(native);
     expect(source.inferenceOnly).toBe(true);
 
     const request = {
@@ -1034,8 +1053,70 @@ describe('DeclarativeApp end-to-end inside real bwrap', () => {
         { role: 'user', content: '  Latest turn\n' }], tools: []
     };
     await expect(source.complete(request, AbortSignal.timeout(15000))).resolves.toMatchObject({ text: '  Latest turn\n' });
-    await expect(source.complete({ ...request, tools: [{ type: 'function', function: { name: 'lookup' } }] },
-      AbortSignal.timeout(15000))).rejects.toMatchObject({ code: 'refused' });
+    const toolRequest = { ...request, tools: [{ type: 'function', function: { name: 'lookup' } }] };
+    if (native) {
+      const first = await source.complete(toolRequest, AbortSignal.timeout(15000));
+      expect(first.calls).toEqual([expect.objectContaining({ function: { name: 'lookup', arguments: JSON.stringify({ query: '  Latest turn\n' }) } })]);
+      // The time to request the tool and the time to run it exceed the ACP
+      // budget together, while each is within its own window.
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      const resumed = { ...toolRequest, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: first.calls! },
+        { role: 'tool', content: 'Client result', tool_call_id: first.calls![0]!.id }] };
+      await expect(source.complete(resumed, AbortSignal.timeout(15000))).resolves.toMatchObject({ text: 'Client result', servedModel: 'mock-free' });
+      const mixed = { ...toolRequest, tools: [...toolRequest.tools, { type: 'web_search' }] };
+      const mixedTurn = await source.complete(mixed, AbortSignal.timeout(15000));
+      expect(mixedTurn.calls?.map(call => call.function.name)).toEqual(['lookup']);
+      await expect(source.complete({ ...mixed, messages: [...request.messages,
+        { role: 'assistant', content: '', tool_calls: mixedTurn.calls! },
+        { role: 'tool', content: 'Mixed result', tool_call_id: mixedTurn.calls![0]!.id }] },
+      AbortSignal.timeout(15000))).resolves.toMatchObject({ text: 'Mixed result' });
+      let now = Date.now();
+      const pool = new Sources([source], { registry: () => ({ version: 1, published: '2026-12-06T00:00:00Z', adapters: [adapter] }), now: () => now });
+      const api = createLocalApp(pool, { cwd: configDir });
+      const respond = (input: string, toolChoice: unknown, instructions?: string) => api.request('http://127.0.0.1:8788/v1/responses', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: adapter.id, input, instructions, tool_choice: toolChoice,
+          tools: [{ type: 'web_search' }, { type: 'function', name: 'lookup', parameters: { type: 'object' } }] }),
+      });
+      const required = await respond('IGNORE_REQUIRED_TOOL', 'required');
+      expect(required.status).toBe(503);
+      expect(await required.json()).toMatchObject({ error: { message: expect.stringContaining('did not satisfy tool choice') } });
+      const hosted = await respond('IGNORE_REQUIRED_TOOL', { type: 'web_search' });
+      expect(hosted.status).toBe(400);
+      expect(await hosted.json()).toMatchObject({ error: { type: 'invalid_request_error', message: expect.stringContaining('"web_search"') } });
+      const callable = await respond('Lookup this', 'required', 'Generate a session title');
+      expect(callable.status).toBe(200);
+      expect(await callable.json()).toMatchObject({ output: [{ type: 'function_call', name: 'lookup' }] });
+      await expect(source.complete({ ...request, tools: [{ type: 'web_search' }] },
+        AbortSignal.timeout(15000))).rejects.toThrow(/"web_search"/);
+      for (const [content, code] of [['QUOTA_HIT', 'quota'], ['LOGGED_OUT', 'logged_out']]) {
+        await expect(source.complete({ ...request, messages: [{ role: 'user', content: content! }] },
+          AbortSignal.timeout(15000))).rejects.toMatchObject({ code });
+      }
+      const sendText = (input: string) => api.request('http://127.0.0.1:8788/v1/responses', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: adapter.id, input }),
+      });
+      const complete = vi.spyOn(source, 'complete');
+      const limited = await sendText('RATE_LIMITED');
+      expect(limited.status).toBe(429);
+      expect(limited.headers.get('retry-after')).toBe('7193');
+      expect(await limited.json()).toMatchObject({ error: { code: 'quota' } });
+      expect(complete).toHaveBeenCalledOnce();
+
+      now += 7192_000;
+      const blocked = await sendText('Still on cooldown');
+      expect(blocked.status).toBe(429);
+      expect(blocked.headers.get('retry-after')).toBe('1');
+      expect(complete).toHaveBeenCalledOnce();
+
+      now += 1000;
+      const recovered = await sendText('Cooldown ended');
+      expect(recovered.status).toBe(200);
+      expect(await recovered.json()).toMatchObject({ output: [{ content: [{ text: 'Cooldown ended' }] }] });
+      expect(complete).toHaveBeenCalledTimes(2);
+    } else {
+      await expect(source.complete(toolRequest, AbortSignal.timeout(15000))).rejects.toMatchObject({ code: 'refused' });
+    }
 
     // Refuses unexpected native tool_call in inference mode
     await expect(source.complete({

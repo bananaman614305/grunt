@@ -21,6 +21,7 @@ import { setupPerch } from './perch-setup.js';
 import { setupNous } from './nous-setup.js';
 import { bundledDeclarativeEntry, DeclarativeApi, declarativeSquireStore, setupAccountPath, setupDeclarativeApi } from './declarative-api.js';
 import { setupDeclarativeApp } from './declarative-app.js';
+import { openCodeApp, verifyOpenCode } from './opencode-app.js';
 import { setupCrowLLM } from './crowllm-setup.js';
 import { setupAntseedVikey } from './antseed-vikey-setup.js';
 import { setupIfm } from './ifm-setup.js';
@@ -1916,6 +1917,8 @@ export async function setup(notify = console.log, providers: string[] = [], opti
           squire: squire as SetupSquire & Partial<Pick<BrowserSquire, 'signup' | 'cancelSignup'>>,
           notify,
           background: options.background ?? false,
+          ...(provider === 'opencode' ? { verifyAccess: (signal: AbortSignal) => verifyOpenCode(
+            openCodeApp(location, undefined, () => currentRegistry), AbortSignal.any([signal, AbortSignal.timeout(120000)])) } : {}),
           ...(options.force ? { force: true } : {}),
           connect: ensureConnected, ...signalOpt
         }));
