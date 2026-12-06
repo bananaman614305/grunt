@@ -20,12 +20,13 @@ import type * as LibsqlClient from '@libsql/client';
 import { bundledRegistry } from '../registry.js';
 
 // Lets a test make a sibling process's lock refuse one exact statement on the store's own
-// connection, and records each refused COMMIT. A statement left attached to the connection can be
+// connection, fail the next connection attempts, and records each refused COMMIT. A statement left attached to the connection can be
 // finalized later by garbage collection, so an eventual commit alone does not prove it was never stuck.
-const libsql = vi.hoisted(() => ({ refuse: undefined as { sql: string, lock: () => () => void } | undefined, commitFailures: [] as string[] }));
+const libsql = vi.hoisted(() => ({ refuse: undefined as { sql: string, lock: () => () => void } | undefined, commitFailures: [] as string[], failConnects: 0 }));
 vi.mock('@libsql/client', async importOriginal => {
   const actual = await importOriginal<typeof LibsqlClient>();
   return { ...actual, createClient: (config: Parameters<typeof actual.createClient>[0]) => {
+    if (libsql.failConnects > 0) { libsql.failConnects--; throw new Error('transient reconnect failure'); }
     const client = actual.createClient(config), execute = client.execute.bind(client), transaction = client.transaction.bind(client);
     client.execute = (async (statement: Parameters<typeof execute>[0]) => {
       const refuse = libsql.refuse;
@@ -440,6 +441,23 @@ it('commits the next write exactly once after a sibling lock outlasts the BEGIN 
   libsql.commitFailures = [];
   await history.record('kilo', 'interactive-text', true, 10001);
   // The last refused BEGIN must not stay attached to the connection that commits next.
+  expect(libsql.commitFailures).toEqual([]);
+  expect((await history.snapshot(11000)).performance.find(row => row.profile === 'all')!.value.bandit.wins).toBe(1);
+});
+
+it('reopens a connection whose final reconnect failed, and saves the next write exactly once', async () => {
+  const path = await directory(), history = await open(path);
+  const Database = createRequire(createRequire(import.meta.url).resolve('@libsql/client'))('libsql') as new (path: string) => { exec(sql: string): void, close(): void };
+  const sibling = new Database(join(path, 'routing-history.db'));
+  sibling.exec('BEGIN IMMEDIATE');
+  // The first refused BEGIN is already past the deadline, and its reconnect fails once.
+  const clock = vi.spyOn(performance, 'now').mockReturnValueOnce(1000).mockReturnValue(4000);
+  libsql.failConnects = 1;
+  try { await expect(history.record('kilo', 'interactive-text', true, 10000)).rejects.toMatchObject({ code: 'SQLITE_BUSY' }); }
+  finally { clock.mockRestore(); sibling.exec('ROLLBACK'); sibling.close(); }
+  expect(libsql.failConnects).toBe(0);
+  libsql.commitFailures = [];
+  await history.record('kilo', 'interactive-text', true, 10001);
   expect(libsql.commitFailures).toEqual([]);
   expect((await history.snapshot(11000)).performance.find(row => row.profile === 'all')!.value.bandit.wins).toBe(1);
 });

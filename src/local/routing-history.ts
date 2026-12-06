@@ -315,7 +315,7 @@ export class RoutingHistory {
   private closed = false;
   private closing: Promise<void> | undefined;
   private serial: { pending: Promise<unknown>; users: number };
-  private constructor(private client: Client, private path: string) {
+  private constructor(private client: Client | undefined, private path: string) {
     this.serial = localQueues.get(path) ?? { pending: Promise.resolve(), users: 0 };
     this.serial.users++; localQueues.set(path, this.serial);
   }
@@ -339,9 +339,9 @@ export class RoutingHistory {
         const version = Number((await client.execute('PRAGMA user_version')).rows[0]?.user_version);
         return { version, journalMode: String(mode).toLowerCase() };
       });
-      if (journalMode !== 'delete') await history.client.execute('PRAGMA journal_mode=DELETE');
+      if (journalMode !== 'delete') await (await history.connection()).execute('PRAGMA journal_mode=DELETE');
       if (version !== 0 && version !== 1 && version !== 2) throw unsafe();
-      if (version < 2) await history.client.batch([
+      if (version < 2) await (await history.connection()).batch([
         'CREATE TABLE IF NOT EXISTS routing_performance (source TEXT NOT NULL, profile TEXT NOT NULL, value TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(source,profile))',
         'CREATE TABLE IF NOT EXISTS routing_backoff (source TEXT PRIMARY KEY, value TEXT NOT NULL, at REAL NOT NULL)',
         "DELETE FROM routing_backoff WHERE source='kilo' AND json_valid(value) AND json_extract(value,'$.code')='quota' AND (SELECT user_version FROM pragma_user_version)<2",
@@ -379,16 +379,20 @@ export class RoutingHistory {
   // before the deadline, therefore replaces the connection, so later writes on this store commit.
   private async contended<T>(statement: (client: Client) => Promise<T>, deadline = performance.now() + CONTENTION_RETRY_MS): Promise<T> {
     for (let attempt = 0; ; attempt++) {
-      try { return await statement(this.client); }
+      try { return await statement(await this.connection()); }
       catch (error) {
         if (!contention(error)) throw error;
-        this.client.close();
-        // Report the lock refusal, not a failed reconnect.
-        try { this.client = await connect(this.path); } catch { throw error; }
+        this.client?.close(); this.client = undefined;
+        // Report the lock refusal, not a failed reconnect. A store left without a connection
+        // reopens one on its next operation.
+        try { this.client = await connect(this.path); } catch { /* connection() retries. */ }
         if (performance.now() >= deadline) throw error;
         await pause(attempt);
       }
     }
+  }
+  private async connection(): Promise<Client> {
+    return this.client ??= await connect(this.path);
   }
   private run<T>(work: () => Promise<T>): Promise<T> {
     if (this.closed) return Promise.reject(unsafe());
@@ -429,17 +433,17 @@ export class RoutingHistory {
     return this.run(async () => {
       const cutoff = now - ROUTING_HISTORY_TTL_MS;
       const result: RoutingHistorySnapshot = { performance: [], backoff: [] };
-      for (const row of (await this.client.execute('SELECT source,ceiling,revision FROM routing_input_limit LIMIT 500')).rows) {
+      for (const row of (await (await this.connection()).execute('SELECT source,ceiling,revision FROM routing_input_limit LIMIT 500')).rows) {
         if (typeof row.source === 'string' && identifier.test(row.source) && typeof row.ceiling === 'number' && Number.isSafeInteger(row.ceiling) && row.ceiling >= -1 && typeof row.revision === 'string') {
           (result.inputLimits ??= []).push({ source: row.source, ceiling: row.ceiling, revision: row.revision });
         }
       }
-      for (const row of (await this.client.execute({ sql: 'SELECT source,profile,value FROM routing_performance WHERE at>=? AND at<=? ORDER BY at DESC LIMIT 500', args: [cutoff, now] })).rows) {
+      for (const row of (await (await this.connection()).execute({ sql: 'SELECT source,profile,value FROM routing_performance WHERE at>=? AND at<=? ORDER BY at DESC LIMIT 500', args: [cutoff, now] })).rows) {
         if (typeof row.source !== 'string' || !identifier.test(row.source) || typeof row.profile !== 'string' || !profiles.has(row.profile)) continue;
         let value; try { value = performanceValue(JSON.parse(String(row.value))); } catch { continue; }
         if (value && value.at >= cutoff && value.at <= now) result.performance.push({ source: row.source, profile: row.profile as RoutingProfile, value });
       }
-      for (const row of (await this.client.execute({ sql: 'SELECT source,value FROM routing_backoff ORDER BY at DESC LIMIT 100' })).rows) {
+      for (const row of (await (await this.connection()).execute({ sql: 'SELECT source,value FROM routing_backoff ORDER BY at DESC LIMIT 100' })).rows) {
         if (typeof row.source !== 'string' || !identifier.test(row.source)) continue;
         let value; try { value = backoffValue(JSON.parse(String(row.value))); } catch { continue; }
         if (!value) continue;
@@ -530,5 +534,5 @@ export class RoutingHistory {
     }));
   }
   async flush() { await this.pending.catch(() => {}); }
-  close(): Promise<void> { return this.closing ??= (async () => { this.closed = true; await this.flush(); this.client.close(); if (--this.serial.users === 0) localQueues.delete(this.path); })(); }
+  close(): Promise<void> { return this.closing ??= (async () => { this.closed = true; await this.flush(); this.client?.close(); this.client = undefined; if (--this.serial.users === 0) localQueues.delete(this.path); })(); }
 }
