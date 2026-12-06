@@ -7,7 +7,7 @@ import type { DataSharingPolicy } from './data-sharing.js';
 
 vi.mock('@clack/prompts', () => ({ confirm: vi.fn(), isCancel: (value: unknown) => typeof value === 'symbol' }));
 const originalPolicies = DATA_SHARING_POLICIES.map(policy => ({ ...policy }));
-const sharingIds = ['freebuff', 'opencode', 'kilo', 'tokenharbor', 'runcrate', 'apinex', 'mistral-vibe', 'pollinations', 'beatapi'];
+const sharingIds = ['opencode', 'kilo', 'tokenharbor', 'runcrate', 'apinex', 'mistral-vibe', 'pollinations', 'beatapi'];
 const directories: string[] = [];
 async function directory() { const path = await mkdtemp(join(tmpdir(), 'grunt-data-sharing-')); directories.push(path); return path; }
 
@@ -30,6 +30,7 @@ afterEach(async () => {
 });
 
 it('does not ask for providers without a known data-sharing requirement', async () => {
+  expect(DATA_SHARING_POLICIES.some(policy => policy.provider === 'freebuff')).toBe(false);
   expect(await approveDataSharing({ directory: await directory(), providers: ['zro', 'livekit'] })).toEqual({ approved: [], skipped: [] });
 });
 

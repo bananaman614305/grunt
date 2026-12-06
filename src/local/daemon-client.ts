@@ -39,7 +39,6 @@ export const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   'antseed-vikey': 'Antseed Vikey',
   'reflection-beam': 'Reflection Beam',
   nvidia: 'NVIDIA',
-  freebuff: 'Freebuff',
   apinex: 'APInex',
   codex: 'Codex'
 };

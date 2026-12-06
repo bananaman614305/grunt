@@ -202,13 +202,13 @@ it('closes outstanding browser sessions when setup stops between resumable calls
 
 it('keeps a custom signup goal when recovering a cookie overlay', async () => {
   const squire = new BrowserSquire();
-  const goal = 'Pair this existing Freebuff CLI session. Do not create API credentials.';
+  const goal = 'Pair this existing OpenCode CLI session. Do not create API credentials.';
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
     if (name !== 'operate_drive') return {};
     return args.answer ? { status: 'complete', session_id: 'pairing-tab' }
       : { status: 'low_confidence', session_id: 'pairing-tab', remaining: goal, options: { reject: 'Reject Optional' } };
   });
-  await squire.signup('freebuff', 'https://freebuff.test/login', goal);
+  await squire.signup('opencode', 'https://opencode.test/login', goal);
   expect(call.mock.calls.filter(([name]) => name === 'operate_drive').every(([, args]) => String(args.goal).startsWith(goal) && String(args.goal).includes('Do not opt in to optional prompt/response retention'))).toBe(true);
 });
 

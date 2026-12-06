@@ -543,7 +543,7 @@ current policies for candidate providers that have never been approved, includin
 explicit and material policies, before attempting setup. A receipt write failure
 skips candidates that require sharing approval without stopping the pass.
 `GRUNT_SETUP_NO_DATA_SHARING=1` keeps
-sources with explicit or material policies off and revokes their saved receipts. Retired Freebuff and APInex records do not authorize routing.
+sources with explicit or material policies off and revokes their saved receipts. Retired APInex records do not authorize routing.
 Daily maintenance does not provision accounts; rerun setup to retry a skipped
 source. Provider-specific data policies remain documented below and in
 `src/local/data-sharing.ts`.
@@ -1512,15 +1512,14 @@ every routed source fails.
 
 ### Retired sources
 
-The legacy `freebuff` and `apinex` sources are retired. Grunt filters them out
-of saved source selections and environment values, and old consent receipts
-cannot reactivate them. Grunt preserves the native Freebuff application and
-account. The separate `freebuff-cli` registry entry uses the terminal app
-transport for text-only requests.
+The `apinex` source is retired. Grunt filters it out of saved source selections
+and environment values, and old consent receipts cannot reactivate it. APInex
+changed its recurring 25-million-unit daily entitlement to require a $5 top-up.
+Grunt does not make that purchase; a one-time Telegram reward does not qualify
+as ongoing free access.
 
-APInex changed its recurring 25-million-unit daily entitlement to require a $5
-top-up. Grunt does not make that purchase; a one-time Telegram reward does not
-qualify as ongoing free access.
+The `freebuff-cli` registry entry uses the terminal app transport for text-only
+requests and preserves the native Freebuff application and account.
 
 ## Curated sources and explicit selections
 

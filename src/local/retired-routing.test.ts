@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { configure } from './main.js';
 import { createLocalApp } from './api.js';
 import { RegistrySync } from './registry.js';
-import { bundledRegistry, knownAdapters, localOptInAdapters } from '../registry.js';
+import { bundledRegistry, disabledAdapters, isSupportedAdapter, knownAdapters, localOptInAdapters } from '../registry.js';
 import type { Adapter, Registry } from '../registry.js';
 
 const directories: string[] = [];
@@ -18,7 +18,7 @@ async function directory() {
   directories.push(path);
   return path;
 }
-const retired = ['freebuff', 'apinex', 'clixad'];
+const retired = ['apinex', 'clixad'];
 function legacyRegistry(offset: number): Registry {
   const adapters: Adapter[] = [
     { id: 'freebuff', kind: 'agent', tier: 'stable', weight: 0.3, modalities: ['text'], install: 'npm:freebuff' },
@@ -45,11 +45,18 @@ it.each([-1000, 1000])('never re-enables retired routes from stale or freshly re
     expect(await readFile(join(path, 'registry.json'), 'utf8')).toBe(saved);
     const sources = configure({ GRUNT_CONFIG_DIR: path }, () => sync.current);
     expect(sources.sources.map(source => source.id)).toEqual(expectedIds);
+    const status = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/status');
+    expect(status.status).toBe(200);
+    const statusIds = ((await status.json()) as { sources: { id: string }[] }).sources.map(source => source.id);
+    expect(statusIds).not.toContain('freebuff');
+    expect(knownAdapters.has('freebuff')).toBe(false);
+    expect(disabledAdapters.has('freebuff')).toBe(false);
+    expect(isSupportedAdapter({ id: 'freebuff', kind: 'agent', tier: 'stable', weight: 0.3, modalities: ['text'], install: 'npm:freebuff' })).toBe(false);
     await sources.close();
   } finally { await sync.close(); }
 });
 
-it.each(['freebuff,apinex,opencode', 'opencode,freebuff,apinex', 'clixad,opencode', 'opencode,clixad'])('filters old saved source selections (%s)', async selection => {
+it.each(['apinex,opencode', 'opencode,apinex', 'clixad,opencode', 'opencode,clixad'])('filters old saved source selections (%s)', async selection => {
   const sources = configure({ GRUNT_SOURCES: selection, GRUNT_CONFIG_DIR: await directory() });
   expect(sources.sources.map(source => source.id)).toEqual(['opencode']);
   await sources.close();
@@ -92,7 +99,7 @@ it.each(['omi', 'copilot'])('declines an explicit candidate %s before automatic 
   } finally { await sources.close(); }
 });
 
-it.each(['freebuff,apinex', 'clixad', 'freebuff,apinex,clixad', ''])('keeps an empty or retired-only saved installation reachable without silently selecting a replacement (%s)', async selection => {
+it.each(['apinex', 'clixad', 'apinex,clixad', ''])('keeps an empty or retired-only saved installation reachable without silently selecting a replacement (%s)', async selection => {
   const sources = configure({ GRUNT_SOURCES: selection, GRUNT_CONFIG_DIR: await directory() });
   expect(sources.sources).toEqual([]);
   const app = createLocalApp(sources);

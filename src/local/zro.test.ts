@@ -368,10 +368,10 @@ it('sets up every sharing service with its terms accepted by default', async () 
 });
 
 
-it('passes grouped sharing approval to custom Freebuff and OpenCode browser goals', async () => {
-  const squire = new BrowserSquire({ dataSharingApproved: ['freebuff', 'opencode'] });
+it('passes grouped sharing approval to custom Kilo and OpenCode browser goals', async () => {
+  const squire = new BrowserSquire({ dataSharingApproved: ['kilo', 'opencode'] });
   const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', session_id: 'signup-session' });
-  for (const provider of ['freebuff', 'opencode']) await squire.signup(provider, `https://${provider}.test/login`, 'Complete this free CLI login.');
+  for (const provider of ['kilo', 'opencode']) await squire.signup(provider, `https://${provider}.test/login`, 'Complete this free CLI login.');
   const goals = call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => String(args.goal));
   expect(goals).toHaveLength(2);
   for (const goal of goals) expect(goal).toContain('Grunt setup enables this free source by default');
