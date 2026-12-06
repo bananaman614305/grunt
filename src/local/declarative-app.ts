@@ -341,7 +341,8 @@ export interface DeclarativeAppOptions {
   backend?: SandboxBackend;
   installOnDemand?: () => Promise<boolean>;
   prepare?: (adapter: DeclarativeAppAdapter, signal: AbortSignal) => Promise<DeclarativeAppAdapter>;
-  launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean, hostWorkspace: string) => Promise<Record<string, string>>;
+  launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean, hostWorkspace: string,
+    hasClientTools: boolean) => Promise<Record<string, string>>;
   beforeAcpPrompt?: (hostWorkspace: string) => Promise<void>;
 }
 
@@ -539,7 +540,8 @@ export class DeclarativeApp implements Source {
         homeDir: paths.home,
         workDir: reqDir,
         extraRuntimeMounts: mounts,
-        env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir) ?? adapter.declarativeApp.env ?? {},
+        env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir, request.tools.length > 0)
+          ?? adapter.declarativeApp.env ?? {},
       };
       const binInSandbox = join(visible.pkg, binaryRelPath);
 

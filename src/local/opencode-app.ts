@@ -33,6 +33,11 @@ export default async ({ directory }) => {
     config(config) {
       const provider = config.provider.opencode;
       provider.options ??= {};
+      // The SDK retains OpenCode's schemas and selects a text response when the
+      // caller supplied no tools. The native execution guard still applies.
+      if (process.env.GRUNT_OPENCODE_TEXT_ONLY === '1') {
+        provider.options.transformRequestBody = body => ({ ...body, tool_choice: 'none' });
+      }
       provider.options.fetch = async (input, init) => {
         if (!nextRequestAllowed) throw new Error('OpenCode retry stopped');
         nextRequestAllowed = false;
@@ -123,12 +128,13 @@ export function openCodeApp(directory: string, models?: () => readonly string[],
       const entry = resolvedRegistry().adapters.find(adapter => adapter.id === 'opencode');
       return isDeclarativeAppAdapter(entry) ? entry : undefined;
     },
-    launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace) => {
+    launchEnv: async (adapter, workspace, hasProjectInstructions, hostWorkspace, hasClientTools) => {
       const env = adapter.declarativeApp.env!;
       await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin, { mode: 0o600, flag: 'wx' });
       return {
         ...env,
         OPENCODE_AUTH_CONTENT: JSON.stringify(await openCodeLogin(directory)),
+        GRUNT_OPENCODE_TEXT_ONLY: hasClientTools ? '0' : '1',
         // Keep plugin discovery and native logs in the disposable workspace.
         HOME: workspace,
         XDG_CONFIG_HOME: join(workspace, 'config'),

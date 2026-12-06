@@ -51,6 +51,7 @@ async function captureServer() {
     requests.push({
       system: body.messages.find(message => message.role === 'system')?.content,
       tools: (body.tools ?? []).map(tool => tool.function.name).sort(),
+      toolChoice: body.tool_choice,
       headers: request.headers, size: bytes.length,
     });
     response.setHeader('x-opencode-log-id', 'oc-proof-' + requests.length);
@@ -59,7 +60,7 @@ async function captureServer() {
       response.end(JSON.stringify({ type: 'error', error: { type: 'FreeUsageLimitError', message: 'Free usage limit reached' } }));
       return;
     }
-    const nativeTool = responseKind === 'native-tool';
+    const nativeTool = responseKind === 'native-tool' || responseKind === 'pnpm' && body.tool_choice !== 'none';
     const delta = nativeTool ? { role: 'assistant', tool_calls: [{
       index: 0, id: 'call_denied', type: 'function',
       function: { name: 'bash', arguments: JSON.stringify({ command: 'printf harmless', description: 'Print a string' }) },
@@ -173,6 +174,7 @@ async function stockRun(sandbox, installed, workspace, plugin, fixture, prompt, 
       OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
       OPENCODE_DISABLE_CLAUDE_CODE: '1',
       OPENCODE_DISABLE_AUTOCOMPACT: '1',
+      GRUNT_OPENCODE_TEXT_ONLY: pnpm ? '1' : '0',
       ...(fixture ? { OPENCODE_DISABLE_MODELS_FETCH: '1' } : {}),
       npm_config_offline: 'true',
       OPENCODE_CONFIG_CONTENT: JSON.stringify({
@@ -263,7 +265,7 @@ async function main() {
     const stock = await stockRun(sandbox, installed, join(directory, 'stock'), instrument(openCodeRuntimePlugin, receiptEndpoint),
       fixture, prompt, input ? projectInstructions(input) : undefined);
     const stockReceipt = recorder?.receipts.at(-1);
-    await record('Stock OpenCode', stock.status ?? stockReceipt?.status,
+    await record(pnpm ? 'Stock OpenCode (text-only)' : 'Stock OpenCode', stock.status ?? stockReceipt?.status,
       pnpm ? `${stock.reply}\n\n${receiptText(stockReceipt)}` : stock.reply);
     if (pnpm) assert.equal(recorder.receipts.length, 1, 'Expected one stock OpenCode provider response');
     const stockAccepted = pnpm ? stockReceipt?.status === 200 : stock.status !== undefined && stock.status !== 403;
@@ -302,6 +304,8 @@ async function main() {
       assert.match(reply, /\bpnpm add lodash\b/);
       if (fixture) {
         assertStockShape(fixture.requests);
+        assert.equal(fixture.requests[0].toolChoice, 'none');
+        assert.equal(fixture.requests[1].toolChoice, 'none');
         fixture.respondWith('quota');
         const limited = await request();
         assert.equal(limited.status, 429);
@@ -317,11 +321,13 @@ async function main() {
     if (fixture) {
       assert.equal(fixture.requests.length, 2);
       assertStockShape(fixture.requests);
+      assert.equal(fixture.requests[1].toolChoice, 'none');
       fixture.respondWith('native-tool');
       const denied = await request([{ type: 'function', name: 'client_tool', parameters: { type: 'object' } }]);
       assert.equal(denied.status, 424);
       assert.match((await denied.json()).error.message, /unexpected native action \(bash\)/);
       assert.equal(fixture.requests.length, 3, 'Denied tool caused another provider request');
+      assert.notEqual(fixture.requests[2].toolChoice, 'none');
       fixture.respondWith('quota');
       const limited = await request();
       assert.equal(limited.status, 429);
