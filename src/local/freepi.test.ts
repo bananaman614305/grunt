@@ -111,6 +111,27 @@ describe('Free-Pi guarded official API', () => {
     await expect(f.source.complete({ ...request(), tools: [{ type: 'function', function: { name: 'echo', parameters: { type: 'object' } } }] }, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
   });
 
+  it('forwards required and named tool_choice upstream on FreePi and omits it for auto or empty tools', async () => {
+    const tool = { type: 'function' as const, function: { name: 'echo', parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] } } };
+    const call = { id: 'call_fp_1', type: 'function', function: { name: 'echo', arguments: '{"value":"ok"}' } };
+    for (const [expectedFunctionCall, expectedChoice] of [
+      [{}, 'required'],
+      [{ name: 'echo' }, { type: 'function', function: { name: 'echo' } }],
+      [undefined, undefined]
+    ] as const) {
+      const f = fixture({ reply: { ...reply(), choices: [{ finish_reason: expectedChoice ? 'tool_calls' : 'stop', message: expectedChoice ? { content: null, tool_calls: [call] } : { content: 'ok', tool_calls: null } }] } });
+      await f.source.complete({ ...request(), tools: [tool], ...(expectedFunctionCall ? { expectedFunctionCall } : {}) }, AbortSignal.timeout(1000));
+      const post = f.fetcher.mock.calls.find(([url]) => new URL(String(url)).pathname === '/v1/chat/completions')!;
+      const payload = JSON.parse(String(post[1]?.body)) as Record<string, unknown>;
+      if (expectedChoice === undefined) expect(payload).not.toHaveProperty('tool_choice');
+      else expect(payload.tool_choice).toEqual(expectedChoice);
+    }
+    const fEmpty = fixture();
+    await fEmpty.source.complete({ ...request(), tools: [], expectedFunctionCall: { name: 'echo' } }, AbortSignal.timeout(1000));
+    const emptyPost = fEmpty.fetcher.mock.calls.find(([url]) => new URL(String(url)).pathname === '/v1/chat/completions')!;
+    expect(JSON.parse(String(emptyPost[1]?.body))).not.toHaveProperty('tool_choice');
+  });
+
 });
 describe('Free-Pi recorded Claude Code tools', () => {
   it('accepts every tool of a recorded Claude Code request', async () => {

@@ -1665,3 +1665,91 @@ it('rechecks a stale below-floor catalog reading in vanilla HTTP routing without
     await pool.close();
   }
 });
+
+it('forwards required and named tool_choice upstream on DeclarativeApi and omits it for auto or empty tools', async () => {
+  const adapter = promoAdapter();
+  await approve(adapter);
+  const sent: Record<string, unknown>[] = [];
+  const call = { id: 'call_decl_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
+  const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/v1/models')) {
+      return Response.json({ data: [{ id: PROMO_MODEL, context_length: 200000, pricing: { prompt: '0', completion: '0' } }] });
+    }
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    sent.push(body);
+    return Response.json({
+      model: PROMO_MODEL,
+      choices: [{ finish_reason: body.tool_choice ? 'tool_calls' : 'stop', message: body.tool_choice ? { content: null, tool_calls: [call] } : { content: 'ok' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, cost: 0 }
+    });
+  });
+  const source = new DeclarativeApi(adapter.id, {
+    adapter: () => adapter,
+    directory,
+    fetcher,
+    now: () => NOW,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-promo-key' })
+  });
+  const app = createLocalApp(new Sources([source]));
+  try {
+    for (const [choice, expected] of [
+      ['required', 'required'],
+      [{ type: 'function', function: { name: 'read_file' } }, { type: 'function', function: { name: 'read_file' } }],
+      ['auto', undefined]
+    ] as const) {
+      const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: adapter.id, messages: [{ role: 'user', content: 'Hello promo' }], tools: [sampleTool], tool_choice: choice })
+      });
+      expect(res.status).toBe(200);
+      if (expected === undefined) expect(sent.at(-1)).not.toHaveProperty('tool_choice');
+      else expect(sent.at(-1)?.tool_choice).toEqual(expected);
+    }
+    await source.complete({ ...sampleRequest(adapter.id, []), expectedFunctionCall: { name: 'read_file' } }, AbortSignal.timeout(1000));
+    expect(sent.at(-1)).not.toHaveProperty('tool_choice');
+  } finally {
+    await source.close();
+  }
+});
+
+it('surfaces upstream HTTP 400 and 422 tool_choice rejections on DeclarativeApi without retrying unconstrained', async () => {
+  const adapter = promoAdapter();
+  await approve(adapter);
+  for (const status of [400, 422] as const) {
+    for (const choice of ['required', { type: 'function', function: { name: 'read_file' } }] as const) {
+      const sent: Record<string, unknown>[] = [];
+      const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+        if (String(input).endsWith('/v1/models')) {
+          return Response.json({ data: [{ id: PROMO_MODEL, context_length: 200000, pricing: { prompt: '0', completion: '0' } }] });
+        }
+        sent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return Response.json({ error: { message: 'unsupported tool_choice' } }, { status });
+      });
+      const source = new DeclarativeApi(adapter.id, {
+        adapter: () => adapter,
+        directory,
+        fetcher,
+        now: () => NOW,
+        loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-promo-key' })
+      });
+      const app = createLocalApp(new Sources([source]));
+      try {
+        const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: adapter.id, messages: [{ role: 'user', content: 'Hello promo' }], tools: [sampleTool], tool_choice: choice })
+        });
+        expect(res.status).toBe(503);
+        const body = await res.json() as { error: { code: string; message: string } };
+        expect(body.error.code).toBe('upstream');
+        expect(body.error.message).toContain(`HTTP ${status}`);
+        expect(sent).toHaveLength(1);
+        expect(sent[0]?.tool_choice).toEqual(choice);
+      } finally {
+        await source.close();
+      }
+    }
+  }
+});

@@ -386,3 +386,106 @@ it('extracts catalog token limits and clamps maxTokens consistently across edge 
   expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: baseEst })).toBe(MIN_CLAMPED_MAX_TOKENS);
   expect(clampMaxTokens({ ...base, maxTokens: 65536 }, { contextWindow: 64000, maxOutputTokens: 128 })).toBe(128);
 });
+
+it('forwards required and named tool_choice upstream on FreeApi and omits it for auto or empty tools', async () => {
+  const sent: Record<string, unknown>[] = [];
+  const call = { id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
+  const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    sent.push(body);
+    return Response.json({
+      model: FREE_API_PROVIDERS.zro.model,
+      choices: [{ finish_reason: body.tool_choice ? 'tool_calls' : 'stop', message: body.tool_choice ? { content: null, tool_calls: [call] } : { content: 'ok' } }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 }
+    });
+  });
+  const source = new FreeApi('zro', { loadGrant: async () => grant, fetcher });
+  const app = createLocalApp(new Sources([source]));
+  const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
+  try {
+    for (const [choice, expected] of [
+      ['required', 'required'],
+      [{ type: 'function', function: { name: 'read_file' } }, { type: 'function', function: { name: 'read_file' } }],
+      ['auto', undefined]
+    ] as const) {
+      const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'zro', messages: request.messages, tools, tool_choice: choice })
+      });
+      expect(res.status).toBe(200);
+      if (expected === undefined) expect(sent.at(-1)).not.toHaveProperty('tool_choice');
+      else expect(sent.at(-1)?.tool_choice).toEqual(expected);
+    }
+    await source.complete({ ...request, tools: [], expectedFunctionCall: { name: 'read_file' } }, AbortSignal.timeout(1000));
+    expect(sent.at(-1)).not.toHaveProperty('tool_choice');
+  } finally {
+    await source.close();
+  }
+});
+
+it('normalizes stop finish_reason to tool_calls only for constrained preserveFinish tool calls and preserves stop for auto', async () => {
+  const call = { id: 'call_forced', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
+  const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
+  const sseBody = [
+    `data: ${JSON.stringify({ model: FREE_API_PROVIDERS.zro.model, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: call.id, type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] }, finish_reason: null }] })}\n\n`,
+    `data: ${JSON.stringify({ model: FREE_API_PROVIDERS.zro.model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join('');
+  for (const mode of ['sse', 'json'] as const) {
+    for (const [choice, expectedFinish] of [
+      [{ type: 'function', function: { name: 'read_file' } }, 'tool_calls'],
+      ['required', 'tool_calls'],
+      ['auto', 'stop']
+    ] as const) {
+      const fetcher = vi.fn<typeof fetch>(async () => mode === 'sse'
+        ? new Response(sseBody, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
+        : Response.json({ model: FREE_API_PROVIDERS.zro.model, choices: [{ finish_reason: 'stop', message: { content: null, tool_calls: [call] } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }));
+      const source = new FreeApi('zro', { loadGrant: async () => grant, fetcher, preserveFinish: true });
+      const app = createLocalApp(new Sources([source]));
+      try {
+        const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'zro', messages: request.messages, tools, tool_choice: choice })
+        });
+        expect(res.status).toBe(200);
+        const body = await res.json() as { choices: [{ finish_reason: string; message: { tool_calls: unknown[] } }] };
+        expect(body.choices[0].finish_reason).toBe(expectedFinish);
+        expect(body.choices[0].message.tool_calls).toHaveLength(1);
+      } finally {
+        await source.close();
+      }
+    }
+  }
+});
+
+it('surfaces upstream HTTP 400 and 422 tool_choice rejections on FreeApi without retrying unconstrained', async () => {
+  const tools = [{ type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } } } } }];
+  for (const status of [400, 422] as const) {
+    for (const choice of ['required', { type: 'function', function: { name: 'read_file' } }] as const) {
+      const sent: Record<string, unknown>[] = [];
+      const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+        sent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return Response.json({ error: { message: 'unsupported tool_choice' } }, { status });
+      });
+      const source = new FreeApi('zro', { loadGrant: async () => grant, fetcher });
+      const app = createLocalApp(new Sources([source]));
+      try {
+        const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: 'zro', messages: request.messages, tools, tool_choice: choice })
+        });
+        expect(res.status).toBe(503);
+        const body = await res.json() as { error: { code: string; message: string } };
+        expect(body.error.code).toBe('upstream');
+        expect(body.error.message).toContain(`HTTP ${status}`);
+        expect(sent).toHaveLength(1);
+        expect(sent[0]?.tool_choice).toEqual(choice);
+      } finally {
+        await source.close();
+      }
+    }
+  }
+});
