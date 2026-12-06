@@ -129,11 +129,11 @@ export class FreeApi implements Source {
         : undefined;
     const messages = this.options.reasoning?.history ? request.messages : stripReasoningHistory(request.messages);
     const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, effectiveLimits);
+    const toolChoice = upstreamToolChoice(request);
     let streamingResponse = false;
     try {
       let response: Response;
       try {
-        const toolChoice = upstreamToolChoice(request);
         observeAttemptDispatch({ model, account: 'configured', maxOutputTokens: maxTokens });
         response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}${path}`, {
           method: 'POST', redirect: 'error', signal,
@@ -200,7 +200,7 @@ export class FreeApi implements Source {
           if (reply.calls !== undefined && !validCalls(reply.calls)) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
           const ended = endingOf(reply);
           const rawFinish = preserveFinish ? finishReasons.find(reason => reason === ended?.providerFinish || reason === ended?.finish) : undefined;
-          const finishReason = rawFinish === 'stop' && reply.calls?.length ? 'tool_calls' : rawFinish;
+          const finishReason = rawFinish === 'stop' && toolChoice !== undefined && reply.calls?.length ? 'tool_calls' : rawFinish;
           const result: Completion = {
             text: reply.text,
             ...(reply.reasoning ? { reasoning: reply.reasoning } : {}),
@@ -230,7 +230,7 @@ export class FreeApi implements Source {
         const calls = message?.tool_calls;
         if (!message || (typeof message.content !== 'string' && !(validCalls(calls) && calls.length)) || (calls !== undefined && !validCalls(calls))) throw new SourceError('upstream', `${this.id} returned an invalid completion`);
         const hasCalls = validCalls(calls) && calls.length > 0;
-        const finishReason = rawFinish === 'stop' && hasCalls ? 'tool_calls' : rawFinish;
+        const finishReason = rawFinish === 'stop' && toolChoice !== undefined && hasCalls ? 'tool_calls' : rawFinish;
         const inputTokens = tokens(body.usage?.prompt_tokens), outputTokens = tokens(body.usage?.completion_tokens);
         const cachedInputTokens = extractCachedInputTokens(body.usage, inputTokens);
         return withEnding({ text: typeof message.content === 'string' ? message.content : '', ...(reasoning ? { reasoning } : {}), ...(hasCalls ? { calls } : {}),

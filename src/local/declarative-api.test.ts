@@ -1713,3 +1713,43 @@ it('forwards required and named tool_choice upstream on DeclarativeApi and omits
     await source.close();
   }
 });
+
+it('surfaces upstream HTTP 400 and 422 tool_choice rejections on DeclarativeApi without retrying unconstrained', async () => {
+  const adapter = promoAdapter();
+  await approve(adapter);
+  for (const status of [400, 422] as const) {
+    for (const choice of ['required', { type: 'function', function: { name: 'read_file' } }] as const) {
+      const sent: Record<string, unknown>[] = [];
+      const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+        if (String(input).endsWith('/v1/models')) {
+          return Response.json({ data: [{ id: PROMO_MODEL, context_length: 200000, pricing: { prompt: '0', completion: '0' } }] });
+        }
+        sent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return Response.json({ error: { message: 'unsupported tool_choice' } }, { status });
+      });
+      const source = new DeclarativeApi(adapter.id, {
+        adapter: () => adapter,
+        directory,
+        fetcher,
+        now: () => NOW,
+        loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-promo-key' })
+      });
+      const app = createLocalApp(new Sources([source]));
+      try {
+        const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: adapter.id, messages: [{ role: 'user', content: 'Hello promo' }], tools: [sampleTool], tool_choice: choice })
+        });
+        expect(res.status).toBe(503);
+        const body = await res.json() as { error: { code: string; message: string } };
+        expect(body.error.code).toBe('upstream');
+        expect(body.error.message).toContain(`HTTP ${status}`);
+        expect(sent).toHaveLength(1);
+        expect(sent[0]?.tool_choice).toEqual(choice);
+      } finally {
+        await source.close();
+      }
+    }
+  }
+});
