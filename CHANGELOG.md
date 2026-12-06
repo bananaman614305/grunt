@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## 0.10.47 — 2026-12-06
+
+- Remove the legacy `freebuff` adapter and its disabled marker; `freebuff-cli` is the single Freebuff route (#402, `6b056d2`).
+- Make Mistral Vibe plain-chat-only, because Vibe 3.1.2 always exposes its built-in tools to the model (#403, `dbe1168`).
+- Make exaone, millionseek and beatapi plain-chat-only, because their upstreams break tool calls, and raise BeatAPI's first-output cutoff to 45 seconds (#404, `d5c87f4`).
+
 ## 0.10.46 — 2026-12-06
 
 - Forward `tool_choice` constraints across OpenAI-compatible adapters (#398, `c46abe9`).
