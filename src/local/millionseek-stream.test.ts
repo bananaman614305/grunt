@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { recordDataSharingConsent } from './data-sharing.js';
+import { declarativeDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { Sources, SourceError } from './source.js';
 import type { ModelRequest } from './source.js';
 import { DeclarativeApi } from './declarative-api.js';
@@ -58,6 +58,11 @@ it('assembles content and reasoning deltas and reports usage, with the same Comp
   expect(progress).toHaveBeenCalledTimes(3);
 });
 it('reassembles tool-call deltas split across chunks by index and validates the schema', async () => {
+  // Verify streaming tool-call reassembly and verifyToolSchema on a tool-capable declarative adapter
+  // sharing the same streaming/schema configuration (millionseek itself is plain-chat-only).
+  const streamToolsAdapter = { ...millionseekAdapter, id: 'stream-tools', expires: '2027-01-01' };
+  await recordDataSharingConsent(directory, ['stream-tools'], [declarativeDataSharingPolicy(streamToolsAdapter)]);
+  const toolSource = (fetcher: typeof fetch) => new DeclarativeApi('stream-tools', { adapter: () => streamToolsAdapter, directory, fetcher, now: () => clock, loadGrant: async () => grant });
   const fragments = [
     chunk({ tool_calls: [{ index: 0, id: 'call-a', type: 'function', function: { name: 'record_probe', arguments: '' } }] }),
     chunk({ tool_calls: [{ index: 0, function: { arguments: '{"mark' } }] }),
@@ -66,17 +71,18 @@ it('reassembles tool-call deltas split across chunks by index and validates the 
     chunk({ tool_calls: [{ index: 1, function: { arguments: '"two"}' } }] }),
     chunk({}, 'tool_calls'), { model: MILLIONSEEK_MODEL, choices: [], usage },
   ];
-  const request = req({ tools: [tool] });
-  await expect(source(transport(() => stream(...fragments))).complete(request, AbortSignal.timeout(1000))).resolves.toEqual({ text: '', inputTokens: 20, outputTokens: 3, calls: [
+  const request = req({ model: 'stream-tools', tools: [tool] });
+  await expect(toolSource(transport(() => stream(...fragments))).complete(request, AbortSignal.timeout(1000))).resolves.toEqual({
+    servedModel: MILLIONSEEK_MODEL, free: true, text: '', inputTokens: 20, outputTokens: 3, calls: [
     { id: 'call-a', type: 'function', function: { name: 'record_probe', arguments: '{"marker":"one"}' } },
     { id: 'call-b', type: 'function', function: { name: 'record_probe', arguments: '{"marker":"two"}' } }] });
   // Schema-invalid arguments, an unknown tool and a reused conversation id are all refused as before.
   const bad = (arguments_: string, id = 'call-a', name = 'record_probe') => stream(
     chunk({ tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: arguments_ } }] }), chunk({}, 'tool_calls'), { model: MILLIONSEEK_MODEL, choices: [], usage });
-  await expect(source(transport(() => bad('{"marker":42}'))).complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
-  await expect(source(transport(() => bad('{"marker":"x"}', 'call-a', 'other'))).complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
-  const replay = req({ tools: [tool], messages: [{ role: 'user', content: 'go' }, { role: 'assistant', content: '', tool_calls: [{ id: 'call-a', type: 'function', function: { name: 'record_probe', arguments: '{"marker":"x"}' } }] }, { role: 'tool', content: 'ok', tool_call_id: 'call-a' }, { role: 'user', content: 'again' }] });
-  await expect(source(transport(() => bad('{"marker":"x"}'))).complete(replay, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
+  await expect(toolSource(transport(() => bad('{"marker":42}'))).complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
+  await expect(toolSource(transport(() => bad('{"marker":"x"}', 'call-a', 'other'))).complete(request, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
+  const replay = req({ model: 'stream-tools', tools: [tool], messages: [{ role: 'user', content: 'go' }, { role: 'assistant', content: '', tool_calls: [{ id: 'call-a', type: 'function', function: { name: 'record_probe', arguments: '{"marker":"x"}' } }] }, { role: 'tool', content: 'ok', tool_call_id: 'call-a' }, { role: 'user', content: 'again' }] });
+  await expect(toolSource(transport(() => bad('{"marker":"x"}'))).complete(replay, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
 });
 it('accepts events split across network reads and CRLF separators', async () => {
   const wire = [chunk({ content: 'Hi ' }), chunk({ content: 'there' }), chunk({}, 'stop')].map(event).join('').replace(/\n\n/g, '\r\n\r\n') + event('[DONE]');
