@@ -299,9 +299,9 @@ it.each([false, true])('keeps the provider retry hint after a real 429 whether o
 });
 
 it.each([
-  [true, [0]],
-  [false, [0, 0]]
-])('leaves an unhinted rate limit eligible (exhausted=%s)', async (exhausted, holds) => {
+  [true, [60]],
+  [false, [60, 120]]
+])('pauses after an unhinted rate limit (exhausted=%s)', async (exhausted, holds) => {
   const path = await directory();
   await recordDataSharingConsent(path, ['tokenharbor']);
   await writeTokenHarborGrant(grant, path);

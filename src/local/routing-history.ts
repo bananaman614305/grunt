@@ -109,21 +109,27 @@ const INPUT_LIMIT_RESET = 'input_limit_reset_1';
 export function localRequestRefusal(error: SourceError) {
   return sizeRefusal(error) || sanitizeSafeDiagnosticMetadata(error.diagnostics).failureReason?.startsWith('request_') === true;
 }
-// A provider's rate-limit reply (HTTP 429) may bench for as long as its retry hint says. Any other quota hint,
+// A provider's quota reply (HTTP 402 or 429) may bench for as long as its retry hint says. Any other quota hint,
 // including one a source derived itself (an account allowance, a daily counter, a busy lock), benches for at most
 // MAX_BENCH_SECONDS.
-// A provider's 429 retry deadline is honored as sent: the parsers already bound it (MAX_QUOTA_DELAY_SECONDS),
+// A provider's retry deadline is honored as sent: the parsers already bound it (MAX_QUOTA_DELAY_SECONDS),
 // and stored rows allow up to 32 days.
 export const MAX_PROVIDER_HINT_SECONDS = MAX_QUOTA_DELAY_SECONDS;
 export function providerQuotaHint(error: SourceError) {
-  return error.code === 'quota' && (error.diagnostics?.httpStatus === 429 || error.rateLimited === true);
+  return error.code === 'quota' && (error.diagnostics?.httpStatus === 429 || error.diagnostics?.httpStatus === 402 || error.rateLimited === true);
 }
-// The one deadline a quota failure's retry hint sets, for routing and status alike: a provider rate-limit
-// (HTTP 429) hint as sent, any other hint up to MAX_BENCH_SECONDS. Undefined without a usable hint.
+export function unhintedRateLimit(error: SourceError) {
+  return providerQuotaHint(error) && error.diagnostics?.httpStatus !== 402 && error.retryAfter === undefined;
+}
+// Use the same pause in routing and status. Only a verified provider throttle
+// or exhausted budget gets a default when the server supplies no deadline.
 export function quotaHintSeconds(error: SourceError) {
   const hint = error.retryAfter;
-  if (hint === undefined || !Number.isFinite(hint) || hint < 0) return undefined;
-  return Math.min(providerQuotaHint(error) ? MAX_PROVIDER_HINT_SECONDS : MAX_BENCH_SECONDS, hint);
+  const provider = providerQuotaHint(error);
+  if (hint !== undefined && Number.isFinite(hint) && hint >= 0) {
+    return Math.min(provider ? MAX_PROVIDER_HINT_SECONDS : MAX_BENCH_SECONDS, hint);
+  }
+  if (provider) return error.diagnostics?.httpStatus === 402 ? MAX_BENCH_SECONDS : 60;
 }
 // A valid server retry hint supplies the delay independently of the failure class.
 export function upstreamRetryHint(error: SourceError) {
@@ -235,7 +241,9 @@ function nextGeneral(previous: RoutingBackoff | undefined, error: SourceError, s
   if (isOverload && previous?.signature === signature && effectiveAdmittedAt < previous.until) {
     return at < previous.until ? { ...previous, until: Math.max(previous.until, at + seconds * 1000) } : previous;
   }
-  const repeated = error.code !== 'quota' && previous?.signature === signature && at >= previous.at && at - previous.at <= ROUTING_HISTORY_TTL_MS;
+  const sameFailure = previous?.signature === signature;
+  if (adaptive && error.code === 'quota' && sameFailure && effectiveAdmittedAt < previous.until) return previous;
+  const repeated = (error.code !== 'quota' || adaptive) && sameFailure && at >= previous.at && at - previous.at <= ROUTING_HISTORY_TTL_MS;
   const streak = repeated ? Math.min(RETIRE_AFTER_FAILURES, previous.streak + 1) : 1;
   // Explicit provider/reset hints bypass adaptive multiplication, including zero.
   // Consecutive HTTP 529 overload responses escalate from a floor so short

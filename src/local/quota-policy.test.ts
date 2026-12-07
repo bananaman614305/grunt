@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { bundledRegistry, localOptInAdapterIds, publishedV5Registry } from '../registry.js';
-import { calendarQuotaDelay, providerQuotaPolicy, quotaPolicyFor, reportedAppQuotaPolicy } from './quota-policy.js';
-import { nousQuotaDelay, quotaRetryAfter, readQuotaError } from './quota-timing.js';
+import { calendarQuotaDelay, dailyQuotaErrorDelay, providerQuotaPolicy, quotaPolicyFor, reportedAppQuotaPolicy } from './quota-policy.js';
+import { httpRetryDelay, nousQuotaDelay, quotaRetryAfter, readQuotaError } from './quota-timing.js';
 
 it('covers each default and optional free route with first-party quota documentation', () => {
   const v5 = publishedV5Registry(bundledRegistry, JSON.parse(readFileSync(new URL('../../registry/v5-apps.json', import.meta.url), 'utf8')));
@@ -35,6 +35,32 @@ it('uses bounded structured Nous dates and ignores arbitrary messages and malfor
   expect(nousQuotaDelay(new Headers(), { error: { message: 'try next month', retry_after: 1e9 } }, now)).toBeUndefined();
   expect(quotaRetryAfter('Thu, 19 Nov 2026 09:03:00 GMT', now)).toBe(180);
   expect(quotaRetryAfter('9999999999', now)).toBeUndefined();
+});
+
+it('uses the AnyAPI calendar reset only for the named daily allowance', () => {
+  const now = Date.parse('2026-12-07T18:00:00Z');
+  expect(dailyQuotaErrorDelay('anyapi', null, 'free_daily_limit', now)).toBe(6 * 3600);
+  expect(dailyQuotaErrorDelay('anyapi', 'upstream_rate_limit', undefined, now)).toBeUndefined();
+  expect(dailyQuotaErrorDelay('inferall', 'billing_required', undefined, now)).toBeUndefined();
+});
+
+it('honors the HTTP retry header before bucket resets and recognizes common reset formats', () => {
+  const now = Date.parse('2026-12-07T18:00:00Z');
+  const headers = new Headers({
+    'retry-after': '7', 'ratelimit-reset': '60', 'ratelimit-remaining': '0',
+    'x-ratelimit-reset-requests': '1m2s', 'x-ratelimit-remaining-requests': '12',
+    'x-ratelimit-reset-tokens': String(now / 1000 + 70)
+  });
+  expect(httpRetryDelay(headers, 429, now)).toBe(7);
+  headers.delete('retry-after');
+  expect(httpRetryDelay(headers, 429, now)).toBe(70);
+  expect(httpRetryDelay(headers, 529, now)).toBeUndefined();
+  headers.set('retry-after-ms', '2150');
+  expect(httpRetryDelay(headers, 529, now)).toBe(3);
+  headers.delete('retry-after-ms');
+  headers.delete('x-ratelimit-reset-tokens');
+  headers.delete('x-ratelimit-remaining-requests');
+  expect(httpRetryDelay(headers, 429, now)).toBe(62);
 });
 
 it('abandons a stalled quota response body so it cannot hold up failover', async () => {

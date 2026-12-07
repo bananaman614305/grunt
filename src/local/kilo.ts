@@ -9,11 +9,11 @@ import { credentialFingerprint } from './vault.js';
 import { providerGrantDirectory, readPrivateProviderGrant, validateProviderGrant } from './provider-grant.js';
 import { abortable, createActivityTimeout } from './http-transport.js';
 import { KILO_PARTICLE, modelNotFound, preferredLiveModel } from './model-catalog.js';
-import { quotaRetryAfter } from './quota-timing.js';
+import { httpRetryDelay } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { noModelRefusal, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
-import { observeAvailabilityFailure } from './provider-error.js';
+import { hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
@@ -55,11 +55,11 @@ async function json(response: Response, signal: AbortSignal, limit: number, endp
 }
 function status(response: Response) {
   if (response.ok) return;
-  const retry = quotaRetryAfter(response.headers.get('retry-after'));
+  const retry = httpRetryDelay(response.headers, response.status);
   void response.body?.cancel().catch(() => {});
   // 401 means Kilo rejected the saved sign-in token, not the request.
   const error = new SourceError(response.status === 429 ? 'quota' : response.status === 401 ? 'logged_out' : [402, 403].includes(response.status) ? 'refused' : 'upstream',
-    `Kilo returned HTTP ${response.status}`, response.status === 429 ? retry : undefined, undefined,
+    `Kilo returned HTTP ${response.status}`, response.status === 429 || response.status >= 500 ? retry : undefined, undefined,
     { httpStatus: response.status, transport: 'http' });
   if (response.status === 401) error.failureCause = 'auth_invalid';
   if (response.status === 429 && retry === undefined) rateLimit(error);
@@ -244,7 +244,7 @@ export class Kilo implements Source {
   readonly reportsOutput = true;
   readonly reportsProgress = true;
   readonly id: string; readonly supportsFunctionTools = true;
-  // The model that answered last is tried first; a quota reply moves on to the next.
+  // The model that answered last is tried first.
   private preferred: string | undefined;
   // In-memory only: the saved token Kilo answered with HTTP 401, so it is not resent.
   private rejectedToken: string | undefined;
@@ -377,7 +377,7 @@ export class Kilo implements Source {
       };
       let order = ordered(catalog);
       let refreshed = false;
-      let quota: SourceError | undefined, last: SourceError | undefined;
+      let last: SourceError | undefined;
       for (let index = 0; index < order.length; index++) {
         const model = order[index]!;
         if (!admittedModels(this.id, this.options.registry?.()).includes(model)) {
@@ -425,17 +425,16 @@ export class Kilo implements Source {
           if (error instanceof SourceError && (error.diagnostics?.failureReason === 'completion_model' || error.diagnostics?.failureReason === 'completion_billing')) {
             this.cachedModels = undefined;
           }
-          // Move on when this model reports quota (429), a server error (5xx), an HTTP 200
-          // gateway error envelope/stream fault, or answers as another model.
-          const reported = error instanceof SourceError && (error.code === 'quota' || error.diagnostics?.failureReason === 'completion_model'
+          // A quota reply can apply to the gateway's entire free tier. End
+          // this attempt so the router can honor it across the rotation.
+          const reported = error instanceof SourceError && (error.diagnostics?.failureReason === 'completion_model'
             || error.code === 'upstream' && ((error.diagnostics?.httpStatus ?? 0) >= 500
               || error.diagnostics?.httpStatus === 200 && (error.diagnostics?.failureReason === 'response_body' || error.diagnostics?.failureReason === 'stream_format')));
           if (!reported || signal.aborted || hasEmittedStreamText()) throw error;
-          if (error.code !== 'quota') last = error;
-          else if (!quota || (error.retryAfter ?? Infinity) < (quota.retryAfter ?? Infinity)) quota = error;
+          last = error;
         }
       }
-      throw last ?? quota!;
+      throw last!;
     } catch (error) {
       if (caller.aborted || this.shutdown.signal.aborted) throw new SourceError('cancelled', 'Kilo request cancelled');
       if (signal.aborted) throw new SourceError('timeout', 'Kilo request timed out');
@@ -457,6 +456,9 @@ export class Kilo implements Source {
     }
     const fail = (code: 'upstream' | 'refused', message: string, reason: NonNullable<SafeDiagnosticMetadata['failureReason']>) =>
       responseFailure(response, 'chat.completions', code, message, reason);
+    const policyRefusal = () => new PromptPolicyRefusal('Kilo refused the prompt', {
+      transport: 'http', endpointLabel: 'chat.completions', httpStatus: response.status, failureReason: 'refusal'
+    });
     const unusable = (message: string, reason: 'response_content' | 'response_empty' | 'length') => {
       // Keep the existing attempt code for older collectors. The opt-in trace
       // detail can distinguish an empty reply from an invalid content field.
@@ -511,6 +513,7 @@ export class Kilo implements Source {
         });
       } catch (error) {
         if (signal.aborted) throw error;
+        if (error instanceof PromptPolicyRefusal) throw policyRefusal();
         if (error instanceof SourceError) {
           if (error.diagnostics?.failureReason) throw error;
           if (error.code === 'refused') throw fail('refused', 'Kilo refused the request', 'refusal');
@@ -544,9 +547,10 @@ export class Kilo implements Source {
     }
     const result = await json(response, signal, 2 * 1024 * 1024, 'chat.completions'), usage = object(result.usage);
     if (result.error !== undefined && result.error !== null) {
+      if (hasPromptPolicySignal(result.error)) throw policyRefusal();
       const errObj = object(result.error);
       if (errObj.code === 429 || errObj.code === '429') {
-        throw rateLimit(new SourceError('quota', 'Kilo returned an upstream rate limit error in HTTP 200 response', undefined, undefined,
+        throw rateLimit(new SourceError('quota', 'Kilo returned an upstream rate limit error in HTTP 200 response', httpRetryDelay(response.headers, 429), undefined,
           { transport: 'http', endpointLabel: 'chat.completions', httpStatus: 200, failureReason: 'response_body' }));
       }
       throw fail('upstream', 'Kilo returned an upstream error in HTTP 200 response', 'response_body');
@@ -555,7 +559,7 @@ export class Kilo implements Source {
     validateUsage(usage, result);
     if (!Array.isArray(result.choices) || result.choices.length !== 1) throw fail('upstream', 'Kilo returned an empty completion', 'response_choices');
     const choice = object(result.choices[0]), message = object(choice.message);
-    if (message.refusal) throw fail('refused', 'Kilo refused the request', 'refusal');
+    if (message.refusal || choice.finish_reason === 'content_filter') throw policyRefusal();
     if (!(message.content === undefined || message.content === null || typeof message.content === 'string')) throw unusable('Kilo returned invalid completion content', 'response_content');
     const text = typeof message.content === 'string' ? message.content : '';
     const reasoning = extractReasoningText(message);

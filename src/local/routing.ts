@@ -17,7 +17,7 @@ import { describeRouteAdmission, dispatchGate, type DispatchGateContext } from '
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
+import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, unhintedRateLimit, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 
 const DEFAULT_FAILURE_COOLDOWN_SECONDS = MAX_BENCH_SECONDS;
 const DEFAULT_SLOW_UPSTREAM = { baseSeconds: 60, maxSeconds: MAX_BENCH_SECONDS };
@@ -130,13 +130,13 @@ export class StickyRouter {
   retired(id: string) {
     return this.sources.find(source => source.id === id)?.accountRefused?.() === true;
   }
-  // When a refusal bench ends without a success clearing it, one automatic request tests the route
-  // and the rest wait until it settles. Named requests and other benches (overload, timeouts) are not gated.
+  // When a quota or refusal bench ends, one automatic request tests the route
+  // and the rest wait until it settles.
   private trials = new Set<string>();
   private dueTrial(id: string) {
     const now = this.now();
     const general = generalHold(this.observation.routingBackoff(id));
-    if (general?.code === 'refused' && general.until <= now) return true;
+    if ((general?.code === 'refused' || general?.code === 'quota') && general.until <= now) return true;
     // A refused routed request leaves a refusal record rather than a hold; its deadline gates recovery the same way.
     const refusal = this.sources.find(source => source.id === id)?.refusalDeadline?.();
     return refusal !== undefined && refusal <= now;
@@ -211,7 +211,7 @@ export class StickyRouter {
     if (failure.code === 'quota') {
       const seconds = quotaHintSeconds(failure);
       if (!seconds) return;
-      await this.observation.failureBackoff(id, failure, seconds, false, toolProbe, admittedAt);
+      await this.observation.failureBackoff(id, failure, seconds, unhintedRateLimit(failure), toolProbe, admittedAt);
     }
     else if (failure.code === 'logged_out' || failure.code === 'not_installed') {
       const previous = this.authFailures.get(id);

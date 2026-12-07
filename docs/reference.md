@@ -1411,8 +1411,11 @@ daily refill. Published cadences without an exact matching runtime exhaustion
 signal are descriptive. A generic 429 can also mean congestion or a short
 throttle.
 
-A quota error switches immediately and bars that adapter until its reported
-retry time, with a one-hour fallback when the adapter has no stronger evidence.
+A quota error switches immediately. Automatic routing pauses that adapter until
+its reported retry time. Without a hint, HTTP 429 starts a one-minute pause
+that doubles after consecutive rate limits up to 15 minutes. HTTP 402 without
+a hint pauses for 15 minutes. One automatic request tests the route after a
+pause. AnyAPI's named daily limit pauses until 00:00 UTC.
 Token Harbor's account allowance API supplies the current window start and
 reset. Grunt uses that reset when the weekly free allowance is exhausted, and
 checks the allowance again at the reset before routing. Short request limits

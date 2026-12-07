@@ -113,10 +113,17 @@ it.each([
   } finally { await routes.sources.close(); }
 });
 
-it('tries the route again immediately after an unhinted quota reply', async () => {
+it('waits a minute after an unhinted 429 and doubles the next pause', async () => {
   const routes = pool(() => new SourceError('quota', 'Too many requests', undefined, undefined, { httpStatus: 429 }));
   try {
     await turn(routes);
+    routes.advance(59_999);
+    await turn(routes);
+    expect(routes.a.complete).toHaveBeenCalledTimes(1);
+    routes.advance(1);
+    await turn(routes);
+    expect(routes.a.complete).toHaveBeenCalledTimes(2);
+    routes.advance(119_999);
     await turn(routes);
     expect(routes.a.complete).toHaveBeenCalledTimes(2);
   } finally { await routes.sources.close(); }
@@ -184,7 +191,7 @@ it('still never retires a route for quota with a reset time', async () => {
 });
 
 it.each([
-  ['quota', () => new SourceError('quota', 'Rate limit', 60), 5],
+  ['quota', () => new SourceError('quota', 'Rate limit', 60), 1],
   ['refusal', () => new SourceError('refused', 'Forbidden', undefined, undefined, { httpStatus: 403 }), 1],
   ['overload', () => new SourceError('upstream', 'Overloaded', undefined, undefined, { httpStatus: 529 }), 5]
 ] as const)('after a %s bench ends, lets one automatic request test the route while it is in flight', async (_label, failure, admitted) => {

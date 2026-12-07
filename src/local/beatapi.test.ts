@@ -140,7 +140,7 @@ it('respects a shared GLM quota response without retrying or advancing the model
 it.each([
   ['HTTP 429', () => new Response(null, { status: 429 })],
   ['HTTP 200 body 429', () => Response.json({ error: { message: 'rate limited', code: 429 } })]
-])('leaves a BeatAPI %s without Retry-After available for the next request', async (_label, limited) => {
+])('backs off a BeatAPI %s without Retry-After', async (_label, limited) => {
   await writeBeatAPIGrant(poolGrant(), directory);
   const f = rotatingFixture(limited);
   const failures: SourceError[] = [];
@@ -149,7 +149,7 @@ it.each([
     expect(failure).toMatchObject({ code: 'quota', retryAfter: undefined, rateLimited: true, failureCause: 'transient' });
     failures.push(failure as SourceError);
   }
-  expect(await cooldownsAfter('beatapi', failures)).toEqual([0, 0, 0]);
+  expect(await cooldownsAfter('beatapi', failures)).toEqual([60, 120, 240]);
 });
 it.each(
   [404, 410].flatMap(status => BEATAPI_MODELS.map(model => ({ status, model })))
