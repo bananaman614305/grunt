@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## 0.10.52 — 2026-12-07
+
+- Forward native tool calls for Cloudflare (Gemma 4), EXAONE and Mistral Vibe, verified with live qualification and real Pi coding turns (#419, `5bbdca1`).
+- Restore live free model pins for Numes, Darus, EXAONE and FreePi, re-capture Kilo's credential, and record onboarding blockers for the registry candidates (#420, `6e0aa0e`).
+- Honor provider quota deadlines and rate-limit hints, and stop sending requests to a provider while it refuses (#418, `a68eb52`).
+- Run OpenCode as a native ACP app (#393, `5e9dd62`).
+- Add a Lessons section to AGENTS.md (#417, `1660708`).
+- Update Veritaserum to 0.7.0: a blocked "done" claim now asks the agent to do the work and show evidence, with an honest done/left list after two blocks in a turn.
+
 ## 0.10.51 — 2026-12-07
 
 - Cap each new Pi read, bash and MCP text result at 4,096 bytes with an exact continuation pointer (the full result stays available to Veritaserum), let experimental models only open a coding session and keep a healthy single-model trial while every mid-session replacement and compaction summary uses scored models, report per-route context windows and their source in `/v1/status`, and retire `gemini-3.5-flash-lite`, `glm-4.5-flash` and `ernie-5.5-flash-preview` after the December 7 coding incident (#415, `c2a88f3`).
