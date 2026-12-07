@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## 0.10.48 — 2026-12-06
+
+- Reset the shared routing-history SQLite connection on every lock retry to eliminate intermittent `SQLITE_BUSY` commit races across concurrent processes (#406, `cfcd61e`).
+- Make Cloudflare (`@cf/google/gemma-4-26b-a4b-it`) plain-chat-only for tool turns (preserving plain text and `look` vision) and raise Grunt's managed Pi working context to 65,536 tokens with automatic migration from legacy 36,864 profiles (#407, `22036c2`).
+
 ## 0.10.47 — 2026-12-06
 
 - Remove the legacy `freebuff` adapter and its disabled marker; `freebuff-cli` is the single Freebuff route (#402, `6b056d2`).
