@@ -1594,8 +1594,18 @@ changed its recurring 25-million-unit daily entitlement to require a $5 top-up.
 Grunt does not make that purchase; a one-time Telegram reward does not qualify
 as ongoing free access.
 
-The `freebuff-cli` registry entry uses the terminal app transport for text-only
-requests and preserves the native Freebuff application and account.
+The `freebuff-cli` registry entry uses the terminal app transport and
+preserves the native Freebuff application and account. Text-only requests run
+the stock app. Requests with tools run Freebuff 0.2.38 as a patched client:
+Grunt reads the JavaScript bundle out of the binary the app installed, changes
+only where Freebuff's local tools run, and starts the bundle with the same
+binary acting as Bun. Freebuff still picks its own agent and sends its own
+requests with its own device key and sign-in. When it reads, writes or edits a
+file, runs a command, searches, or lists a folder, Grunt returns that as an
+ordinary tool call to the client. The client runs it in its own folder, and
+Grunt hands the result back to Freebuff. Freebuff itself runs in an empty
+sandbox folder and never sees the client's files directly. Any other Freebuff
+version refuses tool requests until Grunt pins it.
 
 ## Curated sources and explicit selections
 

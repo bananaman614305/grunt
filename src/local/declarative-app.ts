@@ -46,6 +46,7 @@ import type { AppSandboxPaths, DeclarativeAppState, SandboxBackend, SandboxMount
 import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
 import { withCliToolChoice } from './cli-tool-choice.js';
+import { FREEBUFF_CLIENT_VERSION, prepareFreebuffClient, withFreebuffBridge } from './freebuff-client.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
 import { McpToolProxy, withCopilotMcpConfig, withHermesMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
@@ -72,6 +73,13 @@ function usesHermesNousRoute(adapter: DeclarativeAppAdapter) {
   return adapter.id === 'hermes' && adapter.model === HERMES_FREE_MODEL && installer.type === 'uv' && installer.package === 'hermes-agent'
     && transport.type === 'pty-tui' && transport.args.some((arg, index) => arg === '--provider' && transport.args[index + 1] === 'nous')
     && transport.args.at(-2) === '--toolsets' && transport.args.at(-1) === 'none';
+}
+
+// Freebuff's pinned npm release runs as a patched client whose local tools reach the caller.
+function usesFreebuffClientRoute(adapter: DeclarativeAppAdapter) {
+  const { execution, installer, transport } = adapter.declarativeApp;
+  return adapter.id === 'freebuff-cli' && execution === 'inference' && installer.type === 'npm' && installer.package === 'freebuff'
+    && installer.version === FREEBUFF_CLIENT_VERSION && transport.type === 'pty-tui';
 }
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -401,6 +409,7 @@ export class DeclarativeApp implements Source {
     // Keep the existing registry recipe readable by installed daemons. This
     // runtime supplies the native MCP profile for its pinned Nous route.
     if (usesHermesNousRoute(adapter)) adapter.declarativeApp.mcpToolProxy ??= { type: 'hermes-profile' };
+    if (usesFreebuffClientRoute(adapter)) adapter.declarativeApp.mcpToolProxy ??= { type: 'freebuff-client' };
     return adapter;
   }
 
@@ -654,6 +663,21 @@ export class DeclarativeApp implements Source {
           hermesEnv ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
           paths, hermesEnv ? { ...spec, env: { ...spec.env, ...hermesEnv } } : spec,
           backend, prompt, runSignal, () => { dispatched = true; }, fallbackTimeoutMs);
+        if (typeof native === 'object' && native.type === 'freebuff-client' && request.tools.length) {
+          proxyOwnsDirectory = true;
+          return await this.proxy.startNative(request, signal, timeoutMs, async (endpoint, lifetime) => {
+            try {
+              return await withAppLock(`${resolve(this.directory)}:${this.id}`, async () => {
+                const client = await prepareFreebuffClient({ home: paths.home, pkg: paths.pkg, visiblePkg: visible.pkg })
+                  .catch((error: unknown) => { throw new SourceError('not_installed', `${this.id}: ${error instanceof Error ? error.message : 'client tools are unavailable'}`); });
+                const text = await withFreebuffBridge(endpoint, visible.work, lifetime, bridgeEnv => runTui(this.id, binInSandbox,
+                  { ...transport, args: [client.bundle, ...transport.args] }, paths, { ...spec, env: { ...spec.env, ...bridgeEnv } },
+                  backend, prompt, lifetime, () => { dispatched = true; }, fallbackTimeoutMs));
+                return { text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) };
+              });
+            } finally { await rm(reqDir, { recursive: true, force: true }).catch(() => {}); }
+          });
+        }
         if (native && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,

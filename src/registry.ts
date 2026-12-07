@@ -291,7 +291,8 @@ export type DeclarativeAppTransport =
 // The file a oneshot-exec app with file input reads its prompt from, in the work directory.
 // Config paths compare against it case-insensitively for case-insensitive volumes.
 export const DECLARATIVE_APP_PROMPT_FILE = 'prompt.txt';
-export type DeclarativeAppMcpToolProxy = 'copilot-http' | 'acp-http' | { type: 'config-file'; path: string } | { type: 'hermes-profile' };
+// `freebuff-client` is never read from a registry; the runtime supplies it for the pinned Freebuff app.
+export type DeclarativeAppMcpToolProxy = 'copilot-http' | 'acp-http' | { type: 'config-file'; path: string } | { type: 'hermes-profile' } | { type: 'freebuff-client' };
 
 export interface DeclarativeAppConfig {
   mcpToolProxy?: DeclarativeAppMcpToolProxy;
