@@ -21,7 +21,8 @@ const now = Date.parse('2026-11-20T04:30:00Z');
 let directory: string;
 const grant = { base_url: 'https://www.aperture-ai.run', token: 'synthetic-aperture-grant' };
 const offer = () => ({ id: APERTURE_MODEL, pricing: { prompt: '0', completion: '0' }, context_length: 1024000,
-  supported_parameters: ['max_tokens', 'tools', 'tool_choice'], expiration_date: null, endpoints: ['/api/v1/chat/completions'] });
+  supported_parameters: ['max_tokens', 'tools', 'tool_choice'], expiration_date: null, endpoints: ['/api/v1/chat/completions'],
+  benchmarks: { design_arena: [{ arena: 'models', category: 'codecategories', elo: 1182, win_rate: 34.9, rank: 101 }] } });
 const result = () => ({ model: APERTURE_MODEL, choices: [{ finish_reason: 'stop', message: { content: 'Hello' } }], usage: { prompt_tokens: 200123, completion_tokens: 66 } });
 const request = (): ModelRequest => ({ model: APERTURE_ID, messages: [{ role: 'user', content: 'Synthetic hello' }], tools: [], cwd: directory, stream: false, maxTokens: 1024 });
 function transport(account: unknown = { valid: true, plan: 'free' }, catalog: unknown = { data: [offer()] }, reply = () => Response.json(result())) {
@@ -84,7 +85,7 @@ it.each([{ valid: false, plan: 'free' }, { valid: true, plan: 'pro' }, { valid: 
 it.each([
   { pricing: { prompt: '0.001', completion: '0' } }, { pricing: { prompt: '0', completion: '0', cache_read: '0.01' } },
   { pricing: { prompt: null, completion: '0' } }, { context_length: 128000 }, { supported_parameters: ['max_tokens'] },
-  { expiration_date: '2026-11-21' }, { endpoints: ['/api/v1/messages'] }, { id: 'baidu/ernie-5.5-flash-preview' }
+  { expiration_date: '2026-11-21' }, { endpoints: ['/api/v1/messages'] }, { id: 'nvidia/nemotron-3.5-lightning' }
 ])('blocks changed price, model, tool support or context before inference: %j', async change => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   const fetcher = transport(undefined, { data: [{ ...offer(), ...change }] });
