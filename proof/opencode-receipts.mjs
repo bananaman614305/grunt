@@ -21,9 +21,10 @@ export async function createReceiptRecorder() {
 
 // This runs inside OpenCode's Bun process. Only allowlisted metadata leaves
 // the app, and the original response stays with OpenCode.
-async function recordProviderReceipt(response, endpoint) {
+async function recordProviderReceipt(response, endpoint, continuedFrom) {
   const logId = response.headers.get('x-opencode-log-id');
   const receipt = { status: response.status };
+  if (continuedFrom) receipt.deniedNativeTool = continuedFrom;
   if (/^[a-z0-9._:-]{1,128}$/i.test(logId ?? '')) receipt.logId = logId;
   if (response.status === 429) {
     const retryAfter = response.headers.get('retry-after');
@@ -66,7 +67,7 @@ export function instrument(plugin, endpoint) {
   if (!endpoint) return plugin;
   const marker = 'return response;';
   assert.ok(plugin.includes(marker), 'Could not attach the OpenCode receipt recorder');
-  return plugin.replace(marker, () => `await (${recordProviderReceipt.toString()})(response, ${JSON.stringify(endpoint)});\n        ${marker}`);
+  return plugin.replace(marker, () => `await (${recordProviderReceipt.toString()})(response, ${JSON.stringify(endpoint)}, continuedFrom);\n        ${marker}`);
 }
 
 export function instrumentStagedPlugin(source, endpoint) {
@@ -81,6 +82,7 @@ export function receiptText(receipt) {
     `Zen HTTP status: ${receipt?.status ?? 'unavailable'}`,
     `Zen error type: ${receipt?.errorType ?? (receipt?.status < 400 ? 'none' : 'unavailable')}`,
     `x-opencode-log-id: ${receipt?.logId ?? 'absent'}`,
+    ...(receipt?.deniedNativeTool ? [`Continuation after native tool denial: ${receipt.deniedNativeTool}`] : []),
     ...(receipt?.status === 429 ? [`Zen Retry-After: ${receipt.retryAfter ?? 'absent or unrecognized'}`] : []),
   ].join('\n');
 }

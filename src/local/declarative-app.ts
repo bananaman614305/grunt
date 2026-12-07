@@ -349,9 +349,9 @@ export interface DeclarativeAppOptions {
   backend?: SandboxBackend;
   installOnDemand?: () => Promise<boolean>;
   prepare?: (adapter: DeclarativeAppAdapter, signal: AbortSignal) => Promise<DeclarativeAppAdapter>;
-  launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean, hostWorkspace: string,
-    hasClientTools: boolean) => Promise<Record<string, string>>;
+  launchEnv?: (adapter: DeclarativeAppAdapter, workspace: string, hasProjectInstructions: boolean, hostWorkspace: string) => Promise<Record<string, string>>;
   beforeAcpPrompt?: (hostWorkspace: string) => Promise<void>;
+  allowAcpToolUpdates?: boolean;
   terminalTimeoutMs?: number;
 }
 
@@ -559,7 +559,7 @@ export class DeclarativeApp implements Source {
         homeDir: paths.home,
         workDir: reqDir,
         extraRuntimeMounts: mounts,
-        env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir, request.tools.length > 0)
+        env: await this.options.launchEnv?.(adapter, visible.work, hasProjectInstructions, reqDir)
           ?? adapter.declarativeApp.env ?? {},
       };
       const binInSandbox = join(visible.pkg, binaryRelPath);
@@ -656,6 +656,7 @@ export class DeclarativeApp implements Source {
             // the client is running a tool between requests.
             timeoutMs: endpoint ? false : timeoutMs,
             forbidToolCalls: execution === 'inference' && !endpoint,
+            allowToolUpdates: this.options.allowAcpToolUpdates ?? false,
             ...(transport.errors ? { classifyError: sample => classifyCliError(this.id, sample, transport.errors) } : {}),
             classifyDiagnostics: sample => {
               if (!dispatched) return;

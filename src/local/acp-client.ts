@@ -47,6 +47,7 @@ export interface AcpClientOptions {
   maxOutputBytes?: number;
   timeoutMs?: number | false;
   forbidToolCalls?: boolean;
+  allowToolUpdates?: boolean;
   classifyError?(message: string): SourceError;
   classifyDiagnostics?(message: string): SourceError | undefined;
   onNotify?(notification: AcpJson): void;
@@ -112,7 +113,7 @@ export async function openAcpClient(program: string, args: string[], options: Ac
       }
       if (value.method !== 'session/update') throw new SourceError('refused', `${label} returned an unexpected ACP notification`);
       const update = (value.params as { update?: { sessionUpdate?: unknown; kind?: unknown } } | undefined)?.update;
-      if (forbidTools && (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update')) {
+      if (forbidTools && !options.allowToolUpdates && (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update')) {
         throw new SourceError('refused', `${label} attempted an unexpected native action${toolLabel(update.kind)}`);
       }
       options.onNotify?.(value);
