@@ -20,12 +20,9 @@ export async function bundlePiAudit() {
     target: 'node22',
     format: 'esm',
     minify: true,
-    // Veritaserum's local telemetry otherwise stores excerpts of assistant replies.
-    define: { 'process.env.VS_TELEMETRY_PATH': 'gruntPiTelemetrySink' },
     banner: {
       js: `// Managed by Grunt: native Pi turn audit.
 import { createRequire as gruntPiCreateRequire } from 'node:module';
-import { devNull as gruntPiTelemetrySink } from 'node:os';
 const require = gruntPiCreateRequire(import.meta.url);`
     }
   });
