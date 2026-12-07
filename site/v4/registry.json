@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-04T05:45:00.001Z",
+  "published": "2026-12-07T05:30:00.001Z",
   "adapters": [
     {
       "id": "opencode",
@@ -12,8 +12,10 @@
       ],
       "install": "npm:opencode-ai",
       "models": [
-        "deepseek-v4.1-flash-free"
-      ]
+        "deepseek-v4.1-flash-free",
+        "big-pickle"
+      ],
+      "fit": "possible"
     },
     {
       "id": "kilo",
@@ -25,7 +27,8 @@
         "image"
       ],
       "install": "builtin:kilo",
-      "model": "particle-ai/particle-1:free"
+      "model": "particle-ai/particle-1:free",
+      "fit": "possible"
     },
     {
       "id": "zro",
@@ -38,8 +41,8 @@
       "install": "builtin:zro",
       "signup": "https://zro.moonmath.ai/overview",
       "model": "deepseek-v4.1-flash",
-      "fit": "great",
-      "hints": "On /overview press 'API Keys'. On /api-keys press 'Create key', type the supplied key_name in 'Alias', leave 'Spend limit' and 'Expiration date' empty, press 'Create'. The new key is shown once in the dialog; press its 'Copy' button so it is stored, then finish. Never press a 'Revoke' button."
+      "hints": "On /overview press 'API Keys'. On /api-keys press 'Create key', type the supplied key_name in 'Alias', leave 'Spend limit' and 'Expiration date' empty, press 'Create'. The new key is shown once in the dialog; press its 'Copy' button so it is stored, then finish. Never press a 'Revoke' button.",
+      "fit": "great"
     },
     {
       "id": "tokenharbor",
@@ -53,8 +56,8 @@
       "install": "builtin:tokenharbor",
       "signup": "https://tokenharbor.ai/dashboard",
       "model": "deepseek-v4.1-flash:free",
-      "fit": "great",
-      "hints": "On /dashboard press 'API keys … Manage keys'. On /dashboard/api-keys press 'Show plaintext key'. In its dialog press 'Send code'. After 'Send code' the code is already on its way: read the inbox now (never wait) for the Token Harbor verification email, type its code in 'Verification code' and press 'Verify'. When the plaintext key is shown, the next action is to press 'Copy plaintext key' (never wait, never finish first); it stores the key. Then finish. Do not press '+ New key', 'Edit', 'Revoke' or 'Hide plaintext key'."
+      "hints": "On /dashboard press 'API keys … Manage keys'. On /dashboard/api-keys press 'Show plaintext key'. In its dialog press 'Send code'. After 'Send code' the code is already on its way: read the inbox now (never wait) for the Token Harbor verification email, type its code in 'Verification code' and press 'Verify'. When the plaintext key is shown, the next action is to press 'Copy plaintext key' (never wait, never finish first); it stores the key. Then finish. Do not press '+ New key', 'Edit', 'Revoke' or 'Hide plaintext key'.",
+      "fit": "great"
     },
     {
       "id": "runcrate",
@@ -74,437 +77,137 @@
       "id": "mistral-vibe",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.010526315789473687,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
       "install": "builtin:mistral-vibe",
       "signup": "https://console.mistral.ai/",
       "model": "zai-glm-5-3-flash-vibe-free",
-      "hints": "On console.mistral.ai/codestral/cli/authenticate press 'Authorize'. When the page then shows no controls, the CLI pairing is done: finish."
+      "hints": "On console.mistral.ai/codestral/cli/authenticate press 'Authorize'. When the page then shows no controls, the CLI pairing is done: finish.",
+      "fit": "possible"
     },
     {
       "id": "livekit",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473687,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
       "install": "builtin:livekit",
       "signup": "https://cloud.livekit.io/",
       "model": "deepseek-ai/deepseek-v4.1-flash",
-      "fit": "great",
-      "hints": "Open the grunt project (use 'Switch project' if another project is open), then 'Settings' in the project sidebar, then 'Observability settings' (/settings/observability). There the 'Agent observability' switch must be off: turn it off if it is on. Leave 'PII redaction' and 'Data region' unchanged, then finish. On /cli/confirm-auth ('Link project to LiveKit CLI'): press 'Project', choose grunt, then press 'Allow access'. After 'Allow access' is pressed it stays disabled while the CLI links: choose WAIT until the page shows 'Access granted'; never press it again. Once that page shows 'Access granted', the CLI pairing is complete: choose DONE now."
+      "hints": "Open the grunt project (use 'Switch project' if another project is open), then 'Settings' in the project sidebar, then 'Observability settings' (/settings/observability). There the 'Agent observability' switch must be off: turn it off if it is on. Leave 'PII redaction' and 'Data region' unchanged, then finish. On /cli/confirm-auth ('Link project to LiveKit CLI'): press 'Project', choose grunt, then press 'Allow access'. After 'Allow access' is pressed it stays disabled while the CLI links: choose WAIT until the page shows 'Access granted'; never press it again. Once that page shows 'Access granted', the CLI pairing is complete: choose DONE now.",
+      "fit": "great"
     },
     {
       "id": "beatapi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473687,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
       "install": "builtin:beatapi",
       "signup": "https://beatapi.io/",
       "model": "deepseek-v4.1-flash-free",
-      "fit": "great",
-      "hints": "On /sign-in press 'Continue with Google' and choose the Squire-connected Google account. Leave 'Username or email' and 'Password' empty; they belong to password login, not to Google sign-in. After Google returns, /oauth/google can show only 'Back to sign in' while it signs in: wait there; do not press 'Back to sign in'. After sign-in open /dashboard/apikeys and create one key named grunt; the shown key is stored automatically."
+      "hints": "On /sign-in press 'Continue with Google' and choose the Squire-connected Google account. Leave 'Username or email' and 'Password' empty; they belong to password login, not to Google sign-in. After Google returns, /oauth/google can show only 'Back to sign in' while it signs in: wait there; do not press 'Back to sign in'. After sign-in open /dashboard/apikeys and create one key named grunt; the shown key is stored automatically.",
+      "fit": "great"
     },
     {
       "id": "perch",
       "kind": "agent",
       "tier": "experimental",
-      "weight": 0.010526315789473687,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
       "install": "builtin:perch",
       "signup": "https://www.perchai.app",
       "model": "deepseek-flash-starter",
-      "hints": "On chat.perchai.app (the sign-in page if you are signed out) press 'Continue with Google' and choose the Squire-connected Google account. On the Google 'Sign in to Perch AI' screen press 'Continue'. The account opens on chat.perchai.app already on Starter (free); the sidebar shows 'Starter' and the home text is 'Your first message or file starts your account on Starter (free).' There is no name field, terms checkbox, phone step or card. Leave the optional 'How'd you find Perch?' survey unused, or dismiss it with '×'. Dismiss any 'Unlimited DeepSeek' paid banner; never buy a pass.\n\nStarter includes the 'Starter Data Program' (deidentified training data, on by default). The home page says to opt out in Settings → Privacy. Press 'Open account settings', then 'Privacy', and turn the program off if a toggle is shown. On this walk Privacy showed 'Your plan is protected' with no visible toggle.\n\nAccount shows plan Starter and allowance '20,000 PT / month (up to $20 API usage)'. Stay on Starter. In 'Billing', never press 'Get Pro', 'Get Ultra', 'Get 30 days for $69.99', 'Pro pass', 'Ultra pass', 'ADD $5 · 5,000 PT' or 'ADD $20 · 20,000 PT', and leave the paid-plan Terms checkbox unchecked. There is no API Keys page and no public API key. 'Terminal' shows only 'npm install -g perchai-cli' and 'Desktop download'; the home page also links 'get the Desktop app'. Auth is the Google or GitHub session, not a key. In the chat model picker leave 'Standard' selected; never pick 'Pro' (Upgrade) or a DeepSeek 'Pass'."
-    },
-    {
-      "id": "kenari",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.010526315789473687,
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:kenari",
-      "signup": "https://kenari.id/login",
-      "model": "ernie-5-5-flash-preview:free",
-      "fit": "poor",
-      "hints": "On /overview open 'API Keys' (/keys). Press 'Buat API Key', type the supplied key_name in 'Label (opsional)', then open 'Pengaturan lanjutan', choose 'Model tertentu' and tick the checkbox 'ernie-5-5-flash-preview:free' (scroll to it; do not type into 'Cari model...'). Press 'Buat Key'. The new key is shown once: press its copy button so it is stored, then finish. Never press 'Ganti key' (rotate) or 'Cabut key' (revoke)."
+      "hints": "On chat.perchai.app (the sign-in page if you are signed out) press 'Continue with Google' and choose the Squire-connected Google account. On the Google 'Sign in to Perch AI' screen press 'Continue'. The account opens on chat.perchai.app already on Starter (free); the sidebar shows 'Starter' and the home text is 'Your first message or file starts your account on Starter (free).' There is no name field, terms checkbox, phone step or card. Leave the optional 'How'd you find Perch?' survey unused, or dismiss it with '×'. Dismiss any 'Unlimited DeepSeek' paid banner; never buy a pass.\n\nStarter includes the 'Starter Data Program' (deidentified training data, on by default). The home page says to opt out in Settings → Privacy. Press 'Open account settings', then 'Privacy', and turn the program off if a toggle is shown. On this walk Privacy showed 'Your plan is protected' with no visible toggle.\n\nAccount shows plan Starter and allowance '20,000 PT / month (up to $20 API usage)'. Stay on Starter. In 'Billing', never press 'Get Pro', 'Get Ultra', 'Get 30 days for $69.99', 'Pro pass', 'Ultra pass', 'ADD $5 · 5,000 PT' or 'ADD $20 · 20,000 PT', and leave the paid-plan Terms checkbox unchecked. There is no API Keys page and no public API key. 'Terminal' shows only 'npm install -g perchai-cli' and 'Desktop download'; the home page also links 'get the Desktop app'. Auth is the Google or GitHub session, not a key. In the chat model picker leave 'Standard' selected; never pick 'Pro' (Upgrade) or a DeepSeek 'Pass'.",
+      "fit": "possible"
     },
     {
       "id": "numes",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473687,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
       "install": "builtin:numes",
       "signup": "https://numes.ai/dashboard",
-      "model": "z-ai/glm-5.3-flash:free"
+      "model": "z-ai/glm-5.3-flash:free",
+      "fit": "possible"
     },
     {
       "id": "openference",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473687,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
       "install": "builtin:openference",
       "signup": "https://openference.com/register",
       "model": "DeepSeek-V4.1-Flash-1017-Free",
-      "fit": "great",
-      "expires": "2026-12-31"
+      "expires": "2026-12-31",
+      "fit": "great"
     },
     {
       "id": "darus",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473687,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
       "install": "builtin:darus",
       "signup": "https://gtw.ai.id/masuk",
       "model": "darus/deepseek-v4.1-flash-1017-FREE",
-      "fit": "great",
-      "hints": "Press 'Mulai Gratis' (start free). On /masuk?mode=register type grunt in 'Nama Anda' (name), the Squire email in the email field and press 'Kirim OTP' (send code). After 'Kirim OTP' read the inbox now, never type first: the six-digit Darus OTP is in the email, and reading the inbox fills the code field '______'. Then type grunt in 'username', a new password in 'Min. 12 karakter, kuat', leave the referral field 'Mis. 5UHRWNL8' empty, and press 'Daftar Gratis' (register for free)."
-    },
-    {
-      "id": "aperture-ai",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.010526315789473687,
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:aperture-ai",
-      "signup": "https://www.aperture-ai.run/login.html",
-      "model": "baidu/ernie-5.5-flash-preview:free",
-      "fit": "poor",
-      "hints": "On /login.html press 'Continue with Google' and choose the Squire-connected account. Then open 'Chat' (/chat-app/) and press 'Dashboard': the account API key is shown there with a 'Copy' button. Press 'Copy' so it is stored, then finish; there is no create step."
+      "hints": "Press 'Mulai Gratis' (start free). On /masuk?mode=register type grunt in 'Nama Anda' (name), the Squire email in the email field and press 'Kirim OTP' (send code). After 'Kirim OTP' read the inbox now, never type first: the six-digit Darus OTP is in the email, and reading the inbox fills the code field '______'. Then type grunt in 'username', a new password in 'Min. 12 karakter, kuat', leave the referral field 'Mis. 5UHRWNL8' empty, and press 'Daftar Gratis' (register for free).",
+      "fit": "great"
     },
     {
       "id": "millionseek",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473687,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
       "install": "builtin:millionseek",
       "signup": "https://100milionseek.top/signup",
       "model": "deepseek-v4.1-flash-free",
-      "fit": "great",
-      "hints": "On /signup, when the page lists neither an Email field nor 'Create my key', the signup form is still loading: choose WAIT (never press 'Get started', 'Sign in' or 'Refresh availability'). Type the supplied email into 'Email'. When the human check has finished and 'Create my key' is enabled, press it. While 'Create my key' is disabled after the press, wait. The new key is shown once with a 'Copy key' button: press 'Copy key' so it is stored, then finish. On /dashboard never press 'Copy' (it copies the invite link, not the key), 'Rotate key' or 'Delete account'."
+      "hints": "On /signup, when the page lists neither an Email field nor 'Create my key', the signup form is still loading: choose WAIT (never press 'Get started', 'Sign in' or 'Refresh availability'). Type the supplied email into 'Email'. When the human check has finished and 'Create my key' is enabled, press it. While 'Create my key' is disabled after the press, wait. The new key is shown once with a 'Copy key' button: press 'Copy key' so it is stored, then finish. On /dashboard never press 'Copy' (it copies the invite link, not the key), 'Rotate key' or 'Delete account'.",
+      "fit": "great"
     },
     {
       "id": "freepi",
       "kind": "model",
       "tier": "experimental",
-      "weight": 0.010526315789473687,
+      "weight": 0.02222222222222222,
       "modalities": [
         "text"
       ],
       "install": "builtin:freepi",
       "signup": "https://freepi.ai",
       "model": "deepseek-v4.1-flash",
-      "fit": "great",
-      "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On /login/device type the device code from this goal into the 'User code' boxes (one character each), press 'Continue', then 'Authorize'."
-    },
-    {
-      "id": "omi",
-      "kind": "agent",
-      "tier": "experimental",
-      "weight": 0.010526315789473687,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:app",
-      "signup": "https://cli.builditomi.com/device",
-      "fit": "poor",
-      "hints": "On auth.builditomi.com/login press 'Continue with Google' and choose the Squire-connected Google account. If a cookie banner appears, press 'Reject'. On cli.builditomi.com/device type the verification code from user_code into 'Code shown in your terminal' and press 'Approve'. Once the page shows 'Back to your terminal: it's signed in.', choose DONE. If the page says 'Your plan allows 2 signed-in devices', open cli.builditomi.com/account, press 'Sign out' on an older device without changing plans, then return to cli.builditomi.com/device and approve the code. Never choose Pro, Pro+, Max, Black Friday offers, checkout, or add a payment method.",
-      "declarativeApp": {
-        "execution": "delegated",
-        "installer": {
-          "type": "npm",
-          "package": "@builditomi/cli",
-          "bin": "omi"
-        },
-        "auth": {
-          "type": "device-code",
-          "command": [
-            "login"
-          ],
-          "allowedOrigins": [
-            "https://cli.builditomi.com"
-          ],
-          "urlPattern": "^https://cli\\.builditomi\\.com/device",
-          "codePattern": "^\\s*([A-Z0-9]{4}-[A-Z0-9]{4})\\s*$",
-          "codeQueryParam": "code",
-          "logoutArgs": [
-            "logout"
-          ],
-          "authFile": ".omi/credentials.json",
-          "statusArgs": [
-            "whoami"
-          ],
-          "statusMatch": "@"
-        },
-        "transport": {
-          "type": "oneshot-exec",
-          "args": [
-            "-p",
-            "--plan",
-            "--output-format",
-            "json"
-          ],
-          "promptInput": "stdin",
-          "resumeArgs": [
-            "--resume",
-            "{{sessionId}}"
-          ],
-          "output": {
-            "format": "json",
-            "textPath": "result",
-            "sessionIdPath": "sessionId"
-          },
-          "errors": {
-            "quota": "limit|quota|credits|402|429|resets",
-            "loggedOut": "not signed in|unauthorized|401|omi login"
-          }
-        },
-        "env": {
-          "OMI_NO_UPDATE_CHECK": "1",
-          "OMI_NO_BROWSER": "1"
-        },
-        "disclosure": "Prompts and workspace context go to BuildItOmi (Omi CLI) and its configured OpenRouter model backends (Google Vertex AI and US-hosted open-model providers) with zero data retention requested. BuildItOmi states prompts are not used to train public models; upstream retention and review guarantees are not independently verified.",
-        "policyVersion": "2026-10-31",
-        "policyUrl": "https://builditomi.com/legal/privacy",
-        "name": "Omi CLI"
-      }
-    },
-    {
-      "id": "copilot",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.010526315789473687,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:app",
-      "signup": "https://github.com/login/device",
-      "fit": "poor",
-      "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On github.com/login/device type the code from user_code into the verification boxes, press 'Continue', then press 'Authorize github'. If the page says Copilot Free is not enabled, open github.com/settings/copilot/features and press 'Start using Copilot Free', then finish. Never buy Copilot Pro, Pro+, Enterprise, or add a payment method.",
-      "declarativeApp": {
-        "execution": "inference",
-        "installer": {
-          "type": "npm",
-          "package": "@github/copilot",
-          "bin": "copilot"
-        },
-        "seedFiles": {
-          ".copilot/settings.json": "{\n  \"storeTokenPlaintext\": true\n}\n"
-        },
-        "auth": {
-          "type": "device-code",
-          "command": [
-            "login",
-            "--device-code"
-          ],
-          "allowedOrigins": [
-            "https://github.com"
-          ],
-          "urlPattern": "^https://github\\.com/login/device",
-          "codePattern": "enter code ([A-Z0-9]{4}-[A-Z0-9]{4})",
-          "authFile": ".copilot/config.json"
-        },
-        "transport": {
-          "type": "oneshot-exec",
-          "args": [
-            "--output-format",
-            "json",
-            "--available-tools=",
-            "--disable-builtin-mcps",
-            "--no-auto-update"
-          ],
-          "promptInput": "stdin",
-          "output": {
-            "format": "jsonl",
-            "eventTypeField": "type",
-            "eventTypeValue": "assistant.message",
-            "textPath": "data.content",
-            "sessionIdPath": "sessionId"
-          },
-          "errors": {
-            "quota": "quota|limit|exceeded|429|402|rate limit|allowance",
-            "loggedOut": "not authenticated|sign in|copilot login|unauthorized|401",
-            "refused": "Access denied by policy|subscription does not include"
-          }
-        },
-        "env": {
-          "COPILOT_AUTO_UPDATE": "false",
-          "COPILOT_TELEMETRY_DISABLED": "true"
-        },
-        "disclosure": "Prompts go to GitHub Copilot (GitHub, Inc.) under the GitHub Copilot Free plan ($0/mo). GitHub processes prompts and suggestions according to the GitHub General Privacy Statement and Copilot Free terms; retention and training controls follow your GitHub Copilot account settings.",
-        "policyVersion": "2026-11-28",
-        "policyUrl": "https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement",
-        "name": "GitHub Copilot CLI"
-      }
-    },
-    {
-      "id": "exaone",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.010526315789473687,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:openai",
-      "signup": "https://id.exaone.ai/signup",
-      "model": "k-exaone_v2.5",
-      "fit": "poor",
-      "expires": "2027-02-28",
-      "hints": "On id.exaone.ai/signup complete the Korean signup form: type the Squire email in '회사 이메일' and press '중복확인' to verify availability; type a new 16-character password twice (must include a character from !@#$%^~+-_), and type grunt in '닉네임' (permanent, 25-char max). Press '국가 선택', pick the account country (e.g. '미국') and press '확인'. Check '다음 사항에 모두 동의합니다.' (or both required Terms and 19+ boxes) and press '이메일로 인증번호 받기'. Dismiss the confirmation dialog, read the Squire inbox for the 6-digit code from exaone@lgresearch.ai, type it into the code boxes and press '확인'. Press '로그인 하기' and sign in at id.exaone.ai/login with the email and password. Open https://docs.exaone.ai/en/my-profile/api-key; when prompted for API Platform terms consent, accept ONLY the required EXAONE API Platform Terms of Use box (leave optional consent unchecked) and press 'Done'. Press 'Create new API Key', type the supplied key_name in 'Name', press 'Create API Key', press 'Copy' so the key is stored (keys expire after 30 days), then finish. Never add a card or open billing.",
-      "declarative": {
-        "baseUrl": "https://api.exaone.ai",
-        "apiPath": "/v1/chat/completions",
-        "modelsEndpoint": "/v1/models",
-        "zeroPriceCheck": "none",
-        "stream": true,
-        "disclosure": "Prompts and tool context are sent to LG AI Research's EXAONE API Platform (K-EXAONE 2.5, non-commercial free tier). Optional usage-data analysis consent is not required; upstream retention is governed by LG Management Development Institute's EXAONE API Platform Privacy Policy and is not independently verified.",
-        "policyVersion": "2026-11-09",
-        "policyUrl": "https://docs.exaone.ai/en/terms/privacy-policy",
-        "name": "EXAONE API Platform"
-      }
-    },
-    {
-      "id": "inferall",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.010526315789473687,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:openai",
-      "signup": "https://inferall.ai/auth?next=/keys",
-      "model": "nvidia/nemotron-3-ultra-550b-a55b",
-      "fit": "poor",
-      "expires": "2027-02-28",
-      "hints": "On inferall.ai/auth?next=/keys press 'Continue with Google' and choose the Squire-connected Google account (or type the Squire email in 'Email', press 'Continue with email', and complete the emailed sign-in from the Squire inbox). After sign-in you land on /keys at $0.00 balance with 25 free calls/day on open NVIDIA NIM models: type the supplied key_name in 'Key name', press 'Create', and press 'Copy' next to the new key (starts with ifu_) so it is stored, then finish. Stay strictly on the Free plan. Never buy the '$5 activation' or starter pack, never press Add $5, Starter, Pro, upgrade or billing, never add a card, and never revoke or rotate keys.",
-      "declarative": {
-        "baseUrl": "https://api.inferall.ai",
-        "apiPath": "/v1/chat/completions",
-        "modelsEndpoint": "/v1/models",
-        "zeroPriceCheck": "models_catalog",
-        "stream": true,
-        "disclosure": "Prompts and tool context are sent through InferAll AI Gateway to upstream NVIDIA NIM hosts (nvidia/nemotron-3-ultra-550b-a55b) on the free tier (25 calls/day). InferAll does not publish a standalone privacy policy on inferall.ai; upstream retention and training guarantees are not independently verified.",
-        "policyVersion": "2026-11-28",
-        "policyUrl": "https://inferall.ai/docs",
-        "name": "InferAll AI Gateway"
-      }
-    },
-    {
-      "id": "anyapi",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.010526315789473687,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:openai",
-      "signup": "https://dash.anyapi.ai/sign-in",
-      "model": "nvidia/nemotron-3.5-lightning:free",
-      "fit": "poor",
-      "expires": "2027-02-28",
-      "hints": "On dash.anyapi.ai/sign-in press 'Continue with Google' and choose the Squire-connected Google account (or press 'Sign Up', type the Squire email and a new password twice, and press 'Sign Up'). If the 'Welcome to AnyAPI' tour modal appears, step through 'Start the tour' -> 'Next: your API key' -> 'Next: your team' -> 'Next: plans' -> 'Done' (do NOT choose any paid plan). Stay strictly on the Free plan ($0/mo, 100K ANY tokens/day). Open 'API Keys' in the sidebar (https://dash.anyapi.ai/?page=api-keys), press 'Create New Key', keep defaults ('You', 'All Team Models', 'Default'), press 'Create Key', and press the copy button next to the generated sk- key so it is stored, then finish. Never choose Pay-as-you-go, Developer, Pro or Enterprise, never press Top Up, upgrade or billing, never add a card, and never revoke keys.",
-      "declarative": {
-        "baseUrl": "https://api.anyapi.ai",
-        "apiPath": "/v1/chat/completions",
-        "modelsEndpoint": "/v1/models",
-        "zeroPriceCheck": "none",
-        "stream": true,
-        "disclosure": "Prompts and tool context are sent through AnyAPI's gateway to upstream model providers (NVIDIA NIM for nvidia/nemotron-3.5-lightning:free) on the free tier (100K ANY tokens/day). Upstream retention and training guarantees are not independently verified.",
-        "policyVersion": "2025-06-22",
-        "policyUrl": "https://anyapi.ai/privacy-policy",
-        "name": "AnyAPI"
-      }
-    },
-    {
-      "id": "orcarouter",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.010526315789473687,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:openai",
-      "signup": "https://www.orcarouter.ai/register",
-      "model": "tencent/hy4-preview-free",
-      "fit": "poor",
-      "expires": "2027-02-28",
-      "hints": "On www.orcarouter.ai/register (or /login) press 'GitHub' ('Continue with GitHub') and authorize the Squire-connected GitHub account — OrcaRouter requires an established linked GitHub account for free-model access (Google or email alone returns err_free_access_denied). Then open API Keys (/console/token), press '+ Create key', type the supplied key_name in the dialog's Name input ('e.g. Chatbot Key', NOT 'Search by key name'), leave Credit limit blank and Expiration at 'No expiration', press 'Create key', and press 'Copy key' in the 'API key created' dialog so the sk-orca- key is stored, then finish. Call only model ids ending in -free; the same id without -free bills. Never top up, join a deposit-match offer or hackathon, or add a card.",
-      "declarative": {
-        "baseUrl": "https://api.orcarouter.ai",
-        "apiPath": "/v1/chat/completions",
-        "modelsEndpoint": "/v1/models",
-        "zeroPriceCheck": "models_catalog",
-        "stream": true,
-        "disclosure": "Prompts and tool context pass through Cloudflare and OrcaRouter's API gateway to upstream free-model providers (Tencent Hunyuan for tencent/hy4-preview-free). Upstream retention and review guarantees on free routes are not independently verified.",
-        "policyVersion": "2026-11-28",
-        "policyUrl": "https://docs.orcarouter.ai/privacy/data-flow",
-        "name": "OrcaRouter"
-      }
-    },
-    {
-      "id": "zai",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.010526315789473687,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:openai",
-      "signup": "https://z.ai/model-api",
-      "model": "glm-4.5-flash",
-      "fit": "poor",
-      "expires": "2027-02-28",
-      "hints": "Signup is blocked for Squire: if an account is already vaulted for z.ai, reuse its key and never create a second account. Log in on https://z.ai/model-api opens chat.z.ai/auth (Phone Number Login, Continue with Email, Continue with Github, Continue with Google). Email signup needs Name, Email, Password (8-64 characters, letters and numbers) and a verification widget that opens an Aliyun drag-slider (Please drag the slider to restore the complete image), which needs a human or a drag-capable browser; operate_solve_captcha reports no_challenge. Google sign-in asks for the Google account's 2-step prompt on a phone. Once signed in (no card needed), open https://z.ai/manage-apikey/apikey-list, create a Standard API key named with the supplied key_name, copy it so it is stored, and finish. Use only routes listed as Free on https://docs.z.ai/guides/overview/pricing; paid routes answer HTTP 429 code 1113 (insufficient balance or no resource package). Do not open Billing or subscribe.",
-      "declarative": {
-        "baseUrl": "https://api.z.ai",
-        "apiPath": "/api/paas/v4/chat/completions",
-        "zeroPriceCheck": "none",
-        "stream": true,
-        "disclosure": "Prompts and tool context are sent to Z.ai (Zhipu AI) on a route its pricing page lists as Free. Z.ai's privacy policy governs retention and use of API data; upstream retention and training guarantees are not independently verified.",
-        "policyVersion": "2026-12-02",
-        "policyUrl": "https://docs.z.ai/legal-agreement/privacy-policy",
-        "name": "Z.ai"
-      }
-    },
-    {
-      "id": "cloudflare",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.010526315789473687,
-      "modalities": [
-        "text",
-        "image"
-      ],
-      "install": "builtin:cloudflare",
-      "signup": "https://dash.cloudflare.com/profile/api-tokens",
-      "model": "@cf/google/gemma-4-26b-a4b-it",
-      "fit": "poor"
+      "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On /login/device type the device code from this goal into the 'User code' boxes (one character each), press 'Continue', then 'Authorize'.",
+      "fit": "great"
     }
   ],
   "candidates": [
+    {
+      "id": "ccode",
+      "name": "CCode CLI",
+      "signup": "https://app.ccode.si/signup",
+      "docs": "https://ccode.si/docs/plans/free-plan",
+      "hints": "Connect an eligible GitHub account to activate the free plan. Store the CCode key in the local Grunt vault and use the official CLI for free models.",
+      "notes": "On Dec 4 CCode rejected the connected GitHub account’s primary email. The free plan requires GitHub even for email signup. Setup obtained no key, so terminal sign-in and live tool calls remain unverified."
+    },
     {
       "id": "inferbase",
       "signup": "https://inferbase.ai/register",
@@ -569,14 +272,52 @@
       "docs": "https://developer.amd.com/ai-developer-program/",
       "hints": "Open https://notebooks.amd.com/, reject optional cookies, and choose 'AMD AI Developer Program (Global) Login' -> 'Create Account' to join the free AMD AI Developer Program (no card). After email verification, sign back in to notebooks.amd.com / Token Lab, generate a free API key named grunt, and copy it so it is stored. Base URL https://api.tokenlab.amd.com/v1. Benchmark decode speed before promoting as fit: great.",
       "notes": "Free AMD AI Developer Program (~10 points/key, 20 RPM, 30d + 15d ext, no card). Live Dec 3 api.tokenlab.amd.com/v1/models returned 401 invalid_api_key. Hands-free Squire signup deferred on ai-dev-program-sign-up-form.html by Akamai anti-bot block (Reference ID 0.45abd617.1796346801.8bda677a); retryable via human browser."
+    },
+    {
+      "id": "telnyx",
+      "name": "Telnyx Inference (Pretrial)",
+      "signup": "https://telnyx.com/sign-up",
+      "models": [
+        "deepseek-ai/DeepSeek-V4.1-Flash"
+      ],
+      "docs": "https://support.telnyx.com/en/articles/14327893-telnyx-pretrial-accounts",
+      "hints": "Open https://telnyx.com/sign-up, enter the Squire email only (do not use OAuth), tick 'I agree to the Terms and Privacy Policy' (leave product updates unchecked), and submit. Read the inbox (including spam) for the single-use magic link from portal@telnyx.com and open it to sign into the Mission Control Pretrial account ($25.00 AI credit, 30 days, no card). Never add a card, never top up, and never click 'Upgrade' (which asks for LinkedIn/GitHub ID verification and cuts credit from $25 to $5). Open Account menu -> API keys -> Create API Key, tag it with key_name, press Create, and click 'Copy to clipboard' (do not read the masked textbox) to store the API v2 key. Base URL https://api.telnyx.com/v2/ai/openai.",
+      "notes": "Verified Dec 4: magic-link Pretrial signup succeeded hands-free ($25 AI credit, 30d, no card/phone/CAPTCHA) and created API v2 key. GET /v2/ai/openai/models returned 200 (32 models, incl. allowlisted deepseek-ai/DeepSeek-V4.1-Flash). qualify-tool-route (5 tool_choice scenarios) and streaming tools/tool_choice POST /v2/ai/openai/chat/completions all returned HTTP 403 error 10038 (not permitted on Pretrial; Upgrade needs LinkedIn/GitHub ID and cuts credit to $5)."
+    },
+    {
+      "id": "vectoree",
+      "name": "Vectoree Model Gateway",
+      "signup": "https://vectoree.ai",
+      "models": [
+        "deepseek/deepseek-v4.1-flash",
+        "z-ai/glm-5.3-flash",
+        "stepfun/step-3.7-flash"
+      ],
+      "docs": "https://vectoree.ai/pricing",
+      "hints": "Open https://vectoree.ai, press 'Get started', sign up with the Squire email OTP, and on /dashboard complete Getting Started Step 01 ('Link Google ->' with the Squire-connected Google account) to receive $1.00 wallet credit with no card. Do not click 'Add Card', never top up, and never buy Pro; Step 02 ('vectoree link') triggers Cloudflare Turnstile human verification and must never be bypassed. Open API Keys -> New Key, name it with key_name, press Create, and click Copy to store the sk-ve-v1- project key. Base URL https://vectoree.ai/api/v1.",
+      "notes": "Verified Dec 6: existing Step 01 account holds $1.00 ($1/$3); fresh Step 01 replay blocked (Squire identity already linked; public-config now sets Turnstile on signup/OAuth + Step 02). Live /api/v1/models: 274 wallet-priced models (0 zero-priced; deepseek/deepseek-v4.1-flash 1048576 ctx, z-ai/glm-5.3-flash 1310720 ctx). Paced streaming passed 8 turns on deepseek (TTFT 814-4349ms); unpaced hits HTTP 429 (Tier 0 3 RPM). Not promoted: PAYG wallet-only (no refill, no billing guard) + 3 RPM."
+    },
+    {
+      "id": "omi",
+      "signup": "https://cli.builditomi.com/device",
+      "hints": "On auth.builditomi.com/login press 'Continue with Google' and choose the Squire-connected Google account. If a cookie banner appears, press 'Reject'. On cli.builditomi.com/device type the verification code from user_code into 'Code shown in your terminal' and press 'Approve'. Once the page shows 'Back to your terminal: it's signed in.', choose DONE. If the page says 'Your plan allows 2 signed-in devices', open cli.builditomi.com/account, press 'Sign out' on an older device without changing plans, then return to cli.builditomi.com/device and approve the code. Never choose Pro, Pro+, Max, Black Friday offers, checkout, or add a payment method.",
+      "name": "Omi CLI",
+      "notes": "The previous CLI configuration used the provider-selected default. A verified free model pin is needed for model admission."
+    },
+    {
+      "id": "copilot",
+      "signup": "https://github.com/login/device",
+      "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On github.com/login/device type the code from user_code into the verification boxes, press 'Continue', then press 'Authorize github'. If the page says Copilot Free is not enabled, open github.com/settings/copilot/features and press 'Start using Copilot Free', then finish. Never buy Copilot Pro, Pro+, Enterprise, or add a payment method.",
+      "name": "GitHub Copilot CLI",
+      "notes": "The previous CLI configuration used the provider-selected default. A verified free model pin is needed for model admission."
     }
   ],
   "retired": [
     "goedel",
     "alysis-code",
+    "reflection-beam",
     "fikra",
     "pollinations",
-    "reflection-beam",
     "nous"
   ]
 }

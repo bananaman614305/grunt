@@ -222,6 +222,10 @@
       "install": "builtin:aperture-ai",
       "signup": "https://www.aperture-ai.run/login.html",
       "model": "baidu/ernie-5.5-flash-preview:free",
+      "models": [
+        "baidu/ernie-5.5-flash-preview:free",
+        "nvidia/nemotron-3.5-lightning:free"
+      ],
       "hints": "On /login.html press 'Continue with Google' and choose the Squire-connected account. Then open 'Chat' (/chat-app/) and press 'Dashboard': the account API key is shown there with a 'Copy' button. Press 'Copy' so it is stored, then finish; there is no create step."
     },
     {
@@ -612,7 +616,7 @@
       },
       "catalog": {
         "equals": {
-          "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+          "id": "nvidia/nemotron-3.5-lightning:free",
           "expiration_date": null
         },
         "includes": {
@@ -635,7 +639,7 @@
       "disclosure": "Prompts, code and tool context pass through Aperture, OpenRouter and the selected inference provider. Account and operational usage metadata may be retained. Upstream retention, staff review and training guarantees are not established for this route. Grunt uses only the exact zero-priced free alias on a verified Free account and never substitutes a paid model.",
       "policyVersion": "2026-11-20",
       "policyUrl": "https://www.aperture-ai.run/privacy.html",
-      "name": "Aperture Free Nemotron 3 Ultra",
+      "name": "Aperture Free Nemotron 3.5 Lightning",
       "strictJsonFinish": true,
       "reuseAccountKey": true
     },

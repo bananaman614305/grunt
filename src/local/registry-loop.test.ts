@@ -35,7 +35,7 @@ function healthyAdapterCatalog(target: { id?: string; install?: string; model?: 
     ? registry?.declarativeMigrations?.[target.id] ?? registry?.openAiMigrations?.[target.id]
     : undefined;
   const migratedModel = typeof migration?.catalog?.equals?.id === 'string' ? migration.catalog.equals.id : undefined;
-  const models = target.models ?? (migratedModel ? [migratedModel] : target.model ? [target.model] : []);
+  const models = migratedModel ? [migratedModel] : target.models ?? (target.model ? [target.model] : []);
   return { status: 'ok', http: 200, models, free: [] };
 }
 
@@ -61,7 +61,7 @@ it.each([
   { status: 'ok', models: ['deepseek-ai/DeepSeek-V4.1-Flash'], contexts: { 'deepseek-ai/DeepSeek-V4.1-Flash': 128000 }, retired: false, route: 'runcrate' },
   // Migrated builtin adapters resolve catalog.equals.id rather than the legacy wire alias.
   { status: 'ok', models: ['baidu/ernie-5.5-flash-preview:free'], retired: true, route: 'aperture-ai' },
-  { status: 'ok', models: ['nvidia/nemotron-3-ultra-550b-a55b:free'], retired: false, route: 'aperture-ai' }
+  { status: 'ok', models: ['nvidia/nemotron-3.5-lightning:free'], retired: false, route: 'aperture-ai' }
 ])('reports retirement only on a complete catalog with no model from the route pool (%j)', async ({ route = 'kilo', ...fixture }) => {
   const registry = baseRegistry();
   const before = structuredClone(registry);

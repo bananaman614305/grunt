@@ -784,12 +784,12 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
 }
 
 function effectiveAdapter(registry, adapter) {
-  if (adapter.models || adapter.install !== `builtin:${adapter.id}`) return adapter;
+  if (adapter.install !== `builtin:${adapter.id}`) return adapter;
   const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
   const catalogModel = migration?.catalog?.equals?.id;
-  return typeof catalogModel === 'string' && catalogModel !== adapter.model
-    ? { ...adapter, model: catalogModel }
-    : adapter;
+  if (typeof catalogModel !== 'string') return adapter;
+  const { models: _models, ...rest } = adapter;
+  return { ...rest, model: catalogModel };
 }
 
 export async function scan(registry, history = {}, overlay = {}, date = new Date().toISOString().slice(0, 10), get = probe, options = {}) {

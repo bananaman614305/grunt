@@ -85,7 +85,7 @@ it.each([{ valid: false, plan: 'free' }, { valid: true, plan: 'pro' }, { valid: 
 it.each([
   { pricing: { prompt: '0.001', completion: '0' } }, { pricing: { prompt: '0', completion: '0', cache_read: '0.01' } },
   { pricing: { prompt: null, completion: '0' } }, { context_length: 128000 }, { supported_parameters: ['max_tokens'] },
-  { expiration_date: '2026-11-21' }, { endpoints: ['/api/v1/messages'] }, { id: 'nvidia/nemotron-3-ultra-550b-a55b' }
+  { expiration_date: '2026-11-21' }, { endpoints: ['/api/v1/messages'] }, { id: 'nvidia/nemotron-3.5-lightning' }
 ])('blocks changed price, model, tool support or context before inference: %j', async change => {
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   const fetcher = transport(undefined, { data: [{ ...offer(), ...change }] });

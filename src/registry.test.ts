@@ -221,14 +221,17 @@ it('keeps the Darus model alias accepted by released validators while resolving 
     model: 'gtw/deepseek-v4.1-flash-1017-FREE', declarative: { baseUrl: 'https://gtw.ai.id' }
   });
 
-  // Aperture AI keeps its released-validator wire alias while resolving the live free model.
+  // Aperture AI keeps its released-validator wire alias while advertising the live free model for 0.10.49+ clients.
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
-    install: 'builtin:aperture-ai', model: 'baidu/ernie-5.5-flash-preview:free'
+    install: 'builtin:aperture-ai',
+    model: 'baidu/ernie-5.5-flash-preview:free',
+    models: ['baidu/ernie-5.5-flash-preview:free', 'nvidia/nemotron-3.5-lightning:free']
   });
   expect(resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
     install: DECLARATIVE_OPENAI_INSTALL,
-    model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
-    declarative: { catalog: { equals: { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', expiration_date: null } } }
+    model: 'nvidia/nemotron-3.5-lightning:free',
+    models: ['nvidia/nemotron-3.5-lightning:free'],
+    declarative: { catalog: { equals: { id: 'nvidia/nemotron-3.5-lightning:free', expiration_date: null } } }
   });
   const staleAperture = structuredClone(bundledRegistry);
   staleAperture.declarativeMigrations!['aperture-ai']!.catalog = {
@@ -236,8 +239,9 @@ it('keeps the Darus model alias accepted by released validators while resolving 
     equals: { expiration_date: null }
   };
   expect(resolveRegistryMigrations(validateRegistry(staleAperture)).adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
-    model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
-    declarative: { catalog: { equals: { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', expiration_date: null } } }
+    model: 'nvidia/nemotron-3.5-lightning:free',
+    models: ['nvidia/nemotron-3.5-lightning:free'],
+    declarative: { catalog: { equals: { id: 'nvidia/nemotron-3.5-lightning:free', expiration_date: null } } }
   });
   expect(bundledRegistry.adapters.find(adapter => adapter.id === 'opper')?.model).toBe('alephalpha/bienenelfe-1.1');
 });
