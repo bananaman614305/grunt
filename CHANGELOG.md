@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## 0.10.51 — 2026-12-07
+
+- Cap each new Pi read, bash and MCP text result at 4,096 bytes with an exact continuation pointer (the full result stays available to Veritaserum), let experimental models only open a coding session and keep a healthy single-model trial while every mid-session replacement and compaction summary uses scored models, report per-route context windows and their source in `/v1/status`, and retire `gemini-3.5-flash-lite`, `glm-4.5-flash` and `ernie-5.5-flash-preview` after the December 7 coding incident (#415, `c2a88f3`).
+- Simplify the README to a short overview with the details in `docs/reference.md` (#414, `8fb4848`).
+- Update Veritaserum to 0.6.0: exact audit accounting (Pi blocks are now recorded as blocked), no lost queued audits, and verified installs.
+
 ## 0.10.50 — 2026-12-07
 
 - Audit every completed Pi turn with Veritaserum 0.5 inside the agent's own process and steer a confident unsupported claim (for example "committed and pushed" with no push in the turn's tool calls) back to the agent for revision; blocking is always on and the turn ends normally when the audit cannot run (#411, `05b2f96`).
