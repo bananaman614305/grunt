@@ -161,8 +161,8 @@ it('allows the private Flash selector only in an exact Numes configuration', asy
   const selected = configure({ ...env, GRUNT_NUMES_MODEL: NUMES_DEEPSEEK_FLASH_MODEL });
   expect(primary.sources.map(adapter => adapter.id)).toEqual(['numes']);
   expect(selected.sources.map(adapter => adapter.id)).toEqual(['numes']);
-  expect(primary.status().sources.find(adapter => adapter.id === 'numes')).toMatchObject({ model });
-  expect(selected.status().sources.find(adapter => adapter.id === 'numes')).toMatchObject({ model });
+  expect(primary.status().sources.find(adapter => adapter.id === 'numes')).toMatchObject({ model: 'Free model rotation' });
+  expect(selected.status().sources.find(adapter => adapter.id === 'numes')).toMatchObject({ model: 'Free model rotation' });
   expect(() => configure({ ...env, GRUNT_NUMES_MODEL: NUMES_DEEPSEEK_FLASH_MODEL.slice(0, -5) })).toThrow('exact Numes-only');
   expect(() => configure({ ...env, GRUNT_SOURCES: 'numes,zro', GRUNT_NUMES_MODEL: NUMES_DEEPSEEK_FLASH_MODEL })).toThrow('exact Numes-only');
   await Promise.all([primary.close(), selected.close()]);

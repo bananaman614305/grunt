@@ -13,7 +13,7 @@ import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
 
 const darusAdapter = migratedAdapter('darus');
 const DARUS_HOST = 'gtw.ai.id';
-const DARUS_MODEL = 'gtw/deepseek-v4.1-flash-1017-FREE';
+const DARUS_MODEL = 'gtw/deepseek-v4.1-flash-1017-eco-FREE';
 
 const now = Date.parse('2026-11-20T04:00:00Z');
 let directory: string;
@@ -90,10 +90,10 @@ it('defers an oversized request until refill without spending the small remainin
   await expect(source(fetcher).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'quota', retryAfter: 72000 });
   expect(fetcher.mock.calls).toHaveLength(2);
 });
-it('refuses provider-reported model failover even if the body repeats the requested alias', async () => {
+it.each(['X-Darus-Model-Failover', 'X-GatewayAI-Model-Failover'])('refuses %s even if the body repeats the requested alias', async header => {
   await recordDataSharingConsent(directory, ['darus']);
   const normal = transport(), fetcher: typeof fetch = async (url, init) => String(url).endsWith('/chat/completions')
-    ? Response.json(response(), { headers: { 'X-Darus-Model-Failover': 'another-model' } }) : normal(url, init);
+    ? Response.json(response(), { headers: { [header]: 'another-model' } }) : normal(url, init);
   await expect(source(fetcher).complete(request(), AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'refused' });
 });
 it.each([

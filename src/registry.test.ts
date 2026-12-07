@@ -183,7 +183,7 @@ it('runs migrated providers with the same model and tier from canonical and lega
       const descriptor = feed.adapters.find(adapter => adapter.id === id)!;
       expect(descriptor.install).toBe(`builtin:${id}`);
       expect(runtime.adapters.find(adapter => adapter.id === id)).toMatchObject({
-        install: DECLARATIVE_OPENAI_INSTALL, model: id === 'darus' ? 'gtw/deepseek-v4.1-flash-1017-FREE' : descriptor.model,
+        install: DECLARATIVE_OPENAI_INSTALL, model: id === 'darus' ? 'gtw/deepseek-v4.1-flash-1017-eco-FREE' : descriptor.model,
         weight: descriptor.weight, tier: descriptor.tier,
         modalities: descriptor.modalities,
         declarative: bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id]
@@ -205,10 +205,10 @@ it('keeps the Darus model alias accepted by released validators while resolving 
     expect(registry.retired).toContain('goedel');
     expect(recommendedAdapters(registry, at).map(adapter => adapter.id)).not.toContain('goedel');
     expect(resolveRegistryMigrations(registry).adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
-      model: 'gtw/deepseek-v4.1-flash-1017-FREE',
+      model: 'gtw/deepseek-v4.1-flash-1017-eco-FREE',
       signup: 'https://gtw.ai.id/masuk',
       declarative: { baseUrl: 'https://gtw.ai.id', catalog: { equals: {
-        id: 'gtw/deepseek-v4.1-flash-1017-FREE', free: true, owned_by: 'GatewayAI'
+        id: 'gtw/deepseek-v4.1-flash-1017-eco-FREE', free: true, owned_by: 'GatewayAI'
       } } }
     });
   }
@@ -218,7 +218,7 @@ it('keeps the Darus model alias accepted by released validators while resolving 
   darus.baseUrl = 'https://gateway.darusalfatah.id';
   darus.catalog = { equals: { free: true, owned_by: 'Darus Gateway' } };
   expect(resolveRegistryMigrations(validateRegistry(stale)).adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
-    model: 'gtw/deepseek-v4.1-flash-1017-FREE', declarative: { baseUrl: 'https://gtw.ai.id' }
+    model: 'gtw/deepseek-v4.1-flash-1017-eco-FREE', declarative: { baseUrl: 'https://gtw.ai.id' }
   });
 
   // Aperture AI keeps its released-validator wire alias while advertising the live free model for 0.10.49+ clients.

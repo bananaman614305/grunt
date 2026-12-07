@@ -807,7 +807,7 @@ it('handles null tool_calls, header-attested bare upstream model IDs, and strict
   // 4) setupDeclarativeApi accepts verified extra vault hosts and auth_strategy: null for promoted providers.
   const exaone = promoAdapter({
     id: 'exaone',
-    model: 'k-exaone_v2.5',
+    model: 'k-exaone',
     signup: 'https://id.exaone.ai/signup',
     declarative: {
       ...withoutCatalog({ stream: false }),
@@ -1756,7 +1756,8 @@ it('surfaces upstream HTTP 400 and 422 tool_choice rejections on DeclarativeApi 
   }
 });
 
-it.each(['exaone', 'millionseek'] as const)('keeps chat-only declarative adapter %s out of tool routing while preserving plain chat', async id => {
+it('keeps MillionSeek out of tool routing while preserving plain chat', async () => {
+  const id = 'millionseek';
   expect(CHAT_ONLY_DECLARATIVE_ADAPTERS.has(id)).toBe(true);
   const bundled = bundledDeclarativeEntry(id)!;
   expect(bundled).toBeDefined();
@@ -1789,15 +1790,15 @@ it.each(['exaone', 'millionseek'] as const)('keeps chat-only declarative adapter
       return Response.json({
         data: [{
           id: adapter.model,
-          ...(id === 'millionseek' ? { owned_by: '100milionseek', context_length: 198000, max_output_tokens: 65536, quota_multiplier: 1 } : {})
+          owned_by: '100milionseek', context_length: 198000, max_output_tokens: 65536, quota_multiplier: 1
         }]
-      }, id === 'millionseek' ? { headers: quotaHeaders } : undefined);
+      }, { headers: quotaHeaders });
     }
     return Response.json({
       model: adapter.model,
       choices: [{ finish_reason: 'stop', message: { content: `${id}-plain-ok` } }],
       usage: { prompt_tokens: 10, completion_tokens: 4 }
-    }, id === 'millionseek' ? { headers: quotaHeaders } : undefined);
+    }, { headers: quotaHeaders });
   });
   const source = new DeclarativeApi(id, {
     adapter: () => adapter,

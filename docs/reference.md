@@ -771,7 +771,7 @@ Owner qualification on November 20, 2026 passed an attributed Grunt reply, a nat
 Squire reuses an existing scoped Darus key or signs up one ordinary Free account.
 An existing account whose password is unknown is recovered through Darus's own
 email password reset, never registered again.
-The adapter pins `gtw/deepseek-v4.1-flash-1017-FREE` and checks the live free-model
+The adapter pins `gtw/deepseek-v4.1-flash-1017-eco-FREE` and checks the live free-model
 catalog and `/v1/tpd` on `https://gtw.ai.id` before every dispatch. The Free tier advertises
 10 million provider-metered TPD tokens daily, 25 requests/minute and one
 concurrent request. Its reset is 07:00 WIB, or 00:00 UTC. These are provider
@@ -853,8 +853,9 @@ the numeric daily allowance. Its 429 reset metadata enters normal cooldown
 tracking. Both use ordinary Grunt failover, including for intermittent upstream
 errors observed during Openference qualification. Neither retries a paid model.
 
-Openference's Free account is on-demand only. The exact free aliases never
-consume subscription allowances or paid credits. This uses the on-demand path
+Openference requires an active plan or a credit balance on file to call the free
+alias. An account without either receives HTTP 402. The free alias consumes
+neither subscription allowance nor paid credits. Grunt uses the on-demand path
 required by its unattended-workload terms, at verified zero catalog rates,
 with Grunt's own client identity. Subscription quotas and paid BYOK are not used.
 Automatic selection and staggered maintenance can use temporary routes
