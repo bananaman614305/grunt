@@ -783,6 +783,15 @@ export function classify(adapter, catalogProbe, previous, fast, date, liveProbe 
   };
 }
 
+function effectiveAdapter(registry, adapter) {
+  if (adapter.models || adapter.install !== `builtin:${adapter.id}`) return adapter;
+  const migration = registry.declarativeMigrations?.[adapter.id] ?? registry.openAiMigrations?.[adapter.id];
+  const catalogModel = migration?.catalog?.equals?.id;
+  return typeof catalogModel === 'string' && catalogModel !== adapter.model
+    ? { ...adapter, model: catalogModel }
+    : adapter;
+}
+
 export async function scan(registry, history = {}, overlay = {}, date = new Date().toISOString().slice(0, 10), get = probe, options = {}) {
   const families = registry.modelFamilies ?? bundledModels;
   const liveProbes = options.probes ?? {};
@@ -797,7 +806,8 @@ export async function scan(registry, history = {}, overlay = {}, date = new Date
 
   const overlayEntries = options.apps?.adapters ?? [];
   const allAdapters = [...registry.adapters, ...overlayEntries];
-  for (const adapter of allAdapters) {
+  for (const rawAdapter of allAdapters) {
+    const adapter = effectiveAdapter(registry, rawAdapter);
     const url = endpoint(registry, adapter);
     // Only model-list APIs are eligible. A candidate can document a disallowed
     // transport before it has an install descriptor.

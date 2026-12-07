@@ -220,6 +220,26 @@ it('keeps the Darus model alias accepted by released validators while resolving 
   expect(resolveRegistryMigrations(validateRegistry(stale)).adapters.find(adapter => adapter.id === 'darus')).toMatchObject({
     model: 'gtw/deepseek-v4.1-flash-1017-FREE', declarative: { baseUrl: 'https://gtw.ai.id' }
   });
+
+  // Aperture AI keeps its released-validator wire alias while resolving the live free model.
+  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
+    install: 'builtin:aperture-ai', model: 'baidu/ernie-5.5-flash-preview:free'
+  });
+  expect(resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
+    install: DECLARATIVE_OPENAI_INSTALL,
+    model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+    declarative: { catalog: { equals: { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', expiration_date: null } } }
+  });
+  const staleAperture = structuredClone(bundledRegistry);
+  staleAperture.declarativeMigrations!['aperture-ai']!.catalog = {
+    ...staleAperture.declarativeMigrations!['aperture-ai']!.catalog,
+    equals: { expiration_date: null }
+  };
+  expect(resolveRegistryMigrations(validateRegistry(staleAperture)).adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
+    model: 'nvidia/nemotron-3-ultra-550b-a55b:free',
+    declarative: { catalog: { equals: { id: 'nvidia/nemotron-3-ultra-550b-a55b:free', expiration_date: null } } }
+  });
+  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'opper')?.model).toBe('alephalpha/bienenelfe-1.1');
 });
 
 it('retires Goedel, Fikra, Pollinations, and Reflection Beam in the canonical registry before publication applies expiry rules', () => {

@@ -1611,8 +1611,8 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
     // transport and login contracts ship with the executable that implements them.
     let declarative = migration ?? fallback;
     let resolvedModel = model;
-    if (adapter.id === 'darus' && model === bundled?.model) {
-      // Older feeds pin the wire alias and may still carry the old gateway.
+    if ((adapter.id === 'darus' || adapter.id === 'aperture-ai') && model === bundled?.model) {
+      // Older feeds pin the wire alias and may still carry an older gateway or model.
       const catalogModel = fallback.catalog?.equals?.id;
       if (typeof catalogModel === 'string') {
         resolvedModel = catalogModel;
