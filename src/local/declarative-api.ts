@@ -523,7 +523,6 @@ export function bundledDeclarativeEntry(id: string): DeclarativeAdapter | undefi
 // DECLARATIVE_FIELDS continue to validate published feeds.
 export const CHAT_ONLY_DECLARATIVE_ADAPTERS: ReadonlySet<string> = new Set([
   'cloudflare',
-  'exaone',
   'millionseek'
 ]);
 
