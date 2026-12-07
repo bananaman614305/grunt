@@ -3,11 +3,20 @@
 Grunt uses `usegrunt`, the `grunt` model/provider ID, `GRUNT_*` settings and
 `~/.config/grunt` for new installations.
 
+[Website](https://grunt.run) · [npm package](https://www.npmjs.com/package/usegrunt) ·
+[Vision](../VISION.md) · [Changelog](../CHANGELOG.md) · [Project instructions](../CLAUDE.md)
+
+![npm version](https://img.shields.io/npm/v/usegrunt)
+![Node version](https://img.shields.io/node/v/usegrunt)
+![npm downloads](https://img.shields.io/npm/dm/usegrunt)
+
 ## Compatibility with existing installations
 
 Use `usegrunt` for setup and updates, `grunt` as the local model, and
 `GRUNT_*` for environment settings. Setup and update migrate an earlier managed
 daemon to the Grunt service identity and keep its private configuration directory.
+The former `usegrunt add <base-URL>` command belonged to the retired custom router.
+Current installs take a provider ID from the supported list.
 
 ## Continuous integration and static site
 
@@ -23,16 +32,53 @@ identical static copy at `/v1/registry` for older daemons. There is no Grunt gat
 server, SQLite admin backend, custom web dashboard, Jev, billing, roster
 service, worker tooling or monorepo.
 
+### Manual npm publishing
+
+After the version bump and changelog land, a collaborator with write access
+can open the [publish usegrunt workflow](https://github.com/bananaman614305/grunt/actions/workflows/publish.yml),
+select **Run workflow** on `main` and enter the version from `package.json`.
+The workflow tests, builds, publishes and verifies the package. **Verify only**
+checks npm authentication and previews the archive without publishing.
+
+Set up the npm trusted publisher for `bananaman614305/grunt` and `publish.yml`
+with permission for `npm publish`. A new configuration expires if its first
+successful publish takes more than two days. See the
+[npm trusted publishing docs](https://docs.npmjs.com/trusted-publishers/#trusted-publisher-configuration-expiry).
+
 ## Use grunt as your harness's model
 
-Run the separate local daemon on Linux with systemd, macOS with launchd, or
-Windows with Task Scheduler. Use an up-to-date Node 22 or 24 LTS for the setup
-wizard. Squire also needs a usable browser/display path. A headless remote
+Run `npx usegrunt` with an up-to-date Node 22 or 24 LTS. Setup copies the
+bundled daemon and starts it under your user account on Linux with systemd,
+macOS with launchd, or Windows with Task Scheduler. On Windows it also starts
+at sign-in without elevation. The daemon entry point is `grunt-local`.
+Squire also needs a usable browser/display path. A headless remote
 server may need display helpers such as Xvfb/noVNC. Missing prerequisites are
 reported for repair. See the [signup verification rules](#free-api-and-account-setup).
 Mistral Vibe separately needs `uv` or Python 3.12+.
 Setup installs the vetted adapters. Supported account flows use Trusty Squire,
 and Nous uses Hermes's device login.
+
+Grunt pools free provider quota behind one local model ID. Your coding harness
+runs the agent loop, tools and any subagents. Setup prints the command for
+each connected harness.
+
+```sh
+claude --settings ~/.claude/grunt.settings.json --model grunt
+usegrunt codex
+OPENCODE_CONFIG=~/.config/opencode/grunt.opencode.json opencode
+pi --provider grunt --model grunt
+```
+
+Use `usegrunt status` to see the profile launch commands again. They use your
+actual `CLAUDE_CONFIG_DIR` and `XDG_CONFIG_HOME` paths. The Codex launcher
+finds its profile under `CODEX_HOME`.
+
+Grunt requires anonymous usage telemetry. It sends counts and timing summaries
+directly to US PostHog under a hashed, randomly generated install ID. Setup
+announces that telemetry is on. See the event schedule, fields and exclusions in the
+[usage telemetry reference](router.md#4-usage-telemetry).
+
+### Build from source
 
 ```sh
 pnpm install --frozen-lockfile
@@ -49,9 +95,9 @@ including SSE. Choose model `grunt` for automatic source selection, or a source
 id such as `kilo`. Keep this endpoint on your own machine.
 
 The local chat, messages and responses endpoints accept the request header
-`X-Grunt-Context: public`. It enables eligible Gödel Machines and Free-Pi requests through
-model `grunt` or their explicit source IDs, subject to each source's consent and
-request restrictions. Setup automatically records Free-Pi’s current trace-sale policy.
+`X-Grunt-Context: public`. It enables eligible requests through model `grunt`
+or the explicit source ID `freepi`, subject to the source's consent and request
+restrictions. Setup automatically records Free-Pi’s current trace-sale policy.
 Set it only when the full text and tool
 payload can be retained, reviewed by staff and used for training, and contains
 no secrets, confidential business information or other people’s personal data.
@@ -106,6 +152,23 @@ each subagent's model calls arrive as ordinary requests. Pi has no subagents.
 - **Hosted tools.** A request that carries a hosted tool such as Codex's
   `web_search` gets HTTP 400, so keep those tools disabled in the grunt profile.
 
+### Routing performance and operator checks
+
+Local routing performance and failure back-off persist across daemon restarts.
+`usegrunt efficiency metrics` reads durable hourly measurements without
+probing providers. Host verification timings distinguish execution from waiting
+and reuse. Offline fixed-workload, fallback-replay and metadata benchmarks
+compare trusted local checkouts with correctness checks and failures included.
+See the [measurement commands and limits](efficiency.md#measure-changes-offline),
+the [passive collector](passive-efficiency.md) and the
+[round-three results](efficiency-round3-results.md).
+
+Operators can configure a private execution host for required release checks,
+a builder-recorded review tied to the tested commit, merging the exact tested
+tree and verified GitHub Pages publication. The host uses an explicit read-only
+channel manifest at launch. Credentials and signing authority stay outside the
+coding interface. See [execution efficiency](efficiency.md).
+
 ### Subworkers (removed)
 
 Grunt no longer provides its own parallelism: the proposal and tool-using
@@ -150,6 +213,12 @@ and tree with the new `review-record` channel request; see
 [execution efficiency](efficiency.md).
 
 ### Source dashboard
+
+```sh
+npx usegrunt status --watch
+npx usegrunt status --json
+npx usegrunt status --watch --port 8792
+```
 
 `usegrunt status` shows the current provider and dispatched model for each
 in-flight route, the last successful route, and each provider's state and
@@ -199,9 +268,10 @@ its skills directory. In Pi, register the installed package with
 `/skill:grunt-status` from a Pi session using Grunt. The skill runs the
 installed `usegrunt` on the daemon host and shares the status summary.
 
-Setup uses a separate live table; see the [setup flow](#free-api-and-account-setup).
-Run `usegrunt status --watch` separately to open the dashboard. Closing setup before
-completion pauses unfinished signups; verified daemon routes remain usable.
+Setup uses a separate live table. Open the dashboard in a second terminal to
+watch and inspect the pool during [setup](#free-api-and-account-setup). Closing
+setup before completion pauses unfinished signups. Verified daemon routes
+remain usable.
 
 `/v1/status` uses the same loopback Host/Origin restrictions as inference and
 `Cache-Control: no-store`. Its version-1 JSON contains the snapshot timestamp,
@@ -362,12 +432,13 @@ verified, while remaining signups continue.
 interactive terminal it opens with a short animation (any key skips it; CI,
 pipes and narrow terminals get a one-line title). After checking prerequisites,
 setup pulls the free service list from the grunt registry, falling back to the
-saved or bundled list silently. The bundled
-vetted pool contains OpenCode, Kilo and Zro in the stable tier, plus
+saved or bundled list silently. Earlier bundles included OpenCode, Kilo and Zro
+in the stable tier, plus
 Token Harbor, Runcrate, Mistral Vibe Free, LiveKit, Pollinations, BeatAPI,
 Perch, Nous, Kenari, Numes, Darus, Aperture, Fikra,
-Openference, Reflection Beam, 100milionseek and Free-Pi in the
-experimental tier. Fikra and Openference are temporary offers with expiry guards.
+Openference, Reflection Beam, 100milionseek and Free-Pi as experimental sources.
+See the [current registry](../registry/adapters.json) for the active list.
+Temporary offers have expiry guards.
 Free-account eligibility still applies. Setup automatically records Free-Pi’s material policy. Free-Pi still requires
 reviewed public context on every request.
 
@@ -548,6 +619,10 @@ Daily maintenance does not provision accounts; rerun setup to retry a skipped
 source. Provider-specific data policies remain documented below and in
 `src/local/data-sharing.ts`.
 
+Run `npx usegrunt add <provider>` to connect or repair one supported source by
+its ID. See the [local vault](#local-grunt-vault-and-direct-https) for key setup
+and the [registry formats](#sources-and-app-sessions) for adapter configuration.
+
 For Aperture, CrowLLM, Darus, Kenari, 100milionseek, Numes, Fikra and
 Openference, multiple matching vault entries are tried in order. Setup saves the
 first grant that passes the provider's free-access check; a failed candidate
@@ -599,11 +674,13 @@ The receipt and renewal rules are described in
 
 CrowLLM is available as an optional local source through `npx usegrunt add crowllm`.
 It is outside the default registry while context capacity and live tools remain
-unverified. Setup reuses the person's Squire key and verifies the exact
-`glm-5.3-flash:free` entry in CrowLLM's pricing API. Each dispatch checks token
+unverified. Setup reuses the person's Squire key named **Grunt Free** and
+verifies the exact `glm-5.3-flash:free` entry in CrowLLM's pricing API. Each dispatch checks token
 validity and requires zero input, output and per-request price. A missing,
 changed or unavailable price blocks inference. The source uses normal Grunt
 cooldowns and fallback. The account's welcome credit is separate from this route.
+Free capacity and request limits are unpublished. See the
+[CrowLLM free model](https://crowllm.com/models/glm-5.3-flash:free).
 
 ### IFM K2 Horizon experimental source
 
@@ -720,9 +797,11 @@ To use a GatewayAI key from the environment, set `GRUNT_VAULT_DARUS_KEY` and
 
 Owner qualification on November 20, 2026 passed an attributed Grunt reply, a native function call and a cold request with 201,076 input tokens. The provider publishes request quotas, not a fixed daily token budget.
 
-Aperture is pinned to `baidu/ernie-5.5-flash-preview:free`. Squire reuses the
-user's scoped key or completes one ordinary Free account signup with sealed
-email/password inputs. After login, the ordinary Dashboard control on
+Aperture's pool lists `baidu/ernie-5.5-flash-preview:free` (the November
+qualification route) and `nvidia/nemotron-3.5-lightning:free`. When ERNIE was
+removed from the live catalog, Grunt verified and enabled the Nemotron route.
+Squire reuses the user's scoped key or completes one ordinary Free account
+signup with sealed email/password inputs. After login, the Dashboard control on
 `/chat.html` exposes the key for direct vault capture. Squire must complete
 any verification requested by the account.
 
@@ -741,18 +820,18 @@ reset when present, otherwise the documented UTC cadence. Generic or upstream
 Token-per-minute and concurrency limits are unpublished. Content passes through
 Aperture, OpenRouter and the selected model provider; upstream retention,
 review and training guarantees are unverified. The source-specific policy
-belongs to Aperture independently of Kenari, which offers the same checkpoint.
+belongs to Aperture independently of Kenari, which also offered the ERNIE
+checkpoint.
 See [Aperture's API documentation](https://www.aperture-ai.run/developers/docs.html)
 and [privacy policy](https://www.aperture-ai.run/privacy.html).
 
 ## Temporary free sources
 
-Fikra and Openference are included in automatic onboarding through Squire.
+Fikra and Openference qualified for automatic onboarding through Squire.
 They passed real Grunt text replies, native function calls and cold-context tests
-with 201,098 and 201,139 input tokens respectively. These are temporary free
-promotions, admitted for their current windows rather than promised as recurring
-allowances. `npx usegrunt add fikra` or `npx usegrunt add openference` can also
-resume their setup on an existing installation.
+with 201,098 and 201,139 input tokens respectively. Each promotion is limited to
+its verified window. Fikra is retired after its window ended. Use
+`npx usegrunt add openference` to resume Openference setup during its offer.
 
 Squire reuses service-scoped credentials named **Grunt Free**, including its
 normal provider-domain host defaults. Grunt only sends requests to the fixed
@@ -778,7 +857,7 @@ Openference's Free account is on-demand only. The exact free aliases never
 consume subscription allowances or paid credits. This uses the on-demand path
 required by its unattended-workload terms, at verified zero catalog rates,
 with Grunt's own client identity. Subscription quotas and paid BYOK are not used.
-Automatic selection and staggered maintenance can use both routes
+Automatic selection and staggered maintenance can use temporary routes
 while their guards pass.
 
 Primary sources: [Fikra free offer](https://fikraapi.co.ke/free-deepseek-api),
@@ -863,6 +942,8 @@ a $0 next invoice and no payment method, but did not expose remaining inference
 credit. The $2.50 figure is the documented monthly allowance, not a measured
 remaining balance. Keep the account on Build: an external billing upgrade can
 invalidate the free-account assumptions recorded by setup.
+Grunt's LiveKit qualification passed a short prompt, a tool call and a
+210,077-token context check.
 
 BeatAPI setup uses the person's existing Google or GitHub account through
 Squire and restricts the Grunt-owned key to the free DeepSeek V4.1 Flash and
@@ -1098,6 +1179,7 @@ request immediately and cools down every model in the pool until its reported
 reset (or one minute when no reset is reported). The pool does not provide
 independent credit balances. CLI signup driver selection and failure handling
 follow the [router rules](router.md#1-greedy-first-pass-driver-cap).
+The earlier pool also included GLM 5.3 Flash Free for new conversations.
 
 `GRUNT_OPENCODE_MODEL` overrides the pool with one explicit model.
 Use a currently free model from your OpenCode catalog; grunt does not buy credits
@@ -1167,7 +1249,7 @@ Add this provider to `~/.pi/agent/models.json` (tested with pi 0.99.1):
       "models": [{
         "id": "grunt", "name": "grunt", "reasoning": true, "input": ["text"],
         "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-        "contextWindow": 65536, "maxTokens": 8192
+        "contextWindow": 65536, "maxTokens": 12288
       }]
     }
   }
@@ -1179,7 +1261,7 @@ harness: it has no native subagents and Grunt no longer adds workers, so it runs
 one session at a time (see [parallel work](#parallel-work)). See [pi's model configuration](https://pi.dev/docs/latest/models-configuration).
 
 The managed Pi profile uses a 65,536-token working context and scoped
-`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 12288, keepRecentTokens: 16384 }`)
+`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 16384, keepRecentTokens: 14336 }`)
 plus default zero-retry settings (`retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } }`
 when no operator `retry` block exists) to compact conversation history before
 exhausting route budgets while keeping headroom for multi-tool sessions. This
@@ -1191,8 +1273,19 @@ loopback endpoint. The working-context migration targets the former 36,864 and
 setup/update, `GRUNT_WORKING_CONTEXT_TOKENS` accepts integers from 32,768 to
 200,000.
 
+#### Veritaserum claim checks
+
+Grunt setup installs a Pi extension that checks completed turns with
+Veritaserum. Set `TYPESAFE_API_KEY` in the environment that launches Pi to
+enable its Jev classifier. For a turn with a claim to audit, Veritaserum sends
+the claim and supporting session evidence to Jev. If the audit blocks a claim
+such as “I pushed the commit” when the tool results show no push, the extension
+asks Pi to revise it in the same session. The turn ends normally if the audit
+is unavailable.
+
 ### Claude Code
 
+Claude Code can use the Grunt profile without a paid Claude subscription.
 Tested with Claude Code 2.1.331. Setup writes `~/.claude/grunt.settings.json`
 (or under `$CLAUDE_CONFIG_DIR`), which Claude Code layers over your own settings
 when you pass `--settings`; your `settings.json` is never edited:
@@ -1480,6 +1573,8 @@ model gate read `https://grunt.run/v7/registry.json`, which lists only models th
 may give full weight. The scout tests providers before
 adding them to the registry. A listed route can serve a live model from its
 configured pool when the [model gate](router.md#model-gate) does not reject it.
+[Daily drift reports](router.md#daily-fleet-audit) collect catalog and fleet
+evidence for registry updates.
 Humans maintain the scores and context sizes in `registry/models.json` through
 pull requests. Earlier pool-aware daemons fetch
 `https://grunt.run/v6/registry.json`. Both projections use the pool from Kilo's adapter entry.
@@ -1512,6 +1607,9 @@ routing. Select model `codex` to use it directly. Model `grunt` tries it after
 every routed source fails.
 
 ### Retired sources
+
+Gödel Machines retired its free API keys on November 30, 2026.
+See [Gödel's key page](https://inference.goedelmachines.com/keys).
 
 The `apinex` source is retired. Grunt filters it out of saved source selections
 and environment values, and old consent receipts cannot reactivate it. APInex
