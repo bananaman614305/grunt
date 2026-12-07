@@ -120,8 +120,11 @@ it('millionseek opts in with a longer first cooldown than the default and a boun
   expect(source.firstOutputMs).toBeLessThan(125000);
 });
 const rateLimit = (status = 429, retryAfter?: number) => new SourceError('quota', 'rate limited', retryAfter, undefined, { httpStatus: status, transport: 'http', endpointLabel: 'chat.completions' });
-it('uses only the retry hint to bench a quota-limited route', async () => {
+it('uses a short pause for a bare 429 and a longer pause for a bare 402', async () => {
   const t = setup(false);
-  expect(await t.benched('kilo', rateLimit())).toBe(0);
+  expect(await t.benched('kilo', rateLimit())).toBe(60);
+  t.advance(61_000);
   expect(await t.benched('kilo', rateLimit(429, 90))).toBe(90);
+  t.advance(91_000);
+  expect(await t.benched('kilo', rateLimit(402))).toBe(MAX_BENCH_SECONDS);
 });

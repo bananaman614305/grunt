@@ -14,6 +14,34 @@ export function quotaRetryAfter(value: string | null, now = Date.now()): number 
   return /^\d+(?:\.\d+)?$/.test(value) ? quotaSeconds(value) : quotaSeconds(Math.max(0, (Date.parse(value) - now) / 1000));
 }
 
+// Retry-After is authoritative. A gateway's reset header can describe a
+// different bucket when there is still capacity in that bucket.
+export function httpRetryDelay(headers: Headers, status: number, now = Date.now()): number | undefined {
+  const milliseconds = headers.get('retry-after-ms');
+  const retry = quotaRetryAfter(headers.get('retry-after'), now)
+    ?? (milliseconds !== null && /^\d+$/.test(milliseconds) ? quotaSeconds(Number(milliseconds) / 1000) : undefined);
+  if (retry !== undefined || status !== 429) return retry;
+
+  const reset = (value: string | null) => {
+    if (value === null) return;
+    if (/^\d+(?:\.\d+)?$/.test(value)) {
+      const amount = Number(value);
+      return amount >= 1e9 ? resetAtDelay(amount, now) : quotaSeconds(amount);
+    }
+    if (!/^(?:\d+(?:\.\d+)?(?:ms|[dhms]))+$/.test(value)) return;
+    const units = { d: 86400, h: 3600, m: 60, s: 1, ms: 0.001 } as const;
+    return quotaSeconds([...value.matchAll(/(\d+(?:\.\d+)?)(ms|[dhms])/g)]
+      .reduce((seconds, part) => seconds + Number(part[1]) * units[part[2] as keyof typeof units], 0));
+  };
+  const buckets = [
+    ['ratelimit-reset', 'ratelimit-remaining'],
+    ['x-ratelimit-reset', 'x-ratelimit-remaining'],
+    ['x-ratelimit-reset-requests', 'x-ratelimit-remaining-requests'],
+    ['x-ratelimit-reset-tokens', 'x-ratelimit-remaining-tokens']
+  ] as const;
+  return Math.max(0, ...buckets.map(([deadline, remaining]) => Number(headers.get(remaining)) > 0 ? 0 : reset(headers.get(deadline)) ?? 0)) || undefined;
+}
+
 export function quotaObject(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
@@ -50,10 +78,15 @@ const resetAtDelay = (value: unknown, now: number) => {
   return quotaSeconds((Date.parse(value) - now) / 1000);
 };
 
-export function nousQuotaDelay(headers: Headers, body: Record<string, unknown>, now = Date.now()): number | undefined {
-  let delay = Math.max(quotaRetryAfter(headers.get('Retry-After'), now) ?? 0,
-    quotaSeconds(headers.get('x-ratelimit-reset-requests-1h')) ?? 0, quotaSeconds(headers.get('x-ratelimit-reset-requests')) ?? 0);
+export function quotaBodyDelay(body: Record<string, unknown>, now = Date.now()): number | undefined {
+  let delay = 0;
   for (const scope of [body, quotaObject(body.error)]) delay = Math.max(delay, quotaSeconds(scope.resets_in_seconds) ?? 0,
     quotaSeconds(scope.retry_after) ?? 0, resetAtDelay(scope.resets_at, now) ?? 0, resetAtDelay(scope.reset_at, now) ?? 0);
   return delay || undefined;
+}
+
+export function nousQuotaDelay(headers: Headers, body: Record<string, unknown>, now = Date.now()): number | undefined {
+  return Math.max(quotaRetryAfter(headers.get('Retry-After'), now) ?? 0,
+    quotaSeconds(headers.get('x-ratelimit-reset-requests-1h')) ?? 0, quotaSeconds(headers.get('x-ratelimit-reset-requests')) ?? 0,
+    quotaBodyDelay(body, now) ?? 0) || undefined;
 }

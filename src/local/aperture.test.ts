@@ -123,10 +123,11 @@ it.each([
   await recordDataSharingConsent(directory, [APERTURE_ID]);
   const reply = source(transport(undefined, undefined, () => Response.json({ ...result(), ...change }))).complete(request(), AbortSignal.timeout(2000));
   if (change.choices?.[0]?.finish_reason === 'length') await expect(reply).resolves.toMatchObject({ text: '', finishReason: 'length' });
+  else if (change.choices?.[0]?.finish_reason === 'content_filter') await expect(reply).rejects.toMatchObject({ code: 'refused', replay: 'unsafe' });
   else await expect(reply).rejects.toMatchObject({ code: 'upstream' });
 });
 it.each([
-  [{ error: { code: 'daily_quota_exceeded' } }, undefined, undefined],
+  [{ error: { code: 'daily_quota_exceeded' } }, undefined, 70200],
   [{ error: { code: 'daily_quota_exceeded', resets_at: '2026-11-21T00:00:00Z' } }, undefined, 70200],
   [{ error: { code: 'upstream_rate_limit' } }, '90', 90],
   [{ error: { code: 'rate_limit' } }, undefined, undefined],

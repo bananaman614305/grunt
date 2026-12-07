@@ -8,7 +8,7 @@ import { writePrivateFileAtomic } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
-import { observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
+import { observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
 import { currentDiagnosticContext } from './diagnostic-types.js';
 
 // A provider that answers a saved key with HTTP 403, or says the account is
@@ -36,6 +36,7 @@ export function isAccountRefusalText(message: string): boolean {
 
 export function isAccountRefusal(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
+  if (error instanceof PromptPolicyRefusal) return false;
   if (error instanceof ProviderRefusedError) return true;
   if (isAccountRefusalText(error.message)) return true;
   if (isKeyAuthRejection(error)) return false;

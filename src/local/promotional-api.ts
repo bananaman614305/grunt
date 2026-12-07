@@ -1,7 +1,8 @@
 import { observeServedModel } from './diagnostic-types.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
-import { completionEnding, extractCachedInputTokens, withEnding, lengthLimited, truncatedCompletion, SourceError } from './source-contract.js';
+import { completionEnding, extractCachedInputTokens, withEnding, lengthLimited, rateLimit, truncatedCompletion, SourceError } from './source-contract.js';
+import { httpRetryDelay, quotaBodyDelay } from './quota-timing.js';
 import type { Completion, ToolCall } from './source-contract.js';
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -134,6 +135,12 @@ export async function readPromotionalStream(response: Response, model: string | 
     const chunk = object(observed('response_json', () => JSON.parse(data)));
     if (chunk.error) {
       if (hasPromptPolicySignal(chunk.error)) throw new PromptPolicyRefusal('Provider refused the prompt');
+      const { code } = object(chunk.error);
+      if (code === 429 || code === '429') {
+        const retry = httpRetryDelay(response.headers, 429) ?? quotaBodyDelay(chunk);
+        throw rateLimit(new SourceError('quota', 'Provider rate limited the stream', retry, undefined,
+          { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus: response.status, failureReason: 'stream_format' }));
+      }
       throw invalid('stream_format', 'Stream failed');
     }
     // Allow callers to inspect and reject a chunk (for example, top-level billing

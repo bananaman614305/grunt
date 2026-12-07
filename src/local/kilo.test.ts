@@ -311,8 +311,9 @@ it('maps free rate limits to a bounded retry without trying another endpoint', a
 });
 it.each([
   ['HTTP 429', () => new Response('private upstream body', { status: 429 })],
-  ['HTTP 200 body 429', () => Response.json({ error: { message: 'rate limited', code: 429 } })]
-])('leaves a Kilo %s without Retry-After available for the next request', async (_label, limited) => {
+  ['HTTP 200 body 429', () => Response.json({ error: { message: 'rate limited', code: 429 } })],
+  ['HTTP 200 stream 429', () => new Response('data: {"error":{"code":429}}\n\n', { headers: { 'content-type': 'text/event-stream' } })]
+])('backs off a Kilo %s without Retry-After', async (_label, limited) => {
   const f = fixture({ infer: limited });
   const failures: SourceError[] = [];
   for (let i = 0; i < 3; i++) {
@@ -320,7 +321,7 @@ it.each([
     expect(failure).toMatchObject({ code: 'quota', retryAfter: undefined, rateLimited: true, failureCause: 'transient' });
     failures.push(failure as SourceError);
   }
-  expect(await cooldownsAfter('kilo', failures)).toEqual([0, 0, 0]);
+  expect(await cooldownsAfter('kilo', failures)).toEqual([60, 120, 240]);
 });
 it.each([
   ['upstream', 'response_body', () => new Response('private upstream body', { headers: { 'content-length': '999999999' } })],
@@ -546,9 +547,9 @@ it('forwards reasoning effort on Kilo models supporting reasoning and throttles 
   expect(JSON.parse(String(plain.posts().at(-1)![1]?.body))).not.toHaveProperty('reasoning');
 });
 const promoted = [KILO_PARTICLE, 'fixture/second:free', 'nvidia/nemotron-3.5-lightning:free'];
-it('moves to the next free Kilo model when Particle returns 429, and keeps the model that answered first', async () => {
+it('keeps the free Kilo model that answered after a server error on Particle', async () => {
   const f = fixture({ models: promoted, catalogRows: rotation(), infer: init => sentModel(init) === KILO_PARTICLE
-    ? new Response('private upstream body', { status: 429, headers: { 'retry-after': '60' } }) : Response.json(result({ model: sentModel(init) })) });
+    ? new Response('private upstream body', { status: 503 }) : Response.json(result({ model: sentModel(init) })) });
   await expect(f.source.complete(request(), new AbortController().signal)).resolves.toMatchObject({ text: 'Hello.' });
   expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, 'fixture/second:free']);
   await f.source.complete(request(), new AbortController().signal);
@@ -584,23 +585,20 @@ it('does not move on after a request timeout', async () => {
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'timeout' });
   expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
 });
-it('reports quota with the earliest refill once every free Kilo model returns 429, and the pool falls back', async () => {
-  const waits: Record<string, string> = { [KILO_PARTICLE]: '600', ['fixture/second:free']: '90', 'nvidia/nemotron-3.5-lightning:free': '300' };
-  const f = fixture({ models: promoted, catalogRows: rotation(), infer: init => new Response(null, { status: 429, headers: { 'retry-after': waits[sentModel(init)]! } }) });
-  await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 90 });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, 'fixture/second:free', 'nvidia/nemotron-3.5-lightning:free']);
+it('stops the Kilo rotation on a gateway rate limit and lets the pool fall back', async () => {
+  const f = fixture({ models: promoted, catalogRows: rotation(), infer: () => new Response(null, { status: 429, headers: { 'ratelimit-reset': '600' } }) });
+  await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 600 });
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE]);
   const next: Source = { id: 'next', supportsFunctionTools: true, available: async () => true, complete: async (): Promise<Completion> => ({ text: 'fallback' }) };
   const pool = new Sources([f.source, next]);
   await expect(pool.complete({ ...request(), model: 'grunt' }, new AbortController().signal)).resolves.toMatchObject({ text: 'fallback' });
   expect(pool.status().sources.find(source => source.id === 'kilo')).toMatchObject({ errorCode: 'quota' });
 });
 it.each([
-  [[429, 503, 503], 'upstream', { httpStatus: 503 }],
-  [[503, 429, 429], 'upstream', { httpStatus: 503 }],
-  [[429, 200, 429], 'refused', { failureReason: 'completion_model' }],
-  [[503, 200, 429], 'refused', { failureReason: 'completion_model' }],
-  [[200, 502, 429], 'upstream', { httpStatus: 502 }]
-] as const)('reports the last non-quota failure for mixed rotation results %j', async (statuses, code, diagnostics) => {
+  [[429, 503, 503], 1],
+  [[503, 429, 503], 2],
+  [[503, 200, 429], 3]
+] as const)('reports the quota failure as soon as the rotation encounters it %j', async (statuses, requests) => {
   let attempt = 0;
   const f = fixture({ models: promoted, catalogRows: rotation(), infer: () => {
     const status = statuses[attempt++]!;
@@ -608,8 +606,8 @@ it.each([
       : new Response(null, { status, headers: { 'retry-after': '28800' } });
   } });
   const completion = f.source.complete(request(), new AbortController().signal);
-  await expect(completion).rejects.toMatchObject({ code, diagnostics, retryAfter: undefined });
-  expect(f.posts().map(([, init]) => sentModel(init))).toEqual([KILO_PARTICLE, 'fixture/second:free', 'nvidia/nemotron-3.5-lightning:free']);
+  await expect(completion).rejects.toMatchObject({ code: 'quota', diagnostics: { httpStatus: 429 }, retryAfter: 28800 });
+  expect(f.posts().map(([, init]) => sentModel(init))).toEqual(promoted.slice(0, requests));
 });
 it('keeps the Reflection Beam route on its single model', async () => {
   await recordDataSharingConsent(directory, ['reflection-beam']);
@@ -712,7 +710,7 @@ it('routes image requests on kilo only to verified free vision models, forwards 
     models: [KILO_PARTICLE, ling, textOnly], catalogRows: rows,
     infer: init => {
       sentBody = JSON.parse(String(init?.body));
-      if (sentBody.model === KILO_PARTICLE) return new Response('limited', { status: 429, headers: { 'retry-after': '30' } });
+      if (sentBody.model === KILO_PARTICLE) return new Response('temporarily unavailable', { status: 503 });
       return Response.json(result({ model: sentBody.model as string }));
     }
   });

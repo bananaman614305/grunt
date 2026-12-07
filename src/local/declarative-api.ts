@@ -48,14 +48,14 @@ import {
   validateGrantReceipt,
   writeDeclarativeProviderGrant
 } from './provider-grant.js';
-import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
-import type { ObservedQuota } from './quota-policy.js';
+import { httpRetryDelay, quotaBodyDelay, readQuotaError } from './quota-timing.js';
+import { dailyQuotaErrorDelay, type ObservedQuota } from './quota-policy.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant, validateDirectOrigin, writeVaultEntry } from './vault.js';
 import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
-import { classifyHttpFailure, observeAvailabilityFailure, withAvailabilityFailureCapture } from './provider-error.js';
+import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
 import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolChoice, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
@@ -700,7 +700,7 @@ export class DeclarativeApi implements Source {
   // while the provider keeps answering.
   private allowanceExhausted(config: DeclarativeAllowanceWindow, allowance: AccountAllowance, original?: SourceError) {
     const remaining = allowance.window ? Math.ceil((allowance.window.resetAt - this.now) / 1000) : undefined;
-    const retry = original ? original.retryAfter : remaining !== undefined && remaining <= 0 ? config.staleSeconds : remaining;
+    const retry = original?.retryAfter ?? (remaining !== undefined && remaining <= 0 ? config.staleSeconds : remaining);
     return new SourceError('quota', `${this.id} reports that its free allowance is exhausted`,
       retry, original?.output, original?.diagnostics);
   }
@@ -849,6 +849,11 @@ export class DeclarativeApi implements Source {
 
   private async responseFailure(response: Response, endpoint: 'account' | 'models' | 'chat.completions', adapter: DeclarativeAdapter, model?: string, grant?: FreeApiGrant): Promise<never> {
     const body = await readQuotaError(response);
+    if (endpoint === 'chat.completions' && hasPromptPolicySignal(body)) {
+      throw new PromptPolicyRefusal(`${this.id} refused the prompt`, {
+        httpStatus: response.status, transport: 'http', httpMethod: 'POST', endpointLabel: endpoint, failureReason: 'refusal'
+      });
+    }
     if (model && adapter.declarative.modelsEndpoint && (response.status === 404 || body.code === 'model_not_found' || object(body.error).code === 'model_not_found')) {
       throw new ModelNotFound(this.id, model);
     }
@@ -862,7 +867,12 @@ export class DeclarativeApi implements Source {
         failureReason: response.status === 413 ? 'request_size' : 'request_context'
       });
     }
-    const retry = nousQuotaDelay(response.headers, body, this.now);
+    const now = this.now;
+    const details = object(body.error);
+    const retry = httpRetryDelay(response.headers, response.status, now)
+      ?? ([402, 429].includes(response.status)
+        ? quotaBodyDelay(body, now) ?? dailyQuotaErrorDelay(this.id, details.code ?? body.code, details.type ?? body.type, now)
+        : undefined);
     const failure = classifyHttpFailure({
       source: this.id,
       status: response.status,
@@ -1258,6 +1268,7 @@ export class DeclarativeApi implements Source {
       }
 
       const body = await readBoundedJson(response, signal, COMPLETION_MAX_BYTES);
+      if (body.error && hasPromptPolicySignal(body.error)) throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
       if (!verifyModel(body.model)) {
         throw new SourceError('upstream', `${this.id} returned unexpected model`);
       }
@@ -1268,7 +1279,7 @@ export class DeclarativeApi implements Source {
       if (!Array.isArray(body.choices) || !body.choices.length) throw new Error('Missing choices');
       if (config.strictJsonFinish && body.choices.length !== 1) throw new Error('Unexpected choice count');
       const choice = object(body.choices[0]), message = object(choice.message);
-      if (message.refusal) throw new SourceError('refused', `${this.id} refused the request`);
+      if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
       const reasoning = extractReasoningText(message);
       if (lengthLimited(choice.finish_reason)) {
         return truncatedCompletion(message.content, usage, choice.finish_reason, {

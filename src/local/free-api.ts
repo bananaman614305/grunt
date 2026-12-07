@@ -6,9 +6,9 @@ import { join } from 'node:path';
 import { clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolChoice, SourceError } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
-import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
+import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { readPromotionalStream } from './promotional-api.js';
-import { quotaObject, quotaRetryAfter } from './quota-timing.js';
+import { httpRetryDelay, quotaBodyDelay, quotaObject, readQuotaError } from './quota-timing.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch, extractErrorName, extractNetworkCode } from './diagnostic-types.js';
 import { createActivityTimeout } from './http-transport.js';
 import { isVaultProvider, readVaultGrant } from './vault.js';
@@ -156,9 +156,17 @@ export class FreeApi implements Source {
         });
       }
       if (!response.ok) {
-        let retry = quotaRetryAfter(response.headers.get('Retry-After'));
+        let retry = httpRetryDelay(response.headers, response.status);
         if (response.status === 429 && this.options.parseQuotaDelay) {
           retry = await this.options.parseQuotaDelay(response, retry);
+        } else if (response.status >= 400 && response.status < 500) {
+          const body = await readQuotaError(response);
+          if (hasPromptPolicySignal(body)) {
+            throw new PromptPolicyRefusal(`${this.id} refused the prompt`, {
+              httpStatus: response.status, transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', failureReason: 'refusal'
+            });
+          }
+          if (response.status === 402 || response.status === 429) retry ??= quotaBodyDelay(body);
         } else await response.body?.cancel();
         throw attachCredentialFingerprint(classifyHttpFailure({
           source: this.id,
@@ -212,8 +220,9 @@ export class FreeApi implements Source {
           };
           return ended ? withEnding(result, ended) : result;
         }
-        const body = await response.json() as { model?: unknown; choices?: { finish_reason?: unknown; message?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown; tool_calls?: unknown; refusal?: unknown } }[]; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown; completion_tokens_details?: unknown; output_tokens_details?: unknown } };
+        const body = await response.json() as { error?: unknown; model?: unknown; choices?: { finish_reason?: unknown; message?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown; tool_calls?: unknown; refusal?: unknown } }[]; usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; prompt_tokens_details?: unknown; input_tokens_details?: unknown; prompt_cache_hit_tokens?: unknown; completion_tokens_details?: unknown; output_tokens_details?: unknown } };
         signal.throwIfAborted();
+        if (body.error && hasPromptPolicySignal(body.error)) throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
         if (this.options.expectedModel !== undefined && body.model !== this.options.expectedModel) {
           throw new SourceError('upstream', `${this.id} returned a different model`);
         }
@@ -224,7 +233,7 @@ export class FreeApi implements Source {
         checkUsage(body.usage);
         const choice = body.choices?.[0], message = choice?.message;
         const rawFinish = preserveFinish ? finishReasons.find(reason => reason === choice?.finish_reason) : undefined;
-        if (message?.refusal) throw new SourceError('refused', `${this.id} refused the request`);
+        if (message?.refusal || choice?.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${this.id} refused the request`);
         const reasoning = message ? extractReasoningText(message as Record<string, unknown>) : undefined;
         if (lengthLimited(choice?.finish_reason)) return truncatedCompletion(message?.content, body.usage, choice?.finish_reason, reasoning ? { reasoning } : undefined);
         const calls = message?.tool_calls;

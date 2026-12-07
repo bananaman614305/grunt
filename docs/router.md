@@ -310,12 +310,11 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
     weight.
   - A rate limit with no provider retry time (an HTTP 429, or a 429 error inside
     an HTTP 200 reply) benches for one minute, doubling on each repeat after the
-    pause up to 15 minutes, and a success resets it. Adapters pass the missing
-    hint through instead of filling in their own delay. Any other quota failure
-    without a provider hint (HTTP 402, a message that the quota or allowance is
-    used up) benches for 15 minutes. A quota a source derived itself (an account
-    allowance window, a daily counter, a busy lock) benches for at most 15
-    minutes; status still shows the reported reset.
+    pause up to 15 minutes, and a success resets it. HTTP 402 without a hint
+    benches for 15 minutes. A documented reset for an identified allowance
+    takes precedence over that fallback. Once the pause ends, a single automatic
+    request checks whether the route is ready. A retry hint produced by a local
+    counter or busy lock benches for at most 15 minutes.
   - Only a provider context-length error (`request_context`) teaches a route an
     input limit. A body byte cap, an HTTP 413 (`request_size`) or a reply cut at
     the output limit does not. Routing history drops limits stored by older
