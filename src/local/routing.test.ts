@@ -1,7 +1,6 @@
 import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { estimatedInputTokens } from './source-contract.js';
-import { idleEvents } from './fixtures/opencode-events.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,11 +11,13 @@ import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from '
 import { SourceStatus } from './source-status.js';
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
 import type { ModelRequest, Source } from './source.js';
-import { admittedModels, bundledRegistry } from '../registry.js';
+import { admittedModels, bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
 import { dispatchGate, forgetServedContexts, noteServedContext, SERVED_CONTEXT_TTL_MS } from '../model-gate.js';
+import * as acp from './acp-client.js';
+import * as sandbox from './app-sandbox.js';
 import { observeAttemptDispatch, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext } from './diagnostic-types.js';
-import { OpenCode } from './opencode.js';
+import { openCodeApp } from './opencode-app.js';
 import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
@@ -130,6 +131,18 @@ it.each(['healthy', 'ineligible', 'refused', 'not-installed', 'explicit'] as con
     }
     expect(primary.complete).toHaveBeenCalledOnce();
     expect(legacy.complete).toHaveBeenCalledTimes(['healthy', 'refused', 'not-installed'].includes(mode) ? 1 : 0);
+  } finally { await sources.close(); }
+});
+
+it('preserves the named tool in an explicit local request refusal', async () => {
+  const opencode = { ...source('opencode'), supportsFunctionTools: true };
+  const reason = 'opencode does not support tool "web_search"';
+  vi.mocked(opencode.complete).mockRejectedValue(requestRefusal(reason));
+  const sources = new Sources([opencode], { registry: () => launchRegistry });
+  try {
+    const completion = sources.complete({ ...request, model: 'opencode', tools: [{ type: 'web_search' }] }, AbortSignal.timeout(1000));
+    await expect(completion).rejects.toBeInstanceOf(RequestError);
+    await expect(completion).rejects.toThrow(reason);
   } finally { await sources.close(); }
 });
 
@@ -437,25 +450,24 @@ it('hands off the exact request without serializing the dirty working tree', asy
   } finally { await rm(cwd, { recursive: true, force: true }); }
 });
 
-it('hands off the user text after an OpenCode quota reply with partial output', async () => {
-  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: async url => String(url).endsWith('/event') ? idleEvents() : Response.json(String(url).endsWith('/message')
-    ? { info: { error: { data: { statusCode: 429 } } }, parts: [{ type: 'text', text: 'partial work survives' }] }
-    : { id: 'quota_session' }) });
+it('hands off the user text after a quota reply with partial output', async () => {
+  const driver = source('opencode');
+  vi.mocked(driver.complete).mockRejectedValue(new SourceError('quota', 'quota', undefined, 'partial work survives', { httpStatus: 429 }));
   const next = source('kilo');
   const sources = new Sources([driver, next], { registry: () => launchRegistry, random: () => 0 });
   await sources.complete(request, AbortSignal.timeout(1000));
   expect(vi.mocked(next.complete).mock.calls[0]![0].handoffPrompt).toBe(request.messages.at(-1)!.content);
 });
 
-it('keeps actual OpenCode login bars through an unhealthy models check', async () => {
+it('keeps login bars through an unhealthy models check', async () => {
   let signedIn = false;
   const messages: string[] = [];
-  const driver = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher: async (url, init) => {
-    if (String(url).endsWith('/event')) return idleEvents();
-    if (!String(url).endsWith('/message')) return Response.json({ id: 'health_session' });
-    messages.push(JSON.parse(String(init?.body)).parts[0].text);
-    return signedIn ? Response.json({ parts: [{ type: 'text', text: 'ready' }] }) : new Response('', { status: 401 });
-  } });
+  const driver = { ...source('opencode'), healthCheck: async () => signedIn };
+  vi.mocked(driver.complete).mockImplementation(async input => {
+    messages.push(input.userMessages?.at(-1) ?? '');
+    if (!signedIn) throw new SourceError('logged_out', 'sign-in required', undefined, undefined, { httpStatus: 401 });
+    return { text: 'ready' };
+  });
   const sources = new Sources([driver, source('kilo')], { registry: () => launchRegistry, random: () => 0 });
   const run = (text: string) => sources.complete({ ...request, userMessages: [text] }, AbortSignal.timeout(2000));
   const tries = Array.from({ length: RETIRE_AFTER_FAILURES }, (_, i) => `try ${i}`);
@@ -1113,6 +1125,10 @@ it('gives experimental routes equal Thompson footing under experimentalModels de
 });
 
 it('samples experimental models inside mixed routes like OpenCode when experimentalModels is enabled', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-opencode-routing-'));
+  const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === 'opencode');
+  if (!isDeclarativeAppAdapter(adapter)) throw new Error('Missing OpenCode app migration');
+  const registry = () => ({ ...bundledRegistry, adapters: [adapter] });
   const catalog = {
     opencode: {
       id: 'opencode',
@@ -1123,46 +1139,60 @@ it('samples experimental models inside mixed routes like OpenCode when experimen
     }
   };
   const served: string[] = [];
-  const fetcher: typeof fetch = async (input, init) => {
-    const url = new URL(String(input));
-    if (url.pathname === '/event') return idleEvents();
-    if (url.pathname === '/session' && init?.method === 'POST') return Response.json({ id: 'ses-1' });
-    if (url.pathname.endsWith('/abort')) return Response.json(true);
-    if (url.pathname === '/session/ses-1/message' && init?.method === 'POST') {
-      const body = JSON.parse(String(init.body)) as { model: { modelID: string } };
-      served.push(body.model.modelID);
-      return Response.json({ parts: [{ type: 'text', text: body.model.modelID }] });
-    }
-    return new Response(null, { status: 404 });
-  };
+  vi.stubEnv('OPENCODE_AUTH_CONTENT', '{}');
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json(catalog)));
+  await sandbox.writeAppState(adapter.id, {
+    version: 1, binaryRelPath: 'opencode', installedAt: '2026-12-06T00:00:00Z',
+    installerFingerprint: sandbox.installerFingerprint(adapter.declarativeApp.installer)
+  }, directory);
+  vi.spyOn(sandbox, 'resolveInstalledBinary').mockResolvedValue('/app/pkg/opencode');
+  vi.spyOn(sandbox, 'requireSandboxBackend').mockResolvedValue({ kind: 'bwrap', binary: 'bwrap' });
+  vi.spyOn(sandbox, 'spawnSandboxed').mockResolvedValue({} as Awaited<ReturnType<typeof sandbox.spawnSandboxed>>);
+  vi.spyOn(acp, 'openAcpClient').mockImplementation(async (_program, _args, options) => {
+    await writeFile(join(options.cwd, '.grunt-opencode-ready'), '');
+    return {
+      notifications: [{ params: { sessionId: 'oc-session', update: {
+        sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' }
+      } } }],
+      async request(method, params) {
+        if (method === 'session/new') return { sessionId: 'oc-session' };
+        if (method === 'session/set_config_option') served.push(String(params.value));
+        if (method === 'session/prompt') return { stopReason: 'end_turn' };
+        return {};
+      },
+      async close() {}
+    };
+  });
   const makePool = (experimentalModels: boolean, draws: number[]) => {
     let i = 0;
-    const oc = new OpenCode({ url: 'http://127.0.0.1:4096', fetcher, catalogFetcher: async () => Response.json(catalog) });
-    return new Sources([oc], {
-      registry: () => ({ ...bundledRegistry, adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!] }),
+    return new Sources([openCodeApp(directory, undefined, registry)], {
+      registry,
       experimentalModels,
       random: () => draws[i++ % draws.length]!
     });
   };
   const vanillaPool = makePool(false, [0.1, 0.9]);
-  try {
-    await vanillaPool.complete({ ...request, sessionId: 'oc-v-1' }, AbortSignal.timeout(2000));
-    await vanillaPool.complete({ ...request, sessionId: 'oc-v-2' }, AbortSignal.timeout(2000));
-    expect(served).toEqual(['deepseek-v4.1-flash-free', 'deepseek-v4.1-flash-free']);
-  } finally { await vanillaPool.close(); }
-
-  served.length = 0;
   // drawPosterior consumes one draw per request before pickOrder draws for model order.
   const expPool = makePool(true, [0.1, 0.1, 0.9, 0.9]);
   try {
+    await vanillaPool.complete({ ...request, sessionId: 'oc-v-1' }, AbortSignal.timeout(2000));
+    await vanillaPool.complete({ ...request, sessionId: 'oc-v-2' }, AbortSignal.timeout(2000));
     await expPool.complete({ ...request, sessionId: 'oc-e-1' }, AbortSignal.timeout(2000));
     await expPool.complete({ ...request, sessionId: 'oc-e-2' }, AbortSignal.timeout(2000));
-    expect(served).toEqual(['deepseek-v4.1-flash-free', 'big-pickle']);
+    expect(served).toEqual([
+      'opencode/deepseek-v4.1-flash-free', 'opencode/deepseek-v4.1-flash-free',
+      'opencode/deepseek-v4.1-flash-free', 'opencode/big-pickle'
+    ]);
     expect(expPool.status().sources.find(row => row.id === 'opencode')?.admission).toMatchObject({
       grade: 'admitted',
       reason: expect.stringContaining('experimental big-pickle')
     });
-  } finally { await expPool.close(); }
+  } finally {
+    await Promise.all([vanillaPool.close(), expPool.close()]);
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 it('combines Option A failure cooldowns with Thompson sampling once cooldowns expire', async () => {

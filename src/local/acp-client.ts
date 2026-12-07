@@ -4,9 +4,33 @@ import { StringDecoder } from 'node:string_decoder';
 import { recordTransport } from './diagnostic-types.js';
 import { killProcessGroup } from './process-utils.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { quotaRetryAfter } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
 
 export type AcpJson = Record<string, unknown>;
+
+export const ACP_NATIVE_TOOL_NAMES = ['bash', 'edit', 'glob', 'grep', 'read', 'skill', 'task', 'todowrite', 'webfetch', 'websearch', 'write'];
+const acpToolKinds = new Set(['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']);
+const toolLabel = (kind: unknown) => typeof kind === 'string' && acpToolKinds.has(kind) ? ` (${kind})` : '';
+
+export function acpDiagnosticError(source: string, line: string): SourceError | undefined {
+  if (line === 'GRUNT_ACP_POLICY_REFUSAL') return new PromptPolicyRefusal(`${source} refused the prompt`);
+  if (line === 'GRUNT_ACP_AUTH_REQUIRED') return new SourceError('logged_out', `${source} requires sign-in. Run: usegrunt add ${source}`);
+  const native = /^GRUNT_ACP_NATIVE_ACTION(?: ([a-z]+))?$/.exec(line);
+  if (native) {
+    const name = native[1] && ACP_NATIVE_TOOL_NAMES.includes(native[1]) ? ` (${native[1]})` : '';
+    return new SourceError('refused', `${source} attempted an unexpected native action${name}`);
+  }
+  if (line === 'GRUNT_ACP_PROVIDER_ERROR') return new SourceError('upstream', `${source} model request failed`);
+  const http = /^GRUNT_ACP_HTTP_([45]\d\d)(?: (.{0,128}))?$/.exec(line);
+  if (!http) return;
+  const status = Number(http[1]);
+  const diagnostics = { httpStatus: status };
+  if (status === 429) return new SourceError('quota', `${source} reported quota exhaustion`, quotaRetryAfter(http[2]?.trim() || null), undefined, diagnostics);
+  if (status === 401) return new SourceError('logged_out', `${source} requires sign-in. Run: usegrunt add ${source}`, undefined, undefined, diagnostics);
+  if (status === 403) return new PromptPolicyRefusal(`${source} refused the prompt`, diagnostics);
+  return new SourceError('upstream', `${source} model request failed`, undefined, undefined, diagnostics);
+}
 
 export interface AcpClient {
   request(method: string, params: AcpJson): Promise<unknown>;
@@ -21,8 +45,11 @@ export interface AcpClientOptions {
   env: NodeJS.ProcessEnv;
   signal: AbortSignal;
   maxOutputBytes?: number;
-  timeoutMs?: number;
+  timeoutMs?: number | false;
   forbidToolCalls?: boolean;
+  allowToolUpdates?: boolean;
+  classifyError?(message: string): SourceError;
+  classifyDiagnostics?(message: string): SourceError | undefined;
   onNotify?(notification: AcpJson): void;
   spawnChild?: () => ChildProcess;
 }
@@ -43,10 +70,11 @@ export async function openAcpClient(program: string, args: string[], options: Ac
   const notifications: AcpJson[] = [];
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: unknown): void }>();
   const decoder = new StringDecoder('utf8');
+  const stderrDecoder = new StringDecoder('utf8');
   const limit = options.maxOutputBytes ?? 2 * 1024 * 1024;
-  const timeout = Math.min(options.timeoutMs ?? 175000, 600000);
   const forbidTools = options.forbidToolCalls !== false;
   let nextId = 1, bytes = 0, partial = '', closed = false, expectedClose = false, failure: unknown;
+  let stderrTail = '';
   let exit!: () => void;
   const exited = new Promise<void>(resolveExit => { exit = resolveExit; });
 
@@ -57,7 +85,8 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     killGroup(child);
   };
   const abort = () => fail(options.signal.reason);
-  const timer = setTimeout(() => fail(new SourceError('timeout', `${label} ACP timed out`)), timeout);
+  const timer = options.timeoutMs === false ? undefined : setTimeout(
+    () => fail(new SourceError('timeout', `${label} ACP timed out`)), Math.min(options.timeoutMs ?? 175000, 600000));
   const send = (value: unknown) => {
     if (closed || !child.stdin || child.stdin.destroyed) throw new SourceError('upstream', `${label} ACP is closed`);
     child.stdin.write(JSON.stringify(value) + '\n');
@@ -76,13 +105,16 @@ export async function openAcpClient(program: string, args: string[], options: Ac
         // Deny before executing anything. This client exposes no filesystem, terminals or permissions.
         if (value.method === 'session/request_permission') send({ jsonrpc: '2.0', id: value.id, result: { outcome: { outcome: 'cancelled' } } });
         else send({ jsonrpc: '2.0', id: value.id, error: { code: -32601, message: 'No client tools are available' } });
-        if (forbidTools) throw new SourceError('refused', `${label} requested an unexpected native action`);
+        if (forbidTools) {
+          const tool = (value.params as { toolCall?: { kind?: unknown } } | undefined)?.toolCall;
+          throw new SourceError('refused', `${label} requested an unexpected native action${toolLabel(tool?.kind)}`);
+        }
         return;
       }
       if (value.method !== 'session/update') throw new SourceError('refused', `${label} returned an unexpected ACP notification`);
-      const update = (value.params as { update?: { sessionUpdate?: unknown } } | undefined)?.update;
-      if (forbidTools && (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update')) {
-        throw new SourceError('refused', `${label} attempted an unexpected native action`);
+      const update = (value.params as { update?: { sessionUpdate?: unknown; kind?: unknown } } | undefined)?.update;
+      if (forbidTools && !options.allowToolUpdates && (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update')) {
+        throw new SourceError('refused', `${label} attempted an unexpected native action${toolLabel(update.kind)}`);
       }
       options.onNotify?.(value);
       notifications.push(value);
@@ -98,6 +130,11 @@ export async function openAcpClient(program: string, args: string[], options: Ac
       const text = typeof error.message === 'string' ? error.message : '';
       if (hasPromptPolicySignal(error)) {
         operation.reject(new PromptPolicyRefusal(`${label} ACP refused the prompt`));
+        return;
+      }
+      const classified = options.classifyError?.(text);
+      if (classified && classified.code !== 'upstream') {
+        operation.reject(classified);
         return;
       }
       const code = /quota|usage.?limit|rate.?limit|allowance/i.test(text) ? 'quota'
@@ -126,9 +163,17 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     } catch (error) { fail(error); }
   });
   child.stderr?.on('data', (chunk: Buffer) => {
-    // Count but never retain native diagnostics, which can contain pairing URLs or tokens.
+    // Count diagnostic bytes and keep a bounded partial line for classification.
     bytes += chunk.length;
     if (bytes > limit) fail(new SourceError('upstream', `${label} output exceeded the supported size`));
+    if (options.classifyDiagnostics && !failure) {
+      const lines = (stderrTail + stderrDecoder.write(chunk)).split('\n');
+      stderrTail = lines.pop()!.slice(-4096);
+      for (const line of lines) {
+        const classified = options.classifyDiagnostics(line);
+        if (classified) { fail(classified); break; }
+      }
+    }
   });
   child.once('error', () => fail(new SourceError('not_installed', `${label} CLI could not start; rerun usegrunt setup`)));
   child.once('close', code => {

@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpToolProxy, type McpToolEndpoint } from './mcp-tool-proxy.js';
+import { decode, encode, events } from './api.js';
 import type { ModelRequest } from './source-contract.js';
 
 const signal = new AbortController().signal;
@@ -36,6 +37,38 @@ describe('blocking MCP calls', () => {
     const results = first.calls!.map(call => ({ role: 'tool', content: call.function.name, tool_call_id: call.id })).reverse();
     expect(await proxy.resume({ ...request, messages: [...request.messages, { role: 'assistant', content: '', tool_calls: first.calls }, ...results] }, signal))
       .toEqual({ text: 'read.file,read_file' });
+  });
+
+  it('round-trips a Codex namespace and a freeform call on the same MCP session', async () => {
+    const payload = {
+      model: 'opencode', input: [{ type: 'message', role: 'user', content: 'Check the project' }],
+      tools: [
+        { type: 'function', name: 'exec_command', parameters: { type: 'object' } },
+        { type: 'namespace', name: 'multi_agent_v1', tools: [{ type: 'function', name: 'wait_agent', parameters: { type: 'object' } }] },
+        { type: 'custom', name: 'apply_patch', format: { type: 'text' } },
+      ],
+    };
+    const decoded = decode(payload, 'responses', '/tmp');
+    expect(decode({ ...payload, tool_choice: { type: 'custom', name: 'apply_patch' } }, 'responses', '/tmp').expectedFunctionCall)
+      .toEqual({ name: 'apply_patch' });
+    const input = '*** Begin Patch\n*** End Patch';
+    const first = await proxy.start(decoded, signal, 3000, async endpoint => {
+      const rpc = client(endpoint);
+      const menu = await rpc('tools/list', {});
+      expect(menu.tools.map((tool: { name: string }) => tool.name)).toEqual(['exec_command', 'multi_agent_v1__wait_agent', 'apply_patch']);
+      await expect(rpc('tools/call', { name: 'apply_patch', arguments: { input: 1 } })).rejects.toThrow(/Invalid MCP tool call/);
+      const result = await rpc('tools/call', { name: 'apply_patch', arguments: { input } });
+      return { text: result.content[0].text };
+    });
+    const response = encode(first, 'opencode', 'responses', decoded.responseNamespaces);
+    const [call] = 'output' in response ? response.output : [];
+    expect(call).toMatchObject({ type: 'custom_tool_call', name: 'apply_patch', input, call_id: first.calls![0]!.id });
+    expect(events(response, 'responses').map(event => event.event)).toContain('response.custom_tool_call_input.delta');
+    const continuation = decode({
+      ...payload,
+      input: [...payload.input, call, { type: 'custom_tool_call_output', call_id: first.calls![0]!.id, output: 'Client result' }],
+    }, 'responses', '/tmp');
+    expect(await proxy.resume(continuation, signal)).toEqual({ text: 'Client result' });
   });
 
   it('discovers omitted, empty, and implicit object schemas through the MCP SDK', async () => {

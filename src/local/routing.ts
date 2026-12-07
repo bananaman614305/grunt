@@ -1092,6 +1092,10 @@ export class StickyRouter {
           if (!canReplay(failure)) throw failure;
           // A named source has no other route to try: report its own failure, not an empty pool. That includes
           // a reply cut at the output budget, which is not a context refusal.
+          if (explicit && failure instanceof RequestError) throw failure;
+          if (explicit && selected.source.supportsFunctionTools && failure.diagnostics?.failureReason === 'request_tools') {
+            throw new RequestError(failure.message);
+          }
           if (explicit && (!localRequestRefusal(failure) || failure.diagnostics?.failureReason === 'length')) throw failure;
           const elapsed = Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
           failedAttemptMs += elapsed;

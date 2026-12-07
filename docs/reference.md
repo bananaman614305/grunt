@@ -1147,47 +1147,22 @@ release checks. See [Kilo's free-model guidance](https://kilo.ai/docs/getting-st
 
 ### OpenCode app driver
 
-Select `opencode` as the grunt model. grunt starts `opencode serve` on a loopback
-port, using your normal OS home and existing OpenCode login. It sends only the
-latest user message, word for word, through the session API, with no caller
-system prompt or tool definitions. Follow-ups with their user-message history
-reuse the same session; the mapping lasts until grunt exits. OpenCode runs its
-own tools and returns final text. It uses no tmux.
+Select `opencode` as the Grunt model. Grunt runs the OpenCode app in an
+isolated ACP session. OpenCode connects directly to Zen using its existing
+Zen login or a saved Grunt OpenCode grant. It loads staged project
+instructions from the session workspace.
 
-An OpenCode worker started by grunt checks for grunt's saved authentication
-configuration when that worker first starts. Account setup can therefore finish
-after the daemon starts and become usable without restarting the daemon. This
-does not change a separately supplied OpenCode server or promise that an already
-running worker reloads changed credentials.
+Grunt delivers client tools over MCP and resumes the same OpenCode session
+when the client returns matching results. Codex function tools and freeform
+tools retain their Responses format. If Codex advertises its provider-hosted
+web search, set `web_search = "disabled"` for this local provider so Codex
+sends tools it can run itself.
 
-Before prompting a worker it starts itself, grunt disconnects inherited MCP
-integrations in that worker's working-directory instance. Large optional tool
-catalogs can otherwise fill the model context and cause repeated compaction.
-OpenCode's built-in coding tools and automatic compaction remain enabled;
-your configuration files and saved login are preserved. Trusty Squire still
-handles provider signup separately during setup. A server supplied through
-`GRUNT_OPENCODE_URL` keeps its own MCP connections.
-
-The primary-tier `opencode` route lists `deepseek-v4.1-flash-free` first
-and `big-pickle` second. Each is eligible when OpenCode lists it. Follow-ups stay
-with their session and active pool model; when the live registry narrows the
-pool, sessions move onto the remaining configured model on their next turn. When
-a multi-model pool is configured, a model that returns a quota error cools down
-while another pool member is tried; the other Grunt sources remain available
-when the pool is exhausted. OpenCode's shared per-IP free-limit signal stops the
-request immediately and cools down every model in the pool until its reported
-reset (or one minute when no reset is reported). The pool does not provide
-independent credit balances. CLI signup driver selection and failure handling
-follow the [router rules](router.md#1-greedy-first-pass-driver-cap).
-The earlier pool also included GLM 5.3 Flash Free for new conversations.
-
-`GRUNT_OPENCODE_MODEL` overrides the pool with one explicit model.
-Use a currently free model from your OpenCode catalog; grunt does not buy credits
-or switch to paid models automatically. `GRUNT_OPENCODE_URL` optionally connects an existing
-numeric loopback server. If it uses HTTP Basic auth, set
-`OPENCODE_SERVER_USERNAME` and `OPENCODE_SERVER_PASSWORD` in grunt's environment.
-Avoid configuring that OpenCode server to call grunt, which would create a loop.
-See the [server API](https://opencode.ai/v1/docs/server/).
+The OpenCode pool prefers `deepseek-v4.1-flash-free` and then `big-pickle`.
+`GRUNT_OPENCODE_MODEL` selects one listed model. Grunt checks the live catalog
+for a zero-price offer before prompting the app. A reported free usage limit
+cools down the route. CLI signup driver selection and failure handling follow
+the [router rules](router.md#1-greedy-first-pass-driver-cap).
 
 [OpenCode's free models](https://opencode.ai/docs/zen) may be free only for a
 limited time, and some retain prompts for training. See the

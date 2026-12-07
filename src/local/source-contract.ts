@@ -264,7 +264,7 @@ export interface UpstreamReasoningCapabilities {
 // Keep client text boundaries available to the CLI harness without serializing them to providers.
 export const clientTextBlocks = Symbol('clientTextBlocks');
 export interface Message { role: string; content: MessageContent; tool_call_id?: string; tool_calls?: ToolCall[]; reasoning_content?: string; [clientTextBlocks]?: string[] }
-export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string } }
+export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string }; customInput?: string }
 export type Tool = { type: 'function'; function: { name: string; description?: string; parameters: unknown } } | { type: string; [key: string]: unknown };
 
 export interface ModelRequest {
@@ -475,8 +475,8 @@ export function guardToolCalls(
       }
       if (request.tools?.length) {
         const declared = new Set(request.tools
-          .filter(tool => tool.type === 'function')
-          .map(tool => (tool.function as { name?: unknown } | undefined)?.name)
+          .map(tool => tool.type === 'function' ? (tool.function as { name?: unknown } | undefined)?.name
+            : tool.type === 'custom' && 'name' in tool ? tool.name : undefined)
           .filter((name): name is string => typeof name === 'string' && name.length > 0));
         if (declared.size > 0 && !result.calls.some(call => declared.has(call.function.name))) {
           throw new SourceError('upstream', 'Source returned only undeclared tool calls for required tool choice', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
@@ -572,6 +572,8 @@ export interface Source {
   // Opt-in cooldown policy for a congested provider whose failures are slow
   // (5xx gateway errors, resets, first-output timeouts). See SlowUpstreamPolicy.
   slowUpstream?: SlowUpstreamPolicy | undefined;
+  // Honor known quota resets even for requests that explicitly name this source.
+  respectQuotaCooldown?: boolean | undefined;
   availabilityTimeoutMs?: number | undefined;
   // Local access can remain configured when a live availability probe fails.
   hasConfiguredAccess?(): Promise<boolean>;
@@ -599,6 +601,7 @@ export interface Source {
 // keeps the agent loop. Automatic selection skips sources that run their own
 // tools instead (OpenCode). A source the caller names explicitly stays eligible.
 export const needsFunctionTools = (request: ModelRequest) => request.tools.some(tool => tool.type === 'function');
+export const isHostedSearchToolType = (type: unknown) => type === 'web_search' || type === 'web_search_preview';
 // Hosted or native tool types (web_search, custom, ...) that no source can run.
 // Only the type name reaches the message, and only if it looks like a plain identifier.
 export const unsupportedToolTypes = (request: ModelRequest) =>

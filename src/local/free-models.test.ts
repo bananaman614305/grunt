@@ -1,12 +1,10 @@
-import { idleEvents } from './fixtures/opencode-events.js';
-import { registryWithPool } from './fixtures/model-registry.js';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { createLocalApp, decode } from './api.js';
+import { createLocalApp } from './api.js';
 import { Sources } from './source.js';
-import { OpenCode } from './opencode.js';
+import type { Completion, ModelRequest } from './source.js';
 import { BrowserSquire, setupProviders } from './setup.js';
 import type * as Prompts from '@clack/prompts';
 import type { SetupSquire } from './setup.js';
@@ -21,36 +19,19 @@ beforeEach(async () => {
   vi.stubEnv('GRUNT_SQUIRE_XDG_CONFIG_HOME', '');
 });
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); await rm(stateDir, { recursive: true, force: true }); });
-const request = { model: 'opencode', cwd: '/tmp', stream: false, tools: [], messages: [{ role: 'user', content: 'hello' }] };
-
 it('passes the OpenCode fixture conversation and finish reason through Grunt HTTP', async () => {
   const fixture = JSON.parse(await readFile(new URL('./fixtures/opencode.json', import.meta.url), 'utf8'));
-  const calls: { path: string; body: unknown }[] = [];
-  let sessions = 0;
-  const fetcher: typeof fetch = async (url, init) => {
-    const path = new URL(String(url)).pathname;
-    if (path === '/event') return idleEvents();
-    calls.push({ path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
-    return Response.json(path === '/session' ? { id: `session_${++sessions}` } : { info: { role: 'assistant', finish: 'length' }, parts: [{ type: 'text', text: 'bridge works 42' }] });
-  };
-  const driver = new OpenCode({ registry: () => registryWithPool('opencode', ['big-pickle']), url: 'http://127.0.0.1:4096', fetcher, model: 'big-pickle' });
-  const app = createLocalApp(new Sources([driver]));
+  const complete = vi.fn(async (_request: ModelRequest): Promise<Completion> => ({ text: 'bridge works 42', finishReason: 'length' }));
+  const sources = new Sources([{ id: 'opencode', available: async () => true, complete }]);
+  const app = createLocalApp(sources);
   fixture.cwd = '/tmp'; fixture.model = 'opencode'; fixture.stream = false; fixture.tools = [];
   expect((await (await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fixture) })).json()).choices[0]).toMatchObject({ finish_reason: 'length', message: { content: 'bridge works 42' } });
   fixture.messages.push({ role: 'assistant', content: 'bridge works 42' }, { role: 'user', content: '  Repeat it.\n' });
   await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(fixture) });
-  expect(calls.filter(c => c.path === '/session')).toHaveLength(2);
-  const prompts = calls.filter(c => c.path.endsWith('/message'));
-  expect(prompts.map(p => p.path)).toEqual(['/session/session_1/message', '/session/session_2/message']);
-  expect(prompts[0].body).toMatchObject({ agent: 'grunt', model: { providerID: 'opencode', modelID: 'big-pickle' },
-    parts: [{ type: 'text', text: fixture.messages[1].content }] });
-  expect(prompts[1].body).toMatchObject({ parts: [{ text: '  Repeat it.\n' }] });
-  await driver.close();
-});
-
-it.each(['ProviderAuthError', 'UnknownError'])('types OpenCode %s without returning upstream secrets', async name => {
-  const driver = new OpenCode({ registry: () => registryWithPool('opencode', ['big-pickle']), url: 'http://127.0.0.1:4096', fetcher: async url => String(url).endsWith('/event') ? idleEvents() : Response.json(String(url).includes('/message') ? { info: { error: { name, data: { message: 'secret' } } }, parts: [] } : { id: 'session_one' }) });
-  await expect(driver.complete(decode({ messages: request.messages }, 'chat', '/tmp'), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: name === 'ProviderAuthError' ? 'logged_out' : 'refused', message: name === 'ProviderAuthError' ? 'OpenCode free model requires sign-in. Run: usegrunt add opencode' : 'OpenCode provider refused the request' });
+  expect(complete).toHaveBeenCalledTimes(2);
+  expect(complete.mock.calls[0]![0].messages.at(-1)?.content).toEqual(fixture.messages[1].content);
+  expect(complete.mock.calls[1]![0].messages.at(-1)?.content).toBe('  Repeat it.\n');
+  await sources.close();
 });
 
 function fakeSquire() {

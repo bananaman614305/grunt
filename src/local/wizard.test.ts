@@ -418,7 +418,20 @@ it('leaves explicit sources out of default setup and add with the data-sharing o
     expect(add.connectSquire).not.toHaveBeenCalled();
     expect(add.setup).not.toHaveBeenCalled();
     expect(add.installService).not.toHaveBeenCalled();
+
+    await recordDataSharingConsent(consentDir, ['opencode']);
+    const openCode = stubActions([], { approveDataSharing });
+    await wizard('opencode', openCode);
+    expect(openCode.setupFallbacks).not.toHaveBeenCalled();
+    expect(openCode.installService).not.toHaveBeenCalled();
+    expect(await readDataSharingConsent(consentDir, ['opencode'])).toEqual([]);
   } finally { delete policy.approval; }
+});
+
+it('fails add opencode when the installed daemon cannot verify the free route', async () => {
+  const actions = stubActions([], { checkFallbackServices: async (unavailable: string[]) => { unavailable.push('opencode'); } });
+  await expect(wizard('opencode', actions)).rejects.toThrow('OpenCode did not answer through the local service');
+  expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: ['opencode'] }));
 });
 it('groups consent for active providers and excludes retired Gödel from setup', async () => {
   vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-01T16:00:00Z'));
