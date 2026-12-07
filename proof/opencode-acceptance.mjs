@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { appendFile, mkdtemp, readFile, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import { createRequire, registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { createReceiptRecorder, instrumentStagedPlugin, receiptText } from './opencode-receipts.mjs';
 
 const run = promisify(execFile);
 const source = 'opencode';
@@ -39,7 +40,7 @@ async function textCheck(endpoint, check, body) {
   return text;
 }
 
-async function codexCheck(codex, cwd, baseUrl, responseStatuses) {
+async function codexCheck(codex, cwd, baseUrl, responses, receipts) {
   const provider = 'grunt_acceptance';
   const options = [
     `model_provider="${provider}"`,
@@ -60,15 +61,20 @@ async function codexCheck(codex, cwd, baseUrl, responseStatuses) {
   const result = await execution.catch(error => ({ stdout: error.stdout ?? '', error }));
   const items = result.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
     .filter(event => event.type === 'item.completed').map(event => event.item);
-  const commands = items.filter(item => item.type === 'command_execution');
-  const reply = items.filter(item => item.type === 'agent_message').at(-1)?.text;
-  const readPackage = commands.some(item => item.exit_code === 0 && item.command.includes('cat package.json'));
-  const statuses = responseStatuses.map(status => `HTTP ${status}`).join(', ') || 'no Responses request';
+  const replyIndex = items.findLastIndex(item => item.type === 'agent_message');
+  const reply = items[replyIndex]?.text;
+  const readIndex = items.findIndex(item =>
+    item.type === 'command_execution' && item.exit_code === 0 && item.command.includes('cat package.json'));
+  const readPackage = readIndex !== -1;
+  const statuses = responses.map(({ status, retryAfter }) =>
+    `HTTP ${status}${status === 429 ? ` (Grunt Retry-After: ${retryAfter ?? 'absent'})` : ''}`).join(', ') || 'no Responses request';
   await record('Codex tool round trip', `${statuses}; ${readPackage ? 'read package.json' : 'package.json read missing'}`,
-    reply ?? 'No final reply.');
+    [reply ?? 'No final reply.', ...(receipts.length ? receipts : [undefined]).map(receiptText)].join('\n\n'));
   assert.ok(!result.error, 'Codex did not complete the turn');
   assert.ok(readPackage, 'Codex did not read package.json');
+  assert.ok(readIndex < replyIndex, 'Codex did not read package.json before answering');
   assert.match(reply ?? '', /\bpnpm add lodash\b/);
+  assert.ok(receipts.length >= 2, 'Missing Zen receipts for the Codex tool call or continuation');
 }
 
 async function main(packageRoot, codex, mode) {
@@ -77,8 +83,6 @@ async function main(packageRoot, codex, mode) {
   const { serve } = createRequire(dist)('@hono/node-server');
   const { bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } = await import(new URL('registry.js', dist));
   const { installDeclarativeApp } = await import(new URL('local/app-sandbox.js', dist));
-  const { configure } = await import(new URL('local/source-factory.js', dist));
-  const { createLocalApp } = await import(new URL('local/api.js', dist));
   const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === source);
   assert.ok(isDeclarativeAppAdapter(adapter), 'OpenCode app is missing from the installed Grunt registry');
 
@@ -91,36 +95,52 @@ async function main(packageRoot, codex, mode) {
   // Install without a setup verification prompt. The three checks own all inference in this run.
   const configDir = join(directory, 'config');
   await installDeclarativeApp(source, adapter.declarativeApp.installer, { directory: configDir, signal: AbortSignal.timeout(120000) });
-  const sources = configure({ ...process.env, GRUNT_CONFIG_DIR: configDir, GRUNT_SOURCES: source, GRUNT_OPENCODE_MODEL: model });
-  assert.deepEqual(sources.sources.map(entry => entry.id), [source]);
-  // Serve the installed inference API without background maintenance probes.
-  const appOptions = { cwd, port: 0 };
-  const app = createLocalApp(sources, appOptions);
-  const responseStatuses = [];
-  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: async request => {
-    const response = await app.fetch(request);
-    if (request.method === 'POST' && new URL(request.url).pathname === '/v1/responses') responseStatuses.push(response.status);
-    return response;
-  } });
-
+  const recorder = await createReceiptRecorder();
+  const appModule = new URL('local/opencode-app.js', dist).href;
+  const hook = registerHooks({
+    load(url, context, nextLoad) {
+      const loaded = nextLoad(url, context);
+      if (url !== appModule) return loaded;
+      return { ...loaded, source: instrumentStagedPlugin(loaded.source.toString(), recorder.endpoint) };
+    },
+  });
+  let sources, server;
   try {
+    const { configure } = await import(new URL('local/source-factory.js', dist));
+    const { createLocalApp } = await import(new URL('local/api.js', dist));
+    hook.deregister();
+    sources = configure({ ...process.env, GRUNT_CONFIG_DIR: configDir, GRUNT_SOURCES: source, GRUNT_OPENCODE_MODEL: model });
+    assert.deepEqual(sources.sources.map(entry => entry.id), [source]);
+    // Serve the installed inference API without background maintenance probes.
+    const appOptions = { cwd, port: 0 };
+    const app = createLocalApp(sources, appOptions);
+    const responses = [];
+    server = serve({ hostname: '127.0.0.1', port: 0, fetch: async request => {
+      const response = await app.fetch(request);
+      if (request.method === 'POST' && new URL(request.url).pathname === '/v1/responses') {
+        responses.push({ status: response.status, retryAfter: response.headers.get('retry-after') });
+      }
+      return response;
+    } });
     if (!server.listening) await once(server, 'listening');
     appOptions.port = server.address().port;
     const api = `http://127.0.0.1:${appOptions.port}/v1`;
     if (mode === '--codex-only') {
-      await codexCheck(codex, cwd, api, responseStatuses);
+      await codexCheck(codex, cwd, api, responses, recorder.receipts);
       return;
     }
     const minimal = await textCheck(`${api}/responses`, 'Minimal Responses request',
       JSON.stringify({ model: source, input: 'Say OK', stream: false }));
     const pnpm = await textCheck(`${api}/responses`, 'Original pnpm request', pnpmRequest);
-    responseStatuses.length = 0;
-    await codexCheck(codex, cwd, api, responseStatuses);
+    responses.length = 0;
+    recorder.receipts.length = 0;
+    await codexCheck(codex, cwd, api, responses, recorder.receipts);
     assert.match(minimal, /\bOK\b/);
     assert.match(pnpm, /\bpnpm add lodash\b/);
   } finally {
-    server.close();
-    await sources.close();
+    server?.close();
+    await sources?.close();
+    recorder.server.close();
   }
 }
 

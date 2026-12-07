@@ -14,6 +14,7 @@ it("tracks only the local app, packaged skill, proof adapters, static site, regi
   files.add("registry/v5-apps.json");
   files.add("proof/opencode-acceptance.mjs");
   files.add("proof/opencode-acceptance-request.json");
+  files.add("proof/opencode-receipts.mjs");
   files.add("proof/opencode-wire.mjs");
   files.add("scripts/build.mjs");
   files.add("scripts/build-signals.mjs");

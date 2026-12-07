@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { createReceiptRecorder, instrument, instrumentStagedPlugin, receiptText } from './opencode-receipts.mjs';
 
 const source = 'opencode';
 const model = 'big-pickle';
@@ -23,16 +24,8 @@ async function record(path, status, reply) {
 
 async function captureServer() {
   const requests = [];
-  const receipts = [];
   let responseKind = pnpm ? 'pnpm' : 'text';
   const server = createServer(async (request, response) => {
-    if (request.method === 'POST' && request.url === '/proof/receipt') {
-      const chunks = [];
-      for await (const chunk of request) chunks.push(chunk);
-      receipts.push(JSON.parse(Buffer.concat(chunks)));
-      response.writeHead(204).end();
-      return;
-    }
     if (request.url === '/api.json') {
       response.setHeader('content-type', 'application/json');
       response.end(JSON.stringify({ opencode: { models: { [model]: {
@@ -76,61 +69,9 @@ async function captureServer() {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   return {
-    server, origin: `http://127.0.0.1:${server.address().port}`, requests, receipts,
+    server, origin: `http://127.0.0.1:${server.address().port}`, requests,
     respondWith(kind) { responseKind = kind; },
   };
-}
-
-// This runs inside OpenCode's Bun process only for the comparison. The
-// response stays with OpenCode and the recorder receives allowlisted metadata.
-async function recordProviderReceipt(response, endpoint) {
-  const logId = response.headers.get('x-opencode-log-id');
-  const receipt = { status: response.status };
-  if (/^[a-z0-9._:-]{1,128}$/i.test(logId ?? '')) receipt.logId = logId;
-  if (!response.ok) {
-    const reader = response.clone().body?.getReader();
-    if (reader) {
-      const timer = setTimeout(() => { void reader.cancel().catch(() => {}); }, 1000);
-      try {
-        let size = 0, text = '';
-        const decoder = new TextDecoder();
-        while (size <= 8192) {
-          const chunk = await reader.read();
-          if (chunk.done) {
-            const type = JSON.parse(text + decoder.decode())?.error?.type;
-            if (['FreeUsageLimitError', 'FreeTierError', 'RateLimitError', 'ContentFilterError',
-              'PolicyError', 'ForbiddenError', 'UnauthorizedError'].includes(type)) receipt.errorType = type;
-            break;
-          }
-          size += chunk.value.byteLength;
-          if (size <= 8192) text += decoder.decode(chunk.value, { stream: true });
-        }
-      } catch { /* The HTTP status and correlation ID are usable without a JSON error. */ }
-      finally {
-        clearTimeout(timer);
-        void reader.cancel().catch(() => {});
-      }
-    }
-  }
-  await fetch(endpoint, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(receipt), signal: AbortSignal.timeout(1000),
-  }).catch(() => {});
-}
-
-function instrument(plugin, endpoint) {
-  if (!endpoint) return plugin;
-  const marker = 'return response;';
-  assert.ok(plugin.includes(marker), 'Could not attach the OpenCode receipt recorder');
-  return plugin.replace(marker, () => `await (${recordProviderReceipt.toString()})(response, ${JSON.stringify(endpoint)});\n        ${marker}`);
-}
-
-function receiptText(receipt) {
-  return [
-    `Zen HTTP status: ${receipt?.status ?? 'unavailable'}`,
-    `Zen error type: ${receipt?.errorType ?? (receipt?.status < 400 ? 'none' : 'unavailable')}`,
-    `x-opencode-log-id: ${receipt?.logId ?? 'absent'}`,
-  ].join('\n');
 }
 
 function assertStockShape([stock, grunt]) {
@@ -220,13 +161,13 @@ async function main() {
   assert.ok(packageRoot, 'Usage: node proof/opencode-wire.mjs <installed usegrunt directory> [--capture | --pnpm | --capture-pnpm]');
   const dist = pathToFileURL(resolve(packageRoot, 'dist') + '/');
   const { serve } = createRequire(dist)('@hono/node-server');
-  const recorder = capture || pnpm ? await captureServer() : undefined;
-  const fixture = capture ? recorder : undefined;
-  const receiptEndpoint = pnpm ? recorder.origin + '/proof/receipt' : undefined;
+  const fixture = capture ? await captureServer() : undefined;
+  const recorder = pnpm ? await createReceiptRecorder() : undefined;
+  const receiptEndpoint = recorder?.endpoint;
   const directory = await mkdtemp(join(tmpdir(), 'grunt-opencode-wire-'));
   const configDir = join(directory, 'config');
   if (fixture) process.env.OPENCODE_MODELS_URL = fixture.origin;
-  const hook = recorder && registerHooks({
+  const hook = (fixture || recorder) && registerHooks({
     load(url, context, nextLoad) {
       const loaded = nextLoad(url, context);
       if (url !== new URL('local/opencode-app.js', dist).href) return loaded;
@@ -237,12 +178,7 @@ async function main() {
           .replace('provider: { opencode: { whitelist: [model] } },', `provider: { opencode: { whitelist: [model], options: { baseURL: ${JSON.stringify(fixture.origin + '/v1')} } } },`);
         assert.ok(local.includes(fixture.origin) && local.includes('OPENCODE_DISABLE_MODELS_FETCH'), 'Capture endpoint was not installed');
       }
-      if (receiptEndpoint) {
-        const write = 'await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin,';
-        assert.ok(local.includes(write), 'OpenCode runtime plugin staging was not found');
-        const replacement = JSON.stringify(instrument('return response;', receiptEndpoint));
-        local = local.replace(write, () => `await writeFile(join(hostWorkspace, runtimePluginFile), openCodeRuntimePlugin.replace('return response;', () => ${replacement}),`);
-      }
+      if (receiptEndpoint) local = instrumentStagedPlugin(local, receiptEndpoint);
       return { ...loaded, source: local };
     },
   });
@@ -309,11 +245,19 @@ async function main() {
         assertStockShape(fixture.requests);
         assert.equal(fixture.requests[1].toolChoice, 'none');
         assert.equal(stock.reply, 'OpenCode native action denied (bash)');
+        fixture.respondWith('native-tool');
+        const denied = await request();
+        const denial = (await denied.json()).error.message;
+        await record('Grunt OpenCode when Zen ignores tool_choice', denied.status, denial);
+        assert.equal(fixture.requests[2].toolChoice, 'none');
+        assert.equal(denied.status, 424);
+        assert.match(denial, /unexpected native action \((bash|execute)\)/);
+        assert.equal(fixture.requests.length, 3, 'Denied tool caused another provider request');
         fixture.respondWith('quota');
         const limited = await request();
         assert.equal(limited.status, 429);
-        assert.deepEqual(recorder.receipts[2], { status: 429, logId: 'oc-proof-3', errorType: 'FreeUsageLimitError' });
-        assert.equal(recorder.receipts.length, 3);
+        assert.deepEqual(recorder.receipts[3], { status: 429, logId: 'oc-proof-4', retryAfter: '0', errorType: 'FreeUsageLimitError' });
+        assert.equal(recorder.receipts.length, 4);
       } else if (!stock.nativeActionDenied) {
         assert.match(stock.reply, /\bpnpm add lodash\b/);
       }
@@ -342,6 +286,7 @@ async function main() {
   } finally {
     server?.close();
     await sources?.close();
+    fixture?.server.close();
     recorder?.server.close();
   }
 }
