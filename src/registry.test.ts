@@ -21,7 +21,7 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(disabledAdapters.has(adapter.id)).toBe(false);
   }
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
-  for (const id of ['gemini', 'cloudflare', 'kenari', 'aperture-ai', 'anyapi', 'exaone', 'inferall', 'orcarouter', 'opper', 'zai']) {
+  for (const id of ['cloudflare', 'aperture-ai', 'anyapi', 'exaone', 'inferall', 'orcarouter', 'opper']) {
     expect(ids).toContain(id);
     expect(bundledRegistry.retired).not.toContain(id);
   }
@@ -301,7 +301,7 @@ it('incorporates live Fly registry updates and advances published past legacy da
     'ccode', 'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab', 'telnyx', 'vectoree', 'omi', 'copilot'
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
-  for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper', 'zai']) {
+  for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper']) {
     expect(bundledRegistry.retired).not.toContain(id);
     expect(bundledRegistry.adapters.some(adapter => adapter.id === id)).toBe(true);
   }
@@ -399,7 +399,7 @@ it('keeps no active bundled promotional adapter past its configured expiry', () 
 
 it('reads shipped adapter modalities from the registry', () => {
   const textOnly = bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!;
-  const image = ['kilo', 'tokenharbor', 'runcrate', 'gemini', 'cloudflare'];
+  const image = ['kilo', 'tokenharbor', 'runcrate', 'cloudflare'];
   for (const id of image) {
     const adapter = bundledRegistry.adapters.find(entry => entry.id === id)!;
     expect(adapter.modalities).toEqual(['text', 'image']);
@@ -415,7 +415,7 @@ it('reads shipped adapter modalities from the registry', () => {
 
 it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 feeds that usegrunt <= 0.10.25 validates', () => {
   const imageIds = (registry: { adapters: Adapter[] }) => registry.adapters.filter(adapter => adapter.modalities.includes('image')).map(adapter => adapter.id);
-  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'gemini', 'kilo', 'runcrate', 'tokenharbor']);
+  expect(imageIds(publishedRegistry(bundledRegistry)).sort()).toEqual(['cloudflare', 'kilo', 'runcrate', 'tokenharbor']);
   for (const legacy of [publishedV2Registry(bundledRegistry), publishedV1Registry(bundledRegistry)]) {
     expect(imageIds(legacy)).toEqual(['kilo']);
     const unknownBuiltins = ['cloudflare', 'gemini'];
@@ -423,6 +423,17 @@ it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 
     expect(legacy.adapters.map(adapter => adapter.id)).toEqual(expect.arrayContaining(['tokenharbor', 'runcrate']));
     expect(validateRegistry(legacy)).toEqual(legacy);
   }
+});
+
+it('keeps the three retired model offers out of the published pool', () => {
+  const removed = ['gemini', 'zai', 'kenari'];
+  for (const feed of [bundledRegistry, publishedRegistry(bundledRegistry), publishedV4Registry(bundledRegistry)]) {
+    expect(feed.retired).toEqual(expect.arrayContaining(removed));
+    expect(feed.adapters.filter(adapter => removed.includes(adapter.id))).toEqual([]);
+  }
+  const current = resolveRegistryMigrations(bundledRegistry);
+  expect(current.adapters.find(adapter => adapter.id === 'aperture-ai')?.model).toBe('nvidia/nemotron-3.5-lightning:free');
+  expect(current.adapters.find(adapter => adapter.id === 'opper')?.model).toBe('alephalpha/bienenelfe-1.1');
 });
 
 const validDeclarative: Adapter = {

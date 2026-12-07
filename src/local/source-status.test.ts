@@ -1,8 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { NO_TOOL_SOURCE, Sources, SourceError } from './source.js';
+import { NO_TOOL_SOURCE, requestRefusal, Sources, SourceError } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 import { admitListed } from './fixtures/admitted-models.js';
+import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { bundledRegistry } from '../registry.js';
+import { forgetServedContexts, noteServedContext } from '../model-gate.js';
 import { createLocalApp } from './api.js';
 import { parseStatus } from './daemon-client.js';
 import { SourceRecovery } from './recovery.js';
@@ -16,6 +18,32 @@ const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', conte
 const fake = (id: string): Source => ({ id, available: vi.fn(async () => true), healthCheck: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'private response' })) });
 const registry = admitListed({ ...bundledRegistry, adapters: ['opencode', 'kilo'].map(id => ({ ...bundledRegistry.adapters.find(a => a.id === id)!, weight: 0.5 })) });
 afterEach(() => vi.restoreAllMocks());
+
+it('reports exact catalog windows and prefers the stricter learned input ceiling in status', async () => {
+  const opencode = { ...fake('opencode'), maxInputTokens: 150000 };
+  const pool = new Sources([opencode, fake('kilo')], { registry: () => registry });
+  const app = createLocalApp(pool);
+  const status = () => app.request('http://127.0.0.1:8788/v1/status').then(response => response.json());
+  noteServedContext('opencode', 'deepseek-v4.1-flash-free', 200000);
+  try {
+    expect((await status()).sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'opencode', contextWindows: [
+        { model: 'deepseek-v4.1-flash-free', tokens: 200000, source: 'catalog-advertised' },
+        { model: 'big-pickle', source: 'unknown' }
+      ], inputCeiling: { tokens: 150000, source: 'catalog-advertised', unit: 'estimated-tokens' } }),
+      expect.objectContaining({ id: 'kilo', inputCeiling: { source: 'unknown' } })
+    ]));
+    vi.mocked(opencode.complete).mockRejectedValueOnce(requestRefusal('Rejected input size', 'request_context'));
+    await expect(pool.complete({ ...request, model: 'opencode' }, AbortSignal.timeout(1000))).rejects.toThrow();
+    const reported = (await status()).sources.find((row: { id: string }) => row.id === 'opencode');
+    expect(reported.inputCeiling).toEqual({ tokens: expect.any(Number), source: 'learned', unit: 'estimated-tokens' });
+    expect(reported.inputCeiling.tokens).toBeLessThan(reported.maxInputTokens);
+    expect(reported.contextWindows[0].tokens).toBe(200000);
+  } finally {
+    forgetServedContexts();
+    await pool.close();
+  }
+});
 
 it.each<Completion>([
   { text: 'Partial answer', finishReason: 'length' },
@@ -386,8 +414,7 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
 });
 
 it('marks vanilla-blocked routes non-routable in status and readyCount while keeping named requests available', async () => {
-  const kenariAdapter = bundledRegistry.adapters.find(adapter => adapter.id === 'kenari')!;
-  const kenariOnly = { ...bundledRegistry, adapters: [kenariAdapter] };
+  const kenariOnly = { ...bundledRegistry, retired: [], adapters: [historicalAdapter('kenari')] };
 
   const vanillaSource = { ...fake('kenari'), supportsFunctionTools: true };
   const vanillaPool = new Sources([vanillaSource], { registry: () => kenariOnly });

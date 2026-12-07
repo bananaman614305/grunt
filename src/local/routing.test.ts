@@ -11,11 +11,12 @@ import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from '
 import { SourceStatus } from './source-status.js';
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
 import type { ModelRequest, Source } from './source.js';
-import { bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
-import { forgetServedContexts, noteServedContext, SERVED_CONTEXT_TTL_MS } from '../model-gate.js';
+import { admittedModels, bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
+import { dispatchGate, forgetServedContexts, noteServedContext, SERVED_CONTEXT_TTL_MS } from '../model-gate.js';
 import * as acp from './acp-client.js';
 import * as sandbox from './app-sandbox.js';
-import { observeAttemptDispatch } from './diagnostic-types.js';
+import { observeAttemptDispatch, withDiagnosticContext } from './diagnostic-types.js';
+import type { DiagnosticContext } from './diagnostic-types.js';
 import { openCodeApp } from './opencode-app.js';
 import { createLocalApp } from './api.js';
 import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
@@ -30,6 +31,63 @@ const request: ModelRequest = { model: 'grunt', messages: [{ role: 'user', conte
 const source = (id: string): Source => ({ id, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: `${id} done` })) });
 function routed(random = () => 0) { const a = source('opencode'), b = source('kilo'); return { a, b, sources: new Sources([a, b], { registry: () => launchRegistry, random }) }; }
 const piTools = [{ type: 'function' as const, function: { name: 'read', parameters: {} } }];
+
+it.each(['routed', 'fixed'] as const)('keeps a healthy Pi trial and replaces it only with a scored model in the %s pool', async mode => {
+  let scoredReady = false;
+  const registry = { ...bundledRegistry, retired: [], adapters: [historicalAdapter('kenari'),
+    bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
+  const trial = { ...source('kenari'), supportsFunctionTools: true };
+  const scored = { ...source('zro'), supportsFunctionTools: true, available: async () => scoredReady };
+  vi.mocked(trial.complete).mockImplementation(async () => ({ text: String(dispatchGate.getStore()?.allowExperimental) }));
+  vi.mocked(scored.complete).mockImplementation(async () => ({ text: `scored ${dispatchGate.getStore()?.allowExperimental}` }));
+  const pool = new Sources([trial, scored], mode === 'routed' ? { registry: () => registry, experimentalModels: true } : undefined);
+  if (mode === 'fixed') pool.setChainRegistry(() => registry, undefined, true);
+  const signal = AbortSignal.timeout(5000);
+  const input = { ...request, piSession: true as const, sessionId: 'pi-policy', tools: piTools };
+  const continuation = { ...input, messages: [...input.messages, { role: 'assistant', content: 'Opening reply' }] };
+  try {
+    expect((await pool.complete(input, signal)).text).toBe('true');
+    expect((await pool.complete(continuation, signal)).text).toBe('true');
+    vi.mocked(trial.complete).mockRejectedValueOnce(requestRefusal('No eligible live model', 'request_model'));
+    scoredReady = true;
+    pool.healthy(scored.id);
+    await pool.available(scored);
+    expect((await pool.complete(continuation, signal)).text).toBe('scored false');
+    // A summary-shaped request shares the session ID and carries no assistant history or tool definitions.
+    expect((await pool.complete({ ...input, tools: [] }, signal)).text).toBe('scored false');
+    expect(trial.complete).toHaveBeenCalledTimes(3);
+  } finally { await pool.close(); }
+});
+
+it('keeps an allowance-specific live model miss out of the global gate bench and measures recovery', async () => {
+  let now = 1000;
+  const registry = { ...bundledRegistry, retired: [], adapters: [bundledRegistry.adapters.find(adapter => adapter.id === 'opencode')!] };
+  const mixed = { ...source('opencode'), supportsFunctionTools: true };
+  let scoredReady = false;
+  vi.mocked(mixed.complete).mockImplementation(async () => {
+    const models = admittedModels('opencode', registry);
+    if (!scoredReady && !models.includes('big-pickle')) throw requestRefusal('Scored model unavailable', 'request_model');
+    return { text: models.join(' '), servedModel: scoredReady ? 'deepseek-v4.1-flash-free' : 'big-pickle' };
+  });
+  const pool = new Sources([mixed], { registry: () => registry, experimentalModels: true, now: () => now });
+  const signal = AbortSignal.timeout(5000);
+  const input = { ...request, piSession: true as const, sessionId: 'existing', tools: piTools };
+  const continuation = { ...input, messages: [...input.messages, { role: 'assistant', content: 'Previous assistant reply' }] };
+  const context = (): DiagnosticContext => ({ kind: 'user', requestId: 'fixture' });
+  try {
+    await pool.available(mixed);
+    const miss = context();
+    await expect(withDiagnosticContext(miss, () => pool.complete(continuation, signal))).rejects.toBeInstanceOf(PoolExhaustedError);
+    expect(miss).toMatchObject({ scoredPoolDepth: 1, sessionExhaustionMs: 0 });
+    expect((await pool.complete({ ...input, sessionId: 'new' }, signal)).text).toContain('big-pickle');
+    now += 12000;
+    scoredReady = true;
+    const recovered = context();
+    expect((await withDiagnosticContext(recovered, () => pool.complete(continuation, signal))).text).toBe('deepseek-v4.1-flash-free');
+    expect(recovered.sessionExhaustionMs).toBe(12000);
+    expect((await pool.complete({ ...input, sessionId: 'new' }, signal)).text).toBe('deepseek-v4.1-flash-free');
+  } finally { await pool.close(); }
+});
 
 it.each(['explicit', 'ambiguous', 'concurrent', 'concurrent-fallback', 'exhausted'] as const)('only an exhausted automatic routed pool tries the legacy fallback (%s)', async mode => {
   const primary = source('opencode'), legacy = source('legacy');
@@ -1036,7 +1094,7 @@ it('gives experimental routes equal Thompson footing under experimentalModels de
     ...bundledRegistry,
     adapters: [
       { ...bundledRegistry.adapters.find(adapter => adapter.id === 'tokenharbor')!, tier: 'stable' as const, weight: 0.24 },
-      { ...bundledRegistry.adapters.find(adapter => adapter.id === 'kenari')!, tier: 'experimental' as const, weight: 0.009 }
+      { ...historicalAdapter('kenari'), tier: 'experimental' as const, weight: 0.009 }
     ]
   };
   // Interleave low and high draws so Thompson doesn't snowball on one side from a monotonic RNG;

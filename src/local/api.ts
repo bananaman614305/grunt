@@ -549,6 +549,8 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
           store?.record({ version: 1, id: randomUUID(), at: Date.now(), requestId, kind: context.kind, type: 'request.finish', httpStatus,
             durationMs: Math.max(0, performance.now() - startedMono), outcome: (cancelled || c.req.raw.signal.aborted) ? 'cancelled' : httpStatus >= 400 || context.errorCode ? 'failed' : 'passed',
             ...(source ? { source } : {}), ...(model ? { model } : {}), ...(context.local ? { reason: 'local' } : {}), ...(context.errorCode ? { errorCode: context.errorCode } : {}),
+            ...(context.scoredPoolDepth === undefined ? {} : { scoredPoolDepth: context.scoredPoolDepth }),
+            ...(context.sessionExhaustionMs === undefined ? {} : { sessionExhaustionMs: context.sessionExhaustionMs }),
             ...(context.responseBytes === undefined ? {} : { responseBytes: context.responseBytes }),
             ...(context.incomplete ? { failureReason: 'length' } : context.localLimit ? { failureReason: context.localLimit } : {}) });
         };
@@ -643,6 +645,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
       const fromHeader = headerSessionId(c);
       if (fromHeader) {
         request.sessionId = fromHeader;
+        if (api === 'chat' && cleanSessionId(c.req.header('x-grunt-session-id')) === fromHeader) request.piSession = true;
         if (request.cwdSource === 'scratch') request.cwd = scratchCwd(`session:${fromHeader}`);
       } else if (previousResponseId && request.sessionId === previousResponseId) {
         const linked = responseSessions.get(previousResponseId);

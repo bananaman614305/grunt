@@ -136,10 +136,22 @@ samples across all eligible models so experimental models receive real traffic i
 sitting behind index 0. Explicit named source requests, probes, and setup run outside
 the automatic gate (`dispatchGate`) and may use any non-rejected model.
 
+Managed Pi coding sessions can draw a trial on the opening dispatch. A healthy
+single-model trial source can keep serving that session. Replacements, hedges,
+continuations on mixed sources, and compaction summaries use scored models.
+Pi waits for a scored route when the pool is exhausted. The local diagnostic
+`request.finish` event records `scoredPoolDepth` at the dispatch decision and
+`sessionExhaustionMs`, the accumulated time between pool exhaustion and the next
+successful response in that session.
+
 A pool whose live catalog has no model passing the active gate refuses that dispatch
-locally (`request_model`) without benching the route, skips the route briefly for 60
-seconds, and fails over to the next eligible route. `usegrunt status` shows each route's
+locally (`request_model`) and fails over to the next eligible route. A miss against
+the pool-wide gate skips that route for 60 seconds. A miss against a Pi request's
+stricter allowance applies only to that request. `usegrunt status` shows each route's
 admission status (`admitted` or `experimental`).
+The `/v1/status` route rows also show `contextWindows` by model and `inputCeiling`.
+Catalog context windows use provider tokens. The effective input ceiling uses
+Grunt's UTF-8 byte estimate and identifies catalog, learned, or unknown provenance.
 
 Gate-aware clients read `https://grunt.run/v8/registry.json`, which carries the
 records and every adapter. The v7 and older feeds go to released clients, which

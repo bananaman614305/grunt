@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
+import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, answeredModel, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -61,6 +61,18 @@ export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined
 interface Task {
   source?: string; lastTruncatedSource?: string; original: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
+  piSessionScope?: string;
+  trial?: { source: string; model: string; served?: string };
+  exhaustedSince?: number;
+  exhaustionMs?: number;
+}
+export interface PiTrialPolicy {
+  pinnedSource(): string | undefined;
+  allows(source: string): boolean;
+  dispatched(source: string): void;
+  succeeded(source: string, result: Completion, allowed: boolean): void;
+  failed(source: string): void;
+  observeDepth(depth: number): void;
 }
 // metadataDenied: an admission read said no and the route has not answered a real request since its last real
 // failure. Such a route stays in the draw with a small share instead of being skipped.
@@ -257,24 +269,25 @@ export class StickyRouter {
   }
   recordGateMiss(id: string) { this.gateMisses.set(id, this.now() + GATE_MISS_MS); }
   clearGateMiss(id: string) { this.gateMisses.delete(id); }
-  private gateAdmittedAdapter(adapter: Adapter, registry: Registry) {
+  private gateAdmittedAdapter(adapter: Adapter, registry: Registry, allowExperimental = this.experimentalModels, requireKnownModel = false) {
     const grades = modelGrades(adapter, registry);
-    if (!grades.length) return true;
-    return grades.some(entry => entry.verdict.grade === 'admitted' || (this.experimentalModels && entry.verdict.grade === 'trial'));
+    if (!grades.length) return !requireKnownModel;
+    return grades.some(entry => entry.verdict.grade === 'admitted' || (allowExperimental && entry.verdict.grade === 'trial'));
   }
   gateAdmitted(id: string, registry = this.options.registry()) {
     const adapter = registry.adapters.find(entry => entry.id === id);
     return !adapter || this.gateAdmittedAdapter(adapter, registry);
   }
-  private gateEligible(adapter: Adapter, registry: Registry) {
-    return this.gateAdmittedAdapter(adapter, registry) || hasStaleContextRecheck(adapter, registry);
+  private gateEligible(adapter: Adapter, registry: Registry, allowExperimental = this.experimentalModels, requireKnownModel = false) {
+    return this.gateAdmittedAdapter(adapter, registry, allowExperimental, requireKnownModel) || hasStaleContextRecheck(adapter, registry);
   }
-  gateEligibleForDispatch(id: string, registry = this.options.registry()) {
+  gateEligibleForDispatch(id: string, allowExperimental = this.experimentalModels, requireKnownModel = false) {
+    const registry = this.options.registry();
     const adapter = registry.adapters.find(entry => entry.id === id);
-    return !adapter || this.gateEligible(adapter, registry);
+    return adapter ? this.gateEligible(adapter, registry, allowExperimental, requireKnownModel) : !requireKnownModel;
   }
-  gateContext(): DispatchGateContext {
-    if (!this.experimentalModels) return { allowExperimental: false };
+  gateContext(allowExperimental = this.experimentalModels): DispatchGateContext {
+    if (!allowExperimental) return { allowExperimental: false };
     let draw: number | undefined;
     return {
       allowExperimental: true,
@@ -284,6 +297,45 @@ export class StickyRouter {
         const clamped = Number.isFinite(draw) ? Math.min(1 - Number.EPSILON, Math.max(0, draw)) : 0;
         const start = Math.floor(clamped * models.length);
         return start === 0 ? models : [...models.slice(start), ...models.slice(0, start)];
+      }
+    };
+  }
+  private singleTrialModel(source: string) {
+    const grades = modelGrades(source, this.options.registry());
+    return grades.length === 1 && grades[0]?.verdict.grade === 'trial' ? grades[0].model : undefined;
+  }
+  private piTrialPolicy(task: Task, request: ModelRequest, existing: boolean): PiTrialPolicy {
+    // Pi's summaries use the same session header but don't carry function tools.
+    const codingTurn = needsFunctionTools(request);
+    let opening = !existing && !request.messages.some(message => message.role === 'assistant');
+    const dropPin = (source: string) => { if (task.trial?.source === source) delete task.trial; };
+    const pinnedSource = () => {
+      const pin = task.trial;
+      if (codingTurn && pin && this.singleTrialModel(pin.source) === pin.model && this.availability.peek(pin.source) !== false) return pin.source;
+    };
+    return {
+      pinnedSource,
+      allows: source => this.experimentalModels && codingTurn && (opening || pinnedSource() === source),
+      dispatched: source => {
+        opening = false;
+        if (task.trial?.source !== source) delete task.trial;
+      },
+      failed: dropPin,
+      succeeded: (source, result, allowed) => {
+        const prior = task.trial;
+        delete task.trial;
+        if (!allowed || result.finishReason === 'length' || result.finishReason === 'content_filter'
+          || (!result.text.trim() && !result.calls?.length)) return;
+        const model = this.singleTrialModel(source);
+        const served = answeredModel.get(result) ?? result.servedModel;
+        if (model && (!prior || prior.model === model && (!prior.served || !served || prior.served === served))) {
+          const identity = served ?? prior?.served;
+          task.trial = { source, model, ...(identity ? { served: identity } : {}) };
+        }
+      },
+      observeDepth: depth => {
+        const context = currentDiagnosticContext();
+        if (context) context.scoredPoolDepth ??= depth;
       }
     };
   }
@@ -309,7 +361,8 @@ export class StickyRouter {
     pendingWait?: number,
     counts: SkipCounts = { limited: 0, unconfigured: 0, errored: 0, local: 0 },
     sizeRefused = 0,
-    requestRefusedRoutes: readonly string[] = []
+    requestRefusedRoutes: readonly string[] = [],
+    scoredRequired = false
   ) {
     const now = this.now();
     const next = Math.min(...retryTimes);
@@ -328,6 +381,7 @@ export class StickyRouter {
     const localOnly = counts.local > 0 && !counts.limited && !counts.errored && !counts.unconfigured && !(pendingWait && pendingWait > 0);
     const localOption = localOnly && counts.localReason ? { diagnostics: { failureReason: counts.localReason } } : {};
     const localMessage = `Every eligible ${toolsRequired ? 'tool-capable ' : ''}adapter is paced or busy in Grunt (a local limit, not provider quota); retry after the wait`;
+    const toolMessage = scoredRequired ? `${NO_TOOL_SOURCE}. Pi needs a scored model to continue` : NO_TOOL_SOURCE;
     // Sources that refused the request's own shape never contacted a provider and are not rate limited. Say
     // so, and when nothing is merely waiting (cooling, limited, busy, pending, failed this call), answer as an
     // invalid request rather than a quota wait. Any transient source keeps the retryable error.
@@ -362,7 +416,7 @@ export class StickyRouter {
       const summary = reasons.length ? ` (${reasons.join(', ')})` : '';
       const message = localOnly ? `${localMessage}${summary}.`
         : toolsRequired
-        ? `Grunt pool globally exhausted: ${NO_TOOL_SOURCE}${summary}.`
+        ? `Grunt pool globally exhausted: ${toolMessage}${summary}.`
         : `Grunt pool globally exhausted: No eligible adapter can serve right now${summary}. Run usegrunt status or usegrunt setup.`;
       return new PoolExhaustedError(message, {
         terminal: true,
@@ -373,7 +427,7 @@ export class StickyRouter {
     }
     return new PoolExhaustedError(
       localOnly ? localMessage
-        : toolsRequired ? NO_TOOL_SOURCE
+        : toolsRequired ? toolMessage
         : 'No eligible adapter is available; finish setup or retry after quota resets',
       {
         terminal: false,
@@ -499,27 +553,34 @@ export class StickyRouter {
   async complete(request: ModelRequest, signal: AbortSignal, fallback?: (reason: SourceError, signal: AbortSignal) => Promise<Completion>, skipped = new Map<string, RouteSkip>()): Promise<Completion> {
     return withRoutingWorkload(currentRoutingWorkload(request), () => this.route(request, signal, fallback, skipped));
   }
-  private async route(request: ModelRequest, signal: AbortSignal, fallback: ((reason: SourceError, signal: AbortSignal) => Promise<Completion>) | undefined, skipped: Map<string, RouteSkip>): Promise<Completion> {
-    signal = AbortSignal.any([signal, this.shutdown.signal]);
-    signal.throwIfAborted();
-    await this.observation.refreshRoutingHistory();
-    signal.throwIfAborted();
-    const workload = currentRoutingWorkload(request);
+  completeFixedPi(request: ModelRequest, complete: (policy: PiTrialPolicy) => Promise<Completion>) {
+    return this.withTask(request, false, (_task, _cwd, policy) => complete(policy!));
+  }
+  private async withTask(request: ModelRequest, explicit: boolean, complete: (task: Task, cwd: string, policy?: PiTrialPolicy) => Promise<Completion>) {
     const cwd = await realpath(request.cwd);
     const ttlMs = this.options.sessionIdleTtlMs ?? SESSION_IDLE_TTL_MS;
     const sessionId = typeof request.sessionId === 'string' && request.sessionId.trim() ? request.sessionId.trim() : undefined;
     // An explicit source selection cannot inherit an automatic binding with the
     // same session or conversation anchor (or another explicitly selected source's continuation).
-    const explicit = this.sources.some(source => source.id === request.model);
     const firstTurn = request.conversationAnchor ?? taskTurns(request)[0] ?? '';
-    const key = createHash('sha256').update(JSON.stringify(
+    const scope = [request.publicContext ?? false, explicit ? request.model : null];
+    let key = createHash('sha256').update(JSON.stringify(
       sessionId !== undefined
-        ? ['session', cwd, sessionId, request.publicContext ?? false, explicit ? request.model : null]
-        : ['conversation', cwd, firstTurn, request.publicContext ?? false, explicit ? request.model : null]
+        ? ['session', cwd, sessionId, ...scope]
+        : ['conversation', cwd, firstTurn, ...scope]
     )).digest('hex');
     const startedNow = this.now();
     this.pruneExpiredTasks(startedNow, ttlMs);
+    const piSessionScope = request.piSession && sessionId !== undefined
+      ? createHash('sha256').update(JSON.stringify([sessionId, ...scope])).digest('hex') : undefined;
+    // A Pi summary has no coding system prompt from which to recover cwd.
+    // Keep the usual cwd-based affinity for ordinary, extension-free Pi requests.
+    if (piSessionScope && !this.tasks.has(key) && !needsFunctionTools(request)) {
+      const matches = [...this.tasks].filter(([, entry]) => entry.piSessionScope === piSessionScope);
+      if (matches.length === 1) key = matches[0]![0];
+    }
     let task = this.tasks.get(key);
+    const existing = task !== undefined;
     if (!task) {
       task = { original: taskTurns(request).at(-1) ?? '', switched: false, busy: true, lastUsedAt: startedNow };
       this.tasks.set(key, task);
@@ -530,6 +591,42 @@ export class StickyRouter {
       const latestTurn = taskTurns(request).at(-1);
       if (latestTurn) task.original = latestTurn;
     }
+    if (piSessionScope) task.piSessionScope = piSessionScope;
+    const policy = !explicit && request.piSession ? this.piTrialPolicy(task, request, existing) : undefined;
+    const context = policy ? currentDiagnosticContext() : undefined;
+    try {
+      const result = await complete(task, cwd, policy);
+      if (task.exhaustedSince !== undefined) {
+        task.exhaustionMs = (task.exhaustionMs ?? 0) + Math.max(0, this.now() - task.exhaustedSince);
+        delete task.exhaustedSince;
+      }
+      return result;
+    } catch (error) {
+      if (policy && error instanceof PoolExhaustedError) task.exhaustedSince ??= this.now();
+      throw error;
+    } finally {
+      task.lastUsedAt = this.now();
+      task.busy = false;
+      if (context) context.sessionExhaustionMs = (task.exhaustionMs ?? 0)
+        + Math.max(0, task.lastUsedAt - (task.exhaustedSince ?? task.lastUsedAt));
+      this.pruneExpiredTasks(task.lastUsedAt, ttlMs);
+      if (this.tasks.size > 1024) for (const [oldKey, oldTask] of this.tasks) {
+        if (oldKey !== key && !oldTask.busy) { this.tasks.delete(oldKey); break; }
+      }
+    }
+  }
+  private async route(request: ModelRequest, signal: AbortSignal, fallback: ((reason: SourceError, signal: AbortSignal) => Promise<Completion>) | undefined, skipped: Map<string, RouteSkip>): Promise<Completion> {
+    signal = AbortSignal.any([signal, this.shutdown.signal]);
+    signal.throwIfAborted();
+    await this.observation.refreshRoutingHistory();
+    signal.throwIfAborted();
+    const explicit = this.sources.some(source => source.id === request.model);
+    return this.withTask(request, explicit, (task, cwd, policy) => this.routeTask(request, signal, fallback, skipped, explicit, task, cwd, policy));
+  }
+  private async routeTask(request: ModelRequest, signal: AbortSignal, fallback: ((reason: SourceError, signal: AbortSignal) => Promise<Completion>) | undefined,
+    skipped: Map<string, RouteSkip>, explicit: boolean, task: Task, cwd: string, policy?: PiTrialPolicy): Promise<Completion> {
+    const workload = currentRoutingWorkload(request);
+    const allowExperimental = (source: string) => policy?.allows(source) ?? this.experimentalModels;
     // A turn bound to a source without function-tool support switches (with handoff)
     // when the client attaches tools, unless the caller named that source explicitly.
     const toolsRequired = needsFunctionTools(request) && !explicit;
@@ -601,6 +698,7 @@ export class StickyRouter {
     const stopObserving = context?.sink && observeEligible ? observation.observePositiveAvailability((id, at) => {
       const source = checking.get(id);
       if (!source || signal.aborted || attempted.has(id) || dispatchBlockReason(source)
+        || policy && !this.gateEligibleForDispatch(id, allowExperimental(id), true)
         || (this.cooldown(id)?.until ?? 0) > at || source.acceptsRequest && !source.acceptsRequest(requestFor(id))
         || exceedsSizeLimit(source, requestFor(id))) return;
       reportEligible(id, at);
@@ -640,6 +738,13 @@ export class StickyRouter {
           if (!adapter || this.options.disabled?.has(source.id) || scoutRetired(adapter, this.now())) {
             skip(source.id, this.options.disabled?.has(source.id) ? 'disabled'
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
+            continue;
+          }
+          // A request-specific model exclusion must not contribute size or retry hints.
+          if (policy && !this.gateEligible(adapter, currentRegistry, allowExperimental(source.id), true)) {
+            counts.errored++;
+            this.options.observe?.(source.id, 'request_refused', true);
+            skipped.set(source.id, { detail: 'no scored model admitted for this Pi request' });
             continue;
           }
           const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
@@ -706,7 +811,7 @@ export class StickyRouter {
               skipped.set(source.id, { detail: 'no live model passed the model gate' });
               continue;
             }
-            if (!this.gateEligible(adapter, currentRegistry)) {
+            if (!policy && !this.gateEligible(adapter, currentRegistry)) {
               counts.errored++;
               this.options.observe?.(source.id, 'request_refused', true);
               skipped.set(source.id, { detail: 'model not admitted (set GRUNT_EXPERIMENTAL_MODELS=1 to enable experimental models)' });
@@ -780,7 +885,11 @@ export class StickyRouter {
             if (this.availability.isPending(candidate.source.id)) eligible.push({ ...candidate, metadataDenied: true });
           }
         }
+        policy?.observeDepth(eligible.filter(({ source, adapter }) => this.availability.peek(source.id) === true
+          && modelGrades(adapter, currentRegistry).some(entry => entry.verdict.grade === 'admitted')).length);
         if (!eligible.length) {
+          const scoredRequired = policy !== undefined && !this.sources.some(source => allowExperimental(source.id));
+          if (task.trial) policy?.failed(task.trial.source);
           // No source lists image input at all: that is the request's shape, not quota, so say so as an invalid request.
           const imageRefused = imageRequired && !this.sources.some(source => (!explicit || source.id === request.model)
             && !this.options.unrouted?.has(source.id)
@@ -790,7 +899,7 @@ export class StickyRouter {
           const requestRefusedRoutes = [...new Set([...refused, ...sizeRefused])];
           const failure = imageRefused ? new RequestError('This request needs an image, but no source on this route accepts image input; remove the image or continue in text')
             : imageRefusal && !transient ? new SourceError('refused', imageRefusal.message, undefined, undefined, imageRefusal.diagnostics)
-            : this.exhausted(toolsRequired, retryTimes, toolRefusedCount, transient, pendingWait, counts, sizeRefused.size, requestRefusedRoutes);
+            : this.exhausted(toolsRequired, retryTimes, toolRefusedCount, transient, pendingWait, counts, sizeRefused.size, requestRefusedRoutes, scoredRequired);
           // Keep the task reserved until its fallback has settled.
           if (!explicit && fallback) return await fallback(failure, signal);
           throw failure;
@@ -885,7 +994,7 @@ export class StickyRouter {
             return adapter !== undefined && safeToRace(source) && !this.options.unrouted?.has(source.id)
               && !dispatchBlockReason(source) && !this.dueTrial(source.id) && (this.cooldown(source.id)?.until ?? 0) <= this.now()
               && this.gateMissUntil(source.id) === 0
-              && this.gateAdmittedAdapter(adapter, currentRegistry)
+              && this.gateAdmittedAdapter(adapter, currentRegistry, policy ? false : this.experimentalModels, policy !== undefined)
               && this.availability.peek(source.id) === true && (!source.acceptsRequest || source.acceptsRequest(requestFor(source.id)))
               && !exceedsSizeLimit(source, requestFor(source.id));
           };
@@ -906,6 +1015,7 @@ export class StickyRouter {
             hedged = true;
             return source;
           };
+          let primaryAllowed = false;
           const run = async (source: Source, child: AbortSignal, markAdmitted: () => void) => {
             let payload = primaryPayload;
             if (source !== primary) {
@@ -923,7 +1033,12 @@ export class StickyRouter {
             const dispatch = () => this.options.attempt ? this.options.attempt(source, payload, child)
               : observation.complete(source, payload, child);
             if (explicit) return dispatch();
-            return dispatchGate.run(this.gateContext(), async () => {
+            const allowed = policy && source !== primary ? false : allowExperimental(source.id);
+            if (source === primary) {
+              primaryAllowed = allowed;
+              policy?.dispatched(source.id);
+            }
+            return dispatchGate.run(this.gateContext(allowed), async () => {
               const result = await dispatch();
               this.gateMisses.delete(source.id);
               return result;
@@ -931,8 +1046,9 @@ export class StickyRouter {
           };
           const fail = async (source: Source, failure: SourceError, admittedAt: number) => {
             if (failure.code === 'cancelled') return;
+            policy?.failed(source.id);
             if (!explicit && failure.diagnostics?.failureReason === 'request_model') {
-              this.gateMisses.set(source.id, this.now() + GATE_MISS_MS);
+              if (!policy || !this.experimentalModels || source === primary && primaryAllowed) this.recordGateMiss(source.id);
               skipped.set(source.id, { detail: 'no live model passed the model gate' });
               return;
             }
@@ -957,6 +1073,7 @@ export class StickyRouter {
             unreserve, fail, !explicit && !bound && !hedged && safeToRace(primary), liveBudget);
           signal.throwIfAborted();
           const chosen = task.source!;
+          policy?.succeeded(chosen, result, chosen === primary.id && primaryAllowed);
           task.switched = false;
           answeredBy.set(result, chosen);
           if (result.finishReason === 'length') {
@@ -1002,12 +1119,6 @@ export class StickyRouter {
       }
     } finally {
       stopObserving?.();
-      task.lastUsedAt = this.now();
-      task.busy = false;
-      this.pruneExpiredTasks(task.lastUsedAt, ttlMs);
-      if (this.tasks.size > 1024) for (const [oldKey, oldTask] of this.tasks) {
-        if (oldKey !== key && !oldTask.busy) { this.tasks.delete(oldKey); break; }
-      }
     }
   }
   async close() {

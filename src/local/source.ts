@@ -1,5 +1,5 @@
-import { qualificationFingerprint, removedAdapters, resolveRegistryMigrations } from '../registry.js';
-import { dispatchGate } from '../model-gate.js';
+import { qualificationFingerprint, removedAdapters, resolveRegistryMigrations, selectableModels } from '../registry.js';
+import { dispatchGate, servedContext } from '../model-gate.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -16,7 +16,7 @@ import { MetadataFlights } from './metadata-flight.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { StickyRouter } from './routing.js';
-import type { RoutingOptions } from './routing.js';
+import type { PiTrialPolicy, RoutingOptions } from './routing.js';
 import { SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
 import type { MaintenanceEntry, MaintenanceResult } from './maintenance.js';
@@ -345,13 +345,22 @@ export class Sources {
     const privateRequest: ModelRequest = { model: 'grunt', cwd: '', messages: [], tools: [], stream: false };
     for (const row of snapshot.sources) {
       const source = this.sources.find(candidate => candidate.id === row.id);
+      row.contextWindows = selectableModels(router?.adapter(row.id)).map(model => {
+        const tokens = servedContext(row.id, model);
+        return tokens === undefined ? { model, source: 'unknown' } : { model, tokens, source: 'catalog-advertised' };
+      });
+      const catalog = source?.maxInputTokens;
+      const learned = this.observation.learnedInputLimit(row.id);
+      row.inputCeiling = learned !== undefined && learned <= (catalog ?? Infinity)
+        ? { tokens: learned, source: 'learned', unit: 'estimated-tokens' }
+        : catalog !== undefined ? { tokens: catalog, source: 'catalog-advertised', unit: 'estimated-tokens' } : { source: 'unknown' };
       if (source) {
         if (row.routable && source.signInRejected?.()) {
           row.errorCode ??= 'logged_out';
           row.detail = `saved API key rejected; replace it with usegrunt vault set ${row.id}; answering without the saved key`;
         }
         row.supportsFunctionTools = toolCapable(source);
-        if (source.maxInputTokens !== undefined) row.maxInputTokens = source.maxInputTokens;
+        if (catalog !== undefined) row.maxInputTokens = catalog;
         if (source.maxRequestBytes !== undefined) row.maxRequestBytes = source.maxRequestBytes;
       }
       if (source?.acceptsRequest) row.acceptsPrivateContext = source.acceptsRequest(privateRequest);
@@ -601,6 +610,9 @@ export class Sources {
           throw reported;
         }
         throw error;
+      } finally {
+        if (parent && context.scoredPoolDepth !== undefined) parent.scoredPoolDepth = context.scoredPoolDepth;
+        if (parent && context.sessionExhaustionMs !== undefined) parent.sessionExhaustionMs = context.sessionExhaustionMs;
       }
     }));
     return onStreamText ? withStreamTextObserver(onStreamText, run) : run();
@@ -657,7 +669,12 @@ export class Sources {
       answeredBy.set(completion, source.id);
       return completion;
     }
-    const chain = () => withRoutingWorkload(currentRoutingWorkload(request), () => this.chain(request, signal, skipped));
+    const chain = () => withRoutingWorkload(currentRoutingWorkload(request), () => {
+      if (request.piSession && this.chainRouter && !this.sources.some(source => source.id === request.model)) {
+        return this.chainRouter.completeFixedPi(request, policy => this.chain(request, signal, skipped, this.sources, undefined, policy));
+      }
+      return this.chain(request, signal, skipped);
+    });
     if (this.router) {
       const unrouted = this.sources.filter(source => this.unrouted(source.id));
       if (!unrouted.length) return this.router.complete(request, signal, undefined, skipped);
@@ -668,7 +685,8 @@ export class Sources {
     return chain();
   }
   // The fixed chain follows source order.
-  private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>, pool: Source[] = this.sources, routedFailure?: SourceError): Promise<Completion> {
+  private async chain(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>, pool: Source[] = this.sources,
+    routedFailure?: SourceError, policy?: PiTrialPolicy): Promise<Completion> {
     await this.observation.refreshRoutingHistory();
     signal.throwIfAborted();
     const known = this.sources.some(s => s.id === request.model);
@@ -676,8 +694,12 @@ export class Sources {
     if (automatic && request.model !== 'grunt') console.error('grunt model mapping: unrecognized model -> grunt');
     const toolsRequired = automatic && needsFunctionTools(request);
     const router = this.registeredRouter;
+    const piLimited = automatic && request.piSession === true && router !== undefined;
     const textRequest = router ? textOnlyImageHistory(request) : request;
-    const candidates = automatic ? pool : pool.filter(s => s.id === request.model);
+    let candidates = automatic ? pool : pool.filter(s => s.id === request.model);
+    const pinned = candidates.find(source => source.id === policy?.pinnedSource());
+    if (pinned) candidates = [pinned, ...candidates.filter(source => source !== pinned)];
+    if (policy) policy.observeDepth(this.status(false).sources.filter(row => row.toolRoutable && row.admission?.grade === 'admitted').length);
     let last = routedFailure ?? new SourceError(toolsRequired ? 'refused' : 'not_installed', toolsRequired ? NO_TOOL_SOURCE : `No source for model ${this.safeModel(request.model)}`);
     // A routed pool may report quota for general exhaustion without a retry
     // hint. A concrete hint or an actual quota failure can guide the client.
@@ -692,6 +714,12 @@ export class Sources {
       const imageUnsupported = router && textRequest !== request && !router.supportsInput(source.id, true);
       const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
       const chain = this.chainRouter?.registered(source.id) ? this.chainRouter : undefined;
+      const allowExperimental = policy ? policy.allows(source.id) : piLimited ? false : chain?.experimentalModels;
+      if (piLimited && (!chain || !chain.gateEligibleForDispatch(source.id, allowExperimental, true))) {
+        this.observeRoute(source.id, 'request_refused', true);
+        skipped.set(source.id, { detail: 'no scored model admitted for this Pi request' });
+        continue;
+      }
       const blocked = toolBlock ?? (imageUnsupported && !textRequest ? 'input_unsupported'
         : automatic && this.retired(source.id) ? 'retired'
         : chain && !chain.listed(source.id) ? 'not_listed'
@@ -737,7 +765,7 @@ export class Sources {
       }
       if (automatic && chain) {
         const missUntil = chain.gateMissUntil(source.id);
-        if (missUntil > 0 || !chain.gateEligibleForDispatch(source.id)) {
+        if (missUntil > 0 || !piLimited && !chain.gateEligibleForDispatch(source.id)) {
           this.observeRoute(source.id, 'request_refused', true);
           const detail = missUntil > 0
             ? 'no live model passed the model gate'
@@ -756,8 +784,9 @@ export class Sources {
       const release = automatic ? this.registeredRouter?.claimTrial(source.id) ?? (() => {}) : () => {};
       const admittedAt = (this.routing?.now ?? Date.now)();
       try {
+        policy?.dispatched(source.id);
         completion = automatic && chain
-          ? await dispatchGate.run(chain.gateContext(), async () => {
+          ? await dispatchGate.run(chain.gateContext(allowExperimental), async () => {
               const result = await this.attempt(source, payload, signal);
               chain.clearGateMiss(source.id);
               return result;
@@ -771,8 +800,9 @@ export class Sources {
           throw error;
         }
         const failure = error instanceof SourceError ? error : new SourceError('upstream', `Source ${source.id} failed`);
+        policy?.failed(source.id);
         if (automatic && chain && failure.diagnostics?.failureReason === 'request_model') {
-          chain.recordGateMiss(source.id);
+          if (!piLimited || !chain.experimentalModels || allowExperimental) chain.recordGateMiss(source.id);
           skipped.set(source.id, { detail: 'no live model passed the model gate' });
           if (!(routedFailure instanceof RequestError)) last = failure;
           continue;
@@ -791,6 +821,7 @@ export class Sources {
         }
         continue;
       } finally { release(); }
+      policy?.succeeded(source.id, completion, allowExperimental === true);
       if (completion.finishReason !== 'length') this.registeredRouter?.succeeded(source.id);
       console.error(`grunt source: ${source.id} answered model ${this.safeModel(request.model)}`);
       answeredBy.set(completion, source.id);

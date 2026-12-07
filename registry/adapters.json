@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-07T05:30:00Z",
+  "published": "2026-12-07T17:51:42Z",
   "adapters": [
     {
       "id": "opencode",
@@ -199,19 +199,6 @@
       "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On /login/device type the device code from this goal into the 'User code' boxes (one character each), press 'Continue', then 'Authorize'."
     },
     {
-      "id": "kenari",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.009090909090909092,
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:kenari",
-      "signup": "https://kenari.id/login",
-      "model": "ernie-5-5-flash-preview:free",
-      "hints": "On /overview open 'API Keys' (/keys). Press 'Buat API Key', type the supplied key_name in 'Label (opsional)', then open 'Pengaturan lanjutan', choose 'Model tertentu' and tick the checkbox 'ernie-5-5-flash-preview:free' (scroll to it; do not type into 'Cari model...'). Press 'Buat Key'. The new key is shown once: press its copy button so it is stored, then finish. Never press 'Ganti key' (rotate) or 'Cabut key' (revoke)."
-    },
-    {
       "id": "aperture-ai",
       "kind": "model",
       "tier": "experimental",
@@ -362,30 +349,6 @@
       }
     },
     {
-      "id": "zai",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.009090909090909092,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:openai",
-      "signup": "https://z.ai/model-api",
-      "model": "glm-4.5-flash",
-      "expires": "2027-02-28",
-      "hints": "Signup is blocked for Squire: if an account is already vaulted for z.ai, reuse its key and never create a second account. Log in on https://z.ai/model-api opens chat.z.ai/auth (Phone Number Login, Continue with Email, Continue with Github, Continue with Google). Email signup needs Name, Email, Password (8-64 characters, letters and numbers) and a verification widget that opens an Aliyun drag-slider (Please drag the slider to restore the complete image), which needs a human or a drag-capable browser; operate_solve_captcha reports no_challenge. Google sign-in asks for the Google account's 2-step prompt on a phone. Once signed in (no card needed), open https://z.ai/manage-apikey/apikey-list, create a Standard API key named with the supplied key_name, copy it so it is stored, and finish. Use only routes listed as Free on https://docs.z.ai/guides/overview/pricing; paid routes answer HTTP 429 code 1113 (insufficient balance or no resource package). Do not open Billing or subscribe.",
-      "declarative": {
-        "baseUrl": "https://api.z.ai",
-        "apiPath": "/api/paas/v4/chat/completions",
-        "zeroPriceCheck": "none",
-        "stream": true,
-        "disclosure": "Prompts and tool context are sent to Z.ai (Zhipu AI) on a route its pricing page lists as Free. Z.ai's privacy policy governs retention and use of API data; upstream retention and training guarantees are not independently verified.",
-        "policyVersion": "2026-12-02",
-        "policyUrl": "https://docs.z.ai/legal-agreement/privacy-policy",
-        "name": "Z.ai"
-      }
-    },
-    {
       "id": "cloudflare",
       "kind": "model",
       "tier": "experimental",
@@ -397,19 +360,6 @@
       "install": "builtin:cloudflare",
       "signup": "https://dash.cloudflare.com/profile/api-tokens",
       "model": "@cf/google/gemma-4-26b-a4b-it"
-    },
-    {
-      "id": "gemini",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.009090909090909092,
-      "modalities": [
-        "text",
-        "image"
-      ],
-      "install": "builtin:gemini",
-      "signup": "https://aistudio.google.com/apikey",
-      "model": "gemini-3.5-flash-lite"
     }
   ],
   "candidates": [
@@ -1034,6 +984,9 @@
     "alysis-code",
     "reflection-beam",
     "fikra",
-    "pollinations"
+    "pollinations",
+    "gemini",
+    "zai",
+    "kenari"
   ]
 }
