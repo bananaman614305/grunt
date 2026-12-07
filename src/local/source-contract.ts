@@ -463,7 +463,7 @@ export function guardToolCalls(
   const enforceExpected = options?.enforceExpectedToolCall !== false && request.expectedFunctionCall !== undefined;
   const expected = request.expectedFunctionCall;
   if (!result.calls?.length) {
-    if (enforceExpected) {
+    if (enforceExpected && !endingOf(result)?.toolChoiceFallback) {
       throw new SourceError('upstream', 'Source ignored required tool choice and returned no tool call', undefined, undefined, { failureReason: 'response_tools', httpStatus: 200 });
     }
     // A reply that says it ended in a tool call but carries none cannot be executed, and the client would treat the
@@ -511,7 +511,15 @@ export function guardToolCalls(
 // Content-free reply metadata. The guard uses normalized `finish` when the
 // adapter exposes client-owned tool calls through it. Diagnostics also retain
 // the exact allowlisted provider value, including protocol-specific reasons.
-export interface CompletionEnding { finish?: typeof diagnosticFinishReasons[number]; providerFinish?: typeof providerFinishReasons[number]; toolCalls?: boolean; reasoningTokens?: number }
+export interface CompletionEnding {
+  finish?: typeof diagnosticFinishReasons[number];
+  providerFinish?: typeof providerFinishReasons[number];
+  toolCalls?: boolean;
+  reasoningTokens?: number;
+  // An adapter may return plain text when its upstream tool cannot be represented
+  // by the selected client tool. A real call still has to satisfy tool choice.
+  toolChoiceFallback?: boolean;
+}
 // Kept beside the reply, not on it, so the Completion shape every client and test sees is unchanged.
 const endings = new WeakMap<Completion, CompletionEnding>();
 export function withEnding<T extends Completion>(reply: T, ending: CompletionEnding): T { endings.set(reply, ending); return reply; }

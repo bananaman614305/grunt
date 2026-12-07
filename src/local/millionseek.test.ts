@@ -105,58 +105,68 @@ it.each([
 it.each([{ ...answer(), model: 'unverified' }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 129 } }, { ...answer(), usage: { prompt_tokens: 20, completion_tokens: 2, cost: 1 } }])('rejects model, output-budget and charge attestation failures', async completion => {
   await recordDataSharingConsent(directory, ['millionseek']); await expect(source(transport({ completion })).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream' });
 });
-it('marks millionseek plain-chat-only and refuses tool definitions and tool history before network I/O', async () => {
+it('translates native OpenCode reads and replays Claude Code results as OpenCode tool history', async () => {
   await recordDataSharingConsent(directory, ['millionseek']);
-  const fetcher = transport();
+  const fetcher = transport({ completion: {
+    ...answer(),
+    choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [{
+      id: 'call-read', type: 'function',
+      function: { name: 'read', arguments: '{"filePath":"/tmp/opencode/abc/src/count.ts","offset":2,"limit":3}' }
+    }] } }]
+  } });
   const s = source(fetcher);
-  expect(s.supportsFunctionTools).toBe(false);
-  const tool = { type: 'function', function: { name: 'record_probe', parameters: { type: 'object', properties: { marker: { type: 'string' } }, required: ['marker'], additionalProperties: false } } };
-  await expect(s.complete({ ...req(), tools: [tool] }, AbortSignal.timeout(1000))).rejects.toMatchObject({
-    code: 'refused',
-    message: 'millionseek supports text only',
-    diagnostics: { failureReason: 'request_tools' }
-  });
-  await expect(s.complete({ ...claudeCodeRequest(0, 'millionseek'), cwd: directory }, AbortSignal.timeout(1000))).rejects.toMatchObject({
-    code: 'refused',
-    diagnostics: { failureReason: 'request_tools' }
-  });
-  const history = [
-    { role: 'user', content: 'run tool' },
-    { role: 'assistant', content: '', tool_calls: [{ id: 'call-1', type: 'function' as const, function: { name: 'record_probe', arguments: '{"marker":"ok"}' } }] },
-    { role: 'tool', content: 'ok', tool_call_id: 'call-1' }
+  const request = claudeCodeRequest(0, 'millionseek');
+  expect(s.supportsFunctionTools).toBe(true);
+  const reply = await s.complete(request, AbortSignal.timeout(1000));
+  expect(reply.calls).toEqual([{
+    id: 'call-read', type: 'function',
+    function: { name: 'Read', arguments: '{"file_path":"src/count.ts","offset":2,"limit":3}' }
+  }]);
+  const messages: ModelRequest['messages'] = [...request.messages,
+    { role: 'assistant', content: '', tool_calls: reply.calls! },
+    { role: 'tool', tool_call_id: 'call-read', content: '     2\treturn items.length + 1;' }
   ];
-  await expect(s.complete({ ...req(), messages: history }, AbortSignal.timeout(1000))).rejects.toMatchObject({
-    code: 'refused',
-    diagnostics: { failureReason: 'request_tools' }
-  });
-  expect(fetcher).not.toHaveBeenCalled();
+  await s.complete({ ...request, messages }, AbortSignal.timeout(1000));
+  const body = JSON.parse(String(fetcher.mock.calls.at(-1)?.[1]?.body));
+  expect(body.messages.slice(-2)).toEqual([
+    { role: 'assistant', content: '', tool_calls: [{
+      id: 'call-read', type: 'function', function: { name: 'read', arguments: '{"filePath":"src/count.ts","offset":2,"limit":3}' }
+    }] },
+    { role: 'tool', tool_call_id: 'call-read', content: '<path>src/count.ts</path>\n<type>file</type>\n<content>\n2: return items.length + 1;\n</content>' }
+  ]);
+  await s.close();
+});
 
-  const sources = new Sources([s]);
+it('advertises the translated MillionSeek route for coding and preserves plain chat', async () => {
+  await recordDataSharingConsent(directory, ['millionseek']);
+  const sources = new Sources([source(transport())]);
+  const app = createLocalApp(sources);
   try {
-    const app = createLocalApp(sources);
-    const toolRes = await app.request('http://localhost:8788/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'millionseek', messages: req().messages, tools: [tool], tool_choice: 'required' })
-    });
-    expect(toolRes.status).toBe(424);
-    expect(fetcher).not.toHaveBeenCalled();
-
-    const chatRes = await app.request('http://localhost:8788/v1/chat/completions', {
+    const reply = await app.request('http://localhost:8788/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: 'millionseek', messages: req().messages })
     });
-    expect(chatRes.status).toBe(200);
-    const statusRes = await app.request('http://localhost:8788/v1/status');
-    expect(statusRes.status).toBe(200);
-    const statusBody = await statusRes.json() as { sources: { id: string; routable?: boolean; supportsFunctionTools?: boolean; toolRoutable?: boolean }[] };
-    expect(statusBody.sources).toContainEqual(expect.objectContaining({
-      id: 'millionseek',
-      routable: true,
-      supportsFunctionTools: false,
-      toolRoutable: false
-    }));
+    expect(reply.status).toBe(200);
+    await expect(reply.json()).resolves.toMatchObject({ choices: [{ message: { content: 'Hello' } }] });
+    const read = { type: 'function', function: { name: 'read', parameters: {
+      type: 'object', properties: { path: { type: 'string' } }, required: ['path']
+    } } };
+    const fallback = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'millionseek', messages: req().messages, tools: [read],
+        tool_choice: { type: 'function', function: { name: 'read' } } })
+    });
+    expect(fallback.status).toBe(200);
+    await expect(fallback.json()).resolves.toMatchObject({
+      choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }]
+    });
+    const status = await app.request('http://localhost:8788/v1/status');
+    expect(status.status).toBe(200);
+    await expect(status.json()).resolves.toMatchObject({ sources: [expect.objectContaining({
+      id: 'millionseek', routable: true, supportsFunctionTools: true, toolRoutable: true
+    })] });
   } finally {
     await sources.close();
   }
