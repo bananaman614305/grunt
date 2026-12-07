@@ -1641,18 +1641,20 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
     // transport and login contracts ship with the executable that implements them.
     let declarative = migration ?? fallback;
     let resolvedModel = model;
-    if (adapter.id === 'darus' && model === bundled?.model) {
-      // Older feeds pin the wire alias and may still carry the old gateway.
+    let resolvedModels = adapter.models;
+    if ((adapter.id === 'darus' || adapter.id === 'aperture-ai') && model === bundled?.model) {
+      // Older feeds pin the wire alias and may still carry an older gateway or model.
       const catalogModel = fallback.catalog?.equals?.id;
       if (typeof catalogModel === 'string') {
         resolvedModel = catalogModel;
+        if (resolvedModels) resolvedModels = [catalogModel];
         if (declarative.catalog?.equals?.id !== resolvedModel) declarative = fallback;
       }
     }
     // A legacy feed cannot extend the promotion baked into the client.
     const expires = [adapter.expires, bundled?.expires ?? retiredDefaults?.expires]
       .filter((day): day is string => day !== undefined).sort()[0];
-    return { ...adapter, model: resolvedModel, signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
+    return { ...adapter, model: resolvedModel, ...(resolvedModels ? { models: resolvedModels } : {}), signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
   });
   return changed ? { ...registry, adapters } : registry;
 }

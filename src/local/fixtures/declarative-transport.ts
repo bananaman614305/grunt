@@ -66,14 +66,14 @@ export function migratedAdapter(id: string) {
     const adapter = resolveRegistryMigrations(withLegacyAdapters([id])).adapters.find(entry => entry.id === id);
     if (isDeclarativeAdapter(adapter)) return adapter;
   }
+  const active = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
+  if (isDeclarativeAdapter(active)) return active;
   const original = retiredAdapters.find(entry => entry.id === id);
   if (original) {
     const declarative = bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id];
     if (declarative && original.model) return { ...original, install: DECLARATIVE_OPENAI_INSTALL, declarative } as DeclarativeAdapter;
   }
-  const adapter = resolveRegistryMigrations(bundledRegistry).adapters.find(entry => entry.id === id);
-  if (!isDeclarativeAdapter(adapter)) throw new Error(`Missing declarative adapter ${id}`);
-  return adapter;
+  throw new Error(`Missing declarative adapter ${id}`);
 }
 
 // Historical provider tests install their own registry. Production never reads these entries.

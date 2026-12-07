@@ -23,17 +23,16 @@ async function directory(approved = true) {
 }
 const image = { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } };
 const tool = { type: 'function', function: { name: 'record_code', parameters: { type: 'object', properties: { code: { type: 'string' } } } } };
-const body = { model: 'grunt', max_tokens: 512, tools: [tool], messages: [{ role: 'user', content: [{ type: 'text', text: 'Record the code.' }, image] }] };
-// Workers AI streams null for unchanged fields, including tool-call id and name.
+const imageBody = { model: 'grunt', max_tokens: 512, messages: [{ role: 'user', content: [{ type: 'text', text: 'Read the code.' }, image] }] };
+// Workers AI streams null for unchanged fields.
 const frame = (delta: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
   `data: ${JSON.stringify({ model: CLOUDFLARE_GEMMA, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason: null, ...extra }] })}\n\n`;
-const toolStream = (model = CLOUDFLARE_GEMMA) => new Response([
+const textStream = (model = CLOUDFLARE_GEMMA) => new Response([
   frame({ role: 'assistant', content: '', reasoning_content: null }).replace(CLOUDFLARE_GEMMA, model),
   frame({ reasoning_content: 'The image shows K7Q4.' }),
-  frame({ role: null, content: null, tool_calls: [{ id: 'call_1', index: 0, type: 'function', function: { name: 'record_code', arguments: '' } }] }),
-  frame({ role: null, content: null, tool_calls: [{ id: null, index: 0, type: 'function', function: { name: null, arguments: '{"code": "K7Q4"}' } }] }),
-  frame({}, { finish_reason: 'tool_calls' }),
-  `data: ${JSON.stringify({ model: CLOUDFLARE_GEMMA, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 390, completion_tokens: 118, neurons: 6.76 } })}\n\n`,
+  frame({ role: null, content: 'K7Q4' }),
+  frame({}, { finish_reason: 'stop' }),
+  `data: ${JSON.stringify({ model: CLOUDFLARE_GEMMA, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 390, completion_tokens: 118, neurons: 6.76 } })}\n\n`,
   'data: [DONE]\n\n'
 ].join(''), { headers: { 'Content-Type': 'text/event-stream' } });
 
@@ -41,30 +40,42 @@ it('includes Cloudflare from the configured pool', () => {
   expect(configure({}).sources.some(source => source.id === 'cloudflare')).toBe(true);
 });
 
-it('routes an explicit image and tool request through the historical Workers AI adapter', async () => {
+it('routes an explicit image request through the historical Workers AI adapter and refuses tool requests locally', async () => {
   const path = await directory(); await writeCloudflareGrant(grant, path);
-  const fetcher = vi.fn<typeof fetch>(async () => toolStream());
-  const sources = new Sources([new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: path, fetcher })], { registry: historicalRegistry });
+  const fetcher = vi.fn<typeof fetch>(async () => textStream());
+  const cf = new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: path, fetcher });
+  expect(cf.supportsFunctionTools).toBe(false);
+  const sources = new Sources([cf], { registry: historicalRegistry });
   try {
-    const response = await createLocalApp(sources).request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, model: 'cloudflare' })
+    const app = createLocalApp(sources);
+    const toolResponse = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...imageBody, tools: [tool], model: 'cloudflare' })
+    });
+    expect(toolResponse.status).toBe(400);
+    await expect(toolResponse.json()).resolves.toMatchObject({
+      error: { type: 'invalid_request_error', message: expect.stringContaining('refused this conversation\'s tool definitions or tool history locally') }
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+
+    const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...imageBody, model: 'cloudflare' })
     });
     expect(response.status).toBe(200); expect(response.headers.get('x-grunt-source')).toBe('cloudflare');
-    const reply = await response.json() as { choices: { message: { tool_calls: { id: string; function: unknown }[] }; finish_reason: string }[] };
-    expect(reply.choices[0]!.finish_reason).toBe('tool_calls');
-    expect(reply.choices[0]!.message.tool_calls).toEqual([expect.objectContaining({ function: { name: 'record_code', arguments: '{"code": "K7Q4"}' } })]);
+    const reply = await response.json() as { choices: { message: { content: string }; finish_reason: string }[] };
+    expect(reply.choices[0]!.finish_reason).toBe('stop');
+    expect(reply.choices[0]!.message.content).toBe('K7Q4');
     expect(fetcher.mock.calls[0]![0]).toBe(chat);
     const init = fetcher.mock.calls[0]![1]!;
     expect(new Headers(init.headers).get('Authorization')).toBe('Bearer synthetic-grant');
     const sent = JSON.parse(String(init.body));
-    expect(sent).toMatchObject({ model: CLOUDFLARE_GEMMA, tools: [tool], max_tokens: 512 });
+    expect(sent).toMatchObject({ model: CLOUDFLARE_GEMMA, max_tokens: 512 });
     expect(sent.messages.at(-1).content).toContainEqual(image);
   } finally { await sources.close(); }
 });
 
 it('does not credit a different model to the pinned Gemma route', async () => {
   const path = await directory(); await writeCloudflareGrant(grant, path);
-  const source = new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: path, fetcher: async () => toolStream('@cf/qwen/qwen3-30b-a3b-fp8') });
+  const source = new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: path, fetcher: async () => textStream('@cf/qwen/qwen3-30b-a3b-fp8') });
   await expect(source.complete({ model: 'grunt', messages: [{ role: 'user', content: 'hi' }], tools: [], cwd: path, stream: false }, AbortSignal.timeout(1000)))
     .rejects.toMatchObject({ code: 'upstream' });
 });

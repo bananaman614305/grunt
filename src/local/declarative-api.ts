@@ -66,6 +66,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const MODELS_MAX_BYTES = 2 * 1024 * 1024;
 const COMPLETION_MAX_BYTES = 4 * 1024 * 1024;
 const MONETARY_KEY_PATTERN = /(?:^|[_-])(?:cost|price|pricing|fee|fees|rate|rates|charge|charged|charges|usd|cents|billed|billing|credit|credits|multiplier|per_1m|per_1k|per_token|per_million)(?:$|[_-])/i;
+const NON_MONETARY_RATE_KEYS = new Set(['win_rate']);
 const PRICING_METADATA_KEYS = new Set(['unit', 'currency']);
 const PRICING_PRIMARY_KEYS = new Set(['prompt', 'completion', 'input', 'output', 'request', 'token', 'input_token', 'output_token']);
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
@@ -222,7 +223,7 @@ export function hasNonZeroMonetaryField(value: unknown, insideMonetary = false, 
   }
   for (const [key, fieldValue] of Object.entries(value as Record<string, unknown>)) {
     if (fieldValue === undefined || fieldValue === null) continue;
-    const monetary = insideMonetary || MONETARY_KEY_PATTERN.test(key);
+    const monetary = insideMonetary || !NON_MONETARY_RATE_KEYS.has(key.toLowerCase()) && MONETARY_KEY_PATTERN.test(key);
     if (typeof fieldValue === 'object') {
       if (hasNonZeroMonetaryField(fieldValue, monetary, depth + 1)) return true;
       continue;
@@ -515,11 +516,13 @@ export function bundledDeclarativeEntry(id: string): DeclarativeAdapter | undefi
 }
 
 // Declarative OpenAI adapters kept plain-chat-only because their upstreams
-// fail coding function-tool routing (ignored required/named tool_choice or
-// tool-turn timeouts/empty completions). Kept code-side rather than as a new
-// field in registry/adapters.json or v8/registry.json so released daemons
-// enforcing DECLARATIVE_FIELDS continue to validate published feeds.
+// fail coding function-tool routing (ignored required/named tool_choice,
+// tool-turn timeouts/empty completions, or raw chain-of-thought text instead
+// of tool calls). Kept code-side rather than as a new field in
+// registry/adapters.json or v8/registry.json so released daemons enforcing
+// DECLARATIVE_FIELDS continue to validate published feeds.
 export const CHAT_ONLY_DECLARATIVE_ADAPTERS: ReadonlySet<string> = new Set([
+  'cloudflare',
   'exaone',
   'millionseek'
 ]);

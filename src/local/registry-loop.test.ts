@@ -30,8 +30,12 @@ function baseRegistry(): Registry {
   return structuredClone(publishedRegistry(bundledRegistry, Date.parse('2026-12-03T00:00:00.000Z')));
 }
 
-function healthyAdapterCatalog(target: { model?: string; models?: string[] }) {
-  const models = target.models ?? (target.model ? [target.model] : []);
+function healthyAdapterCatalog(target: { id?: string; install?: string; model?: string; models?: string[] }, registry?: Registry) {
+  const migration = target.id && target.install === `builtin:${target.id}`
+    ? registry?.declarativeMigrations?.[target.id] ?? registry?.openAiMigrations?.[target.id]
+    : undefined;
+  const migratedModel = typeof migration?.catalog?.equals?.id === 'string' ? migration.catalog.equals.id : undefined;
+  const models = migratedModel ? [migratedModel] : target.models ?? (target.model ? [target.model] : []);
   return { status: 'ok', http: 200, models, free: [] };
 }
 
@@ -54,7 +58,10 @@ it.each([
   { status: 'ok', models: ['z-ai/glm-5.4', 'deepseek-ai/DeepSeek-V4.1-Flash'], retired: false, route: 'runcrate' },
   // The pool model is listed but its published context is below the 128K floor.
   { status: 'ok', models: ['deepseek-ai/DeepSeek-V4.1-Flash'], contexts: { 'deepseek-ai/DeepSeek-V4.1-Flash': 65536 }, retired: true, route: 'runcrate' },
-  { status: 'ok', models: ['deepseek-ai/DeepSeek-V4.1-Flash'], contexts: { 'deepseek-ai/DeepSeek-V4.1-Flash': 128000 }, retired: false, route: 'runcrate' }
+  { status: 'ok', models: ['deepseek-ai/DeepSeek-V4.1-Flash'], contexts: { 'deepseek-ai/DeepSeek-V4.1-Flash': 128000 }, retired: false, route: 'runcrate' },
+  // Migrated builtin adapters resolve catalog.equals.id rather than the legacy wire alias.
+  { status: 'ok', models: ['baidu/ernie-5.5-flash-preview:free'], retired: true, route: 'aperture-ai' },
+  { status: 'ok', models: ['nvidia/nemotron-3.5-lightning:free'], retired: false, route: 'aperture-ai' }
 ])('reports retirement only on a complete catalog with no model from the route pool (%j)', async ({ route = 'kilo', ...fixture }) => {
   const registry = baseRegistry();
   const before = structuredClone(registry);
@@ -793,7 +800,7 @@ describe('CLI compatibility and structured runner output', () => {
     const registry = baseRegistry();
     const axforge = registry.candidates!.find(candidate => candidate.id === 'axforge')!;
     expect(axforge.blockedGate?.reason).toBe('card');
-    const fixtures = Object.fromEntries(registry.adapters.map(adapter => [adapter.id, healthyAdapterCatalog(adapter)]));
+    const fixtures = Object.fromEntries(registry.adapters.map(adapter => [adapter.id, healthyAdapterCatalog(adapter, registry)]));
     const originalRegistry = JSON.stringify(registry);
     await writeFile(registryPath, originalRegistry);
     const sweep = (date: string, probes = {}) => JSON.parse(execFileSync(process.execPath, [
@@ -828,7 +835,7 @@ describe('CLI compatibility and structured runner output', () => {
     const registry = baseRegistry();
     const axforge = registry.candidates!.find(candidate => candidate.id === 'axforge')!;
     const oldGate = axforge.blockedGate!;
-    const fixtures = Object.fromEntries(registry.adapters.map(adapter => [adapter.id, healthyAdapterCatalog(adapter)]));
+    const fixtures = Object.fromEntries(registry.adapters.map(adapter => [adapter.id, healthyAdapterCatalog(adapter, registry)]));
     const sweep = (date: string, reportPath: string) => JSON.parse(execFileSync(process.execPath, [
       '--import', 'tsx', 'scripts/registry-drift-check.mjs', '--registry', registryPath, '--history', historyPath,
       '--report', reportPath, '--date', date, '--fixtures', JSON.stringify(fixtures)
@@ -862,7 +869,7 @@ describe('CLI compatibility and structured runner output', () => {
     const publishedGate = axforge.blockedGate!;
     expect(publishedGate.reason).toBe('card');
     const observedGate = { reason: 'phone', checkedAt: publishedGate.checkedAt };
-    const fixtures = Object.fromEntries(registry.adapters.map(adapter => [adapter.id, healthyAdapterCatalog(adapter)]));
+    const fixtures = Object.fromEntries(registry.adapters.map(adapter => [adapter.id, healthyAdapterCatalog(adapter, registry)]));
     const sweep = (date: string, probes = {}) => JSON.parse(execFileSync(process.execPath, [
       '--import', 'tsx', 'scripts/registry-drift-check.mjs', '--registry', registryPath, '--history', historyPath,
       '--report', join(dir, `${date}.json`), '--date', date, '--fixtures', JSON.stringify(fixtures), '--probes', JSON.stringify(probes)

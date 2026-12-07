@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { emitStreamText, NO_TOOL_SOURCE, PoolExhaustedError, RequestError, Sources, replayTimeout, requestRefusal, SourceError } from './source.js';
 import { COLD_POOL_PROBE_BUDGET_MS, RETIRE_AFTER_FAILURES, StickyRouter } from './routing.js';
+import { SourceStatus } from './source-status.js';
 import { AVAILABILITY_POSITIVE_MS } from './source-availability.js';
 import type { ModelRequest, Source } from './source.js';
 import { bundledRegistry, isDeclarativeAppAdapter, resolveRegistryMigrations } from '../registry.js';
@@ -1374,4 +1375,93 @@ it('selects among eligible idle hedge backups with Thompson posterior rather tha
     releasePrimary();
     await pool.close();
   }
+});
+
+it('unpins session stickiness and rotates away after a length-truncated reply, falling back only when no other route is eligible (R1)', async () => {
+  let now = 10_000;
+  const a = source('opencode'), b = source('kilo');
+  vi.mocked(a.complete).mockResolvedValueOnce({ text: 'partial', finishReason: 'length' });
+  vi.mocked(b.complete)
+    .mockResolvedValueOnce({ text: 'kilo clean', finishReason: 'stop' })
+    .mockResolvedValueOnce({ text: 'kilo sticky', finishReason: 'stop' })
+    .mockResolvedValueOnce({ text: 'kilo truncated', finishReason: 'length' })
+    .mockResolvedValueOnce({ text: 'kilo sole fallback', finishReason: 'stop' });
+  const observation = new SourceStatus([a.id, b.id], () => now);
+  let activeRegistry = launchRegistry;
+  const router = new StickyRouter([a, b], { registry: () => activeRegistry, random: () => 0, now: () => now, observation });
+  const succeededSpy = vi.spyOn(router, 'succeeded');
+  try {
+    const turn1 = await router.complete({ ...request, sessionId: 'compaction-session' }, AbortSignal.timeout(1000));
+    expect(turn1).toEqual({ text: 'partial', finishReason: 'length' });
+    expect(observation.localEvidence(a.id).wins).toBe(0);
+    expect(succeededSpy).not.toHaveBeenCalled();
+
+    // Turn 2 on the same session rotates to b even though random() === 0 would pick a.
+    now += 1000;
+    const turn2 = await router.complete({ ...request, sessionId: 'compaction-session' }, AbortSignal.timeout(1000));
+    expect(turn2).toEqual({ text: 'kilo clean', finishReason: 'stop' });
+    expect(succeededSpy).toHaveBeenCalledExactlyOnceWith(b.id);
+    expect(observation.localEvidence(b.id).wins).toBeGreaterThan(0);
+
+    // Turn 3 stays sticky-pinned to b after its clean completion.
+    now += 1000;
+    const turn3 = await router.complete({ ...request, sessionId: 'compaction-session' }, AbortSignal.timeout(1000));
+    expect(turn3).toEqual({ text: 'kilo sticky', finishReason: 'stop' });
+    expect(a.complete).toHaveBeenCalledOnce();
+    expect(b.complete).toHaveBeenCalledTimes(2);
+
+    // When b truncates and is the only eligible route left, the next turn falls back to b instead of throwing PoolExhausted.
+    activeRegistry = { ...launchRegistry, adapters: [launchRegistry.adapters[1]!] };
+    now += 1000;
+    const turn4 = await router.complete({ ...request, sessionId: 'compaction-session' }, AbortSignal.timeout(1000));
+    expect(turn4).toEqual({ text: 'kilo truncated', finishReason: 'length' });
+    now += 1000;
+    const turn5 = await router.complete({ ...request, sessionId: 'compaction-session' }, AbortSignal.timeout(1000));
+    expect(turn5).toEqual({ text: 'kilo sole fallback', finishReason: 'stop' });
+    expect(b.complete).toHaveBeenCalledTimes(4);
+  } finally { await router.close(); }
+});
+
+it('keeps explicitly named routes reachable after returning a length-truncated reply', async () => {
+  const a = source('opencode'), b = source('kilo');
+  vi.mocked(a.complete)
+    .mockResolvedValueOnce({ text: 'partial explicit', finishReason: 'length' })
+    .mockResolvedValueOnce({ text: 'second explicit', finishReason: 'stop' });
+  const router = new StickyRouter([a, b], { registry: () => launchRegistry, random: () => 0 });
+  const succeededSpy = vi.spyOn(router, 'succeeded');
+  try {
+    expect(await router.complete({ ...request, model: 'opencode', sessionId: 'explicit-trunc' }, AbortSignal.timeout(1000)))
+      .toEqual({ text: 'partial explicit', finishReason: 'length' });
+    expect(succeededSpy).not.toHaveBeenCalled();
+    expect(await router.complete({ ...request, model: 'opencode', sessionId: 'explicit-trunc' }, AbortSignal.timeout(1000)))
+      .toEqual({ text: 'second explicit', finishReason: 'stop' });
+    expect(succeededSpy).toHaveBeenCalledExactlyOnceWith('opencode');
+    expect(b.complete).not.toHaveBeenCalled();
+  } finally { await router.close(); }
+});
+
+it('does not promote a trial-gated route out of its refusal hold on a length-truncated reply', async () => {
+  let now = 10_000;
+  const trialRoute = source('opencode');
+  vi.mocked(trialRoute.complete)
+    .mockResolvedValueOnce({ text: 'partial trial', finishReason: 'length' })
+    .mockResolvedValueOnce({ text: 'clean trial', finishReason: 'stop' });
+  const singleRegistry = { ...launchRegistry, adapters: [launchRegistry.adapters[0]!] };
+  const observation = new SourceStatus([trialRoute.id], () => now);
+  await observation.failureBackoff(trialRoute.id, new SourceError('refused', 'trial hold'), 10, false);
+  now += 11_000;
+  const router = new StickyRouter([trialRoute], { registry: () => singleRegistry, random: () => 0, now: () => now, observation });
+  const succeededSpy = vi.spyOn(router, 'succeeded');
+  try {
+    expect(await router.complete({ ...request, sessionId: 'trial-trunc' }, AbortSignal.timeout(1000)))
+      .toEqual({ text: 'partial trial', finishReason: 'length' });
+    expect(succeededSpy).not.toHaveBeenCalled();
+    expect(observation.routingBackoff(trialRoute.id)).toBeDefined();
+
+    now += 1000;
+    expect(await router.complete({ ...request, sessionId: 'trial-trunc' }, AbortSignal.timeout(1000)))
+      .toEqual({ text: 'clean trial', finishReason: 'stop' });
+    expect(succeededSpy).toHaveBeenCalledExactlyOnceWith(trialRoute.id);
+    expect(observation.routingBackoff(trialRoute.id)).toBeUndefined();
+  } finally { await router.close(); }
 });
