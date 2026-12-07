@@ -12,6 +12,7 @@ import {
 } from '../../scripts/registry-drift-check.mjs';
 import { bundledRegistry, publishedRegistry, validateRegistry } from '../registry.js';
 import type { Registry } from '../registry.js';
+import { historicalAdapter } from './fixtures/declarative-transport.js';
 
 const DAY_MS = 24 * 3_600_000;
 const tempDirs: string[] = [];
@@ -627,7 +628,9 @@ describe('two-speed eviction and retired catalog re-entry', () => {
     // Live endpoint change before retirement: zai has a static publicModels fallback,
     // so re-entry must probe the migrated live endpoint recorded in sweep history instead.
     const registry = baseRegistry();
-    const zai = registry.adapters.find(entry => entry.id === 'zai')!;
+    const zai = historicalAdapter('zai');
+    registry.retired = registry.retired?.filter(id => id !== zai.id) ?? [];
+    registry.adapters.push(zai);
     registry.modelFamilies!.push({ family: 'Historical Z.ai', aliases: [zai.model!] });
     zai.declarative = {
       ...zai.declarative!,

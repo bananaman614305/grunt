@@ -51,6 +51,7 @@ export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   finishReason?: typeof diagnosticFinishReasons[number]; hadToolCalls?: boolean; reasoningTokens?: number;
   providerFinishReason?: typeof providerFinishReasons[number];
   caller?: string; endpoint?: 'chat' | 'messages' | 'responses';
+  scoredPoolDepth?: number; sessionExhaustionMs?: number;
   promptBytes?: number; responseBytes?: number; maxOutputTokens?: number; lastProgressAt?: number;
   phase?: typeof requestPhases[number];
   account?: typeof accountSlots[number];
@@ -81,6 +82,8 @@ export interface DiagnosticContext {
   errorCode?: DiagnosticEvent['errorCode'];
   // Grunt's own pacing or busy guard ended the request, not a provider limit.
   localLimit?: 'local_pacing' | 'local_busy';
+  scoredPoolDepth?: number;
+  sessionExhaustionMs?: number;
   actor?: DiagnosticEvent['actor'];
   workerId?: string;
 }
@@ -156,6 +159,10 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
   if (result.type === 'request.start' && typeof v.caller === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(v.caller)
     && !secret.test(v.caller) && !/^(sk-|gsk-|nvapi-|xox[baprs]-|eyj)/.test(v.caller)) result.caller = v.caller;
   if (member(['chat', 'messages', 'responses'] as const, v.endpoint)) result.endpoint = v.endpoint;
+  if (result.type === 'request.finish') {
+    if (integer(v.scoredPoolDepth)) result.scoredPoolDepth = v.scoredPoolDepth;
+    if (integer(v.sessionExhaustionMs)) result.sessionExhaustionMs = v.sessionExhaustionMs;
+  }
   for (const field of ['promptBytes', 'responseBytes', 'maxOutputTokens'] as const) if (integer(v[field])) result[field] = v[field];
   if (integer(v.lastProgressAt) && v.lastProgressAt <= 8640000000000000) result.lastProgressAt = v.lastProgressAt;
   if (result.type === 'attempt.finish') {

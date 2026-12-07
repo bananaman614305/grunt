@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -332,6 +332,8 @@ describe('dependency-hints', () => {
       expect(vibeErr!.message).toContain('astral.sh/uv');
       expect(setupFailureReason(vibeErr)).toBe('requires uv or a newer Python');
 
+      // Use an empty Grunt-managed install even on machines with Hermes installed globally.
+      await mkdir(join(dir, 'nous-client'));
       const nousErr = await setupNous({
         directory: dir,
         notify: () => {}

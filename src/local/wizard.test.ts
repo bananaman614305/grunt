@@ -371,7 +371,7 @@ it('enables active sources in unattended default setup without asking and skips 
   const actions = stubActions([], { approveDataSharing });
   await wizard(undefined, actions);
   expect(actions.setupFallbacks).toHaveBeenCalledWith(expect.objectContaining({ adapters: defaultIds() }));
-  expect(await readDataSharingConsent(consentDir, ['nous', 'kenari'])).toEqual(['kenari']);
+  expect(await readDataSharingConsent(consentDir, ['nous', 'kenari'])).toEqual([]);
   const add = stubActions([]);
   await expect(wizard('nous', add, { force: true })).rejects.toThrow('free offer is retired');
   expect(add.connectSquire).not.toHaveBeenCalled();
@@ -429,9 +429,10 @@ it('groups consent for active providers and excludes retired Gödel from setup',
   const actions = stubActions([], { approveDataSharing: approve });
   await wizard(undefined, actions);
   expect(approve).toHaveBeenCalledTimes(1);
-  expect(approve.mock.calls[0]?.[0].providers).toContain('kenari');
-  expect(await readDataSharingConsent(consentDir, ['kenari', 'goedel'])).toEqual(['kenari']);
-  expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).toContain('kenari');
+  expect(approve.mock.calls[0]?.[0].providers).toContain('numes');
+  expect(await readDataSharingConsent(consentDir, ['numes', 'goedel', 'kenari'])).toEqual(['numes']);
+  expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).toContain('numes');
+  expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).not.toContain('kenari');
   expect(actions.setupFallbacks.mock.calls[0]?.[0].adapters).not.toContain('goedel');
   const add = stubActions([]);
   await expect(wizard('goedel', add)).rejects.toThrow('goedel: free offer is retired');
