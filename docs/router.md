@@ -273,8 +273,9 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   It also checks correlated tool-result continuation in a coding sequence.
   With `--model`, every turn must stream its first content, reasoning or tool
   delta in under ten seconds. With `--source`, every turn must finish in under
-  thirty seconds, because the tool pipe holds back output until the whole
-  upstream reply is in. Use the report for the exact model and adapter
+  thirty seconds. BeatAPI has sixty seconds because it buffers the whole reply,
+  verifies the account balance, and has measured healthy tool replies above
+  forty seconds. Use the report for the exact model and adapter
   that were tested.
 - **Images.** A request with an image in the newest user message or a tool
   result that the assistant has yet to act on requires an adapter that supports

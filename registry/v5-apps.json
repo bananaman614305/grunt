@@ -77,7 +77,7 @@
           }
         },
         "seedFiles": {
-          ".hermes/config.yaml": "model:\n  provider: nous\n  default: upstage/solar-mini-4-5:free\nsecurity:\n  tirith_enabled: false\n  allow_lazy_installs: false\nauxiliary:\n  title_generation:\n    enabled: false\ndisplay:\n  show_reasoning: false\n  compact: true\n"
+          ".hermes/config.yaml": "model:\n  provider: nous\n  default: upstage/solar-mini-4-5:free\n  context_length: 524288\nsecurity:\n  tirith_enabled: false\n  allow_lazy_installs: false\nauxiliary:\n  title_generation:\n    enabled: false\ndisplay:\n  show_reasoning: false\n  compact: true\n"
         },
         "env": {
           "NO_COLOR": "1",

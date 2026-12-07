@@ -98,6 +98,8 @@ it.each([
   // Grunt's tool pipe sends nothing until the whole upstream reply is in, so grunt routes are timed on the whole reply.
   { mode: 'grunt', replyMs: 15_000, qualified: true, failure: undefined },
   { mode: 'grunt', replyMs: 31_000, qualified: false, failure: 'Whole reply took 30 seconds or more' },
+  { mode: 'beatapi', replyMs: 41_460, qualified: true, failure: undefined },
+  { mode: 'beatapi', replyMs: 60_000, qualified: false, failure: 'Whole reply took 60 seconds or more' },
   { mode: 'api', replyMs: 15_000, qualified: false, failure: 'First token took 10 seconds or more' }
 ] as const)('times $mode routes that answer in $replyMs ms', async ({ mode, replyMs, qualified, failure }) => {
   let clock = 0;
@@ -109,11 +111,11 @@ it.each([
       clock += replyMs;
       if (mode === 'api') return response;
       const headers = new Headers(response.headers);
-      headers.set('x-grunt-source', 'hermes');
+      headers.set('x-grunt-source', mode === 'beatapi' ? 'beatapi' : 'hermes');
       headers.set('x-grunt-adapter-sha256', 'a'.repeat(64));
       return new Response(response.body, { headers });
     };
-    const target = mode === 'grunt' ? { source: 'hermes' } : { model: 'fixture' };
+    const target = mode === 'api' ? { model: 'fixture' } : { source: mode === 'beatapi' ? 'beatapi' : 'hermes' };
     const result = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', ...target, fetcher });
     expect(result.qualified).toBe(qualified);
     expect(result.turns[0]).toEqual(expect.objectContaining({ elapsedMs: replyMs, passed: qualified }));
