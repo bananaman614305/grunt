@@ -33,6 +33,31 @@ it.each<Completion>([
   await expect(status.complete(source, input, AbortSignal.timeout(1000))).resolves.toEqual(reply);
 });
 
+it('does not reward Thompson Sampling or clear routing holds on a length-truncated reply while preserving reply and anomaly reporting', async () => {
+  let now = 10_000;
+  const feedback = vi.fn();
+  const complete = vi.fn<Source['complete']>()
+    .mockResolvedValueOnce({ text: 'Partial summary', finishReason: 'length' })
+    .mockResolvedValueOnce({ text: 'Complete summary', finishReason: 'stop' });
+  const source = { ...fake('zro'), complete };
+  const status = new SourceStatus([source.id], () => now);
+  status.setFeedback(feedback);
+  await status.failureBackoff('zro', new SourceError('refused', 'temporary refusal'), 10, false);
+  now += 11_000;
+
+  expect(status.localEvidence('zro').wins).toBe(0);
+  await expect(status.complete(source, request, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'Partial summary', finishReason: 'length' });
+  expect(feedback).toHaveBeenLastCalledWith('zro', 'ok', expect.any(Number), false, expect.any(Number), undefined, false, true);
+  expect(status.localEvidence('zro').wins).toBe(0);
+  expect(status.routingBackoff('zro')).toBeDefined();
+
+  now += 1_000;
+  await expect(status.complete(source, request, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'Complete summary', finishReason: 'stop' });
+  expect(feedback).toHaveBeenLastCalledWith('zro', 'ok', expect.any(Number), false, expect.any(Number), undefined, false, false);
+  expect(status.localEvidence('zro').wins).toBeGreaterThan(0);
+  expect(status.routingBackoff('zro')).toBeUndefined();
+});
+
 it('serves a cached status without probes, inference, private content, or mutable snapshot references', async () => {
   const source = fake('kilo'), sources = new Sources([source], { registry: () => registry }, new Set(['apinex']));
   const app = createLocalApp(sources);

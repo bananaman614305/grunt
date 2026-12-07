@@ -59,7 +59,7 @@ const recoveryBudgetFailures = new WeakSet<SourceError>();
 interface SkipCounts { limited: number; unconfigured: number; errored: number; local: number; localReason?: LocalLimit }
 export interface RoutingOptions { fleetPrior?: (id: string) => Prior | undefined; experimentalModels?: boolean; hedgeAfterMs?: number; failedAttemptBudgetMs?: number; coldProbeBudgetMs?: number; sessionIdleTtlMs?: number; scheduleRecovery?: (id: string, at: number) => void; registry: () => Registry; localOptIns?: ReadonlySet<string>; unrouted?: ReadonlySet<string>; random?: () => number; now?: () => number; pending?: ReadonlySet<string>; disabled?: ReadonlySet<string>; observation?: SourceStatus; attempt?: (source: Source, request: ModelRequest, signal: AbortSignal) => Promise<Completion>; observe?: (source: string, reason: NonNullable<DiagnosticEvent['reason']>, skipped?: boolean) => void; observeEligible?: (source: string, at: number) => void; dropped?: (source: string) => void }
 interface Task {
-  source?: string; original: string; switched: boolean; busy: boolean;
+  source?: string; lastTruncatedSource?: string; original: string; switched: boolean; busy: boolean;
   lastUsedAt: number;
 }
 // metadataDenied: an admission read said no and the route has not answered a real request since its last real
@@ -797,9 +797,10 @@ export class StickyRouter {
         }
         const boundCandidate = eligible.find(candidate => candidate.source.id === task.source);
         const boundMain = boundCandidate !== undefined;
-        // When only metadata-denied routes are ready while fresh probes are still in flight,
-        // wait briefly so a healthy route can join the draw before falling back to them.
-        if (!boundMain && eligible.every(candidate => candidate.metadataDenied) && unknownCandidates.length && this.availability.hasPending()) {
+        // When only metadata-denied or just-truncated routes are ready while fresh probes are still in flight,
+        // wait briefly so a healthy alternative route can join the draw before falling back to them.
+        const avoidingTruncated = !explicit && task.lastTruncatedSource !== undefined;
+        if (!boundMain && eligible.every(candidate => candidate.metadataDenied || (avoidingTruncated && candidate.source.id === task.lastTruncatedSource)) && unknownCandidates.length && this.availability.hasPending()) {
           const pending = unknownCandidates.some(candidate => this.availability.isPending(candidate.source.id));
           if (pending) {
             const nowMs = Date.now();
@@ -832,7 +833,11 @@ export class StickyRouter {
         const bound = selected !== undefined && selected.source.id === task.source;
         if (!selected) {
           const random = this.options.random ?? Math.random;
-          selected = drawPosterior(ready, route => ({
+          const alternatives = !explicit && task.lastTruncatedSource
+            ? ready.filter(candidate => candidate.source.id !== task.lastTruncatedSource)
+            : ready;
+          const pool = alternatives.length ? alternatives : ready;
+          selected = drawPosterior(pool, route => ({
             weight: route.metadataDenied ? METADATA_DENIED_WEIGHT : 1,
             local: observation.localEvidence(route.source.id, workload),
             prior: this.options.fleetPrior?.(route.source.id)
@@ -887,8 +892,12 @@ export class StickyRouter {
           const backup = () => {
             const backups = this.sources.filter(source => !attempted.has(source.id) && !sizeRefused.has(source.id) && !this.busy(source.id) && backupEligible(source));
             if (!backups.length) return undefined;
+            const preferredBackups = !explicit && task.lastTruncatedSource
+              ? backups.filter(source => source.id !== task.lastTruncatedSource)
+              : backups;
+            const backupPool = preferredBackups.length ? preferredBackups : backups;
             const random = this.options.random ?? Math.random;
-            const source = drawPosterior(backups, candidate => ({
+            const source = drawPosterior(backupPool, candidate => ({
               weight: 1,
               local: observation.localEvidence(candidate.id, workload),
               prior: this.options.fleetPrior?.(candidate.id)
@@ -947,9 +956,17 @@ export class StickyRouter {
           const result = await this.raceAttempts(primary, signal, backup, run, source => { task.source = source.id; },
             unreserve, fail, !explicit && !bound && !hedged && safeToRace(primary), liveBudget);
           signal.throwIfAborted();
+          const chosen = task.source!;
           task.switched = false;
-          answeredBy.set(result, task.source!);
-          this.succeeded(task.source!);
+          answeredBy.set(result, chosen);
+          if (result.finishReason === 'length') {
+            delete task.source;
+            if (!explicit) task.lastTruncatedSource = chosen;
+            else delete task.lastTruncatedSource;
+          } else {
+            delete task.lastTruncatedSource;
+            this.succeeded(chosen);
+          }
           return result;
         } catch (error) {
           const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Adapter request failed');
