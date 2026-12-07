@@ -43,7 +43,7 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map(path => rm(path, { recursive: true, force: true })));
 });
 
-it('restarts registry downloads independently from serial checks without provisioning helpers or Squire', async () => {
+it('restarts registry downloads independently from serial checks without provisioning helpers or Squire', { timeout: 10_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-background-provisioning-'));
   directories.push(directory);
   const providers = ['pollinations', 'beatapi', 'perch'] as const;
@@ -58,8 +58,11 @@ it('restarts registry downloads independently from serial checks without provisi
   const previousListeners = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
   const running = start({ GRUNT_SOURCES: providers.join(','), GRUNT_CONFIG_DIR: directory, GRUNT_PORT: '18792' });
   try {
-    await vi.waitFor(() => expect(daemon.finished).toHaveBeenCalledOnce());
-    await vi.waitFor(() => expect(check).toHaveBeenCalledOnce());
+    // Startup waits for local storage and session recovery before either task can run.
+    await vi.waitFor(() => {
+      expect(daemon.finished).toHaveBeenCalledOnce();
+      expect(check).toHaveBeenCalledOnce();
+    }, { timeout: 5000 });
     expect(check).toHaveBeenCalledWith('pollinations', expect.any(AbortSignal));
     // Registry startup no longer creates a provisioning batch. The real daily
     // queue starts only its first access check; the next source waits its gap.
