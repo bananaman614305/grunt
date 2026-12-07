@@ -27,6 +27,7 @@ export interface McpToolEndpoint {
   tools: readonly string[];
   timeoutMs: number;
   completedToolTurns(): number;
+  expectedTool(): { name?: string } | undefined;
 }
 
 type Launch = (endpoint: McpToolEndpoint, signal: AbortSignal) => Promise<Completion>;
@@ -118,6 +119,9 @@ export interface McpToolProxyOptions {
   identifierToolNames?: boolean;
   // Enforce expectedFunctionCall on both initial and resumed turns, including length cutoffs.
   strictToolChoice?: boolean;
+  // A provider-side selector can apply different choices without re-discovering MCP tools.
+  providerSelectsTools?: boolean;
+  maxToolNameLength?: number;
 }
 
 class Session {
@@ -141,6 +145,7 @@ class Session {
   private expected: ModelRequest['expectedFunctionCall'];
   private turnHadCalls = false;
   private readonly strictToolChoice: boolean;
+  private readonly providerSelectsTools: boolean;
 
   constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false) {
     this.key = conversationKey(request);
@@ -148,6 +153,7 @@ class Session {
     this.history = historyKey(request.messages);
     this.expected = request.expectedFunctionCall;
     this.strictToolChoice = options?.strictToolChoice === true;
+    this.providerSelectsTools = options?.providerSelectsTools === true;
     const normalized = request.tools.map(tool => {
       if (tool.type === 'custom' && 'name' in tool && typeof tool.name === 'string') {
         this.custom.add(tool.name);
@@ -172,16 +178,22 @@ class Session {
     if (this.validators.size !== request.tools.length) throw requestRefusal('Duplicate MCP tool name');
     const selected = request.expectedFunctionCall?.name;
     if (selected && !this.validators.has(selected)) throw requestRefusal('Requested MCP tool is unavailable');
-    const allowed = selected && !direct ? normalized.filter(({ function: fn }) => fn.name === selected) : normalized;
+    const allowed = selected && !direct && !this.providerSelectsTools ? normalized.filter(({ function: fn }) => fn.name === selected) : normalized;
     const validToolName = options?.identifierToolNames ? /^[A-Za-z_]\w{0,57}$/ : /^[\w-]{1,58}$/;
     this.tools = allowed.map(({ function: fn }, index) => {
-      // The CLI prepends six characters before passing names to the model.
-      const name = validToolName.test(fn.name) && !/^(?:grunt_alias_|grunt-|mcp__grunt__)/.test(fn.name)
+      // Leave room for the prefix the CLI adds before passing names to the model.
+      const name = fn.name.length <= (options?.maxToolNameLength ?? 58) && validToolName.test(fn.name) && !/^(?:grunt_alias_|grunt-|mcp__grunt__)/.test(fn.name)
         ? fn.name : `grunt_alias_${index}`;
       this.names.set(name, fn.name);
       return { name, description: fn.description, inputSchema: mcpInputSchema(fn.parameters) };
     });
     void this.terminal.promise.catch(() => {});
+  }
+
+  private expectedTool() {
+    if (!this.expected) return;
+    const name = this.tools.find(tool => this.names.get(tool.name) === this.expected?.name)?.name;
+    return name ? { name } : {};
   }
 
   private resetIdle() {
@@ -207,11 +219,7 @@ class Session {
       tools: this.tools,
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns,
-      expectedTool: () => {
-        if (!this.expected) return;
-        const name = this.tools.find(tool => this.names.get(tool.name) === this.expected?.name)?.name;
-        return name ? { name } : {};
-      },
+      expectedTool: () => this.expectedTool(),
       callTool: (name, args) => this.callTool(name, args)
     }, this.lifetime.signal);
     this.finish(result);
@@ -226,7 +234,7 @@ class Session {
       }
       const server = new Server({ name: 'grunt', version: '1' }, { capabilities: { tools: {} } });
       server.setRequestHandler(ListToolsRequestSchema, () => ({
-        tools: this.strictToolChoice && this.expected?.name
+        tools: this.strictToolChoice && this.expected?.name && !this.providerSelectsTools
           ? this.tools.filter(tool => this.names.get(tool.name) === this.expected!.name) : this.tools
       }));
       server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
@@ -251,7 +259,8 @@ class Session {
       headers: { Authorization: `Bearer ${token}` },
       tools: [...this.names.keys()],
       timeoutMs: this.timeout,
-      completedToolTurns: () => this.completedToolTurns
+      completedToolTurns: () => this.completedToolTurns,
+      expectedTool: () => this.expectedTool()
     }, this.lifetime.signal);
     this.finish(result);
   }

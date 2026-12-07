@@ -947,10 +947,10 @@ Grunt's LiveKit qualification passed a short prompt, a tool call and a
 BeatAPI setup uses the person's existing Google or GitHub account through
 Squire and restricts the Grunt-owned key to the free DeepSeek V4.1 Flash and
 GLM 5.3 Flash routes. Both accept native function definitions and correlated
-tool results. With both routes verified, BeatAPI starts with DeepSeek and
-alternates models after successful requests. An existing DeepSeek-only
-verification still works. Run `npx usegrunt@latest add beatapi` to enable both
-when GLM is available on the account.
+tool results. With both routes verified, BeatAPI alternates models for plain
+chat and uses GLM for tool turns. An existing DeepSeek-only verification still
+works. Run `npx usegrunt@latest add beatapi` to enable both when GLM is available
+on the account.
 Grunt checks nonbillable account metadata before and after inference. Settled
 credits must remain zero and the wallet balance must match the verified zero or signup-credit
 baseline. A changed balance stops routing for repair with `usegrunt add beatapi`.

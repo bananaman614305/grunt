@@ -98,6 +98,30 @@ describe('blocking MCP calls', () => {
       .toThrow(/object schema/);
   });
 
+  it('keeps the MCP catalog available while the provider applies a new named choice', async () => {
+    const selected = new McpToolProxy({ strictToolChoice: true, providerSelectsTools: true });
+    try {
+      const first = await selected.start({ ...request, expectedFunctionCall: { name: 'read.file' } }, signal, 2000, async endpoint => {
+        const rpc = client(endpoint);
+        const { tools } = await rpc('tools/list', {});
+        expect(tools.map((tool: { name: string }) => tool.name)).toEqual(['grunt_alias_0', 'read_file']);
+        expect(endpoint.expectedTool()).toEqual({ name: 'grunt_alias_0' });
+        await rpc('tools/call', { name: 'grunt_alias_0' });
+        expect(endpoint.expectedTool()).toEqual({ name: 'read_file' });
+        const result = await rpc('tools/call', { name: 'read_file' });
+        return { text: result.content[0].text };
+      });
+      expect(first.calls?.[0]?.function.name).toBe('read.file');
+      const afterFirst = [...request.messages, { role: 'assistant', content: '', tool_calls: first.calls },
+        { role: 'tool', content: 'first result', tool_call_id: first.calls![0]!.id }];
+      const second = await selected.resume({ ...request, messages: afterFirst, expectedFunctionCall: { name: 'read_file' } }, signal);
+      expect(second?.calls?.[0]?.function.name).toBe('read_file');
+      const messages = [...afterFirst, { role: 'assistant', content: '', tool_calls: second!.calls },
+        { role: 'tool', content: 'second result', tool_call_id: second!.calls![0]!.id }];
+      await expect(selected.resume({ ...request, messages }, signal)).resolves.toEqual({ text: 'second result' });
+    } finally { await selected.close(); }
+  });
+
   it.each(['history', 'arguments'])('rejects rewritten %s even with the original call ID', async change => {
     let lifetime!: AbortSignal;
     const first = await proxy.start(request, signal, 2000, async (config, runSignal) => {

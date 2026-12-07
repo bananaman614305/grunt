@@ -1,5 +1,4 @@
 import { registryWithPool } from './fixtures/model-registry.js';
-import { claudeCodeRequest } from './fixtures/claude-code-tools.js';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { chmod, mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promises';
@@ -121,6 +120,20 @@ it('keeps an existing receipt pinned to DeepSeek after each successful request',
   await f.source.complete(request(), signal);
   expect(f.dispatched).toEqual([BEATAPI_MODEL, BEATAPI_MODEL]);
 });
+
+it('uses GLM consistently for tool turns on a pool grant', async () => {
+  await writeBeatAPIGrant(poolGrant(), directory);
+  const f = rotatingFixture();
+  const signal = AbortSignal.timeout(5000);
+  try {
+    await f.source.complete({ ...request(), tools: [readTool] }, signal);
+    f.advance(60_000);
+    await f.source.complete({ ...request(), tools: [readTool] }, signal);
+    expect(f.dispatched).toEqual([BEATAPI_GLM_MODEL, BEATAPI_GLM_MODEL]);
+  } finally {
+    await f.source.close();
+  }
+});
 it('rejects unordered, duplicate, missing, and unverified models in a pool receipt', async () => {
   for (const models of [[BEATAPI_GLM_MODEL, BEATAPI_MODEL], [BEATAPI_MODEL, BEATAPI_MODEL], [BEATAPI_MODEL], [BEATAPI_MODEL, 'glm-5.3-flash'], [...BEATAPI_MODELS, 'hy4-flash-free']]) {
     await expect(writeBeatAPIGrant({ ...poolGrant(), models } as unknown as BeatAPIGrant, directory)).rejects.toMatchObject({ code: 'logged_out' });
@@ -223,86 +236,70 @@ it('returns rate failures immediately and allows router fallback', async () => {
   const next = { id: 'next', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
   expect(await new Sources([source, next]).complete({ ...request(), model: 'grunt' }, new AbortController().signal)).toEqual({ text: 'fallback' }); expect(fetcher).toHaveBeenCalledTimes(4);
 });
-it('reads the documented cooldown from a free-account rate-limit response without a header', async () => {
-  await writeBeatAPIGrant(poolGrant(), directory);
+it('uses the native free-account cooldown when the rate-limit response omits a header', async () => {
   const fixture = rotatingFixture(() => Response.json({ error: { code: 'rate_limit_exceeded', retry_after_seconds: 60 } }, { status: 429 }));
+  await writeBeatAPIGrant(poolGrant(), directory);
   try {
-    expect(fixture.source.metadataOnlyMaintenance).toBe(true);
     await expect(fixture.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 60 });
     expect(fixture.dispatched).toEqual([BEATAPI_MODEL]);
   } finally {
     await fixture.source.close();
   }
 });
-it('marks BeatAPI plain-chat-only, refuses tool requests and tool history before network I/O, and rejects unexpected upstream tool calls', async () => {
-  const tool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } };
-  const history = { id: 'call_1', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
-  const f = fixture();
-  expect(f.source.supportsFunctionTools).toBe(false);
-  const sources = new Sources([f.source]);
+const readTool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } };
+const readCall = { id: 'call_1', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
+
+it('forwards native function calls and client results on the paced free route', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const start = Date.now();
+  const messages = [{ role: 'user', content: 'read a.ts' }];
+  const history = [...messages, { role: 'assistant', content: '', tool_calls: [readCall] }, { role: 'tool', content: 'VERIFIED', tool_call_id: readCall.id }];
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).endsWith('/usage')) return Response.json(usage());
+    const payload = JSON.parse(String(init?.body));
+    if (payload.messages.at(-1).role === 'tool') return Response.json(completion({ choices: [{ message: { content: 'VERIFIED' } }] }));
+    return Response.json(completion({ choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [readCall] } }] }));
+  });
+  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher: withModels(fetcher) });
+  const sources = new Sources([source]);
   const app = createLocalApp(sources);
+  const namedRead = { type: 'function', function: { name: readTool.function.name } };
+  const tools = [readTool, { ...readTool, function: { ...readTool.function, name: 'list_files' } }];
+  const complete = (turns: typeof history, tool_choice: typeof namedRead | 'auto') => app.request('http://localhost:8788/v1/chat/completions', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'beatapi', messages: turns, tools, tool_choice })
+  });
   try {
-    expect(await sources.available(f.source)).toBe(true);
-    const statusRes = await app.request('http://localhost:8788/v1/status');
-    const statusJson = await statusRes.json() as { sources: Array<{ id: string; routable: boolean; supportsFunctionTools: boolean; toolRoutable: boolean }> };
-    expect(statusJson.sources.find(s => s.id === 'beatapi')).toMatchObject({
-      routable: true,
-      supportsFunctionTools: false,
-      toolRoutable: false
-    });
+    expect(source.supportsFunctionTools).toBe(true);
+    expect(source.metadataOnlyMaintenance).toBe(true);
+    const invalid = await complete([{ role: 'tool', content: 'fake', tool_call_id: 'invented' }], 'auto');
+    expect(invalid.status).toBe(424);
+    expect(fetcher.mock.calls.every(([, init]) => init?.method !== 'POST')).toBe(true);
 
-    const callsBefore = f.calls.length;
-    await expect(f.source.complete({ ...request(), tools: [tool], expectedFunctionCall: { name: 'read_file' } }, new AbortController().signal))
-      .rejects.toMatchObject({ code: 'refused', message: 'BeatAPI supports text only' });
-    await expect(f.source.complete({ ...request(), messages: [{ role: 'user', content: 'read' }, { role: 'assistant', content: '', tool_calls: [history] }, { role: 'tool', content: 'ok', tool_call_id: 'call_1' }] }, new AbortController().signal))
-      .rejects.toMatchObject({ code: 'refused', message: 'BeatAPI supports text only' });
-    await expect(f.source.complete({ ...request(), messages: [{ role: 'tool', content: 'fake', tool_call_id: 'invented' }] }, new AbortController().signal))
-      .rejects.toMatchObject({ code: 'refused', message: 'BeatAPI supports text only' });
-    await expect(f.source.complete(claudeCodeRequest(0, 'beatapi'), new AbortController().signal))
-      .rejects.toMatchObject({ code: 'refused', message: 'BeatAPI supports text only' });
+    const first = await complete(messages, namedRead);
+    expect(first.status).toBe(200);
+    await expect(first.json()).resolves.toMatchObject({ choices: [{ message: { tool_calls: [readCall] } }] });
 
-    const chatToolRes = await app.request('http://localhost:8788/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'beatapi', messages: [{ role: 'user', content: 'hello' }], tools: [tool], tool_choice: 'required' })
-    });
-    expect(chatToolRes.status).toBe(424);
-    await expect(chatToolRes.json()).resolves.toMatchObject({ error: { code: 'refused', message: expect.stringContaining('BeatAPI supports text only') } });
-    const responsesToolRes = await app.request('http://localhost:8788/v1/responses', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'beatapi', input: [{ role: 'user', content: 'hello' }], tools: [{ type: 'function', name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } }] })
-    });
-    expect(responsesToolRes.status).toBe(424);
-    expect(f.calls).toHaveLength(callsBefore);
+    const early = await complete(history, 'auto');
+    expect(early.status).toBe(429);
+    expect(early.headers.get('retry-after')).toBe('60');
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
 
-    // Plain text chat remains routable and unaffected after local tool refusals.
-    const plainRes = await app.request('http://localhost:8788/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'beatapi', messages: [{ role: 'user', content: 'hello' }] })
-    });
-    expect(plainRes.status).toBe(200);
-    const post = f.calls.find(c => c.init?.method === 'POST')!;
-    const payload = JSON.parse(String(post.init!.body)) as Record<string, unknown>;
-    expect(payload).not.toHaveProperty('tools');
-    expect(payload).not.toHaveProperty('tool_choice');
+    vi.setSystemTime(start + 60_000);
+    const final = await complete(history, 'auto');
+    expect(final.status).toBe(200);
+    await expect(final.json()).resolves.toMatchObject({ choices: [{ message: { content: 'VERIFIED' } }] });
+    const posts = fetcher.mock.calls.filter(([, init]) => init?.method === 'POST').map(([, init]) => JSON.parse(String(init?.body)));
+    expect(posts).toMatchObject([
+      { model: BEATAPI_MODEL, messages, tools, tool_choice: namedRead, thinking: { type: 'disabled' }, stream: false },
+      { model: BEATAPI_MODEL, messages: history, tools, thinking: { type: 'disabled' }, stream: false }
+    ]);
   } finally {
     await sources.close();
   }
+});
 
-  // Automatic tool routing skips BeatAPI and falls through to a tool-capable backup.
-  const skipped = fixture();
-  const backup = { id: 'backup', supportsFunctionTools: true, available: async () => true, complete: vi.fn(async () => ({ text: 'tool ok' })) };
-  const pool = new Sources([skipped.source, backup]);
-  try {
-    expect(await pool.complete({ ...request(), model: 'grunt', tools: [tool] }, new AbortController().signal)).toEqual({ text: 'tool ok' });
-    expect(skipped.calls).toHaveLength(0);
-    expect(backup.complete).toHaveBeenCalledTimes(1);
-  } finally {
-    await pool.close();
-  }
-
+it('allows null function fields in text replies and rejects unsolicited calls', async () => {
   // Upstream plain-text replies carrying explicit null tool_calls / function_call fields remain valid.
   for (const nullFields of [{ tool_calls: null }, { function_call: null }, { tool_calls: null, function_call: null }]) {
     const nullFixture = fixture(completion({ choices: [{ message: { content: 'READY', ...nullFields } }] }));
@@ -322,12 +319,12 @@ it('marks BeatAPI plain-chat-only, refuses tool requests and tool history before
 
   // Unsolicited upstream tool calls or legacy function_call payloads on a plain-text request are rejected.
   for (const unsolicited of [
-    { content: null, tool_calls: [history] },
+    { content: null, tool_calls: [readCall] },
     { content: 'READY', function_call: { name: 'read_file', arguments: '{"path":"a.ts"}' } }
   ]) {
     const unexpected = fixture(completion({ choices: [{ message: unsolicited }] }));
     await expect(unexpected.source.complete(request(), new AbortController().signal))
-      .rejects.toMatchObject({ code: 'upstream', message: 'BeatAPI returned unexpected function calls' });
+      .rejects.toMatchObject({ code: 'upstream', message: 'BeatAPI returned unexpected or invalid function calls' });
   }
 });
 it('cancels stalled body reads and sanitizes upstream failures', async () => {
@@ -400,7 +397,7 @@ it('rejects expired account verification before inference', async () => {
 
 it('configures non-streaming first-output cutoff, slowUpstream escalation, and HTTP 200 error envelope detection', async () => {
   const f = fixture(completion({ error: { message: 'upstream failed', code: 502 } } as Record<string, unknown>));
-  expect(f.source.firstOutputMs).toBe(45000);
+  expect(f.source.firstOutputMs).toBe(65_000);
   expect(f.source.slowUpstream).toEqual({ baseSeconds: 180, maxSeconds: 7200 });
   await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({
     code: 'upstream',

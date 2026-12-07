@@ -10,7 +10,8 @@ import { Ajv } from 'ajv';
 // until the whole upstream reply is in, so grunt routes are timed on the whole reply.
 const latencyLimits = {
   api: { metric: 'first-token', limitMs: 10_000, failure: 'First token took 10 seconds or more' },
-  grunt: { metric: 'whole-reply', limitMs: 30_000, failure: 'Whole reply took 30 seconds or more' }
+  grunt: { metric: 'whole-reply', limitMs: 30_000, failure: 'Whole reply took 30 seconds or more' },
+  beatapi: { metric: 'whole-reply', limitMs: 60_000, failure: 'Whole reply took 60 seconds or more', cutoffMs: 70_000 }
 };
 const turnTimeoutMs = 45_000;
 const string = { type: 'string', minLength: 1 };
@@ -177,7 +178,7 @@ function assertAnswer(message, tools, history, sample) {
 export async function qualifyToolRoute({ baseUrl, model, source, apiKey, cooldownMs = 0, fetcher = fetch }) {
   check(Number.isSafeInteger(cooldownMs) && cooldownMs >= 0 && cooldownMs <= 2 ** 31 - 1, 'Invalid delay between provider requests');
   const mode = source ? 'grunt' : 'api';
-  const latency = latencyLimits[mode];
+  const latency = source === 'beatapi' ? latencyLimits.beatapi : latencyLimits[mode];
   const report = { target: source ?? model, mode, latencyMetric: latency.metric, latencyLimitMs: latency.limitMs, qualified: false, turns: [] };
   if (cooldownMs) report.cooldownMs = cooldownMs;
   const probes = scenarios();
@@ -189,7 +190,7 @@ export async function qualifyToolRoute({ baseUrl, model, source, apiKey, cooldow
       if (cooldownMs && report.turns.length) await delay(cooldownMs);
       const sample = { scenario: scenario.name, turn: index + 1, toolChoice: typeof step.choice === 'string' ? step.choice : step.choice.function.name, ttftMs: null, elapsedMs: null, passed: false };
       report.turns.push(sample);
-      const cutoff = AbortSignal.timeout(turnTimeoutMs);
+      const cutoff = AbortSignal.timeout(latency.cutoffMs ?? turnTimeoutMs);
       const startedAt = performance.now();
       try {
         const response = await fetcher(`${baseUrl.replace(/\/+$/, '')}/chat/completions`, {

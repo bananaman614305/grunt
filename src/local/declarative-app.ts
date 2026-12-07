@@ -45,6 +45,7 @@ import {
 import type { AppSandboxPaths, DeclarativeAppState, SandboxBackend, SandboxMountSpec } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sharing.js';
 import { LocalHttpApp } from './declarative-app-http.js';
+import { withCliToolChoice } from './cli-tool-choice.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
 import { McpToolProxy, withCopilotMcpConfig, withHermesMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
@@ -62,6 +63,16 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const SIGNUP_BACKOFF_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_TUI_TIMEOUT_MS = 30000;
 const SAFE_SESSION_ID = /^[A-Za-z0-9._:][A-Za-z0-9._:-]{0,127}$/;
+const HERMES_FREE_MODEL = 'upstage/solar-mini-4-5:free';
+const HERMES_NOUS_API = 'https://inference-api.nousresearch.com/v1';
+const HERMES_TOOL_PREFIX = 'mcp__grunt__';
+
+function usesHermesNousRoute(adapter: DeclarativeAppAdapter) {
+  const { installer, transport } = adapter.declarativeApp;
+  return adapter.id === 'hermes' && adapter.model === HERMES_FREE_MODEL && installer.type === 'uv' && installer.package === 'hermes-agent'
+    && transport.type === 'pty-tui' && transport.args.some((arg, index) => arg === '--provider' && transport.args[index + 1] === 'nous')
+    && transport.args.at(-2) === '--toolsets' && transport.args.at(-1) === 'none';
+}
 
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const stripAnsi = (value: string) => stripAnsiCodes(value).replaceAll('\r', '');
@@ -376,7 +387,8 @@ export class DeclarativeApp implements Source {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !hasShippedAppMigration(id) || disabledAdapters.has(id)) {
       throw new Error(`Invalid declarative app id: ${id}`);
     }
-    this.proxy = new McpToolProxy(id === 'hermes' ? { identifierToolNames: true, strictToolChoice: true } : undefined);
+    this.proxy = new McpToolProxy(id === 'hermes' ? { identifierToolNames: true, strictToolChoice: true,
+      providerSelectsTools: true, maxToolNameLength: 64 - HERMES_TOOL_PREFIX.length } : undefined);
   }
 
   private get directory(): string { return this.options.directory ?? configRoot(); }
@@ -385,7 +397,11 @@ export class DeclarativeApp implements Source {
   private entry(): DeclarativeAppAdapter | undefined {
     const candidate = this.options.adapter?.() ?? this.options.registry?.().adapters.find(a => a.id === this.id);
     if (!isDeclarativeAppAdapter(candidate) || candidate.id !== this.id) return undefined;
-    return structuredClone(candidate);
+    const adapter = structuredClone(candidate);
+    // Keep the existing registry recipe readable by installed daemons. This
+    // runtime supplies the native MCP profile for its pinned Nous route.
+    if (usesHermesNousRoute(adapter)) adapter.declarativeApp.mcpToolProxy ??= { type: 'hermes-profile' };
+    return adapter;
   }
 
   // Client tools reach inference apps through their native API or the MCP tool proxy.
@@ -634,14 +650,14 @@ export class DeclarativeApp implements Source {
         const fallbackTimeoutMs = adapter.declarativeApp.timeoutMs === undefined
           ? (this.options.terminalTimeoutMs ?? DEFAULT_TUI_TIMEOUT_MS)
           : undefined;
-        const tui = (runSignal: AbortSignal, hermesHome?: string) => runTui(this.id, binInSandbox,
-          hermesHome ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
-          paths, hermesHome ? { ...spec, env: { ...spec.env, HERMES_HOME: hermesHome } } : spec,
+        const tui = (runSignal: AbortSignal, hermesEnv?: Record<string, string>) => runTui(this.id, binInSandbox,
+          hermesEnv ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
+          paths, hermesEnv ? { ...spec, env: { ...spec.env, ...hermesEnv } } : spec,
           backend, prompt, runSignal, () => { dispatched = true; }, fallbackTimeoutMs);
         if (native && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
-            (_extraArgs, runSignal, hermesHome) => tui(runSignal, hermesHome), undefined, { paths, backend });
+            (_extraArgs, runSignal, hermesEnv) => tui(runSignal, hermesEnv), undefined, { paths, backend });
         }
         rawText = await tui(signal);
       } else {
@@ -756,7 +772,7 @@ export class DeclarativeApp implements Source {
   // Runs the CLI with an MCP server that hands its tool calls to the client and
   // resumes the paused CLI when the client returns the results.
   private nativeSession(request: ModelRequest, signal: AbortSignal, timeoutMs: number, adapter: DeclarativeAppAdapter,
-    reqDir: string, visibleWork: string, run: (extraArgs: string[], signal: AbortSignal, hermesHome?: string) => Promise<string>,
+    reqDir: string, visibleWork: string, run: (extraArgs: string[], signal: AbortSignal, hermesEnv?: Record<string, string>) => Promise<string>,
     ended = () => {}, terminal?: { paths: AppSandboxPaths; backend: SandboxBackend }) {
     const native = adapter.declarativeApp.mcpToolProxy!;
     const reply = (text: string): Completion => ({ text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) });
@@ -775,11 +791,18 @@ export class DeclarativeApp implements Source {
           const visibleProfile = join(visibleHome, relative(paths.home, profile));
           try {
             return await withHermesMcpConfig(profile, adapter.declarativeApp.seedFiles?.['.hermes/config.yaml'] ?? '', endpoint,
-              lifetime, runSignal => run([], runSignal, visibleProfile));
+              lifetime, runSignal => {
+                const env = { HERMES_HOME: visibleProfile };
+                if (!usesHermesNousRoute(adapter)) return run([], runSignal, env);
+                return withCliToolChoice({ upstreamBase: HERMES_NOUS_API, label: 'Hermes', model: HERMES_FREE_MODEL,
+                  toolNames: endpoint.tools, expectedTool: endpoint.expectedTool, wireName: name => HERMES_TOOL_PREFIX + name
+                }, runSignal, apiBase => run([], runSignal, { ...env, NOUS_INFERENCE_BASE_URL: apiBase }));
+              });
           } finally { await rm(profile, { recursive: true, force: true }); }
         };
-        // A terminal app shares its home with plain runs, so one run uses it at a time.
-        return reply(adapter.declarativeApp.transport.type === 'pty-tui'
+        // Request-local Hermes profiles keep sessions and MCP configuration separate.
+        // Other terminal adapters can share the same home state with plain runs.
+        return reply(adapter.declarativeApp.transport.type === 'pty-tui' && native.type !== 'hermes-profile'
           ? await withAppLock(`${resolve(this.directory)}:${this.id}`, session) : await session());
       } finally {
         ended();
