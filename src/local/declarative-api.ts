@@ -515,11 +515,13 @@ export function bundledDeclarativeEntry(id: string): DeclarativeAdapter | undefi
 }
 
 // Declarative OpenAI adapters kept plain-chat-only because their upstreams
-// fail coding function-tool routing (ignored required/named tool_choice or
-// tool-turn timeouts/empty completions). Kept code-side rather than as a new
-// field in registry/adapters.json or v8/registry.json so released daemons
-// enforcing DECLARATIVE_FIELDS continue to validate published feeds.
+// fail coding function-tool routing (ignored required/named tool_choice,
+// tool-turn timeouts/empty completions, or raw chain-of-thought text instead
+// of tool calls). Kept code-side rather than as a new field in
+// registry/adapters.json or v8/registry.json so released daemons enforcing
+// DECLARATIVE_FIELDS continue to validate published feeds.
 export const CHAT_ONLY_DECLARATIVE_ADAPTERS: ReadonlySet<string> = new Set([
+  'cloudflare',
   'exaone',
   'millionseek'
 ]);

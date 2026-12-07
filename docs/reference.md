@@ -659,11 +659,11 @@ the model's calls are still checked against the original schema.
 ### Cloudflare Workers AI Gemma 4 source
 
 The `cloudflare` adapter pins `@cf/google/gemma-4-26b-a4b-it` on the user's own
-Cloudflare account. The model takes images and native function tools and lists a
-256,000-token context. A live check on November 29, 2026 sent an image plus a client function tool
-through Grunt's router and got the matching tool call back, streamed and
-unstreamed. A second turn with the tool result and the image still in history
-was answered correctly.
+Cloudflare account and lists a 256,000-token context. Grunt keeps `cloudflare`
+available for plain text and vision (image requests without tools) only:
+automatic function-tool routing skips it, and Grunt rejects explicit
+`model: "cloudflare"` requests containing tool definitions or tool history
+locally before contacting Workers AI.
 
 Setup takes no browser step. Save a Cloudflare API token with Workers AI access
 in the local Grunt vault with `usegrunt vault set cloudflare` (or set
@@ -677,7 +677,7 @@ names another model is rejected.
 
 Workers Free includes 10,000 Neurons a day per account, reset at 00:00 UTC.
 After it is used, Workers AI answers HTTP 429 code 3036, and Grunt rests the route
-until the reset. A short image-and-tool call used about 7 Neurons. **Known limit:**
+until the reset. A short image call used about 7 Neurons. **Known limit:**
 Grunt does not check the account plan. The available tokens cannot read
 subscriptions. On Workers Free the allocation is a hard stop. On Workers Paid,
 usage past it is billed to the account. Cloudflare says it does not train on
@@ -1167,7 +1167,7 @@ Add this provider to `~/.pi/agent/models.json` (tested with pi 0.99.1):
       "models": [{
         "id": "grunt", "name": "grunt", "reasoning": true, "input": ["text"],
         "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-        "contextWindow": 36864, "maxTokens": 8192
+        "contextWindow": 65536, "maxTokens": 8192
       }]
     }
   }
@@ -1178,17 +1178,18 @@ Run `pi --provider grunt --model grunt`. Pi stays supported as a single-agent
 harness: it has no native subagents and Grunt no longer adds workers, so it runs
 one session at a time (see [parallel work](#parallel-work)). See [pi's model configuration](https://pi.dev/docs/latest/models-configuration).
 
-The managed Pi profile uses a 36,864-token working context and scoped
-`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 10240, keepRecentTokens: 12000 }`)
+The managed Pi profile uses a 65,536-token working context and scoped
+`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 12288, keepRecentTokens: 16384 }`)
 plus default zero-retry settings (`retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } }`
-when no operator `retry` block exists) to compact conversation history earlier
-and reduce repeated input. This local setting does not reduce a provider's
-native context capacity or change the provider qualification floor. Setup and
-update refresh the output budget and scoped settings on Grunt-managed profiles.
-Update matches the daemon's loopback endpoint. The working-context migration
-targets the former 65,536 and 128,000 settings and preserves user-adjusted
-contexts. For an explicit managed setup/update, `GRUNT_WORKING_CONTEXT_TOKENS`
-accepts integers from 32,768 to 200,000.
+when no operator `retry` block exists) to compact conversation history before
+exhausting route budgets while keeping headroom for multi-tool sessions. This
+local setting does not reduce a provider's native context capacity or change
+the provider qualification floor. Setup and update refresh the output budget
+and scoped settings on Grunt-managed profiles. Update matches the daemon's
+loopback endpoint. The working-context migration targets the former 36,864 and
+128,000 settings and preserves user-adjusted contexts. For an explicit managed
+setup/update, `GRUNT_WORKING_CONTEXT_TOKENS` accepts integers from 32,768 to
+200,000.
 
 ### Claude Code
 
