@@ -4,7 +4,6 @@
 
 - Send providers only the user's request and conversation. Never add system-sounding instructions or introduce grunt as a relay, coding client, proxy, or system. For example, omit “You are answering a tool-calling request from a coding client.”
 - Send client tools only through the provider's native tool interface, such as OpenAI function calling, MCP, or the CLI's own tool hooks. New adapters must keep tool descriptions and reply protocols out of the prompt.
-- If a provider refuses a request on policy grounds, report the policy refusal and stop. Never reword, reframe, or retry a prompt to get past policy or abuse checks.
 - Apply these rules to tests and qualification runs against live providers.
 
 ## Lessons
