@@ -264,7 +264,9 @@ Grunt uses one simple, failure-only switching model for automatic (`model: "grun
   The scout can run the coding probe with `node scripts/qualify-tool-route.mjs --base-url https://provider.example/v1 --model <model-id>`,
   or with `node scripts/qualify-tool-route.mjs --source <grunt-source-id>` for a configured
   Grunt route. Set `QUALIFY_TOOL_API_KEY` for an endpoint that requires a bearer
-  key. The probe sends identical messages and tools under `auto`, `required`,
+  key. For an account limited to one request per minute, pass
+  `--cooldown-seconds 61` to space out requests with the same per-turn deadline.
+  The probe sends identical messages and tools under `auto`, `required`,
   and two named choices. Grunt's tool pipe owns tool selection, so each turn passes
   on well-formed text or on tool calls whose names were supplied and whose arguments
   match the schema; it does not check which tool or wording the model chose.

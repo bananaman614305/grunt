@@ -17,7 +17,7 @@ import {
   writeVaultEntry
 } from './vault.js';
 import { abortable, readBoundedJson } from './http-transport.js';
-import { quotaRetryAfter } from './quota-timing.js';
+import { httpRetryDelay, quotaBodyDelay, readQuotaError } from './quota-timing.js';
 import { preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, observeAvailabilityFailure } from './provider-error.js';
@@ -153,11 +153,12 @@ async function json(response: Response, signal: AbortSignal, limit: number): Pro
 }
 async function status(response: Response): Promise<void> {
   if (response.ok) return;
-  const retry = quotaRetryAfter(response.headers.get('retry-after'));
+  const quota = response.status === 429 ? await readQuotaError(response) : {};
+  const retry = Math.max(httpRetryDelay(response.headers, response.status) ?? 0, quotaBodyDelay(quota) ?? 0) || undefined;
   // A banned account must stop setup. Only that fact is kept, never the body text.
   let banned = false;
   if (response.status >= 400 && response.status < 500 && response.status !== 429) banned = await bannedResponse(response);
-  else void response.body?.cancel().catch(() => {});
+  else if (response.status !== 429) void response.body?.cancel().catch(() => {});
   const error = classifyHttpFailure({
     source: 'BeatAPI',
     status: response.status,
@@ -218,10 +219,10 @@ export async function verifyBeatAPIModelAccess(grant: BeatAPIAccess, options: { 
 export class BeatAPI implements Source {
   readonly inferenceOnly = true;
   readonly id = 'beatapi';
-  // BeatAPI's free DeepSeek endpoint intermittently hangs 9-19s and returns
-  // HTTP 400 BadRequest ("inference request is invalid") on both single-turn
-  // required and multi-turn coding tool requests. Keep it plain-chat-only.
+  // The free route has missed the tool qualifier's 30-second reply deadline.
   readonly supportsFunctionTools = false;
+  // Reading account and model metadata leaves the minute's free request for a client.
+  readonly metadataOnlyMaintenance = true;
   // BeatAPI runs non-streaming reasoning completions (stream: false), so no
   // output arrives until the entire reply and post-usage check finish. Live
   // healthy replies regularly take 18-28s; 45s avoids false 504 aborts and
@@ -334,8 +335,9 @@ export class BeatAPI implements Source {
       if (body.error !== undefined && body.error !== null) {
         const errCode = obj(body.error).code;
         if (errCode === 429 || errCode === '429') {
-          this.next = 0;
-          throw rateLimit(new SourceError('quota', 'BeatAPI returned an upstream rate limit error in HTTP 200 response', undefined, undefined, { httpStatus: 200, failureReason: 'response_body' }));
+          const retry = Math.max(httpRetryDelay(response.headers, 429) ?? 0, quotaBodyDelay(body) ?? 0) || undefined;
+          this.next = retry === undefined ? 0 : this.now() + retry * 1000;
+          throw rateLimit(new SourceError('quota', 'BeatAPI returned an upstream rate limit error in HTTP 200 response', retry, undefined, { httpStatus: 200, failureReason: 'response_body' }));
         }
         throw new SourceError('upstream', 'BeatAPI returned an upstream error in HTTP 200 response', undefined, undefined, { httpStatus: 200, failureReason: 'response_body' });
       }

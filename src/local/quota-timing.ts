@@ -81,7 +81,8 @@ const resetAtDelay = (value: unknown, now: number) => {
 export function quotaBodyDelay(body: Record<string, unknown>, now = Date.now()): number | undefined {
   let delay = 0;
   for (const scope of [body, quotaObject(body.error)]) delay = Math.max(delay, quotaSeconds(scope.resets_in_seconds) ?? 0,
-    quotaSeconds(scope.retry_after) ?? 0, resetAtDelay(scope.resets_at, now) ?? 0, resetAtDelay(scope.reset_at, now) ?? 0);
+    quotaSeconds(scope.retry_after) ?? 0, quotaSeconds(scope.retry_after_seconds) ?? 0,
+    resetAtDelay(scope.resets_at, now) ?? 0, resetAtDelay(scope.reset_at, now) ?? 0);
   return delay || undefined;
 }
 

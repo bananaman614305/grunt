@@ -223,6 +223,17 @@ it('returns rate failures immediately and allows router fallback', async () => {
   const next = { id: 'next', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
   expect(await new Sources([source, next]).complete({ ...request(), model: 'grunt' }, new AbortController().signal)).toEqual({ text: 'fallback' }); expect(fetcher).toHaveBeenCalledTimes(4);
 });
+it('reads the documented cooldown from a free-account rate-limit response without a header', async () => {
+  await writeBeatAPIGrant(poolGrant(), directory);
+  const fixture = rotatingFixture(() => Response.json({ error: { code: 'rate_limit_exceeded', retry_after_seconds: 60 } }, { status: 429 }));
+  try {
+    expect(fixture.source.metadataOnlyMaintenance).toBe(true);
+    await expect(fixture.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 60 });
+    expect(fixture.dispatched).toEqual([BEATAPI_MODEL]);
+  } finally {
+    await fixture.source.close();
+  }
+});
 it('marks BeatAPI plain-chat-only, refuses tool requests and tool history before network I/O, and rejects unexpected upstream tool calls', async () => {
   const tool = { type: 'function' as const, function: { name: 'read_file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'], additionalProperties: false } } };
   const history = { id: 'call_1', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
