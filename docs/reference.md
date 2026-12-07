@@ -1378,8 +1378,8 @@ adapter still performs its current consent, account, model and free-access check
 before sending a request. Public status and maintenance preserve their own
 observation semantics; a cached eligibility check is not a generated reply.
 
-Every bundled free route and optional free route has a quota policy in
-`src/local/quota-policy.ts`. Local `/v1/status` publishes it as `quotaPolicy`,
+Every bundled and optional free route has a quota policy. Local
+`/v1/status` publishes it as `quotaPolicy`,
 with scope for any documented numeric limits. Runcrate publishes a Monday refill, Perch a UTC calendar
 month, LiveKit a calendar month and separate sliding minute limits, and Zro a
 daily refill. Published cadences without an exact matching runtime exhaustion
@@ -1430,6 +1430,19 @@ loopback MCP endpoint and restricts Copilot's tool menu to those functions. Grun
 native tool calls to the harness, which applies its own permissions and executes them.
 Send the results with their original call IDs to resume the waiting CLI. Concurrent calls
 can share one assistant turn. Idle expiry, app cleanup, and daemon shutdown close the session.
+
+The v9 feed publishes Zro, Token Harbor, and Runcrate as `declarative:openai`
+entries. Generate it from the staged v8 feed with
+`tsx src/registry.ts site/v8/registry.json --publish-v9 site/v9/registry.json`.
+Current daemons can read cached v8 descriptors and use that feed while v9
+is unavailable. Older feeds keep the original installers and model pins.
+`registry/openai-routes.json` supplies each migrated route's served-model aliases,
+quota description, and setup messages. Aliases match complete model IDs
+case-insensitively for both catalog and completion checks. Requests use the
+pinned free model. `quotaPolicy` reports the documented refill and scoped
+limits through the daemon. Request-time cooldowns use the provider's allowance
+and retry evidence. Existing account receipts, vault origins, and data-sharing
+policies retain their provider IDs.
 
 The canonical registry is maintained in `registry/adapters.json`. The npm
 package bundles it at `dist/registry/adapters.json` after removing ended offers

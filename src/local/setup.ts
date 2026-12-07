@@ -1317,7 +1317,7 @@ export class BrowserSquire implements SetupSquire {
       await this.finishSession(provider);
       return { run: { id: provider, state: 'dropped' }, decision: 'drop', reason, diagnostic };
     };
-    const checkCaptured = !goal && !['zro', 'tokenharbor', 'runcrate'].includes(provider);
+    const checkCaptured = !goal && !compatible?.setup;
     const expectsKeyCapture = (!goal || /\b(?:operate_extract|capture\b.*\bkey|api[_ ]?key)\b/i.test(goal))
       && !['freepi', 'nous', 'livekit', 'mistral-vibe', 'perch'].includes(provider);
     if (!this.sessions.has(provider)) {
@@ -1615,7 +1615,7 @@ export class BrowserSquire implements SetupSquire {
         answer = offeredTerms[0];
         continue;
       }
-      const oauthProvider = provider === 'runcrate' || /use GitHub OAuth/i.test(instruction) ? 'GitHub' : 'Google';
+      const oauthProvider = compatible?.setup?.oauth === 'github' || /use GitHub OAuth/i.test(instruction) ? 'GitHub' : 'Google';
       const oauth = this.batchSignup && !this.options.agent && Object.entries(object(result.options)).find(([, label]) => typeof label === 'string'
         && new RegExp(`^(?:sign in|sign up|continue|log in|login) with ${oauthProvider}$`, 'i').test(label.trim())
         && !used.has(label.trim().toLowerCase()));

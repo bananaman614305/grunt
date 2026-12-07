@@ -15,6 +15,11 @@ export async function preparePages(directory, fetchFeed) {
   const previous = current.ok ? await current.json() : initial;
   if (!Number.isFinite(Date.parse(previous.published))) throw new Error('Invalid previous v8 publication');
   await writeFile(join(directory, 'v8/registry.json'), JSON.stringify(previous));
+  const currentOpenAi = await fetchFeed('v9/registry.json');
+  if (!currentOpenAi.ok && currentOpenAi.status !== 404) throw new Error(`Previous v9 feed returned HTTP ${currentOpenAi.status}`);
+  const previousOpenAi = currentOpenAi.ok ? await currentOpenAi.json() : previous;
+  if (!Number.isFinite(Date.parse(previousOpenAi.published))) throw new Error('Invalid previous v9 publication');
+  await writeFile(join(directory, 'v9/registry.json'), JSON.stringify(previousOpenAi));
 
   await Promise.all(legacyPaths.map(async (path, index) => {
     const recorded = current.headers.get(header(index));

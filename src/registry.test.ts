@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { preparePages, finishPages } from '../scripts/registry-pages.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, publishedV9Registry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
 import type { Adapter, Registry } from './registry.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
@@ -180,19 +180,49 @@ it('runs migrated providers with the same model and tier from canonical and lega
   for (const feed of [bundledRegistry, previousFeed]) {
     const runtime = resolveRegistryMigrations(validateRegistry(feed));
     for (const id of ids) {
+      const expected = resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === id)!;
       const descriptor = feed.adapters.find(adapter => adapter.id === id)!;
       expect(descriptor.install).toBe(`builtin:${id}`);
       expect(runtime.adapters.find(adapter => adapter.id === id)).toMatchObject({
         install: DECLARATIVE_OPENAI_INSTALL, model: id === 'darus' ? 'gtw/deepseek-v4.1-flash-1017-FREE' : descriptor.model,
         weight: descriptor.weight, tier: descriptor.tier,
         modalities: descriptor.modalities,
-        declarative: bundledRegistry.declarativeMigrations?.[id] ?? bundledRegistry.openAiMigrations?.[id]
+        declarative: expected.declarative
       });
     }
   }
   const retired = publishedRegistry(bundledRegistry, Date.parse('2027-01-01'));
   expect(retired.retired).toContain('openference');
   expect(resolveRegistryMigrations(retired).adapters.some(adapter => adapter.id === 'openference')).toBe(false);
+});
+
+it('publishes model APIs directly while preserving legacy pins and access contracts', () => {
+  const previous = publishedRegistry(bundledRegistry);
+  const current = publishedV9Registry(previous);
+  for (const id of ['zro', 'tokenharbor', 'runcrate']) {
+    const legacy = previous.adapters.find(adapter => adapter.id === id)!;
+    const modelApi = current.adapters.find(adapter => adapter.id === id)!;
+    expect(legacy.install).toBe(`builtin:${id}`);
+    expect(modelApi).toMatchObject({
+      install: DECLARATIVE_OPENAI_INSTALL, model: legacy.model,
+      weight: legacy.weight, tier: legacy.tier, modalities: legacy.modalities,
+      declarative: { compatibleApi: { servedModelAliases: expect.arrayContaining([legacy.model!.toLowerCase()]) }, quotaPolicy: expect.any(Object) }
+    });
+    expect(modelApi.declarative?.compatibleApi).not.toHaveProperty('modelAttestation');
+    expect(previousCanonicalRegistry(current).adapters.find(adapter => adapter.id === id)).toEqual(legacy);
+  }
+  for (const config of [
+    { quotaPolicy: { refill: 'daily', detail: 'Invalid URL', documentation: 'http://example.com/docs' } },
+    { compatibleApi: { noConsent: true } },
+    { baseUrl: 'https://redirect.example.com' }
+  ]) {
+    const modified = { ...current, adapters: current.adapters.map(adapter => adapter.id === 'runcrate'
+      ? { ...adapter, declarative: { ...adapter.declarative, ...config } } : adapter) };
+    expect(() => validateRegistry(modified)).toThrow();
+  }
+  const substituted = { ...current, adapters: current.adapters.map(adapter => adapter.id === 'runcrate'
+    ? { ...adapter, model: 'paid-substitute' } : adapter) };
+  expect(() => validateRegistry(substituted)).toThrow();
 });
 
 it('keeps the Darus model alias accepted by released validators while resolving the GatewayAI route', () => {
@@ -819,7 +849,7 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
 
 it('restores the legacy publication floor from Pages after withdrawal with the clock behind the cached feed', async () => {
   const site = await directory();
-  for (let version = 1; version <= 8; version++) await mkdir(join(site, `v${version}`));
+  for (let version = 1; version <= 9; version++) await mkdir(join(site, `v${version}`));
   const published = '2099-01-01T00:00:00.950Z';
   const retired = { published, adapters: [] };
   for (const path of ['registry.json', 'v1/registry', ...[2, 3, 4, 5, 6, 7].map(v => `v${v}/registry.json`)]) {
@@ -833,6 +863,7 @@ it('restores the legacy publication floor from Pages after withdrawal with the c
     headers.set(line.slice(0, split).trim(), line.slice(split + 1).trim());
   }
   await preparePages(site, async (path: string) => {
+    if (path === 'v9/registry.json') return new Response(null, { status: 404 });
     expect(path).toBe('v8/registry.json');
     return Response.json(bundledRegistry, { headers });
   });

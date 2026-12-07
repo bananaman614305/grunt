@@ -3,7 +3,7 @@ import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { gruntEnv } from '../brand.js';
-import { bundledRegistry, hasShippedAppMigration, isDeclarativeAdapter, migratedAdapters, resolveRegistryMigrations, isDeclarativeAppAdapter } from '../registry.js';
+import { bundledRegistry, findBundledOpenAiRoute, hasShippedAppMigration, isDeclarativeAdapter, migratedAdapters, resolveRegistryMigrations, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAdapter, DeclarativeAppAdapter, DeclarativeOpenAiConfig, Registry } from '../registry.js';
 
 export interface DataSharingPolicy {
@@ -40,7 +40,9 @@ export const DATA_SHARING_POLICIES: readonly DataSharingPolicy[] = [{
   disclosure: 'Prompts, code and tool results pass through Kilo Gateway and the upstream hosting whichever listed free model answers: Particle AI by default, or another free model such as Reflection Beam, NVIDIA Nemotron or Baidu ERNIE when Particle is rate-limited. Free models may train on prompts; retention, staff-review and training practices vary by upstream and are not established. Do not submit personal or confidential data.',
   url: 'https://kilo.ai/docs/getting-started/using-kilo-for-free',
   approval: 'explicit'
-}, ...bundledMigrationPolicy('tokenharbor'), ...bundledMigrationPolicy('runcrate'), {
+}, ...Object.entries(bundledRegistry.openAiMigrations ?? {})
+  .filter(([id, config]) => findBundledOpenAiRoute(id) && !config.compatibleApi?.noConsent)
+  .flatMap(([id]) => bundledMigrationPolicy(id)), {
   provider: 'apinex', name: 'APInex', version: '2026-11-15',
   disclosure: 'Account and usage metadata are collected. Prompt retention duration and upstream no-training guarantees are not established for the free route.',
   url: 'https://apinex.bond/legal/privacy'

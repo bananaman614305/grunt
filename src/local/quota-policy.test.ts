@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { bundledRegistry, localOptInAdapterIds, publishedV5Registry } from '../registry.js';
-import { calendarQuotaDelay, dailyQuotaErrorDelay, providerQuotaPolicy, quotaPolicyFor, reportedAppQuotaPolicy } from './quota-policy.js';
+import { calendarQuotaDelay, dailyQuotaErrorDelay, providerQuotaPolicy, quotaPolicyFor } from './quota-policy.js';
+import { parseStatus } from './daemon-client.js';
 import { httpRetryDelay, nousQuotaDelay, quotaRetryAfter, readQuotaError } from './quota-timing.js';
 
 it('covers each default and optional free route with first-party quota documentation', () => {
@@ -14,8 +15,12 @@ it('covers each default and optional free route with first-party quota documenta
   const freebuff = quotaPolicyFor('freebuff-cli', v5);
   expect(providerQuotaPolicy('freebuff-cli')).toBeUndefined();
   expect(freebuff).toMatchObject({ refill: 'unpublished', documentation: 'https://freebuff.com/' });
-  expect(reportedAppQuotaPolicy(freebuff)).toEqual(freebuff);
-  expect(reportedAppQuotaPolicy({ ...freebuff, refill: 'daily' })).toBeUndefined();
+  const parsePolicy = (quotaPolicy: unknown) => parseStatus({
+    version: 1, updatedAt: 1000, activeRequests: 0, sources: [{ id: 'freebuff-cli', state: 'ready', active: 0, quotaPolicy }]
+  }).sources[0]?.quotaPolicy;
+  expect(parsePolicy(freebuff)).toEqual(freebuff);
+  expect(parsePolicy({ ...freebuff, refill: 'daily' })).toEqual({ ...freebuff, refill: 'daily' });
+  expect(parsePolicy({ ...freebuff, limits: [{ amount: -1, unit: 'requests', period: 'day', scope: 'account' }] })).toBeUndefined();
   expect(quotaPolicyFor('unknown-adapter', v5)).toBeUndefined();
   expect(providerQuotaPolicy('unknown-adapter')).toBeUndefined();
   expect(providerQuotaPolicy('constructor')).toBeUndefined();
