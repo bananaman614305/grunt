@@ -174,6 +174,10 @@ export async function seedAppHomeFiles(homeDir: string, seedFiles?: Record<strin
   }
 }
 
+export async function createAppHomeTempDir(homeDir: string, prefix: string): Promise<string> {
+  return mkdtemp((await appHomeFileTarget(homeDir, prefix))!);
+}
+
 export async function readAppState(id: string, directory = configRoot()): Promise<DeclarativeAppState | undefined> {
   const paths = appSandboxPaths(id, directory);
   try {
@@ -1005,8 +1009,12 @@ export async function validateTarGzArchive(archivePath: string, signal: AbortSig
   }
 }
 
+function uvPackageName(installer: Extract<DeclarativeAppInstaller, { type: 'uv' }>): string {
+  return installer.package === 'hermes-agent' ? 'hermes-agent[mcp]' : installer.package;
+}
+
 export function installerFingerprint(installer: DeclarativeAppInstaller): string {
-  return JSON.stringify(installer);
+  return JSON.stringify(installer.type === 'uv' ? { ...installer, package: uvPackageName(installer) } : installer);
 }
 
 /**
@@ -1137,7 +1145,8 @@ export async function installDeclarativeApp(
           extraRuntimeMounts: installMounts
         };
         if (!effectiveUvBin) throw new SourceError('not_installed', withRunHint(`${id} requires uv to be installed on PATH.`, uvInstallCommand(), `usegrunt add ${id}`));
-        const pkgSpec = installer.version ? `${installer.package}==${installer.version}` : installer.package;
+        const packageName = uvPackageName(installer);
+        const pkgSpec = installer.version ? `${packageName}==${installer.version}` : packageName;
         const res = await runSandboxedCommand(effectiveUvBin, ['tool', 'install', '--no-config', '--force', pkgSpec], {
           ...spec,
           env: {

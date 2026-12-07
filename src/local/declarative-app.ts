@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { configRoot } from '../brand.js';
 import {
@@ -20,8 +20,10 @@ import { dispatchGate } from '../model-gate.js';
 import { acpDiagnosticError, openAcpClient } from './acp-client.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import {
+  SANDBOX_HOME,
   appSandboxPaths,
   collectHostRuntimeMounts,
+  createAppHomeTempDir,
   createOpenerPipe,
   installDeclarativeApp,
   installerFingerprint,
@@ -45,7 +47,7 @@ import { declarativeAppDataSharingPolicy, dataSharingAccepted } from './data-sha
 import { LocalHttpApp } from './declarative-app-http.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { cliPrompt, stageProjectInstructions, userTurns } from './harness.js';
-import { McpToolProxy, withCopilotMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
+import { McpToolProxy, withCopilotMcpConfig, withHermesMcpConfig, withMcpConfigFile } from './mcp-tool-proxy.js';
 import type { McpToolEndpoint } from './mcp-tool-proxy.js';
 import { openSandboxPane, terminalPasteText } from './multiplexer.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
@@ -364,7 +366,7 @@ export interface DeclarativeAppOptions {
 // a sign-in status check says nothing about whether the app can answer.
 export class DeclarativeApp implements Source {
   private readonly shutdown = new AbortController();
-  private readonly proxy = new McpToolProxy();
+  private readonly proxy: McpToolProxy;
   private readonly sessions = new Map<string, string>();
   private readonly busySessions = new Set<string>();
   private readonly pending = new Set<Promise<unknown>>();
@@ -374,6 +376,7 @@ export class DeclarativeApp implements Source {
     if (!ID_PATTERN.test(id) || knownAdapters.has(id) && !hasShippedAppMigration(id) || disabledAdapters.has(id)) {
       throw new Error(`Invalid declarative app id: ${id}`);
     }
+    this.proxy = new McpToolProxy(id === 'hermes' ? { identifierToolNames: true, strictToolChoice: true } : undefined);
   }
 
   private get directory(): string { return this.options.directory ?? configRoot(); }
@@ -631,12 +634,14 @@ export class DeclarativeApp implements Source {
         const fallbackTimeoutMs = adapter.declarativeApp.timeoutMs === undefined
           ? (this.options.terminalTimeoutMs ?? DEFAULT_TUI_TIMEOUT_MS)
           : undefined;
-        const tui = (runSignal: AbortSignal) => runTui(this.id, binInSandbox, transport, paths,
-          spec, backend, prompt, runSignal, () => { dispatched = true; }, fallbackTimeoutMs);
+        const tui = (runSignal: AbortSignal, hermesHome?: string) => runTui(this.id, binInSandbox,
+          hermesHome ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
+          paths, hermesHome ? { ...spec, env: { ...spec.env, HERMES_HOME: hermesHome } } : spec,
+          backend, prompt, runSignal, () => { dispatched = true; }, fallbackTimeoutMs);
         if (native && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
-            (_extraArgs, runSignal) => tui(runSignal));
+            (_extraArgs, runSignal, hermesHome) => tui(runSignal, hermesHome), undefined, { paths, backend });
         }
         rawText = await tui(signal);
       } else {
@@ -751,7 +756,8 @@ export class DeclarativeApp implements Source {
   // Runs the CLI with an MCP server that hands its tool calls to the client and
   // resumes the paused CLI when the client returns the results.
   private nativeSession(request: ModelRequest, signal: AbortSignal, timeoutMs: number, adapter: DeclarativeAppAdapter,
-    reqDir: string, visibleWork: string, run: (extraArgs: string[], signal: AbortSignal) => Promise<string>, ended = () => {}) {
+    reqDir: string, visibleWork: string, run: (extraArgs: string[], signal: AbortSignal, hermesHome?: string) => Promise<string>,
+    ended = () => {}, terminal?: { paths: AppSandboxPaths; backend: SandboxBackend }) {
     const native = adapter.declarativeApp.mcpToolProxy!;
     const reply = (text: string): Completion => ({ text, free: true, ...(adapter.model ? { servedModel: adapter.model } : {}) });
     return this.proxy.start(request, signal, timeoutMs, async (endpoint, lifetime) => {
@@ -760,7 +766,18 @@ export class DeclarativeApp implements Source {
           return reply(await withCopilotMcpConfig(reqDir, visibleWork, endpoint, lifetime, run));
         }
         if (typeof native !== 'object') throw new SourceError('upstream', 'MCP entry does not match its transport');
-        const session = () => withMcpConfigFile(reqDir, native.path, endpoint, lifetime, runSignal => run([], runSignal));
+        const session = async () => {
+          if (native.type === 'config-file') return withMcpConfigFile(reqDir, native.path, endpoint, lifetime, runSignal => run([], runSignal));
+          if (!terminal) throw new SourceError('upstream', 'Hermes MCP requires the terminal transport');
+          const { paths, backend } = terminal;
+          const profile = await createAppHomeTempDir(paths.home, '.hermes/profiles/grunt-');
+          const visibleHome = backend.kind === 'bwrap' ? SANDBOX_HOME : paths.home;
+          const visibleProfile = join(visibleHome, relative(paths.home, profile));
+          try {
+            return await withHermesMcpConfig(profile, adapter.declarativeApp.seedFiles?.['.hermes/config.yaml'] ?? '', endpoint,
+              lifetime, runSignal => run([], runSignal, visibleProfile));
+          } finally { await rm(profile, { recursive: true, force: true }); }
+        };
         // A terminal app shares its home with plain runs, so one run uses it at a time.
         return reply(adapter.declarativeApp.transport.type === 'pty-tui'
           ? await withAppLock(`${resolve(this.directory)}:${this.id}`, session) : await session());
