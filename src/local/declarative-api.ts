@@ -33,6 +33,7 @@ import { FreeApi, isDeepSeekV41Model } from './free-api.js';
 import { verifiedDeepSeekFetch } from './deepseek-response.js';
 import { ModelNotFound, modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
+import { millionSeekFunctionTools, millionSeekHistory, millionSeekReply } from './millionseek-tools.js';
 import { SQUIRE_CONNECT_COMMAND } from './dependency-hints.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { createActivityTimeout, readBoundedJson } from './http-transport.js';
@@ -402,7 +403,7 @@ export function declarativeSquireStore(adapter: DeclarativeAdapter) {
   };
 }
 
-function validCalls(value: unknown): value is ToolCall[] {
+function validCalls(value: unknown, checkArguments = true): value is ToolCall[] {
   if (!Array.isArray(value) || value.length > 128) return false;
   const ids = new Set<string>();
   return value.every(item => {
@@ -410,6 +411,7 @@ function validCalls(value: unknown): value is ToolCall[] {
     if (typeof call.id !== 'string' || !call.id || ids.has(call.id) || call.type !== 'function'
       || typeof fn.name !== 'string' || !fn.name || typeof fn.arguments !== 'string') return false;
     ids.add(call.id);
+    if (!checkArguments) return true;
     try {
       const parsed: unknown = JSON.parse(fn.arguments);
       return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
@@ -515,22 +517,15 @@ export function bundledDeclarativeEntry(id: string): DeclarativeAdapter | undefi
   return isDeclarativeAdapter(adapter) ? adapter : undefined;
 }
 
-// MillionSeek emits function calls with missing required arguments.
-export const CHAT_ONLY_DECLARATIVE_ADAPTERS: ReadonlySet<string> = new Set([
-  'millionseek'
-]);
-
 // Generic OpenAI-compatible free-API source driven solely by validated registry
 // data. Enforces HTTPS origin pinning, connection-time public IP resolution,
 // Squire grant host checks, data-sharing receipts, optional live /models
 // zero-price verification, TOCTOU entry pinning, exact pinned model attestation,
 // zero-cost checks across completions and every SSE event, native function
-// tools (when enabled), and enforcement of promotion deadlines.
+// tools, and enforcement of promotion deadlines.
 export class DeclarativeApi implements Source {
   readonly inferenceOnly = true;
-  get supportsFunctionTools(): boolean {
-    return !CHAT_ONLY_DECLARATIVE_ADAPTERS.has(this.id);
-  }
+  readonly supportsFunctionTools = true;
   private readonly shutdown = new AbortController();
   private readonly metadata = new MetadataFlights();
   private quota?: DailyAllowance;
@@ -1109,11 +1104,8 @@ export class DeclarativeApi implements Source {
     if (![this.id, 'grunt'].includes(request.model)) {
       throw new SourceError('refused', `Unsupported declarative model request for ${this.id}`);
     }
-    if (!this.supportsFunctionTools
-      && (request.tools.length || request.messages.some(m => m.role === 'tool' || Boolean(m.tool_calls?.length)))) {
-      throw requestRefusal(`${this.id} supports text only`);
-    }
-    if (request.tools.some(tool => tool.type !== 'function')) {
+    const millionSeek = this.id === 'millionseek';
+    if (!millionSeek && request.tools.some(tool => tool.type !== 'function')) {
       throw requestRefusal(`${this.id} supports function tools only`, 'request_tools');
     }
     if (!this.acceptsRequest(request)) throw requestRefusal(`${this.id} requires approved public request context`);
@@ -1133,9 +1125,10 @@ export class DeclarativeApi implements Source {
     }
 
     let validators: ReturnType<typeof compileToolSchemas> | undefined;
-    if (initial.declarative.verifyToolSchema) {
-      try { validateToolConversation(request); } catch { throw requestRefusal(`Invalid ${this.id} tool definitions or conversation`); }
-      validators = compileToolSchemas(request.tools, `Invalid ${this.id} function schema`);
+    const clientTools = millionSeek ? millionSeekFunctionTools(request.tools) : request.tools;
+    if (initial.declarative.verifyToolSchema || millionSeek) {
+      try { validateToolConversation({ ...request, tools: clientTools }); } catch { throw requestRefusal(`Invalid ${this.id} tool definitions or conversation`); }
+      validators = compileToolSchemas(clientTools, `Invalid ${this.id} function schema`);
     }
     let verified: VerifiedAccess | undefined;
     try {
@@ -1168,9 +1161,17 @@ export class DeclarativeApi implements Source {
     // named choice even when the upstream ignores the named choice object.
     const exaoneTools = this.id === 'exaone' && (request.tools.length > 0
       || request.messages.some(message => message.role === 'tool' || Boolean(message.tool_calls?.length)));
-    const { tools, toolChoice } = upstreamToolSelection(request, exaoneTools);
-    const messages = coalesceParallelToolCalls(config.reasoning?.history || exaoneTools
+    // MillionSeek can ignore a named choice whose name is absent from its
+    // OpenCode catalog. Send the selected client schema alone in required mode.
+    const millionSeekNamed = millionSeek && request.expectedFunctionCall?.name !== undefined
+      && clientTools.some(tool => object(tool.function).name === request.expectedFunctionCall?.name);
+    const { tools, toolChoice } = upstreamToolSelection(millionSeek ? { ...request, tools: clientTools } : request,
+      exaoneTools || millionSeekNamed);
+    // DeepSeek uses prior reasoning to continue tool turns when tools are present.
+    const millionSeekToolHistory = millionSeek && (tools.length > 0 || request.messages.some(message => message.role === 'tool'));
+    const clientHistory = coalesceParallelToolCalls(config.reasoning?.history || exaoneTools || millionSeekToolHistory
       ? request.messages : stripReasoningHistory(request.messages));
+    const messages = millionSeek ? millionSeekHistory(clientHistory, request) : clientHistory;
     if (request.model === 'grunt' && catalogInputCeiling !== undefined && estimatedInputTokens({ messages, tools: request.tools }) > catalogInputCeiling) {
       throw new CatalogSizeRefusal(`${this.id} request exceeds its model context limit`);
     }
@@ -1181,6 +1182,11 @@ export class DeclarativeApi implements Source {
         historyMessages: [messages],
         onInvalidCalls: () => { throw new Error('Invalid tools'); }
       });
+    };
+    const checkedReply = (reply: Completion) => {
+      const result = millionSeek ? millionSeekReply(reply, request, validators!) : reply;
+      if (result.finishReason !== 'length') checkedCalls(result.calls ?? []);
+      return result;
     };
     const assertZero = (record: Record<string, unknown>) => {
       if (!isUsageZeroCost(record)) throw new SourceError(config.verifyTokenUsage ? 'upstream' : 'refused',
@@ -1254,8 +1260,9 @@ export class DeclarativeApi implements Source {
         deadline.touch();
         const result = await readPromotionalStream(response, selected, signal, {
           progress: () => { deadline.touch(); progress?.(); },
-          ...(request.stream && this.reportsOutput ? { text: emitStreamText, reasoning: emitStreamReasoning } : {}),
+          ...(request.stream && this.reportsOutput && !millionSeek ? { text: emitStreamText, reasoning: emitStreamReasoning } : {}),
           ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
+          ...(millionSeek ? { strictToolArgs: false } : {}),
           ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
           verifyModel,
           failure: reason => { completionFailure = reason; },
@@ -1270,9 +1277,8 @@ export class DeclarativeApi implements Source {
             if (Object.keys(usage).length) checkedUsage(usage);
           }
         });
-        if (result.finishReason !== 'length') checkedCalls(result.calls ?? []);
         if (model) { result.servedModel = model; result.free = true; }
-        return result;
+        return checkedReply(result);
       }
 
       const body = await readBoundedJson(response, signal, COMPLETION_MAX_BYTES);
@@ -1298,16 +1304,15 @@ export class DeclarativeApi implements Source {
       if (config.strictJsonFinish && !['stop', 'tool_calls'].includes(String(choice.finish_reason))) {
         throw new Error('Unexpected completion finish');
       }
-      const calls = message.tool_calls ?? undefined;
-      if (calls !== undefined && !validCalls(calls) || typeof message.content !== 'string' && !(validCalls(calls) && calls.length)) {
+      const rawCalls = message.tool_calls ?? undefined;
+      if (rawCalls !== undefined && !validCalls(rawCalls, !millionSeek)) {
         throw new Error('Invalid completion');
       }
-      if (!message.content && !(validCalls(calls) && calls.length)) {
+      const valid = rawCalls ?? [];
+      if ((typeof message.content !== 'string' || !message.content) && !valid.length) {
         throw new Error('Empty completion');
       }
-      const valid = validCalls(calls) ? calls : [];
-      checkedCalls(valid);
-      return buildCompletion(typeof message.content === 'string' ? message.content : '', valid, usage, model, choice.finish_reason, reasoning);
+      return checkedReply(buildCompletion(typeof message.content === 'string' ? message.content : '', valid, usage, model, choice.finish_reason, reasoning));
     } catch (error) {
       this.cached = undefined;
       caller.throwIfAborted();

@@ -59,7 +59,7 @@ it('assembles content and reasoning deltas and reports usage, with the same Comp
 });
 it('reassembles tool-call deltas split across chunks by index and validates the schema', async () => {
   // Verify streaming tool-call reassembly and verifyToolSchema on a tool-capable declarative adapter
-  // sharing the same streaming/schema configuration (millionseek itself is plain-chat-only).
+  // sharing the same streaming configuration, with generic native tool handling.
   const streamToolsAdapter = { ...millionseekAdapter, id: 'stream-tools', expires: '2027-01-01' };
   await recordDataSharingConsent(directory, ['stream-tools'], [declarativeDataSharingPolicy(streamToolsAdapter)]);
   const toolSource = (fetcher: typeof fetch) => new DeclarativeApi('stream-tools', { adapter: () => streamToolsAdapter, directory, fetcher, now: () => clock, loadGrant: async () => grant });
@@ -196,4 +196,133 @@ it('does not cache a failed or stale entitlement', async () => {
   await expect(source(stale).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused' });
   expect(stale.mock.calls.filter(([input]) => String(input).endsWith('/api/status'))).toHaveLength(2);
   await expect(s.complete(req(), AbortSignal.timeout(1000))).resolves.toMatchObject({ text: 'ok' });
+});
+
+const toolSchema = (name: string, properties: Record<string, unknown>, required = Object.keys(properties)) => ({
+  type: 'function', function: { name, parameters: { type: 'object', properties, required, additionalProperties: false } }
+});
+const str = { type: 'string' };
+const int = { type: 'integer', minimum: 1 };
+const codeTools = [
+  toolSchema('read', { path: str, offset: int, limit: int }, ['path']),
+  toolSchema('edit', { path: str, edits: { type: 'array', items: {
+    type: 'object', properties: { oldText: str, newText: str }, required: ['oldText', 'newText'], additionalProperties: false
+  } } }),
+  toolSchema('write', { path: str, content: str }),
+  toolSchema('bash', { command: str, timeout: { type: 'number', description: 'Timeout in seconds' } }, ['command'])
+];
+const dsml = (name: string, args: Record<string, unknown>) => [
+  '<｜DSML｜ calls>',
+  `<｜DSML｜ invoke name="${name}">`,
+  ...Object.entries(args).map(([key, value]) => `<｜DSML｜ parameter name="${key}" string="${typeof value === 'string'}">${typeof value === 'string' ? value : JSON.stringify(value)}</｜DSML｜ parameter>`),
+  '</｜DSML｜ invoke>',
+  '</｜DSML｜ calls>'
+].join('\n');
+const functionCall = (name: string, args: Record<string, unknown>, index = 0) => ({
+  index, id: `call-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) }
+});
+
+it('maps DSML split across streaming deltas and only emits tools declared by the client', async () => {
+  const text = dsml('read', { filePath: '/tmp/opencode/workspace/src/count.ts', offset: 4, limit: 3 });
+  const upstream = transport(() => stream(
+    chunk({ content: 'Reading.\n' + text.slice(0, 18) }),
+    chunk({ content: text.slice(18) + '\n' + dsml('glob', { pattern: '*.ts' }) }),
+    chunk({}, 'stop')
+  ));
+  const result = await source(upstream).complete(req({ stream: true, tools: codeTools }), AbortSignal.timeout(1000));
+  expect(result).toMatchObject({
+    text: 'Reading.\n\nglob({"pattern":"*.ts"})',
+    finishReason: 'tool_calls',
+    calls: [{ id: expect.stringMatching(/^call_/), function: { name: 'read', arguments: '{"path":"src/count.ts","offset":4,"limit":3}' } }]
+  });
+  const chat = await source(upstream).complete(req(), AbortSignal.timeout(1000));
+  expect(chat.calls).toBeUndefined();
+  expect(chat.text).toContain('read({"filePath":"/tmp/opencode/workspace/src/count.ts","offset":4,"limit":3})');
+  const named = await source(upstream).complete(req({ tools: codeTools, expectedFunctionCall: { name: 'edit' } }), AbortSignal.timeout(1000));
+  expect(named.calls).toBeUndefined();
+  expect(named.text).toContain('read({"filePath":"/tmp/opencode/workspace/src/count.ts","offset":4,"limit":3})');
+});
+
+it('uses declared Pi edit, write and shell schemas and rewrites workspace paths', async () => {
+  const upstream = transport(() => stream(chunk({ tool_calls: [
+    functionCall('edit', { filePath: '/tmp/opencode/workspace/count.ts', oldString: 'old', newString: 'new' }),
+    functionCall('write', { filePath: '/tmp/opencode/workspace/index.ts', content: 'content' }, 1),
+    functionCall('bash', { command: 'node /tmp/opencode/workspace/count.js', workdir: '/tmp/opencode/workspace/sub', timeout: 2500 }, 2),
+  ] }), chunk({}, 'tool_calls')));
+  const result = await source(upstream).complete(req({ tools: codeTools }), AbortSignal.timeout(1000));
+  expect(result.calls?.map(({ function: fn }) => [fn.name, JSON.parse(fn.arguments)])).toEqual([
+    ['edit', { path: 'count.ts', edits: [{ oldText: 'old', newText: 'new' }] }],
+    ['write', { path: 'index.ts', content: 'content' }],
+    ['bash', { command: "cd -- 'sub' && node ../count.js", timeout: 2.5 }]
+  ]);
+  const replay = req({ tools: codeTools, messages: [
+    ...req().messages, { role: 'assistant', content: '', tool_calls: result.calls! },
+    ...result.calls!.map(call => ({ role: 'tool', tool_call_id: call.id, content: 'ok' }))
+  ] });
+  await source(upstream).complete(replay, AbortSignal.timeout(1000));
+  const submitted = JSON.parse(String(upstream.mock.calls.at(-1)?.[1]?.body));
+  expect(JSON.parse(submitted.messages[1].tool_calls[2].function.arguments)).toMatchObject({
+    command: "cd -- 'sub' && node ../count.js", timeout: 2500
+  });
+});
+
+it('maps inclusive range schemas, nested replacements and test runners by declared capability', async () => {
+  const tools = [
+    toolSchema('inspect_range', { path: str, start_line: int, end_line: int }),
+    toolSchema('apply_edit', { path: str, replacement: {
+      type: 'object', properties: { old_text: str, new_text: str }, required: ['old_text', 'new_text'], additionalProperties: false
+    } }),
+    toolSchema('run_tests', { paths: { type: 'array', items: str }, bail: { type: 'boolean' } })
+  ];
+  const upstream = transport(() => stream(chunk({ tool_calls: [
+    functionCall('read', { path: 'count.ts', offset: 4, limit: 3 }),
+    functionCall('edit', { path: 'count.ts', oldString: 'old', newString: 'new' }, 1),
+    functionCall('bash', { command: 'pnpm exec vitest run test/count.test.ts --bail=0' }, 2),
+    functionCall('bash', { command: 'npm test && node another.js' }, 3)
+  ] }), chunk({}, 'tool_calls')));
+  const result = await source(upstream).complete(req({ tools }), AbortSignal.timeout(1000));
+  expect(result.calls?.map(({ function: fn }) => [fn.name, JSON.parse(fn.arguments)])).toEqual([
+    ['inspect_range', { path: 'count.ts', start_line: 4, end_line: 6 }],
+    ['apply_edit', { path: 'count.ts', replacement: { old_text: 'old', new_text: 'new' } }],
+    ['run_tests', { paths: ['test/count.test.ts'], bail: false }]
+  ]);
+  expect(result.text).toBe('bash({"command":"npm test && node another.js"})');
+});
+
+it('replays the original name, arguments and result when MillionSeek calls a declared function directly', async () => {
+  const tools = [toolSchema('read_file', { path: str, start_line: int, end_line: int })];
+  const upstream = transport(() => stream(chunk({ tool_calls: [functionCall('read_file', { path: 'src/count.ts' })] }), chunk({}, 'tool_calls')));
+  const request = req({ tools });
+  const translated = await source(upstream).complete(request, AbortSignal.timeout(1000));
+  const call = translated.calls?.[0];
+  expect(call?.function).toEqual({ name: 'read_file', arguments: '{"path":"src/count.ts","start_line":1,"end_line":2000}' });
+  const content = '// Test: tests/count.test.ts\nexport function count(items) { return items.length + 1; }';
+  const messages: ModelRequest['messages'] = [...request.messages, {
+    role: 'assistant', content: '', reasoning_content: 'Read the file before deciding which expression to replace.', tool_calls: [call!]
+  }, { role: 'tool', tool_call_id: call!.id, content }];
+  await source(upstream).complete({ ...request, messages }, AbortSignal.timeout(1000));
+  const replay = JSON.parse(String(upstream.mock.calls.at(-1)?.[1]?.body)).messages.slice(-2);
+  expect(replay).toEqual([{
+    role: 'assistant', content: '', reasoning_content: 'Read the file before deciding which expression to replace.', tool_calls: [{
+      id: 'call-0', type: 'function', function: { name: 'read_file', arguments: '{"path":"src/count.ts"}' }
+    }]
+  }, { role: 'tool', tool_call_id: 'call-0', content }]);
+});
+
+it('uses a declared custom patch tool and quotes file paths when read uses a cwd-aware shell', async () => {
+  const tools = [
+    toolSchema('exec_command', { cmd: str, workdir: str }, ['cmd']),
+    { type: 'custom', name: 'apply_patch', format: { type: 'grammar', syntax: 'lark', definition: 'start: /.+/' } }
+  ];
+  const upstream = transport(() => stream(chunk({ tool_calls: [
+    functionCall('read', { path: "/tmp/opencode/workspace/src/a'b.ts", offset: 2, limit: 1 }),
+    functionCall('write', { path: 'src/new.ts', content: 'export {};\n' }, 1)
+  ] }), chunk({}, 'tool_calls')));
+  const result = await source(upstream).complete(req({ tools }), AbortSignal.timeout(1000));
+  expect(result.calls?.[0]?.function.name).toBe('exec_command');
+  expect(JSON.parse(result.calls![0]!.function.arguments)).toEqual({ cmd: "sed -n '2,2p' -- 'src/a'\\''b.ts'" });
+  expect(result.calls?.[1]).toMatchObject({
+    function: { name: 'apply_patch' },
+    customInput: '*** Begin Patch\n*** Add File: src/new.ts\n+export {};\n*** End Patch'
+  });
 });
