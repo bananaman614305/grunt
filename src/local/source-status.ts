@@ -55,6 +55,8 @@ export interface SourceSnapshot {
   supportsFunctionTools?: boolean;
   maxInputTokens?: number;
   maxRequestBytes?: number;
+  contextWindows?: { model: string; tokens?: number; source: 'catalog-advertised' | 'unknown' }[];
+  inputCeiling?: { tokens?: number; source: 'catalog-advertised' | 'learned' | 'unknown'; unit?: 'estimated-tokens' };
   quotaWindow?: QuotaWindow;
   quotaObserved?: ObservedQuota;
   quotaPolicy?: NonNullable<ReturnType<typeof providerQuotaPolicy>>;
@@ -362,8 +364,9 @@ export class SourceStatus {
     return entry.available;
   }
   inputLimit(source: Source) {
-    return Math.min(source.maxInputTokens ?? Infinity, this.effectiveLimit(source.id)?.ceiling ?? Infinity);
+    return Math.min(source.maxInputTokens ?? Infinity, this.learnedInputLimit(source.id) ?? Infinity);
   }
+  learnedInputLimit(id: string) { return this.effectiveLimit(id)?.ceiling; }
   private serializeLimits<T>(work: () => Promise<T>) {
     const operation = this.limitWrites.then(work);
     this.limitWrites = operation.then(() => {}, () => {});

@@ -7,6 +7,7 @@ import type { ModelRequest, Source } from './source.js';
 import { createLocalApp } from './api.js';
 import { RoutingHistory } from './routing-history.js';
 import { admitListed } from './fixtures/admitted-models.js';
+import { historicalAdapter } from './fixtures/declarative-transport.js';
 import { bundledRegistry } from '../registry.js';
 
 const roots: string[] = [], stores: RoutingHistory[] = [], pools: Sources[] = [];
@@ -69,7 +70,7 @@ it('applies the model gate to registered sources in an ordered chain over HTTP w
     const pool = new Sources([kenari, local]);
     pools.push(pool);
     pool.setChainRegistry(
-      () => ({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(row => row.id === 'kenari') }),
+      () => ({ ...bundledRegistry, retired: [], adapters: [historicalAdapter('kenari')] }),
       undefined,
       experimentalModels
     );
@@ -163,7 +164,7 @@ it.each(['ordered-chain', 'weighted'] as const)('applies active gate-miss holds 
   let turn = 0;
   const post = (model: string) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
     method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-grunt-session-id': `gate-miss-${mode}-${++turn}` },
+    headers: { 'content-type': 'application/json', 'x-opencode-session-id': `gate-miss-${mode}-${++turn}` },
     body: JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }] })
   });
   const readStatus = async () => await (await app.request('http://127.0.0.1:8788/v1/status')).json() as {

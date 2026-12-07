@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,7 @@ import type { PiTurnOptions, PiTurnResult } from 'veritaserum/pi';
 import { bundledRegistry } from '../registry.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { createLocalApp } from './api.js';
-import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
+import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
@@ -119,6 +119,100 @@ it('Pi managed extension defaults only bash calls without an explicit timeout', 
   expect(read).toEqual({ path: 'notes.txt' });
 });
 
+it('Pi caps fresh MCP text and leaves older, structured, image and error results intact', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-mcp-preview-'));
+  const path = join(dir, 'grunt-session.mjs');
+  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(pathToFileURL(path).href);
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  mod.default({ on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(name, handler) });
+  const text = { type: 'text', text: 'start' + '🧪'.repeat(1800) + 'end' };
+  const plain = { role: 'toolResult', toolName: 'beeline-agent__mcp', content: [text] };
+  const raw = [plain, { ...plain, details: { structuredContent: { rows: [1, 2] } } },
+    { ...plain, content: [text, { type: 'image', data: 'AA==', mimeType: 'image/png' }] }, { ...plain, isError: true }, plain];
+  const contextEntries = raw.map((message, i) => ({ sourceEntry: { id: `result-${i}`, message }, messages: [message] }));
+  const end = handlers.get('turn_end')!;
+  const ctx = { model: { provider: 'grunt' } };
+  const event = { toolResultEntryIds: contextEntries.slice(0, 4).map(entry => entry.sourceEntry.id) };
+  expect(end(event, ctx)).toBeUndefined();
+  const edited = end({ ...event, context: { contextEntries } }, ctx) as {
+    entries: { targetId: string; replacement: { content: string } }[];
+  };
+  expect(edited.entries.map(entry => entry.targetId)).toEqual(['result-0']);
+  const preview = edited.entries[0]!.replacement.content;
+  expect(preview).toMatch(/^start.*\[Output clipped\. Full result in Pi transcript entry result-0\.\].*end$/s);
+  expect(preview).not.toContain('\uFFFD');
+  expect(Buffer.byteLength(preview)).toBeLessThanOrEqual(4096);
+});
+
+it('Pi replays the incident-sized tool results before the next request and keeps the audit originals', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-preview-'));
+  const sessionDir = join(dir, 'sessions');
+  const payloads = [
+    'x'.repeat(38651),
+    'test file fixture text\n'.repeat(900).padEnd(21350, 'x'),
+    '<div>é</div>\n'.repeat(1500).padEnd(33181, 'y')
+  ];
+  const paths = ['assets.txt', 'check.test.ts', 'index.html'];
+  await Promise.all(paths.map((path, index) => writeFile(join(dir, path), payloads[index]!)));
+  expect(payloads.map(text => text.length)).toEqual([38651, 21350, 33181]);
+  const calls = [
+    { name: 'bash', arguments: JSON.stringify({ command: 'cat assets.txt' }) },
+    { name: 'bash', arguments: JSON.stringify({ command: 'cat check.test.ts' }) },
+    { name: 'read', arguments: JSON.stringify({ path: 'index.html' }) }
+  ].map((fn, index) => ({ type: 'function' as const, id: `call_incident_${index}`, function: fn }));
+  const requests: ModelRequest[] = [];
+  const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true,
+    complete: async request => {
+      requests.push(request);
+      return requests.length === 1 ? { text: '', calls, finishReason: 'tool_calls' } : { text: 'Replay finished' };
+    } }]);
+  let app: ReturnType<typeof createLocalApp>;
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: (request, env) => app.fetch(request, env) });
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    app = createLocalApp(pool, { cwd: dir, port: address.port });
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    await configurePi(address.port, { env });
+    await mockPiAudit(join(dir, 'extensions'), `
+      const { writeFile } = await import('node:fs/promises');
+      await writeFile(input.cwd + '/audit-lengths.json', JSON.stringify(input.messages.filter(m => m.role === 'toolResult')
+        .map(m => [m.toolCallId, m.content[0].text.length])));
+      return { blocked: false };
+    `);
+    const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      const child = execFile('pi', ['--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir, '-p', 'Replay the tool batch.'],
+      { env, cwd: dir, timeout: 10000 }, (error, stdout, stderr) => {
+        if (error) reject(new Error(`${error.message}\n${requests.length} fixture requests\n${stdout}\n${stderr}`));
+        else resolve({ stdout, stderr });
+      });
+      child.stdin?.end();
+    });
+    expect(stdout, stderr).toContain('Replay finished');
+    expect(requests).toHaveLength(2);
+    const results = requests[1]!.messages.filter(message => message.role === 'tool');
+    expect(results.map(message => message.tool_call_id)).toEqual(calls.map(call => call.id));
+    for (const { content } of results) expect(Buffer.byteLength(content as string)).toBeLessThanOrEqual(4096);
+    expect(results[0]?.content).toContain('Full result in Pi transcript entry');
+    const [retained, hint] = (results[2]?.content as string).split('\n\n[');
+    expect(hint).toContain(JSON.stringify({ path: paths[2], offset: retained!.split('\n').length + 1, limit: 40 }));
+    const [file] = await readdir(sessionDir);
+    const session = (await readFile(join(sessionDir, file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    const edits = session.filter(entry => entry.type === 'context_edit');
+    const raw = session.filter(entry => entry.message?.role === 'toolResult');
+    expect(edits.map(entry => entry.targetId)).toEqual(raw.map(entry => entry.id));
+    expect(raw.map(entry => entry.message.content[0].text.length)).toEqual(payloads.map(text => text.length));
+    expect(JSON.parse(await readFile(join(dir, 'audit-lengths.json'), 'utf8'))).toEqual(calls.map((call, i) => [call.id, payloads[i]!.length]));
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 20000);
+
 it.each(['blocked', 'audit throws', 'module unavailable'] as const)('Pi stop audit handles %s', async outcome => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-audit-'));
   const path = join(dir, 'grunt-session.mjs');
@@ -224,6 +318,7 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, maxRequestBytes, too
       return Response.json({
         sources: [
           { id: 'orcarouter', routable: true, toolRoutable: false, maxInputTokens: 28000 },
+          { id: 'trial', routable: true, toolRoutable: true, admission: { grade: 'experimental' } },
           { id: 'small-route', routable: true, toolRoutable: true, maxInputTokens: 20000 },
           { id: 'zro', routable: true, toolRoutable: false, toolRetryAt: Date.now() + 7000, maxInputTokens: 128000 }
         ]
@@ -1773,7 +1868,7 @@ it('Pi continues cleanly on the primary text route when look has no vision model
 }, 30_000);
 
 it('Pi managed extension registers keyless web_search and web_fetch with Firecrawl fallback, SSRF guards, and clean degradation', async () => {
-  expect(Buffer.byteLength(PI_SESSION_EXTENSION_SOURCE, 'utf8')).toBeLessThan(32 * 1024);
+  expect(Buffer.byteLength(PI_SESSION_EXTENSION_SOURCE, 'utf8')).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
   expect(PI_SESSION_EXTENSION_SOURCE).not.toMatch(/Authorization|x-api-key|Bearer/i);
 
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-web-unit-'));

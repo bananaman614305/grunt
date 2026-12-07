@@ -59,6 +59,7 @@ const LEGACY_PI_MAX_OUTPUT_TOKENS = [4096, 8192, 16384, 65536] as const;
 const PI_MODEL_INPUT = ['text'] as const;
 export const PI_MODEL_COMPAT = { sendSessionAffinityHeaders: true, sessionAffinityFormat: 'openrouter', supportsDeveloperRole: false } as const;
 export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
+export const PI_SESSION_EXTENSION_MAX_BYTES = 64 * 1024;
 export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning and registers Grunt tools (look, web_search, web_fetch).
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -548,7 +549,9 @@ async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromp
       });
       if (response.ok) {
         const status = await response.json();
-        if (Array.isArray(status?.sources)) sources = status.sources.filter(source => !refused.has(source?.id));
+        if (Array.isArray(status?.sources)) {
+          sources = status.sources.filter(source => !refused.has(source?.id) && source?.admission?.grade !== 'experimental');
+        }
       } else await response.body?.cancel();
     } catch { /* The daemon may be restarting while the pool recovers. */ }
 
@@ -568,6 +571,63 @@ async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromp
     }
   }
   return false;
+}
+
+const TOOL_PREVIEW_BYTES = 4096;
+
+function utf8Head(bytes, end) {
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end).toString('utf8');
+}
+
+function utf8Tail(bytes, length) {
+  let start = bytes.length - length;
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
+  return bytes.subarray(start).toString('utf8');
+}
+
+function toolPreview(result, call, entryId) {
+  if (result.isError || !Array.isArray(result.content) || !result.content.length
+    || result.structuredContent !== undefined || result.details?.structuredContent !== undefined
+    || result.content.some(part => part?.type !== 'text' || typeof part.text !== 'string')) return;
+  const name = result.toolName;
+  const read = name === 'read';
+  const bash = name === 'bash';
+  // Pi MCP bridges export names such as beeline-agent__mcp and mcp__server__tool.
+  if (!read && !bash && !/^mcp(?:__|_)|__mcp(?:__|$)/.test(name)) return;
+  if (read && result.content.length !== 1) return;
+  const bytes = Buffer.from(result.content.map(part => part.text).join('\\n'), 'utf8');
+  if (bytes.length <= TOOL_PREVIEW_BYTES) return;
+  const transcript = 'Full result in Pi transcript entry ' + entryId + '.';
+  if (read) {
+    const path = call?.arguments?.path;
+    const requestedOffset = call?.arguments?.offset ?? 1;
+    if (typeof path !== 'string' || !path || !Number.isSafeInteger(requestedOffset)) return;
+    const offset = Math.max(1, requestedOffset);
+    const quotedPath = JSON.stringify(path);
+    const pathFits = Buffer.byteLength(quotedPath) < TOOL_PREVIEW_BYTES / 2;
+    const rangedHint = next => pathFits ? 'Continue with read ' + JSON.stringify({ path, offset: next, limit: 40 }) + '.'
+      : 'Continue with the same read path, offset=' + next + ', limit=40.';
+    // Reserve room for both the hint and its line number, then keep only complete lines.
+    const hintBytes = Buffer.byteLength(rangedHint(Number.MAX_SAFE_INTEGER)) + 4;
+    const head = utf8Head(bytes, Math.max(0, TOOL_PREVIEW_BYTES - hintBytes));
+    const lastNewline = head.lastIndexOf('\\n');
+    if (lastNewline >= 0) {
+      const lines = head.slice(0, lastNewline + 1).split('\\n').length - 1;
+      return head.slice(0, lastNewline) + '\\n\\n[' + rangedHint(offset + lines) + ']';
+    }
+    const byteHint = next => '\\n\\n[Line ' + offset + ' of ' + (pathFits ? quotedPath : 'the same read path')
+      + '. Continue at byte ' + next + ' within that line (1-indexed), reading at most 4096 bytes at a time.]';
+    const preview = utf8Head(bytes, TOOL_PREVIEW_BYTES - Buffer.byteLength(byteHint(TOOL_PREVIEW_BYTES)));
+    return preview + byteHint(Buffer.byteLength(preview) + 1);
+  }
+  const path = bash && result.details?.fullOutputPath;
+  const fullOutput = typeof path === 'string' && path && Buffer.byteLength(path) < TOOL_PREVIEW_BYTES / 2
+    ? 'Full output at ' + JSON.stringify(path) + '.' : transcript;
+  const note = '\\n\\n[Output clipped. ' + fullOutput + ']\\n\\n';
+  const budget = TOOL_PREVIEW_BYTES - Buffer.byteLength(note);
+  const headBytes = Math.floor(budget / 2);
+  return utf8Head(bytes, headBytes) + note + utf8Tail(bytes, budget - headBytes);
 }
 
 export default function gruntSessionExtension(pi) {
@@ -602,6 +662,22 @@ export default function gruntSessionExtension(pi) {
     if (event.toolName === 'bash' && event.input.timeout === undefined) {
       event.input.timeout = 120;
     }
+  });
+
+  pi.on('turn_end', (event, ctx) => {
+    if (ctx?.model?.provider !== 'grunt' || !Array.isArray(event.context?.contextEntries)
+      || !event.toolResultEntryIds?.length) return;
+    const fresh = new Set(event.toolResultEntryIds);
+    const calls = event.message?.content?.filter?.(part => part.type === 'toolCall') ?? [];
+    const entries = [];
+    for (const projected of event.context.contextEntries) {
+      const { id, message } = projected.sourceEntry;
+      if (!fresh.has(id) || message?.role !== 'toolResult' || projected.messages[0] !== message) continue;
+      const call = calls.find(part => part.id === message.toolCallId);
+      const preview = toolPreview(message, call, id);
+      if (preview !== undefined) entries.push({ type: 'context_edit', targetId: id, replacement: { content: preview } });
+    }
+    if (entries.length) return { entries };
   });
 
   pi.on('before_provider_headers', (event, ctx) => {
@@ -987,7 +1063,7 @@ async function readPiExtensionFile(directory: string, name: string) {
     if (!info.isFile()) throw piFailure(`Pi ${name} is not a file`);
     if (process.getuid && info.uid !== process.getuid()) throw piFailure(`Pi ${name} is owned by another user`);
     if (!privatePiMode(info.mode)) throw piFailure(`Pi ${name} is writable by every user`);
-    if (name === PI_SESSION_EXTENSION_FILE && info.size > 64 * 1024) throw piFailure(`Pi ${name} is larger than 64 KiB`);
+    if (name === PI_SESSION_EXTENSION_FILE && info.size > PI_SESSION_EXTENSION_MAX_BYTES) throw piFailure(`Pi ${name} is larger than 64 KiB`);
     return { extensionsDir, path, text: await file.readFile('utf8') };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { extensionsDir, path, text: undefined as string | undefined };
