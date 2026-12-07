@@ -1873,3 +1873,149 @@ it.each(['exaone', 'millionseek'] as const)('keeps chat-only declarative adapter
     await sources.close();
   }
 });
+
+it('keeps cloudflare out of function-tool routing while preserving plain text and image requests', async () => {
+  expect(CHAT_ONLY_DECLARATIVE_ADAPTERS.has('cloudflare')).toBe(true);
+  const bundled = bundledDeclarativeEntry('cloudflare')!;
+  expect(bundled).toBeDefined();
+  await recordDataSharingConsent(directory, ['cloudflare']);
+  const accountId = '6e97e79c389234e4c8aa7837ee3e2a94';
+  await writeDeclarativeProviderGrant('cloudflare', {
+    base_url: 'https://grant.test/egress',
+    token: 'synthetic-cloudflare-key',
+    account_id: accountId
+  }, directory);
+  const sseReply = (text: string) => new Response([
+    `data: ${JSON.stringify({ model: bundled.model, object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] })}\n\n`,
+    `data: ${JSON.stringify({ model: bundled.model, object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 4 } })}\n\n`,
+    'data: [DONE]\n\n'
+  ].join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+  const fetcher = vi.fn<typeof fetch>(async (_input, init) => {
+    const sent = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ content?: unknown }> };
+    const lastContent = sent.messages?.at(-1)?.content;
+    const isVision = Array.isArray(lastContent) && lastContent.some(part => (part as { type?: string }).type === 'image_url');
+    return sseReply(isVision ? 'cloudflare-vision-ok' : 'cloudflare-plain-ok');
+  });
+  const source = new DeclarativeApi('cloudflare', {
+    registry: () => bundledRegistry,
+    directory,
+    fetcher,
+    now: () => NOW
+  });
+  const backupComplete = vi.fn(async () => ({
+    text: '',
+    calls: [{ id: 'call_backup', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }]
+  }));
+  const backup = { id: 'zro', supportsFunctionTools: true, available: async () => true, complete: backupComplete };
+  const sources = new Sources([source, backup], { registry: () => bundledRegistry, experimentalModels: true });
+  const app = createLocalApp(sources);
+  try {
+    expect(source.supportsFunctionTools).toBe(false);
+
+    // Direct complete() rejects tool definitions and tool history with requestRefusal before any upstream fetch.
+    await expect(source.complete({
+      model: 'cloudflare',
+      messages: [{ role: 'user', content: 'read a.ts' }],
+      tools: [sampleTool],
+      cwd: directory,
+      stream: false
+    }, AbortSignal.timeout(1000))).rejects.toMatchObject({
+      code: 'refused',
+      message: 'cloudflare supports text only',
+      diagnostics: { failureReason: 'request_tools' }
+    });
+    await expect(source.complete({
+      model: 'cloudflare',
+      messages: [
+        { role: 'user', content: 'read a.ts' },
+        { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] },
+        { role: 'tool', tool_call_id: 'call_1', content: 'ok' }
+      ],
+      tools: [],
+      cwd: directory,
+      stream: false
+    }, AbortSignal.timeout(1000))).rejects.toMatchObject({
+      code: 'refused',
+      message: 'cloudflare supports text only',
+      diagnostics: { failureReason: 'request_tools' }
+    });
+
+    // Explicit HTTP tool definitions and tool history are refused locally by StickyRouter before any upstream fetch.
+    const explicitTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'cloudflare', messages: [{ role: 'user', content: 'read a.ts' }], tools: [sampleTool], tool_choice: 'required' })
+    });
+    expect(explicitTool.status).toBe(400);
+    await expect(explicitTool.json()).resolves.toMatchObject({
+      error: { type: 'invalid_request_error', message: expect.stringContaining('refused this conversation\'s tool definitions or tool history locally') }
+    });
+
+    const historyTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'cloudflare',
+        messages: [
+          { role: 'user', content: 'read a.ts' },
+          { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] },
+          { role: 'tool', tool_call_id: 'call_1', content: 'ok' }
+        ]
+      })
+    });
+    expect(historyTool.status).toBe(400);
+    expect(fetcher).not.toHaveBeenCalled();
+
+    // Auto tool routing skips cloudflare and routes directly to the tool-capable fallback.
+    const autoTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'read a.ts' }], tools: [sampleTool], tool_choice: 'required' })
+    });
+    expect(autoTool.status).toBe(200);
+    expect(autoTool.headers.get('x-grunt-source')).toBe('zro');
+    expect(backupComplete).toHaveBeenCalledTimes(1);
+    expect(fetcher).not.toHaveBeenCalled();
+
+    // Plain text chat without tools still succeeds on cloudflare.
+    const plainChat = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'cloudflare', messages: [{ role: 'user', content: 'hello' }] })
+    });
+    expect(plainChat.status).toBe(200);
+    await expect(plainChat.json()).resolves.toMatchObject({ choices: [{ message: { content: 'cloudflare-plain-ok' } }] });
+
+    // Vision (`look`) request without tools still succeeds on cloudflare.
+    const visionReq = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Grunt-Require-Image': '1' },
+      body: JSON.stringify({
+        model: 'grunt',
+        messages: [{
+          role: 'user',
+          content: [
+            { type: 'text', text: 'What is in the screenshot?' },
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } }
+          ]
+        }]
+      })
+    });
+    expect(visionReq.status).toBe(200);
+    expect(visionReq.headers.get('x-grunt-source')).toBe('cloudflare');
+    await expect(visionReq.json()).resolves.toMatchObject({ choices: [{ message: { content: 'cloudflare-vision-ok' } }] });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    const statusRes = await app.request('http://127.0.0.1:8788/v1/status');
+    expect(statusRes.status).toBe(200);
+    const statusBody = await statusRes.json() as { sources: { id: string; routable?: boolean; supportsFunctionTools?: boolean; toolRoutable?: boolean }[] };
+    expect(statusBody.sources).toContainEqual(expect.objectContaining({
+      id: 'cloudflare',
+      routable: true,
+      supportsFunctionTools: false,
+      toolRoutable: false
+    }));
+  } finally {
+    await sources.close();
+  }
+});
