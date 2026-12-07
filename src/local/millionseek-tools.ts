@@ -300,12 +300,33 @@ function resultText(operation: Operation, content: Message['content']): Message[
   return `<path>${operation.args.filePath}</path>\n<type>file</type>\n<content>\n${lines.join('\n')}\n</content>`;
 }
 
+// MillionSeek sometimes calls a declared client function directly. Keep the
+// upstream ID and fields for that case, including when the client schema needed
+// defaults. The encoded ID contains field names only, so replay needs no cache.
+const clientCallPrefix = 'call_ms_';
+function clientCallId(id: string, added: string[]): string {
+  return clientCallPrefix + Buffer.from(JSON.stringify([id, added])).toString('base64url');
+}
+function clientCallHistory(id: string): { id: string; added: string[] } | undefined {
+  if (id.length > 256 || !id.startsWith(clientCallPrefix)) return undefined;
+  const decoded = parse(Buffer.from(id.slice(clientCallPrefix.length), 'base64url').toString('utf8'));
+  if (!Array.isArray(decoded) || decoded.length !== 2 || typeof decoded[0] !== 'string'
+    || !Array.isArray(decoded[1]) || !decoded[1].every(field => typeof field === 'string')) return undefined;
+  return { id: decoded[0], added: decoded[1] as string[] };
+}
+
 export function millionSeekHistory(messages: readonly Message[], request: ModelRequest): Message[] {
   const calls = new Map<string, Operation>();
   const tools = new Map(clientTools(request).map(tool => [tool.name, tool]));
   return messages.map(message => {
     if (message.tool_calls?.length) {
       return { ...message, tool_calls: message.tool_calls.map(call => {
+        const clientCall = clientCallHistory(call.id);
+        if (clientCall) {
+          const args = object(parse(call.function.arguments));
+          const upstream = Object.fromEntries(Object.entries(args).filter(([field]) => !clientCall.added.includes(field)));
+          return { id: clientCall.id, type: 'function', function: { name: call.function.name, arguments: JSON.stringify(upstream) } };
+        }
         const tool = tools.get(call.function.name);
         const kind = tool ? clientKind(tool) : toolKind(call.function.name);
         const operation = canonical(kind, object(parse(call.function.arguments)), tool?.properties);
@@ -315,6 +336,8 @@ export function millionSeekHistory(messages: readonly Message[], request: ModelR
       }) };
     }
     if (message.role !== 'tool' || !message.tool_call_id) return message;
+    const clientCall = clientCallHistory(message.tool_call_id);
+    if (clientCall) return { ...message, tool_call_id: clientCall.id };
     const operation = calls.get(message.tool_call_id);
     if (!operation) return message;
     calls.delete(message.tool_call_id);
@@ -358,16 +381,21 @@ export function millionSeekReply(reply: Completion, request: ModelRequest, valid
   function translate(call: UpstreamCall, dsml = false): boolean {
     const parsed = parse(call.args);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-    const operation = canonical(toolKind(call.name), object(parsed));
+    const upstreamArgs = object(parsed);
+    const exact = clients.find(tool => tool.name === call.name);
+    const operation = canonical(toolKind(call.name) ?? (exact && clientKind(exact)), upstreamArgs);
     if (!operation) return false;
     const signature = JSON.stringify(operation);
     if (dsml && native.has(signature)) return true;
-    const priority = (tool: ClientTool) => Number(clientKind(tool) === operation.name);
+    const priority = (tool: ClientTool) => tool === exact ? 2 : Number(clientKind(tool) === operation.name);
     const candidates = clients.slice().sort((a, b) => priority(b) - priority(a));
     for (const tool of candidates) {
       const args = adapt(operation, tool, request.cwd);
       if (!args || !validators.get(tool.name)?.(args)) continue;
-      const id = call.id && call.id.length <= 256 && !ids.has(call.id) ? call.id : `call_${randomUUID()}`;
+      const matchesClientFields = tool === exact && Object.keys(upstreamArgs).every(field => Object.hasOwn(tool.properties, field));
+      const reused = call.id && matchesClientFields
+        ? clientCallId(call.id, Object.keys(args).filter(field => !Object.hasOwn(upstreamArgs, field))) : call.id;
+      const id = reused && reused.length <= 256 && !ids.has(reused) ? reused : `call_${randomUUID()}`;
       const customInput = tool.custom ? string(args.input) : undefined;
       ids.add(id);
       calls.push({ id, type: 'function', function: { name: tool.name, arguments: JSON.stringify(args) },

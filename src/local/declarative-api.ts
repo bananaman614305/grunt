@@ -1161,8 +1161,15 @@ export class DeclarativeApi implements Source {
     // named choice even when the upstream ignores the named choice object.
     const exaoneTools = this.id === 'exaone' && (request.tools.length > 0
       || request.messages.some(message => message.role === 'tool' || Boolean(message.tool_calls?.length)));
-    const { tools, toolChoice } = upstreamToolSelection(millionSeek ? { ...request, tools: clientTools } : request, exaoneTools);
-    const clientHistory = coalesceParallelToolCalls(config.reasoning?.history || exaoneTools
+    // MillionSeek can ignore a named choice whose name is absent from its
+    // OpenCode catalog. Send the selected client schema alone in required mode.
+    const millionSeekNamed = millionSeek && request.expectedFunctionCall?.name !== undefined
+      && clientTools.some(tool => object(tool.function).name === request.expectedFunctionCall?.name);
+    const { tools, toolChoice } = upstreamToolSelection(millionSeek ? { ...request, tools: clientTools } : request,
+      exaoneTools || millionSeekNamed);
+    // DeepSeek uses prior reasoning to continue tool turns when tools are present.
+    const millionSeekToolHistory = millionSeek && (tools.length > 0 || request.messages.some(message => message.role === 'tool'));
+    const clientHistory = coalesceParallelToolCalls(config.reasoning?.history || exaoneTools || millionSeekToolHistory
       ? request.messages : stripReasoningHistory(request.messages));
     const messages = millionSeek ? millionSeekHistory(clientHistory, request) : clientHistory;
     if (request.model === 'grunt' && catalogInputCeiling !== undefined && estimatedInputTokens({ messages, tools: request.tools }) > catalogInputCeiling) {

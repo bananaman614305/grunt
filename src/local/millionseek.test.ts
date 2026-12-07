@@ -123,13 +123,13 @@ it('translates native OpenCode reads and replays Claude Code results as OpenCode
     function: { name: 'Read', arguments: '{"file_path":"src/count.ts","offset":2,"limit":3}' }
   }]);
   const messages: ModelRequest['messages'] = [...request.messages,
-    { role: 'assistant', content: '', tool_calls: reply.calls! },
+    { role: 'assistant', content: '', reasoning_content: 'Read the indicated lines, then use the result.', tool_calls: reply.calls! },
     { role: 'tool', tool_call_id: 'call-read', content: '     2\treturn items.length + 1;' }
   ];
   await s.complete({ ...request, messages }, AbortSignal.timeout(1000));
   const body = JSON.parse(String(fetcher.mock.calls.at(-1)?.[1]?.body));
   expect(body.messages.slice(-2)).toEqual([
-    { role: 'assistant', content: '', tool_calls: [{
+    { role: 'assistant', content: '', reasoning_content: 'Read the indicated lines, then use the result.', tool_calls: [{
       id: 'call-read', type: 'function', function: { name: 'read', arguments: '{"filePath":"src/count.ts","offset":2,"limit":3}' }
     }] },
     { role: 'tool', tool_call_id: 'call-read', content: '<path>src/count.ts</path>\n<type>file</type>\n<content>\n2: return items.length + 1;\n</content>' }
@@ -139,7 +139,8 @@ it('translates native OpenCode reads and replays Claude Code results as OpenCode
 
 it('advertises the translated MillionSeek route for coding and preserves plain chat', async () => {
   await recordDataSharingConsent(directory, ['millionseek']);
-  const sources = new Sources([source(transport())]);
+  const fetcher = transport();
+  const sources = new Sources([source(fetcher)]);
   const app = createLocalApp(sources);
   try {
     const reply = await app.request('http://localhost:8788/v1/chat/completions', {
@@ -152,16 +153,18 @@ it('advertises the translated MillionSeek route for coding and preserves plain c
     const read = { type: 'function', function: { name: 'read', parameters: {
       type: 'object', properties: { path: { type: 'string' } }, required: ['path']
     } } };
+    const snapshot = { ...read, function: { ...read.function, name: 'read_snapshot' } };
     const fallback = await app.request('http://localhost:8788/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'millionseek', messages: req().messages, tools: [read],
+      body: JSON.stringify({ model: 'millionseek', messages: req().messages, tools: [read, snapshot],
         tool_choice: { type: 'function', function: { name: 'read' } } })
     });
     expect(fallback.status).toBe(200);
     await expect(fallback.json()).resolves.toMatchObject({
       choices: [{ message: { content: 'Hello' }, finish_reason: 'stop' }]
     });
+    expect(JSON.parse(String(fetcher.mock.calls.at(-1)?.[1]?.body))).toMatchObject({ tools: [read], tool_choice: 'required' });
     const status = await app.request('http://localhost:8788/v1/status');
     expect(status.status).toBe(200);
     await expect(status.json()).resolves.toMatchObject({ sources: [expect.objectContaining({

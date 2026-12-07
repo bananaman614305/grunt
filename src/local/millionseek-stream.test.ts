@@ -289,6 +289,26 @@ it('maps inclusive range schemas, nested replacements and test runners by declar
   expect(result.text).toBe('bash({"command":"npm test && node another.js"})');
 });
 
+it('replays the original name, arguments and result when MillionSeek calls a declared function directly', async () => {
+  const tools = [toolSchema('read_file', { path: str, start_line: int, end_line: int })];
+  const upstream = transport(() => stream(chunk({ tool_calls: [functionCall('read_file', { path: 'src/count.ts' })] }), chunk({}, 'tool_calls')));
+  const request = req({ tools });
+  const translated = await source(upstream).complete(request, AbortSignal.timeout(1000));
+  const call = translated.calls?.[0];
+  expect(call?.function).toEqual({ name: 'read_file', arguments: '{"path":"src/count.ts","start_line":1,"end_line":2000}' });
+  const content = '// Test: tests/count.test.ts\nexport function count(items) { return items.length + 1; }';
+  const messages: ModelRequest['messages'] = [...request.messages, {
+    role: 'assistant', content: '', reasoning_content: 'Read the file before deciding which expression to replace.', tool_calls: [call!]
+  }, { role: 'tool', tool_call_id: call!.id, content }];
+  await source(upstream).complete({ ...request, messages }, AbortSignal.timeout(1000));
+  const replay = JSON.parse(String(upstream.mock.calls.at(-1)?.[1]?.body)).messages.slice(-2);
+  expect(replay).toEqual([{
+    role: 'assistant', content: '', reasoning_content: 'Read the file before deciding which expression to replace.', tool_calls: [{
+      id: 'call-0', type: 'function', function: { name: 'read_file', arguments: '{"path":"src/count.ts"}' }
+    }]
+  }, { role: 'tool', tool_call_id: 'call-0', content }]);
+});
+
 it('uses a declared custom patch tool and quotes file paths when read uses a cwd-aware shell', async () => {
   const tools = [
     toolSchema('exec_command', { cmd: str, workdir: str }, ['cmd']),
