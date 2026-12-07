@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.49 — 2026-12-06
+
+- Stop rewarding `finishReason === 'length'` replies in Thompson Sampling and trial promotion, unpin session stickiness and avoid immediately redrawing a truncated route when another eligible route exists, and raise Grunt's managed Pi output/compaction headroom to 12,288 max output tokens (`reserveTokens: 16384`, `keepRecentTokens: 14336`) with automatic migration from 8,192 profiles (#409, `78cdeb1`).
+
 ## 0.10.48 — 2026-12-06
 
 - Reset the shared routing-history SQLite connection on every lock retry to eliminate intermittent `SQLITE_BUSY` commit races across concurrent processes (#406, `cfcd61e`).
