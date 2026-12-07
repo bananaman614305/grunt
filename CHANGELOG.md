@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.50 — 2026-12-07
+
+- Audit every completed Pi turn with Veritaserum 0.5 inside the agent's own process and steer a confident unsupported claim (for example "committed and pushed" with no push in the turn's tool calls) back to the agent for revision; blocking is always on and the turn ends normally when the audit cannot run (#411, `05b2f96`).
+
 ## 0.10.49 — 2026-12-06
 
 - Stop rewarding `finishReason === 'length'` replies in Thompson Sampling and trial promotion, unpin session stickiness and avoid immediately redrawing a truncated route when another eligible route exists, and raise Grunt's managed Pi output/compaction headroom to 12,288 max output tokens (`reserveTokens: 16384`, `keepRecentTokens: 14336`) with automatic migration from 8,192 profiles (#409, `78cdeb1`).
