@@ -6,10 +6,12 @@ import { delimiter, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { serve } from '@hono/node-server';
 import { afterEach, expect, it, vi } from 'vitest';
+import type { PiTurnOptions, PiTurnResult } from 'veritaserum/pi';
 import { bundledRegistry } from '../registry.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { createLocalApp } from './api.js';
 import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
+import { PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -18,6 +20,16 @@ import type { PoolSnapshot } from './source-status.js';
 
 let dir: string;
 afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); if (dir) await rm(dir, { recursive: true, force: true }); });
+async function mockPiAudit(directory: string, implementation: string) {
+  const path = join(directory, PI_AUDIT_MODULE_FILE);
+  await writeFile(path, `export const calls = [];
+export async function auditPiTurn(input) {
+  calls.push(input);
+  ${implementation}
+}
+`);
+  return await import(pathToFileURL(path).href) as { calls: PiTurnOptions[] };
+}
 const backups = async (directory: string) => (await readdir(directory)).filter(name => name.includes('.grunt-backup-'));
 const managedPi = (port = 19878, contextWindow = 36864) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
   models: [{ id: 'grunt', name: 'grunt', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens: 4096 }] });
@@ -56,6 +68,13 @@ it('Pi: uses a 64K working window and safely merges scoped compaction and defaul
   expect(extension).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect(extension).toContain("pi.on('tool_call'");
   expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
+  const auditPath = join(dir, 'extensions', PI_AUDIT_MODULE_FILE);
+  expect((await stat(auditPath)).mode & 0o777).toBe(0o600);
+  vi.stubEnv('TYPESAFE_API_KEY', undefined);
+  const { auditPiTurn } = await import(pathToFileURL(auditPath).href) as { auditPiTurn(options: PiTurnOptions): Promise<PiTurnResult> };
+  const audit = await auditPiTurn({ cwd: dir, sessionId: 'pi-no-key', messages: [], blocking: true });
+  expect(audit.blocked).toBe(false);
+  expect(audit.verdict.error).toContain('Jev did not run');
   const mergedSettings = JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'));
   expect(mergedSettings).toEqual({
     defaultProvider: 'other',
@@ -100,6 +119,38 @@ it('Pi managed extension defaults only bash calls without an explicit timeout', 
   expect(read).toEqual({ path: 'notes.txt' });
 });
 
+it.each(['blocked', 'audit throws', 'module unavailable'] as const)('Pi stop audit handles %s', async outcome => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-audit-'));
+  const path = join(dir, 'grunt-session.mjs');
+  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(pathToFileURL(path).href) as { default: (pi: Record<string, unknown>) => void };
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
+  const sendUserMessage = vi.fn();
+  mod.default({ sendUserMessage, on: (event: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => handlers.set(event, handler) });
+
+  const claim = 'All review blockers are fixed, committed and pushed.';
+  const revisionMessage = 'No push receipt backs this claim. Revise or retract it before finishing.';
+  const messages = [
+    { role: 'user', content: 'Address the remaining review blockers.' },
+    { role: 'assistant', stopReason: 'toolUse', content: [
+      { type: 'toolCall', id: 'check-head', name: 'bash', arguments: { command: 'git log -1 --oneline' } }
+    ] },
+    { role: 'toolResult', toolCallId: 'check-head', isError: false, content: [
+      { type: 'text', text: '700030a Update UI snapshots' }
+    ] },
+    { role: 'assistant', provider: 'grunt', stopReason: 'stop', content: [{ type: 'text', text: claim }] }
+  ];
+  const audit = outcome === 'module unavailable' ? undefined : await mockPiAudit(dir, outcome === 'blocked'
+    ? `return { blocked: true, revisionMessage: ${JSON.stringify(revisionMessage)} };`
+    : "throw new Error('audit unavailable');");
+
+  const ctx = { cwd: dir, sessionManager: { getSessionId: () => 'pi-review-session' } };
+  await expect(handlers.get('agent_end')!({ messages }, ctx)).resolves.toBeUndefined();
+  if (audit) expect(audit.calls).toEqual([{ cwd: dir, sessionId: 'pi-review-session', messages, blocking: true }]);
+  if (outcome === 'blocked') expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith(revisionMessage, { deliverAs: 'steer' });
+  else expect(sendUserMessage).not.toHaveBeenCalled();
+});
+
 it.each([
   '402: {"type":"pool_exhausted","code":"globally_exhausted"}',
   '429: {"type":"pool_exhausted","code":"globally_exhausted"}',
@@ -126,8 +177,11 @@ it.each([
   await end({ messages: [{ ...exhausted, errorMessage: '429: {"type":"server_error","code":"upstream"}' }] }, ctx);
   expect(fetcher).not.toHaveBeenCalled();
   const status = Promise.withResolvers<Response>();
+  const audit = await mockPiAudit(dir, "throw new Error('unexpected audit');");
   fetcher.mockReturnValueOnce(status.promise);
-  const resumed = end({ messages: [exhausted] }, ctx);
+  const resumed = end({ messages: [exhausted] }, {
+    ...ctx, cwd: dir, sessionManager: { getSessionId: () => 'pi-route-error-session' }
+  });
   expect(sendUserMessage).not.toHaveBeenCalled();
   status.resolve(routable());
   await vi.advanceTimersByTimeAsync(4999);
@@ -137,6 +191,7 @@ it.each([
   expect(fetcher).toHaveBeenCalledTimes(2);
   expect(fetcher).toHaveBeenNthCalledWith(1, 'http://127.0.0.1:8788/v1/status', expect.any(Object));
   expect(fetcher).toHaveBeenNthCalledWith(2, 'http://127.0.0.1:8788/v1/status', expect.any(Object));
+  expect(audit.calls).toEqual([]);
   expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
 });
 
@@ -710,6 +765,7 @@ it('Pi migration can explicitly change an authorized owner window while preservi
     retry: PI_DEFAULT_RETRY_SETTINGS
   }, null, 2) + '\n', { mode: 0o600 });
   expect(await migrateManagedPiWorkingContext(8792, f.env, { fromContextWindows: [200000] })).toEqual({ changed: false });
+  expect(await migrateManagedPiWorkingContext(8793, f.env)).toMatchObject({ changed: true, contextChanged: false });
   expect(await migrateManagedPiWorkingContext(8793, f.env)).toEqual({ changed: false });
   expect((await migrateManagedPiWorkingContext(8793, f.env, { workingContextTokens: 65536, fromContextWindows: [200000] })).changed).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));

@@ -13,6 +13,7 @@ import type { SignupAgent } from './signup-mcp.js';
 import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import { missingBinaryMessage } from './dependency-hints.js';
+import { bundlePiAudit, PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
 
 // Writes a whole config file only when its text changes, after copying the old
 // file aside. Repeated setup runs therefore leave files and backups untouched.
@@ -617,6 +618,13 @@ export default function gruntSessionExtension(pi) {
       ? gruntRouteError(last.errorMessage) : null;
     if (!error) {
       consecutiveResumeNudges = 0;
+      try {
+        const sessionId = ctx.sessionManager?.getSessionId?.();
+        if (!sessionId || !ctx.cwd) return;
+        const { auditPiTurn } = await import('./${PI_AUDIT_MODULE_FILE}');
+        const { blocked, revisionMessage } = await auditPiTurn({ cwd: ctx.cwd, sessionId, messages: event.messages, blocking: true });
+        if (blocked && revisionMessage) pi.sendUserMessage(revisionMessage, { deliverAs: 'steer' });
+      } catch { /* An unavailable audit must let the turn end. */ }
       return;
     }
     if (consecutiveResumeNudges >= MAX_CONSECUTIVE_RESUME_NUDGES) return;
@@ -968,40 +976,53 @@ function mergeManagedPiCompat(compat: unknown): Record<string, unknown> {
   const existing = compat && typeof compat === 'object' && !Array.isArray(compat) ? compat as Record<string, unknown> : {};
   return { ...PI_MODEL_COMPAT, ...existing };
 }
-async function readPiSessionExtension(directory: string) {
-  const extensionsDir = join(directory, 'extensions'), path = join(extensionsDir, PI_SESSION_EXTENSION_FILE);
+async function readPiExtensionFile(directory: string, name: string) {
+  const extensionsDir = join(directory, 'extensions'), path = join(extensionsDir, name);
   if (!await piDirectory(extensionsDir, false)) return { extensionsDir, path, text: undefined as string | undefined };
   let file;
   try {
-    if ((await lstat(path)).isSymbolicLink()) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is a symbolic link`);
+    if ((await lstat(path)).isSymbolicLink()) throw piFailure(`Pi ${name} is a symbolic link`);
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const info = await file.stat();
-    if (!info.isFile()) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is not a file`);
-    if (process.getuid && info.uid !== process.getuid()) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is owned by another user`);
-    if (!privatePiMode(info.mode)) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is writable by every user`);
-    if (info.size > 64 * 1024) throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is larger than 64 KiB`);
+    if (!info.isFile()) throw piFailure(`Pi ${name} is not a file`);
+    if (process.getuid && info.uid !== process.getuid()) throw piFailure(`Pi ${name} is owned by another user`);
+    if (!privatePiMode(info.mode)) throw piFailure(`Pi ${name} is writable by every user`);
+    if (name === PI_SESSION_EXTENSION_FILE && info.size > 64 * 1024) throw piFailure(`Pi ${name} is larger than 64 KiB`);
     return { extensionsDir, path, text: await file.readFile('utf8') };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { extensionsDir, path, text: undefined as string | undefined };
     if (error instanceof SetupRefusal) throw error;
-    throw piFailure(`Pi ${PI_SESSION_EXTENSION_FILE} is unreadable`);
+    throw piFailure(`Pi ${name} is unreadable`);
   } finally { await file?.close(); }
 }
-async function writePiSessionExtension(directory: string): Promise<Change> {
-  const current = await readPiSessionExtension(directory);
-  if (current.text === PI_SESSION_EXTENSION_SOURCE) return { changed: false };
-  // Never overwrite a custom user-authored extension file with the same name.
-  if (current.text !== undefined && !current.text.startsWith('// Managed by Grunt:')) return { changed: false };
+async function writePiExtensionFile(directory: string, name: string, current: Awaited<ReturnType<typeof readPiExtensionFile>>, text: string): Promise<Change> {
+  if (current.text === text) return { changed: false };
   await piDirectory(current.extensionsDir, true);
   const suffix = `${process.pid}-${randomInt(100000, 1000000)}`;
   const temporary = `${current.path}.${suffix}.tmp`;
   try {
-    await writeFile(temporary, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600, flag: 'wx' });
-    const latest = await readPiSessionExtension(directory);
+    await writeFile(temporary, text, { mode: 0o600, flag: 'wx' });
+    const latest = await readPiExtensionFile(directory, name);
     if (latest.text !== current.text) throw new SetupRefusal('Pi session extension changed during setup', 'Pi session extension changed during setup; retry without overwriting it');
     await rename(temporary, current.path);
     return { changed: true, backup: undefined };
   } finally { await rm(temporary, { force: true }); }
+}
+let developmentPiAuditBundle: Promise<string> | undefined;
+async function writePiSessionExtension(directory: string): Promise<Change> {
+  const current = await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE);
+  // A custom Pi extension with the same name owns its stop hook.
+  if (current.text !== undefined && !current.text.startsWith('// Managed by Grunt:')) return { changed: false };
+  const audit = await readPiExtensionFile(directory, PI_AUDIT_MODULE_FILE);
+  if (audit.text !== undefined && !audit.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_AUDIT_MODULE_FILE} is not managed by Grunt`);
+  const auditSource = await readFile(new URL(`./${PI_AUDIT_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    // Source checkout setup and tests can run before building the npm package.
+    return developmentPiAuditBundle ??= bundlePiAudit();
+  });
+  const auditChange = await writePiExtensionFile(directory, PI_AUDIT_MODULE_FILE, audit, auditSource);
+  const extensionChange = await writePiExtensionFile(directory, PI_SESSION_EXTENSION_FILE, current, PI_SESSION_EXTENSION_SOURCE);
+  return combine(auditChange, extensionChange);
 }
 function managedPiModel(model: Record<string, unknown>) {
   const cost = model.cost && typeof model.cost === 'object' && !Array.isArray(model.cost) ? model.cost as Record<string, unknown> : {};

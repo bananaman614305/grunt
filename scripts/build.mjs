@@ -15,7 +15,7 @@ async function bundleDaemon(outfile) {
     platform: 'node',
     target: 'node22',
     format: 'esm',
-    external: ['@trusty-squire/mcp'],
+    external: ['@trusty-squire/mcp', 'esbuild'],
     alias: {
       '@libsql/client': fileURLToPath(new URL('../src/local/bundled-sqlite.ts', import.meta.url)),
       'jsonc-parser': fileURLToPath(import.meta.resolve('jsonc-parser/lib/esm/main.js')),
@@ -37,6 +37,8 @@ execFileSync(process.execPath, [fileURLToPath(import.meta.resolve('typescript/bi
 // The CLI (usegrunt setup) runs the tsc output, so it gets the key as a module.
 if (posthogKey) await writeFile('dist/local/telemetry-key.js', `export const POSTHOG_KEY = ${JSON.stringify(posthogKey)};\n`);
 await bundleDaemon('dist/local/daemon.mjs');
+const { bundlePiAudit, PI_AUDIT_MODULE_FILE } = await import('../dist/local/pi-audit-bundle.js');
+await writeFile(`dist/local/${PI_AUDIT_MODULE_FILE}`, await bundlePiAudit());
 
 await mkdir('dist/registry', { recursive: true });
 await copyFile('registry/models.json', 'dist/registry/models.json');
