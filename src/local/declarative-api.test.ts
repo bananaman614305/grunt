@@ -1875,8 +1875,58 @@ it('keeps MillionSeek out of tool routing while preserving plain chat', async ()
   }
 });
 
-it('keeps cloudflare out of function-tool routing while preserving plain text and image requests', async () => {
-  expect(CHAT_ONLY_DECLARATIVE_ADAPTERS.has('cloudflare')).toBe(true);
+it('uses the EXAONE catalog alias and preserves reasoning when returning a tool result', async () => {
+  const adapter = bundledDeclarativeEntry('exaone')!;
+  await approve(adapter);
+  const model = 'k-exaone';
+  const call = { id: 'call_exaone', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"a.ts"}' } };
+  const reasoning = 'Read the requested file before answering.';
+  const token = 'SQUIRE-CHECK';
+  const transmitted: Record<string, unknown>[] = [];
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    if (String(url).endsWith('/v1/models')) return Response.json({ data: [{ id: model }] });
+    const payload = JSON.parse(String(init?.body));
+    transmitted.push(payload);
+    const continuing = payload.messages.at(-1).role === 'tool';
+    const frame = {
+      model,
+      choices: [{
+        index: 0,
+        delta: continuing ? { content: token } : { reasoning_content: reasoning, tool_calls: [{ index: 0, ...call }] },
+        finish_reason: continuing ? 'stop' : 'tool_calls'
+      }]
+    };
+    return new Response(`data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  const source = new DeclarativeApi('exaone', {
+    directory, fetcher, now: () => NOW, adapter: () => adapter,
+    loadGrant: async () => ({ base_url: adapter.declarative.baseUrl, token: 'synthetic-exaone-token' })
+  });
+  const other: Tool = { type: 'function', function: { name: 'other', parameters: { type: 'object' } } };
+  const request = sampleRequest('exaone', [sampleTool, other]);
+  try {
+    const signal = AbortSignal.timeout(3000);
+    const first = await source.complete({ ...request, expectedFunctionCall: { name: 'read_file' } }, signal);
+    expect(first).toMatchObject({ reasoning, calls: [call], servedModel: model });
+    expect(transmitted[0]).toMatchObject({
+      model, tools: [sampleTool], tool_choice: 'required', reasoning_effort: 'low',
+      chat_template_kwargs: { preserve_thinking: true }, parallel_tool_calls: false
+    });
+
+    const messages: ModelRequest['messages'] = [
+      ...request.messages,
+      { role: 'assistant', content: '', reasoning_content: reasoning, tool_calls: [call] },
+      { role: 'tool', tool_call_id: call.id, content: token }
+    ];
+    await expect(source.complete({ ...request, messages }, signal)).resolves.toMatchObject({ text: token });
+    expect(transmitted[1]).toMatchObject({ model, messages, tools: [sampleTool, other] });
+    expect(transmitted[1]).not.toHaveProperty('tool_choice');
+  } finally {
+    await source.close();
+  }
+});
+
+it('preserves Cloudflare plain text and image requests with function tools available', async () => {
   const bundled = bundledDeclarativeEntry('cloudflare')!;
   expect(bundled).toBeDefined();
   await recordDataSharingConsent(directory, ['cloudflare']);
@@ -1903,81 +1953,9 @@ it('keeps cloudflare out of function-tool routing while preserving plain text an
     fetcher,
     now: () => NOW
   });
-  const backupComplete = vi.fn(async () => ({
-    text: '',
-    calls: [{ id: 'call_backup', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }]
-  }));
-  const backup = { id: 'zro', supportsFunctionTools: true, available: async () => true, complete: backupComplete };
-  const sources = new Sources([source, backup], { registry: () => bundledRegistry, experimentalModels: true });
+  const sources = new Sources([source], { registry: () => bundledRegistry, experimentalModels: true });
   const app = createLocalApp(sources);
   try {
-    expect(source.supportsFunctionTools).toBe(false);
-
-    // Direct complete() rejects tool definitions and tool history with requestRefusal before any upstream fetch.
-    await expect(source.complete({
-      model: 'cloudflare',
-      messages: [{ role: 'user', content: 'read a.ts' }],
-      tools: [sampleTool],
-      cwd: directory,
-      stream: false
-    }, AbortSignal.timeout(1000))).rejects.toMatchObject({
-      code: 'refused',
-      message: 'cloudflare supports text only',
-      diagnostics: { failureReason: 'request_tools' }
-    });
-    await expect(source.complete({
-      model: 'cloudflare',
-      messages: [
-        { role: 'user', content: 'read a.ts' },
-        { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] },
-        { role: 'tool', tool_call_id: 'call_1', content: 'ok' }
-      ],
-      tools: [],
-      cwd: directory,
-      stream: false
-    }, AbortSignal.timeout(1000))).rejects.toMatchObject({
-      code: 'refused',
-      message: 'cloudflare supports text only',
-      diagnostics: { failureReason: 'request_tools' }
-    });
-
-    // Explicit HTTP tool definitions and tool history are refused locally by StickyRouter before any upstream fetch.
-    const explicitTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'cloudflare', messages: [{ role: 'user', content: 'read a.ts' }], tools: [sampleTool], tool_choice: 'required' })
-    });
-    expect(explicitTool.status).toBe(400);
-    await expect(explicitTool.json()).resolves.toMatchObject({
-      error: { type: 'invalid_request_error', message: expect.stringContaining('refused this conversation\'s tool definitions or tool history locally') }
-    });
-
-    const historyTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: 'cloudflare',
-        messages: [
-          { role: 'user', content: 'read a.ts' },
-          { role: 'assistant', content: '', tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }] },
-          { role: 'tool', tool_call_id: 'call_1', content: 'ok' }
-        ]
-      })
-    });
-    expect(historyTool.status).toBe(400);
-    expect(fetcher).not.toHaveBeenCalled();
-
-    // Auto tool routing skips cloudflare and routes directly to the tool-capable fallback.
-    const autoTool = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'read a.ts' }], tools: [sampleTool], tool_choice: 'required' })
-    });
-    expect(autoTool.status).toBe(200);
-    expect(autoTool.headers.get('x-grunt-source')).toBe('zro');
-    expect(backupComplete).toHaveBeenCalledTimes(1);
-    expect(fetcher).not.toHaveBeenCalled();
-
     // Plain text chat without tools still succeeds on cloudflare.
     const plainChat = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST',
@@ -2013,8 +1991,8 @@ it('keeps cloudflare out of function-tool routing while preserving plain text an
     expect(statusBody.sources).toContainEqual(expect.objectContaining({
       id: 'cloudflare',
       routable: true,
-      supportsFunctionTools: false,
-      toolRoutable: false
+      supportsFunctionTools: true,
+      toolRoutable: true
     }));
   } finally {
     await sources.close();

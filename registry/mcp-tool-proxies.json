@@ -1,3 +1,4 @@
 {
-  "copilot": "copilot-http"
+  "copilot": "copilot-http",
+  "mistral-vibe": "vibe-http"
 }

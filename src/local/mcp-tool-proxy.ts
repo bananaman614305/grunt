@@ -30,6 +30,19 @@ export interface McpToolEndpoint {
 }
 
 type Launch = (endpoint: McpToolEndpoint, signal: AbortSignal) => Promise<Completion>;
+interface NativeTool {
+  name: string;
+  description: string | undefined;
+  inputSchema: Record<string, unknown>;
+}
+export interface NativeToolEndpoint {
+  tools: readonly NativeTool[];
+  timeoutMs: number;
+  completedToolTurns(): number;
+  expectedTool(): { name?: string } | undefined;
+  callTool(name: string, args: unknown): Promise<string>;
+}
+type NativeLaunch = (endpoint: NativeToolEndpoint, signal: AbortSignal) => Promise<Completion>;
 
 // Keep the bearer in a private per-request file. Removing the app from another
 // process unlinks this file and cancels the same sandbox process group.
@@ -56,7 +69,17 @@ export async function withMcpConfigFile<T>(workDir: string, path: string, endpoi
   if (!safeRelFilePath(path)) throw new SourceError('refused', 'Unsafe MCP config path');
   const file = join(workDir, path);
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-  await writeFile(file, JSON.stringify({ mcpServers: { grunt: { type: 'http', url: endpoint.url, headers: endpoint.headers } } }), { mode: 0o600, flag: 'wx' });
+  return withWatchedMcpConfig(file, JSON.stringify({ mcpServers: { grunt: { type: 'http', url: endpoint.url, headers: endpoint.headers } } }), signal, run);
+}
+
+export async function withHermesMcpConfig<T>(profile: string, baseConfig: string, endpoint: McpToolEndpoint, signal: AbortSignal,
+  run: (signal: AbortSignal) => Promise<T>) {
+  const server = { url: endpoint.url, headers: endpoint.headers, skip_preflight: true, timeout: Math.ceil(endpoint.timeoutMs / 1000) };
+  return withWatchedMcpConfig(join(profile, 'config.yaml'), `${baseConfig.trimEnd()}\nmcp_servers: ${JSON.stringify({ grunt: server })}\n`, signal, run);
+}
+
+async function withWatchedMcpConfig<T>(file: string, content: string, signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>) {
+  await writeFile(file, content, { mode: 0o600, flag: 'wx' });
   const removed = new AbortController();
   const cancel = () => removed.abort(new SourceError('cancelled', 'MCP configuration removed'));
   const watcher = watch(file, cancel);
@@ -113,13 +136,13 @@ class Session {
   private readonly validators: ReturnType<typeof compileToolSchemas>;
   private readonly names = new Map<string, string>();
   private readonly custom = new Set<string>();
-  private readonly tools;
+  private readonly tools: NativeTool[];
   private completedToolTurns = 0;
   private expected: ModelRequest['expectedFunctionCall'];
   private turnHadCalls = false;
   private readonly strictToolChoice: boolean;
 
-  constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions) {
+  constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false) {
     this.key = conversationKey(request);
     this.scope = canonicalJson(request.tools);
     this.history = historyKey(request.messages);
@@ -149,7 +172,7 @@ class Session {
     if (this.validators.size !== request.tools.length) throw requestRefusal('Duplicate MCP tool name');
     const selected = request.expectedFunctionCall?.name;
     if (selected && !this.validators.has(selected)) throw requestRefusal('Requested MCP tool is unavailable');
-    const allowed = selected ? normalized.filter(({ function: fn }) => fn.name === selected) : normalized;
+    const allowed = selected && !direct ? normalized.filter(({ function: fn }) => fn.name === selected) : normalized;
     const validToolName = options?.identifierToolNames ? /^[A-Za-z_]\w{0,57}$/ : /^[\w-]{1,58}$/;
     this.tools = allowed.map(({ function: fn }, index) => {
       // The CLI prepends six characters before passing names to the model.
@@ -166,6 +189,34 @@ class Session {
     this.idle = setTimeout(() => this.close(new SourceError('timeout', 'Paused MCP tool session expired')), this.timeout);
   }
 
+  private async callTool(alias: string, args: unknown): Promise<string> {
+    const name = this.names.get(alias);
+    if (!name || !this.validators.get(name)?.(args) || this.pending.size >= 16) throw new Error('Invalid MCP tool call');
+    this.lifetime.signal.throwIfAborted();
+    const id = 'call_' + randomUUID();
+    const result = deferred<string>();
+    this.pending.set(id, result);
+    this.queued.push({ type: 'function', id, function: { name, arguments: JSON.stringify(args) },
+      ...(this.custom.has(name) ? { customInput: (args as { input: string }).input } : {}) });
+    this.schedule();
+    return result.promise;
+  }
+
+  async startNative(launch: NativeLaunch) {
+    const result = await launch({
+      tools: this.tools,
+      timeoutMs: this.timeout,
+      completedToolTurns: () => this.completedToolTurns,
+      expectedTool: () => {
+        if (!this.expected) return;
+        const name = this.tools.find(tool => this.names.get(tool.name) === this.expected?.name)?.name;
+        return name ? { name } : {};
+      },
+      callTool: (name, args) => this.callTool(name, args)
+    }, this.lifetime.signal);
+    this.finish(result);
+  }
+
   async start(launch: Launch) {
     const token = randomBytes(32).toString('hex');
     const listener = this.listener = createServer(async (req, res) => {
@@ -179,17 +230,8 @@ class Session {
           ? this.tools.filter(tool => this.names.get(tool.name) === this.expected!.name) : this.tools
       }));
       server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-        const name = this.names.get(params.name.replace(/^(?:mcp__grunt__|grunt-)/, ''));
-        const args = params.arguments ?? {};
-        if (!name || !this.validators.get(name)?.(args) || this.pending.size >= 16) throw new Error('Invalid MCP tool call');
-        this.lifetime.signal.throwIfAborted();
-        const id = 'call_' + randomUUID();
-        const result = deferred<string>();
-        this.pending.set(id, result);
-        this.queued.push({ type: 'function', id, function: { name, arguments: JSON.stringify(args) },
-          ...(this.custom.has(name) ? { customInput: args.input as string } : {}) });
-        this.schedule();
-        return { content: [{ type: 'text', text: await result.promise }] };
+        const name = params.name.replace(/^(?:mcp__grunt__|grunt-)/, '');
+        return { content: [{ type: 'text', text: await this.callTool(name, params.arguments ?? {}) }] };
       });
       try {
         const transport = new StreamableHTTPServerTransport({ enableJsonResponse: true });
@@ -211,6 +253,10 @@ class Session {
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns
     }, this.lifetime.signal);
+    this.finish(result);
+  }
+
+  private finish(result: Completion) {
     if (this.strictToolChoice
       ? (this.expected && !this.turnHadCalls)
       : (this.expected && !this.completedToolTurns && result.finishReason !== 'length')) {
@@ -324,8 +370,15 @@ export class McpToolProxy {
   }
 
   start(request: ModelRequest, signal: AbortSignal, timeout: number, launch: Launch) {
-    const session = new Session(request, timeout, this.options);
-    const done = session.start(launch).catch(error => session.close(error)).finally(() => {
+    return this.startSession(new Session(request, timeout, this.options), signal, session => session.start(launch));
+  }
+
+  startNative(request: ModelRequest, signal: AbortSignal, timeout: number, launch: NativeLaunch) {
+    return this.startSession(new Session(request, timeout, this.options, true), signal, session => session.startNative(launch));
+  }
+
+  private startSession(session: Session, signal: AbortSignal, launch: (session: Session) => Promise<void>) {
+    const done = launch(session).catch(error => session.close(error)).finally(() => {
       session.close(new SourceError('cancelled', 'MCP session ended'));
       this.sessions.delete(session);
     });

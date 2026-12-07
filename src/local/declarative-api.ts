@@ -56,7 +56,7 @@ import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDead
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
-import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolChoice, withEnding } from './source-contract.js';
+import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
@@ -515,14 +515,8 @@ export function bundledDeclarativeEntry(id: string): DeclarativeAdapter | undefi
   return isDeclarativeAdapter(adapter) ? adapter : undefined;
 }
 
-// Declarative OpenAI adapters kept plain-chat-only because their upstreams
-// fail coding function-tool routing (ignored required/named tool_choice,
-// tool-turn timeouts/empty completions, or raw chain-of-thought text instead
-// of tool calls). Kept code-side rather than as a new field in
-// registry/adapters.json or v8/registry.json so released daemons enforcing
-// DECLARATIVE_FIELDS continue to validate published feeds.
+// MillionSeek emits function calls with missing required arguments.
 export const CHAT_ONLY_DECLARATIVE_ADAPTERS: ReadonlySet<string> = new Set([
-  'cloudflare',
   'millionseek'
 ]);
 
@@ -803,6 +797,9 @@ export class DeclarativeApi implements Source {
         endpoint: { model, path: adapter.declarative.apiPath },
         allowStream: adapter.declarative.stream === true,
         preserveFinish: config.preserveFinish === true,
+        // Workers AI Gemma may ignore a named choice object. Its required
+        // mode can enforce the same choice with just the selected function.
+        namedToolChoiceAsRequired: this.id === 'cloudflare',
         ...(adapter.declarative.reasoning ? { reasoning: adapter.declarative.reasoning } : {}),
         ...((this.options.timeout ?? adapter.declarative.timeoutMs) !== undefined ? { timeout: this.options.timeout ?? adapter.declarative.timeoutMs } : {}),
         ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
@@ -1166,11 +1163,18 @@ export class DeclarativeApi implements Source {
     const { adapter: current, model: selected, grant, limits, catalogInputCeiling, allowance, offerDeadline } = verified;
     const config = current.declarative;
     const model = migratedAdapters.has(this.id) ? undefined : selected;
-    const messages = coalesceParallelToolCalls(config.reasoning?.history ? request.messages : stripReasoningHistory(request.messages));
+    // EXAONE's tool continuations use prior reasoning and its catalog's
+    // low/high/max effort vocabulary. A single tool plus required expresses a
+    // named choice even when the upstream ignores the named choice object.
+    const exaoneTools = this.id === 'exaone' && (request.tools.length > 0
+      || request.messages.some(message => message.role === 'tool' || Boolean(message.tool_calls?.length)));
+    const { tools, toolChoice } = upstreamToolSelection(request, exaoneTools);
+    const messages = coalesceParallelToolCalls(config.reasoning?.history || exaoneTools
+      ? request.messages : stripReasoningHistory(request.messages));
     if (request.model === 'grunt' && catalogInputCeiling !== undefined && estimatedInputTokens({ messages, tools: request.tools }) > catalogInputCeiling) {
       throw new CatalogSizeRefusal(`${this.id} request exceeds its model context limit`);
     }
-    const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, limits);
+    const maxTokens = clampMaxTokens({ messages, tools, maxTokens: request.maxTokens }, limits);
     const checkedCalls = (calls: ToolCall[]) => {
       if (!validators) return;
       validateReturnedToolCalls(calls, validators, {
@@ -1187,16 +1191,21 @@ export class DeclarativeApi implements Source {
       if (config.verifyTokenUsage && (!count(usage.prompt_tokens) || !usage.prompt_tokens || !count(usage.completion_tokens)
         || maxTokens !== undefined && usage.completion_tokens > maxTokens)) throw new Error('Invalid completion usage');
     };
-    const toolChoice = upstreamToolChoice(request);
+    const effort = effectiveReasoningEffort(request);
     const payload = JSON.stringify({
       model: selected,
       messages,
-      tools: request.tools.length ? request.tools : undefined,
+      tools: tools.length ? tools : undefined,
       ...(toolChoice ? { tool_choice: toolChoice } : {}),
       stream: Boolean(config.stream),
       ...(config.stream ? { stream_options: { include_usage: true } } : {}),
       max_tokens: maxTokens,
-      ...upstreamReasoningParams(config.reasoning, effectiveReasoningEffort(request))
+      ...upstreamReasoningParams(config.reasoning, effort),
+      ...(exaoneTools ? {
+        reasoning_effort: effort === 'max' || effort === 'xhigh' ? 'max' : effort === 'high' || effort === 'medium' ? 'high' : 'low',
+        chat_template_kwargs: { preserve_thinking: true },
+        parallel_tool_calls: false
+      } : {})
     });
     if (config.maxRequestBytes && Buffer.byteLength(payload) > config.maxRequestBytes) throw requestRefusal(`${this.id} request exceeds its body limit`, 'request_size');
     if (allowance && config.dailyQuota?.boundedRequest) {

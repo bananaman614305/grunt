@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Ajv } from 'ajv';
@@ -173,14 +174,19 @@ function assertAnswer(message, tools, history, sample) {
   return ids;
 }
 
-export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher = fetch }) {
+export async function qualifyToolRoute({ baseUrl, model, source, apiKey, cooldownMs = 0, fetcher = fetch }) {
+  check(Number.isSafeInteger(cooldownMs) && cooldownMs >= 0 && cooldownMs <= 2 ** 31 - 1, 'Invalid delay between provider requests');
   const mode = source ? 'grunt' : 'api';
   const latency = latencyLimits[mode];
   const report = { target: source ?? model, mode, latencyMetric: latency.metric, latencyLimitMs: latency.limitMs, qualified: false, turns: [] };
+  if (cooldownMs) report.cooldownMs = cooldownMs;
   const probes = scenarios();
   for (const scenario of probes) {
     const messages = [{ role: 'user', content: scenario.prompt }];
     for (const [index, step] of scenario.steps.entries()) {
+      // Space requests for routes with a documented account limit. Each
+      // request still has the same deadline and latency requirement.
+      if (cooldownMs && report.turns.length) await delay(cooldownMs);
       const sample = { scenario: scenario.name, turn: index + 1, toolChoice: typeof step.choice === 'string' ? step.choice : step.choice.function.name, ttftMs: null, elapsedMs: null, passed: false };
       report.turns.push(sample);
       const cutoff = AbortSignal.timeout(turnTimeoutMs);
@@ -216,16 +222,17 @@ export async function qualifyToolRoute({ baseUrl, model, source, apiKey, fetcher
 }
 
 async function main() {
-  const { values } = parseArgs({ options: { 'base-url': { type: 'string' }, model: { type: 'string' }, source: { type: 'string' }, help: { type: 'boolean' } } });
+  const { values } = parseArgs({ options: { 'base-url': { type: 'string' }, model: { type: 'string' }, source: { type: 'string' }, 'cooldown-seconds': { type: 'string' }, help: { type: 'boolean' } } });
   if (values.help) {
-    console.log('Usage: node scripts/qualify-tool-route.mjs --base-url <URL ending in /v1> (--model <upstream-model-id> | --source <grunt-source-id>)\nSet QUALIFY_TOOL_API_KEY for endpoints that require bearer authentication.');
+    console.log('Usage: node scripts/qualify-tool-route.mjs --base-url <URL ending in /v1> (--model <upstream-model-id> | --source <grunt-source-id>) [--cooldown-seconds <seconds>]\nSet QUALIFY_TOOL_API_KEY for endpoints that require bearer authentication.');
     return;
   }
   const url = new URL(values['base-url'] ?? (values.source ? 'http://127.0.0.1:8788/v1' : ''));
   check(Boolean(values.model) !== Boolean(values.source) && values.source !== 'grunt', 'Choose either an upstream model or an explicit Grunt source ID');
   check(!url.username && !url.password && !url.search && !url.hash, 'Supply a base URL without credentials, query parameters, or a fragment');
   check(url.protocol === 'https:' || url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname), 'Use HTTPS or loopback HTTP');
-  const report = await qualifyToolRoute({ baseUrl: url.href, model: values.model, source: values.source, apiKey: process.env.QUALIFY_TOOL_API_KEY });
+  const cooldownMs = Number(values['cooldown-seconds'] ?? 0) * 1000;
+  const report = await qualifyToolRoute({ baseUrl: url.href, model: values.model, source: values.source, apiKey: process.env.QUALIFY_TOOL_API_KEY, cooldownMs });
   console.log(JSON.stringify(report, null, 2));
   if (!report.qualified) process.exitCode = 1;
 }

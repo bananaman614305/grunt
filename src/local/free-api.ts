@@ -3,7 +3,7 @@ import { configRoot } from '../brand.js';
 import { constants } from 'node:fs';
 
 import { join } from 'node:path';
-import { clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolChoice, SourceError } from './source-contract.js';
+import { clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, SourceError } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
 import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
@@ -93,6 +93,7 @@ export class FreeApi implements Source {
     verifyUsage?: (usage: Record<string, unknown>) => boolean;
     allowStream?: boolean; emitClientStream?: boolean; loadGrant?: () => Promise<FreeApiGrant>;
     reasoning?: UpstreamReasoningCapabilities;
+    namedToolChoiceAsRequired?: boolean;
   } = {}) {
     this.id = options.endpoint ? provider : providerName(provider);
   }
@@ -128,8 +129,8 @@ export class FreeApi implements Source {
           }
         : undefined;
     const messages = this.options.reasoning?.history ? request.messages : stripReasoningHistory(request.messages);
-    const maxTokens = clampMaxTokens({ messages, tools: request.tools, maxTokens: request.maxTokens }, effectiveLimits);
-    const toolChoice = upstreamToolChoice(request);
+    const { tools, toolChoice } = upstreamToolSelection(request, this.options.namedToolChoiceAsRequired);
+    const maxTokens = clampMaxTokens({ messages, tools, maxTokens: request.maxTokens }, effectiveLimits);
     let streamingResponse = false;
     try {
       let response: Response;
@@ -139,7 +140,7 @@ export class FreeApi implements Source {
           method: 'POST', redirect: 'error', signal,
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
           body: JSON.stringify({ model, messages,
-            tools: request.tools.length ? request.tools : undefined,
+            tools: tools.length ? tools : undefined,
             ...(toolChoice ? { tool_choice: toolChoice } : {}),
             stream: wantStream,
             ...(wantStream ? { stream_options: { include_usage: true } } : {}),

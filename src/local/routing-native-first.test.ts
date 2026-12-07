@@ -61,7 +61,8 @@ it('spreads concurrent text-only tasks across all idle sources as before', async
 
 it('keeps MCP and API tool routes eligible and skips plain chat sources for tools', async () => {
   const native: Source[] = [openCodeApp('/nonexistent'), new Kilo(), new DeclarativeApi('zro')];
-  const plain: Source[] = [new MistralVibe(), new Perch(), new Pollinations()];
+  if (process.platform !== 'win32') native.push(new MistralVibe());
+  const plain: Source[] = [new Perch(), new Pollinations()];
   expect(native.every(source => source.supportsFunctionTools)).toBe(true);
   expect(plain.every(source => !source.supportsFunctionTools)).toBe(true);
   expect(new ConsentSource(native[0]!, '/nonexistent').supportsFunctionTools).toBe(true);

@@ -47,10 +47,13 @@ process.stdin.on('data', async chunk => {
   const messages = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
   let reply = (testEnv('UNIQUE') || prompt === 'UNIQUE_REPLY') ? chatId : prompt;
   if (prompt === 'MCP') reply = 'tool said ' + await mcpCall({ path: 'a.txt' });
-  const refused = prompt === 'REFUSE' || prompt === 'REFUSE_WITH_TEXT';
+  const unsupportedClient = prompt === 'UNSUPPORTED_CLIENT';
+  const refused = prompt === 'REFUSE' || prompt === 'REFUSE_WITH_TEXT' || unsupportedClient;
   messages.push({ variant: 'user', content: '', textAttachments: [{content: prompt}] }, { variant: 'ai', content: '', blocks: prompt === 'REFUSE' ? [] : [{ type: 'text', content: reply }], isComplete: true });
   // Freebuff saves a policy refusal as an empty, complete message with a userError.
-  if (refused) messages.at(-1).userError = 'Freebuff did not send this message to the model. It breaks the usage policy (Relaying requests for others).';
+  if (refused) messages.at(-1).userError = unsupportedClient
+    ? 'Free mode is only available through the freebuff CLI. Calling the API directly is not supported.'
+    : 'Freebuff did not send this message to the model. It breaks the usage policy (Relaying requests for others).';
   if (testEnv('REASONING')) messages.at(-1).blocks.unshift({ type: 'text', content: 'private deliberation' }, { type: 'tool', name: 'read_files' });
   if (prompt === 'REFUSE') fs.appendFileSync(path.join(dir, 'log.jsonl'), JSON.stringify({status:403, code:'prompt_policy_refused', message:'Freebuff is not a worker for other agents.'}) + '\n');
   if (prompt === 'STREAMED') {

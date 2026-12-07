@@ -860,7 +860,7 @@ it('publishes the versioned feed after Copilot is explicitly retired', async () 
 });
 
 it('keeps native MCP opt-in on inference oneshot adapters and strips it from legacy feeds', () => {
-  expect(nativeMcpToolProxy('mistral-vibe')).toBe(false);
+  expect(nativeMcpToolProxy('mistral-vibe')).toBe(true);
   const app = { ...validDeclarativeApp.declarativeApp!, mcpToolProxy: 'copilot-http' as const };
   const adapter = { ...validDeclarativeApp, declarativeApp: app };
   expect(adapterErrors(adapter)).toEqual([]);

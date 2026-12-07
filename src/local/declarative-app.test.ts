@@ -631,7 +631,7 @@ it.skipIf(!realBwrap || !hasTmux)('returns a policy refusal saved by the CLI at 
   const next = { id: 'next-route', supportsFunctionTools: true, available: vi.fn(async () => true), complete: vi.fn(async () => ({ text: 'fallback' })) };
   try {
     // A refusal record may also carry completed text; the saved error still wins.
-    for (const prompt of ['REFUSE', 'REFUSE_WITH_TEXT']) {
+    for (const prompt of ['REFUSE', 'REFUSE_WITH_TEXT', 'UNSUPPORTED_CLIENT']) {
       const started = performance.now();
       const failure = await new Sources([source, next]).complete({ model: 'grunt', cwd: '/', stream: false, tools: [],
         messages: [{ role: 'user', content: prompt }] }, AbortSignal.timeout(15000)).catch(error => error);

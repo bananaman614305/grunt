@@ -291,7 +291,7 @@ export type DeclarativeAppTransport =
 // The file a oneshot-exec app with file input reads its prompt from, in the work directory.
 // Config paths compare against it case-insensitively for case-insensitive volumes.
 export const DECLARATIVE_APP_PROMPT_FILE = 'prompt.txt';
-export type DeclarativeAppMcpToolProxy = 'copilot-http' | 'acp-http' | { type: 'config-file'; path: string };
+export type DeclarativeAppMcpToolProxy = 'copilot-http' | 'acp-http' | { type: 'config-file'; path: string } | { type: 'hermes-profile' };
 
 export interface DeclarativeAppConfig {
   mcpToolProxy?: DeclarativeAppMcpToolProxy;
@@ -942,6 +942,14 @@ export function declarativeAppErrors(value: unknown, id?: string): RegistryError
       if (transportType !== 'oneshot-exec') push('mcpToolProxy', 'requires copilot-http on an inference oneshot-exec adapter');
     } else if (d.mcpToolProxy === 'acp-http') {
       if (transportType !== 'acp') push('mcpToolProxy', 'requires an inference ACP adapter');
+    } else if (proxy?.type === 'hermes-profile') {
+      const transport = record(d.transport);
+      const installer = record(d.installer);
+      if (Object.keys(proxy).length !== 1 || transportType !== 'pty-tui' || installer?.type !== 'uv'
+        || installer.package !== 'hermes-agent'
+        || !Array.isArray(transport?.args) || transport.args.at(-2) !== '--toolsets' || transport.args.at(-1) !== 'none') {
+        push('mcpToolProxy', 'requires Hermes and terminal args ending in --toolsets none');
+      }
     } else if (!proxy || proxy.type !== 'config-file' || Object.keys(proxy).some(key => key !== 'type' && key !== 'path')
       || !safeRelFilePath(proxy.path) || String(proxy.path).split('/')[0]!.toLowerCase() === DECLARATIVE_APP_PROMPT_FILE
       || (transportType !== 'oneshot-exec' && transportType !== 'pty-tui')) {
