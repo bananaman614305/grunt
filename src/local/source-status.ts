@@ -707,8 +707,10 @@ export class SourceStatus {
         const generationMs = firstOutput === undefined ? duration : duration - ttft;
         const speed = duration > 0 ? { ttft, tps: tokens / Math.max(.05, generationMs / 1000) } : undefined;
         this.report(source.id, 'ok', this.now() - started, !!result.calls?.length, ttft, speed?.tps, needsFunctionTools(request), result.finishReason === 'length');
-        const acceptedTokens = (result.text.trim() || result.calls?.length) && (this.history || this.inputLimits.has(source.id)) ? estimatedInputTokens(request) : undefined;
-        await this.performance(source.id, true, request, speed, acceptedTokens, startedSequence, started);
+        if (result.finishReason !== 'length') {
+          const acceptedTokens = (result.text.trim() || result.calls?.length) && (this.history || this.inputLimits.has(source.id)) ? estimatedInputTokens(request) : undefined;
+          await this.performance(source.id, true, request, speed, acceptedTokens, startedSequence, started);
+        }
       }
       return result;
     } catch (error) {

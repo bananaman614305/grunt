@@ -782,7 +782,7 @@ export class Sources {
         }
         continue;
       } finally { release(); }
-      this.registeredRouter?.succeeded(source.id);
+      if (completion.finishReason !== 'length') this.registeredRouter?.succeeded(source.id);
       console.error(`grunt source: ${source.id} answered model ${this.safeModel(request.model)}`);
       answeredBy.set(completion, source.id);
       return completion;
