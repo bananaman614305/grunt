@@ -333,6 +333,18 @@ export function upstreamToolChoice(
     : 'required';
 }
 
+export function upstreamToolSelection(
+  request: Pick<ModelRequest, 'tools' | 'expectedFunctionCall'>,
+  namedChoiceAsRequired = false
+): { tools: Tool[]; toolChoice: UpstreamToolChoice | undefined } {
+  const toolChoice = upstreamToolChoice(request);
+  if (!namedChoiceAsRequired || typeof toolChoice !== 'object') return { tools: request.tools, toolChoice };
+  const selected = toolChoice.function.name;
+  const tools = request.tools.filter(tool => (tool.function as { name?: unknown } | undefined)?.name === selected);
+  if (!tools.length) throw requestRefusal('Requested function tool is unavailable', 'request_tools');
+  return { tools, toolChoice: 'required' };
+}
+
 export function isDeepToolContinuation(request: Pick<ModelRequest, 'messages' | 'tools'>): boolean {
   if (!request.tools.some(tool => tool.type === 'function') || request.messages.length <= 8) return false;
   for (let i = request.messages.length - 1; i >= 0; i--) {

@@ -736,11 +736,9 @@ the model's calls are still checked against the original schema.
 ### Cloudflare Workers AI Gemma 4 source
 
 The `cloudflare` adapter pins `@cf/google/gemma-4-26b-a4b-it` on the user's own
-Cloudflare account and lists a 256,000-token context. Grunt keeps `cloudflare`
-available for plain text and vision (image requests without tools) only:
-automatic function-tool routing skips it, and Grunt rejects explicit
-`model: "cloudflare"` requests containing tool definitions or tool history
-locally before contacting Workers AI.
+Cloudflare account and lists a 256,000-token context. The route supports text,
+images and native function calls. For a named tool choice, Grunt sends only
+that function in Workers AI's required mode.
 
 Setup takes no browser step. Save a Cloudflare API token with Workers AI access
 in the local Grunt vault with `usegrunt vault set cloudflare` (or set

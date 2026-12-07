@@ -40,22 +40,36 @@ it('includes Cloudflare from the configured pool', () => {
   expect(configure({}).sources.some(source => source.id === 'cloudflare')).toBe(true);
 });
 
-it('routes an explicit image request through the historical Workers AI adapter and refuses tool requests locally', async () => {
+it('sends only the named function in required mode and preserves Workers AI image input', async () => {
   const path = await directory(); await writeCloudflareGrant(grant, path);
-  const fetcher = vi.fn<typeof fetch>(async () => textStream());
+  const call = { id: 'call_code', type: 'function', function: { name: 'record_code', arguments: '{"code":"K7Q4"}' } };
+  const fetcher = vi.fn<typeof fetch>(async (_url, init) => {
+    const sent = JSON.parse(String(init?.body));
+    if (!sent.tools) return textStream();
+    return new Response([
+      frame({ role: 'assistant', tool_calls: [{ index: 0, ...call }] }),
+      frame({}, { finish_reason: 'tool_calls' }),
+      'data: [DONE]\n\n'
+    ].join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+  });
   const cf = new DeclarativeApi('cloudflare', { registry: historicalRegistry, directory: path, fetcher });
-  expect(cf.supportsFunctionTools).toBe(false);
+  expect(cf.supportsFunctionTools).toBe(true);
   const sources = new Sources([cf], { registry: historicalRegistry });
   try {
     const app = createLocalApp(sources);
     const toolResponse = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...imageBody, tools: [tool], model: 'cloudflare' })
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+        ...imageBody,
+        model: 'cloudflare',
+        tools: [{ ...tool, function: { ...tool.function, name: 'other' } }, tool],
+        tool_choice: { type: 'function', function: { name: 'record_code' } }
+      })
     });
-    expect(toolResponse.status).toBe(400);
+    expect(toolResponse.status).toBe(200);
     await expect(toolResponse.json()).resolves.toMatchObject({
-      error: { type: 'invalid_request_error', message: expect.stringContaining('refused this conversation\'s tool definitions or tool history locally') }
+      choices: [{ finish_reason: 'tool_calls', message: { tool_calls: [call] } }]
     });
-    expect(fetcher).not.toHaveBeenCalled();
+    expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body))).toMatchObject({ tools: [tool], tool_choice: 'required' });
 
     const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...imageBody, model: 'cloudflare' })
@@ -64,8 +78,8 @@ it('routes an explicit image request through the historical Workers AI adapter a
     const reply = await response.json() as { choices: { message: { content: string }; finish_reason: string }[] };
     expect(reply.choices[0]!.finish_reason).toBe('stop');
     expect(reply.choices[0]!.message.content).toBe('K7Q4');
-    expect(fetcher.mock.calls[0]![0]).toBe(chat);
-    const init = fetcher.mock.calls[0]![1]!;
+    expect(fetcher.mock.calls[1]![0]).toBe(chat);
+    const init = fetcher.mock.calls[1]![1]!;
     expect(new Headers(init.headers).get('Authorization')).toBe('Bearer synthetic-grant');
     const sent = JSON.parse(String(init.body));
     expect(sent).toMatchObject({ model: CLOUDFLARE_GEMMA, max_tokens: 512 });
