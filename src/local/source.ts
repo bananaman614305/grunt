@@ -17,7 +17,7 @@ import { AccountBanError, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, f
 import { textOnlyImageHistory } from './image-input.js';
 import { StickyRouter } from './routing.js';
 import type { PiTrialPolicy, RoutingOptions } from './routing.js';
-import { SourceStatus } from './source-status.js';
+import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { ObservationGuard, PoolSnapshot } from './source-status.js';
 import type { MaintenanceEntry, MaintenanceResult } from './maintenance.js';
 import { MAINTENANCE_CHECK_TIMEOUT } from './maintenance.js';
@@ -87,7 +87,10 @@ export class Sources {
     this.timing = typeof timing === 'number' ? { acceptanceMs: timing, silenceMs: timing } : timing;
     this.observation = new SourceStatus(sources.map(source => source.id), routing?.now, {
       open: id => this.dispatchEligible(id), dropped: id => this.dropped?.(id),
-      adapter: id => this.registeredRouter?.adapter(id), modelOverride,
+      limitModel: id => {
+        const override = modelOverride?.(id);
+        return this.registeredRouter?.inputLimitModel(id, override) ?? inputLimitModel(id, undefined, false, override);
+      },
     });
     this.observation.observePositiveAvailability(id => {
       const source = this.sources.find(candidate => candidate.id === id);

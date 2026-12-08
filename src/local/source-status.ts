@@ -1,5 +1,6 @@
 import { evidence, posterior, type Speed } from './bandit.js';
-import { bundledRegistry, selectableModels, type Adapter } from '../registry.js';
+import { admittedModels, bundledRegistry, type Registry } from '../registry.js';
+import { dispatchGate } from '../model-gate.js';
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
 import { CatalogSizeRefusal, SourceError, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens } from './source-contract.js';
 import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
@@ -119,11 +120,14 @@ const detail: Record<SourceState, string> = {
   unavailable: 'Not currently available; run usegrunt setup'
 };
 
-export function inputLimitModel(adapter: Adapter | undefined, modelOverride?: string) {
-  // Rotation order can vary while the set of models the route can serve stays the same.
-  const models = modelOverride === undefined ? [...new Set(selectableModels(adapter))].sort() : [modelOverride];
+export function inputLimitModel(id: string, registry: Registry = bundledRegistry, allowExperimental = false, modelOverride?: string) {
+  const adapter = registry.adapters.find(entry => entry.id === id);
+  // Use the pool's admission policy even for named calls. Sampling and per-request
+  // trial restrictions can vary between recording and reading the same ceiling.
+  const eligible = adapter ? dispatchGate.run({ allowExperimental }, () => admittedModels(adapter, registry)) : [];
+  const models = [...new Set(eligible.filter(model => modelOverride === undefined || model === modelOverride))].sort();
   const aliases = [...new Set(adapter?.declarative?.compatibleApi?.servedModelAliases)].sort();
-  return JSON.stringify([models, aliases, adapter?.declarative?.compatibleApi?.modelAttestation ?? null]);
+  return JSON.stringify([models, aliases, adapter?.declarative?.compatibleApi?.modelAttestation ?? null, modelOverride ?? null]);
 }
 
 function matchingLimit(limit: InputLimit | undefined, model: string, now: number) {
@@ -189,8 +193,7 @@ export class SourceStatus {
     try { this.feedback?.(id, outcome, latencyMs, tool, ttftMs, tps, toolWorkload, anomaly); } catch { /* Feedback must never affect routing. */ }
   }
   constructor(ids: readonly string[], private now: () => number = Date.now, private routes?: {
-    open: (id: string) => boolean; dropped: (id: string) => void; adapter?: (id: string) => Adapter | undefined;
-    modelOverride?: ((id: string) => string | undefined) | undefined;
+    open: (id: string) => boolean; dropped: (id: string) => void; limitModel?: (id: string) => string;
   }) {
     for (const id of ids) this.observations.set(id, { state: 'unknown', active: 0, revision: 0 });
   }
@@ -385,10 +388,12 @@ export class SourceStatus {
   inputLimit(source: Source) {
     return Math.min(source.maxInputTokens ?? Infinity, this.learnedInputLimit(source.id) ?? Infinity);
   }
-  learnedInputLimit(id: string) { return this.effectiveLimit(id, this.limitModel(id), this.now())?.ceiling; }
+  learnedInputLimit(id: string) {
+    if (!this.inputLimits.has(id) && !this.pendingLimits.has(id)) return;
+    return this.effectiveLimit(id, this.limitModel(id), this.now())?.ceiling;
+  }
   private limitModel(id: string) {
-    const adapter = this.routes?.adapter ? this.routes.adapter(id) : bundledRegistry.adapters.find(adapter => adapter.id === id);
-    return inputLimitModel(adapter, this.routes?.modelOverride?.(id));
+    return this.routes?.limitModel?.(id) ?? inputLimitModel(id);
   }
   private serializeLimits<T>(work: () => Promise<T>) {
     const operation = this.limitWrites.then(work);

@@ -11,7 +11,7 @@ import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { formatResetCountdown } from './provider-error.js';
 import type { Adapter, Registry } from '../registry.js';
 import { hasStaleContextRecheck, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired, knownAdapters, modelGrades, scoutRetired } from '../registry.js';
-import { SourceStatus } from './source-status.js';
+import { inputLimitModel, SourceStatus } from './source-status.js';
 import type { LocalLimit } from './source-status.js';
 import { describeRouteAdmission, dispatchGate, type DispatchGateContext } from '../model-gate.js';
 import { SourceAvailability } from './source-availability.js';
@@ -246,6 +246,9 @@ export class StickyRouter {
   }
   adapter(id: string): Adapter | undefined {
     return this.options.registry().adapters.find(adapter => adapter.id === id);
+  }
+  inputLimitModel(id: string, modelOverride?: string) {
+    return inputLimitModel(id, this.options.registry(), this.experimentalModels, modelOverride);
   }
   registered(id: string) {
     if (knownAdapters.has(id) || this.options.localOptIns?.has(id)) return true;

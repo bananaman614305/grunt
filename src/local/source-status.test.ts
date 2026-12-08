@@ -3,7 +3,7 @@ import { NO_TOOL_SOURCE, requestRefusal, Sources, SourceError } from './source.j
 import type { Completion, ModelRequest, Source } from './source.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
-import { bundledRegistry } from '../registry.js';
+import { admittedModels, bundledRegistry } from '../registry.js';
 import { forgetServedContexts, noteServedContext } from '../model-gate.js';
 import { createLocalApp } from './api.js';
 import { parseStatus } from './daemon-client.js';
@@ -120,6 +120,40 @@ it.each(['rotation membership', 'local override'] as const)('resets a learned ce
     else override = models[1];
     expect(pool.status().sources[0].inputCeiling).toEqual({ source: 'unknown' });
   } finally { await pool.close(); }
+});
+
+it('dispatches a formerly oversized request to the remaining admitted rotation model (input-limit-admission-change)', async () => {
+  const models = ['deepseek-v4.1-flash-free', 'big-pickle'];
+  const adapter = { ...registry.adapters.find(item => item.id === 'opencode')!, models };
+  const rotation = { ...registry, adapters: [adapter] };
+  const complete = vi.fn<Source['complete']>(async () => {
+    const eligible = admittedModels(adapter, rotation);
+    expect(eligible).toEqual(['big-pickle']);
+    return { text: 'Remaining model answered', servedModel: 'big-pickle' };
+  }).mockRejectedValueOnce(requestRefusal('Rejected input size', 'request_context'));
+  const pool = new Sources([{ ...fake(adapter.id), complete }], { registry: () => rotation });
+  const app = createLocalApp(pool);
+  const send = () => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(request)
+  });
+  try {
+    const refusal = await send();
+    expect(refusal.status).toBe(400);
+    const skipped = await send();
+    expect(skipped.status).toBe(400);
+    expect(complete).toHaveBeenCalledOnce();
+    noteServedContext(adapter.id, 'deepseek-v4.1-flash-free', 32_000);
+    const recovered = await send();
+    expect(recovered.status, await recovered.text()).toBe(200);
+    expect(recovered.headers.get('X-Grunt-Source')).toBe('opencode');
+    expect(recovered.headers.get('X-Grunt-Model')).toBe('big-pickle');
+    expect(complete).toHaveBeenCalledTimes(2);
+  } finally {
+    forgetServedContexts();
+    await pool.close();
+  }
 });
 
 it.each<Completion>([
