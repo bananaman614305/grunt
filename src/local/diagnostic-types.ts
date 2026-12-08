@@ -25,6 +25,13 @@ export const diagnosticFailureReasons = [
   // Grunt's own pacing or single-request guard, not a provider limit.
   'local_pacing', 'local_busy'
 ] as const;
+export const diagnosticStreamCauses = [
+  'expected_sse',
+  'post_done_event',
+  'error_event',
+  'invalid_finish_reason',
+  'decode_error'
+] as const;
 // How a successful reply ended, as a fixed set. Any other provider value is recorded as 'other', never as text.
 export const diagnosticFinishReasons = ['stop', 'length', 'tool_calls', 'content_filter', 'function_call', 'other'] as const;
 // Exact wire values from supported protocols. Unexpected values can contain
@@ -39,6 +46,7 @@ export interface SafeDiagnosticMetadata {
   httpStatus?: number; transport?: 'http' | 'cli'; httpMethod?: 'GET' | 'POST';
   endpointLabel?: typeof diagnosticEndpoints[number]; networkCode?: typeof diagnosticNetworks[number]; exitCode?: number;
   failureReason?: typeof diagnosticFailureReasons[number];
+  streamCause?: typeof diagnosticStreamCauses[number];
   // Fixed label for the class of the innermost thrown cause (for example SocketError). Never the message, which can hold hosts or keys.
   errorName?: typeof diagnosticErrorNames[number];
 }
@@ -250,6 +258,7 @@ export function sanitizeSafeDiagnosticMetadata(input: unknown): SafeDiagnosticMe
   if (integer(value.httpStatus) && value.httpStatus >= 100 && value.httpStatus <= 599) result.httpStatus = value.httpStatus;
   if (Number.isInteger(value.exitCode) && Number(value.exitCode) >= -255 && Number(value.exitCode) <= 255) result.exitCode = Number(value.exitCode);
   if (member(diagnosticFailureReasons, value.failureReason)) result.failureReason = value.failureReason;
+  if (member(diagnosticStreamCauses, value.streamCause)) result.streamCause = value.streamCause;
   if (member(diagnosticErrorNames, value.errorName)) result.errorName = value.errorName;
   return result;
 }

@@ -1,4 +1,6 @@
 import { registryWithPool } from './fixtures/model-registry.js';
+import { admitListed } from './fixtures/admitted-models.js';
+import { bundledRegistry } from '../registry.js';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { chmod, mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promises';
@@ -7,8 +9,8 @@ import { tmpdir } from 'node:os';
 import { BeatAPI, BEATAPI_GLM_MODEL, BEATAPI_MODEL, BEATAPI_MODELS, BEATAPI_ORIGIN, beatapiGrantPath, readBeatAPIGrant, writeBeatAPIGrant } from './beatapi.js';
 import type { BeatAPIGrant } from './beatapi.js';
 import { recordDataSharingConsent } from './data-sharing.js';
-import { Sources } from './source.js';
-import type { SourceError } from './source.js';
+import { Sources, SourceError } from './source.js';
+import type { Source } from './source.js';
 import { cooldownsAfter } from './fixtures/rate-limit-cooldown.js';
 import { createLocalApp } from './api.js';
 import { SourceStatus } from './source-status.js';
@@ -402,6 +404,158 @@ it('configures slowUpstream escalation and detects HTTP 200 error envelopes', as
     code: 'upstream',
     diagnostics: { httpStatus: 200, failureReason: 'response_body' }
   });
+});
+
+it('skips locally paced BeatAPI before dispatch during automatic routing and surfaces remaining pacing wait when all routes are busy', async () => {
+  let now = Date.now() - 120_000;
+  const timedGrant = () => ({ ...grant(), verified_at: new Date(now).toISOString() });
+  const registry = admitListed({
+    ...bundledRegistry,
+    adapters: bundledRegistry.adapters.filter(entry => entry.id === 'beatapi' || entry.id === 'livekit').map(entry => ({
+      ...entry,
+      weight: entry.id === 'beatapi' ? 1 : 0.01,
+      fit: 'possible' as const,
+      ...(entry.id === 'beatapi' ? { models: [...BEATAPI_MODELS] } : {})
+    }))
+  });
+  let beatPosts = 0;
+  const beat = new BeatAPI({
+    registry: () => registry,
+    directory,
+    now: () => now,
+    loadGrant: async () => timedGrant(),
+    fetcher: withModels(vi.fn<typeof fetch>(async (_url, init) => {
+      if (init?.method === 'POST') beatPosts++;
+      return Response.json(init?.method === 'POST' ? completion({ choices: [{ message: { content: 'from-beatapi' } }] }) : usage());
+    }))
+  });
+  let fallbackQuota = false;
+  const fallback: Source = {
+    id: 'livekit',
+    supportsFunctionTools: true,
+    available: async () => true,
+    complete: vi.fn(async () => {
+      if (fallbackQuota) throw new SourceError('quota', 'Provider rate limited', 300, undefined, { httpStatus: 429 });
+      return { text: 'from-fallback', inputTokens: 12, outputTokens: 4 };
+    })
+  };
+  const diagDir = join(await realpath(directory), 'paced-routing-diagnostics');
+  const store = await DiagnosticsStore.open({ directory: diagDir, now: () => now });
+  const sources = new Sources([beat, fallback], { registry: () => registry, now: () => now, random: () => 0 });
+  sources.setDiagnostics(store);
+  const app = createLocalApp(sources);
+  const cwd = await realpath(directory);
+  const send = (model: string, sessionId: string, messages: { role: string; content: string }[]) =>
+    app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-session-id': sessionId },
+      body: JSON.stringify({ model, cwd, messages })
+    });
+
+  const soleStore = await DiagnosticsStore.open({ directory: join(await realpath(directory), 'sole-paced-diagnostics'), now: () => now });
+  const soleRegistry = admitListed({ ...registry, adapters: registry.adapters.filter(entry => entry.id === 'beatapi') });
+  const soleBeat = new BeatAPI({
+    registry: () => soleRegistry,
+    directory,
+    now: () => now,
+    loadGrant: async () => timedGrant(),
+    fetcher: withModels(vi.fn<typeof fetch>(async (_url, init) =>
+      Response.json(init?.method === 'POST' ? completion({ choices: [{ message: { content: 'sole-beatapi' } }] }) : usage())))
+  });
+  const soleSources = new Sources([soleBeat], { registry: () => soleRegistry, now: () => now, random: () => 0 });
+  soleSources.setDiagnostics(soleStore);
+  const soleApp = createLocalApp(soleSources);
+
+  try {
+    for (const entry of sources.sources) await sources.observation.available(entry);
+    await soleSources.observation.available(soleBeat);
+    const first = await send('grunt', 'session-sticky', [{ role: 'user', content: 'turn 1' }]);
+    expect(first.status).toBe(200);
+    expect(first.headers.get('x-grunt-source')).toBe('beatapi');
+    expect(beatPosts).toBe(1);
+
+    // 15s later (45s of local pacing remaining; inside both sticky binding and 30s positive availability cache).
+    now += 15_000;
+    expect(sources.status().sources.find(row => row.id === 'beatapi')).toMatchObject({
+      state: 'limited',
+      routable: false,
+      toolRoutable: false,
+      retryAt: now + 45_000,
+      detail: expect.stringContaining('not provider quota')
+    });
+
+    const stickySecond = await send('grunt', 'session-sticky', [
+      { role: 'user', content: 'turn 1' },
+      { role: 'assistant', content: 'from-beatapi' },
+      { role: 'user', content: 'turn 2' }
+    ]);
+    expect(stickySecond.status).toBe(200);
+    expect(stickySecond.headers.get('x-grunt-source')).toBe('livekit');
+
+    const freshSession = await send('grunt', 'session-fresh', [{ role: 'user', content: 'fresh turn' }]);
+    expect(freshSession.status).toBe(200);
+    expect(freshSession.headers.get('x-grunt-source')).toBe('livekit');
+    expect(beatPosts).toBe(1);
+
+    for (const response of [stickySecond, freshSession]) {
+      const trace = await store.trace(response.headers.get('x-grunt-request-id')!);
+      const beatEvents = trace.events.filter(event => event.source === 'beatapi');
+      expect(beatEvents.some(event => event.type === 'attempt.start' || event.type === 'attempt.finish')).toBe(false);
+      expect(beatEvents).toContainEqual(expect.objectContaining({
+        type: 'route.skip',
+        reason: 'cooldown',
+        failureReason: 'local_pacing'
+      }));
+    }
+    expect((await store.summary()).attempts.failed).toBe(0);
+
+    // Explicit direct calls to model="beatapi" still enforce BeatAPI.complete()'s local_pacing error.
+    const explicitPaced = await send('beatapi', 'session-explicit', [{ role: 'user', content: 'direct call' }]);
+    expect(explicitPaced.status).toBe(429);
+    expect(explicitPaced.headers.get('retry-after')).toBe('45');
+
+    // When the fallback route hits a 300s quota limit while BeatAPI has 45s of local pacing left,
+    // automatic routing surfaces BeatAPI's shorter remaining pacing seconds without burning a BeatAPI attempt.
+    fallbackQuota = true;
+    const fallbackBurn = await send('grunt', 'session-exhaust', [{ role: 'user', content: 'exhaust fallback' }]);
+    expect(fallbackBurn.status).toBe(429);
+    expect(fallbackBurn.headers.get('retry-after')).toBe('45');
+    const allBusy = await send('grunt', 'session-all-busy', [{ role: 'user', content: 'all busy' }]);
+    expect(allBusy.status).toBe(429);
+    expect(allBusy.headers.get('retry-after')).toBe('45');
+    const allBusyTrace = await store.trace(allBusy.headers.get('x-grunt-request-id')!);
+    expect(allBusyTrace.events.some(event => event.source === 'beatapi' && event.type === 'attempt.start')).toBe(false);
+
+    // A sole paced BeatAPI route also reports its remaining local pacing wait rather than generic 503 or setup failure.
+    const soleFirst = await soleApp.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd, messages: [{ role: 'user', content: 'sole 1' }] })
+    });
+    expect(soleFirst.status).toBe(200);
+    now += 20_000;
+    const solePaced = await soleApp.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd, messages: [{ role: 'user', content: 'sole 2' }] })
+    });
+    expect(solePaced.status).toBe(429);
+    expect(solePaced.headers.get('retry-after')).toBe('40');
+    await expect(solePaced.json()).resolves.toMatchObject({
+      error: { message: expect.stringContaining('not provider quota') }
+    });
+    expect((await soleStore.summary()).attempts.failed).toBe(0);
+
+    // Once BeatAPI's 60s local pacing window elapses, BeatAPI is routable again.
+    now += 45_000;
+    const recovered = await send('grunt', 'session-recovered', [{ role: 'user', content: 'after cooldown' }]);
+    expect(recovered.status).toBe(200);
+    expect(recovered.headers.get('x-grunt-source')).toBe('beatapi');
+    expect(beatPosts).toBe(2);
+  } finally {
+    await soleSources.close();
+    await soleStore.close();
+    await sources.close();
+    await store.close();
+  }
 });
 
 it.skipIf(process.platform === 'win32')('rejects FIFO grants promptly so availability, cancellation and shutdown cannot block', async () => {

@@ -10,6 +10,7 @@ import { Sources, SourceError } from './source.js';
 import type { ModelRequest } from './source.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { createLocalApp } from './api.js';
+import { DiagnosticsStore } from './diagnostics.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
 
 const millionseekAdapter = migratedAdapter('millionseek');
@@ -348,5 +349,165 @@ it('uses a declared custom patch tool and quotes file paths when read uses a cwd
   expect(result.calls?.[1]).toMatchObject({
     function: { name: 'apply_patch' },
     customInput: '*** Begin Patch\n*** Add File: src/new.ts\n+export {};\n*** End Patch'
+  });
+});
+
+it.each([
+  [
+    'intermediate empty finish_reason with stop_sequence and trailing post-DONE usage metadata',
+    () => sse([
+      event(chunk({ reasoning_content: 'analyzing' }, '')),
+      event(chunk({ content: 'Long reply ' }, '')),
+      event(chunk({ content: 'complete.' }, 'stop_sequence')) + event('[DONE]') + event({ model: MILLIONSEEK_MODEL, choices: null, usage }) + ': trailing keepalive\n\n'
+    ]),
+    false,
+    { text: 'Long reply complete.', reasoning: 'analyzing', inputTokens: 20, outputTokens: 3 }
+  ],
+  [
+    'vendor finish_reason tag with single-newline DONE framing and EOF DONE without trailing blank line',
+    () => sse([
+      `data: ${JSON.stringify(chunk({ content: 'Single newline ' }, ''))}\ndata: ${JSON.stringify(chunk({ content: 'framed.' }, 'provider_complete'))}\ndata: [DONE]`
+    ]),
+    false,
+    { text: 'Single newline framed.' }
+  ],
+  [
+    'coding tool turn with function_call / tool_use finish_reason and empty trailing tool_calls array',
+    () => sse([
+      event(chunk({ reasoning_content: 'inspecting file' }, '')),
+      event(chunk({ tool_calls: [functionCall('read', { path: 'src/count.ts', offset: 1, limit: 5 })] }, '')),
+      event(chunk({ tool_calls: [] }, 'function_call')),
+      event({ model: MILLIONSEEK_MODEL, choices: [], error: {}, usage }) + event('[DONE]') + event({ model: MILLIONSEEK_MODEL, choices: [], usage })
+    ]),
+    true,
+    {
+      text: '',
+      reasoning: 'inspecting file',
+      inputTokens: 20,
+      outputTokens: 3,
+      calls: [{ function: { name: 'read', arguments: '{"path":"src/count.ts","offset":1,"limit":5}' } }]
+    }
+  ],
+  [
+    'max_output_tokens length alias preserving visible text',
+    () => stream(chunk({ content: 'Truncated reply' }, 'max_output_tokens'), { model: MILLIONSEEK_MODEL, choices: [], usage }),
+    false,
+    { text: 'Truncated reply', finishReason: 'length', inputTokens: 20, outputTokens: 3 }
+  ]
+] as const)('accepts MillionSeek SSE variation: %s', async (_label, responseFactory, withTools, expected) => {
+  const pool = new Sources([source(transport(responseFactory))]);
+  try {
+    const app = createLocalApp(pool);
+    const response = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'millionseek',
+        cwd: directory,
+        messages: req().messages,
+        max_tokens: 128,
+        ...(withTools ? { tools: codeTools } : {})
+      })
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    if ('calls' in expected) {
+      expect(body.choices[0].message.tool_calls).toMatchObject(expected.calls);
+    } else {
+      expect(body.choices[0].message.content).toBe(expected.text);
+    }
+    const direct = await source(transport(responseFactory)).complete(
+      req(withTools ? { tools: codeTools } : {}),
+      AbortSignal.timeout(1000)
+    );
+    expect(direct).toMatchObject(expected);
+  } finally {
+    await pool.close();
+  }
+});
+
+it('keeps zero-cost billing, model attestation and post-DONE content rejection strict on MillionSeek streams', async () => {
+  // Charged usage reported even in a trailing post-DONE metadata frame is still rejected.
+  await expect(source(transport(() => sse([
+    event(chunk({ content: 'hello' }, 'stop')) + event('[DONE]') + event({ model: MILLIONSEEK_MODEL, choices: [], usage: { ...usage, cost: 1 } })
+  ]))).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'upstream',
+    message: expect.stringContaining('non-zero usage cost')
+  });
+
+  // Unverified model reported in a trailing post-DONE metadata frame is still rejected as completion_model.
+  await expect(source(transport(() => sse([
+    event(chunk({ content: 'hello' }, 'stop')) + event('[DONE]') + event({ model: 'unverified-model', choices: [], usage })
+  ]))).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'upstream',
+    diagnostics: { failureReason: 'completion_model' }
+  });
+
+  // Content choices after [DONE] are rejected with streamCause post_done_event.
+  await expect(source(transport(() => sse([
+    event(chunk({ content: 'hello' }, 'stop')) + event('[DONE]') + event(chunk({ content: 'injected after done' }, null))
+  ]))).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'upstream',
+    diagnostics: { failureReason: 'stream_format', streamCause: 'post_done_event' }
+  });
+
+  // Upstream error/cancelled finish reasons are never silently accepted under allowAnyFinishReason.
+  for (const badFinish of ['error', 'cancelled']) {
+    await expect(source(transport(() => stream(chunk({ content: 'partial' }, badFinish)))).complete(req(), AbortSignal.timeout(1000)))
+      .rejects.toMatchObject({
+        code: 'upstream',
+        diagnostics: { failureReason: 'stream_format', streamCause: 'invalid_finish_reason' }
+      });
+  }
+});
+
+it('classifies real in-stream errors with safe streamCause diagnostics and distinguishes SSE quota limits', async () => {
+  const store = await DiagnosticsStore.open({ directory: join(directory, 'diagnostics'), now: () => clock });
+  const pool = new Sources([source(transport(() => sse([
+    event(chunk({ reasoning_content: 'thinking before upstream fault' }, '')),
+    event({ error: { code: 'upstream_overloaded', message: 'PRIVATE_PROVIDER_TEXT sk-secret-token' } }),
+    event('[DONE]')
+  ])))]);
+  pool.setDiagnostics(store);
+  try {
+    const app = createLocalApp(pool);
+    const failed = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'millionseek', cwd: directory, messages: req().messages })
+    });
+    expect(failed.status).toBe(503);
+    const trace = await store.trace(failed.headers.get('x-grunt-request-id')!);
+    expect(trace.events).toContainEqual(expect.objectContaining({
+      type: 'attempt.finish',
+      source: 'millionseek',
+      outcome: 'failed',
+      errorCode: 'upstream',
+      failureReason: 'stream_format',
+      streamCause: 'error_event'
+    }));
+    const observeText = await (await app.request('http://localhost:8788/v1/observe')).text();
+    expect(observeText).toContain('error_event');
+    expect(JSON.stringify(trace.events) + observeText).not.toMatch(/PRIVATE_PROVIDER_TEXT|sk-secret-token|thinking before/);
+  } finally {
+    await pool.close();
+    await store.close();
+  }
+
+  // Documented MillionSeek SSE rate/quota errors become retryable quota errors instead of opaque stream_format failures.
+  await expect(source(transport(() => sse([
+    event({ error: { code: 'session_limit_reached', type: 'rate_limit_error', retry_after_s: 37, message: 'PRIVATE_SESSION_LIMIT' } })
+  ]))).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'quota',
+    rateLimited: true,
+    retryAfter: 37
+  });
+
+  await expect(source(transport(() => sse([
+    event({ error: { code: 'daily_quota_exceeded', message: 'PRIVATE_DAILY_QUOTA' } })
+  ]))).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'quota',
+    rateLimited: true,
+    retryAfter: undefined
   });
 });

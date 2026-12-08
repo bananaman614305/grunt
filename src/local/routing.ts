@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, answeredModel, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
+import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, answeredModel, canReplay, estimatedInputTokens, estimatedRequestBytes, localLimitDetail, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -682,8 +682,11 @@ export class StickyRouter {
     const observation = this.observation;
     const skip = (source: string, reason: NonNullable<DiagnosticEvent['reason']>) => {
       this.options.observe?.(source, reason, true);
-      const code = reason === 'cooldown' || reason === 'retired' ? this.cooldown(source)?.code : undefined;
-      const detail = observation.routeSkip(source, reason, code);
+      const liveLocal = !explicit && (reason === 'cooldown' || reason === 'unavailable')
+        ? this.sources.find(candidate => candidate.id === source)?.localLimit?.()?.reason
+        : undefined;
+      const code = liveLocal ? 'quota' : reason === 'cooldown' || reason === 'retired' ? this.cooldown(source)?.code : undefined;
+      const detail = liveLocal ? localLimitDetail(liveLocal) : observation.routeSkip(source, reason, code);
       if (detail) skipped.set(source, { detail, refusedRequest: reason === 'request_too_large' || reason === 'request_refused' });
     };
     const dispatchBlockReason = (source: Source): DiagnosticEvent['reason'] => {
@@ -697,6 +700,7 @@ export class StickyRouter {
       // Benching affects automatic routing only: a request that names a source always reaches it.
       if (scoutRetired(adapter, this.now()) || !explicit && this.retired(id)) return 'retired';
       if (!explicit && this.trialBusy(id)) return 'trial_in_progress';
+      if (!explicit && source.localLimit?.()) return 'cooldown';
       if (this.options.disabled?.has(id)) return 'disabled';
       if (this.options.pending?.has(id)) return 'pending_setup';
     };
@@ -723,13 +727,13 @@ export class StickyRouter {
         let pendingWait: number | undefined;
         const counts: SkipCounts = { limited: 0, unconfigured: 0, errored: 0, local: 0 };
         // Grunt's own pacing or busy guard: a short local wait, not quota or missing setup.
-        const countLocal = (id: string) => {
-          const local = observation.activeLocalLimit(id);
+        const countLocal = (source: Source) => {
+          const local = (!explicit ? source.localLimit?.() : undefined) ?? observation.activeLocalLimit(source.id);
           if (!local) return false;
           counts.local++;
           counts.localReason = counts.localReason === undefined || counts.localReason === local.reason ? local.reason : 'local_pacing';
           transient = true;
-          if (local.retryAt !== undefined) retryTimes.push(local.retryAt);
+          retryTimes.push(local.retryAt ?? this.now() + 1000);
           return true;
         };
         for (const id of this.pendingWorkSince.keys()) {
@@ -794,9 +798,14 @@ export class StickyRouter {
           const until = cooldown?.until;
           if (until !== undefined && until > this.now()) {
             if (Number.isFinite(until)) { retryTimes.push(until); transient = true; }
-            if (cooldown?.code === 'quota' && countLocal(source.id)) { /* counted as a local wait */ }
+            if (cooldown?.code === 'quota' && countLocal(source)) { /* counted as a local wait */ }
             else if (cooldown?.code === 'quota') counts.limited++;
             else counts.errored++;
+            skip(source.id, 'cooldown');
+            continue;
+          }
+          if (!explicit && source.localLimit?.()) {
+            countLocal(source);
             skip(source.id, 'cooldown');
             continue;
           }
@@ -842,7 +851,7 @@ export class StickyRouter {
             const checked = this.cooldown(source.id);
             const checkedUntil = checked?.until;
             const cause = observation.failureCause(source.id);
-            if (countLocal(source.id)) { /* counted as a local wait */ }
+            if (countLocal(source)) { /* counted as a local wait */ }
             else if (checkedUntil !== undefined && checkedUntil > this.now() && Number.isFinite(checkedUntil)) {
               retryTimes.push(checkedUntil);
               transient = true;

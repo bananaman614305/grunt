@@ -432,8 +432,9 @@ export function millionSeekReply(reply: Completion, request: ModelRequest, valid
     throw new SourceError('upstream', 'MillionSeek returned no usable tool call', undefined, undefined,
       { httpStatus: 200, failureReason: 'response_tools' });
   }
+  const normalStop = ending?.finish === 'stop' || ['end_turn', 'stop_sequence', 'eos', 'eos_token'].includes(ending?.providerFinish ?? '');
   const toolChoiceFallback = request.expectedFunctionCall !== undefined && !calls.length && Boolean(text.trim())
-    && (text !== reply.text || ending?.finish === 'stop');
+    && (text !== reply.text || normalStop);
   if (reply.calls === undefined && text === reply.text && !calls.length) {
     return toolChoiceFallback ? withEnding(reply, { ...ending, toolChoiceFallback }) : reply;
   }

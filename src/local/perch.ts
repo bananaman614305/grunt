@@ -317,6 +317,9 @@ export class Perch implements Source {
       return (await verifyPerchIdentity(this.directory, signal, this.processes))?.email === r.email;
     } catch { return false; } })());
   }
+  localLimit() {
+    return this.busy ? { reason: 'local_busy' as const } : undefined;
+  }
   async complete(request: ModelRequest, caller: AbortSignal): Promise<Completion> { return this.track(this.completeOnce(request, caller)); }
   private async completeOnce(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
     if (this.busy) throw perchBusy();

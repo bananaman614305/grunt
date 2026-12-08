@@ -430,6 +430,35 @@ it('records a content-free ending for a streamed reply and still refuses an unkn
   await expect(readPromotionalStream(stream('PRIVATE_REASON'), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).rejects.toBeDefined();
 });
 
+it('reports safe streamCause sub-causes for non-SSE headers, post-DONE content, upstream error events and terminal error finishes', async () => {
+  const model = PROMOTIONAL_PROVIDERS.openference.model;
+  const captureCause = async (response: Response, allowAnyFinishReason = false) => {
+    const failure = vi.fn();
+    await expect(readPromotionalStream(response, model, AbortSignal.timeout(2000), {
+      failure, cleanup: () => {}, allowAnyFinishReason
+    })).rejects.toBeDefined();
+    return failure.mock.calls[0];
+  };
+
+  expect(await captureCause(new Response('not sse', { headers: { 'Content-Type': 'application/json' } })))
+    .toEqual(['stream_format', 'expected_sse']);
+
+  expect(await captureCause(streamResponse(
+    sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }])
+    + `data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: 'late' }, finish_reason: null }] })}\n\n`
+  ))).toEqual(['stream_format', 'post_done_event']);
+
+  expect(await captureCause(streamResponse(
+    sse([{ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] }, { error: { message: 'PRIVATE_ERROR' } }])
+  ))).toEqual(['stream_format', 'error_event']);
+
+  for (const terminalError of ['error', 'cancelled', 'canceled']) {
+    expect(await captureCause(streamResponse(
+      sse([{ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: terminalError }] }])
+    ), true)).toEqual(['stream_format', 'invalid_finish_reason']);
+  }
+});
+
 it('leaves a steady reasoning stream alive past the legacy reasoning cap', async () => {
   expect(MAX_REASONING_ONLY_MS).toBe(60000);
   await recordDataSharingConsent(directory, ['openference']);

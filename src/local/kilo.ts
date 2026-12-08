@@ -486,6 +486,7 @@ export class Kilo implements Source {
     if (response.headers.get('content-type')?.includes('text/event-stream')) {
       let streamUsage: Record<string, unknown> = {};
       let streamFailure: SafeDiagnosticMetadata['failureReason'];
+      let streamCause: SafeDiagnosticMetadata['streamCause'];
       let reply: Completion;
       const checkBillingContainer = (container: Record<string, unknown>) => {
         const unverifiedUsage = 'Kilo returned unverified free usage or exceeded the output budget';
@@ -509,7 +510,7 @@ export class Kilo implements Source {
           ...(output ? { progress: output } : {}),
           ...(request.stream ? { text: delta => emitStreamText(delta), reasoning: delta => emitStreamReasoning(delta) } : {}),
           result: u => { streamUsage = u; },
-          failure: reason => { streamFailure ??= reason; },
+          failure: (reason, cause) => { streamFailure ??= reason; streamCause ??= cause; },
           cleanup: () => {}
         });
       } catch (error) {
@@ -521,7 +522,9 @@ export class Kilo implements Source {
           throw error;
         }
         if (streamFailure === 'completion_model') throw fail('refused', 'Kilo returned an unverified model', 'completion_model');
-        throw fail('upstream', 'Kilo request failed', streamFailure ?? 'response_body');
+        const streamError = fail('upstream', 'Kilo request failed', streamFailure ?? 'response_body');
+        if (streamCause && streamError.diagnostics) streamError.diagnostics.streamCause = streamCause;
+        throw streamError;
       }
       validateUsage(streamUsage);
       const ended = endingOf(reply);

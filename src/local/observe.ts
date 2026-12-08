@@ -42,13 +42,13 @@ const localLimitDescriptions = {
 } as const;
 
 function errorText(event: DiagnosticEvent, firstTokenAt?: number | null) {
-  const { errorCode, failureReason, httpStatus, networkCode, errorName, exitCode } = event;
+  const { errorCode, failureReason, streamCause, httpStatus, networkCode, errorName, exitCode } = event;
   const description = failureReason === 'deadline' && errorCode === 'timeout'
     ? firstTokenAt == null ? 'First-output deadline elapsed' : 'Output idle deadline elapsed'
     : failureReason === 'local_pacing' || failureReason === 'local_busy' ? localLimitDescriptions[failureReason]
     : errorCode ? errorDescriptions[errorCode] : event.outcome === 'failed' ? 'Request failed' : null;
   if (description === null) return null;
-  const detail = [failureReason, httpStatus === undefined ? undefined : `HTTP ${httpStatus}`,
+  const detail = [failureReason, streamCause, httpStatus === undefined ? undefined : `HTTP ${httpStatus}`,
     networkCode, errorName, exitCode === undefined ? undefined : `exit ${exitCode}`].filter(Boolean);
   return detail.length ? `${description} (${detail.join(', ')})` : description;
 }

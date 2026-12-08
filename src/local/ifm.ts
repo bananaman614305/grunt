@@ -203,6 +203,7 @@ export class Ifm implements Source {
     const payload = JSON.stringify({ model: IFM_MODEL, messages, stream: true, stream_options: { include_usage: true }, ...(request.tools.length ? { tools: request.tools.map(ifmTool) } : {}), temperature: 1.0, top_p: 0.95, ...(request.maxTokens !== undefined ? { max_tokens: request.maxTokens } : {}) });
     if (Buffer.byteLength(payload) > 32 * 1024 * 1024) throw new SourceError('refused', 'IFM request is larger than grunt will send');
     let streamFailure: SafeDiagnosticMetadata['failureReason'];
+    let streamCause: SafeDiagnosticMetadata['streamCause'];
     const maxTokens = request.maxTokens;
     // Token counts must be whole numbers within the caller's budget, and a reported charge refuses the route.
     const usable = (usage: Record<string, unknown>) => {
@@ -239,7 +240,7 @@ export class Ifm implements Source {
           leading = false;
           emitStreamText(text);
         } : undefined;
-        reply = await readPromotionalStream(response, IFM_MODEL, signal, { ...(progress ? { progress } : {}), ...(onText ? { text: onText } : {}), failure: reason => { streamFailure ??= reason; }, cleanup: () => {},
+        reply = await readPromotionalStream(response, IFM_MODEL, signal, { ...(progress ? { progress } : {}), ...(onText ? { text: onText } : {}), failure: (reason, cause) => { streamFailure ??= reason; streamCause ??= cause; }, cleanup: () => {},
           maxBytes: IFM_STREAM_BYTES, maxReasoningOnlyMs: IFM_STANDALONE_REASONING_MS, reasoning: delta => { if (thinking.length < IFM_REASONING_CHARS) thinking += delta; if (request.stream) emitStreamReasoning(delta); },
           // A stream without usage is not accepted: the token counts and the zero-charge check need it.
           result: usage => { if (!usable(usage)) throw new Error('Invalid completion'); } });
@@ -297,7 +298,7 @@ export class Ifm implements Source {
       const cause = object(object(e).cause), code = object(e).code ?? cause.code;
       const networkCode = diagnosticNetworks.find(known => known === code);
       throw new SourceError('upstream', 'IFM returned an invalid completion', undefined, undefined, streamFailure || networkCode
-        ? { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', ...(streamFailure ? { failureReason: streamFailure } : {}), ...(networkCode ? { networkCode } : {}) } : undefined);
+        ? { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', ...(streamFailure ? { failureReason: streamFailure } : {}), ...(streamCause ? { streamCause } : {}), ...(networkCode ? { networkCode } : {}) } : undefined);
     }
   }
   async close() { this.shutdown.abort(); }
