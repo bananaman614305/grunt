@@ -1204,12 +1204,26 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     expect(dom.el('chartReadout').textContent).toContain('0 / 148 tok measured');
     expect(dom.el('chartReadout').textContent).not.toContain('0%');
 
-    // Phone step buttons move the selection without tapping the narrow bars.
-    const [earlier, later] = dom.el('chartStep').children;
-    expect(later?.getAttribute('disabled')).toBe('');
-    earlier!.click();
+    // Phone step buttons stay mounted, move the selection, and hand focus over at an endpoint.
+    const earlier = dom.el('chartPrev');
+    const later = dom.el('chartNext');
+    let focused = '';
+    Object.assign(earlier, { focus: () => { focused = 'earlier'; } });
+    Object.assign(later, { focus: () => { focused = 'later'; } });
+    expect(later.getAttribute('disabled')).toBe('');
+    earlier.click();
     expect(dom.el('chartBars').children[1]?.className).toContain('selected');
-    expect(dom.el('chartStep').children[0]?.getAttribute('disabled')).toBeNull();
+    expect(earlier.getAttribute('disabled')).toBeNull();
+    expect(later.getAttribute('disabled')).toBeNull();
+    expect(focused).toBe('');
+    earlier.click();
+    expect(dom.el('chartBars').children[0]?.className).toContain('selected');
+    expect(earlier.getAttribute('disabled')).toBe('');
+    expect(focused).toBe('later');
+    later.click();
+    later.click();
+    expect(dom.el('chartBars').children[2]?.className).toContain('selected');
+    expect(focused).toBe('earlier');
 
     // Switching time window clears the pinned bar and restores smart default selection.
     const btn7d = dom.el('windowSeg').children.find(b => b.textContent === '7D')!;

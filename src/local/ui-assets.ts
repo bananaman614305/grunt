@@ -567,7 +567,10 @@ export function renderUiHtml(options: { daemonPort: number; bindHost: string; ui
             <div class="chart-panel" id="chartPanel">
               <div class="chart-bars" id="chartBars"></div>
               <div class="chart-axis mono" id="chartAxis"></div>
-              <div class="chart-step" id="chartStep"></div>
+              <div class="chart-step" id="chartStep">
+                <button class="ctrl-btn" id="chartPrev" type="button" disabled>‹ Earlier hour</button>
+                <button class="ctrl-btn" id="chartNext" type="button" disabled>Later hour ›</button>
+              </div>
               <div class="chart-foot">
                 <div class="legend">
                   <span class="leg-item"><span class="swatch seg-in"></span>Input</span>
@@ -716,6 +719,8 @@ export const UI_CLIENT_JS = `(function () {
     lastGood: null,
     lastError: null,
     selectedBarIdx: null,
+    chartSelIdx: null,
+    chartLen: 0,
     selection: null,
     panelOpen: false,
     mobileDialogOpen: false,
@@ -1310,16 +1315,41 @@ export const UI_CLIENT_JS = `(function () {
     return lastIdx;
   }
 
+  // Phones step through hours with these buttons; the bars are too narrow to tap.
+  // The buttons stay mounted so keyboard focus survives re-renders and live updates.
+  function updateChartStep() {
+    const sel = state.chartSelIdx;
+    const canStep = delta => sel !== null && sel + delta >= 0 && sel + delta < state.chartLen;
+    [['chartPrev', -1], ['chartNext', 1]].forEach(([id, delta]) => {
+      const btn = document.getElementById(id);
+      if (canStep(delta)) btn.removeAttribute('disabled');
+      else btn.setAttribute('disabled', '');
+    });
+  }
+
+  function stepChart(delta, fromId, otherId) {
+    const target = state.chartSelIdx === null ? -1 : state.chartSelIdx + delta;
+    const snap = activeSnapshot();
+    if (!snap || target < 0 || target >= state.chartLen) return;
+    state.selectedBarIdx = target;
+    renderChart(snap);
+    // A disabled button drops focus; hand it to the other step button instead.
+    const from = document.getElementById(fromId);
+    const other = document.getElementById(otherId);
+    if (from.getAttribute('disabled') !== null && other.getAttribute('disabled') === null && typeof other.focus === 'function') other.focus();
+  }
+
   function renderChart(snap) {
     const barsHost = document.getElementById('chartBars');
     const axisHost = document.getElementById('chartAxis');
     const readout = document.getElementById('chartReadout');
-    const stepHost = document.getElementById('chartStep');
     barsHost.textContent = '';
     axisHost.textContent = '';
-    stepHost.textContent = '';
     readout.textContent = '';
+    state.chartLen = snap.history.length;
     if (!snap.history.length) {
+      state.chartSelIdx = null;
+      updateChartStep();
       readout.textContent = 'No hourly token history in window';
       barsHost.appendChild(el('div', { class: 'empty-cell w-full' }, 'No recorded token usage in the selected window yet.'));
       return;
@@ -1350,14 +1380,8 @@ export const UI_CLIENT_JS = `(function () {
     const lastBucket = snap.history[snap.history.length - 1];
     const lastIsPartial = isCurrentUtcHour(lastBucket.hour, refNow);
     axisHost.appendChild(el('span', null, new Date(snap.history[0].hour).toISOString().slice(5, 16) + ' UTC'));
-    // Phones step through hours with full-size buttons; the bars are too narrow to tap.
-    [[-1, '‹ Earlier hour'], [1, 'Later hour ›']].forEach(([delta, label]) => {
-      const target = selIdx + delta;
-      const step = el('button', { class: 'ctrl-btn', type: 'button' }, label);
-      if (target < 0 || target >= snap.history.length) step.setAttribute('disabled', '');
-      else step.addEventListener('click', () => { state.selectedBarIdx = target; renderChart(snap); });
-      stepHost.appendChild(step);
-    });
+    state.chartSelIdx = selIdx;
+    updateChartStep();
     axisHost.appendChild(el('span', null, new Date(lastBucket.hour).toISOString().slice(5, 16) + ' UTC' + (lastIsPartial ? ' (in progress)' : '')));
     const cur = snap.history[selIdx];
     const curTot = cur.input + cur.output;
@@ -1856,6 +1880,8 @@ export const UI_CLIENT_JS = `(function () {
   });
 
   document.getElementById('refreshBtn').addEventListener('click', () => { void fetchOnce(); });
+  document.getElementById('chartPrev').addEventListener('click', () => stepChart(-1, 'chartPrev', 'chartNext'));
+  document.getElementById('chartNext').addEventListener('click', () => stepChart(1, 'chartNext', 'chartPrev'));
 
   document.addEventListener('keydown', ev => {
     if (ev.key === 'Escape' && state.mobileDialogOpen) {
