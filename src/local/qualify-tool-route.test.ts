@@ -136,3 +136,16 @@ it('records Grunt\'s own error code and a body excerpt so a Grunt-made failure d
   });
   expect(report.turns[0]!.bodyExcerpt).toContain('Grunt pool globally exhausted');
 });
+
+it('records a provider error identifier from an HTTP 200 stream', async () => {
+  const frame = { error: { type: 'model_unavailable', message: 'Sensitive upstream details' } };
+  const fetcher = async () => new Response(`data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`, {
+    headers: { 'Content-Type': 'text/event-stream' }
+  });
+  const report = await qualifyToolRoute({ baseUrl: 'https://fixture.example/v1', model: 'fixture', fetcher });
+  expect(report.qualified).toBe(false);
+  expect(report.turns[0]).toMatchObject({
+    passed: false, httpStatus: 200, errorType: 'model_unavailable', failure: 'Provider returned a stream error'
+  });
+  expect(JSON.stringify(report)).not.toContain(frame.error.message);
+});
