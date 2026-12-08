@@ -351,7 +351,7 @@ it('does not report another source cooldown and reaches an explicitly named sour
     .resolves.toEqual({ text: 'opencode done' });
   expect(runcrate.complete).toHaveBeenCalledOnce();
 });
-it.each([[false, '4'], [true, null]] as const)('reports the actionable retry after a RunCrate 529, slow fallback=%s', async (slowFallback, retryAfter) => {
+it.each([[false, '4'], [true, '1']] as const)('reports the actionable retry after a RunCrate 529, slow fallback=%s', async (slowFallback, retryAfter) => {
   let now = 1000;
   const runcrate = source('runcrate'), kilo = source('kilo');
   vi.mocked(runcrate.complete).mockRejectedValueOnce(new SourceError('upstream', 'Unavailable', 4, undefined, { httpStatus: 529 }));

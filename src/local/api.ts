@@ -21,8 +21,9 @@ import { rememberImageLabel } from './image-input.js';
 type Obj = Record<string, unknown>;
 const object = (v: unknown): Obj => v && typeof v === 'object' && !Array.isArray(v) ? v as Obj : {};
 const array = (v: unknown): unknown[] => Array.isArray(v) ? v : [];
-// Retry time sent with an exhausted pool when no route reported its own reset.
+// Retry times for pool exhaustion when the router has no future reset to report.
 const EXHAUSTED_RETRY_AFTER_SECONDS = 60;
+const TRANSIENT_RETRY_AFTER_SECONDS = 1;
 // A source that refused, is not installed or is not signed in is a setup problem, not an outage.
 // 424 keeps it out of 5xx retry loops while the body code names the cause.
 const sourceConfigurationCodes = new Set<string>(['refused', 'logged_out', 'not_installed']);
@@ -922,8 +923,9 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         if (err instanceof AccountBanError) return c.json(body, 403);
         // An empty or benched pool is a wait, not a payment demand: benches are short and clients such as
         // Claude Code and Codex stop on 402, so answer 429 with a retry time.
-        if (exhausted) {
-          c.header('Retry-After', String(Math.max(1, Math.ceil(err.retryAfter ?? EXHAUSTED_RETRY_AFTER_SECONDS))));
+        if (exhausted || err instanceof PoolExhaustedError && err.code === 'quota') {
+          const fallback = exhausted ? EXHAUSTED_RETRY_AFTER_SECONDS : TRANSIENT_RETRY_AFTER_SECONDS;
+          c.header('Retry-After', String(Math.max(1, Math.ceil(err.retryAfter ?? fallback))));
           return c.json(body, 429);
         }
         if (err.retryAfter !== undefined) c.header('Retry-After', String(Math.max(1, Math.ceil(err.retryAfter))));
