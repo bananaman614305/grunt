@@ -95,10 +95,12 @@ export function nextRoutingPerformance(
     ...(success ? { lastSuccessAt: Math.max(Math.min(successAt, observedAt), old?.lastSuccessAt ?? 0) } : old?.lastSuccessAt !== undefined ? { lastSuccessAt: old.lastSuccessAt } : {})
   };
 }
-// An adapter can reject an input before dispatch or report an empty truncation upstream.
 export function sizeRefusal(error: SourceError) {
   const reason = error.diagnostics?.failureReason;
-  return reason === 'request_size' || reason === 'request_context' || reason === 'length';
+  return reason === 'request_size' || reason === 'request_context';
+}
+export function outputTruncation(error: SourceError) {
+  return error.diagnostics?.failureReason === 'length';
 }
 // Only a provider's context-length error measures how many tokens fit. A body
 // byte cap, an HTTP 413 or an empty reply cut at the output limit does not.

@@ -11,7 +11,7 @@ import { currentDiagnosticContext, withDiagnosticContext } from './diagnostic-ty
 import type { DiagnosticContext, DiagnosticEvent } from './diagnostic-types.js';
 import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
-import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, quotaHintSeconds, toolHold, withRoutingWorkload } from './routing-history.js';
+import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, outputTruncation, quotaHintSeconds, toolHold, withRoutingWorkload } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -815,13 +815,14 @@ export class Sources {
         skipped.set(source.id, localRequestRefusal(failure) ? {
           detail: sizeRefusal(failure) ? 'prompt exceeds route context or size limit' : 'rejected the tool definitions or tool history',
           refusedRequest: true
-        } : { detail: this.observation.routeFailure(source.id, failure.code) ?? 'request failed' });
+        } : { detail: outputTruncation(failure) ? 'stopped at the output limit without usable output'
+          : this.observation.routeFailure(source.id, failure.code) ?? 'request failed' });
         await this.chainRouter?.recordFailure(source.id, failure, false, admittedAt);
         signal.throwIfAborted();
         console.error(`grunt source: ${source.id} failed (${failureLabel(failure)}) for model ${this.safeModel(request.model)}`);
         if (!canReplay(failure)) throw failure;
         if (failure.code === 'quota' && (!quota || (failure.retryAfter ?? Infinity) < (quota.retryAfter ?? Infinity))) quota = failure;
-        if (!(routedFailure instanceof RequestError) || !(localRequestRefusal(failure) || ['not_installed', 'logged_out'].includes(failure.code))) {
+        if (!(routedFailure instanceof RequestError) || !(localRequestRefusal(failure) || outputTruncation(failure) || ['not_installed', 'logged_out'].includes(failure.code))) {
           last = failure;
         }
         continue;

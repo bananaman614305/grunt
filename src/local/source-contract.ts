@@ -292,6 +292,12 @@ export interface ModelRequest {
   publicContext?: true;
 }
 
+export function preservePiLengthStop(request: ModelRequest) {
+  // Pi clamps the budget to one token when its context runs out of headroom.
+  // A length finish below the configured budget lets Pi compact and continue.
+  return request.piSession === true && request.maxTokens === 1 && !request.expectedFunctionCall;
+}
+
 export function extractReasoningText(source: Record<string, unknown>): string | undefined {
   for (const field of ['reasoning_content', 'reasoning'] as const) {
     const value = source[field];

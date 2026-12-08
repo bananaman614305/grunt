@@ -10,7 +10,7 @@ import { access, chmod, lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'nod
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
-import { extractCachedInputTokens, replayTimeout, RequestError, SourceError, requestRefusal } from './source-contract.js';
+import { extractCachedInputTokens, preservePiLengthStop, replayTimeout, RequestError, SourceError, requestRefusal } from './source-contract.js';
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { MISTRAL_VIBE_API, withVibeToolSession } from './mistral-vibe-tools.js';
@@ -247,7 +247,7 @@ export class MistralVibe implements Source {
     } finally { this.pending.delete(task); }
   }
   private rejectEmptyTruncation(request: ModelRequest, completion: Completion) {
-    if (request.model !== this.id && completion.finishReason === 'length' && !completion.text.trim()) {
+    if (request.model !== this.id && completion.finishReason === 'length' && !completion.text.trim() && !preservePiLengthStop(request)) {
       const failure = invalidCompletion('Mistral Vibe stopped at the output limit without usable output', 'length');
       recordAttemptFailure(this.id, failure.diagnostics, true);
       throw failure;

@@ -291,7 +291,10 @@ it.each([
   expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
 });
 
-it('Pi waits for the earliest route after the provider client rewrites an exhausted 429', async () => {
+it.each([
+  'Grunt pool globally exhausted: No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets.',
+  '5 adapters skipped or refused this prompt because it exceeds the route context or size limit; the other eligible adapters are cooling down or limited; retry after the reset Routes skipped: orcarouter (prompt exceeds route context or size limit).'
+])('Pi waits for the earliest route after the provider client rewrites a 429: %s', async detail => {
   vi.useFakeTimers({ now: 1_000_000 });
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-retry-delay-'));
   const path = join(dir, 'grunt-session.mjs');
@@ -309,7 +312,7 @@ it('Pi waits for the earliest route after the provider client rewrites an exhaus
   vi.stubGlobal('fetch', fetcher);
   const resume = handlers.get('agent_end')!({ messages: [{
     role: 'assistant', provider: 'grunt', stopReason: 'error',
-    errorMessage: 'Server requested 91s retry delay (max: 60s). 429 Grunt pool globally exhausted: No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets. Pi needs a scored model to continue (2 quota-limited (earliest reset in 2m), 17 errored or barred, 1 unconfigured).'
+    errorMessage: `Server requested 91s retry delay (max: 60s). 429 ${detail}`
   }] }, {
     model: { provider: 'grunt', baseUrl: 'http://127.0.0.1:8788/v1' },
     signal: new AbortController().signal, hasPendingMessages: () => false
@@ -323,7 +326,7 @@ it('Pi waits for the earliest route after the provider client rewrites an exhaus
   expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
 });
 
-it('Pi grunt-session enforces toolRoutable, maxInputTokens, maxRequestBytes, toolRetryAt, post-delay recheck, exponential floor backoff (5s, 15s, 45s), cap at 3, and resets on progress', async () => {
+it('Pi keeps retrying past ten minutes, respecting route readiness and resetting backoff on progress', async () => {
   vi.useFakeTimers({ now: 1_000_000 });
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-backoff-'));
   const path = join(dir, 'grunt-session.mjs');
@@ -389,31 +392,35 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, maxRequestBytes, too
   await nudge3;
   expect(sendUserMessage).toHaveBeenCalledTimes(3);
 
-  // 4) 4th consecutive unproductive error stops nudging without even polling /status.
-  const callsBeforeStop = fetcher.mock.calls.length;
-  await end({ messages: [exhausted] }, ctx);
-  expect(fetcher.mock.calls.length).toBe(callsBeforeStop);
-  expect(sendUserMessage).toHaveBeenCalledTimes(3);
+  // The original three nudges did not cover a sustained outage.
+  for (let completed = 3; completed < 15; completed++) {
+    const retry = end({ messages: [exhausted] }, ctx);
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(sendUserMessage).toHaveBeenCalledTimes(completed);
+    await vi.advanceTimersByTimeAsync(1);
+    await retry;
+  }
+  expect(sendUserMessage).toHaveBeenCalledTimes(15);
 
   // 5) Reset on tool_call allows nudging again with 5s floor.
   toolCall({ toolName: 'read', input: {} });
   const afterTool = end({ messages: [exhausted] }, ctx);
   await vi.advanceTimersByTimeAsync(5000);
   await afterTool;
-  expect(sendUserMessage).toHaveBeenCalledTimes(4);
+  expect(sendUserMessage).toHaveBeenCalledTimes(16);
 
   // 6) Reset on successful agent_end (non-gruntRouteError) and session_start.
   await end({ messages: [{ role: 'assistant', provider: 'grunt', stopReason: 'stop' }] }, ctx);
   const afterSuccess = end({ messages: [exhausted] }, ctx);
   await vi.advanceTimersByTimeAsync(5000);
   await afterSuccess;
-  expect(sendUserMessage).toHaveBeenCalledTimes(5);
+  expect(sendUserMessage).toHaveBeenCalledTimes(17);
 
   sessionStart({}, ctx);
   const afterStart = end({ messages: [exhausted] }, ctx);
   await vi.advanceTimersByTimeAsync(5000);
   await afterStart;
-  expect(sendUserMessage).toHaveBeenCalledTimes(6);
+  expect(sendUserMessage).toHaveBeenCalledTimes(18);
 
   // 7) Acceptable token count + oversized body (maxRequestBytes) skips the byte-capped native route until a larger route recovers.
   sessionStart({}, ctx);
@@ -444,11 +451,11 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, maxRequestBytes, too
   const afterBytes = end({ messages: oversizedBodyMessages }, smallTokenCtx);
   await vi.advanceTimersByTimeAsync(7999);
   expect(bytePoll).toBe(1);
-  expect(sendUserMessage).toHaveBeenCalledTimes(6);
+  expect(sendUserMessage).toHaveBeenCalledTimes(18);
   await vi.advanceTimersByTimeAsync(1);
   await afterBytes;
   expect(bytePoll).toBe(2);
-  expect(sendUserMessage).toHaveBeenCalledTimes(7);
+  expect(sendUserMessage).toHaveBeenCalledTimes(19);
 
   // 8) Rechecks eligibility after the floor elapses: if the sole route enters cooldown during the 5s delay, do NOT nudge until it actually recovers.
   sessionStart({}, ctx);
@@ -470,13 +477,13 @@ it('Pi grunt-session enforces toolRoutable, maxInputTokens, maxRequestBytes, too
   const afterFlap = end({ messages: [exhausted] }, ctx);
   await vi.advanceTimersByTimeAsync(5000);
   expect(flapPoll).toBe(2);
-  expect(sendUserMessage).toHaveBeenCalledTimes(7); // still no nudge!
+  expect(sendUserMessage).toHaveBeenCalledTimes(19);
   await vi.advanceTimersByTimeAsync(6999);
-  expect(sendUserMessage).toHaveBeenCalledTimes(7);
+  expect(sendUserMessage).toHaveBeenCalledTimes(19);
   await vi.advanceTimersByTimeAsync(1);
   await afterFlap;
   expect(flapPoll).toBe(3);
-  expect(sendUserMessage).toHaveBeenCalledTimes(8);
+  expect(sendUserMessage).toHaveBeenCalledTimes(20);
 });
 
 it('Pi resume filter rejects a byte-capped route when tool schemas push the wire request over maxRequestBytes', async () => {
