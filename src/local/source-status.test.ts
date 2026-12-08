@@ -9,6 +9,7 @@ import { createLocalApp } from './api.js';
 import { parseStatus } from './daemon-client.js';
 import { SourceRecovery } from './recovery.js';
 import { SourceStatus } from './source-status.js';
+import { ROUTING_HISTORY_TTL_MS, RoutingHistory } from './routing-history.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -43,6 +44,82 @@ it('reports exact catalog windows and prefers the stricter learned input ceiling
     forgetServedContexts();
     await pool.close();
   }
+});
+
+it.each(['repin', 'expiry'] as const)('dispatches a formerly oversized request after %s (input-limit-catch22)', async recovery => {
+  let now = Date.now();
+  const path = await mkdtemp(join(tmpdir(), 'grunt-input-limit-'));
+  const newModel = 'deepseek/deepseek-v4.1-flash-free';
+  const adapter = { ...historicalAdapter('orcarouter'), model: recovery === 'repin' ? 'hy4-preview' : newModel };
+  let currentRegistry = admitListed({ ...bundledRegistry, adapters: [adapter] });
+  const orca = fake(adapter.id);
+  const pools: Sources[] = [], stores: RoutingHistory[] = [];
+  const start = async () => {
+    const pool = new Sources([orca], { registry: () => currentRegistry, now: () => now });
+    const store = await RoutingHistory.open(path);
+    pools.push(pool); stores.push(store);
+    await pool.setRoutingHistory(store);
+    return createLocalApp(pool);
+  };
+  try {
+    let app = await start();
+    const send = (model: string) => app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: 'abc'.repeat(100) }] })
+    });
+    const ceiling = async () => (await (await app.request('http://127.0.0.1:8788/v1/status')).json()).sources[0].inputCeiling;
+    vi.mocked(orca.complete).mockRejectedValueOnce(requestRefusal('Rejected input size', 'request_context'));
+    expect((await send(orca.id)).ok).toBe(false);
+    expect(await ceiling()).toMatchObject({ source: 'learned' });
+    expect((await send('grunt')).ok).toBe(false);
+    expect(orca.complete).toHaveBeenCalledOnce();
+
+    let liveCeiling;
+    if (recovery === 'repin') {
+      currentRegistry = admitListed({ ...currentRegistry, adapters: [{ ...adapter, model: newModel }] });
+      liveCeiling = await ceiling();
+      app = await start();
+    } else {
+      now += ROUTING_HISTORY_TTL_MS;
+      expect(await ceiling()).toMatchObject({ source: 'learned' });
+      expect((await send('grunt')).ok).toBe(false);
+      expect(orca.complete).toHaveBeenCalledOnce();
+      now++;
+    }
+    const advertisedCeiling = await ceiling();
+    const recovered = await send('grunt');
+    expect(recovered.status, await recovered.text()).toBe(200);
+    expect(recovered.headers.get('X-Grunt-Source')).toBe('orcarouter');
+    if (recovery === 'repin') expect(liveCeiling).toEqual({ source: 'unknown' });
+    expect(advertisedCeiling).toEqual({ source: 'unknown' });
+    expect(orca.complete).toHaveBeenCalledTimes(2);
+  } finally {
+    await Promise.all(pools.map(pool => pool.close()));
+    await Promise.all(stores.map(store => store.close()));
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
+it.each(['rotation membership', 'local override'] as const)('resets a learned ceiling when %s changes', async change => {
+  const opencode = fake('opencode');
+  const adapter = registry.adapters.find(item => item.id === opencode.id)!;
+  const models = ['deepseek-v4.1-flash-free', 'big-pickle'];
+  const rotation = (models: string[]) => ({ ...registry, adapters: [{ ...adapter, models }] });
+  let currentRegistry = rotation(models);
+  let override = change === 'local override' ? models[0] : undefined;
+  const pool = new Sources([opencode], { registry: () => currentRegistry }, undefined, undefined, () => override);
+  try {
+    vi.mocked(opencode.complete).mockRejectedValueOnce(requestRefusal('Rejected input size', 'request_context'));
+    await expect(pool.complete({ ...request, model: opencode.id }, AbortSignal.timeout(1000))).rejects.toThrow();
+    const ceiling = pool.status().sources[0].inputCeiling;
+    expect(ceiling).toMatchObject({ source: 'learned' });
+    currentRegistry = rotation([...models].reverse());
+    expect(pool.status().sources[0].inputCeiling).toEqual(ceiling);
+    if (change === 'rotation membership') currentRegistry = rotation(models.slice(0, 1));
+    else override = models[1];
+    expect(pool.status().sources[0].inputCeiling).toEqual({ source: 'unknown' });
+  } finally { await pool.close(); }
 });
 
 it.each<Completion>([

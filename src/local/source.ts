@@ -80,12 +80,14 @@ export class Sources {
   readonly pending = new Set<string>();
   // An exact-ID setup probe may run without admitting that source to the pool.
   readonly verifying = new Set<string>();
-  constructor(public readonly sources: Source[], private routing?: RoutingOptions, private disabledModels: ReadonlySet<string> = new Set(), timing: typeof PROVIDER_TIMING | number = PROVIDER_TIMING) {
+  constructor(public readonly sources: Source[], private routing?: RoutingOptions, private disabledModels: ReadonlySet<string> = new Set(),
+    timing: typeof PROVIDER_TIMING | number = PROVIDER_TIMING, modelOverride?: (id: string) => string | undefined) {
     if ((!sources.length && !disabledModels.size) || new Set(sources.map(s => s.id)).size !== sources.length) throw new Error('Configure distinct grunt sources');
     // Offline replays can compare runtimes using a single scaled window.
     this.timing = typeof timing === 'number' ? { acceptanceMs: timing, silenceMs: timing } : timing;
     this.observation = new SourceStatus(sources.map(source => source.id), routing?.now, {
       open: id => this.dispatchEligible(id), dropped: id => this.dropped?.(id),
+      adapter: id => this.registeredRouter?.adapter(id), modelOverride,
     });
     this.observation.observePositiveAvailability(id => {
       const source = this.sources.find(candidate => candidate.id === id);

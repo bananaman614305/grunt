@@ -48,8 +48,9 @@ export function configure(
   fleetPrior?: (id: string) => Prior | undefined
 ) {
   const registry = () => resolveRegistryMigrations(registryFeed());
+  const opencodeModel = () => gruntEnv('OPENCODE_MODEL', env);
   const opencodeModels = () => {
-    const override = gruntEnv('OPENCODE_MODEL', env);
+    const override = opencodeModel();
     const models = admittedModels('opencode', registry());
     return override ? models.filter(model => model === override) : models;
   };
@@ -158,7 +159,12 @@ export function configure(
     const guarded = new RefusalSource(consent, directory);
     return new RegistrySource(guarded, registry);
   };
-  const sources = new Sources(ids.map(id => build(id)), routing, disabledAdapters);
+  const modelOverride = (id: string) => {
+    if (id === 'opencode') return opencodeModel();
+    if (id === 'codex') return codexModel;
+    if (id === 'numes') return numesModel;
+  };
+  const sources = new Sources(ids.map(id => build(id)), routing, disabledAdapters, undefined, modelOverride);
   sources.setChainRegistry(routingRegistry, localOptIns, experimentalModels);
   // The managed pool can enroll sources through its setup receipt or a registry publication.
   const adopt = (incoming: Registry) => {
