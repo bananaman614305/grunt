@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.57 — 2026-12-08
+
+- Grade models on the Terminal-Bench version their publisher reported, against DeepSeek V4.1 Flash's score on that same version; Solar Mini 4.5 is admitted, and the AnyAPI, InferAll, Opper and Aperture routes are retired because their only models fall below the margin (#431).
+
 ## 0.10.56 — 2026-12-08
 
 - Keep Pi working through provider trouble: resume on Pi's flattened Grunt 429 with 5/15/45-second backoff while checking route readiness, and treat an empty length stop on a one-token request as a compaction signal instead of a provider failure, so it no longer cools routes (#434).
