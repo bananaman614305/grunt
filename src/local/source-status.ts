@@ -1,5 +1,5 @@
 import { evidence, posterior, type Speed } from './bandit.js';
-import { admittedModels, bundledRegistry, type Registry } from '../registry.js';
+import { admittedModels, bundledRegistry, selectableModels, type Registry } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
 import { CatalogSizeRefusal, SourceError, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens } from './source-contract.js';
@@ -122,12 +122,13 @@ const detail: Record<SourceState, string> = {
 
 export function inputLimitModel(id: string, registry: Registry = bundledRegistry, allowExperimental = false, modelOverride?: string) {
   const adapter = registry.adapters.find(entry => entry.id === id);
+  const configured = [...new Set(selectableModels(adapter))].sort();
   // Use the pool's admission policy even for named calls. Sampling and per-request
   // trial restrictions can vary between recording and reading the same ceiling.
   const eligible = adapter ? dispatchGate.run({ allowExperimental }, () => admittedModels(adapter, registry)) : [];
-  const models = [...new Set(eligible.filter(model => modelOverride === undefined || model === modelOverride))].sort();
+  const admitted = [...new Set(eligible.filter(model => modelOverride === undefined || model === modelOverride))].sort();
   const aliases = [...new Set(adapter?.declarative?.compatibleApi?.servedModelAliases)].sort();
-  return JSON.stringify([models, aliases, adapter?.declarative?.compatibleApi?.modelAttestation ?? null, modelOverride ?? null]);
+  return JSON.stringify({ configured, admitted, aliases, attestation: adapter?.declarative?.compatibleApi?.modelAttestation, modelOverride });
 }
 
 function matchingLimit(limit: InputLimit | undefined, model: string, now: number) {

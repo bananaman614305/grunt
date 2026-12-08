@@ -3,7 +3,7 @@ import { NO_TOOL_SOURCE, requestRefusal, Sources, SourceError } from './source.j
 import type { Completion, ModelRequest, Source } from './source.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { historicalAdapter } from './fixtures/declarative-transport.js';
-import { admittedModels, bundledRegistry } from '../registry.js';
+import { admittedModels, bundledRegistry, modelGrades } from '../registry.js';
 import { forgetServedContexts, noteServedContext } from '../model-gate.js';
 import { createLocalApp } from './api.js';
 import { parseStatus } from './daemon-client.js';
@@ -119,6 +119,32 @@ it.each(['rotation membership', 'local override'] as const)('resets a learned ce
     if (change === 'rotation membership') currentRegistry = rotation(models.slice(0, 1));
     else override = models[1];
     expect(pool.status().sources[0].inputCeiling).toEqual({ source: 'unknown' });
+  } finally { await pool.close(); }
+});
+
+it('clears the status ceiling after repinning a named trial route (input-limit-trial-repin)', async () => {
+  const originalModel = 'orca-trial-original', newModel = 'orca-trial-repin';
+  const adapter = historicalAdapter('orcarouter');
+  const pinned = (model: string) => ({ ...bundledRegistry, adapters: [{ ...adapter, model }] });
+  let currentRegistry = pinned(originalModel);
+  const orca = fake(adapter.id);
+  const pool = new Sources([orca], { registry: () => currentRegistry });
+  const app = createLocalApp(pool);
+  const status = async () => (await (await app.request('http://127.0.0.1:8788/v1/status')).json()).sources[0];
+  try {
+    expect(modelGrades(adapter.id, currentRegistry)).toMatchObject([{ model: originalModel, verdict: { grade: 'trial' } }]);
+    vi.mocked(orca.complete).mockRejectedValueOnce(requestRefusal('Rejected input size', 'request_context'));
+    const refusal = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: adapter.id, messages: request.messages })
+    });
+    expect(refusal.status).toBe(400);
+    expect(orca.complete).toHaveBeenCalledOnce();
+    expect(await status()).toMatchObject({ inputCeiling: { source: 'learned' }, routable: false });
+    currentRegistry = pinned(newModel);
+    expect(modelGrades(adapter.id, currentRegistry)).toMatchObject([{ model: newModel, verdict: { grade: 'trial' } }]);
+    expect(await status()).toMatchObject({ model: newModel, inputCeiling: { source: 'unknown' }, routable: false });
   } finally { await pool.close(); }
 });
 
