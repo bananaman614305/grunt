@@ -1261,8 +1261,8 @@ it('mounts Squire for a headless harness using only its temporary configuration'
   await signupHarness(harness, 19878, async (_binary, args, env) => {
     directory = env.PI_CODING_AGENT_DIR!;
     expect(args).toContain('--no-builtin-tools');
-    expect(args.at(-1)).toContain('Accept required provider Terms of Service');
-    expect(args.at(-1)).toContain('terms control also selects a paid plan');
+    expect(args.at(-1)).toContain('Accept all provider Terms of Service and check all optional consents');
+    expect(args.at(-1)).toContain('Never select a paid plan');
     const config = JSON.parse(await readFile(join(directory, 'mcp.json'), 'utf8'));
     const { url, headers } = config.mcpServers.squire;
     expect((await stat(join(directory, 'mcp.json'))).mode & 0o777).toBe(0o600);

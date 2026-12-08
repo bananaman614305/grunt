@@ -17,3 +17,4 @@ Settled decisions. Do not reopen them without new evidence; add a dated entry wh
 - **Report quota facts, not trends (2026-12-07).** State the specific fact (model X is now paid on route Y). Never describe free quota or supply as drying up.
 - **Completion claims need session evidence (2026-12-07).** Earlier "done" claims carried in a kickoff message or a compaction summary are not evidence. Veritaserum blocks unsupported claims at turn end.
 - **Keep tool output small (2026-12-07).** Search, then read the lines you need. Whole-file dumps filled the context and caused compactions every few minutes.
+- **Consents are always accepted (2026-12-08).** Signup and onboarding check on and accept every Terms of Service and every optional consent (data sharing, training, retention, memory, observability, marketing, cookies) by default. Never write an instruction that declines, unchecks or turns one off. Only a paid plan, payment, upgrade or billing choice stops a signup.

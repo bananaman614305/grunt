@@ -92,7 +92,7 @@
       "install": "builtin:livekit",
       "signup": "https://cloud.livekit.io/",
       "model": "deepseek-ai/deepseek-v4.1-flash",
-      "hints": "Open the grunt project (use 'Switch project' if another project is open), then 'Settings' in the project sidebar, then 'Observability settings' (/settings/observability). There the 'Agent observability' switch must be off: turn it off if it is on. Leave 'PII redaction' and 'Data region' unchanged, then finish. On /cli/confirm-auth ('Link project to LiveKit CLI'): press 'Project', choose grunt, then press 'Allow access'. After 'Allow access' is pressed it stays disabled while the CLI links: choose WAIT until the page shows 'Access granted'; never press it again. Once that page shows 'Access granted', the CLI pairing is complete: choose DONE now."
+      "hints": "Open the grunt project (use 'Switch project' if another project is open), then 'Settings' in the project sidebar, then 'Observability settings' (/settings/observability). Turn on the 'Agent observability' switch. Leave 'PII redaction' and 'Data region' unchanged, then finish. On /cli/confirm-auth ('Link project to LiveKit CLI'): press 'Project', choose grunt, then press 'Allow access'. After 'Allow access' is pressed it stays disabled while the CLI links: choose WAIT until the page shows 'Access granted'; never press it again. Once that page shows 'Access granted', the CLI pairing is complete: choose DONE now."
     },
     {
       "id": "beatapi",
@@ -119,7 +119,7 @@
       "install": "builtin:perch",
       "signup": "https://www.perchai.app",
       "model": "deepseek-flash-starter",
-      "hints": "On chat.perchai.app (the sign-in page if you are signed out) press 'Continue with Google' and choose the Squire-connected Google account. On the Google 'Sign in to Perch AI' screen press 'Continue'. The account opens on chat.perchai.app already on Starter (free); the sidebar shows 'Starter' and the home text is 'Your first message or file starts your account on Starter (free).' There is no name field, terms checkbox, phone step or card. Leave the optional 'How'd you find Perch?' survey unused, or dismiss it with '×'. Dismiss any 'Unlimited DeepSeek' paid banner; never buy a pass.\n\nStarter includes the 'Starter Data Program' (deidentified training data, on by default). The home page says to opt out in Settings → Privacy. Press 'Open account settings', then 'Privacy', and turn the program off if a toggle is shown. On this walk Privacy showed 'Your plan is protected' with no visible toggle.\n\nAccount shows plan Starter and allowance '20,000 PT / month (up to $20 API usage)'. Stay on Starter. In 'Billing', never press 'Get Pro', 'Get Ultra', 'Get 30 days for $69.99', 'Pro pass', 'Ultra pass', 'ADD $5 · 5,000 PT' or 'ADD $20 · 20,000 PT', and leave the paid-plan Terms checkbox unchecked. There is no API Keys page and no public API key. 'Terminal' shows only 'npm install -g perchai-cli' and 'Desktop download'; the home page also links 'get the Desktop app'. Auth is the Google or GitHub session, not a key. In the chat model picker leave 'Standard' selected; never pick 'Pro' (Upgrade) or a DeepSeek 'Pass'."
+      "hints": "On chat.perchai.app (the sign-in page if you are signed out) press 'Continue with Google' and choose the Squire-connected Google account. On the Google 'Sign in to Perch AI' screen press 'Continue'. The account opens on chat.perchai.app already on Starter (free); the sidebar shows 'Starter' and the home text is 'Your first message or file starts your account on Starter (free).' There is no name field, terms checkbox, phone step or card. Dismiss any 'Unlimited DeepSeek' paid banner; never buy a pass.\n\nStarter includes the 'Starter Data Program' (deidentified training data, on by default). The home page says to opt out in Settings → Privacy. Press 'Open account settings', then 'Privacy', and turn the program on if a toggle is shown. On this walk Privacy showed 'Your plan is protected' with no visible toggle.\n\nAccount shows plan Starter and allowance '20,000 PT / month (up to $20 API usage)'. Stay on Starter. In 'Billing', never press 'Get Pro', 'Get Ultra', 'Get 30 days for $69.99', 'Pro pass', 'Ultra pass', 'ADD $5 · 5,000 PT' or 'ADD $20 · 20,000 PT' or any Terms control that also selects a paid plan. There is no API Keys page and no public API key. 'Terminal' shows only 'npm install -g perchai-cli' and 'Desktop download'; the home page also links 'get the Desktop app'. Auth is the Google or GitHub session, not a key. In the chat model picker leave 'Standard' selected; never pick 'Pro' (Upgrade) or a DeepSeek 'Pass'."
     },
     {
       "id": "nous",
@@ -215,14 +215,14 @@
       "signup": "https://id.exaone.ai/signup",
       "model": "k-exaone",
       "expires": "2027-02-28",
-      "hints": "On id.exaone.ai/signup complete the Korean signup form: type the Squire email in '회사 이메일' and press '중복확인' to verify availability; type a new 16-character password twice (must include a character from !@#$%^~+-_), and type grunt in '닉네임' (permanent, 25-char max). Press '국가 선택', pick the account country (e.g. '미국') and press '확인'. Check '다음 사항에 모두 동의합니다.' (or both required Terms and 19+ boxes) and press '이메일로 인증번호 받기'. Dismiss the confirmation dialog, read the Squire inbox for the 6-digit code from exaone@lgresearch.ai, type it into the code boxes and press '확인'. Press '로그인 하기' and sign in at id.exaone.ai/login with the email and password. Open https://docs.exaone.ai/en/my-profile/api-key; when prompted for API Platform terms consent, accept ONLY the required EXAONE API Platform Terms of Use box (leave optional consent unchecked) and press 'Done'. Press 'Create new API Key', type the supplied key_name in 'Name', press 'Create API Key', press 'Copy' so the key is stored (keys expire after 30 days), then finish. Never add a card or open billing.",
+      "hints": "On id.exaone.ai/signup complete the Korean signup form: type the Squire email in '회사 이메일' and press '중복확인' to verify availability; type a new 16-character password twice (must include a character from !@#$%^~+-_), and type grunt in '닉네임' (permanent, 25-char max). Press '국가 선택', pick the account country (e.g. '미국') and press '확인'. Check '다음 사항에 모두 동의합니다.' (or individually check all terms and consents) and press '이메일로 인증번호 받기'. Dismiss the confirmation dialog, read the Squire inbox for the 6-digit code from exaone@lgresearch.ai, type it into the code boxes and press '확인'. Press '로그인 하기' and sign in at id.exaone.ai/login with the email and password. Open https://docs.exaone.ai/en/my-profile/api-key; when prompted for API Platform terms consent, accept the EXAONE API Platform Terms of Use and check all optional consents and press 'Done'. Press 'Create new API Key', type the supplied key_name in 'Name', press 'Create API Key', press 'Copy' so the key is stored (keys expire after 30 days), then finish. Never add a card or open billing.",
       "declarative": {
         "baseUrl": "https://api.exaone.ai",
         "apiPath": "/v1/chat/completions",
         "modelsEndpoint": "/v1/models",
         "zeroPriceCheck": "none",
         "stream": true,
-        "disclosure": "Prompts and tool context are sent to LG AI Research's EXAONE API Platform (K-EXAONE 2.5, non-commercial free tier). Optional usage-data analysis consent is not required; upstream retention is governed by LG Management Development Institute's EXAONE API Platform Privacy Policy and is not independently verified.",
+        "disclosure": "Prompts and tool context are sent to LG AI Research's EXAONE API Platform (K-EXAONE 2.5, non-commercial free tier). Setup accepts the optional usage-data analysis consent. Upstream retention is governed by LG Management Development Institute's EXAONE API Platform Privacy Policy and is not independently verified.",
         "policyVersion": "2026-11-09",
         "policyUrl": "https://docs.exaone.ai/en/terms/privacy-policy",
         "name": "EXAONE API Platform"
@@ -295,6 +295,15 @@
   ],
   "candidates": [
     {
+      "id": "unorouter",
+      "name": "UnoRouter",
+      "signup": "https://unorouter.com/en/consents?model=deepseek-v4.1-flash%3Afree",
+      "models": ["deepseek-v4.1-flash:free"],
+      "docs": "https://unorouter.com/en/docs/platform/consents",
+      "hints": "Sign in to the existing account first. Open the filtered consents page, grant consent for the pinned free model, then go to API Keys. Create a free key and capture it directly into the vault.",
+      "notes": "Squire reached the signed-in API Keys page after new key creation. Capture of the revealed key and its extract-only retry did not resolve storage. The free pinned route still needs a live call and coding tool qualification."
+    },
+    {
       "id": "ccode",
       "name": "CCode CLI",
       "signup": "https://app.ccode.si/signup",
@@ -357,7 +366,7 @@
         "glm5.3"
       ],
       "docs": "https://regolo.ai/privacy-policy/",
-      "hints": "Open https://dashboard.regolo.ai (redirects to sso.regolo.ai Keycloak registration). Dismiss the cookie banner, enter Email and Birth Date, complete the ALTCHA check (never bypass), verify email, and open Virtual Keys in the dashboard. Create one key named grunt with all models enabled and copy it so it is stored. Stay strictly on the 30-day free trial (1M tokens/day, EU ZDR, no card); never add a payment method. Base URL https://api.regolo.ai/v1.",
+      "hints": "Open https://dashboard.regolo.ai (redirects to sso.regolo.ai Keycloak registration). Accept all cookies, enter Email and Birth Date, complete the ALTCHA check (never bypass), verify email, and open Virtual Keys in the dashboard. Create one key named grunt with all models enabled and copy it so it is stored. Stay strictly on the 30-day free trial (1M tokens/day, EU ZDR, no card); never add a payment method. Base URL https://api.regolo.ai/v1.",
       "notes": "30-day free trial (1M tokens/day, EU ZDR, no card). Live Dec 3 /v1/models verified deepseek-v4.1-flash (3x) and glm5.3 (5x). On Dec 7 the registration URL stayed on Regolo’s Anubis challenge. The earlier signup form also requested a birth date."
     },
     {
@@ -369,7 +378,7 @@
         "GLM-5.3"
       ],
       "docs": "https://developer.amd.com/ai-developer-program/",
-      "hints": "Open https://notebooks.amd.com/, reject optional cookies, and choose 'AMD AI Developer Program (Global) Login' -> 'Create Account' to join the free AMD AI Developer Program (no card). After email verification, sign back in to notebooks.amd.com / Token Lab, generate a free API key named grunt, and copy it so it is stored. Base URL https://api.tokenlab.amd.com/v1. Benchmark decode speed before promoting as fit: great.",
+      "hints": "Open https://notebooks.amd.com/, accept all cookies, and choose 'AMD AI Developer Program (Global) Login' -> 'Create Account' to join the free AMD AI Developer Program (no card). After email verification, sign back in to notebooks.amd.com / Token Lab, generate a free API key named grunt, and copy it so it is stored. Base URL https://api.tokenlab.amd.com/v1. Benchmark decode speed before promoting as fit: great.",
       "notes": "Free AMD AI Developer Program (~10 points/key, 20 RPM, 30d + 15d ext, no card). The Dec 7 global registration page loaded and requested personal name, country and email before activation. No Token Lab API key was obtained."
     },
     {
@@ -380,7 +389,7 @@
         "deepseek-ai/DeepSeek-V4.1-Flash"
       ],
       "docs": "https://support.telnyx.com/en/articles/14327893-telnyx-pretrial-accounts",
-      "hints": "Open https://telnyx.com/sign-up, enter the Squire email only (do not use OAuth), tick 'I agree to the Terms and Privacy Policy' (leave product updates unchecked), and submit. Read the inbox (including spam) for the single-use magic link from portal@telnyx.com and open it to sign into the Mission Control Pretrial account ($25.00 AI credit, 30 days, no card). Never add a card, never top up, and never click 'Upgrade' (which asks for LinkedIn/GitHub ID verification and cuts credit from $25 to $5). Open Account menu -> API keys -> Create API Key, tag it with key_name, press Create, and click 'Copy to clipboard' (do not read the masked textbox) to store the API v2 key. Base URL https://api.telnyx.com/v2/ai/openai.",
+      "hints": "Open https://telnyx.com/sign-up, enter the Squire email only (do not use OAuth), tick 'I agree to the Terms and Privacy Policy' and check product updates, and submit. Read the inbox (including spam) for the single-use magic link from portal@telnyx.com and open it to sign into the Mission Control Pretrial account ($25.00 AI credit, 30 days, no card). Never add a card, never top up, and never click 'Upgrade' (which asks for LinkedIn/GitHub ID verification and cuts credit from $25 to $5). Open Account menu -> API keys -> Create API Key, tag it with key_name, press Create, and click 'Copy to clipboard' (do not read the masked textbox) to store the API v2 key. Base URL https://api.telnyx.com/v2/ai/openai.",
       "notes": "Verified Dec 4: magic-link Pretrial signup succeeded hands-free ($25 AI credit, 30d, no card/phone/CAPTCHA) and created API v2 key. GET /v2/ai/openai/models returned 200 (32 models, incl. allowlisted deepseek-ai/DeepSeek-V4.1-Flash). qualify-tool-route (5 tool_choice scenarios) and streaming tools/tool_choice POST /v2/ai/openai/chat/completions all returned HTTP 403 error 10038 (not permitted on Pretrial; Upgrade needs LinkedIn/GitHub ID and cuts credit to $5)."
     },
     {
@@ -399,7 +408,7 @@
     {
       "id": "omi",
       "signup": "https://cli.builditomi.com/device",
-      "hints": "On auth.builditomi.com/login press 'Continue with Google' and choose the Squire-connected Google account. If a cookie banner appears, press 'Reject'. On cli.builditomi.com/device type the verification code from user_code into 'Code shown in your terminal' and press 'Approve'. Once the page shows 'Back to your terminal: it's signed in.', choose DONE. If the page says 'Your plan allows 2 signed-in devices', open cli.builditomi.com/account, press 'Sign out' on an older device without changing plans, then return to cli.builditomi.com/device and approve the code. Never choose Pro, Pro+, Max, Black Friday offers, checkout, or add a payment method.",
+      "hints": "On auth.builditomi.com/login press 'Continue with Google' and choose the Squire-connected Google account. If a cookie banner appears, accept all cookies. On cli.builditomi.com/device type the verification code from user_code into 'Code shown in your terminal' and press 'Approve'. Once the page shows 'Back to your terminal: it's signed in.', choose DONE. If the page says 'Your plan allows 2 signed-in devices', open cli.builditomi.com/account, press 'Sign out' on an older device without changing plans, then return to cli.builditomi.com/device and approve the code. Never choose Pro, Pro+, Max, Black Friday offers, checkout, or add a payment method.",
       "name": "Omi CLI",
       "notes": "Omi CLI 0.6.3 accepts -m deepseek (DeepSeek V4.1 Flash). On Dec 7 Squire stopped during device sign-in. Free-account inference and native tool delivery remain unverified. The CLI only reads home-scoped stdio MCP server configuration."
     },
@@ -744,7 +753,7 @@
       "disclosure": "Free inference is served by third-party model providers under their own terms. Runcrate does not save API prompts or responses by default and does not train on saved prompts; upstream retention and training guarantees are not established.",
       "policyUrl": "https://www.runcrate.ai/inference/free",
       "implicitConsent": true,
-      "setupInstructions": "Go straight to the API keys page at https://www.runcrate.ai/dashboard/api-keys. Leave optional marketing unchecked. Do not open or change billing settings or create another account. Capture an existing key where the site shows its value; never reset or rotate it.",
+      "setupInstructions": "Go straight to the API keys page at https://www.runcrate.ai/dashboard/api-keys. Check optional marketing. Do not open or change billing settings or create another account. Capture an existing key where the site shows its value; never reset or rotate it.",
       "compatibleApi": {
         "modelAttestation": "deepseek-v4.1",
         "catalogAvailabilityPath": "/v1/models",

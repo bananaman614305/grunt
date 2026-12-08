@@ -305,8 +305,10 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'ccode', 'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab', 'telnyx', 'vectoree', 'omi', 'copilot'
+    'unorouter', 'ccode', 'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab', 'telnyx', 'vectoree', 'omi', 'copilot'
   ]);
+  expect(bundledRegistry.candidates?.find(candidate => candidate.id === 'unorouter')?.models).toEqual(['deepseek-v4.1-flash:free']);
+  expect(bundledRegistry.adapters.some(adapter => adapter.id === 'unorouter')).toBe(false);
   expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'orcarouter']) {
     expect(bundledRegistry.retired).not.toContain(id);

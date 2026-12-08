@@ -8,7 +8,7 @@ import { writePrivateFileAtomic } from './private-file.js';
 import { SetupRefusal } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
 import type { ModelRequest, Source } from './source-contract.js';
-import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
+import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal, ProviderConsentRequiredError, withAvailabilityFailureCapture } from './provider-error.js';
 import { currentDiagnosticContext } from './diagnostic-types.js';
 import { withNamedLock } from './vault.js';
 
@@ -32,7 +32,7 @@ export function isAccountRefusalText(message: string): boolean {
 
 export function isAccountRefusal(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  if (error instanceof PromptPolicyRefusal || hasPromptPolicySignal(error.message)) return false;
+  if (error instanceof PromptPolicyRefusal || error instanceof ProviderConsentRequiredError || hasPromptPolicySignal(error.message)) return false;
   if (error instanceof ProviderRefusedError) return true;
   if (error instanceof SourceError && !(error instanceof AccountBanError)) {
     const status = error.diagnostics?.httpStatus;

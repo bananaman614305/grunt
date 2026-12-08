@@ -20,7 +20,7 @@ const freeUsage = () => Response.json({ data: { object: 'usage', credit_balance:
 function fixture() {
   // Squire lists the Grunt key once a signup has run; a saved key is covered by its own tests.
   const signup = vi.fn(async (..._args: unknown[]) => {});
-  const squire = { signup, call: vi.fn(async (..._args: unknown[]) => ({ credentials: signup.mock.calls.length ? [credential] : [] as typeof credential[] })), credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => ({ base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop', token: 'synthetic-secret-grant' })) }, approveDataSharing: vi.fn() };
+  const squire = { signup, call: vi.fn(async (..._args: unknown[]) => ({ credentials: signup.mock.calls.length ? [credential] : [] as typeof credential[] })), credentials: { list: vi.fn(async () => []), grant: vi.fn(async () => ({ base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop', token: 'synthetic-secret-grant' })) } };
   const fetcher = vi.fn(async (input: Parameters<typeof fetch>[0]) => String(input).endsWith('/v1/models') ? modelList() : freeUsage());
   return { squire, fetcher };
 }
@@ -82,7 +82,7 @@ async function savedReceipt() {
 }
 function noProvisioning(f: ReturnType<typeof fixture>) {
   expect(f.squire.signup).not.toHaveBeenCalled(); expect(f.squire.call).not.toHaveBeenCalled(); expect(f.squire.credentials.list).not.toHaveBeenCalled();
-  expect(f.squire.credentials.grant).not.toHaveBeenCalled(); expect(f.squire.approveDataSharing).not.toHaveBeenCalled();
+  expect(f.squire.credentials.grant).not.toHaveBeenCalled();
 }
 it.each([false, true])('reuses a healthy saved grant with no browser or vault operations (background=%s)', async background => {
   const original = await savedReceipt(), f = fixture();

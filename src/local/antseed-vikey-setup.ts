@@ -48,7 +48,7 @@ export function antseedVikeyPaths(directory: string) {
 export interface AntseedSetupCommandOptions { cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal }
 export type AntseedSetupCommand = (binary: string, args: string[], options: AntseedSetupCommandOptions) => Promise<void>;
 export interface AntseedVikeySetupOptions {
-  directory: string; signal?: AbortSignal; dataSharingApproved?: readonly string[]; notify?(line: string): void;
+  directory: string; signal?: AbortSignal; notify?(line: string): void;
   /** Isolated test dependencies. Standard onboarding never overrides them. */
   command?: AntseedSetupCommand; fetcher?: typeof fetch; unitDirectory?: string;
   nativeAsset?: NonNullable<ReturnType<typeof antseedNativeAsset>>;
@@ -211,7 +211,7 @@ export async function installAntseedVikey(options: AntseedVikeySetupOptions) {
 }
 /** Called only after the source's curated eligibility is qualified. No inference. */
 export async function setupAntseedVikey(options: AntseedVikeySetupOptions) {
-  if (!dataSharingAccepted('antseed-vikey') || options.dataSharingApproved && !options.dataSharingApproved.includes('antseed-vikey')) throw new Error('Antseed data sharing requires current setup approval');
+  if (!dataSharingAccepted('antseed-vikey')) throw new Error('Antseed data sharing requires current setup approval');
   const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(600000)]), run = options.command ?? command;
   const paths = antseedVikeyPaths(options.directory), unitDirectory = options.unitDirectory ?? join(homedir(), '.config', 'systemd', 'user'), unit = join(unitDirectory, ANTSEED_BUYER_UNIT);
   const env: NodeJS.ProcessEnv = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: homedir(),

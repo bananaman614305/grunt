@@ -28,7 +28,7 @@ it('overlaps agent setup with anonymous Kilo and shares one Squire connection fo
   let checked = false;
   const connect = vi.fn(async () => { await release.promise; });
   const provider = vi.fn(async (_notify: (line: string) => void, providers?: string[]) => { started.add(providers![0]!); await release.promise; return {}; });
-  const pending = setupFallbacks({ dataSharingApproved: ['opencode', 'kilo'], directory: await kiloDirectory(), adapters: ['opencode', 'kilo', 'zro'], squire, connect,
+  const pending = setupFallbacks({ directory: await kiloDirectory(), adapters: ['opencode', 'kilo', 'zro'], squire, connect,
     run: async () => {}, notify: () => {},
     verify: async () => { started.add('opencode'); if (!checked) { checked = true; throw new SourceError('logged_out', 'sign in'); } },
     setupProvider: provider });
@@ -38,13 +38,13 @@ it('overlaps agent setup with anonymous Kilo and shares one Squire connection fo
   expect(await pending).toEqual({ unavailable: [] });
   expect(started).toEqual(new Set(['opencode', 'kilo', 'zro']));
   expect(connect).toHaveBeenCalledOnce();
-  expect(provider).toHaveBeenCalledWith(expect.any(Function), ['kilo'], expect.objectContaining({ squire, directory: expect.any(String), dataSharingApproved: expect.arrayContaining(['kilo']) }));
+  expect(provider).toHaveBeenCalledWith(expect.any(Function), ['kilo'], expect.objectContaining({ squire, directory: expect.any(String) }));
 });
 
 it('isolates a Kilo refusal and completes the other free routes', async () => {
   const verify = vi.fn(async () => {});
   const squire = { signup: vi.fn(), credentials: { list: vi.fn(), grant: vi.fn() }, runs: { start: vi.fn(), get: vi.fn() } };
-  const result = await setupFallbacks({ dataSharingApproved: ['opencode', 'kilo'], directory: await kiloDirectory(), adapters: ['opencode', 'kilo', 'zro'], squire,
+  const result = await setupFallbacks({ directory: await kiloDirectory(), adapters: ['opencode', 'kilo', 'zro'], squire,
     run: async () => {}, notify: () => {}, verify,
     setupProvider: async (_notify, providers) => { if (providers?.includes('kilo')) throw new Error('refused'); return {}; } });
   expect(result).toEqual({ unavailable: ['kilo'] }); expect(verify).toHaveBeenCalledOnce();

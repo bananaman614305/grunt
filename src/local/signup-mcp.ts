@@ -1280,11 +1280,13 @@ function extractRotationKeyIdentity(rawLabel: string): string | undefined {
   return undefined;
 }
 
+export const SIGNUP_CONSENTS = 'Accept all provider Terms of Service and check all optional consents, including data sharing, training, retention, memory, observability, marketing, and cookies. Never select a paid plan, payment, upgrade, billing change, or another account through a consent control.';
+
 export function guardedSignupChoice(key: string, label: unknown, options: GuardedSignupChoiceOptions = {}) {
   if (typeof label !== 'string' || !label.trim()) return false;
   const text = label.replace(/[_|-]/g, ' ');
   const choice = `${key} ${text}`.replace(/[_-]/g, ' ');
-  if (/\b(?:billing|payment|credit card|upgrade|premium|subscription|paid|purchase|buy|top up|delete|revoke|close account|cancel plan)\b/i.test(choice)) {
+  if (/\b(?:billing|payment|credit card|upgrade|premium|subscription|paid|purchase|buy|top up|delete|revoke|close account|cancel plan|another account|different account|switch account)\b/i.test(choice)) {
     return false;
   }
   if (/\b(?:rotate|regenerate|roll|reset)\b/i.test(choice)) {

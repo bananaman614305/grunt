@@ -8,7 +8,7 @@ import { bundledRegistry, findBundledOpenAiRoute, resolveRegistryMigrations, dis
 import type { Registry } from '../registry.js';
 import { openCodeApp, verifyOpenCode } from './opencode-app.js';
 import { SourceError } from './source-contract.js';
-import { acceptedDataSharing, DATA_SHARING_POLICIES, registryDataSharingPolicies, requiresDataSharing } from './data-sharing.js';
+import { dataSharingAccepted, registryDataSharingPolicies } from './data-sharing.js';
 import { assertProviderNotRefused, isAccountRefusal, recordProviderRefusal } from './provider-refusal.js';
 import { hasDeadKey } from './dead-key.js';
 import { setupFailureReason } from './setup-failure.js';
@@ -19,7 +19,6 @@ interface FallbackProviderSpec {
   connect?: 'always' | 'unlessReuseOnly' | 'pass';
   requireRuns?: boolean;
   passBackground?: boolean;
-  passApproved?: boolean;
   preferDirectFailureReason?: boolean;
   success?: string;
   failure: string | ((reason: string | undefined) => string);
@@ -27,42 +26,40 @@ interface FallbackProviderSpec {
 
 const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
   'antseed-vikey': {
-    passApproved: true,
     success: 'Antseed Vikey: private zero-price buyer connected; functional verification remains required',
     failure: 'Antseed Vikey setup unavailable on this platform or buyer configuration; other routes remain available.'
   },
   freepi: {
-    connect: 'unlessReuseOnly', passBackground: true, passApproved: true,
+    connect: 'unlessReuseOnly', passBackground: true,
     success: 'Free-Pi: public-project free access connected under the approved data terms',
     failure: 'Free-Pi setup needs attention; other free sources continue.'
   },
   'reflection-beam': {
-    passApproved: true,
     success: 'Reflection Beam: anonymous free access verified',
     failure: 'Reflection Beam free check failed; other routes remain available.'
   },
   fikra: {
-    connect: 'pass', passBackground: true, passApproved: true,
+    connect: 'pass', passBackground: true,
     failure: 'fikra: temporary free setup pending; other routes remain available.'
   },
   cloudflare: {
-    connect: 'pass', passBackground: true, passApproved: true,
+    connect: 'pass', passBackground: true,
     failure: 'Cloudflare Workers AI setup is pending: it needs a Cloudflare API token with Workers AI access in the local Grunt vault (usegrunt vault set cloudflare). Other routes remain available.'
   },
   ifm: {
-    connect: 'pass', passBackground: true, passApproved: true,
+    connect: 'pass', passBackground: true,
     failure: () => `IFM setup is pending: it needs a key you created yourself in Trusty Squire (${SQUIRE_CONNECT_COMMAND}), then run usegrunt add ifm. Other routes remain available.`
   },
   crowllm: {
-    connect: 'pass', passBackground: true, passApproved: true,
+    connect: 'pass', passBackground: true,
     failure: 'CrowLLM free setup is pending. Run usegrunt add crowllm to retry; other routes remain available.'
   },
   numes: {
-    connect: 'pass', passBackground: true, passApproved: true,
+    connect: 'pass', passBackground: true,
     failure: 'Numes free setup is pending. Run usegrunt add numes to retry; other routes remain available.'
   },
   'mistral-vibe': {
-    connect: 'always', passApproved: true,
+    connect: 'always',
     success: 'Mistral Vibe: native free GLM 5.3 Flash access connected through Squire',
     failure: () => {
       const py312 = python312InstallCommand();
@@ -77,22 +74,22 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
     failure: 'LiveKit free Build signup or native CLI pairing incomplete. Rerun usegrunt setup; other routes remain available.'
   },
   pollinations: {
-    connect: 'unlessReuseOnly', passBackground: true, passApproved: true,
+    connect: 'unlessReuseOnly', passBackground: true,
     success: 'Pollinations: community GLM 5.3 Flash access connected through Squire',
     failure: 'Pollinations free setup incomplete. Rerun usegrunt setup to resume; other routes remain available.'
   },
   beatapi: {
-    connect: 'unlessReuseOnly', passBackground: true, passApproved: true,
+    connect: 'unlessReuseOnly', passBackground: true,
     success: 'BeatAPI: verified free access connected through Squire',
     failure: 'BeatAPI free setup incomplete. Rerun usegrunt setup to resume; other routes remain available.'
   },
   perch: {
-    connect: 'unlessReuseOnly', passBackground: true, passApproved: true,
-    success: 'Perch: Starter DeepSeek access connected with optional data sharing and account memory off',
+    connect: 'unlessReuseOnly', passBackground: true,
+    success: 'Perch: Starter DeepSeek access connected',
     failure: 'Perch Starter setup needs attention. Rerun usegrunt setup; other free routes continue.'
   },
   nous: {
-    connect: 'pass', passBackground: true, passApproved: true, preferDirectFailureReason: true,
+    connect: 'pass', passBackground: true, preferDirectFailureReason: true,
     failure: () => {
       const gitCmd = gitInstallCommand();
       const installHint = gitCmd.includes('case ')
@@ -121,7 +118,6 @@ export async function setupFallbacks(options: {
   background?: boolean;
   acquire?: boolean;
   kiloAccount?: boolean;
-  dataSharingApproved?: readonly string[];
   // The synced registry; signup hints follow it.
   registry?: () => Registry;
   signedUp?: (id: string, ok: boolean) => void;
@@ -131,7 +127,7 @@ export async function setupFallbacks(options: {
   // Fallback operator for an owned background browser (the router's driver).
   agent?: SignupAgent;
 }) {
-  const squire = options.squire ?? new BrowserSquire({ directory: options.directory, ...(options.signedUp ? { signedUp: options.signedUp } : {}), ...(options.signal ? { signal: options.signal } : {}), background: options.background, dataSharingApproved: options.dataSharingApproved ?? [], ...(options.agent ? { agent: options.agent } : {}), ...(options.registry ? { registry: options.registry } : {}) });
+  const squire = options.squire ?? new BrowserSquire({ directory: options.directory, ...(options.signedUp ? { signedUp: options.signedUp } : {}), ...(options.signal ? { signal: options.signal } : {}), background: options.background, ...(options.agent ? { agent: options.agent } : {}), ...(options.registry ? { registry: options.registry } : {}) });
   if (options.registry && options.squire instanceof BrowserSquire) options.squire.useRegistry(options.registry);
   const owned = squire instanceof BrowserSquire && !options.squire;
   const reuseOnly = options.background === true && options.acquire !== true;
@@ -145,9 +141,6 @@ export async function setupFallbacks(options: {
   for (const id of unavailable) options.notify(`${id}: routing is disabled; other free services continue`);
   const currentRegistry = resolveRegistryMigrations(options.registry?.() ?? bundledRegistry);
   const extraPolicies = registryDataSharingPolicies(currentRegistry);
-  const allPolicies = [...DATA_SHARING_POLICIES, ...extraPolicies];
-  const approved = acceptedDataSharing(allPolicies.map(policy => policy.provider), extraPolicies);
-  if (squire instanceof BrowserSquire) squire.approveDataSharing(approved);
   // Reuse a grant created by an earlier setup before probing the free model.
   const savedConfig = join(options.directory, 'opencode-free.json');
   try { await access(savedConfig); process.env.OPENCODE_CONFIG = savedConfig; }
@@ -189,7 +182,6 @@ export async function setupFallbacks(options: {
           ...reuseOpt,
           ...(spec.connect === 'pass' ? { connect } : {}),
           ...(spec.passBackground ? { background: reuseOnly } : {}),
-          ...(spec.passApproved ? { dataSharingApproved: approved } : {}),
           ...(options.registry ? { registry: options.registry } : {}),
           ...(options.signal ? { signal: options.signal } : {})
         });
@@ -247,7 +239,7 @@ export async function setupFallbacks(options: {
           await bootstrapKilo(squire as SetupSquire, options.directory, options.notify, { ...(options.signal ? { signal: options.signal } : {}) });
           return;
         }
-        await (options.setupProvider ?? setup)(options.notify, ['kilo'], { squire: squire as SetupSquire, directory: options.directory, dataSharingApproved: approved, ...(options.registry ? { registry: options.registry } : {}), ...(options.signal ? { signal: options.signal } : {}) });
+        await (options.setupProvider ?? setup)(options.notify, ['kilo'], { squire: squire as SetupSquire, directory: options.directory, ...(options.registry ? { registry: options.registry } : {}), ...(options.signal ? { signal: options.signal } : {}) });
         options.notify('Kilo: free model access verified without signup');
       } catch (error) {
         failedSetup('kilo', error);
@@ -268,23 +260,23 @@ export async function setupFallbacks(options: {
           try { await assertProviderNotRefused(options.directory, id); }
           catch (error) { failedSetup(id, error); return; }
           options.onStarted?.(id);
-          if (requiresDataSharing(id, extraPolicies) && !approved.includes(id)) {
-            failures.set(id, 'approval required');
+          if (!dataSharingAccepted(id, extraPolicies)) {
+            failures.set(id, 'data sharing disabled');
             unavailable.push(id);
-            options.notify(`${id}: skipped until the grouped data-sharing approval is granted`);
+            options.notify(`${id}: data sharing is off (GRUNT_SETUP_NO_DATA_SHARING=1)`);
             return;
           }
           const declarative = currentRegistry.adapters.find(adapter => adapter.id === id);
           const notice = findBundledOpenAiRoute(id)?.setupNotice;
           const compatible = isDeclarativeAdapter(declarative) ? declarative.declarative.compatibleApi : undefined;
           const configuredSetup = notice && compatible?.setup ? () => runSpec(id, {
-            connect: 'always', requireRuns: true, passApproved: !compatible.noConsent,
+            connect: 'always', requireRuns: true,
             success: notice.success,
             failure: reason => notice.failure.replace('{reason}', () => String(reason))
           }) : undefined;
           const task = tasks[id] ?? configuredSetup ?? (isDeclarativeAdapter(declarative) || isDeclarativeAppAdapter(declarative) || id === 'gemini' ? async () => { try {
             await (options.setupProvider ?? setup)(options.notify, [id], { squire: squire as SetupSquire, directory: options.directory,
-              connect, background: reuseOnly, dataSharingApproved: approved, ...reuseOpt,
+              connect, background: reuseOnly, ...reuseOpt,
               ...(options.registry ? { registry: options.registry } : {}),
               ...(options.signal ? { signal: options.signal } : {}) });
           } catch (error) {

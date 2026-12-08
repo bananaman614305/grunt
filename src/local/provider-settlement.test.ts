@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { setupFallbacks } from './fallback-setup.js';
 import { BrowserSquire } from './setup.js';
-import { DATA_SHARING_POLICIES, recordDataSharingConsent } from './data-sharing.js';
+import { recordDataSharingConsent } from './data-sharing.js';
 import { SETUP_CONCURRENCY } from './parallel.js';
 import { bundledRegistry, publishedRegistry } from '../registry.js';
 import { recordProviderRefusal } from './provider-refusal.js';
@@ -23,7 +23,6 @@ async function fixture(overrides: Partial<Options> = {}): Promise<Options> {
   await recordDataSharingConsent(directory, ['kilo']);
   return {
     directory, run: async () => {}, notify: () => {}, verify: async () => {},
-    dataSharingApproved: DATA_SHARING_POLICIES.map(policy => policy.provider),
     squire: { signup: vi.fn(), credentials: { list: vi.fn(), grant: vi.fn() }, runs: { start: vi.fn(), get: vi.fn() } },
     setupProvider: async () => ({}), ...overrides
   };
@@ -119,7 +118,7 @@ it('settles retired and failed providers once without claiming readiness', async
     return {};
   });
   const options = await fixture({ adapters: ['kilo', 'kilo', 'zro', 'clixad', 'apinex', 'beatapi', 'opencode'],
-    dataSharingApproved: ['kilo'], setupProvider, onSettled: (id, available) => { events.push([id, available]); }
+    setupProvider, onSettled: (id, available) => { events.push([id, available]); }
   });
   await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: ['zro', 'clixad', 'apinex'] });
   expect(events.sort()).toEqual([
