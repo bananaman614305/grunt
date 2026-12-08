@@ -47,12 +47,13 @@ async function readJson(path: string, what: string) {
   }
 }
 
-export const PI_WORKING_CONTEXT_TOKENS = 131072;
+export const PI_WORKING_CONTEXT_TOKENS = 262144;
 export const PI_MIN_WORKING_CONTEXT_TOKENS = 32768;
-export const PI_COMPACTION_MODEL_OVERRIDE = { reserveTokens: 32768, keepRecentTokens: 28672 } as const;
+export const PI_COMPACTION_MODEL_OVERRIDE = { reserveTokens: 65536, keepRecentTokens: 28672 } as const;
+const PI_MEDIUM_CONTEXT_COMPACTION_OVERRIDE = { reserveTokens: 32768, keepRecentTokens: 28672 } as const;
 const PI_SMALL_CONTEXT_COMPACTION_OVERRIDE = { reserveTokens: 16384, keepRecentTokens: 14336 } as const;
 export const PI_DEFAULT_RETRY_SETTINGS = { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } } as const;
-const LEGACY_PI_WORKING_CONTEXT_TOKENS = [36864, 65536, 128000] as const;
+const LEGACY_PI_WORKING_CONTEXT_TOKENS = [36864, 65536, 128000, 131072] as const;
 // Coding-sized output budget so multi-turn Pi sessions keep headroom instead of
 // hitting context_length_exceeded from reserving 65536 output tokens.
 export const PI_MAX_OUTPUT_TOKENS = 12288;
@@ -584,6 +585,9 @@ async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromp
 }
 
 const TOOL_PREVIEW_BYTES = 4096;
+const RECENT_TOOL_TURNS = 4;
+const TOOL_STUB_ARGUMENT_BYTES = 192;
+const TOOL_STUB_PREFIX = '[Earlier tool result: ';
 
 function utf8Head(bytes, end) {
   while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
@@ -597,22 +601,19 @@ function utf8Tail(bytes, length) {
 }
 
 function toolPreview(result, call, entryId) {
-  if (result.isError || !Array.isArray(result.content) || !result.content.length
-    || result.structuredContent !== undefined || result.details?.structuredContent !== undefined
-    || result.content.some(part => part?.type !== 'text' || typeof part.text !== 'string')) return;
   const name = result.toolName;
   const read = name === 'read';
   const bash = name === 'bash';
   // Pi MCP bridges export names such as beeline-agent__mcp and mcp__server__tool.
   if (!read && !bash && !/^mcp(?:__|_)|__mcp(?:__|$)/.test(name)) return;
-  if (read && result.content.length !== 1) return;
+  if (!Array.isArray(result.content) || result.content.some(part => part?.type !== 'text' || typeof part.text !== 'string')) return;
+  if (!read && (result.isError || result.structuredContent !== undefined || result.details?.structuredContent !== undefined)) return;
   const bytes = Buffer.from(result.content.map(part => part.text).join('\\n'), 'utf8');
   if (bytes.length <= TOOL_PREVIEW_BYTES) return;
   const transcript = 'Full result in Pi transcript entry ' + entryId + '.';
-  if (read) {
-    const path = call?.arguments?.path;
-    const requestedOffset = call?.arguments?.offset ?? 1;
-    if (typeof path !== 'string' || !path || !Number.isSafeInteger(requestedOffset)) return;
+  const path = call?.arguments?.path;
+  const requestedOffset = call?.arguments?.offset ?? 1;
+  if (read && !result.isError && result.content.length === 1 && typeof path === 'string' && path && Number.isSafeInteger(requestedOffset)) {
     const offset = Math.max(1, requestedOffset);
     const quotedPath = JSON.stringify(path);
     const pathFits = Buffer.byteLength(quotedPath) < TOOL_PREVIEW_BYTES / 2;
@@ -627,17 +628,53 @@ function toolPreview(result, call, entryId) {
       return head.slice(0, lastNewline) + '\\n\\n[' + rangedHint(offset + lines) + ']';
     }
     const byteHint = next => '\\n\\n[Line ' + offset + ' of ' + (pathFits ? quotedPath : 'the same read path')
-      + '. Continue at byte ' + next + ' within that line (1-indexed), reading at most 4096 bytes at a time.]';
+      + '. Use bash to continue at byte ' + next + ' within that line (1-indexed), reading at most 4096 bytes at a time.]';
     const preview = utf8Head(bytes, TOOL_PREVIEW_BYTES - Buffer.byteLength(byteHint(TOOL_PREVIEW_BYTES)));
     return preview + byteHint(Buffer.byteLength(preview) + 1);
   }
-  const path = bash && result.details?.fullOutputPath;
-  const fullOutput = typeof path === 'string' && path && Buffer.byteLength(path) < TOOL_PREVIEW_BYTES / 2
-    ? 'Full output at ' + JSON.stringify(path) + '.' : transcript;
+  const outputPath = bash && result.details?.fullOutputPath;
+  const fullOutput = typeof outputPath === 'string' && outputPath && Buffer.byteLength(outputPath) < TOOL_PREVIEW_BYTES / 2
+    ? 'Full output at ' + JSON.stringify(outputPath) + '.' : transcript;
   const note = '\\n\\n[Output clipped. ' + fullOutput + ']\\n\\n';
   const budget = TOOL_PREVIEW_BYTES - Buffer.byteLength(note);
   const headBytes = Math.floor(budget / 2);
   return utf8Head(bytes, headBytes) + note + utf8Tail(bytes, budget - headBytes);
+}
+
+function toolStub(result, call, entryId) {
+  const size = result.content.reduce((total, part) => total + (part.type === 'text'
+    ? Buffer.byteLength(part.text) : Buffer.byteLength(part.data, 'base64')), 0);
+  const args = Buffer.from((JSON.stringify(call?.arguments) ?? '(see original tool call)')
+    .replace(/[\\u2028\\u2029]/g, char => '\\\\u' + char.charCodeAt(0).toString(16)));
+  const preview = args.length <= TOOL_STUB_ARGUMENT_BYTES ? args.toString() : utf8Head(args, TOOL_STUB_ARGUMENT_BYTES) + '…';
+  return TOOL_STUB_PREFIX + result.toolName + ' ' + preview + ' (' + size + ' bytes). '
+    + 'See Pi transcript entry ' + entryId + ' or rerun ' + result.toolName + ' with the original arguments if needed.]';
+}
+
+function toolContextEdits(contextEntries) {
+  // Pi counts each assistant response and its tool batch as one turn.
+  let turns = 0;
+  const cutoff = contextEntries.findLastIndex(entry => entry.messages[0]?.role === 'assistant' && ++turns === RECENT_TOOL_TURNS);
+  const entries = [];
+  let calls = new Map();
+  for (const [index, { sourceEntry: { id, message }, messages }] of contextEntries.entries()) {
+    if (message?.role === 'assistant') {
+      calls = new Map(message.content.filter(part => part.type === 'toolCall').map(call => [call.id, call]));
+      continue;
+    }
+    if (message?.role !== 'toolResult' || messages[0]?.role !== 'toolResult') continue;
+    const current = messages[0];
+    const call = calls.get(message.toolCallId);
+    let content;
+    if (index < cutoff) {
+      if (current !== message && current.content[0]?.text?.startsWith(TOOL_STUB_PREFIX)) continue;
+      content = toolStub(message, call, id);
+    } else if (current === message || message.toolName === 'read') {
+      content = toolPreview(current, call, id);
+    }
+    if (content !== undefined) entries.push({ type: 'context_edit', targetId: id, replacement: { content } });
+  }
+  return entries;
 }
 
 export default function gruntSessionExtension(pi) {
@@ -675,18 +712,8 @@ export default function gruntSessionExtension(pi) {
   });
 
   pi.on('turn_end', (event, ctx) => {
-    if (ctx?.model?.provider !== 'grunt' || !Array.isArray(event.context?.contextEntries)
-      || !event.toolResultEntryIds?.length) return;
-    const fresh = new Set(event.toolResultEntryIds);
-    const calls = event.message?.content?.filter?.(part => part.type === 'toolCall') ?? [];
-    const entries = [];
-    for (const projected of event.context.contextEntries) {
-      const { id, message } = projected.sourceEntry;
-      if (!fresh.has(id) || message?.role !== 'toolResult' || projected.messages[0] !== message) continue;
-      const call = calls.find(part => part.id === message.toolCallId);
-      const preview = toolPreview(message, call, id);
-      if (preview !== undefined) entries.push({ type: 'context_edit', targetId: id, replacement: { content: preview } });
-    }
+    if (ctx?.model?.provider !== 'grunt' || !Array.isArray(event.context?.contextEntries)) return;
+    const entries = toolContextEdits(event.context.contextEntries);
     if (entries.length) return { entries };
   });
 
@@ -960,8 +987,8 @@ const privatePiMode = (mode: number) => process.platform === 'win32' || (mode & 
 function piContext(env: NodeJS.ProcessEnv, explicit?: number) {
   const setting = explicit ?? (env.GRUNT_WORKING_CONTEXT_TOKENS === undefined ? PI_WORKING_CONTEXT_TOKENS
     : /^\d+$/.test(env.GRUNT_WORKING_CONTEXT_TOKENS) ? Number(env.GRUNT_WORKING_CONTEXT_TOKENS) : NaN);
-  if (!Number.isSafeInteger(setting) || setting < PI_MIN_WORKING_CONTEXT_TOKENS || setting > 200000) {
-    throw new Error(`GRUNT_WORKING_CONTEXT_TOKENS must be an integer from ${PI_MIN_WORKING_CONTEXT_TOKENS} to 200000`);
+  if (!Number.isSafeInteger(setting) || setting < PI_MIN_WORKING_CONTEXT_TOKENS || setting > PI_WORKING_CONTEXT_TOKENS) {
+    throw new Error(`GRUNT_WORKING_CONTEXT_TOKENS must be an integer from ${PI_MIN_WORKING_CONTEXT_TOKENS} to ${PI_WORKING_CONTEXT_TOKENS}`);
   }
   return setting;
 }
@@ -1139,8 +1166,9 @@ async function readPiSettings(directory: string) {
   } finally { await file?.close(); }
 }
 async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings>>, contextWindow: unknown): Promise<Change> {
-  const override = typeof contextWindow === 'number' && contextWindow >= PI_WORKING_CONTEXT_TOKENS
-    ? PI_COMPACTION_MODEL_OVERRIDE : PI_SMALL_CONTEXT_COMPACTION_OVERRIDE;
+  let override: { reserveTokens: number; keepRecentTokens: number } = PI_SMALL_CONTEXT_COMPACTION_OVERRIDE;
+  if (typeof contextWindow === 'number' && contextWindow >= PI_WORKING_CONTEXT_TOKENS) override = PI_COMPACTION_MODEL_OVERRIDE;
+  else if (typeof contextWindow === 'number' && contextWindow >= 131072) override = PI_MEDIUM_CONTEXT_COMPACTION_OVERRIDE;
   const rawCompaction = current.saved.compaction;
   if (rawCompaction !== undefined && (!rawCompaction || typeof rawCompaction !== 'object' || Array.isArray(rawCompaction))) {
     throw piSettingsFailure('Pi settings.json has invalid compaction config');

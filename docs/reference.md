@@ -1220,8 +1220,8 @@ Run `pi --provider grunt --model grunt`. Pi stays supported as a single-agent
 harness: it has no native subagents and Grunt no longer adds workers, so it runs
 one session at a time (see [parallel work](#parallel-work)). See [pi's model configuration](https://pi.dev/docs/latest/models-configuration).
 
-The managed Pi profile uses a 131,072-token working context and scoped
-`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 32768, keepRecentTokens: 28672 }`)
+The managed Pi profile uses a 262,144-token working context and scoped
+`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 65536, keepRecentTokens: 28672 }`)
 plus default zero-retry settings (`retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } }`
 when no operator `retry` block exists) to compact conversation history before
 exhausting route budgets while keeping headroom for multi-tool sessions. This
@@ -1229,10 +1229,17 @@ local setting does not reduce a provider's native context capacity or change
 the provider qualification floor. Setup and update refresh the output budget
 and scoped settings on Grunt-managed profiles. Update matches the daemon's
 loopback endpoint. The working-context migration targets the former 36,864,
-65,536 and 128,000 settings and preserves other user-adjusted contexts. For an
+65,536, 128,000 and 131,072 settings and preserves other user-adjusted contexts. For an
 explicit managed setup/update, `GRUNT_WORKING_CONTEXT_TOKENS` accepts integers from 32,768 to
-200,000. Working contexts below 131,072 use a 16,384-token reserve and keep
-14,336 recent tokens.
+262,144. Working contexts from 131,072 to 262,143 use a 32,768-token reserve
+and keep 28,672 recent tokens. Smaller contexts use a 16,384-token reserve
+and keep 14,336 recent tokens.
+
+The Pi extension caps text file reads at 4 KiB in the model context and includes
+a continuation hint when a read can be paged. It replaces tool results outside
+the four most recent assistant turns with one-line entries showing the tool,
+its arguments, the result size, and how to retrieve or rerun it. Pi keeps the
+original tool results in the session transcript.
 
 #### Veritaserum claim checks
 

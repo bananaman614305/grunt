@@ -57,11 +57,11 @@ it('Pi: reserves reply headroom and leaves room for retained history at the defa
   expect(PI_WORKING_CONTEXT_TOKENS - reserveTokens).toBeGreaterThan(keepRecentTokens);
 });
 
-it('Pi: uses a 128K working window and safely merges scoped compaction and default retry settings', async () => {
-  expect(PI_WORKING_CONTEXT_TOKENS).toBe(131072);
+it('Pi: uses a 256K working window and safely merges scoped compaction and default retry settings', async () => {
+  expect(PI_WORKING_CONTEXT_TOKENS).toBe(262144);
   expect(PI_MIN_WORKING_CONTEXT_TOKENS).toBe(32768);
   expect(PI_MAX_OUTPUT_TOKENS).toBe(12288);
-  expect(PI_COMPACTION_MODEL_OVERRIDE).toEqual({ reserveTokens: 32768, keepRecentTokens: 28672 });
+  expect(PI_COMPACTION_MODEL_OVERRIDE).toEqual({ reserveTokens: 65536, keepRecentTokens: 28672 });
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-default-'));
   vi.stubEnv('PI_CODING_AGENT_DIR', dir);
   const env = { PI_CODING_AGENT_DIR: dir };
@@ -72,7 +72,7 @@ it('Pi: uses a 128K working window and safely merges scoped compaction and defau
   await writeFile(join(dir, 'settings.json'), JSON.stringify(initialSettings), { mode: 0o600 });
   await configurePi(19878, { env });
   const written = JSON.parse(await readFile(join(dir, 'models.json'), 'utf8'));
-  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 131072, maxTokens: 12288, compat: PI_MODEL_COMPAT });
+  expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT });
   const extension = await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8');
   expect(extension).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect(extension).toContain("pi.on('tool_call'");
@@ -127,7 +127,7 @@ it('Pi managed extension defaults only bash calls without an explicit timeout', 
   expect(read).toEqual({ path: 'notes.txt' });
 });
 
-it('Pi caps fresh MCP text and leaves older, structured, image and error results intact', async () => {
+it('Pi caps recent MCP text and oversized text reads without paging metadata', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-mcp-preview-'));
   const path = join(dir, 'grunt-session.mjs');
   await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
@@ -137,23 +137,26 @@ it('Pi caps fresh MCP text and leaves older, structured, image and error results
   const text = { type: 'text', text: 'start' + '🧪'.repeat(1800) + 'end' };
   const plain = { role: 'toolResult', toolName: 'beeline-agent__mcp', content: [text] };
   const raw = [plain, { ...plain, details: { structuredContent: { rows: [1, 2] } } },
-    { ...plain, content: [text, { type: 'image', data: 'AA==', mimeType: 'image/png' }] }, { ...plain, isError: true }, plain];
+    { ...plain, content: [text, { type: 'image', data: 'AA==', mimeType: 'image/png' }] }, { ...plain, isError: true },
+    { ...plain, toolName: 'read' }, { ...plain, toolName: 'read', content: [text, text], isError: true }];
   const contextEntries = raw.map((message, i) => ({ sourceEntry: { id: `result-${i}`, message }, messages: [message] }));
   const end = handlers.get('turn_end')!;
   const ctx = { model: { provider: 'grunt' } };
-  const event = { toolResultEntryIds: contextEntries.slice(0, 4).map(entry => entry.sourceEntry.id) };
-  expect(end(event, ctx)).toBeUndefined();
-  const edited = end({ ...event, context: { contextEntries } }, ctx) as {
+  expect(end({}, ctx)).toBeUndefined();
+  const edited = end({ context: { contextEntries } }, ctx) as {
     entries: { targetId: string; replacement: { content: string } }[];
   };
-  expect(edited.entries.map(entry => entry.targetId)).toEqual(['result-0']);
-  const preview = edited.entries[0]!.replacement.content;
-  expect(preview).toMatch(/^start.*\[Output clipped\. Full result in Pi transcript entry result-0\.\].*end$/s);
-  expect(preview).not.toContain('\uFFFD');
-  expect(Buffer.byteLength(preview)).toBeLessThanOrEqual(4096);
+  expect(edited.entries.map(entry => entry.targetId)).toEqual(['result-0', 'result-4', 'result-5']);
+  for (const { targetId, replacement: { content } } of edited.entries) {
+    expect(content).toMatch(/^start/);
+    expect(content).toContain('[Output clipped. Full result in Pi transcript entry ' + targetId + '.]');
+    expect(content).toMatch(/end$/);
+    expect(content).not.toContain('\uFFFD');
+    expect(Buffer.byteLength(content)).toBeLessThanOrEqual(4096);
+  }
 });
 
-it('Pi replays the incident-sized tool results before the next request and keeps the audit originals', async () => {
+it('Pi caps recent results, stubs old results and keeps the audit originals', async () => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-preview-'));
   const sessionDir = join(dir, 'sessions');
@@ -174,7 +177,12 @@ it('Pi replays the incident-sized tool results before the next request and keeps
   const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true,
     complete: async request => {
       requests.push(request);
-      return requests.length === 1 ? { text: '', calls, finishReason: 'tool_calls' } : { text: 'Replay finished' };
+      if (requests.length === 1) return { text: '', calls, finishReason: 'tool_calls' };
+      if (requests.length <= 6) return { text: '', finishReason: 'tool_calls', calls: [{
+        type: 'function', id: 'call_next_' + requests.length,
+        function: { name: 'bash', arguments: JSON.stringify({ command: 'printf recent' }) }
+      }] };
+      return { text: 'Replay finished' };
     } }]);
   let app: ReturnType<typeof createLocalApp>;
   const server = serve({ hostname: '127.0.0.1', port: 0, fetch: (request, env) => app.fetch(request, env) });
@@ -188,7 +196,7 @@ it('Pi replays the incident-sized tool results before the next request and keeps
     await mockPiAudit(join(dir, 'extensions'), `
       const { writeFile } = await import('node:fs/promises');
       await writeFile(input.cwd + '/audit-lengths.json', JSON.stringify(input.messages.filter(m => m.role === 'toolResult')
-        .map(m => [m.toolCallId, m.content[0].text.length])));
+        .slice(0, 3).map(m => [m.toolCallId, m.content[0].text.length])));
       return { blocked: false };
     `);
     const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
@@ -201,19 +209,27 @@ it('Pi replays the incident-sized tool results before the next request and keeps
       child.stdin?.end();
     });
     expect(stdout, stderr).toContain('Replay finished');
-    expect(requests).toHaveLength(2);
-    const results = requests[1]!.messages.filter(message => message.role === 'tool');
+    expect(requests).toHaveLength(7);
+    const toolMessages = (index: number) => requests[index]!.messages.filter(message => message.role === 'tool');
+    const results = toolMessages(1);
     expect(results.map(message => message.tool_call_id)).toEqual(calls.map(call => call.id));
     for (const { content } of results) expect(Buffer.byteLength(content as string)).toBeLessThanOrEqual(4096);
     expect(results[0]?.content).toContain('Full result in Pi transcript entry');
     const [retained, hint] = (results[2]?.content as string).split('\n\n[');
     expect(hint).toContain(JSON.stringify({ path: paths[2], offset: retained!.split('\n').length + 1, limit: 40 }));
+    expect(toolMessages(4).slice(0, calls.length)).toEqual(results);
+    const aged = toolMessages(5).slice(0, calls.length);
+    expect(aged.map(message => message.tool_call_id)).toEqual(calls.map(call => call.id));
+    expect(aged[2]!.content).toMatch(/^\[Earlier tool result: read \{"path":"index\.html"\} \(\d+ bytes\)\. .*rerun read with the original arguments if needed\.\]$/);
+    expect(toolMessages(6).slice(0, calls.length)).toEqual(aged);
+    expect(toolMessages(6).at(-1)?.content).toBe('recent');
     const [file] = await readdir(sessionDir);
     const session = (await readFile(join(sessionDir, file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     const edits = session.filter(entry => entry.type === 'context_edit');
     const raw = session.filter(entry => entry.message?.role === 'toolResult');
-    expect(edits.map(entry => entry.targetId)).toEqual(raw.map(entry => entry.id));
-    expect(raw.map(entry => entry.message.content[0].text.length)).toEqual(payloads.map(text => text.length));
+    const originalBatch = raw.slice(0, calls.length);
+    for (const entry of originalBatch) expect(edits.filter(edit => edit.targetId === entry.id)).toHaveLength(2);
+    expect(originalBatch.map(entry => entry.message.content[0].text.length)).toEqual(payloads.map(text => text.length));
     expect(JSON.parse(await readFile(join(dir, 'audit-lengths.json'), 'utf8'))).toEqual(calls.map((call, i) => [call.id, payloads[i]!.length]));
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -829,7 +845,7 @@ it('Pi migration updates the managed legacy working window and output budget and
   expect(first.contextChanged).toBe(true);
   const result = JSON.parse(await readFile(f.path, 'utf8'));
   expect(result).toEqual({ ...f.saved, providers: { ...f.saved.providers, grunt: { ...f.saved.providers.grunt,
-    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 131072, maxTokens: 12288, compat: PI_MODEL_COMPAT }] } } });
+    models: [{ ...f.saved.providers.grunt.models[0], reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT }] } } });
   expect(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8'))).toEqual({
     compaction: { modelOverrides: { 'grunt/grunt': PI_COMPACTION_MODEL_OVERRIDE } },
     retry: PI_DEFAULT_RETRY_SETTINGS
@@ -842,13 +858,14 @@ it('Pi migration updates the managed legacy working window and output budget and
 });
 
 it.each([
-  [36864, 4096, 131072, true],
-  [36864, 8192, 131072, true],
-  [65536, 8192, 131072, true],
-  [65536, 12288, 131072, true],
-  [128000, 4096, 131072, true],
+  [36864, 4096, 262144, true],
+  [36864, 8192, 262144, true],
+  [65536, 8192, 262144, true],
+  [65536, 12288, 262144, true],
+  [128000, 4096, 262144, true],
+  [131072, 12288, 262144, true],
   [200000, 4096, 200000, false],
-  [128000, 65536, 131072, true],
+  [128000, 65536, 262144, true],
   [200000, 65536, 200000, false]
 ] as const)('Pi migration updates legacy context %s / output %s -> %s / 12288', async (contextWindow, legacyMaxTokens, expectedWindow, expectedContextChanged) => {
   const provider = managedPi(19878, contextWindow);
@@ -868,7 +885,7 @@ it('Pi setup migrates managed 65536 maxTokens and legacy 128000 window without c
   const f = await piFixture(legacy65k);
   expect((await configurePi(19878, { env: f.env })).changed).toBe(true);
   expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({
-    input: ['text'], contextWindow: 131072, maxTokens: 12288, compat: PI_MODEL_COMPAT
+    input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT
   });
   expect(await configurePi(19878, { env: f.env })).toEqual({ changed: false });
 
@@ -892,7 +909,7 @@ it('Pi setup and migration migrate managed input modalities from text+image to t
   await writeFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
   const migrated = await migrateManagedPiWorkingContext(19878, f.env);
   expect(migrated).toMatchObject({ changed: true, contextChanged: true });
-  expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 131072 });
+  expect(JSON.parse(await readFile(f.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 262144 });
   expect(await migrateManagedPiWorkingContext(19878, f.env)).toEqual({ changed: false });
 
   // configurePi upgrades managed legacy 36864 context and input: ['text', 'image'] cleanly and stays idempotent.
@@ -901,7 +918,7 @@ it('Pi setup and migration migrate managed input modalities from text+image to t
   legacy36k.models[0]!.input = ['text', 'image'];
   const f2 = await piFixture(legacy36k);
   expect((await configurePi(19878, { env: f2.env })).changed).toBe(true);
-  expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 131072 });
+  expect(JSON.parse(await readFile(f2.path, 'utf8')).providers.grunt.models[0]).toMatchObject({ input: ['text'], contextWindow: 262144 });
   expect(await configurePi(19878, { env: f2.env })).toEqual({ changed: false });
 
   // User-customized input modalities are preserved untouched.
@@ -1030,13 +1047,13 @@ it('Pi refuses symlinked configuration files and parent directories', async () =
   finally { await chmod(dir, 0o700); }
 });
 
-it.each(['', 'nonsense', '1', '32767', '200001', '1.5'])('Pi validates the explicit working window (%s) before writing', async value => {
+it.each(['', 'nonsense', '1', '32767', '262145', '1.5'])('Pi validates the explicit working window (%s) before writing', async value => {
   const f = await piFixture(), original = await readFile(f.path, 'utf8');
-  await expect(configurePi(19878, { env: { ...f.env, GRUNT_WORKING_CONTEXT_TOKENS: value } })).rejects.toThrow('GRUNT_WORKING_CONTEXT_TOKENS must be an integer from 32768 to 200000');
+  await expect(configurePi(19878, { env: { ...f.env, GRUNT_WORKING_CONTEXT_TOKENS: value } })).rejects.toThrow('GRUNT_WORKING_CONTEXT_TOKENS must be an integer from 32768 to 262144');
   expect(await readFile(f.path, 'utf8')).toBe(original);
 });
 
-it.each(['32768', '65536', '100000'])('Pi honors an explicit supported working window (%s) without changing unrelated providers', async value => {
+it.each(['32768', '65536', '100000', '200000', '262144'])('Pi honors an explicit supported working window (%s) without changing unrelated providers', async value => {
   const f = await piFixture(managedPi(19878, 128000));
   await configurePi(19878, { env: { ...f.env, GRUNT_WORKING_CONTEXT_TOKENS: value } });
   const result = JSON.parse(await readFile(f.path, 'utf8'));
