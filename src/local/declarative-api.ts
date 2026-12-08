@@ -56,7 +56,7 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
-import { classifyHttpFailure, hasAccountBanSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
+import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
 import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
@@ -1302,6 +1302,7 @@ export class DeclarativeApi implements Source {
       if (config.strictJsonFinish && body.choices.length !== 1) throw new Error('Unexpected choice count');
       const choice = object(body.choices[0]), message = object(choice.message);
       if (message.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${this.id} refused the prompt`);
+      if (classifyCompletionQuotaNotice(message.content) === 'quota') throw completionQuotaError(response.status);
       const reasoning = extractReasoningText(message);
       if (lengthLimited(choice.finish_reason)) {
         return truncatedCompletion(message.content, usage, choice.finish_reason, {

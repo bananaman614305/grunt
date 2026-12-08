@@ -68,6 +68,30 @@ export function hasPromptPolicySignal(value: unknown) {
     || /\bfree mode is only available through the freebuff CLI\b/i.test(text);
 }
 
+const quotaNoticeHeadings = ['add credits to continue', 'insufficient credits', 'payment required', 'quota exceeded'];
+const quotaNoticeLimit = 512;
+
+// Some gateways wrap account notices in a successful assistant reply. Require
+// both a heading and an account-specific statement at the start of the reply.
+export function classifyCompletionQuotaNotice(content: unknown): 'quota' | 'pending' | undefined {
+  if (typeof content !== 'string') return;
+  const prefix = content.slice(0, quotaNoticeLimit).trimStart().replace(/^#{1,6}(?:[ \t]+|$)/, '').toLowerCase();
+  const heading = quotaNoticeHeadings.find(title => prefix.startsWith(title) && /^(?:$|[\s:—–.-])/.test(prefix.slice(title.length)));
+  if (heading) {
+    const lineEnd = prefix.indexOf('\n');
+    const message = lineEnd === -1 ? '' : prefix.slice(lineEnd + 1).trimStart();
+    if (/^requests with this api key (?:can['’]t|cannot) be completed right now:\s*the account has no available credit balance or active plan\b/.test(message)
+      || /^your (?:account has (?:insufficient credits|no available credit balance)|api key has exhausted its quota)\b/.test(message)) return 'quota';
+  }
+  if (content.length < quotaNoticeLimit && (heading || quotaNoticeHeadings.some(title => title.startsWith(prefix)))) return 'pending';
+}
+
+export function completionQuotaError(httpStatus: number): SourceError {
+  return new SourceError('quota', 'Provider reported exhausted credits or quota', undefined, undefined, {
+    transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus, failureReason: 'completion_billing'
+  });
+}
+
 export function classifyHttpStatus(
   status: number,
   options: { retryAfter?: number; paymentAsRefusal?: boolean } = {}
