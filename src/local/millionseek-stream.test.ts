@@ -546,20 +546,24 @@ it('keeps zero-cost billing and model attestation strict on post-DONE MillionSee
   });
 });
 
-it('classifies real in-stream errors after keepalive comments with safe streamCause diagnostics and distinguishes SSE quota limits through HTTP', async () => {
+it('classifies the live-captured MillionSeek upstream_stream_error SSE frame with safe error_event diagnostics, falls back cleanly, and distinguishes SSE quota limits through HTTP', async () => {
+  // Exact wire shape captured live from MillionSeek (max1-tool-1): HTTP 200 text/event-stream,
+  // role chunk, reasoning_content chunk, then mid-stream server_error/upstream_stream_error with no [DONE].
+  const liveCapturedFailure = () => sse([
+    event({ id: 'chatcmpl-live-capture-001', object: 'chat.completion.chunk', created: Math.floor(clock / 1000), model: MILLIONSEEK_MODEL, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] }),
+    event({ id: 'chatcmpl-live-capture-001', object: 'chat.completion.chunk', created: Math.floor(clock / 1000), model: MILLIONSEEK_MODEL, choices: [{ index: 0, delta: { reasoning_content: 'PRIVATE_REASONING_SNIPPET' }, finish_reason: null }] }),
+    event({ error: { message: 'PRIVATE_UPSTREAM_STREAM_ERR!', type: 'server_error', code: 'upstream_stream_error' } })
+  ]);
+
   const store = await DiagnosticsStore.open({ directory: join(directory, 'diagnostics'), now: () => clock });
-  const pool = new Sources([source(transport(() => sse([
-    ': ping\n\n',
-    event({ error: { code: 'upstream_overloaded', message: 'PRIVATE_PROVIDER_TEXT sk-secret-token' } }),
-    event('[DONE]')
-  ])))]);
+  const pool = new Sources([source(transport(liveCapturedFailure))]);
   pool.setDiagnostics(store);
   try {
     const app = createLocalApp(pool);
     const failed = await app.request('http://localhost:8788/v1/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: 'millionseek', cwd: directory, messages: req().messages })
+      body: JSON.stringify({ model: 'millionseek', cwd: directory, messages: req().messages, tools: codeTools })
     });
     expect(failed.status).toBe(503);
     const trace = await store.trace(failed.headers.get('x-grunt-request-id')!);
@@ -572,11 +576,38 @@ it('classifies real in-stream errors after keepalive comments with safe streamCa
       streamCause: 'error_event'
     }));
     const observeText = await (await app.request('http://localhost:8788/v1/observe')).text();
-    expect(observeText).toContain('error_event');
-    expect(JSON.stringify(trace.events) + observeText).not.toMatch(/PRIVATE_PROVIDER_TEXT|sk-secret-token/);
+    expect(observeText).toContain('stream_format, error_event');
+    expect(JSON.stringify(trace.events) + observeText).not.toMatch(/PRIVATE_UPSTREAM_STREAM_ERR|PRIVATE_REASONING_SNIPPET/);
   } finally {
     await pool.close();
     await store.close();
+  }
+
+  // Under automatic routing, the same live-captured upstream_stream_error fails over to a healthy fallback route.
+  const failoverStore = await DiagnosticsStore.open({ directory: join(directory, 'diagnostics-failover'), now: () => clock });
+  const fallback = { id: 'fallback', available: async () => true, complete: vi.fn(async () => ({ text: 'recovered' })) };
+  const failoverPool = new Sources([source(transport(liveCapturedFailure)), fallback]);
+  failoverPool.setDiagnostics(failoverStore);
+  try {
+    const recovered = await createLocalApp(failoverPool).request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd: directory, messages: req().messages })
+    });
+    expect(recovered.status).toBe(200);
+    expect((await recovered.json()).choices[0].message.content).toBe('recovered');
+    const trace = await failoverStore.trace(recovered.headers.get('x-grunt-request-id')!);
+    expect(trace.events).toContainEqual(expect.objectContaining({
+      type: 'attempt.finish',
+      source: 'millionseek',
+      outcome: 'failed',
+      errorCode: 'upstream',
+      failureReason: 'stream_format',
+      streamCause: 'error_event'
+    }));
+  } finally {
+    await failoverPool.close();
+    await failoverStore.close();
   }
 
   // Documented MillionSeek SSE rate/quota errors after keepalives return HTTP 429 instead of opaque 503 stream_format.
