@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -103,7 +104,8 @@ describe('Freebuff patched client', () => {
           const bridge = (globalThis as { __gruntFreebuffBridge?: { tools: Record<string, (input: unknown, o: unknown) => Promise<unknown>>; readFiles: (r: unknown) => Promise<unknown> } }).__gruntFreebuffBridge!;
           outputs.push(...await Promise.all([
             bridge.readFiles({ filePaths: ['/sandbox/work/src/count.ts'], fileWindows: { '/sandbox/work/src/count.ts': { offset: 1, limit: 3 } } }),
-            bridge.tools.str_replace!({ path: 'src/count.ts', replacements: [{ oldString: 'length + 1', newString: 'length', allowMultiple: false }] }, { toolCallId: 'fb-1' }),
+            // Freebuff sends str_replace as the diff it worked out against the file it read.
+            bridge.tools.str_replace!({ type: 'patch', path: 'src/count.ts', content: '@@ -1,1 +1,1 @@\n-export const count = (items) => items.length + 1;\n+export const count = (items) => items.length;\n' }, { toolCallId: 'fb-1' }),
             bridge.tools.run_terminal_command!({ command: 'npx vitest run count.test.ts', cwd: 'tests', process_type: 'SYNC', timeout_seconds: 60 }, { toolCallId: 'fb-2' }),
           ]));
           return { text: 'Fixed.' };
@@ -117,8 +119,8 @@ describe('Freebuff patched client', () => {
     // The three bridge requests arrive in any order; the proxy sends them as one turn.
     expect(Object.fromEntries(turn.calls!.map(call => [call.function.name, JSON.parse(call.function.arguments)]))).toEqual({
       read: { path: 'src/count.ts', offset: 1, limit: 3 },
-      edit: { path: 'src/count.ts', edits: [{ oldText: 'length + 1', newText: 'length' }] },
-      bash: { command: 'cd tests && npx vitest run count.test.ts', timeout: 60 },
+      edit: { path: 'src/count.ts', edits: [{ oldText: 'export const count = (items) => items.length + 1;\n', newText: 'export const count = (items) => items.length;\n' }] },
+      bash: { command: `cd -- tests && bash -c 'npx vitest run count.test.ts'`, timeout: 60 },
     });
     const byTool: Record<string, string> = { read: 'export const count = (items) => items.length + 1;', edit: 'Successfully replaced 1 block(s) in src/count.ts.', bash: 'FAIL\n\nCommand exited with code 1' };
     const results = [byTool.read!, byTool.edit!, byTool.bash!];
@@ -145,16 +147,16 @@ describe('Freebuff patched client', () => {
     expect(map.readFiles(['src/status.ts'], undefined).calls).toEqual([{ name: 'read_snapshot', args: { path: 'src/status.ts', start_line: 1, end_line: 2000 } }]);
     preferred = undefined;
     expect(map.readFiles(['a.ts'], { 'a.ts': { offset: 10, limit: 5 } }).calls).toEqual([{ name: 'read_file', args: { path: 'a.ts', start_line: 10, end_line: 14 } }]);
-    const edit = map.tool('str_replace', { path: 'src/count.ts', replacements: [{ oldString: 'a', newString: 'b' }, { oldString: 'c', newString: 'd' }] });
+    const edit = map.tool('str_replace', { type: 'patch', path: 'src/count.ts', content: '@@ -1,2 +1,2 @@\n a\n-b\n+B\n@@ -9,2 +9,2 @@\n-c\n+C\n d\n\\ No newline at end of file\n' });
     expect(edit.calls).toEqual([
-      { name: 'apply_edit', args: { path: 'src/count.ts', replacement: { old_text: 'a', new_text: 'b' } } },
-      { name: 'apply_edit', args: { path: 'src/count.ts', replacement: { old_text: 'c', new_text: 'd' } } },
+      { name: 'apply_edit', args: { path: 'src/count.ts', replacement: { old_text: 'a\nb\n', new_text: 'a\nB\n' } } },
+      { name: 'apply_edit', args: { path: 'src/count.ts', replacement: { old_text: 'c\nd', new_text: 'C\nd' } } },
     ]);
     expect(edit.finish(['Edit applied.', 'Edit applied.'])).toEqual([{ type: 'json', value: { file: 'src/count.ts', message: 'Edit applied.\nEdit applied.' } }]);
     // Without a shell, a command that names test files runs them with the client's test tool.
     expect(map.tool('run_terminal_command', { command: 'npx vitest run tests/zero-based-count.test.ts' }).calls)
       .toEqual([{ name: 'run_tests', args: { paths: ['tests/zero-based-count.test.ts'], bail: false } }]);
-    const missing = map.tool('write_file', { path: 'x', content: 'y' });
+    const missing = map.tool('write_file', { type: 'file', path: 'x', content: 'y' });
     expect(missing.calls).toEqual([]);
     expect(missing.finish([])).toEqual([{ type: 'json', value: { errorMessage: 'write_file is unavailable: this client has no tool for it.' } }]);
     expect(map.tool('run_terminal_command', { command: 'ls' }).finish([])).toEqual([{ type: 'json', value: { errorMessage: 'run_terminal_command is unavailable: this client has no tool for it.' } }]);
@@ -169,6 +171,61 @@ describe('Freebuff patched client', () => {
     const list = map.tool('list_directory', { path: '/sandbox/work/src' });
     expect(list.calls).toEqual([{ name: 'bash', args: { command: 'ls -1Ap -- src' } }]);
     expect(list.finish(['./\n../\na.ts\nlib/\n'])).toEqual([{ type: 'json', value: { files: ['a.ts'], directories: ['lib'], path: 'src' } }]);
-    expect(map.tool('run_terminal_command', { command: 'npm run dev', process_type: 'BACKGROUND' }).calls).toEqual([]);
+  });
+  it('runs a command, in the foreground or the background, only after its directory change succeeds', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'freebuff-shell-'));
+    dirs.push(root);
+    await mkdir(join(root, 'sub'));
+    const map = new FreebuffToolMap(asEndpointTools(piTools), '/sandbox/work');
+    const run = (input: Record<string, unknown>) => {
+      const command = String(map.tool('run_terminal_command', input).calls[0]!.args.command);
+      try { return { code: 0, out: execFileSync('bash', ['-c', command], { cwd: root, env: { ...process.env, TMPDIR: root }, encoding: 'utf8', stdio: 'pipe' }) }; }
+      catch (error) { return { code: (error as { status: number }).status, out: String((error as { stdout: string }).stdout) }; }
+    };
+    expect(run({ command: 'true; pwd', cwd: 'missing' })).toEqual({ code: 1, out: '' });
+    expect(run({ command: 'true; pwd', cwd: '/sandbox/work/sub' })).toEqual({ code: 0, out: join(root, 'sub') + '\n' });
+    expect(run({ command: 'echo started; pwd', cwd: 'missing', process_type: 'BACKGROUND' })).toEqual({ code: 1, out: '' });
+
+    const background = map.tool('run_terminal_command', { command: `echo "it's up"; pwd`, cwd: 'sub', process_type: 'BACKGROUND' });
+    const started = run({ command: `echo "it's up"; pwd`, cwd: 'sub', process_type: 'BACKGROUND' });
+    const [part] = background.finish([started.out]) as [{ value: { processId: number; stdoutPath: string; backgroundProcessStatus: string } }];
+    expect(part.value).toMatchObject({ command: `echo "it's up"; pwd`, backgroundProcessStatus: 'running', processId: expect.any(Number) });
+    expect(part.value.stdoutPath.startsWith(join(root, 'codebuff-process-'))).toBe(true);
+    await expect.poll(() => readFile(part.value.stdoutPath, 'utf8'), { timeout: 5000 }).toBe(`it's up\n${join(root, 'sub')}\n`);
+  });
+
+  it('applies Freebuff file changes with the client write and edit tools', () => {
+    const map = new FreebuffToolMap(asEndpointTools(piTools), '/sandbox/work');
+    // Applies edit calls the way Pi does: every oldText unique in the original file.
+    const apply = (original: string, calls: { args: Record<string, unknown> }[]) => calls.flatMap(call => call.args.edits as { oldText: string; newText: string }[])
+      .reduce((text, { oldText, newText }) => {
+        expect(original.split(oldText).length).toBe(2);
+        return text.replace(oldText, newText);
+      }, original);
+
+    expect(map.tool('write_file', { type: 'file', path: '/sandbox/work/new.ts', content: 'x\n' }).calls).toEqual([{ name: 'write', args: { path: 'new.ts', content: 'x\n' } }]);
+    // str_replace with allowMultiple arrives as one hunk per replaced occurrence.
+    const original = 'let a = 1;\nuse(a);\nkeep();\nkeep();\nkeep();\nkeep();\nlet b = 1;\nuse(a);\n';
+    const multiple = map.tool('str_replace', { type: 'patch', path: 'm.ts', content: '@@ -1,3 +1,3 @@\n let a = 1;\n-use(a);\n+use(b);\n keep();\n@@ -6,3 +6,3 @@\n keep();\n let b = 1;\n-use(a);\n+use(b);\n' });
+    expect(apply(original, multiple.calls)).toBe(original.replaceAll('use(a)', 'use(b)'));
+    // Line endings follow the file.
+    expect(apply('a\r\nb\r\n', map.tool('str_replace', { type: 'patch', path: 'w.ts', content: '@@ -1,2 +1,2 @@\r\n a\r\n-b\r\n+c\r\n' }).calls)).toBe('a\r\nc\r\n');
+    // A file that was empty has nothing to match, so it is written whole.
+    expect(map.tool('write_file', { type: 'patch', path: 'e.ts', content: '@@ -0,0 +1,2 @@\n+one\n+two\n' }).calls).toEqual([{ name: 'write', args: { path: 'e.ts', content: 'one\ntwo\n' } }]);
+    expect(map.tool('str_replace', { type: 'patch', path: 'x.ts', content: 'not a diff' }).finish([])).toEqual([{ type: 'json', value: { file: 'x.ts', errorMessage: 'Failed to apply patch.', patch: 'not a diff' } }]);
+
+    const create = map.tool('apply_patch', { operation: { type: 'create_file', path: 'hello.txt', diff: '@@\n+Hello\n+world\n' } });
+    expect(create.calls).toEqual([{ name: 'write', args: { path: 'hello.txt', content: 'Hello\nworld' } }]);
+    expect(create.finish(['Wrote hello.txt'])).toEqual([{ type: 'json', value: { message: 'Wrote hello.txt', applied: [{ file: 'hello.txt', action: 'add' }] } }]);
+    const fib = 'def fib(n):\n    if n <= 1:\n        return n\n    return fib(n-1) + fib(n-2)\n';
+    const update = map.tool('apply_patch', { operation: { type: 'update_file', path: 'lib/fib.py', diff: '```diff\n@@\n-def fib(n):\n+def fibonacci(n):\n     if n <= 1:\n         return n\n-    return fib(n-1) + fib(n-2)\n+    return fibonacci(n-1) + fibonacci(n-2)\n```' } });
+    expect(apply(fib, update.calls)).toBe(fib.replaceAll('fib(', 'fibonacci('));
+    expect(update.finish(['ok'])).toEqual([{ type: 'json', value: { message: 'ok', applied: [{ file: 'lib/fib.py', action: 'update' }] } }]);
+    expect(map.tool('apply_patch', { operation: { type: 'delete_file', path: "old file's.txt" } }).calls).toEqual([{ name: 'bash', args: { command: `rm -- 'old file'\\''s.txt'` } }]);
+    expect(map.tool('apply_patch', { operation: { type: 'update_file', path: 'a', diff: '@@\n+only added\n' } }).finish([]))
+      .toEqual([{ type: 'json', value: { errorMessage: 'Each update hunk needs context or removed lines to locate it.' } }]);
+
+    // A missing file reads as null, the way Freebuff's own reader reports it.
+    expect(map.readFiles(['a.ts', 'b.ts'], undefined).finish(["ENOENT: no such file or directory, access '/repo/a.ts'", 'b'])).toEqual({ 'a.ts': null, 'b.ts': 'b' });
   });
 });

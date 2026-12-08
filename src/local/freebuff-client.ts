@@ -155,7 +155,6 @@ const keyIn = (schema: Schema, names: readonly string[], type?: string) =>
 const PATH_KEYS = ['path', 'file_path', 'filePath', 'filepath', 'file', 'filename'];
 const CONTENT_KEYS = ['content', 'contents', 'file_text', 'text'];
 const PAIRS = [['oldText', 'newText'], ['old_text', 'new_text'], ['old_string', 'new_string'], ['oldString', 'newString'], ['old_str', 'new_str']] as const;
-const ALL_KEYS = ['replace_all', 'replaceAll', 'allowMultiple', 'allow_multiple'];
 const pairIn = (schema: Schema) => PAIRS.find(([from, to]) => isType(props(schema)[from], 'string') && isType(props(schema)[to], 'string'));
 
 type EditShape = { kind: 'flat'; pair: readonly [string, string] }
@@ -242,14 +241,16 @@ export class FreebuffToolMap {
       if (end && (offset !== undefined || limit !== undefined || requiredOf(schema).has(end))) values[end] = (offset ?? 1) + (limit ?? 2000) - 1;
       return { name: tool.name, args: FreebuffToolMap.args(tool, values) };
     });
-    return { calls, finish: results => Object.fromEntries(paths.map((path, index) => [path, results[index] ?? ''])) };
+    // Freebuff treats a missing file as null, so write_file creates it instead of patching an error message.
+    return { calls, finish: results => Object.fromEntries(paths.map((path, index) => [path, missingFile(results[index] ?? '') ? null : results[index] ?? ''])) };
   }
 
   tool(toolName: string, input: unknown): FreebuffToolPlan {
     const value = record(input);
     switch (toolName) {
-      case 'write_file': return this.writeFile(value);
-      case 'str_replace': return this.strReplace(value);
+      case 'write_file':
+      case 'str_replace': return this.fileChange(value);
+      case 'apply_patch': return this.applyPatch(record(value.operation));
       case 'run_terminal_command': return this.terminal(value);
       case 'code_search': return this.codeSearch(value);
       case 'glob': return this.glob(value);
@@ -258,44 +259,88 @@ export class FreebuffToolMap {
     }
   }
 
-  private writeFile(input: Schema): FreebuffToolPlan {
-    const tool = this.pick('write');
-    if (!tool) return FreebuffToolMap.unavailable('write_file');
+  // Freebuff works out write_file and str_replace itself (including
+  // allowMultiple) against the file it read through the client, then sends
+  // either the whole new file or a unified diff of the change.
+  private fileChange(input: Schema): FreebuffToolPlan {
     const path = this.path(input.path);
-    const args = FreebuffToolMap.args(tool, { [keyIn(tool.inputSchema, PATH_KEYS, 'string')!]: path, [keyIn(tool.inputSchema, CONTENT_KEYS, 'string')!]: input.content });
-    return { calls: [{ name: tool.name, args }], finish: ([text]) => [{ type: 'json', value: { file: path, message: text ?? '' } }] satisfies Part[] };
+    const content = typeof input.content === 'string' ? input.content : '';
+    const done = (texts: string[]) => [{ type: 'json', value: { file: path, message: texts.join('\n') } }] satisfies Part[];
+    if (input.type === 'file') return this.writeWhole(path, content, done) ?? FreebuffToolMap.unavailable('write_file');
+    const hunks = unifiedHunks(content);
+    if (!hunks?.length) return { calls: [], finish: () => [{ type: 'json', value: { file: path, errorMessage: 'Failed to apply patch.', patch: content } }] satisfies Part[] };
+    // A hunk that replaces an empty file has nothing to match.
+    if (hunks.length === 1 && hunks[0]!.from === '') return this.writeWhole(path, hunks[0]!.to, done) ?? FreebuffToolMap.unavailable('str_replace');
+    return this.edits(path, hunks, done) ?? FreebuffToolMap.unavailable('str_replace');
   }
 
-  private strReplace(input: Schema): FreebuffToolPlan {
+  // Codex-style operations: create, update by context hunks, or delete.
+  private applyPatch(operation: Schema): FreebuffToolPlan {
+    const path = this.path(operation.path);
+    const diff = typeof operation.diff === 'string' ? fencedDiff(operation.diff) : '';
+    const fail = (message: string) => ({ calls: [], finish: () => [{ type: 'json', value: { errorMessage: message } }] satisfies Part[] });
+    const applied = (action: string) => (texts: string[]) => [{ type: 'json', value: { message: texts.join('\n'), applied: [{ file: path, action }] } }] satisfies Part[];
+    if (!path) return fail('Missing or invalid operation object.');
+    if (operation.type === 'create_file') {
+      const lines = diffLines(diff).filter(line => !/^(?:---|\+\+\+|@@|\*\*\*)/.test(line));
+      const bad = lines.find(line => !line.startsWith('+'));
+      if (bad !== undefined) return fail(`Invalid Add File Line: ${bad}`);
+      return this.writeWhole(path, lines.map(line => line.slice(1)).join('\n'), applied('add')) ?? FreebuffToolMap.unavailable('apply_patch');
+    }
+    if (operation.type === 'delete_file') {
+      const shell = this.pick('shell');
+      return shell ? this.shellPlan(shell, `rm -- ${quote(path)}`, text => ({ message: text, applied: [{ file: path, action: 'delete' }] })) : FreebuffToolMap.unavailable('apply_patch');
+    }
+    if (operation.type !== 'update_file') return fail('Missing or invalid operation object.');
+    const hunks = patchSections(diff);
+    if (typeof hunks === 'string') return fail(hunks);
+    return this.edits(path, hunks, applied('update')) ?? FreebuffToolMap.unavailable('apply_patch');
+  }
+
+  private writeWhole(path: string, content: string, finish: (results: string[]) => unknown): FreebuffToolPlan | undefined {
+    const tool = this.pick('write');
+    if (!tool) return;
+    const args = FreebuffToolMap.args(tool, { [keyIn(tool.inputSchema, PATH_KEYS, 'string')!]: path, [keyIn(tool.inputSchema, CONTENT_KEYS, 'string')!]: content });
+    return { calls: [{ name: tool.name, args }], finish };
+  }
+
+  // A client edit tool that takes a list gets every hunk in one call;
+  // otherwise each hunk is its own call.
+  private edits(path: string, hunks: Hunk[], finish: (results: string[]) => unknown): FreebuffToolPlan | undefined {
     const tool = this.pick('edit');
-    if (!tool) return FreebuffToolMap.unavailable('str_replace');
-    const path = this.path(input.path);
+    if (!tool) return;
     const pathKey = keyIn(tool.inputSchema, PATH_KEYS, 'string')!;
     const shape = editShape(tool.inputSchema)!;
-    const replacements = (Array.isArray(input.replacements) ? input.replacements : []).map(record);
-    const item = (replacement: Schema, schema: Schema) => {
-      const [from, to] = shape.pair;
-      const all = replacement.allowMultiple === true ? keyIn(schema, ALL_KEYS, 'boolean') : undefined;
-      return { [from]: replacement.oldString, [to]: replacement.newString, ...(all ? { [all]: true } : {}) };
-    };
+    const item = ({ from, to }: Hunk) => ({ [shape.pair[0]]: from, [shape.pair[1]]: to });
     const calls = shape.kind === 'list'
-      ? [{ name: tool.name, args: FreebuffToolMap.args(tool, { [pathKey]: path, [shape.key]: replacements.map(r => item(r, shape.item)) }) }]
-      : replacements.map(r => ({ name: tool.name, args: FreebuffToolMap.args(tool, shape.kind === 'flat'
-        ? { [pathKey]: path, ...item(r, tool.inputSchema) }
-        : { [pathKey]: path, [shape.key]: item(r, shape.item) }) }));
-    if (!calls.length) return { calls: [], finish: () => [{ type: 'json', value: { file: path, errorMessage: 'Replacements cannot be empty' } }] satisfies Part[] };
-    return { calls, finish: results => [{ type: 'json', value: { file: path, message: results.join('\n') } }] satisfies Part[] };
+      ? [{ name: tool.name, args: FreebuffToolMap.args(tool, { [pathKey]: path, [shape.key]: hunks.map(item) }) }]
+      : hunks.map(hunk => ({ name: tool.name, args: FreebuffToolMap.args(tool, shape.kind === 'flat'
+        ? { [pathKey]: path, ...item(hunk) }
+        : { [pathKey]: path, [shape.key]: item(hunk) }) }));
+    return { calls, finish };
   }
 
   private terminal(input: Schema): FreebuffToolPlan {
     const command = typeof input.command === 'string' ? input.command : '';
-    if (input.process_type === 'BACKGROUND') {
-      return { calls: [], finish: () => [{ type: 'json', value: { command, errorMessage: 'Background commands are not available in this run. Run the command with process_type SYNC.' } }] satisfies Part[] };
-    }
     const cwd = typeof input.cwd === 'string' && input.cwd.trim() && this.path(input.cwd) !== '.' ? this.path(input.cwd) : undefined;
     const shell = this.pick('shell');
+    // The whole command runs only after the directory change succeeds.
+    const inCwd = (line: string) => cwd ? `cd -- ${quote(cwd)} && ${line}` : line;
+    if (input.process_type === 'BACKGROUND') {
+      if (!shell) return FreebuffToolMap.unavailable('run_terminal_command');
+      // Like Freebuff, start it detached with its output in two log files and return at once.
+      const line = 'd=$(mktemp -d "${TMPDIR:-/tmp}/codebuff-process-XXXXXX") && '
+        + inCwd(`{ nohup bash -c ${quote(command)} >"$d/stdout.log" 2>"$d/stderr.log" </dev/null & printf 'pid=%s dir=%s\\n' "$!" "$d"; }`);
+      return this.shellPlan(shell, line, text => {
+        const started = /pid=(\d+) dir=(\S+)/.exec(text);
+        if (!started) return { command, errorMessage: text || 'Failed to start background command' };
+        const [stdoutPath, stderrPath] = [`${started[2]}/stdout.log`, `${started[2]}/stderr.log`];
+        return { command, processId: Number(started[1]), backgroundProcessStatus: 'running', stdoutPath, stderrPath,
+          message: `Started background command. Check readiness and logs at ${stdoutPath} and ${stderrPath}; starting is not proof of success. Use subsequent terminal calls to inspect or stop PID ${started[1]}.` };
+      });
+    }
     if (shell) {
-      const line = cwd ? `cd ${quote(cwd)} && ${command}` : command;
+      const line = inCwd(cwd ? `bash -c ${quote(command)}` : command);
       const key = keyIn(shell.inputSchema, ['command', 'cmd'])!;
       const timeoutKey = keyIn(shell.inputSchema, ['timeout', 'timeout_seconds', 'timeoutSeconds', 'timeout_ms', 'timeoutMs'], 'number')
         ?? keyIn(shell.inputSchema, ['timeout', 'timeout_seconds', 'timeoutSeconds', 'timeout_ms', 'timeoutMs'], 'integer');
@@ -388,6 +433,72 @@ export class FreebuffToolMap {
     const args = FreebuffToolMap.args(shell, { [key]: isType(props(shell.inputSchema)[key], 'string') ? line : ['bash', '-lc', line] });
     return { calls: [{ name: shell.name, args }], finish: ([text = '']) => [{ type: 'json', value: value(text) }] satisfies Part[] };
   }
+}
+
+// The read error a client returns for a file that does not exist.
+const missingFile = (text: string) => text.length < 1000 && !text.includes('\n')
+  && /^(?:error:\s*)?(?:ENOENT\b|(?:file not found|no such file or directory)\b)/i.test(text.trim());
+
+type Hunk = { from: string; to: string };
+
+// Hunks of the unified diff Freebuff sends for write_file and str_replace.
+// Each hunk's context and removed lines are the text the client replaces.
+function unifiedHunks(diff: string): Hunk[] | undefined {
+  const eol = diff.includes('\r\n') ? '\r\n' : '\n';
+  const lines = diff.split('\n').map(line => line.endsWith('\r') ? line.slice(0, -1) : line);
+  const hunks: Hunk[] = [];
+  let hunk: { from: string[]; to: string[] } | undefined;
+  // Each kept line carries its line ending unless the diff marks it as the file's last line without one.
+  const add = (side: string[], text: string) => side.push(text + eol);
+  const close = () => { if (hunk) hunks.push({ from: hunk.from.join(''), to: hunk.to.join('') }); };
+  for (const [index, line] of lines.entries()) {
+    if (line.startsWith('@@')) { close(); hunk = { from: [], to: [] }; continue; }
+    if (!hunk) { if (line.startsWith('---') || line.startsWith('+++') || line.startsWith('Index:') || line.startsWith('====') || line === '') continue; return; }
+    if (line.startsWith('\\')) continue;
+    if (line === '' && index === lines.length - 1) continue;
+    const noEol = lines[index + 1]?.startsWith('\\') === true;
+    const marker = line === '' ? ' ' : line[0];
+    const text = line.slice(1);
+    const put = (side: string[]) => noEol ? side.push(text) : add(side, text);
+    if (marker === ' ') { put(hunk.from); put(hunk.to); }
+    else if (marker === '-') put(hunk.from);
+    else if (marker === '+') put(hunk.to);
+    else return;
+  }
+  close();
+  return hunks;
+}
+
+// Freebuff accepts an apply_patch diff wrapped in a Markdown code fence.
+function fencedDiff(diff: string) {
+  return /```diff\r?\n([\s\S]*?)\r?\n```/i.exec(diff)?.[1] ?? /^```(?:[\w-]+)?\r?\n([\s\S]*?)\r?\n```$/.exec(diff.trim())?.[1] ?? diff;
+}
+
+const diffLines = (diff: string) => diff.split(/\r?\n/).filter((line, index, all) => !(index === all.length - 1 && line === ''));
+
+// Codex-style update hunks: sections split at "@@" lines, with " " context,
+// "-" removed and "+" added lines (an empty line is empty context). Each
+// section's context and removed lines are the text the client replaces.
+function patchSections(diff: string): Hunk[] | string {
+  const sections: { from: string[]; to: string[]; eof: boolean }[] = [];
+  let section: (typeof sections)[number] | undefined;
+  for (const line of diffLines(diff)) {
+    if (/^(?:---|\+\+\+|\*\*\* (?:Begin|End) Patch|\*\*\* (?:Update|Add|Delete) File:)/.test(line)) continue;
+    if (line.startsWith('@@')) { section = { from: [], to: [], eof: false }; sections.push(section); continue; }
+    if (line === '*** End of File') { if (section) section.eof = true; continue; }
+    if (!section) { section = { from: [], to: [], eof: false }; sections.push(section); }
+    const marker = line === '' ? ' ' : line[0];
+    const text = line.slice(1);
+    if (marker === ' ') { section.from.push(text); section.to.push(text); }
+    else if (marker === '-') section.from.push(text);
+    else if (marker === '+') section.to.push(text);
+    else return `Invalid Line: ${line}`;
+  }
+  const hunks = sections.filter(s => s.from.length || s.to.length);
+  if (!hunks.length) return 'Patch produced no content changes';
+  if (hunks.some(s => !s.from.length)) return 'Each update hunk needs context or removed lines to locate it.';
+  // Whole lines match unless the section ends at the end of the file.
+  return hunks.map(s => ({ from: s.from.join('\n') + (s.eof ? '' : '\n'), to: s.to.join('\n') + (s.eof || !s.to.length ? '' : '\n') }));
 }
 
 function terminalResult(command: string, text: string) {
