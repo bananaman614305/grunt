@@ -67,6 +67,12 @@ const PATCHES: readonly { anchor: string; replacement: string }[] = [
     replacement: 'let kL=(O$)=>X5A({filePaths:O$,fileWindows:h$,override:globalThis.__gruntFreebuffBridge?.readFiles??G?.read_files,',
   },
   {
+    // write_file and str_replace read the file they change through the
+    // client too, so Freebuff works out the change against the client's file.
+    anchor: 'requestOptionalFile:async({filePath:rA})=>{let h$=await X5A({filePaths:[rA],override:G?.read_files,',
+    replacement: 'requestOptionalFile:async({filePath:rA})=>{let h$=await X5A({filePaths:[rA],override:globalThis.__gruntFreebuffBridge?.readOptional??G?.read_files,',
+  },
+  {
     // The app's project fence resolves paths in its own (empty) folder; the
     // client applies its own rules to its project.
     anchor: 'if(!iA||G?.read_files)return kL(rA);',
@@ -81,7 +87,7 @@ export const FREEBUFF_PRELUDE = `;(()=>{const e=process.env,u=e.GRUNT_FREEBUFF_B
   + `const c=async(b)=>{const r=await fetch(u,{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+k},body:JSON.stringify(b),timeout:false});let j;try{j=await r.json()}catch{j={}}if(!r.ok)throw new Error(typeof j.error==="string"?j.error:"Tool call failed");return j.result};`
   + `const t=(n)=>(input,o)=>c({kind:"tool",toolName:n,input,toolCallId:o&&o.toolCallId});`
   + `globalThis.__gruntFreebuffBridge=Object.freeze({tools:Object.freeze({${FREEBUFF_LOCAL_TOOLS.map(name => `${name}:t(${JSON.stringify(name)})`).join(',')}}),`
-  + `readFiles:(r)=>c({kind:"files",filePaths:r.filePaths,fileWindows:r.fileWindows})})})();\n`;
+  + `readFiles:(r)=>c({kind:"files",filePaths:r.filePaths,fileWindows:r.fileWindows}),readOptional:(r)=>c({kind:"optional",filePaths:r.filePaths})})})();\n`;
 
 export function patchFreebuffBundle(source: string, assets: Map<string, string>): string {
   if (!source.includes(`CODEBUFF_CLI_VERSION:"${FREEBUFF_CLIENT_VERSION}"`)) {
@@ -102,12 +108,13 @@ export function patchFreebuffBundle(source: string, assets: Map<string, string>)
 
 export interface PreparedFreebuffClient { bundle: string }
 
-// Extracts and patches the installed binary once per binary build. Files are
+// Extracts and patches the installed binary once per binary build and patch. Files are
 // written under the app package folder, which the sandbox mounts read-only.
 export async function prepareFreebuffClient(options: { home: string; pkg: string; visiblePkg: string }): Promise<PreparedFreebuffClient> {
   const binaryPath = join(options.home, FREEBUFF_BINARY);
   const binary = await readFile(binaryPath).catch(() => { throw new Error('The Freebuff app binary is not installed'); });
-  const key = createHash('sha256').update(binary).digest('hex').slice(0, 32);
+  // A new binary or a changed patch gets a fresh copy.
+  const key = createHash('sha256').update(binary).update(JSON.stringify(PATCHES)).update(FREEBUFF_PRELUDE).digest('hex').slice(0, 32);
   const hostDir = join(options.pkg, BUNDLE_DIR, key);
   const visibleDir = posix.join(options.visiblePkg, BUNDLE_DIR, key);
   const bundle = posix.join(visibleDir, 'freebuff.js');
@@ -219,11 +226,19 @@ export class FreebuffToolMap {
     return args;
   }
 
-  readFiles(filePaths: unknown, fileWindows: unknown): FreebuffToolPlan {
-    const paths = (Array.isArray(filePaths) ? filePaths : []).filter((path): path is string => typeof path === 'string' && path.trim() !== '');
-    if (!paths.length) return { calls: [], finish: () => ({}) };
+  // Whole files the client returned, by client path. write_file and
+  // str_replace read the file again before changing it; answering that from
+  // here saves a client turn. Any change through the client drops it.
+  private readonly files = new Map<string, string | null>();
+
+  readFiles(filePaths: unknown, fileWindows: unknown, optional = false): FreebuffToolPlan {
+    const requested = (Array.isArray(filePaths) ? filePaths : []).filter((path): path is string => typeof path === 'string' && path.trim() !== '');
+    const known = optional ? requested.filter(path => this.files.has(this.path(path))) : [];
+    const paths = requested.filter(path => !known.includes(path));
+    const cached = () => Object.fromEntries(known.map(path => [path, this.files.get(this.path(path))!]));
+    if (!paths.length) return { calls: [], finish: () => cached() };
     const tool = this.pick('read');
-    if (!tool) return { calls: [], finish: () => Object.fromEntries(paths.map(path => [path, 'read_files is unavailable: this client has no tool for it.'])) };
+    if (!tool) return { calls: [], finish: () => ({ ...cached(), ...Object.fromEntries(paths.map(path => [path, 'read_files is unavailable: this client has no tool for it.'])) }) };
     const schema = tool.inputSchema;
     const pathKey = keyIn(schema, PATH_KEYS, 'string')!;
     const windows = record(fileWindows);
@@ -241,12 +256,19 @@ export class FreebuffToolMap {
       if (end && (offset !== undefined || limit !== undefined || requiredOf(schema).has(end))) values[end] = (offset ?? 1) + (limit ?? 2000) - 1;
       return { name: tool.name, args: FreebuffToolMap.args(tool, values) };
     });
-    // Freebuff treats a missing file as null, so write_file creates it instead of patching an error message.
-    return { calls, finish: results => Object.fromEntries(paths.map((path, index) => [path, missingFile(results[index] ?? '') ? null : results[index] ?? ''])) };
+    return { calls, finish: results => ({ ...cached(), ...Object.fromEntries(paths.map((path, index) => {
+      // Freebuff treats a missing file as null, so write_file creates it instead of patching an error message.
+      const content = missingFile(results[index] ?? '') ? null : results[index] ?? '';
+      if (!record(windows[path]).offset && !record(windows[path]).limit) this.files.set(this.path(path), content);
+      return [path, content];
+    })) }) };
   }
 
   tool(toolName: string, input: unknown): FreebuffToolPlan {
     const value = record(input);
+    if (['write_file', 'str_replace'].includes(toolName)) this.files.delete(this.path(value.path));
+    else if (toolName === 'apply_patch') this.files.delete(this.path(record(value.operation).path));
+    else if (toolName === 'run_terminal_command') this.files.clear();
     switch (toolName) {
       case 'write_file':
       case 'str_replace': return this.fileChange(value);
@@ -581,7 +603,7 @@ export async function withFreebuffBridge<T>(endpoint: NativeToolEndpoint, projec
     req.on('end', () => {
       void (async () => {
         const body = record(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-        const plan = body.kind === 'files' ? map.readFiles(body.filePaths, body.fileWindows)
+        const plan = body.kind === 'files' || body.kind === 'optional' ? map.readFiles(body.filePaths, body.fileWindows, body.kind === 'optional')
           : body.kind === 'tool' && typeof body.toolName === 'string' ? map.tool(body.toolName, body.input) : undefined;
         if (!plan) return send(400, { error: 'Unknown bridge request' });
         const results = await Promise.all(plan.calls.map(call => endpoint.callTool(call.name, call.args)));

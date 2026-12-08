@@ -7,12 +7,13 @@ import { FREEBUFF_BINARY, FREEBUFF_PRELUDE, FreebuffToolMap, bunStandaloneModule
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { ModelRequest, Tool } from './source-contract.js';
 
-// The three call sites in Freebuff 0.2.38's bundle, in the order they appear.
+// The call sites in Freebuff 0.2.38's bundle, in the order they appear.
 const BUNDLE = [
   '#!/usr/bin/env bun', '// @bun',
   'var env={CODEBUFF_CLI_VERSION:"0.2.38"};var rg=gH((J,t)=>{t.exports="/$bunfs/root/rg-1nt2c2vg."});',
   'requestToolCall:async({userInputId:rA,toolName:h$,input:kL,mcpConfig:N$,toolCallId:M_})=>{return M1L({action:{type:"tool-call-request",toolCallId:M_,mcpConfig:N$},overrides:G??{},readPage:1})},',
   'requestFiles:async({filePaths:rA,fileWindows:h$})=>{let kL=(O$)=>X5A({filePaths:O$,fileWindows:h$,override:G?.read_files,fileFilter:S});if(!iA||G?.read_files)return kL(rA);}',
+  'requestOptionalFile:async({filePath:rA})=>{let h$=await X5A({filePaths:[rA],override:G?.read_files,fileFilter:S});return h$[rA]}',
 ].join('\n');
 
 // Lays out modules the way `bun build --compile` appends them to its runtime.
@@ -74,6 +75,7 @@ describe('Freebuff patched client', () => {
     expect(source).toContain('overrides:globalThis.__gruntFreebuffBridge?{...G,...globalThis.__gruntFreebuffBridge.tools}:G??{}');
     expect(source).toContain('override:globalThis.__gruntFreebuffBridge?.readFiles??G?.read_files');
     expect(source).toContain('if(!iA||G?.read_files||globalThis.__gruntFreebuffBridge)return kL(rA);');
+    expect(source).toContain('requestOptionalFile:async({filePath:rA})=>{let h$=await X5A({filePaths:[rA],override:globalThis.__gruntFreebuffBridge?.readOptional??G?.read_files,');
     expect(source).toContain(`t.exports="${join('/sandbox/pkg', bundle.slice('/sandbox/pkg/'.length, -'/freebuff.js'.length), 'rg-1nt2c2vg.')}"`);
     expect(source).not.toContain('$bunfs');
     expect(await readFile(join(hostDir, 'rg-1nt2c2vg.'))).toEqual(rg);
@@ -227,5 +229,13 @@ describe('Freebuff patched client', () => {
 
     // A missing file reads as null, the way Freebuff's own reader reports it.
     expect(map.readFiles(['a.ts', 'b.ts'], undefined).finish(["ENOENT: no such file or directory, access '/repo/a.ts'", 'b'])).toEqual({ 'a.ts': null, 'b.ts': 'b' });
+    // The read before a change reuses a whole file the client already returned, until the client changes files.
+    expect(map.readFiles(['/sandbox/work/b.ts', 'c.ts'], undefined, true).calls).toEqual([{ name: 'read', args: { path: 'c.ts' } }]);
+    expect(map.readFiles(['b.ts', 'a.ts'], undefined, true)).toMatchObject({ calls: [] });
+    expect(map.readFiles(['b.ts', 'a.ts'], undefined, true).finish([])).toEqual({ 'b.ts': 'b', 'a.ts': null });
+    map.tool('str_replace', { type: 'patch', path: 'b.ts', content: '@@ -1 +1 @@\n-b\n+c\n' });
+    expect(map.readFiles(['b.ts', 'a.ts'], undefined, true).calls).toEqual([{ name: 'read', args: { path: 'b.ts' } }]);
+    map.tool('run_terminal_command', { command: 'touch a.ts' });
+    expect(map.readFiles(['a.ts'], undefined, true).calls).toEqual([{ name: 'read', args: { path: 'a.ts' } }]);
   });
 });
