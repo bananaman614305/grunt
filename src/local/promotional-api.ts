@@ -1,6 +1,6 @@
 import { providerLiveness } from './provider-liveness.js';
 import { observeServedModel } from './diagnostic-types.js';
-import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { classifyCompletionQuotaNotice, completionQuotaError, hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { completionEnding, extractCachedInputTokens, withEnding, lengthLimited, rateLimit, truncatedCompletion, SourceError } from './source-contract.js';
 import { httpRetryDelay, quotaBodyDelay } from './quota-timing.js';
@@ -98,6 +98,7 @@ export async function readPromotionalStream(response: Response, model: string | 
   let cancelOnce: Promise<void> | undefined;
   const cancelReader = () => (cancelOnce ??= reader.cancel().catch(cleanupFailed));
   let pending = '', text = '', reasoning = '', bufferedText = '', bufferedReasoning = '', size = 0, finished = false, done = false, seenModel = false;
+  let checkingQuotaNotice = true;
   let usage: Record<string, unknown> = {};
   let truncated = false, finishReason: unknown;
   const calls = new Map<number, ToolCall>();
@@ -247,11 +248,19 @@ export async function readPromotionalStream(response: Response, model: string | 
         if (typeof delta.content !== 'string' || (finished && delta.content.length > 0)) throw invalid('response_content', 'Invalid stream content');
         if (delta.content.length > 0) {
           text += delta.content;
-          if (delta.content.trim()) {
-            progressing = true;
-            markVisibleOutput();
+          // An emitted delta commits the route. Hold a possible notice prefix
+          // across frames so quota failover can happen before that commitment.
+          const notice = checkingQuotaNotice ? classifyCompletionQuotaNotice(text) : undefined;
+          if (notice === 'quota') throw completionQuotaError(response.status);
+          if (notice !== 'pending') {
+            const visible = checkingQuotaNotice ? text : delta.content;
+            checkingQuotaNotice = false;
+            if (visible.trim()) {
+              progressing = true;
+              markVisibleOutput();
+            }
+            flushText(visible);
           }
-          flushText(delta.content);
         }
       }
       // OpenAI-compatible servers such as Cloudflare Workers AI send null for unchanged fields.
@@ -342,6 +351,7 @@ export async function readPromotionalStream(response: Response, model: string | 
     signal.throwIfAborted();
     // The observer may reject usage it cannot accept; it never changes the reply.
     observe?.result?.(usage);
+    if (checkingQuotaNotice && text) flushText(text);
     return truncated ? truncatedCompletion(text, usage, finishReason, reasoning ? { reasoning } : undefined) : completion(text, reasoning, result, usage, finishReason);
   } finally { clearReasoningTimer(); signal.removeEventListener('abort', abort); await cancelReader(); observed('stream_cleanup', () => reader.releaseLock()); }
 }

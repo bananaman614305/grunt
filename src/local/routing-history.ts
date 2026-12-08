@@ -29,18 +29,25 @@ export interface RoutingPerformance {
 }
 interface Hold { streak: number; at: number; until: number; trials?: number }
 export interface RoutingBackoff extends Hold { code: ErrorCode; signature: string; quotaUntil?: number; tool?: Hold }
-export interface InputLimit { ceiling: number; revision: string }
+export interface InputLimit { ceiling: number; revision: string; model: string; at: number }
 export interface InputLimitChange { clearRevision?: string; refusal?: InputLimit }
-export const inputRefusal = (ceiling: number): InputLimit => ({ ceiling, revision: randomUUID() });
+export const inputRefusal = (ceiling: number, model: string, at: number): InputLimit => ({ ceiling, revision: randomUUID(), model, at });
+export const freshInputLimitAt = (at: unknown, now: number): at is number =>
+  validTime(at) && at > 0 && at >= now - ROUTING_HISTORY_TTL_MS && at <= now;
 
-async function writeInputLimit(tx: Transaction, source: string, change: InputLimitChange) {
+async function writeInputLimit(tx: Transaction, source: string, change: InputLimitChange, now: number) {
   if (change.clearRevision !== undefined) {
     await tx.execute({ sql: 'DELETE FROM routing_input_limit WHERE source=? AND revision=?', args: [source, change.clearRevision] });
   }
-  if (change.refusal) {
-    const { ceiling, revision } = change.refusal;
-    await tx.execute({ sql: `INSERT INTO routing_input_limit(source,ceiling,revision) VALUES (?,?,?) ON CONFLICT(source) DO UPDATE SET
-      ceiling=min(ceiling,excluded.ceiling), revision=excluded.revision`, args: [source, ceiling, revision] });
+  if (change.refusal && freshInputLimitAt(change.refusal.at, now)) {
+    const { ceiling, revision, model, at } = change.refusal;
+    await tx.execute({ sql: `INSERT INTO routing_input_limit(source,ceiling,revision,model,at) VALUES (?,?,?,?,?)
+      ON CONFLICT(source) DO UPDATE SET
+        ceiling=CASE WHEN model=excluded.model AND at>0 AND at BETWEEN ? AND ? THEN min(ceiling,excluded.ceiling) ELSE excluded.ceiling END,
+        revision=excluded.revision,
+        model=excluded.model,
+        at=CASE WHEN model=excluded.model AND at BETWEEN excluded.at AND ? THEN at ELSE excluded.at END`,
+      args: [source, ceiling, revision, model, at, now - ROUTING_HISTORY_TTL_MS, now, now] });
   }
 }
 
@@ -107,7 +114,6 @@ export function outputTruncation(error: SourceError) {
 export function inputSizeRefusal(error: SourceError) {
   return error.diagnostics?.failureReason === 'request_context';
 }
-const INPUT_LIMIT_RESET = 'input_limit_reset_1';
 export function localRequestRefusal(error: SourceError) {
   return sizeRefusal(error) || sanitizeSafeDiagnosticMetadata(error.diagnostics).failureReason?.startsWith('request_') === true;
 }
@@ -358,25 +364,23 @@ export class RoutingHistory {
         'PRAGMA user_version=2'
       ], 'write');
       // A sibling process can hold the write lock briefly; these schema statements retry like the reads above.
-      await history.contended(client => client.execute("CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '')"));
-      const columns = 'PRAGMA table_info(routing_input_limit)';
-      if (!(await history.contended(client => client.execute(columns))).rows.some(row => row.name === 'revision')) {
+      await history.contended(client => client.execute("CREATE TABLE IF NOT EXISTS routing_input_limit (source TEXT PRIMARY KEY, ceiling INTEGER NOT NULL, revision TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', at REAL NOT NULL DEFAULT 0)"));
+      const inputLimitColumns = 'PRAGMA table_info(routing_input_limit)';
+      const additions = [
+        ['revision', "TEXT NOT NULL DEFAULT ''"],
+        ['model', "TEXT NOT NULL DEFAULT ''"],
+        ['at', 'REAL NOT NULL DEFAULT 0']
+      ] as const;
+      const columns = (await history.contended(client => client.execute(inputLimitColumns))).rows;
+      if (additions.some(([name]) => !columns.some(row => row.name === name))) {
         await history.run(() => history.transaction(async tx => {
           // Another connection may have migrated the table while we waited for the write lock.
-          if (!(await tx.execute(columns)).rows.some(row => row.name === 'revision')) {
-            await tx.execute("ALTER TABLE routing_input_limit ADD COLUMN revision TEXT NOT NULL DEFAULT ''");
+          const current = (await tx.execute(inputLimitColumns)).rows;
+          for (const [name, definition] of additions) {
+            if (!current.some(row => row.name === name)) await tx.execute(`ALTER TABLE routing_input_limit ADD COLUMN ${name} ${definition}`);
           }
-        }));
-      }
-      await history.contended(client => client.execute('CREATE TABLE IF NOT EXISTS routing_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'));
-      if (!(await history.contended(client => client.execute({ sql: 'SELECT 1 FROM routing_meta WHERE key=?', args: [INPUT_LIMIT_RESET] }))).rows.length) {
-        await history.run(() => history.transaction(async tx => {
-          // Earlier versions also learned limits from replies cut at the output
-          // limit. Those rows cannot be told apart, so drop them all once; an
-          // explicit context error relearns a real limit on its next refusal.
-          if ((await tx.execute({ sql: 'SELECT 1 FROM routing_meta WHERE key=?', args: [INPUT_LIMIT_RESET] })).rows.length) return;
-          await tx.execute('DELETE FROM routing_input_limit');
-          await tx.execute({ sql: "INSERT INTO routing_meta(key,value) VALUES (?,'1')", args: [INPUT_LIMIT_RESET] });
+          // A size refusal without a model and observation time cannot constrain any route.
+          await tx.execute("DELETE FROM routing_input_limit WHERE model='' OR at<=0");
         }));
       }
       return history;
@@ -435,17 +439,21 @@ export class RoutingHistory {
       finally { tx.close(); }
     }
   }
-  updateInputLimit(source: string, change: InputLimitChange) {
-    if (!identifier.test(source) || change.refusal && (!Number.isSafeInteger(change.refusal.ceiling) || change.refusal.ceiling < -1)) return Promise.reject(unsafe());
-    return this.run(() => this.transaction(tx => writeInputLimit(tx, source, change)));
+  updateInputLimit(source: string, change: InputLimitChange, now = Date.now()) {
+    if (!identifier.test(source) || change.refusal && (!Number.isSafeInteger(change.refusal.ceiling) || change.refusal.ceiling < -1 || !change.refusal.model)) return Promise.reject(unsafe());
+    return this.run(() => this.transaction(tx => writeInputLimit(tx, source, change, now)));
   }
   snapshot(now = Date.now()): Promise<RoutingHistorySnapshot> {
     return this.run(async () => {
       const cutoff = now - ROUTING_HISTORY_TTL_MS;
       const result: RoutingHistorySnapshot = { performance: [], backoff: [] };
-      for (const row of (await (await this.connection()).execute('SELECT source,ceiling,revision FROM routing_input_limit LIMIT 500')).rows) {
-        if (typeof row.source === 'string' && identifier.test(row.source) && typeof row.ceiling === 'number' && Number.isSafeInteger(row.ceiling) && row.ceiling >= -1 && typeof row.revision === 'string') {
-          (result.inputLimits ??= []).push({ source: row.source, ceiling: row.ceiling, revision: row.revision });
+      for (const row of (await (await this.connection()).execute({
+        sql: "SELECT source,ceiling,revision,model,at FROM routing_input_limit WHERE model<>'' AND at>0 AND at BETWEEN ? AND ? ORDER BY at DESC LIMIT 500",
+        args: [cutoff, now]
+      })).rows) {
+        if (typeof row.source === 'string' && identifier.test(row.source) && typeof row.ceiling === 'number' && Number.isSafeInteger(row.ceiling)
+          && row.ceiling >= -1 && typeof row.revision === 'string' && typeof row.model === 'string' && freshInputLimitAt(row.at, now)) {
+          (result.inputLimits ??= []).push({ source: row.source, ceiling: row.ceiling, revision: row.revision, model: row.model, at: row.at });
         }
       }
       for (const row of (await (await this.connection()).execute({ sql: 'SELECT source,profile,value FROM routing_performance WHERE at>=? AND at<=? ORDER BY at DESC LIMIT 500', args: [cutoff, now] })).rows) {
@@ -476,7 +484,7 @@ export class RoutingHistory {
         await tx.execute({ sql: 'INSERT INTO routing_performance(source,profile,value,at) VALUES (?,?,?,?) ON CONFLICT(source,profile) DO UPDATE SET value=excluded.value,at=excluded.at', args: [source, key, JSON.stringify(value), value.at] });
         result.push({ source, profile: key, value });
       }
-      if (limitChange) await writeInputLimit(tx, source, limitChange);
+      if (limitChange) await writeInputLimit(tx, source, limitChange, now);
       if (success) await this.recover(tx, source, Math.min(successAt, now), true);
       await tx.execute({ sql: 'DELETE FROM routing_performance WHERE rowid NOT IN (SELECT rowid FROM routing_performance ORDER BY at DESC LIMIT 500)', args: [] });
       return result;

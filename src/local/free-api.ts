@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, SourceError } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
-import { classifyHttpFailure, hasAccountBanSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
+import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { httpRetryDelay, quotaBodyDelay, quotaObject, readQuotaError } from './quota-timing.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch, extractErrorName, extractNetworkCode } from './diagnostic-types.js';
@@ -248,6 +248,7 @@ export class FreeApi implements Source {
         const choice = body.choices?.[0], message = choice?.message;
         const rawFinish = preserveFinish ? finishReasons.find(reason => reason === choice?.finish_reason) : undefined;
         if (message?.refusal || choice?.finish_reason === 'content_filter') throw new PromptPolicyRefusal(`${this.id} refused the request`);
+        if (classifyCompletionQuotaNotice(message?.content) === 'quota') throw completionQuotaError(response.status);
         const reasoning = message ? extractReasoningText(message as Record<string, unknown>) : undefined;
         if (lengthLimited(choice?.finish_reason)) return truncatedCompletion(message?.content, body.usage, choice?.finish_reason, reasoning ? { reasoning } : undefined);
         const calls = message?.tool_calls;

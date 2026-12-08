@@ -41,6 +41,17 @@ const frames = () => [
   { choices: [], usage: { prompt_tokens: 200123, completion_tokens: 2 } }
 ];
 const streamResponse = (body = sse(frames())) => new Response(body, { headers: { 'Content-Type': 'text/event-stream' } });
+// The incident journal kept HTTP 200 and the model, while the chat kept the notice.
+// Reconstruct the SSE envelope around the available notice excerpt.
+const billingNotice = '# Add credits to continue — Openference.com\n\n'
+  + "Requests with this API key can't be completed right now: the account has no available credit balance or active plan.\n\n"
+  + 'Free and pay-as-you-go models need a credit balance of at least $1';
+const billingStream = () => streamResponse(sse([
+  ...[billingNotice.slice(0, 9), billingNotice.slice(9, 80), billingNotice.slice(80)].map(content => ({
+    model: openference.model, choices: [{ index: 0, delta: { content }, finish_reason: null }]
+  })),
+  { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }
+]));
 function transport(id: PromotionalProvider, catalog = offer(id), status = gate()) {
   return vi.fn<typeof fetch>(async url => {
     if (String(url).endsWith('/status.json')) return Response.json(status);
@@ -325,7 +336,10 @@ it('Openference streams native tools through Grunt HTTP and automatic selection'
   } finally { await sources.close(); }
 });
 
-it('falls back from an Openference upstream rejection to free Fikra automatically', async () => {
+it.each([
+  { kind: 'HTTP rejection', stream: false, upstream: () => Response.json({ error: { code: 'invalid_request_error' } }, { status: 422 }) },
+  { kind: 'HTTP 200 billing notice', stream: true, upstream: billingStream }
+])('falls back from an Openference $kind to free Fikra automatically', async ({ stream, upstream }) => {
   await recordDataSharingConsent(directory, ['fikra', 'openference']);
   for (const id of ['fikra', 'openference'] as const) await writePrivateProviderGrant(id, grant(id), directory);
   vi.spyOn(Math, 'random').mockReturnValue(0);
@@ -335,7 +349,7 @@ it('falls back from an Openference upstream rejection to free Fikra automaticall
     if (String(url).endsWith('/status.json')) return Response.json(gate());
     if (String(url).endsWith('/models')) return Response.json({ data: [offer(id)] });
     const body = JSON.parse(String(init?.body)); sent.push(body.model);
-    return id === 'openference' ? Response.json({ error: { code: 'invalid_request_error' } }, { status: 422 })
+    return id === 'openference' ? upstream()
       : Response.json({ model: PROMOTIONAL_PROVIDERS.fikra.model, choices: [{ message: { content: 'Hello' } }] });
   });
   vi.stubGlobal('fetch', configuredFetch);
@@ -347,12 +361,41 @@ it('falls back from an Openference upstream rejection to free Fikra automaticall
     // upstream rejection and actual Fikra failover, not admission completion order.
     for (const source of sources.sources) expect(await sources.observation.available(source)).toBe(true);
     const response = await createLocalApp(sources, { cwd: directory }).request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request('fikra'), model: 'grunt' })
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request('fikra'), model: 'grunt', stream })
     });
     expect(response.status).toBe(200);
     expect(response.headers.get('x-grunt-source')).toBe('fikra');
     expect(sent).toEqual([PROMOTIONAL_PROVIDERS.openference.model, PROMOTIONAL_PROVIDERS.fikra.model]);
+    const body = await response.text();
+    expect(body).toContain('Hello');
+    expect(body).not.toContain('credits to continue');
+    if (stream) expect(sources.status().sources.find(row => row.id === 'openference')).toMatchObject({ errorCode: 'quota' });
   } finally { await sources.close(); }
+});
+
+it.each([
+  ['the Openference wording', billingNotice],
+  ['another quota notice', '# Quota exceeded\n\nYour API key has exhausted its quota.']
+])('classifies %s in a JSON completion as quota', async (_kind, content) => {
+  await recordDataSharingConsent(directory, ['fikra']);
+  const normal = transport('fikra');
+  const fetcher: typeof fetch = (url, init) => String(url).endsWith('/chat/completions')
+    ? Promise.resolve(Response.json({ model: fikra.model, choices: [{ message: { content }, finish_reason: 'stop' }] }))
+    : normal(url, init);
+  await expect(source('fikra', fetcher).complete(request('fikra'), AbortSignal.timeout(2000)))
+    .rejects.toMatchObject({ code: 'quota', diagnostics: { httpStatus: 200, failureReason: 'completion_billing' } });
+});
+
+it('preserves streamed prose with a billing heading and no account notice', async () => {
+  const text = '# Add credits to continue\n\nTo top up, open the billing settings.';
+  const response = streamResponse(sse([
+    { model: openference.model, choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }] }
+  ]));
+  const onText = vi.fn();
+  await expect(readPromotionalStream(response, openference.model, AbortSignal.timeout(1000), {
+    text: onText, failure: vi.fn(), cleanup: vi.fn()
+  })).resolves.toMatchObject({ text });
+  expect(onText).toHaveBeenCalledExactlyOnceWith(text);
 });
 
 // These fixtures never contact a provider. HTTP headers can succeed before a
