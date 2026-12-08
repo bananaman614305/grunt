@@ -384,7 +384,7 @@ export function extractReasoningTokens(usage: unknown): number | undefined {
 }
 
 export function lengthLimited(reason: unknown) {
-  return reason === 'length' || reason === 'max_tokens';
+  return reason === 'length' || reason === 'max_tokens' || reason === 'max_output_tokens' || reason === 'model_context_window_exceeded';
 }
 
 export function validCachedInputTokens(value: unknown, inputTokens?: number): number | undefined {
@@ -474,7 +474,9 @@ export function guardToolCalls(
     }
     // A reply that says it ended in a tool call but carries none cannot be executed, and the client would treat the
     // text as a finished answer. Only the provider's own finish_reason decides; text is never inspected or changed.
-    const finish = endingOf(result)?.finish, claimed = finish === 'tool_calls' || finish === 'function_call';
+    const ending = endingOf(result), finish = ending?.finish;
+    const claimed = finish === 'tool_calls' || finish === 'function_call'
+      || ending?.providerFinish === 'tool_use' || ending?.providerFinish === 'tool-calls';
     if (!claimed || result.finishReason === 'length') return result;
     const budget = request.maxTokens;
     if (budget !== undefined && result.outputTokens !== undefined && result.outputTokens >= budget) return withEnding({ ...result, finishReason: 'length' }, { ...endingOf(result), finish: 'length' });
@@ -557,6 +559,19 @@ export function observeRequestInput(request: ModelRequest) {
 export const answeredBy = new WeakMap<Completion, string>();
 export const answeredModel = new WeakMap<Completion, string>();
 
+export type LocalLimitReason = 'local_pacing' | 'local_busy';
+export interface SourceLocalLimit {
+  reason: LocalLimitReason;
+  retryAt?: number;
+}
+const LOCAL_LIMIT_DETAILS: Record<LocalLimitReason, string> = {
+  local_pacing: 'paced locally by Grunt, not provider quota; retrying soon',
+  local_busy: 'busy with another Grunt request, not provider quota'
+};
+export function localLimitDetail(reason: LocalLimitReason): string {
+  return LOCAL_LIMIT_DETAILS[reason];
+}
+
 export interface QuotaWindow { startedAt: number; resetAt: number }
 // A slow upstream failure (HTTP 502/503/504/524/529, connection reset, stream cut
 // short, or an output deadline) with no Retry-After hint benches the source for
@@ -601,6 +616,8 @@ export interface Source {
   refusalDeadline?(): number | undefined;
   // Any refusal is on record (from setup, an availability read or a request): no new signup starts.
   refusalRecorded?(): boolean;
+  // Grunt's own active pacing or single-request guard (not provider quota).
+  localLimit?(): SourceLocalLimit | undefined;
   acceptsRequest?(request: ModelRequest): boolean;
   quotaWindow?(): QuotaWindow | undefined;
   quotaObserved?(): ObservedQuota | undefined;

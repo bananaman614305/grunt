@@ -257,11 +257,17 @@ it('denies unexpected native actions and invalidates their free verification', a
 it('cancels a running turn, preserves entitlement, cleans private state and rejects concurrent turns', async () => {
   const f = fake({ pause: true }), s = source(f.processes), controller = new AbortController(); const running = s.complete(request(), controller.signal); const rejected = expect(running).rejects.toMatchObject({ code: 'cancelled' });
   await vi.waitFor(() => expect(f.requests.some(r => r.method === 'session/prompt')).toBe(true));
+  expect(s.localLimit()).toEqual({ reason: 'local_busy' });
   await expect(s.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'quota', retryAfter: 1, diagnostics: { failureReason: 'local_busy' } });
   await expect(withAvailabilityFailureCapture(async slot => ({ available: await s.available(), problem: slot.error })))
     .resolves.toMatchObject({ available: false, problem: { code: 'quota', diagnostics: { failureReason: 'local_busy' } } });
+  const backup = { id: 'backup', available: async () => true, complete: vi.fn(async () => ({ text: 'backup while busy' })) };
+  const pool = new Sources([s, backup]);
+  await expect(pool.complete(request({ model: 'grunt' }), AbortSignal.timeout(1000))).resolves.toEqual({ text: 'backup while busy' });
+  expect(f.requests.filter(r => r.method === 'session/prompt')).toHaveLength(1);
   controller.abort(); await rejected; expect((await readPerchFreePlanReceipt(directory)).plan).toBe('Starter');
     await vi.waitFor(async () => expect(await readdir(perchPaths(directory).work)).toEqual([]));
+  await pool.close();
 });
 it('shuts down in-flight native work without deleting valid account verification', async () => {
   const f = fake({ pause: true }), s = source(f.processes); const running = s.complete(request(), AbortSignal.timeout(2000)); const rejected = expect(running).rejects.toMatchObject({ code: 'cancelled' });

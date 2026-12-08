@@ -6,10 +6,50 @@ import { completionEnding, extractCachedInputTokens, withEnding, lengthLimited, 
 import { httpRetryDelay, quotaBodyDelay } from './quota-timing.js';
 import type { Completion, ToolCall } from './source-contract.js';
 
-const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const isPlainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+const object = (value: unknown): Record<string, unknown> => isPlainObject(value) ? value : {};
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 
 type FailureReason = NonNullable<SafeDiagnosticMetadata['failureReason']>;
+type StreamCause = NonNullable<SafeDiagnosticMetadata['streamCause']>;
+
+const ACCEPTED_STREAM_FINISH_REASONS = new Set([
+  'stop', 'end_turn', 'stop_sequence', 'eos', 'eos_token',
+  'tool_calls', 'tool-calls', 'tool_use', 'function_call',
+  'length', 'max_tokens', 'max_output_tokens', 'model_context_window_exceeded'
+]);
+const ABORTED_STREAM_FINISH_REASONS = new Set(['error', 'cancelled', 'canceled']);
+const REFUSAL_STREAM_FINISH_REASONS = new Set(['content_filter', 'content-filter', 'refusal']);
+const POST_DONE_METADATA_KEYS = new Set([
+  'id', 'object', 'created', 'model', 'system_fingerprint', 'service_tier', 'choices', 'usage'
+]);
+
+function hasStreamError(value: unknown): boolean {
+  if (value === undefined || value === null || value === false || value === '') return false;
+  if (isPlainObject(value)) return Object.keys(value).length > 0;
+  return true;
+}
+
+function isStreamQuotaError(err: Record<string, unknown>): boolean {
+  const { code, type, status, http_status } = err;
+  if (code === 429 || code === '429' || status === 429 || status === '429' || http_status === 429 || http_status === '429') return true;
+  if (typeof code === 'string' && /^(?:rate_limit_exceeded|rate_limited|daily_quota_exceeded|daily_usage_exceeded|session_limit_reached|free_quota_daily|insufficient_quota|quota_exceeded|tokens_exceeded)$/i.test(code.trim())) return true;
+  if (typeof type === 'string' && /^(?:rate_limit_error|rate_limit_exceeded|quota_exceeded|insufficient_quota|tokens_exceeded)$/i.test(type.trim())) return true;
+  return false;
+}
+
+function isRecognizedPostDoneMetadata(chunk: Record<string, unknown>): chunk is Record<string, unknown> & { usage: Record<string, unknown> } {
+  if (!isPlainObject(chunk.usage) || Object.keys(chunk.usage).length === 0) return false;
+  if (chunk.choices !== undefined && chunk.choices !== null && !(Array.isArray(chunk.choices) && chunk.choices.length === 0)) return false;
+  return Object.keys(chunk).every(key => POST_DONE_METADATA_KEYS.has(key));
+}
+
+function extractDataLines(raw: string): string[] {
+  return raw.replace(/^\uFEFF/, '').split('\n')
+    .map(line => line.endsWith('\r') ? line.slice(0, -1) : line)
+    .filter(line => line.startsWith('data:'))
+    .map(line => line.slice(5).trimStart());
+}
 
 function validCalls(value: unknown): value is ToolCall[] {
   return Array.isArray(value) && value.every(call => call && typeof call.id === 'string' && call.id.length > 0 && call.type === 'function'
@@ -33,20 +73,25 @@ export const MAX_REASONING_ONLY_MS = 60000;
 // SSE is transport even when the harness requests a non-streamed completion.
 // Bound memory, assemble indexed function fragments, require an explicit finish,
 // and reject errors/truncated streams instead of passing partial output as success.
-export async function readPromotionalStream(response: Response, model: string | undefined, signal: AbortSignal, observe?: { failure(reason: FailureReason): void; cleanup(): void; progress?: () => void; event?: (chunk: Record<string, unknown>) => void; result?: (usage: Record<string, unknown>) => void;
-  // Optional: receives each parsed chunk, reasoning or text delta, custom model verification, relaxed finish/tool checks, reasoning-only cap, and raises the 4 MiB stream cap for a long reply.
-  chunk?: (frame: Record<string, unknown>) => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
+export async function readPromotionalStream(response: Response, model: string | undefined, signal: AbortSignal, observe?: { failure(reason: FailureReason, streamCause?: StreamCause): void; cleanup(): void; progress?: () => void; event?: (chunk: Record<string, unknown>) => void; result?: (usage: Record<string, unknown>) => void;
+  // Optional: receives each parsed chunk, reasoning or text delta, custom model verification, provider-scoped SSE tolerances, reasoning-only cap, and raises the 4 MiB stream cap for a long reply.
+  chunk?: (frame: Record<string, unknown>) => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; quotaDelay?: (error: Record<string, unknown>) => number | undefined; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; allowEmptyFinishReason?: boolean; allowPostDoneMetadata?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
   // Observers receive fixed reason codes only. Preserve thrown values (even
   // non-Error values), cancellation priority and all existing acceptance rules.
-  const tagged = (error: unknown, reason: FailureReason) => {
-    try { observe?.failure(reason); } catch { /* Observation cannot alter failure. */ }
+  const tagged = (error: unknown, reason: FailureReason, streamCause?: StreamCause) => {
+    try {
+      if (streamCause) observe?.failure(reason, streamCause);
+      else observe?.failure(reason);
+    } catch { /* Observation cannot alter failure. */ }
     return error;
   };
-  const invalid = (reason: FailureReason, message: string) => tagged(new Error(message), reason);
-  const observed = <T>(reason: FailureReason, work: () => T): T => {
-    try { return work(); } catch (error) { throw tagged(error, reason); }
+  const invalid = (reason: FailureReason, message: string, streamCause?: StreamCause) => tagged(new Error(message), reason, streamCause);
+  const observed = <T>(reason: FailureReason, work: () => T, streamCause?: StreamCause): T => {
+    try { return work(); } catch (error) { throw tagged(error, reason, streamCause); }
   };
-  if (!response.headers.get('content-type')?.includes('text/event-stream') || !response.body) throw invalid('stream_format', 'Expected SSE');
+  if (!response.headers.get('content-type')?.toLowerCase().includes('text/event-stream') || !response.body) {
+    throw invalid('stream_format', 'Expected SSE', 'expected_sse');
+  }
   const liveness = providerLiveness();
   if (response.status === 200) liveness?.accept();
   const checkModel = observe?.verifyModel ?? (model !== undefined ? (value: unknown) => value === model : undefined);
@@ -131,21 +176,33 @@ export async function readPromotionalStream(response: Response, model: string | 
       bufferedText += delta;
     }
   };
-  const event = (raw: string) => {
-    const data = raw.split('\n').filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n');
+  const processPayload = (data: string) => {
     if (!data) return;
-    if (data === '[DONE]') { done = true; clearReasoningTimer(); return; }
-    if (done) throw invalid('stream_format', 'Event after DONE');
-    const chunk = object(observed('response_json', () => JSON.parse(data)));
-    if (chunk.error) {
-      if (hasPromptPolicySignal(chunk.error)) throw new PromptPolicyRefusal('Provider refused the prompt');
-      const { code } = object(chunk.error);
-      if (code === 429 || code === '429') {
-        const retry = httpRetryDelay(response.headers, 429) ?? quotaBodyDelay(chunk);
-        throw rateLimit(new SourceError('quota', 'Provider rate limited the stream', retry, undefined,
-          { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus: response.status, failureReason: 'stream_format' }));
+    if (data.trim() === '[DONE]') { done = true; clearReasoningTimer(); return; }
+    if (done && !observe?.allowPostDoneMetadata) {
+      throw invalid('stream_format', 'Event after DONE', 'post_done_event');
+    }
+    let parsed: unknown;
+    if (done) {
+      try { parsed = JSON.parse(data); } catch {
+        throw invalid('stream_format', 'Event after DONE', 'post_done_event');
       }
-      throw invalid('stream_format', 'Stream failed');
+      if (!isPlainObject(parsed)) {
+        throw invalid('stream_format', 'Event after DONE', 'post_done_event');
+      }
+    } else {
+      parsed = observed('response_json', () => JSON.parse(data));
+    }
+    const chunk = object(parsed);
+    if (hasStreamError(chunk.error)) {
+      if (hasPromptPolicySignal(chunk.error)) throw new PromptPolicyRefusal('Provider refused the prompt');
+      const errObj = object(chunk.error);
+      if (isStreamQuotaError(errObj)) {
+        const retry = httpRetryDelay(response.headers, 429) ?? quotaBodyDelay(chunk) ?? observe?.quotaDelay?.(errObj);
+        throw rateLimit(new SourceError('quota', 'Provider rate limited the stream', retry, undefined,
+          { transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', httpStatus: response.status, failureReason: 'stream_format', streamCause: 'error_event' }));
+      }
+      throw invalid('stream_format', 'Stream failed', 'error_event');
     }
     // Allow callers to inspect and reject a chunk (for example, top-level billing
     // fields) before any model progress or text delta is emitted.
@@ -158,21 +215,40 @@ export async function readPromotionalStream(response: Response, model: string | 
     // Allow callers to inspect every parsed stream event (for example, to reject
     // nonzero monetary fields even if a later chunk overwrites usage).
     observe?.event?.(chunk);
+    if (done) {
+      if (Array.isArray(chunk.choices)) {
+        for (const value of chunk.choices) {
+          const choice = object(value), delta = object(choice.delta);
+          const refusalFinish = typeof choice.finish_reason === 'string' ? choice.finish_reason.trim() : undefined;
+          if (delta.refusal || (refusalFinish !== undefined && REFUSAL_STREAM_FINISH_REASONS.has(refusalFinish))) {
+            throw new PromptPolicyRefusal('Provider refused the prompt');
+          }
+        }
+      }
+      if (isRecognizedPostDoneMetadata(chunk)) {
+        usage = chunk.usage;
+        return;
+      }
+      throw invalid('stream_format', 'Event after DONE', 'post_done_event');
+    }
     if (seenModel && bufferedReasoning) flushReasoning('');
     if (seenModel && bufferedText) flushText('');
     if (chunk.usage) {
       const chunkUsage = object(chunk.usage);
       if (Object.keys(chunkUsage).length) usage = chunkUsage;
     }
-    // A usage-only chunk may omit `choices`; any other chunk must carry them.
-    if (chunk.choices === undefined && chunk.usage) return;
+    // A usage-only chunk may omit `choices` or set it to null; any other chunk must carry them.
+    if ((chunk.choices === undefined || chunk.choices === null) && chunk.usage) return;
     if (!Array.isArray(chunk.choices)) throw invalid('response_choices', 'Invalid stream choices');
     let progressing = false;
     for (const value of chunk.choices) {
       const choice = object(value);
       if (choice.index !== 0) throw invalid('response_choices', 'Unexpected stream choice');
       const delta = object(choice.delta);
-      if (delta.refusal || choice.finish_reason === 'content_filter') throw new PromptPolicyRefusal('Provider refused the prompt');
+      const refusalFinish = typeof choice.finish_reason === 'string' ? choice.finish_reason.trim() : undefined;
+      if (delta.refusal || (refusalFinish !== undefined && REFUSAL_STREAM_FINISH_REASONS.has(refusalFinish))) {
+        throw new PromptPolicyRefusal('Provider refused the prompt');
+      }
       // Providers may stream reasoning before visible answer text. Preserve
       // healthy thinking without counting comments, role events or whitespace.
       const hasReasoning = !finished && ['reasoning_content', 'reasoning'].some(field => typeof delta[field] === 'string' && delta[field].trim().length > 0);
@@ -203,7 +279,7 @@ export async function readPromotionalStream(response: Response, model: string | 
       }
       // OpenAI-compatible servers such as Cloudflare Workers AI send null for unchanged fields.
       if (delta.tool_calls !== undefined && delta.tool_calls !== null) {
-        if (finished || !Array.isArray(delta.tool_calls)) throw invalid('response_tools', 'Invalid tool fragments');
+        if (!Array.isArray(delta.tool_calls) || (finished && delta.tool_calls.length > 0)) throw invalid('response_tools', 'Invalid tool fragments');
         for (const fragment of delta.tool_calls) {
           const part = object(fragment), fn = object(part.function), index = count(part.index);
           if (index === undefined || index > 127 || part.type != null && part.type !== 'function') throw invalid('response_tools', 'Invalid tool index/type');
@@ -218,14 +294,35 @@ export async function readPromotionalStream(response: Response, model: string | 
         }
       }
       if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
-        if (!observe?.allowAnyFinishReason && !['stop', 'tool_calls', 'length', 'max_tokens'].includes(String(choice.finish_reason))) throw invalid('stream_format', 'Invalid stream finish');
-        truncated = lengthLimited(choice.finish_reason); finishReason = choice.finish_reason;
-        finished = true;
-        clearReasoningTimer();
+        if (choice.finish_reason === '' && observe?.allowEmptyFinishReason) {
+          // Provider-scoped: ignore intermediate unset finish_reason serialized as empty string.
+        } else {
+          if (typeof choice.finish_reason !== 'string') {
+            throw invalid('stream_format', 'Invalid stream finish', 'invalid_finish_reason');
+          }
+          const terminalFinish = choice.finish_reason.trim();
+          if (!terminalFinish || ABORTED_STREAM_FINISH_REASONS.has(terminalFinish)) {
+            throw invalid('stream_format', 'Invalid stream finish', 'invalid_finish_reason');
+          }
+          if (!observe?.allowAnyFinishReason && !ACCEPTED_STREAM_FINISH_REASONS.has(terminalFinish)) {
+            throw invalid('stream_format', 'Invalid stream finish', 'invalid_finish_reason');
+          }
+          if (!finished) {
+            truncated = lengthLimited(terminalFinish);
+            finishReason = terminalFinish;
+            finished = true;
+          }
+          clearReasoningTimer();
+        }
       }
       if (hasReasoning) trackReasoningOnly();
     }
     if ((!requireModel || seenModel) && progressing) { try { observe?.progress?.(); } catch { /* Observation cannot alter stream validation. */ } }
+  };
+  const event = (raw: string) => {
+    const joined = extractDataLines(raw).join('\n');
+    if (!joined) return;
+    processPayload(joined);
   };
   const abort = () => { clearReasoningTimer(); void cancelReader(); };
   signal.addEventListener('abort', abort, { once: true });
@@ -243,11 +340,23 @@ export async function readPromotionalStream(response: Response, model: string | 
       if (chunk.value.length) liveness?.activity();
       size += chunk.value.length;
       if (size > (observe?.maxBytes ?? 4 * 1024 * 1024)) throw invalid('response_body', 'Stream too large');
-      pending += observed('stream_format', () => decoder.decode(chunk.value, { stream: true }));
+      pending += observed('stream_format', () => decoder.decode(chunk.value, { stream: true }), 'decode_error');
       // Normalize CRLF only after buffering, including split delimiters.
       pending = pending.replace(/\r\n/g, '\n');
       let boundary: number;
       while ((boundary = pending.indexOf('\n\n')) !== -1) { event(pending.slice(0, boundary)); pending = pending.slice(boundary + 2); }
+    }
+    const tail = observed('stream_format', () => decoder.decode(), 'decode_error');
+    if (tail) pending += tail;
+    pending = pending.replace(/\r\n/g, '\n');
+    let boundary: number;
+    while ((boundary = pending.indexOf('\n\n')) !== -1) { event(pending.slice(0, boundary)); pending = pending.slice(boundary + 2); }
+    if (pending.trim()) {
+      const trailingLines = extractDataLines(pending);
+      if (done || (trailingLines.length === 1 && trailingLines[0]!.trim() === '[DONE]')) {
+        event(pending);
+        pending = '';
+      }
     }
     const result = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
     if (!done || !finished || (requireModel && !seenModel)) throw invalid('stream_incomplete', 'Incomplete stream');

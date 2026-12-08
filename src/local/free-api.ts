@@ -201,7 +201,7 @@ export class FreeApi implements Source {
         }
       };
       try {
-        if (response.headers.get('content-type')?.includes('text/event-stream')) {
+        if (response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
           streamingResponse = true;
           deadline.touch();
           const reply = await readPromotionalStream(response, this.options.expectedModel, signal, {

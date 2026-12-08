@@ -280,6 +280,12 @@ export class BeatAPI implements Source {
     } catch (error) { observeAvailabilityFailure(error); return false; } })());
   }
   async healthCheck() { return this.available(); }
+  localLimit() {
+    const now = this.now();
+    if (this.busy) return { reason: 'local_busy' as const, ...(this.next > now ? { retryAt: this.next } : {}) };
+    if (now < this.next) return { reason: 'local_pacing' as const, retryAt: this.next };
+    return undefined;
+  }
   private paced() {
     return new SourceError('quota', 'Grunt paces BeatAPI free requests to one successful request per minute (local limit, not provider quota)',
       Math.max(1, Math.ceil((this.next - this.now()) / 1000)), undefined, { failureReason: this.busy ? 'local_busy' : 'local_pacing' });

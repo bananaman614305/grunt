@@ -10,6 +10,7 @@ import { Sources, SourceError } from './source.js';
 import type { ModelRequest } from './source.js';
 import { DeclarativeApi } from './declarative-api.js';
 import { createLocalApp } from './api.js';
+import { DiagnosticsStore } from './diagnostics.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
 
 const millionseekAdapter = migratedAdapter('millionseek');
@@ -348,5 +349,291 @@ it('uses a declared custom patch tool and quotes file paths when read uses a cwd
   expect(result.calls?.[1]).toMatchObject({
     function: { name: 'apply_patch' },
     customInput: '*** Begin Patch\n*** Add File: src/new.ts\n+export {};\n*** End Patch'
+  });
+});
+
+it.each([
+  [
+    'intermediate empty finish_reason before standard stop',
+    () => stream(
+      chunk({ reasoning_content: 'analyzing' }, ''),
+      chunk({ content: 'Long reply ' }, ''),
+      chunk({ content: 'complete.' }, 'stop'),
+      { model: MILLIONSEEK_MODEL, choices: [], usage }
+    ),
+    false,
+    { text: 'Long reply complete.', reasoning: 'analyzing', inputTokens: 20, outputTokens: 3 }
+  ],
+  [
+    'stop_sequence finish_reason alias',
+    () => stream(
+      chunk({ content: 'Alias stop.' }, 'stop_sequence'),
+      { model: MILLIONSEEK_MODEL, choices: [], usage }
+    ),
+    false,
+    { text: 'Alias stop.', inputTokens: 20, outputTokens: 3 }
+  ],
+  [
+    'function_call finish_reason alias on coding tool turn',
+    () => stream(
+      chunk({ tool_calls: [functionCall('read', { path: 'src/count.ts', offset: 1, limit: 5 })] }, null),
+      chunk({}, 'function_call'),
+      { model: MILLIONSEEK_MODEL, choices: [], usage }
+    ),
+    true,
+    {
+      text: '',
+      inputTokens: 20,
+      outputTokens: 3,
+      calls: [{ function: { name: 'read', arguments: '{"path":"src/count.ts","offset":1,"limit":5}' } }]
+    }
+  ],
+  [
+    'max_output_tokens length alias preserving visible text',
+    () => stream(chunk({ content: 'Truncated reply' }, 'max_output_tokens'), { model: MILLIONSEEK_MODEL, choices: [], usage }),
+    false,
+    { text: 'Truncated reply', finishReason: 'length', inputTokens: 20, outputTokens: 3 }
+  ],
+  [
+    'recognized post-DONE usage metadata with empty choices array',
+    () => sse([
+      event(chunk({ content: 'After done usage.' }, 'stop')) + event('[DONE]') + event({ model: MILLIONSEEK_MODEL, choices: [], usage })
+    ]),
+    false,
+    { text: 'After done usage.', inputTokens: 20, outputTokens: 3 }
+  ],
+  [
+    'recognized post-DONE usage metadata with null choices',
+    () => sse([
+      event(chunk({ content: 'After done null choices.' }, 'stop')) + event('[DONE]') + event({ model: MILLIONSEEK_MODEL, choices: null, usage })
+    ]),
+    false,
+    { text: 'After done null choices.', inputTokens: 20, outputTokens: 3 }
+  ]
+] as const)('accepts isolated MillionSeek SSE variation: %s', async (_label, responseFactory, withTools, expected) => {
+  const pool = new Sources([source(transport(responseFactory))]);
+  try {
+    const app = createLocalApp(pool);
+    const response = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'millionseek',
+        cwd: directory,
+        messages: req().messages,
+        max_tokens: 128,
+        ...(withTools ? { tools: codeTools } : {})
+      })
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    if ('calls' in expected) {
+      expect(body.choices[0].message.tool_calls).toMatchObject(expected.calls);
+    } else {
+      expect(body.choices[0].message.content).toBe(expected.text);
+    }
+    const direct = await source(transport(responseFactory)).complete(
+      req(withTools ? { tools: codeTools } : {}),
+      AbortSignal.timeout(1000)
+    );
+    expect(direct).toMatchObject(expected);
+  } finally {
+    await pool.close();
+  }
+});
+
+it.each([
+  [
+    'object-valued finish_reason',
+    () => stream({ id: 'c1', model: MILLIONSEEK_MODEL, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: { bad: true } }] }),
+    'invalid_finish_reason'
+  ],
+  [
+    'numeric finish_reason',
+    () => stream({ id: 'c1', model: MILLIONSEEK_MODEL, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: 1 }] }),
+    'invalid_finish_reason'
+  ],
+  [
+    'whitespace-only finish_reason',
+    () => stream(chunk({ content: 'partial' }, '   ')),
+    'invalid_finish_reason'
+  ],
+  [
+    'unrecognized vendor finish_reason',
+    () => stream(chunk({ content: 'partial' }, 'provider_complete')),
+    'invalid_finish_reason'
+  ],
+  [
+    'error finish_reason',
+    () => stream(chunk({ content: 'partial' }, 'error')),
+    'invalid_finish_reason'
+  ],
+  [
+    'cancelled finish_reason',
+    () => stream(chunk({ content: 'partial' }, 'cancelled')),
+    'invalid_finish_reason'
+  ],
+  [
+    'JSON array after [DONE]',
+    () => sse([event(chunk({ content: 'hello' }, 'stop')) + event('[DONE]') + event([1, 2, 3])]),
+    'post_done_event'
+  ],
+  [
+    'reasoning delta after [DONE]',
+    () => sse([event(chunk({ content: 'hello' }, 'stop')) + event('[DONE]') + event(chunk({ reasoning_content: 'late' }, null))]),
+    'post_done_event'
+  ],
+  [
+    'numeric finish_reason after [DONE]',
+    () => sse([event(chunk({ content: 'hello' }, 'stop')) + event('[DONE]') + event({ id: 'c2', model: MILLIONSEEK_MODEL, choices: [{ index: 0, delta: {}, finish_reason: 1 }] })]),
+    'post_done_event'
+  ],
+  [
+    'content delta after [DONE]',
+    () => sse([event(chunk({ content: 'hello' }, 'stop')) + event('[DONE]') + event(chunk({ content: 'injected after done' }, null))]),
+    'post_done_event'
+  ],
+  [
+    'empty object after [DONE]',
+    () => sse([event(chunk({ content: 'hello' }, 'stop')) + event('[DONE]') + event({})]),
+    'post_done_event'
+  ],
+  [
+    'unrecognized metadata key after [DONE]',
+    () => sse([event(chunk({ content: 'hello' }, 'stop')) + event('[DONE]') + event({ model: MILLIONSEEK_MODEL, choices: [], usage, injected: true })]),
+    'post_done_event'
+  ]
+] as const)('rejects malformed MillionSeek SSE through HTTP: %s', async (_label, responseFactory, expectedCause) => {
+  const store = await DiagnosticsStore.open({ directory: join(directory, 'diagnostics-malformed'), now: () => clock });
+  const pool = new Sources([source(transport(responseFactory))]);
+  pool.setDiagnostics(store);
+  try {
+    const app = createLocalApp(pool);
+    const failed = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'millionseek', cwd: directory, messages: req().messages })
+    });
+    expect(failed.status).toBe(503);
+    const trace = await store.trace(failed.headers.get('x-grunt-request-id')!);
+    expect(trace.events).toContainEqual(expect.objectContaining({
+      type: 'attempt.finish',
+      source: 'millionseek',
+      outcome: 'failed',
+      errorCode: 'upstream',
+      failureReason: 'stream_format',
+      streamCause: expectedCause
+    }));
+  } finally {
+    await pool.close();
+    await store.close();
+  }
+});
+
+it('keeps zero-cost billing and model attestation strict on post-DONE MillionSeek metadata', async () => {
+  await expect(source(transport(() => sse([
+    event(chunk({ content: 'hello' }, 'stop')) + event('[DONE]') + event({ model: MILLIONSEEK_MODEL, choices: [], usage: { ...usage, cost: 1 } })
+  ]))).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'upstream',
+    message: expect.stringContaining('non-zero usage cost')
+  });
+
+  await expect(source(transport(() => sse([
+    event(chunk({ content: 'hello' }, 'stop')) + event('[DONE]') + event({ model: 'unverified-model', choices: [], usage })
+  ]))).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'upstream',
+    diagnostics: { failureReason: 'completion_model' }
+  });
+});
+
+it('classifies the live-captured MillionSeek upstream_stream_error SSE frame with safe error_event diagnostics, falls back cleanly, and distinguishes SSE quota limits through HTTP', async () => {
+  // Exact wire shape captured live from MillionSeek (max1-tool-1): HTTP 200 text/event-stream,
+  // role chunk, reasoning_content chunk, then mid-stream server_error/upstream_stream_error with no [DONE].
+  const liveCapturedFailure = () => sse([
+    event({ id: 'chatcmpl-live-capture-001', object: 'chat.completion.chunk', created: Math.floor(clock / 1000), model: MILLIONSEEK_MODEL, choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] }),
+    event({ id: 'chatcmpl-live-capture-001', object: 'chat.completion.chunk', created: Math.floor(clock / 1000), model: MILLIONSEEK_MODEL, choices: [{ index: 0, delta: { reasoning_content: 'PRIVATE_REASONING_SNIPPET' }, finish_reason: null }] }),
+    event({ error: { message: 'PRIVATE_UPSTREAM_STREAM_ERR!', type: 'server_error', code: 'upstream_stream_error' } })
+  ]);
+
+  const store = await DiagnosticsStore.open({ directory: join(directory, 'diagnostics'), now: () => clock });
+  const pool = new Sources([source(transport(liveCapturedFailure))]);
+  pool.setDiagnostics(store);
+  try {
+    const app = createLocalApp(pool);
+    const failed = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'millionseek', cwd: directory, messages: req().messages, tools: codeTools })
+    });
+    expect(failed.status).toBe(503);
+    const trace = await store.trace(failed.headers.get('x-grunt-request-id')!);
+    expect(trace.events).toContainEqual(expect.objectContaining({
+      type: 'attempt.finish',
+      source: 'millionseek',
+      outcome: 'failed',
+      errorCode: 'upstream',
+      failureReason: 'stream_format',
+      streamCause: 'error_event'
+    }));
+    const observeText = await (await app.request('http://localhost:8788/v1/observe')).text();
+    expect(observeText).toContain('stream_format, error_event');
+    expect(JSON.stringify(trace.events) + observeText).not.toMatch(/PRIVATE_UPSTREAM_STREAM_ERR|PRIVATE_REASONING_SNIPPET/);
+  } finally {
+    await pool.close();
+    await store.close();
+  }
+
+  // Under automatic routing, the same live-captured upstream_stream_error fails over to a healthy fallback route.
+  const failoverStore = await DiagnosticsStore.open({ directory: join(directory, 'diagnostics-failover'), now: () => clock });
+  const fallback = { id: 'fallback', available: async () => true, complete: vi.fn(async () => ({ text: 'recovered' })) };
+  const failoverPool = new Sources([source(transport(liveCapturedFailure)), fallback]);
+  failoverPool.setDiagnostics(failoverStore);
+  try {
+    const recovered = await createLocalApp(failoverPool).request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'grunt', cwd: directory, messages: req().messages })
+    });
+    expect(recovered.status).toBe(200);
+    expect((await recovered.json()).choices[0].message.content).toBe('recovered');
+    const trace = await failoverStore.trace(recovered.headers.get('x-grunt-request-id')!);
+    expect(trace.events).toContainEqual(expect.objectContaining({
+      type: 'attempt.finish',
+      source: 'millionseek',
+      outcome: 'failed',
+      errorCode: 'upstream',
+      failureReason: 'stream_format',
+      streamCause: 'error_event'
+    }));
+  } finally {
+    await failoverPool.close();
+    await failoverStore.close();
+  }
+
+  // Documented MillionSeek SSE rate/quota errors after keepalives return HTTP 429 instead of opaque 503 stream_format.
+  const quotaPool = new Sources([source(transport(() => sse([
+    ': ping\n\n',
+    event({ error: { code: 'session_limit_reached', type: 'rate_limit_error', retry_after_s: 37, message: 'PRIVATE_SESSION_LIMIT' } })
+  ])))]);
+  try {
+    const quotaResp = await createLocalApp(quotaPool).request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'millionseek', cwd: directory, messages: req().messages })
+    });
+    expect(quotaResp.status).toBe(429);
+    expect(quotaResp.headers.get('retry-after')).toBe('37');
+    expect(await quotaResp.text()).not.toContain('PRIVATE_SESSION_LIMIT');
+  } finally {
+    await quotaPool.close();
+  }
+
+  await expect(source(transport(() => sse([
+    ': ping\n\n',
+    event({ error: { code: 'daily_quota_exceeded', message: 'PRIVATE_DAILY_QUOTA' } })
+  ]))).complete(req(), AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'quota',
+    rateLimited: true,
+    retryAfter: undefined
   });
 });

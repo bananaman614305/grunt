@@ -36,6 +36,7 @@ import {
   extractReasoningText,
   guardToolCalls,
   lengthLimited,
+  localLimitDetail,
   markProviderDeadlineFailure,
   needsFunctionTools,
   observeRequestInput,
@@ -126,7 +127,9 @@ export class Sources {
   private observeRoute = (source: string, reason?: DiagnosticEvent['reason'], skipped = false) => {
     const context = currentDiagnosticContext();
     // A skip for Grunt's own pacing or busy guard says so in the request log.
-    const local = skipped && (reason === 'cooldown' || reason === 'unavailable') ? this.observation.localLimit(source) : undefined;
+    const local = skipped && (reason === 'cooldown' || reason === 'unavailable')
+      ? (this.sources.find(candidate => candidate.id === source)?.localLimit?.()?.reason ?? this.observation.localLimit(source))
+      : undefined;
     context?.sink?.record({ version: 1, id: randomUUID(), at: Date.now(), requestId: context.requestId, kind: context.kind,
       type: skipped ? 'route.skip' : 'route.selection', source, ...(reason ? { reason } : {}), ...(skipped ? { outcome: 'skipped' } : {}),
       ...(local ? { failureReason: local } : {}) });
@@ -302,7 +305,8 @@ export class Sources {
     const source = this.sources.find(source => source.id === id);
     const automatic = !request || request.model === 'grunt' || request.model !== id;
     const maxInputTokens = source && request && request.model !== id ? this.observation.inputLimit(source) : Infinity;
-    return source !== undefined && !source.accountBanned?.() && (!request || !source.acceptsRequest || source.acceptsRequest(request))
+    return source !== undefined && !source.accountBanned?.() && (!automatic || !source.localLimit?.())
+      && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
       && (!request || maxInputTokens === Infinity || estimatedInputTokens(request) <= maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
@@ -412,6 +416,17 @@ export class Sources {
       if (advertised) row.sellerQuota = { ...advertised };
       const entry = maintenance?.[row.id];
       if (entry) row.maintenance = { ...entry };
+      const localLimit = !source?.accountBanned?.() && row.active === 0 && (row.state === 'ready' || row.state === 'available')
+        ? source?.localLimit?.() : undefined;
+      if (localLimit) {
+        row.state = 'limited';
+        row.routable = false;
+        row.toolRoutable = false;
+        row.probeFresh = false;
+        if (localLimit.retryAt !== undefined && localLimit.retryAt > snapshot.updatedAt) row.retryAt = localLimit.retryAt;
+        const suffix = row.model ? '; model label comes from the registry, not response attestation' : '';
+        row.detail = `${localLimitDetail(localLimit.reason)}${suffix}`;
+      }
       if (source?.accountBanned?.()) {
         row.state = 'unavailable';
         row.routable = false;
@@ -750,13 +765,16 @@ export class Sources {
         skipped.set(source.id, { detail: 'no scored model admitted for this Pi request' });
         continue;
       }
+      const now = (this.routing?.now ?? Date.now)();
+      const hasChainCooldown = Boolean(automatic && chain && (chain.cooldown(source.id)?.until ?? 0) > now);
+      const localLimit = automatic && !hasChainCooldown ? source.localLimit?.() : undefined;
       const blocked = source.accountBanned?.() ? 'unavailable' : toolBlock ?? (imageUnsupported && !textRequest ? 'input_unsupported'
         : automatic && this.retired(source.id) ? 'retired'
         : chain && !chain.listed(source.id) ? 'not_listed'
         : chain && this.disabledModels.has(source.id) ? 'disabled'
         : this.pending.has(source.id) ? 'pending_setup'
         : automatic && router?.trialBusy(source.id) ? 'trial_in_progress'
-        : automatic && chain && (chain.cooldown(source.id)?.until ?? 0) > (this.routing?.now ?? Date.now)() ? 'cooldown' : undefined);
+        : hasChainCooldown || localLimit ? 'cooldown' : undefined);
       const temporary = blocked === 'pending_setup' || blocked === 'trial_in_progress' || blocked === 'cooldown';
       const payload = imageUnsupported && textRequest ? textRequest : request;
       if (!blocked || (automatic && temporary)) {
@@ -780,11 +798,16 @@ export class Sources {
       if (blocked) {
         if (blocked === 'input_unsupported') imageBlocked = true;
         this.observeRoute(source.id, blocked, true);
-        const hold = blocked === 'cooldown' ? router?.cooldown(source.id) : undefined;
-        const code = hold?.code ?? (blocked === 'pending_setup' || blocked === 'trial_in_progress' ? 'upstream' : 'refused');
-        const detail = this.observation.routeSkip(source.id, blocked, code);
-        if (hold?.code === 'quota') {
-          const retry = Math.max(0, Math.ceil((hold.until - Date.now()) / 1000));
+        const hold = blocked === 'cooldown' && !localLimit ? router?.cooldown(source.id) : undefined;
+        const code = localLimit ? 'quota' : hold?.code ?? (blocked === 'pending_setup' || blocked === 'trial_in_progress' ? 'upstream' : 'refused');
+        const detail = localLimit ? localLimitDetail(localLimit.reason) : this.observation.routeSkip(source.id, blocked, code);
+        if (localLimit) {
+          const retry = localLimit.retryAt !== undefined ? Math.max(1, Math.ceil((localLimit.retryAt - now) / 1000)) : 1;
+          if (retry < (quota?.retryAfter ?? Infinity)) {
+            quota = new SourceError('quota', localLimitDetail(localLimit.reason), retry, undefined, { failureReason: localLimit.reason });
+          }
+        } else if (hold?.code === 'quota') {
+          const retry = Math.max(0, Math.ceil((hold.until - now) / 1000));
           if (retry < (quota?.retryAfter ?? Infinity)) quota = new SourceError('quota', detail ?? 'Quota limited', retry);
         } else if (!attempted && !routedFailure) {
           last = new SourceError(code, blocked === 'tools_unsupported' ? NO_TOOL_SOURCE : detail ?? blocked);
@@ -868,9 +891,10 @@ export class Sources {
     const routedRefused = routedFailure instanceof PoolExhaustedError ? routedFailure.requestRefusedRoutes : [];
     const refusedRoutesOption = routedRefused.length ? { requestRefusedRoutes: routedRefused } : {};
     if (finalError.code === 'quota') {
+      const localOnly = !attempted && (finalError.diagnostics?.failureReason === 'local_pacing' || finalError.diagnostics?.failureReason === 'local_busy');
       const short = finalError.retryAfter !== undefined && Number.isFinite(finalError.retryAfter) && finalError.retryAfter <= TRANSIENT_RETRY_WINDOW_SECONDS;
-      const reset = finalError.retryAfter !== undefined && Number.isFinite(finalError.retryAfter) ? ` (earliest reset in ${formatResetCountdown(finalError.retryAfter)})` : '';
-      const message = short
+      const reset = !localOnly && finalError.retryAfter !== undefined && Number.isFinite(finalError.retryAfter) ? ` (earliest reset in ${formatResetCountdown(finalError.retryAfter)})` : '';
+      const message = short || localOnly
         ? finalError.message
         : `Grunt pool globally exhausted: ${finalError.message}${reset}. Run usegrunt status or usegrunt setup.`;
       throw new PoolExhaustedError(message, {

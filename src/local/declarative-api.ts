@@ -1229,6 +1229,7 @@ export class DeclarativeApi implements Source {
     const deadline = createActivityTimeout(caller, this.shutdown.signal, this.options.timeout ?? config.timeoutMs ?? 180000);
     const signal = deadline.signal;
     let completionFailure: FailureReason | undefined;
+    let completionStreamCause: SafeDiagnosticMetadata['streamCause'];
     let streamingResponse = false;
     try {
       observeAttemptDispatch({ model: selected, account: 'vaulted', maxOutputTokens: maxTokens });
@@ -1261,7 +1262,7 @@ export class DeclarativeApi implements Source {
         throw new Error('Unverified free quota');
       }
 
-      const isStream = response.headers.get('content-type')?.includes('text/event-stream');
+      const isStream = response.headers.get('content-type')?.toLowerCase().includes('text/event-stream');
       const verifyModel = (value: unknown) => matchesDeclarativeModel(value, selected, model ? response.headers : undefined);
       if (config.streamFallback ? isStream : config.stream) {
         streamingResponse = true;
@@ -1270,10 +1271,11 @@ export class DeclarativeApi implements Source {
           progress: () => { deadline.touch(); progress?.(); },
           ...(request.stream && this.reportsOutput && !millionSeek ? { text: emitStreamText, reasoning: emitStreamReasoning } : {}),
           ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
-          ...(millionSeek ? { strictToolArgs: false } : {}),
+          ...(millionSeek ? { strictToolArgs: false, allowEmptyFinishReason: true, allowPostDoneMetadata: true } : {}),
           ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
           verifyModel,
-          failure: reason => { completionFailure = reason; },
+          quotaDelay: err => dailyQuotaErrorDelay(this.id, err.code, err.type, this.now),
+          failure: (reason, streamCause) => { completionFailure = reason; completionStreamCause = streamCause; },
           cleanup: () => {
             recordTransport({
               source: this.id, outcome: 'failed', transport: 'http', httpMethod: 'POST',
@@ -1335,9 +1337,11 @@ export class DeclarativeApi implements Source {
       }
       if (error instanceof SourceError) throw error;
       const reason = completionFailure;
+      const streamCause = completionStreamCause;
       const networkCode = extractNetworkCode(error);
-      throw new SourceError('upstream', `${this.id} returned an invalid completion`, undefined, undefined, reason || networkCode ? {
+      throw new SourceError('upstream', `${this.id} returned an invalid completion`, undefined, undefined, reason || streamCause || networkCode ? {
         ...(reason ? { failureReason: reason } : {}),
+        ...(streamCause ? { streamCause } : {}),
         ...(networkCode ? { networkCode } : {}),
         transport: 'http',
         httpMethod: 'POST',

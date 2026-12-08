@@ -34,6 +34,8 @@ it('projects only allowed metadata and rejects credential-bearing model and endp
   expect(sanitizeSafeDiagnosticMetadata({ httpStatus: 429, source: 'attacker', requestId: randomUUID(), headers: { authorization: 'SECRET' }, networkCode: 'SECRET' })).toEqual({ httpStatus: 429 });
   expect(sanitizeDiagnosticEvent({ ...base, outcome: 'failed', failureReason: 'SECRET_UPSTREAM_MESSAGE' })).toEqual({ ...base, outcome: 'failed' });
   expect(sanitizeSafeDiagnosticMetadata({ failureReason: 'completion_usage', rawBody: 'SECRET_UPSTREAM_MESSAGE' })).toEqual({ failureReason: 'completion_usage' });
+  expect(sanitizeSafeDiagnosticMetadata({ failureReason: 'stream_format', streamCause: 'error_event' })).toEqual({ failureReason: 'stream_format', streamCause: 'error_event' });
+  expect(sanitizeDiagnosticEvent({ ...base, outcome: 'failed', failureReason: 'stream_format', streamCause: 'SECRET_UPSTREAM_MESSAGE' as never })).toEqual({ ...base, outcome: 'failed', failureReason: 'stream_format' });
   for (const invalid of [1e20, Infinity, NaN]) expect(sanitizeDiagnosticEvent({ ...base, retryAfterSeconds: invalid, durationMs: invalid })).toEqual(base);
 });
 
