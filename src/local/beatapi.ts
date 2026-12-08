@@ -22,7 +22,7 @@ import { preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { extractCachedInputTokens, extractReasoningText, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamToolChoice, withObservedEnding, SourceError, requestRefusal, rateLimit } from './source-contract.js';
-import { bannedResponse } from './provider-refusal.js';
+import { classifyRefusalResponse } from './provider-refusal.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 
@@ -157,18 +157,19 @@ async function status(response: Response): Promise<void> {
   const timing = httpRetryDelay(response.headers, response.status);
   const quota = response.status === 429 ? await readQuotaError(response) : {};
   const retry = Math.max(timing ?? 0, quotaBodyDelay(quota) ?? 0) || undefined;
-  // A banned account must stop setup. Only that fact is kept, never the body text.
-  let banned = false;
-  if (response.status >= 400 && response.status < 500 && response.status !== 429) banned = await bannedResponse(response);
+  let refusal: Awaited<ReturnType<typeof classifyRefusalResponse>>;
+  if (response.status >= 400 && response.status < 500 && response.status !== 429) refusal = await classifyRefusalResponse(response);
   else if (response.status !== 429) void response.body?.cancel().catch(() => {});
+  if (refusal === 'prompt_refused') {
+    throw new PromptPolicyRefusal('BeatAPI refused the prompt', { httpStatus: response.status, transport: 'http', failureReason: 'refusal' });
+  }
   const error = classifyHttpFailure({
     source: 'BeatAPI',
     status: response.status,
-    ...(banned ? { message: `BeatAPI returned HTTP ${response.status} (account banned)` } : {}),
+    accountBanned: refusal === 'account_banned',
     ...(response.status === 429 && retry !== undefined ? { retryAfter: retry } : {}),
     paymentAsRefusal: true
   });
-  if (banned) error.code = 'refused';
   if (response.status === 429 && retry === undefined) rateLimit(error);
   throw error;
 }

@@ -3,7 +3,7 @@ import type { ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
 import { recordTransport } from './diagnostic-types.js';
 import { killProcessGroup } from './process-utils.js';
-import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import { quotaRetryAfter } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
 
@@ -126,10 +126,15 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     const operation = pending.get(value.id as number)!;
     pending.delete(value.id as number);
     if (value.error) {
-      const error = value.error as { code?: unknown; message?: unknown };
+      const error = value.error as { code?: unknown; message?: unknown; data?: unknown };
       const text = typeof error.message === 'string' ? error.message : '';
       if (hasPromptPolicySignal(error)) {
         operation.reject(new PromptPolicyRefusal(`${label} ACP refused the prompt`));
+        return;
+      }
+      const status = typeof error.code === 'number' && error.code >= 400 && error.code <= 599 ? error.code : undefined;
+      if (hasAccountBanSignal(error, status)) {
+        operation.reject(new AccountBanError(status === undefined ? undefined : { httpStatus: status }));
         return;
       }
       const classified = options.classifyError?.(text);
@@ -137,7 +142,7 @@ export async function openAcpClient(program: string, args: string[], options: Ac
         operation.reject(classified);
         return;
       }
-      const code = /quota|usage.?limit|rate.?limit|allowance/i.test(text) ? 'quota'
+      const code = status === 429 || /quota|usage.?limit|rate.?limit|allowance/i.test(text) ? 'quota'
         : error.code === -32000 || /auth|sign.?in|logged.?out/i.test(text) ? 'logged_out'
           : error.code === 403 || /plan|required.*(?:starter|pro)|pricing|forbidden|refus|denied|\b403\b/i.test(text) ? 'refused' : 'upstream';
       operation.reject(new SourceError(code, `${label} ACP did not complete the request`));

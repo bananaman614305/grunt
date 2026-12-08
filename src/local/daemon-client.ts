@@ -227,6 +227,10 @@ export function parseStatus(value: unknown): PoolSnapshot {
         || typeof admission.reason !== 'string' || admission.reason.length > 512) throw new Error('Invalid local source status');
       result.admission = { grade: admission.grade, reason: sanitizeTerminalText(admission.reason) };
     }
+    if (source.accountBanned !== undefined) {
+      if (typeof source.accountBanned !== 'boolean') throw new Error('Invalid local source status');
+      result.accountBanned = source.accountBanned;
+    }
     if (source.probeFresh !== undefined) {
       if (typeof source.probeFresh !== 'boolean') throw new Error('Invalid local source status');
       result.probeFresh = source.probeFresh;

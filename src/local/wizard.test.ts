@@ -486,6 +486,19 @@ it.each([false, true])('passes --force from usegrunt add to setup so it can clea
   const options = actions.setup.mock.calls[0]![2] as { force?: boolean };
   expect(options.force).toBe(force ? true : undefined);
 });
+it('clears a confirmed account ban when the user explicitly re-adds the provider', async () => {
+  const { AccountBanError } = await import('./provider-error.js');
+  const { readProviderRefusal, recordProviderRefusal } = await import('./provider-refusal.js');
+  await recordProviderRefusal(consentDir, 'perch', new AccountBanError());
+  await recordProviderRefusal(consentDir, 'beatapi', new AccountBanError());
+  const actions = stubActions([], { installedSources: async () => 'perch,beatapi' });
+  actions.setup.mockImplementation(async () => {
+    await expect(readProviderRefusal(consentDir, 'perch')).resolves.toBeUndefined();
+  });
+  await wizard('perch', actions);
+  expect(actions.setup).toHaveBeenCalledOnce();
+  await expect(readProviderRefusal(consentDir, 'beatapi')).resolves.toMatchObject({ account_banned: true });
+});
 it('requests a BeatAPI model upgrade on explicit add', async () => {
   const actions = stubActions([], { installedSources: async () => 'opencode,beatapi' });
   await wizard('beatapi', actions);

@@ -13,7 +13,7 @@ import { httpRetryDelay } from './quota-timing.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { noModelRefusal, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, messageText, stripReasoningHistory, withEnding, lengthLimited, truncatedCompletion, SourceError, rateLimit } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, hasEmittedStreamText, resetUncommittedStreamReply } from './attempt-context.js';
-import { hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
+import { AccountBanError, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { diagnosticFetch, observeAttemptDispatch, recordAttemptFailure } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { Completion, ModelRequest, Source, ToolCall } from './source-contract.js';
@@ -84,6 +84,7 @@ async function checkStatus(response: Response) {
   if (response.ok) return;
   if (response.status === 403) {
     const text = await readBoundedErrorText(response);
+    if (hasAccountBanSignal(text, response.status)) throw new AccountBanError({ httpStatus: 403, transport: 'http' });
     if (!isAccountRefusalText(text) && isAuthRejectionText(text)) {
       const error = new SourceError('logged_out', 'Kilo returned HTTP 403', undefined, undefined, { httpStatus: 403, transport: 'http' });
       error.failureCause = 'auth_invalid';

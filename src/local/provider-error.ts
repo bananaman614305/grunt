@@ -15,9 +15,36 @@ export class PromptPolicyRefusal extends SourceError {
   }
 }
 
+export class AccountBanError extends SourceError {
+  constructor(diagnostics?: SafeDiagnosticMetadata) {
+    super('refused', 'provider banned this account', undefined, undefined, diagnostics);
+    this.failureCause = 'banned';
+  }
+}
+
+export function hasAccountBanSignal(value: unknown, status?: number): boolean {
+  if (status !== undefined && (status < 400 || status === 429 || status >= 500)) return false;
+  if (hasPromptPolicySignal(value)) return false;
+  if (typeof value === 'string' && value.trimStart().startsWith('{')) {
+    try { value = JSON.parse(value) as unknown; } catch { return false; }
+  }
+  const errorFields = (item: unknown): Record<string, unknown> => item && typeof item === 'object'
+    ? item as Record<string, unknown>
+    : { message: item };
+  const root = errorFields(value);
+  const scopes = [root, errorFields(root.error), errorFields(root.data)];
+  if (scopes.some(({ code, status }) => code === 429 || code === '429' || status === 429 || status === '429'
+    || typeof code === 'string' && /^(?:rate_limit(?:_exceeded)?|quota_exceeded|insufficient_quota)$/i.test(code))) return false;
+  return scopes.some(scope => [scope.code, scope.type, scope.message, scope.detail].some(text => typeof text === 'string'
+    && (/^(?:(?:account|user)[ _-])?(?:banned|suspended)$/i.test(text.trim())
+      || /\b(?:(?:account|user) (?:has been|was|is)|you (?:have been|are)) (?:permanently |temporarily )?(?:banned|suspended)\b/i.test(text)
+      || /^(?:account|user) (?:banned|suspended)\b/i.test(text.trim()))));
+}
+
 export function hasPromptPolicySignal(value: unknown) {
   const text = typeof value === 'string' ? value : JSON.stringify(value) ?? '';
   return /\b(?:prompt[ _-]policy[ _-](?:refused|violation)|content[ _-](?:policy[ _-](?:refused|violation)|filter(?:ed)?))\b/i.test(text)
+    || /\b(?:prompt (?:was )?(?:refused|blocked|rejected)|refused (?:the|this) prompt)\b/i.test(text)
     || /^content_policy$/i.test(text.trim())
     || /"(?:code|type)"\s*:\s*"content_policy"/i.test(text)
     || /\bfree mode is only available through the freebuff CLI\b/i.test(text);
@@ -47,6 +74,7 @@ export function classifyHttpFailure(options: {
   message?: string;
   retryAfter?: number;
   paymentAsRefusal?: boolean;
+  accountBanned?: boolean;
   endpointLabel?: SafeDiagnosticMetadata['endpointLabel'];
   httpMethod?: SafeDiagnosticMetadata['httpMethod'];
   failureReason?: SafeDiagnosticMetadata['failureReason'];
@@ -62,6 +90,7 @@ export function classifyHttpFailure(options: {
     ...(options.httpMethod ? { httpMethod: options.httpMethod } : {}),
     ...(options.failureReason ? { failureReason: options.failureReason } : {})
   };
+  if (options.accountBanned) return new AccountBanError(diagnostics);
   const error = new SourceError(
     code,
     options.message ?? `${options.source} returned HTTP ${options.status}`,

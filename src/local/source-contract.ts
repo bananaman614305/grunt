@@ -606,6 +606,8 @@ export interface Source {
   available(signal?: AbortSignal): Promise<boolean>;
   // A routed request was refused for this account within the last few minutes: automatic routing skips it.
   accountRefused?(): boolean;
+  // This machine has an explicit account ban on record.
+  accountBanned?(): boolean;
   // The provider rejected the saved key, but the route still answers without it; status asks for a new sign-in.
   signInRejected?(): boolean;
   // When that refusal stops keeping the route out (undefined when no routed refusal is on record).

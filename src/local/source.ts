@@ -13,7 +13,7 @@ import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
 import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, outputTruncation, quotaHintSeconds, toolHold, withRoutingWorkload } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
-import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
+import { AccountBanError, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { StickyRouter } from './routing.js';
 import type { PiTrialPolicy, RoutingOptions } from './routing.js';
@@ -292,7 +292,7 @@ export class Sources {
     const source = this.sources.find(source => source.id === id);
     const automatic = !request || request.model === 'grunt' || request.model !== id;
     const maxInputTokens = source && request && request.model !== id ? this.observation.inputLimit(source) : Infinity;
-    return source !== undefined && (!request || !source.acceptsRequest || source.acceptsRequest(request))
+    return source !== undefined && !source.accountBanned?.() && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
       && (!request || maxInputTokens === Infinity || estimatedInputTokens(request) <= maxInputTokens)
       && !this.disabledModels.has(id) && !this.pending.has(id) && router !== undefined && router.listed(id)
@@ -324,7 +324,7 @@ export class Sources {
   observationRoutes() {
     const router = this.registeredRouter, snapshot = this.status(false);
     return snapshot.sources.map(row => {
-      const cooldown = router?.cooldown(row.id, false);
+      const cooldown = row.accountBanned ? undefined : router?.cooldown(row.id, false);
       return { ...row, retired: router?.retired(row.id) ?? false,
         cooldown: cooldown && cooldown.until > snapshot.updatedAt
           ? { until: Number.isFinite(cooldown.until) ? cooldown.until : null, reason: cooldown.code ?? null }
@@ -404,6 +404,18 @@ export class Sources {
       if (advertised) row.sellerQuota = { ...advertised };
       const entry = maintenance?.[row.id];
       if (entry) row.maintenance = { ...entry };
+      if (source?.accountBanned?.()) {
+        row.state = 'unavailable';
+        row.routable = false;
+        row.toolRoutable = false;
+        row.probeFresh = false;
+        row.accountBanned = true;
+        row.errorCode = 'refused';
+        row.failureCause = 'banned';
+        row.detail = `account banned by provider. Run usegrunt add ${row.id} to sign in again`;
+        delete row.retryAt;
+        delete row.toolRetryAt;
+      }
     }
     return this.observation.refreshPoolState(snapshot);
   }
@@ -526,7 +538,7 @@ export class Sources {
   }
   async models() {
     const available = await Promise.all(this.sources.map(async s => {
-      if (this.retired(s.id) || this.pending.has(s.id) || this.router && !this.unrouted(s.id) && !this.router.listed(s.id)) return null;
+      if (s.accountBanned?.() || this.retired(s.id) || this.pending.has(s.id) || this.router && !this.unrouted(s.id) && !this.router.listed(s.id)) return null;
       const available = await this.available(s).catch(error => {
         if (error instanceof SourceError && error.code === 'timeout') return false;
         throw error;
@@ -624,9 +636,10 @@ export class Sources {
   }
   private async route(request: ModelRequest, signal: AbortSignal, skipped: Map<string, RouteSkip>): Promise<Completion> {
     signal.throwIfAborted();
+    const namedSource = this.sources.find(source => source.id === request.model);
     // Automatic selection translates function tools only. Naming a source keeps
     // that source's own behavior (OpenCode and Codex run their own tools).
-    if (request.model === 'grunt' || !this.sources.some(source => source.id === request.model)) {
+    if (request.model === 'grunt' || !namedSource) {
       const unsupported = unsupportedToolTypes(request);
       if (unsupported.length) throw new RequestError(`Unsupported tool type${unsupported.length > 1 ? 's' : ''}: ${unsupported.join(', ')}. Grunt accepts function tools only; remove the hosted tool from the client (for Codex, set web_search = "disabled").`);
       const throttled = effectiveReasoningEffort(request, true);
@@ -647,7 +660,11 @@ export class Sources {
       this.observeRoute(request.model, 'retired', true);
       throw new SourceError('refused', `${request.model}: free offer is retired`);
     }
-    if (this.sources.find(source => source.id === request.model)?.respectQuotaCooldown) {
+    if (namedSource?.accountBanned?.()) {
+      this.observeRoute(namedSource.id, 'unavailable', true);
+      throw new AccountBanError();
+    }
+    if (namedSource?.respectQuotaCooldown) {
       await this.observation.refreshRoutingHistory();
       signal.throwIfAborted();
       const remaining = this.observation.quotaRetryAt(request.model) - (this.routing?.now ?? Date.now)();
@@ -661,7 +678,7 @@ export class Sources {
         this.observeRoute(request.model, 'pending_setup', true);
         throw new SourceError('upstream', `${request.model} setup is still in progress`);
       }
-      const source = this.sources.find(source => source.id === request.model);
+      const source = namedSource;
       if (!source) throw new SourceError('not_installed', `No source for model ${this.safeModel(request.model)}`);
       if (this.router && !this.router.listed(source.id)) throw new SourceError('refused', `${request.model} is not in the current provider registry`);
       const payload = this.router && !this.router.supportsInput(source.id, true) ? textOnlyImageHistory(request) : request;
@@ -725,7 +742,7 @@ export class Sources {
         skipped.set(source.id, { detail: 'no scored model admitted for this Pi request' });
         continue;
       }
-      const blocked = toolBlock ?? (imageUnsupported && !textRequest ? 'input_unsupported'
+      const blocked = source.accountBanned?.() ? 'unavailable' : toolBlock ?? (imageUnsupported && !textRequest ? 'input_unsupported'
         : automatic && this.retired(source.id) ? 'retired'
         : chain && !chain.listed(source.id) ? 'not_listed'
         : chain && this.disabledModels.has(source.id) ? 'disabled'

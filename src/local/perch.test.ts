@@ -19,7 +19,7 @@ import { Perch, PERCH_VERSION, PERCH_MODEL_ID, PERCH_MODEL_LABEL, PERCH_NPM_INTE
 import { openPerchACP, runPerchCommand, runPerchMemorySettings, verifyPerchCoreFiles } from './perch-process.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { SourceError, Sources } from './source.js';
-import { withAvailabilityFailureCapture } from './provider-error.js';
+import { AccountBanError, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
 
 let directory: string;
 const own: Perch[] = [];
@@ -297,6 +297,26 @@ it('bounds ACP messages, correlates replies and blocks server requests without e
   const script = join(directory, 'acp.cjs'); await writeFile(script, `let p='';process.stdin.on('data',b=>{p+=b;let n;while((n=p.indexOf('\\n'))>=0){const j=JSON.parse(p.slice(0,n));p=p.slice(n+1);if(j.method==='danger')process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:900,method:'session/request_permission',params:{}})+'\\n');else process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:j.id,result:{ok:true}})+'\\n')}});`);
   const client = await openPerchACP(script, { cwd: directory, env: {}, signal: AbortSignal.timeout(1000) });
   expect(await client.request('initialize', {})).toEqual({ ok: true }); await expect(client.request('danger', {})).rejects.toMatchObject({ code: 'refused' }); await client.close();
+});
+it('preserves an ACP account ban while keeping account details private', async () => {
+  const script = join(directory, 'acp-ban.cjs');
+  await writeFile(script, `require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method } = JSON.parse(line);
+  const errors = {
+    ban: { code: 403, data: { code: 'account_suspended' }, message: 'Account suspended: private@example.test' },
+    prompt: { code: 403, data: { code: 'content_policy' }, message: 'The prompt contains a banned word' },
+    limit: { code: 429, message: 'User rate limited' }
+  };
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: errors[method] }) + '\\n');
+});`);
+  const client = await openPerchACP(script, { cwd: directory, env: {}, signal: AbortSignal.timeout(2000) });
+  try {
+    const banned = await client.request('ban', {}).catch(error => error as unknown);
+    expect(banned).toBeInstanceOf(AccountBanError);
+    expect(banned).toMatchObject({ message: 'provider banned this account', diagnostics: { httpStatus: 403 } });
+    await expect(client.request('prompt', {})).rejects.toBeInstanceOf(PromptPolicyRefusal);
+    await expect(client.request('limit', {})).rejects.toMatchObject({ code: 'quota' });
+  } finally { await client.close(); }
 });
 it('cancels only its owned ACP process group and leaves unrelated processes alive', async () => {
   const unrelated = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
