@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.56 — 2026-12-08
+
+- Keep Pi working through provider trouble: resume on Pi's flattened Grunt 429 with 5/15/45-second backoff while checking route readiness, and treat an empty length stop on a one-token request as a compaction signal instead of a provider failure, so it no longer cools routes (#434).
+
 ## 0.10.55 — 2026-12-08
 
 - Fix mid-session stalls: attempts Grunt cancels no longer cool a route, large coding turns get enough time for a slow first reply, active streams clear the first-output deadline, and Pi waits out an all-routes cooldown and resumes instead of ending the turn (#432).
