@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## 0.10.53 — 2026-12-07
+
+- Make MillionSeek a coding route: its upstream agent's tool calls are translated by capability onto the client's own declared tools (Pi, Claude Code and others), verified with live Pi and Claude Code coding turns (#426, `28dfea6`).
+- Forward native tool calls through BeatAPI and Hermes (#423, `2ef2cdd`).
+- Publish Zro, Token Harbor and Runcrate as migrated OpenAI routes (#421, `ce53cb8`).
+- Remove the policy-refusal line from AGENTS.md (#424, `c1294c4`).
+
 ## 0.10.52 — 2026-12-07
 
 - Forward native tool calls for Cloudflare (Gemma 4), EXAONE and Mistral Vibe, verified with live qualification and real Pi coding turns (#419, `5bbdca1`).
