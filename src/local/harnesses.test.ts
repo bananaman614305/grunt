@@ -317,6 +317,11 @@ it.each([
   '402: {"type":"pool_exhausted","code":"globally_exhausted"}',
   '429: {"type":"pool_exhausted","code":"globally_exhausted"}',
   '429: {"type":"server_error","code":"quota"}',
+  '429: {"type":"server_error","code":"quota","message":"No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets. Pi needs a scored model to continue","request_bytes":151835}',
+  '429 No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets. Pi needs a scored model to continue',
+  '429: No eligible adapter is available; finish setup or retry after quota resets',
+  '429 Every eligible tool-capable adapter is paced or busy in Grunt (a local limit, not provider quota); retry after the wait',
+  '429 5 adapters skipped or refused this prompt because it exceeds the route context or size limit; the other eligible adapters are cooling down or limited; retry after the reset',
   '504: {"type":"server_error","code":"timeout","message":"Failed-attempt recovery budget (45s) exhausted after 2 routes"}'
 ])('Pi queues one follow-up after a route becomes available for %s', async errorMessage => {
   vi.useFakeTimers();
@@ -338,6 +343,7 @@ it.each([
   await end({ messages: [{ ...exhausted, errorMessage: '402: {"type":"billing_error"}' }] }, ctx);
   await end({ messages: [{ ...exhausted, errorMessage: '429: {"type":"rate_limit_error","code":"quota"}' }] }, ctx);
   await end({ messages: [{ ...exhausted, errorMessage: '429: {"type":"server_error","code":"upstream"}' }] }, ctx);
+  await end({ messages: [{ ...exhausted, errorMessage: '429 Too Many Requests' }] }, ctx);
   await end({ messages: [{ ...exhausted, errorMessage: '504: {"type":"server_error","code":"timeout","message":"Named provider timed out"}' }] }, ctx);
   expect(fetcher).not.toHaveBeenCalled();
   const status = Promise.withResolvers<Response>();
@@ -728,15 +734,16 @@ it('Pi resume filter rejects a byte-capped route when tool schemas push the wire
 });
 
 it.each([
-  { status: 429, terminal: true, sizeLimited: false },
-  { status: 429, terminal: false, sizeLimited: false },
-  { status: 429, terminal: false, sizeLimited: true }
-])('Pi resumes the same session after Grunt HTTP $status (exhausted pool: $terminal, size-limited route: $sizeLimited)', async ({ status, terminal, sizeLimited }) => {
+  { scenario: 'global exhaustion', terminal: true, sizeLimited: false, scoredUnavailable: false },
+  { scenario: 'transient exhaustion', terminal: false, sizeLimited: false, scoredUnavailable: false },
+  { scenario: 'scored model unavailable', terminal: false, sizeLimited: false, scoredUnavailable: true },
+  { scenario: 'size-limited backup', terminal: false, sizeLimited: true, scoredUnavailable: false }
+])('Pi resumes the same session after Grunt HTTP 429 ($scenario)', async ({ terminal, sizeLimited, scoredUnavailable }) => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-exhaustion-'));
   const requests: Array<{ session: string | null; userText: string[]; statusReads: number; at: number }> = [];
   const statusReads: PoolSnapshot[] = [];
-  let firstStatus: number | undefined;
+  let firstResponse: Response | undefined;
   let resetsAt: number | undefined;
   const retryAfter = 2;
   const otherRoute: Source = sizeLimited ? {
@@ -748,17 +755,20 @@ it.each([
     complete: vi.fn(async () => ({ text: 'Public route answered' }))
   };
   const registry = admitListed({ ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ['kilo', 'zro'].includes(adapter.id)) });
-  const pool = new Sources([otherRoute, { id: 'zro', supportsFunctionTools: true,
+  const scoredRoute: Source = { id: 'zro', supportsFunctionTools: true,
     available: async () => resetsAt === undefined || Date.now() >= resetsAt,
     complete: async () => {
       if (resetsAt === undefined) {
         resetsAt = Date.now() + retryAfter * 1000;
         if (sizeLimited) throw new SourceError('quota', 'Fixture quota exhausted', retryAfter);
+        if (scoredUnavailable) throw new SourceError('upstream', 'No usable output before the length limit', undefined, undefined, { failureReason: 'length' });
         throw new PoolExhaustedError('Fixture pool exhausted', { terminal, retryAfter });
       }
       if (Date.now() < resetsAt) throw new Error('Pi requested the model before the fixture cooldown expired');
       return { text: 'Resumed on the recovered route' };
-    } }], sizeLimited ? { registry: () => registry } : undefined);
+    } };
+  const pool = new Sources(scoredUnavailable ? [scoredRoute] : [otherRoute, scoredRoute],
+    sizeLimited || scoredUnavailable ? { registry: () => registry } : undefined);
   const prompt = sizeLimited ? 'Do the original task. ' + 'This prompt needs a larger route. '.repeat(8).trim() : 'Do the original task.';
   let app: ReturnType<typeof createLocalApp>;
   const server = serve({ hostname: '127.0.0.1', port: 0, fetch: async (request, env) => {
@@ -773,7 +783,7 @@ it.each([
     }
     const response = await app.fetch(request, env);
     if (path === '/v1/status') statusReads.push(await response.clone().json() as PoolSnapshot);
-    if (path === '/v1/chat/completions') firstStatus ??= response.status;
+    if (path === '/v1/chat/completions' && !firstResponse) firstResponse = response.clone();
     return response;
   } });
   try {
@@ -781,7 +791,7 @@ it.each([
     const address = server.address();
     if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
     app = createLocalApp(pool, { cwd: dir, port: address.port });
-    await pool.available(otherRoute);
+    await pool.available(scoredUnavailable ? scoredRoute : otherRoute);
     const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
     await configurePi(address.port, { env });
     await writeFile(join(dir, 'settings.json'), JSON.stringify({ retry: { enabled: false } }));
@@ -798,7 +808,13 @@ it.each([
       child.on('error', error => { clearTimeout(timer); reject(error); });
       child.on('close', code => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
     });
-    expect(firstStatus).toBe(status);
+    expect(firstResponse?.status).toBe(429);
+    expect(firstResponse?.headers.get('retry-after')).toBe(scoredUnavailable ? '1' : String(retryAfter));
+    if (scoredUnavailable) expect(await firstResponse?.json()).toEqual({ error: {
+      type: 'server_error', code: 'quota',
+      message: 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets. Pi needs a scored model to continue',
+      request_bytes: expect.any(Number)
+    } });
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain('Resumed on the recovered route');
     expect(requests.slice(1).filter(request => request.at < resetsAt!)).toHaveLength(0);
@@ -808,13 +824,17 @@ it.each([
     expect(statusReads).toHaveLength(2);
     const [limited, recovered] = statusReads;
     const route = (snapshot: PoolSnapshot) => snapshot.sources.find(source => source.id === 'zro');
-    const other = limited!.sources.find(source => source.id === otherRoute.id);
-    expect(other).toMatchObject({ routable: true, supportsFunctionTools: true });
-    expect(other!.acceptsPrivateContext ?? true).toBe(sizeLimited);
-    expect(route(limited!)).toMatchObject({ state: 'limited', routable: false, retryAt: expect.any(Number) });
-    const retryAt = route(limited!)!.retryAt!;
-    expect(limited!.updatedAt).toBeLessThan(retryAt);
-    expect(recovered!.updatedAt).toBeGreaterThanOrEqual(retryAt);
+    if (scoredUnavailable) {
+      expect(route(limited!)).toMatchObject({ toolRoutable: true });
+    } else {
+      const other = limited!.sources.find(source => source.id === otherRoute.id);
+      expect(other).toMatchObject({ routable: true, supportsFunctionTools: true });
+      expect(other!.acceptsPrivateContext ?? true).toBe(sizeLimited);
+      expect(route(limited!)).toMatchObject({ state: 'limited', routable: false, retryAt: expect.any(Number) });
+      const retryAt = route(limited!)!.retryAt!;
+      expect(limited!.updatedAt).toBeLessThan(retryAt);
+      expect(recovered!.updatedAt).toBeGreaterThanOrEqual(retryAt);
+    }
     expect(route(recovered!)).toMatchObject({ state: 'available', routable: true });
     expect(requests.map(request => request.statusReads)).toEqual([0, 2]);
     expect(otherRoute.complete).not.toHaveBeenCalled();

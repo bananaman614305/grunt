@@ -11,7 +11,7 @@ import { applyEdits, modify, parse } from 'jsonc-parser';
 import { SIGNUP_CONSENTS, signupMcp } from './signup-mcp.js';
 import type { SignupAgent } from './signup-mcp.js';
 import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
-import { SourceError } from './source-contract.js';
+import { NO_TOOL_SOURCE, SourceError } from './source-contract.js';
 import { missingBinaryMessage } from './dependency-hints.js';
 import { bundlePiAudit, PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
 
@@ -455,8 +455,8 @@ function resolveGruntBaseUrl(ctx) {
 }
 
 function gruntRouteError(message) {
-  // Pi's OpenAI client may flatten the JSON error when Retry-After exceeds its
-  // own wait limit. The local status endpoint still has the route deadlines.
+  // Pi can report the structured error or flatten it to the message alone.
+  // The local status endpoint still has the route deadlines.
   const text = message ?? '';
   const detail = text.replace(/^Server requested \\d+s retry delay \\(max: \\d+s\\)\\. /, '');
   const prefix = /^(402|429|504)(?:: *| +)/.exec(detail);
@@ -473,8 +473,15 @@ function gruntRouteError(message) {
         || status === '429' && error?.type === 'server_error' && error.code === 'quota';
     return unavailable ? error : null;
   } catch {
-    return status === '504' && recoveryTimeout.test(bodyText)
-      || status === '429' && (detail !== text || bodyText.startsWith('Grunt pool globally exhausted:')) ? {} : null;
+    if (status === '504' && recoveryTimeout.test(bodyText)) return {};
+    if (status !== '429') return null;
+    const unavailable = detail !== text
+      || bodyText.startsWith('Grunt pool globally exhausted:')
+      || bodyText.startsWith(${JSON.stringify(NO_TOOL_SOURCE)})
+      || bodyText.startsWith('No eligible adapter is available; finish setup or retry after quota resets')
+      || /^Every eligible (?:tool-capable )?adapter is paced or busy in Grunt /.test(bodyText)
+      || /; the other (?:eligible|tool-capable) adapters are cooling down or limited; retry after the reset/.test(bodyText);
+    return unavailable ? {} : null;
   }
 }
 
