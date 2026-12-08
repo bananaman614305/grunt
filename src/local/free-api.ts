@@ -1,5 +1,6 @@
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { configRoot } from '../brand.js';
+import { bundledRegistry, findBundledOpenAiRoute } from '../registry.js';
 import { constants } from 'node:fs';
 
 import { join } from 'node:path';
@@ -16,11 +17,16 @@ import { attachCredentialFingerprint } from './dead-key.js';
 
 // Low-level pinned clients. Production wrappers add provider-specific access
 // receipts, quota checks and data-sharing consent before enabling a route.
-export const FREE_API_PROVIDERS = {
-  zro: { model: 'deepseek-v4.1-flash', prefix: '/v1' },
+const registryPins: Readonly<Record<string, { model: string; prefix: string }>> =
+  Object.fromEntries(bundledRegistry.adapters.flatMap(adapter => {
+    const api = bundledRegistry.openAiMigrations?.[adapter.id];
+    return findBundledOpenAiRoute(adapter.id) && adapter.model && api
+      ? [[adapter.id, { model: adapter.model, prefix: api.apiPath.replace(/\/chat\/completions$/u, '') }]]
+      : [];
+  }));
+
+const standalonePins = {
   amd: { model: 'DeepSeek-V4.1-Flash', prefix: '/radeon/api/v1' },
-  tokenharbor: { model: 'deepseek-v4.1-flash:free', prefix: '/v1' },
-  runcrate: { model: 'deepseek-ai/DeepSeek-V4.1-Flash', prefix: '/v1' },
   livekit: { model: 'deepseek-ai/deepseek-v4.1-flash', prefix: '/v1' },
   nous: { model: 'qwen/qwen4-max:free', prefix: '/v1' },
   crowllm: { model: 'glm-5.3-flash:free', prefix: '/v1' },
@@ -29,7 +35,8 @@ export const FREE_API_PROVIDERS = {
   cloudflare: { model: '@cf/google/gemma-4-26b-a4b-it', prefix: '/v1' },
   gemini: { model: 'gemini-3.5-flash-lite', prefix: '/v1beta/openai' }
 } as const;
-export type FreeApiProvider = keyof typeof FREE_API_PROVIDERS;
+export const FREE_API_PROVIDERS = Object.assign({}, registryPins, standalonePins);
+export type FreeApiProvider = string;
 export interface FreeApiGrant { base_url: string; token: string }
 // Official API metadata maps deepseek-flash to DeepSeek-V4.1-Flash:
 // https://api-docs.deepseek.com/api/list-models/ . Other aliases below are the
@@ -42,7 +49,7 @@ export function isDeepSeekV41Model(value: unknown): boolean {
 const directory = () => configRoot();
 function providerName(value: string): FreeApiProvider {
   if (!Object.hasOwn(FREE_API_PROVIDERS, value)) throw new Error('Unsupported free API provider');
-  return value as FreeApiProvider;
+  return value;
 }
 function validateGrant(value: unknown): FreeApiGrant {
   const grant = value as Partial<FreeApiGrant> | null;
@@ -97,7 +104,7 @@ export class FreeApi implements Source {
   } = {}) {
     this.id = options.endpoint ? provider : providerName(provider);
   }
-  private get spec() { return FREE_API_PROVIDERS[providerName(this.id)]; }
+  private get spec() { return FREE_API_PROVIDERS[providerName(this.id)]!; }
   private grant() { return (this.options.loadGrant?.() ?? readFreeApiGrant(providerName(this.id), this.options.directory)).then(validateGrant); }
   // Availability here means private access is configured. Only the live probe
   // establishes whether the provider will serve the requested free model.

@@ -8,10 +8,9 @@ import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
-// Only model-gate-aware clients fetch this projection: it carries the model
-// records and every adapter, including trial models. Released clients keep using
-// the v7 or an earlier projection, which list only models they may give full weight.
-export const REGISTRY_URL = 'https://grunt.run/v8/registry.json';
+// V9 carries first-class declarative descriptors for migrated model APIs.
+export const REGISTRY_URL = 'https://grunt.run/v9/registry.json';
+const PREVIOUS_REGISTRY_URL = 'https://grunt.run/v8/registry.json';
 // Synchronous read of the private cached registry when newer than the bundle,
 // so synced adapters are recognized before they ship in a release bundle.
 export function readEffectiveRegistry(directory: string): Registry {
@@ -32,6 +31,7 @@ export function readEffectiveRegistry(directory: string): Registry {
 export class RegistrySync {
   current: Registry = structuredClone(bundledRegistry);
   private etag: string | undefined;
+  private etagFeed: 8 | 9 = 9;
   // Permit one same-timestamp upgrade from an older published projection.
   private legacyFeed: 1 | 2 | 3 | 4 | 'canonical' | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -73,10 +73,11 @@ export class RegistrySync {
       const registry = validateRegistry(saved.registry);
       if (registry.modelFamilies && this.accepts(registry)) {
         this.current = registry;
-        if (this.options.url || saved.feed === 8 || saved.feed === 7 || saved.feed === 6 || saved.feed === 5) this.legacyFeed = undefined;
+        if (this.options.url || saved.feed === 9 || saved.feed === 8 || saved.feed === 7 || saved.feed === 6 || saved.feed === 5) this.legacyFeed = undefined;
         else if (saved.feed === 'canonical' || saved.feed === 4 || saved.feed === 3 || saved.feed === 2) this.legacyFeed = saved.feed;
         else this.legacyFeed = 1;
-        this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 8) && typeof saved.etag === 'string' ? saved.etag : undefined;
+        this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 9 || saved.feed === 8) && typeof saved.etag === 'string' ? saved.etag : undefined;
+        this.etagFeed = !this.options.url && saved.feed === 8 ? 8 : 9;
       }
     } catch { /* A missing or damaged cache uses the packaged registry. */ }
     this.options.changed?.(this.current);
@@ -87,18 +88,25 @@ export class RegistrySync {
   }
   private async refresh() {
     try {
-      const response = await (this.options.fetcher ?? fetch)(this.options.url ?? REGISTRY_URL, {
-        headers: this.etag ? { 'If-None-Match': this.etag } : {}, redirect: 'error',
-        signal: AbortSignal.any([this.controller.signal, AbortSignal.timeout(10000)])
+      const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10000)]);
+      const request = (url: string, feed: 8 | 9) => (this.options.fetcher ?? fetch)(url, {
+        headers: this.etag && this.etagFeed === feed ? { 'If-None-Match': this.etag } : {}, redirect: 'error', signal
       });
+      let feed: 8 | 9 = 9;
+      let response = await request(this.options.url ?? REGISTRY_URL, feed);
+      if (!this.options.url && response.status === 404) {
+        await response.body?.cancel();
+        feed = 8;
+        response = await request(PREVIOUS_REGISTRY_URL, feed);
+      }
       if (response.status === 200) {
         const source = validateRegistry(await response.json());
         if (!source.modelFamilies) throw new Error('Missing global model allowlist');
         const registry = this.options.url ? source : publishedRegistry(source);
         if (!this.accepts(registry, true)) throw new Error('Registry unavailable');
         const etag = response.headers.get('ETag') ?? undefined;
-        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: this.options.url ? 'canonical' : 8 }));
-        this.current = registry; this.etag = etag; this.legacyFeed = undefined;
+        await writePrivateFileAtomic(join(this.options.directory, 'registry.json'), JSON.stringify({ registry, etag, feed: this.options.url ? 'canonical' : feed }));
+        this.current = registry; this.etag = etag; this.etagFeed = feed; this.legacyFeed = undefined;
         this.options.changed?.(registry);
       } else if (response.status !== 304) {
         await response.body?.cancel();

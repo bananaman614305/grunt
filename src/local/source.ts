@@ -389,7 +389,7 @@ export class Sources {
       );
       const policy = quotaPolicyFor(row.id, this.routing?.registry());
       if (policy) row.quotaPolicy = policy;
-      const refillAt = scheduledQuotaRefill(row.id, snapshot.updatedAt);
+      const refillAt = scheduledQuotaRefill(row.id, snapshot.updatedAt, policy);
       if (refillAt !== undefined) row.scheduledQuotaRefillAt = refillAt;
       const window = source?.quotaWindow?.();
       if (window) row.quotaWindow = { ...window };

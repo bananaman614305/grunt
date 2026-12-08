@@ -29,8 +29,8 @@ import { declarativeDataSharingPolicy, dataSharingAccepted } from './data-sharin
 import { diagnosticFetch, extractNetworkCode, observeAttemptDispatch, observeServedModel, recordTransport } from './diagnostic-types.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import type { FreeApiGrant } from './free-api.js';
-import { FreeApi, isDeepSeekV41Model } from './free-api.js';
-import { verifiedDeepSeekFetch } from './deepseek-response.js';
+import { FreeApi } from './free-api.js';
+import { servedModelCheck, verifiedModelFetch } from './deepseek-response.js';
 import { ModelNotFound, modelNotFound, preferredLiveModel } from './model-catalog.js';
 import { MetadataFlights } from './metadata-flight.js';
 import { millionSeekFunctionTools, millionSeekHistory, millionSeekReply } from './millionseek-tools.js';
@@ -719,9 +719,10 @@ export class DeclarativeApi implements Source {
     }), signal, rejected !== undefined || hasStaleContextRecheck(adapter, this.options.registry?.()));
     const { data } = body;
     if (!Array.isArray(data)) return;
+    const verify = servedModelCheck(config);
     const liveRows = data.map(object).filter(row => {
       if (typeof row.id !== 'string' || row.id === rejected) return false;
-      if (config.modelAttestation === 'deepseek-v4.1' && !isDeepSeekV41Model(row.id)) return false;
+      if (verify && !verify(row.id)) return false;
       // Runcrate publishes list prices. Its verified account grant determines which requests are free.
       if (!servesEnoughContext(row, this.id)) return false;
       if (config.billingChecks?.length && adapter.declarative.zeroPriceCheck === 'none') return true;
@@ -777,7 +778,7 @@ export class DeclarativeApi implements Source {
     if (request.model === 'grunt' && ceiling !== undefined && estimatedInputTokens(request) > ceiling) {
       throw new CatalogSizeRefusal(`${this.id} request exceeds its model context limit`);
     }
-    const attested = config.modelAttestation === 'deepseek-v4.1';
+    const verify = servedModelCheck(config);
     const clientKey = JSON.stringify([declarativeFingerprint(adapter), model]);
     if (this.compatibleClient && this.compatibleClient.key !== clientKey) {
       const previous = this.compatibleClient;
@@ -797,7 +798,7 @@ export class DeclarativeApi implements Source {
         namedToolChoiceAsRequired: this.id === 'cloudflare',
         ...(adapter.declarative.reasoning ? { reasoning: adapter.declarative.reasoning } : {}),
         ...((this.options.timeout ?? adapter.declarative.timeoutMs) !== undefined ? { timeout: this.options.timeout ?? adapter.declarative.timeoutMs } : {}),
-        ...(attested ? { fetcher: verifiedDeepSeekFetch(this.options.fetcher), verifyModel: isDeepSeekV41Model }
+        ...(verify ? { fetcher: verifiedModelFetch(verify, this.options.fetcher), verifyModel: verify }
           : { ...(this.options.fetcher ? { fetcher: this.options.fetcher } : {}), verifyModel: value => value === model })
       })
     };

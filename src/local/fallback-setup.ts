@@ -4,7 +4,7 @@ import { bootstrapKilo, BrowserSquire, setup } from './setup.js';
 import type { SetupSquire } from './setup.js';
 import type { SignupAgent } from './signup-mcp.js';
 import { parallelMap, SETUP_CONCURRENCY } from './parallel.js';
-import { bundledRegistry, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
+import { bundledRegistry, findBundledOpenAiRoute, resolveRegistryMigrations, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isRegistryRetired } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { openCodeApp, verifyOpenCode } from './opencode-app.js';
 import { SourceError } from './source-contract.js';
@@ -41,11 +41,6 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
     success: 'Reflection Beam: anonymous free access verified',
     failure: 'Reflection Beam free check failed; other routes remain available.'
   },
-  zro: {
-    connect: 'always', requireRuns: true,
-    success: 'Zro: daily free DeepSeek V4.1 Flash access connected through Squire',
-    failure: 'Zro setup incomplete. Rerun usegrunt setup to resume; other routes remain available.'
-  },
   fikra: {
     connect: 'pass', passBackground: true, passApproved: true,
     failure: 'fikra: temporary free setup pending; other routes remain available.'
@@ -65,16 +60,6 @@ const FALLBACK_SPECS: Record<string, FallbackProviderSpec> = {
   numes: {
     connect: 'pass', passBackground: true, passApproved: true,
     failure: 'Numes free setup is pending. Run usegrunt add numes to retry; other routes remain available.'
-  },
-  tokenharbor: {
-    connect: 'always', requireRuns: true, passApproved: true,
-    success: 'Token Harbor: approved free DeepSeek V4.1 Flash access connected through Squire',
-    failure: 'Token Harbor setup incomplete or data sharing not approved. Run usegrunt setup to finish; other routes remain available.'
-  },
-  runcrate: {
-    connect: 'always', requireRuns: true, passApproved: true,
-    success: 'Runcrate: GitHub-verified weekly free DeepSeek V4.1 Flash access connected through Squire',
-    failure: reason => `Runcrate free setup incomplete (${reason}); rerun usegrunt setup to resume. Other routes remain available.`
   },
   'mistral-vibe': {
     connect: 'always', passApproved: true,
@@ -290,7 +275,14 @@ export async function setupFallbacks(options: {
             return;
           }
           const declarative = currentRegistry.adapters.find(adapter => adapter.id === id);
-          const task = tasks[id] ?? (isDeclarativeAdapter(declarative) || isDeclarativeAppAdapter(declarative) || id === 'gemini' ? async () => { try {
+          const notice = findBundledOpenAiRoute(id)?.setupNotice;
+          const compatible = isDeclarativeAdapter(declarative) ? declarative.declarative.compatibleApi : undefined;
+          const configuredSetup = notice && compatible?.setup ? () => runSpec(id, {
+            connect: 'always', requireRuns: true, passApproved: !compatible.noConsent,
+            success: notice.success,
+            failure: reason => notice.failure.replace('{reason}', () => String(reason))
+          }) : undefined;
+          const task = tasks[id] ?? configuredSetup ?? (isDeclarativeAdapter(declarative) || isDeclarativeAppAdapter(declarative) || id === 'gemini' ? async () => { try {
             await (options.setupProvider ?? setup)(options.notify, [id], { squire: squire as SetupSquire, directory: options.directory,
               connect, background: reuseOnly, dataSharingApproved: approved, ...reuseOpt,
               ...(options.registry ? { registry: options.registry } : {}),

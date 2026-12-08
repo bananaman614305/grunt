@@ -11,6 +11,7 @@ it("tracks only the local app, packaged skill, proof adapters, static site, regi
   files.add("docs/providers/adapter-migration.md");
   files.add("registry/models.json");
   files.add("registry/mcp-tool-proxies.json");
+  files.add("registry/openai-routes.json");
   files.add("registry/v5-apps.json");
   files.add("proof/opencode-acceptance.mjs");
   files.add("proof/opencode-acceptance-request.json");

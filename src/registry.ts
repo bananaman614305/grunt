@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
 import { benchmarkRejects, dispatchGate, findModelRecord, gradeModel, MIN_SERVED_CONTEXT, modelRecordWarnings, readModelRecords, servedContextReading, type ModelRecord, type ModelVerdict } from './model-gate.js';
+import { isQuotaPolicy, type QuotaPolicy } from './quota-policy-schema.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
 export const DECLARATIVE_APP_INSTALL = 'declarative:app';
@@ -93,6 +94,7 @@ export interface DeclarativeBillingCheck {
 // Existing OpenAI-compatible routes retain their wire and completion contracts.
 export interface DeclarativeCompatibleApi {
   modelAttestation?: 'deepseek-v4.1';
+  servedModelAliases?: string[];
   preserveFinish?: boolean;
   reportStream?: boolean;
   liveHealthProbe?: boolean;
@@ -154,6 +156,7 @@ export interface DeclarativeOpenAiConfig {
   vaultService?: string;
   implicitConsent?: boolean;
   compatibleApi?: DeclarativeCompatibleApi;
+  quotaPolicy?: QuotaPolicy;
   freeOfferGate?: DeclarativeFreeOfferGate;
   anonymousGateway?: 'kilo';
   reasoning?: DeclarativeReasoningConfig;
@@ -493,7 +496,7 @@ export const DECLARATIVE_FIELDS = [
   'minContextLength', 'account', 'catalog', 'dailyQuotaError', 'publicContextOnly', 'directKeyPrefix',
   'setupInstructions', 'setupKeyName', 'reuseAccountKey', 'requirePrimaryHost', 'vaultHosts', 'legacyCredential', 'vaultService',
   'streamFallback', 'relaxedStreamFinish', 'strictJsonFinish', 'timeoutMs', 'dailyQuota', 'preflightCacheMs', 'streamTiming',
-  'maxRequestBytes', 'verifyToolSchema', 'verifyTokenUsage', 'rejectResponseHeaders', 'implicitConsent', 'compatibleApi', 'freeOfferGate', 'anonymousGateway', 'reasoning'
+  'maxRequestBytes', 'verifyToolSchema', 'verifyTokenUsage', 'rejectResponseHeaders', 'implicitConsent', 'compatibleApi', 'quotaPolicy', 'freeOfferGate', 'anonymousGateway', 'reasoning'
 ] as const;
 export const DECLARATIVE_APP_FIELDS = ['execution', 'installer', 'auth', 'transport', 'mcpToolProxy', 'seedFiles', 'env', 'disclosure', 'policyVersion', 'policyUrl', 'name', 'timeoutMs'] as const;
 export const CANDIDATE_FIELDS = ['id', 'signup', 'hints', 'name', 'models', 'docs', 'notes', 'blockedGate'] as const;
@@ -723,6 +726,7 @@ export const DECLARATIVE_RULES = {
   vaultService: 'must contain a safe vault service name',
   implicitConsent: 'must be a boolean when provided',
   compatibleApi: 'must describe the verified OpenAI-compatible transport and access settings',
+  quotaPolicy: 'must describe a bounded quota schedule and link to its documentation',
   freeOfferGate: 'must describe a public HTTPS status endpoint and bounded allowance checks',
   anonymousGateway: 'must name a supported anonymous gateway transport',
   reasoning: 'must contain optional boolean history and param in reasoning_effort, thinking, or reasoning'
@@ -818,11 +822,17 @@ function freeOfferGateValid(value: unknown): boolean {
     });
 }
 
+function servedModelAliasesValid(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length >= 1 && value.length <= 64
+    && value.every(alias => typeof alias === 'string' && alias.length <= MODEL_MAX && /^[a-z0-9][a-z0-9._:/-]*$/u.test(alias))
+    && new Set(value).size === value.length;
+}
+
 function compatibleApiValid(value: unknown): boolean {
   const config = record(value);
   if (!config) return false;
   const fields = ['preserveFinish', 'reportStream', 'liveHealthProbe', 'noConsent'];
-  const keys = [...fields, 'modelAttestation', 'catalogAvailabilityPath', 'receipt', 'billingChecks', 'allowance', 'accountPath', 'dailyAllocationError', 'setup'];
+  const keys = [...fields, 'modelAttestation', 'servedModelAliases', 'catalogAvailabilityPath', 'receipt', 'billingChecks', 'allowance', 'accountPath', 'dailyAllocationError', 'setup'];
   const name = (value: unknown) => typeof value === 'string' && /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(value);
   const names = (value: unknown, max: number) => Array.isArray(value) && value.length > 0
     && value.length <= max && value.every(name) && new Set(value).size === value.length;
@@ -833,6 +843,7 @@ function compatibleApiValid(value: unknown): boolean {
   return Object.keys(config).every(key => keys.includes(key))
     && fields.every(key => config[key] === undefined || typeof config[key] === 'boolean')
     && (config.modelAttestation === undefined || config.modelAttestation === 'deepseek-v4.1')
+    && (config.servedModelAliases === undefined || config.modelAttestation === undefined && servedModelAliasesValid(config.servedModelAliases))
     && (config.catalogAvailabilityPath === undefined || safeApiPath(config.catalogAvailabilityPath))
     && (config.receipt === undefined || !!receipt && Object.keys(receipt).every(key => ['requiredTrue', 'allowPreviousCredential'].includes(key))
       && names(receipt.requiredTrue, 8) && (receipt.allowPreviousCredential === undefined || typeof receipt.allowPreviousCredential === 'boolean'))
@@ -911,6 +922,7 @@ export function declarativeErrors(value: unknown): RegistryError[] {
     && d.rejectResponseHeaders.every(header => typeof header === 'string' && HEADER_PATTERN.test(header)), 'rejectResponseHeaders');
   check(d.vaultService === undefined || typeof d.vaultService === 'string' && VAULT_SERVICE_PATTERN.test(d.vaultService), 'vaultService');
   check(d.compatibleApi === undefined || d.zeroPriceCheck === 'none' && compatibleApiValid(d.compatibleApi), 'compatibleApi');
+  check(d.quotaPolicy === undefined || isQuotaPolicy(d.quotaPolicy) && safePublicHttpsUrl(d.quotaPolicy.documentation), 'quotaPolicy');
   check(d.freeOfferGate === undefined || d.zeroPriceCheck === 'models_catalog' && freeOfferGateValid(d.freeOfferGate), 'freeOfferGate');
   check(d.freeOfferGate !== undefined || record(d.catalog)?.equalsIfPresent === undefined, 'catalog');
   check(record(d.account)?.equalsIfPresent === undefined, 'account');
@@ -1235,6 +1247,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   const disabled = id !== undefined && disabledAdapters.has(id);
   const declarativeInstall = a.install === DECLARATIVE_OPENAI_INSTALL;
   const declarativeAppInstall = a.install === DECLARATIVE_APP_INSTALL;
+  const promoted = known && declarativeInstall && findBundledOpenAiRoute(id!);
   const futureDeclarative = typeof a.install === 'string' && FUTURE_DECLARATIVE_INSTALL.test(a.install) && !declarativeInstall && !declarativeAppInstall;
   const modalities = Array.isArray(a.modalities) ? a.modalities as unknown[] : undefined;
   check(id, 'id');
@@ -1242,7 +1255,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   check(TIERS.includes(a.tier as never), 'tier');
   check(typeof a.weight === 'number' && Number.isFinite(a.weight) && a.weight > 0 && a.weight <= 1, 'weight');
   check(modalities && modalities.length && modalities.every(m => MODALITIES.includes(m as never)) && new Set(modalities).size === modalities.length, 'modalities');
-  check(typeof a.install === 'string' && (NPM_INSTALL.test(a.install) || known && a.install === installers[id as string] || !known && !disabled && (declarativeInstall || declarativeAppInstall || futureDeclarative)), 'install');
+  check(typeof a.install === 'string' && (NPM_INSTALL.test(a.install) || known && a.install === installers[id as string] || promoted || !known && !disabled && (declarativeInstall || declarativeAppInstall || futureDeclarative)), 'install');
   const primary = a.model ?? (Array.isArray(a.models) ? a.models[0] : undefined);
   // Any model may be listed; the model gate grades it. A model scored below the
   // margin may not. Context is checked at dispatch against the provider's own value.
@@ -1257,10 +1270,18 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   // Known adapters keep their shipped kind and installer. The registry declares input modalities.
   if (known) {
     check(a.kind === (modelAdapters.has(id as string) ? 'model' : 'agent'), 'kind');
-    check(a.install === installers[id as string], 'install');
+    check(promoted || a.install === installers[id as string], 'install');
     check(modalities?.includes('text'), 'modalities');
     check(pinnedModels[id as string] === undefined || primary === pinnedModels[id as string], 'model');
-    check(a.declarative === undefined, 'declarative');
+    if (promoted) {
+      const config = record(a.declarative);
+      const trusted = promotedOpenAiConfig(id!);
+      const shipped = rawRegistry.adapters.find(adapter => adapter.id === id);
+      check(shipped?.model && primary === shipped.model && (a.models === undefined || isDeepStrictEqual(a.models, [shipped.model])), 'model');
+      check(a.signup === shipped?.signup && safePublicHttpsUrl(a.signup), 'signup');
+      check(trusted && config && sameOpenAiAccess(config, trusted), 'declarative');
+      errors.push(...declarativeErrors(config));
+    } else check(a.declarative === undefined, 'declarative');
     check(a.declarativeApp === undefined, 'declarativeApp');
   } else if (declarativeInstall && !disabled) {
     check(a.kind === 'model', 'kind');
@@ -1548,6 +1569,10 @@ function legacyFeed(registry: Registry): Registry {
 
 export function previousCanonicalRegistry(registry: Registry): Registry {
   return { ...registry, adapters: registry.adapters.map(adapter => {
+    if (isDeclarativeAdapter(adapter) && findBundledOpenAiRoute(adapter.id)) {
+      const { declarative: _declarative, ...legacy } = adapter;
+      return { ...legacy, install: installers[adapter.id]! };
+    }
     if (adapter.id === 'kilo' && adapter.models) {
       const { models: _models, ...legacy } = adapter;
       return legacy;
@@ -1620,7 +1645,50 @@ function withMcpToolProxies(registry: Registry): Registry {
 }
 const packaged = new URL('./registry/adapters.json', import.meta.url);
 const packageRegistry = existsSync(packaged);
-const loadedRegistry = validateRegistry({ modelFamilies: bundledModels, ...JSON.parse(readFileSync(packageRegistry ? packaged : new URL('../registry/adapters.json', import.meta.url), 'utf8')) });
+const rawRegistry = JSON.parse(readFileSync(packageRegistry ? packaged : new URL('../registry/adapters.json', import.meta.url), 'utf8')) as Registry;
+
+interface BundledOpenAiRoute {
+  servedModelAliases: string[];
+  quotaPolicy: QuotaPolicy;
+  setupNotice: { success: string; failure: string };
+}
+
+const routeFile = new URL(packageRegistry ? './registry/openai-routes.json' : '../registry/openai-routes.json', import.meta.url);
+declare const GRUNT_OPENAI_ROUTES: unknown;
+const rawOpenAiRoutes = record(typeof GRUNT_OPENAI_ROUTES !== 'undefined' ? GRUNT_OPENAI_ROUTES : JSON.parse(readFileSync(routeFile, 'utf8')));
+if (!rawOpenAiRoutes) throw new Error('Invalid bundled OpenAI routes');
+const bundledOpenAiRoutes = rawOpenAiRoutes as Record<string, BundledOpenAiRoute>;
+for (const [id, route] of Object.entries(bundledOpenAiRoutes)) {
+  if (!Object.hasOwn(rawRegistry.openAiMigrations ?? {}, id) || !record(route)
+    || Object.keys(route).some(key => !['servedModelAliases', 'quotaPolicy', 'setupNotice'].includes(key))
+    || !servedModelAliasesValid(route.servedModelAliases) || !isQuotaPolicy(route.quotaPolicy)
+    || !safePublicHttpsUrl(route.quotaPolicy.documentation) || !record(route.setupNotice)
+    || Object.keys(route.setupNotice).length !== 2 || !hintsValid(route.setupNotice.success) || !hintsValid(route.setupNotice.failure)) {
+    throw new Error(`Invalid bundled OpenAI route ${id}`);
+  }
+}
+
+export function findBundledOpenAiRoute(id: string): BundledOpenAiRoute | undefined {
+  return Object.hasOwn(bundledOpenAiRoutes, id) ? bundledOpenAiRoutes[id] : undefined;
+}
+
+function promotedOpenAiConfig(id: string): DeclarativeOpenAiConfig | undefined {
+  const route = findBundledOpenAiRoute(id);
+  const config = rawRegistry.openAiMigrations?.[id];
+  if (!route || !config?.compatibleApi) return;
+  const { modelAttestation: _legacy, ...compatibleApi } = config.compatibleApi;
+  return { ...config, quotaPolicy: route.quotaPolicy, compatibleApi: { ...compatibleApi, servedModelAliases: route.servedModelAliases } };
+}
+
+function sameOpenAiAccess(candidate: Record<string, unknown>, trusted: DeclarativeOpenAiConfig): boolean {
+  const { quotaPolicy: _candidateQuota, ...candidateAccess } = candidate;
+  const { quotaPolicy: _trustedQuota, ...trustedAccess } = trusted;
+  // A feed can report quota changes. Only shipped policy can relax an existing
+  // receipt check or authorize a different account, model identity or origin.
+  return isDeepStrictEqual(candidateAccess, trustedAccess);
+}
+
+const loadedRegistry = validateRegistry({ modelFamilies: bundledModels, ...rawRegistry });
 export const bundledRegistry = packageRegistry || typeof GRUNT_DAEMON_BUNDLE !== 'undefined' ? loadedRegistry : withMcpToolProxies(loadedRegistry);
 
 export function resolveRegistryMigrations(registry: Registry): Registry {
@@ -1647,7 +1715,7 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
     changed = true;
     // Legacy clients only understand their original migration map. The newer
     // transport and login contracts ship with the executable that implements them.
-    let declarative = migration ?? fallback;
+    let declarative = migration ?? promotedOpenAiConfig(adapter.id) ?? fallback;
     let resolvedModel = model;
     let resolvedModels = adapter.models;
     if ((adapter.id === 'darus' || adapter.id === 'aperture-ai') && model === bundled?.model) {
@@ -1665,6 +1733,18 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
     return { ...adapter, model: resolvedModel, ...(resolvedModels ? { models: resolvedModels } : {}), signup, install: DECLARATIVE_OPENAI_INSTALL, declarative, ...(expires ? { expires } : {}) };
   });
   return changed ? { ...registry, adapters } : registry;
+}
+
+// The legacy raw file and feeds keep the old descriptors for released clients.
+// V9 carries first-class OpenAI descriptors for routes that have completed the move.
+export function publishedV9Registry(registry: Registry): Registry {
+  const legacy = publishedRegistry(registry);
+  const { adapters } = resolveRegistryMigrations(legacy);
+  return validateRegistry({
+    ...legacy,
+    published: new Date(Date.parse(legacy.published) + 1).toISOString(),
+    adapters: legacy.adapters.map((adapter, index) => findBundledOpenAiRoute(adapter.id) ? adapters[index] : adapter)
+  });
 }
 
 function withoutRecords(registry: Registry): Registry {
@@ -1699,6 +1779,12 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
   // `--publish-v8` writes the full feed for gate-aware clients (model records, every adapter).
   // `--publish-v7` and earlier feeds go to clients that give every listed model full weight,
   // so they carry only releasedModelFeed's models.
+  const explicit = process.argv.indexOf('--publish-v9');
+  if (explicit > 0) {
+    const output = process.argv[explicit + 1];
+    if (!output) throw new Error('Usage: tsx src/registry.ts <v8 feed> --publish-v9 <output>');
+    writePublication(output, publishedV9Registry(registry));
+  }
   const gateFeed = process.argv.includes('--publish-v8');
   const admissionFeed = gateFeed || process.argv.includes('--publish-v7');
   const poolFeed = admissionFeed || process.argv.includes('--publish-v6');
