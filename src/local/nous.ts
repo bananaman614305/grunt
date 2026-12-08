@@ -8,6 +8,7 @@ import { configRoot, gruntEnv } from '../brand.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { diagnosticFetch } from './diagnostic-types.js';
 import { FREE_API_PROVIDERS, FreeApi } from './free-api.js';
+import { providerLiveness } from './provider-liveness.js';
 import { createActivityTimeout } from './http-transport.js';
 import { nousQuotaDelay, readQuotaError } from './quota-timing.js';
 import { SourceError } from './source-contract.js';
@@ -237,6 +238,7 @@ async function hermesRequest(directory: string, mode: 'check' | 'complete', sign
     const closed = new Promise<number | null>(resolve => { child.once('close', resolve); }).finally(release);
     stop = async () => { child.kill('SIGKILL'); child.stdout.destroy(); await closed; };
     child.stdin.on('error', () => { /* The child may exit before consuming the request. */ });
+    if (mode === 'complete') providerLiveness()?.awaitAcceptance();
     child.stdin.end(body);
 
     const stdout: AsyncIterator<Buffer> = child.stdout[Symbol.asyncIterator]();
@@ -268,6 +270,7 @@ async function hermesRequest(directory: string, mode: 'check' | 'complete', sign
         return result.body === undefined ? new Response(null, response) : Response.json(result.body, response);
       }
       if (mode !== 'complete' || result.status >= 300) throw invalid();
+      if (result.status === 200) providerLiveness()?.accept();
       headers.set('content-type', 'text/event-stream');
       let pending = rest.length ? rest : undefined;
       let bodyBytes = 0;

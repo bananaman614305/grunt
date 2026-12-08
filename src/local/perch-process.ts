@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { openAcpClient } from './acp-client.js';
 import { recordTransport } from './diagnostic-types.js';
 import { spawn } from 'node:child_process';
@@ -196,7 +197,7 @@ export async function openPerchACP(binary: string, options: PerchACPOptions): Pr
     env: options.env,
     signal: options.signal,
     maxOutputBytes: options.maxOutputBytes ?? 2 * 1024 * 1024,
-    timeoutMs: Math.min(options.timeoutMs ?? 175000, 175000),
+    timeoutMs: providerLiveness() ? false : Math.min(options.timeoutMs ?? 175000, 175000),
     forbidToolCalls: true,
     ...(options.onNotify ? { onNotify: options.onNotify } : {})
   });

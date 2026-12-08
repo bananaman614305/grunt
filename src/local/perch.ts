@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { observeAttemptDispatch, observeServedModel } from './diagnostic-types.js';
 import { configRoot } from '../brand.js';
@@ -320,7 +321,7 @@ export class Perch implements Source {
   private async completeOnce(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
     if (this.busy) throw perchBusy();
     this.busy = true;
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(Math.min(this.options.timeout ?? PERCH_TIMEOUT_MS, PERCH_TIMEOUT_MS))]);
+    const signal = AbortSignal.any([caller, this.shutdown.signal, ...(providerLiveness() ? [] : [AbortSignal.timeout(Math.min(this.options.timeout ?? PERCH_TIMEOUT_MS, PERCH_TIMEOUT_MS))])]);
     let workspace: Awaited<ReturnType<typeof requestWorkspace>> | undefined, session: Awaited<ReturnType<typeof openSession>> | undefined, inferenceStarted = false;
     try {
       signal.throwIfAborted();

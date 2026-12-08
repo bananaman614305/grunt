@@ -17,14 +17,14 @@ it('distinguishes useful progress from heartbeats, and cleans up after a stalled
     await vi.runAllTimersAsync();
     await expect(work).resolves.toEqual({ text: 'verified' });
     expect(first.observation.meaningfulProgressEvents).toBe(1);
-    expect(first.observation.heartbeatEvents).toBe(2);
+    expect(first.observation.heartbeatEvents).toBe(4);
     expect(first.observation.attempts[0]).toMatchObject({ outcome: 'cancelled', errorCode: 'timeout' });
     expect(first.observation.activeAttempts).toBe(0); expect(first.observation.activeTimers).toBe(0);
     expect(second.observation.attemptsFinished).toBe(1);
   } finally { await pool.close(); }
 });
 
-it('keeps healthy slow progress and opaque native replies under their original deadline semantics', async () => {
+it('keeps a healthy slow stream alive and falls through when an opaque reply stalls', async () => {
   vi.useFakeTimers(); vi.spyOn(console, 'error').mockImplementation(() => {});
   const selected = fallbackReplayScenarios.filter(scenario => ['healthy-slow-progress', 'opaque-native-turn-limit'].includes(scenario.id));
   const work = runFallbackReplay(currentReplayRuntime, selected);

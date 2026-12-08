@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { admittedModels, type Registry } from '../registry.js';
 import { hasOwnerMode, openPrivateFile } from './private-file.js';
 import { observeAccountAvailable, observeAttemptDispatch, diagnosticFetch } from './diagnostic-types.js';
@@ -227,7 +228,6 @@ export class BeatAPI implements Source {
   readonly metadataOnlyMaintenance = true;
   // BeatAPI verifies the balance after its non-streaming completion. A live
   // named edit took 41.46 seconds end to end. Leave time for the account check.
-  readonly firstOutputMs = 65_000;
   readonly slowUpstream = { baseSeconds: 180, maxSeconds: 7200 };
   private shutdown = new AbortController(); private pending = new Set<Promise<unknown>>(); private next = 0; private busy = false;
   private metadata = new MetadataFlights();
@@ -289,7 +289,7 @@ export class BeatAPI implements Source {
     this.busy = true; try { return await this.track(this.once(request, caller)); } finally { this.busy = false; }
   }
   private async once(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? 180000)]);
+    const signal = AbortSignal.any([caller, this.shutdown.signal, ...(providerLiveness() ? [] : [AbortSignal.timeout(this.options.timeout ?? 180000)])]);
     let awaitingInferenceResponse = false;
     try {
       signal.throwIfAborted(); if (![this.id, 'grunt'].includes(request.model) || request.imageInput) throw new SourceError('refused', 'BeatAPI requires its pinned free route and cannot accept images');

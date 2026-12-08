@@ -395,9 +395,8 @@ it('rejects expired account verification before inference', async () => {
   await expect(source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'logged_out' }); expect(fetcher).not.toHaveBeenCalled();
 });
 
-it('configures non-streaming first-output cutoff, slowUpstream escalation, and HTTP 200 error envelope detection', async () => {
+it('configures slowUpstream escalation and detects HTTP 200 error envelopes', async () => {
   const f = fixture(completion({ error: { message: 'upstream failed', code: 502 } } as Record<string, unknown>));
-  expect(f.source.firstOutputMs).toBe(65_000);
   expect(f.source.slowUpstream).toEqual({ baseSeconds: 180, maxSeconds: 7200 });
   await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({
     code: 'upstream',

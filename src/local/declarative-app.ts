@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
@@ -422,14 +423,6 @@ export class DeclarativeApp implements Source {
     return this.entry()?.declarativeApp.execution === 'inference';
   }
 
-  // Non-streaming CLI apps emit no incremental tokens, so honor their configured
-  // request timeout instead of cutting them off at the 25s first-output default.
-  get firstOutputMs(): number | undefined {
-    const config = this.entry()?.declarativeApp;
-    if (!config || config.transport.type === 'local-http') return undefined;
-    return config.timeoutMs;
-  }
-
   async hasConfiguredAccess() {
     const authFile = this.entry()?.declarativeApp.auth.authFile;
     if (!authFile) return false;
@@ -482,15 +475,15 @@ export class DeclarativeApp implements Source {
     return this.available(caller);
   }
 
-  async complete(request: ModelRequest, caller: AbortSignal): Promise<Completion> {
+  async complete(request: ModelRequest, caller: AbortSignal, _output?: () => void, beforeNativeWork?: () => void): Promise<Completion> {
     caller.throwIfAborted();
-    const task = this.completeOnce(request, caller);
+    const task = this.completeOnce(request, caller, beforeNativeWork);
     this.pending.add(task);
     try { return await task; }
     finally { this.pending.delete(task); }
   }
 
-  private async completeOnce(request: ModelRequest, caller: AbortSignal, locked = false, deadline?: AbortSignal): Promise<Completion> {
+  private async completeOnce(request: ModelRequest, caller: AbortSignal, beforeNativeWork?: () => void, locked = false, deadline?: AbortSignal): Promise<Completion> {
     const initial = this.entry();
     if (!initial || declarativeAppRetired(initial, this.now)) {
       throw new SourceError('refused', `${this.id} declarative app is retired or unlisted`);
@@ -523,9 +516,10 @@ export class DeclarativeApp implements Source {
       && (request.tools.length > 0 || request.messages.at(-1)?.role === 'tool');
 
     const timeoutMs = initial.declarativeApp.timeoutMs ?? 180000;
-    const signal = deadline ?? AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(timeoutMs)]);
+    const watchedTransport = providerLiveness() && (transportType === 'acp' || transportType === 'local-http');
+    const signal = deadline ?? AbortSignal.any([caller, this.shutdown.signal, ...(watchedTransport ? [] : [AbortSignal.timeout(timeoutMs)])]);
     if (!locked && !nativeSession && (transportType === 'local-http' || transportType === 'pty-tui')) {
-      return withAppLock(`${resolve(this.directory)}:${this.id}`, () => this.completeOnce(request, caller, true, signal));
+      return withAppLock(`${resolve(this.directory)}:${this.id}`, () => this.completeOnce(request, caller, beforeNativeWork, true, signal));
     }
     if (signal.aborted) {
       caller.throwIfAborted();
@@ -566,6 +560,10 @@ export class DeclarativeApp implements Source {
 
     let proxyOwnsDirectory = false;
     let dispatched = false;
+    const dispatch = () => {
+      if (execution === 'delegated') beforeNativeWork?.();
+      dispatched = true;
+    };
     let retained = false;
     try {
       const hasProjectInstructions = await stageProjectInstructions(request, reqDir);
@@ -615,7 +613,7 @@ export class DeclarativeApp implements Source {
           if (res.code !== 0) throw classifyCliError(this.id, res.stdout + '\n' + res.stderr, transport.errors);
           return extractOneshotReply(res.stdout, transport.output);
         };
-        dispatched = true;
+        dispatch();
         if (native && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
@@ -640,7 +638,7 @@ export class DeclarativeApp implements Source {
         return await this.http.complete({
           id: this.id, key: JSON.stringify([adapter.declarativeApp, binaryRelPath, adapter.model]), program: binInSandbox,
           paths, spec, backend, sandboxNode: nodeBin, request: httpRequest, transport, model: adapter.model ?? request.model, signal, hasProjectInstructions,
-          dispatch: () => { dispatched = true; },
+          dispatch,
           retainWorkspace: () => { retained = true; },
           classify: sample => classifyCliError(this.id, sample, transport.errors)
         });
@@ -653,7 +651,7 @@ export class DeclarativeApp implements Source {
         const tui = (runSignal: AbortSignal, hermesEnv?: Record<string, string>) => runTui(this.id, binInSandbox,
           hermesEnv ? { ...transport, args: [...transport.args.slice(0, -1), 'mcp-grunt'] } : transport,
           paths, hermesEnv ? { ...spec, env: { ...spec.env, ...hermesEnv } } : spec,
-          backend, prompt, runSignal, () => { dispatched = true; }, fallbackTimeoutMs);
+          backend, prompt, runSignal, dispatch, fallbackTimeoutMs);
         if (native && request.tools.length) {
           proxyOwnsDirectory = true;
           return await this.nativeSession(request, signal, timeoutMs, adapter, reqDir, visible.work,
@@ -675,7 +673,8 @@ export class DeclarativeApp implements Source {
             signal: runSignal,
             // The proxy bounds each request and owns the idle timeout while
             // the client is running a tool between requests.
-            timeoutMs: endpoint ? false : timeoutMs,
+            timeoutMs: endpoint || watchedTransport ? false : timeoutMs,
+            ...(endpoint ? { liveness: endpoint.liveness } : {}),
             forbidToolCalls: execution === 'inference' && !endpoint,
             allowToolUpdates: this.options.allowAcpToolUpdates ?? false,
             ...(transport.errors ? { classifyError: sample => classifyCliError(this.id, sample, transport.errors) } : {}),
@@ -712,7 +711,7 @@ export class DeclarativeApp implements Source {
               });
             }
             await this.options.beforeAcpPrompt?.(reqDir);
-            dispatched = true;
+            dispatch();
             const result = object(await client.request('session/prompt', {
               sessionId: session.sessionId,
               prompt: [{ type: 'text', text: prompt }]
@@ -795,7 +794,8 @@ export class DeclarativeApp implements Source {
                 const env = { HERMES_HOME: visibleProfile };
                 if (!usesHermesNousRoute(adapter)) return run([], runSignal, env);
                 return withCliToolChoice({ upstreamBase: HERMES_NOUS_API, label: 'Hermes', model: HERMES_FREE_MODEL,
-                  toolNames: endpoint.tools, expectedTool: endpoint.expectedTool, wireName: name => HERMES_TOOL_PREFIX + name
+                  toolNames: endpoint.tools, expectedTool: endpoint.expectedTool, liveness: endpoint.liveness,
+                  wireName: name => HERMES_TOOL_PREFIX + name
                 }, runSignal, apiBase => run([], runSignal, { ...env, NOUS_INFERENCE_BASE_URL: apiBase }));
               });
           } finally { await rm(profile, { recursive: true, force: true }); }

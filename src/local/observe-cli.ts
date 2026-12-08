@@ -21,7 +21,7 @@ const ms = (duration: number | null) => duration === null ? '?' : `${Math.round(
 function render(report: Observation) {
   const { daemon, diagnostics } = report;
   const lines = [`Grunt ${daemon.version ?? 'unknown version'} · ${daemon.readiness} · uptime ${ms(daemon.uptimeMs)} · ${time(report.observedAt)}`,
-    `  ${daemon.config.host}:${daemon.config.port} · ${daemon.config.routing} · first-output default ${ms(daemon.config.defaultFirstOutputMs)}`,
+    `  ${daemon.config.host}:${daemon.config.port} · ${daemon.config.routing} · provider acceptance ${ms(daemon.config.providerAcceptanceMs)} · silence ${ms(daemon.config.providerSilenceMs)}`,
     `  History ${diagnostics.historyAvailable ? 'available' : 'unavailable'} · diagnostic writes queued ${diagnostics.health?.queued ?? '?'} · events dropped in this process ${diagnostics.health?.droppedEvents ?? '?'}`];
   if (diagnostics.losses) {
     lines.push(`  Journal drops ${diagnostics.losses.persistentDroppedEvents ?? '?'} · late ${diagnostics.losses.droppedLateEvents ?? '?'} · metric overflow ${diagnostics.losses.overflowEvents ?? '?'}`);

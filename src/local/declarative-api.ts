@@ -550,8 +550,6 @@ export class DeclarativeApi implements Source {
   }
   get reportsOutput(): boolean { return migratedAdapters.has(this.id) && this.reportsProgress; }
   get availabilityTimeoutMs() { return this.entry()?.declarative.compatibleApi?.liveHealthProbe ? 30000 : undefined; }
-  get firstOutputMs() { return this.entry()?.declarative.streamTiming?.firstOutputMs; }
-  get idleMs() { return this.entry()?.declarative.streamTiming?.idleMs; }
   get slowUpstream() { return this.entry()?.declarative.streamTiming?.slowUpstream; }
   get maxRequestBytes() { return this.entry()?.declarative.maxRequestBytes; }
   get maxInputTokens() {
@@ -1240,7 +1238,7 @@ export class DeclarativeApi implements Source {
         }
       };
       beforeConnect();
-      const response = await diagnosticFetch(this.transport(beforeConnect), this.id, 'chat.completions')(`${grant.base_url}${current.declarative.apiPath}`, {
+      const response = await diagnosticFetch(this.transport(beforeConnect), this.id, 'chat.completions', Boolean(config.stream))(`${grant.base_url}${current.declarative.apiPath}`, {
         method: 'POST',
         redirect: 'error',
         signal,

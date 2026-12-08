@@ -29,7 +29,7 @@ it('uses the idle watchdog after progress on a buffered FreeApi call', async () 
   const pool = new Sources([source], undefined, new Set(), 50);
   try {
     await expect(pool.complete({ ...request, model: 'nous' }, AbortSignal.timeout(500), onText)).rejects.toMatchObject({
-      code: 'timeout', replay: 'safe', message: expect.stringContaining('no further output')
+      code: 'timeout', replay: 'safe', message: expect.stringContaining('was silent')
     });
     expect(cancelled).toHaveBeenCalledOnce();
     expect(onText).not.toHaveBeenCalled();
@@ -38,7 +38,7 @@ it('uses the idle watchdog after progress on a buffered FreeApi call', async () 
 
 it('fails over a buffered inference body timeout through the fixed registry chain (LIV-1)', async () => {
   let cancelled = false;
-  const source = new FreeApi('zro', { loadGrant: async () => grant, timeout: 30, fetcher: async (_url, init) =>
+  const source = new FreeApi('zro', { loadGrant: async () => grant, fetcher: async (_url, init) =>
     new Response(new ReadableStream({
       start(stream) {
         stream.enqueue(new TextEncoder().encode('{"choices":['));
@@ -50,7 +50,7 @@ it('fails over a buffered inference body timeout through the fixed registry chai
     return { text: 'backup' };
   });
   const pool = new Sources([new RegistrySource(source, () => bundledRegistry),
-    { id: 'backup', supportsFunctionTools: true, available: async () => true, complete: backup }]);
+    { id: 'backup', supportsFunctionTools: true, available: async () => true, complete: backup }], undefined, new Set(), 60);
   try {
     const input = { ...request, model: 'grunt', stream: true, tools: [{ type: 'function', function: { name: 'save', parameters: {} } }] };
     await expect(pool.complete(input, AbortSignal.timeout(1000))).resolves.toEqual({ text: 'backup' });

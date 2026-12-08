@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, answeredModel, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE, LARGE_TOOL_FIRST_OUTPUT_MS, LARGE_TOOL_INPUT_TOKENS } from './source-contract.js';
+import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, answeredModel, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -441,7 +441,7 @@ export class StickyRouter {
   private raceAttempts(primary: Source, signal: AbortSignal, backup: () => Source | undefined,
     run: (source: Source, signal: AbortSignal, markAdmitted: () => void) => Promise<Completion>, bind: (source: Source) => void,
     releasePrimary: () => void, fail: (source: Source, failure: SourceError, admittedAt: number) => Promise<void>, hedge: boolean,
-    budget?: { remainingMs: number; totalMs: number; attemptedCount: () => number }) {
+    budget?: { remainingMs: number; totalMs: number; attemptedCount: () => number; accepted: () => void }) {
     const activeBudget = budget && Number.isFinite(budget.remainingMs) && budget.remainingMs > 0 ? budget : undefined;
     if (!hedge && !activeBudget) {
       let admittedAt = this.now();
@@ -493,8 +493,16 @@ export class StickyRouter {
         const progress = () => {
           clearTimeout(hedgeTimer);
         };
+        const accepted = () => {
+          if (!canCommit()) return;
+          progress();
+          // Recovery time pays for finding a responsive route. Once a provider
+          // replies, its own silence watchdog bounds the active attempt.
+          clearTimeout(budgetTimer);
+          activeBudget?.accepted();
+        };
         try {
-          const result = await withRoutingAttemptProgress({ commit, progress }, () => withStreamTextGate({ allow: canCommit, commit }, () => run(source, controller.signal, () => { entry.admittedAt = this.now(); })));
+          const result = await withRoutingAttemptProgress({ commit, progress, accepted }, () => withStreamTextGate({ allow: canCommit, commit }, () => run(source, controller.signal, () => { entry.admittedAt = this.now(); })));
           if (commit()) { active.delete(source); resolve(result); finish(); }
         } catch (error) {
           if (done || budgetExpired || controller.signal.aborted) return;
@@ -669,9 +677,7 @@ export class StickyRouter {
     };
     let hedged = false;
     let failedAttemptMs = 0;
-    const failedAttemptBudgetMs = this.options.failedAttemptBudgetMs
-      ?? (needsFunctionTools(request) && requestTokens(request) >= LARGE_TOOL_INPUT_TOKENS
-        ? 2 * LARGE_TOOL_FIRST_OUTPUT_MS : MAX_FAILED_ATTEMPT_BUDGET_MS);
+    const failedAttemptBudgetMs = this.options.failedAttemptBudgetMs ?? MAX_FAILED_ATTEMPT_BUDGET_MS;
     let yieldedMetadata = false, idleWaitEnds: number | undefined, coldProbeEnds: number | undefined, coldSettleEnds: number | undefined;
     const observation = this.observation;
     const skip = (source: string, reason: NonNullable<DiagnosticEvent['reason']>) => {
@@ -963,6 +969,8 @@ export class StickyRouter {
         let release = () => {};
         const attemptClockStart = this.now();
         const attemptWallStart = Date.now();
+        const elapsed = () => Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
+        let acceptanceElapsed: number | undefined;
         try {
           const handoff = switched && !explicit && !selected.source.acceptsRequest;
           const handoffPrompt = handoff && task.original ? task.original : undefined;
@@ -1070,7 +1078,8 @@ export class StickyRouter {
             await this.recordFailure(source.id, failure, false, admittedAt);
           };
           const liveBudget = !explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0
-            ? { remainingMs: Math.max(1, failedAttemptBudgetMs - failedAttemptMs), totalMs: failedAttemptBudgetMs, attemptedCount: () => attempted.size }
+            ? { remainingMs: Math.max(1, failedAttemptBudgetMs - failedAttemptMs), totalMs: failedAttemptBudgetMs,
+                attemptedCount: () => attempted.size, accepted: () => { acceptanceElapsed ??= elapsed(); } }
             : undefined;
           const result = await this.raceAttempts(primary, signal, backup, run, source => { task.source = source.id; },
             unreserve, fail, !explicit && !bound && !hedged && safeToRace(primary), liveBudget);
@@ -1100,8 +1109,7 @@ export class StickyRouter {
             throw new RequestError(failure.message);
           }
           if (explicit && !localRequestRefusal(failure)) throw failure;
-          const elapsed = Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
-          failedAttemptMs += elapsed;
+          failedAttemptMs += acceptanceElapsed ?? elapsed();
           if (!explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0 && failedAttemptMs >= failedAttemptBudgetMs) {
             const budgetError = new SourceError(
               'timeout',

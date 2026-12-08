@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { createHash } from 'node:crypto';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import { readBoundedJson } from './http-transport.js';
@@ -28,8 +29,7 @@ export const IFM_PREFLIGHT_MS = 60000;
 // A reply streams for liveness. The first delta (usually reasoning) must arrive within 120 s, which covers the 2 to 6 s
 // seen on 50K-token prompts with a wide margin, and 60 s of silence after output starts is a stall. The overall bound
 // covers a 32K-token reply at the ~125 tokens a second measured, with margin.
-export const IFM_FIRST_OUTPUT_MS = 120000;
-export const IFM_IDLE_MS = 60000;
+const IFM_STANDALONE_REASONING_MS = 120000;
 export const IFM_TOTAL_MS = 600000;
 // Each streamed token is one ~240-byte event, so a 32K-token reply is ~8 MB; allow far more than the shared 4 MiB.
 export const IFM_STREAM_BYTES = 64 * 1024 * 1024;
@@ -127,8 +127,6 @@ export class Ifm implements Source {
   readonly inferenceOnly = true;
   readonly reportsOutput = true;
   readonly reportsProgress = true;
-  readonly firstOutputMs = IFM_FIRST_OUTPUT_MS;
-  readonly idleMs = IFM_IDLE_MS;
   private verified: { key: string; at: number } | undefined;
   private shutdown = new AbortController();
   private memory = new ReasoningMemory();
@@ -190,7 +188,7 @@ export class Ifm implements Source {
     try { grant = await this.checked(caller); } catch (e) { caller.throwIfAborted(); if (e instanceof SourceError) throw e; }
     caller.throwIfAborted();
     if (!grant) throw new SourceError('refused', 'IFM route could not be verified; it needs current data-sharing approval and its vaulted key');
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(IFM_TOTAL_MS)]);
+    const signal = AbortSignal.any([caller, this.shutdown.signal, ...(providerLiveness() ? [] : [AbortSignal.timeout(IFM_TOTAL_MS)])]);
     // The caller's output budget is passed through unchanged. Without one IFM's own default (the remaining context) applies.
     // Only the OpenAI chat fields are sent. IFM's gateway answers HTTP 422 to any assistant turn that carries text and
     // no thinking field, so every assistant turn gets one: the remembered reasoning when this process produced the
@@ -214,7 +212,7 @@ export class Ifm implements Source {
     try {
       await this.admit(signal);
       observeAttemptDispatch({ model: IFM_MODEL, account: 'vaulted', maxOutputTokens: request.maxTokens });
-      const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
+      const response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions', true)(`${grant.base_url}/v1/chat/completions`, { method: 'POST', redirect: 'error', signal,
         headers: { Authorization: `Bearer ${grant.token}`, 'Content-Type': 'application/json' }, body: payload });
       if (!response.ok) {
         await response.body?.cancel();
@@ -242,7 +240,7 @@ export class Ifm implements Source {
           emitStreamText(text);
         } : undefined;
         reply = await readPromotionalStream(response, IFM_MODEL, signal, { ...(progress ? { progress } : {}), ...(onText ? { text: onText } : {}), failure: reason => { streamFailure ??= reason; }, cleanup: () => {},
-          maxBytes: IFM_STREAM_BYTES, maxReasoningOnlyMs: IFM_FIRST_OUTPUT_MS, reasoning: delta => { if (thinking.length < IFM_REASONING_CHARS) thinking += delta; if (request.stream) emitStreamReasoning(delta); },
+          maxBytes: IFM_STREAM_BYTES, maxReasoningOnlyMs: IFM_STANDALONE_REASONING_MS, reasoning: delta => { if (thinking.length < IFM_REASONING_CHARS) thinking += delta; if (request.stream) emitStreamReasoning(delta); },
           // A stream without usage is not accepted: the token counts and the zero-charge check need it.
           result: usage => { if (!usable(usage)) throw new Error('Invalid completion'); } });
         reasoning = thinking;

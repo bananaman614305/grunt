@@ -143,7 +143,7 @@ export class FreeApi implements Source {
       let response: Response;
       try {
         observeAttemptDispatch({ model, account: 'configured', maxOutputTokens: maxTokens });
-        response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(`${grant.base_url}${path}`, {
+        response = await diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions', wantStream)(`${grant.base_url}${path}`, {
           method: 'POST', redirect: 'error', signal,
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${grant.token}` },
           body: JSON.stringify({ model, messages,

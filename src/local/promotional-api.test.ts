@@ -199,7 +199,7 @@ it('falls back from an Openference stream that starts reasoning then stalls, can
   } finally { vi.useRealTimers(); await sources.close(); }
 });
 
-it('retains a healthy Openference reasoning stream longer than the first-output deadline', async () => {
+it('retains a healthy Openference stream while reasoning continues', async () => {
   await recordDataSharingConsent(directory, ['openference']);
   const normal = transport('openference');
   const fetcher = vi.fn<typeof fetch>((url, init) => String(url).endsWith('/chat/completions')
@@ -220,7 +220,7 @@ it('retains a healthy Openference reasoning stream longer than the first-output 
   } finally { await sources.close(); }
 });
 
-it('does not let transport heartbeats or role-only events postpone the first-output deadline', async () => {
+it('keeps an accepted stream alive with heartbeats and a role-only event until it goes silent', async () => {
   await recordDataSharingConsent(directory, ['openference']);
   const normal = transport('openference');
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -238,6 +238,10 @@ it('does not let transport heartbeats or role-only events postpone the first-out
   try {
     const completion = sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(4000));
     await reading.promise;
+    await vi.advanceTimersByTimeAsync(200);
+    expect(fallback.complete).not.toHaveBeenCalled();
+    expect(cancel).not.toHaveBeenCalled();
+    clearInterval(heartbeat);
     await vi.advanceTimersByTimeAsync(51);
     await expect(completion).resolves.toEqual({ text: 'fallback' });
     expect(fallback.complete).toHaveBeenCalledOnce();
@@ -426,7 +430,7 @@ it('records a content-free ending for a streamed reply and still refuses an unkn
   await expect(readPromotionalStream(stream('PRIVATE_REASON'), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).rejects.toBeDefined();
 });
 
-it('aborts a reasoning-only stream after MAX_REASONING_ONLY_MS with a replay-safe deadline timeout and fails over', async () => {
+it('leaves a steady reasoning stream alive past the legacy reasoning cap', async () => {
   expect(MAX_REASONING_ONLY_MS).toBe(60000);
   await recordDataSharingConsent(directory, ['openference']);
   let tick: ReturnType<typeof setInterval> | undefined;
@@ -435,28 +439,25 @@ it('aborts a reasoning-only stream after MAX_REASONING_ONLY_MS with a replay-saf
   const fetcher = vi.fn<typeof fetch>((url, init) => String(url).endsWith('/chat/completions')
     ? Promise.resolve(new Response(new ReadableStream({ start(controller) {
       let step = 0;
+      const encoder = new TextEncoder();
       tick = setInterval(() => {
         step++;
         const delta = step % 3 === 0 ? { reasoning_content: `step ${step}`, content: '\n' } : { reasoning_content: `step ${step}` };
-        controller.enqueue(new TextEncoder().encode(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model,
+        controller.enqueue(encoder.encode(sse([{ model: PROMOTIONAL_PROVIDERS.openference.model,
           choices: [{ index: 0, delta, finish_reason: null }] }], false)));
+        if (step === 10) {
+          clearInterval(tick);
+          controller.enqueue(encoder.encode(sse(frames())));
+          controller.close();
+        }
       }, 15);
     }, cancel }), { headers: { 'Content-Type': 'text/event-stream' } })) : normal(url, init));
   const primary = new DeclarativeApi('openference', { directory, fetcher, now: () => now, loadGrant: async () => grant('openference'), adapter: () => openference, maxReasoningOnlyMs: 80 });
-  const failed = vi.fn();
-  const observedPrimary = Object.assign(primary, { failed });
   const fallback = { id: 'fikra', available: async () => true, complete: vi.fn(async () => ({ text: 'fallback' })) };
-  // Idle timeout (250ms) is much larger than reasoning-only cap (80ms) so continuous reasoning only stops because of the reasoning cap.
-  const sources = new Sources([observedPrimary, fallback], undefined, new Set(), 250);
+  const sources = new Sources([primary, fallback], undefined, new Set(), 250);
   try {
-    await expect(sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(2000))).resolves.toEqual({ text: 'fallback' });
-    expect(fallback.complete).toHaveBeenCalledOnce();
-    expect(cancel).toHaveBeenCalledOnce();
-    expect(failed).toHaveBeenCalledOnce();
-    const error = failed.mock.calls[0]![0] as SourceError;
-    expect(error).toBeInstanceOf(SourceError);
-    expect(error).toMatchObject({ code: 'timeout', diagnostics: { failureReason: 'deadline' } });
-    expect(canReplay(error)).toBe(true);
+    await expect(sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: expect.stringContaining('Hello') });
+    expect(fallback.complete).not.toHaveBeenCalled();
   } finally { clearInterval(tick); await sources.close(); }
 });
 

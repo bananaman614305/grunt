@@ -22,10 +22,6 @@ import type { ObservationGuard, PoolSnapshot } from './source-status.js';
 import type { MaintenanceEntry, MaintenanceResult } from './maintenance.js';
 import { MAINTENANCE_CHECK_TIMEOUT } from './maintenance.js';
 import {
-  DEFAULT_IDLE_MS,
-  FIRST_OUTPUT_MS,
-  LARGE_TOOL_FIRST_OUTPUT_MS,
-  LARGE_TOOL_INPUT_TOKENS,
   NO_TOOL_SOURCE,
   PoolExhaustedError,
   RequestError,
@@ -40,7 +36,7 @@ import {
   extractReasoningText,
   guardToolCalls,
   lengthLimited,
-  markOutputDeadlineFailure,
+  markProviderDeadlineFailure,
   needsFunctionTools,
   observeRequestInput,
   replayTimeout,
@@ -52,8 +48,9 @@ import {
   withObservedEnding
 } from './source-contract.js';
 import type { Completion, ModelRequest, RouteSkip, Source, Tool, ToolCall } from './source-contract.js';
-import { withStreamTextObserver } from './attempt-context.js';
+import { routingAcceptance, withStreamTextObserver } from './attempt-context.js';
 import type { StreamTextObserver } from './attempt-context.js';
+import { PROVIDER_TIMING, withProviderLiveness } from './provider-liveness.js';
 
 export * from './source-contract.js';
 export * from './attempt-context.js';
@@ -75,6 +72,7 @@ export class Sources {
   private activeBySource = new Map<string, number>();
   private maintenance: (() => Record<string, MaintenanceEntry>) | undefined;
   private diagnostics: DiagnosticsStore | undefined;
+  private timing: typeof PROVIDER_TIMING;
   // Adapters whose background setup has not finished yet.
   readonly preparing = new Set<string>();
   // Foreground signups must not probe or dispatch incomplete sources. Routine
@@ -82,8 +80,10 @@ export class Sources {
   readonly pending = new Set<string>();
   // An exact-ID setup probe may run without admitting that source to the pool.
   readonly verifying = new Set<string>();
-  constructor(public readonly sources: Source[], private routing?: RoutingOptions, private disabledModels: ReadonlySet<string> = new Set(), private firstOutputMs?: number) {
+  constructor(public readonly sources: Source[], private routing?: RoutingOptions, private disabledModels: ReadonlySet<string> = new Set(), timing: typeof PROVIDER_TIMING | number = PROVIDER_TIMING) {
     if ((!sources.length && !disabledModels.size) || new Set(sources.map(s => s.id)).size !== sources.length) throw new Error('Configure distinct grunt sources');
+    // Offline replays can compare runtimes using a single scaled window.
+    this.timing = typeof timing === 'number' ? { acceptanceMs: timing, silenceMs: timing } : timing;
     this.observation = new SourceStatus(sources.map(source => source.id), routing?.now, {
       open: id => this.dispatchEligible(id), dropped: id => this.dropped?.(id),
     });
@@ -126,10 +126,9 @@ export class Sources {
       type: skipped ? 'route.skip' : 'route.selection', source, ...(reason ? { reason } : {}), ...(skipped ? { outcome: 'skipped' } : {}),
       ...(local ? { failureReason: local } : {}) });
   };
-  // One routed call to one source, with the first-output deadline. A failure
-  // (not a cancellation) is logged and reported to the source.
+  // One routed call to one source, with the provider watchdog.
   private attempt = async (source: Source, request: ModelRequest, signal: AbortSignal): Promise<Completion> => {
-    const timed: Source = { id: source.id, supportsFunctionTools: toolCapable(source), available: () => source.available(), complete: (r, s, output) => this.firstOutput(source, r, s, output) };
+    const timed: Source = { id: source.id, supportsFunctionTools: toolCapable(source), available: () => source.available(), complete: (r, s, output) => this.watchProvider(source, r, s, output) };
     const requestKey = activeRequestScope.getStore() ?? Symbol('attempt');
     const wasSignInRejected = source.signInRejected?.() === true;
     const wasOpenBefore = this.observation.observedAvailable(source.id) === true;
@@ -173,67 +172,73 @@ export class Sources {
       if (isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
     }
   };
-  private idleTimeout(source: Source) {
-    return source.idleMs ?? source.firstOutputMs ?? this.firstOutputMs ?? DEFAULT_IDLE_MS;
-  }
-  private firstOutput(source: Source, request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
-    const watchIdle = source.reportsProgress || source.inferenceOnly && request.stream;
-    const watchdog = source.reportsOutput || watchIdle || source.inferenceOnly && request.model !== source.id;
-    const promptCancellation = source.inferenceOnly || source.reportsProgress;
-    if (!watchdog && !promptCancellation) return source.complete(request, caller);
+  private watchProvider(source: Source, request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
     caller.throwIfAborted();
     const deadline = new AbortController();
     const signal = AbortSignal.any([caller, deadline.signal]);
     let timer: NodeJS.Timeout | undefined;
-    let finished = false, outputStarted = false, nativeWork = false;
+    let finished = false, awaitingAcceptance = false, nativeWork = false;
     let rejectCutoff: (reason: unknown) => void;
     const cutoff = new Promise<never>((_, reject) => {
       rejectCutoff = reject;
     });
-    const first = source.firstOutputMs ?? this.firstOutputMs
-      ?? (source.inferenceOnly && needsFunctionTools(request) && estimatedInputTokens(request) >= LARGE_TOOL_INPUT_TOKENS
-        ? LARGE_TOOL_FIRST_OUTPUT_MS : FIRST_OUTPUT_MS);
-    const idle = this.idleTimeout(source);
     const arm = () => {
       clearTimeout(timer);
-      const limit = outputStarted ? idle : first;
+      const limit = awaitingAcceptance ? this.timing.acceptanceMs : this.timing.silenceMs;
       timer = setTimeout(() => {
         finished = true;
-        const error = replayTimeout(`${source.id} produced no ${outputStarted ? 'further ' : ''}output within ${limit / 1000} seconds`, !nativeWork);
-        markOutputDeadlineFailure(error);
+        if (caller.aborted) { rejectCutoff(caller.reason); return; }
+        const error = replayTimeout(`${source.id} ${awaitingAcceptance ? 'did not accept the request' : 'was silent'} for ${limit / 1000} seconds`, !nativeWork);
+        markProviderDeadlineFailure(error);
         deadline.abort(error);
         rejectCutoff(error);
       }, limit);
     };
-    const progress = () => {
-      if (finished) return;
-      output?.();
-      outputStarted = true;
-      clearTimeout(timer); timer = undefined;
-      if (watchIdle) arm();
-    };
     const cancel = () => {
       finished = true;
-      // Legacy native-tool adapters own process/bridge cleanup. Let their
-      // cancelled promise settle, preserving their existing initial watchdog.
-      if (promptCancellation) { clearTimeout(timer); rejectCutoff(caller.reason); }
+      // Let delegated tools finish their abort cleanup before the caller returns.
+      if (nativeWork) return;
+      clearTimeout(timer);
+      rejectCutoff(caller.reason);
     };
     caller.addEventListener('abort', cancel, { once: true });
-    // Arm before invoking adapters: an adapter may synchronously report its
-    // first output, or throw before returning its promise.
-    if (watchdog) arm();
-    const work = Promise.resolve().then(async () => {
+    // Buffered transports have no early receipt signal and use the silence window
+    // from dispatch. Streaming transports start the receipt window at the wire.
+    arm();
+    const accepted = routingAcceptance();
+    const diagnosticAcceptance = currentDiagnosticContext()?.providerAccepted;
+    const liveness = {
+      caller,
+      awaitAcceptance: () => {
+        if (finished || awaitingAcceptance) return;
+        awaitingAcceptance = true;
+        arm();
+      },
+      accept: () => {
+        if (finished) return;
+        awaitingAcceptance = false;
+        accepted?.();
+        diagnosticAcceptance?.();
+        arm();
+      },
+      activity: () => {
+        if (!finished && !awaitingAcceptance) arm();
+      }
+    };
+    const work = (async () => {
       signal.throwIfAborted();
       try {
-        return await source.complete(request, signal, progress, () => {
+        return await withProviderLiveness(liveness, () => source.complete(request, signal, () => {
+          if (!finished) output?.();
+        }, () => {
           signal.throwIfAborted();
           nativeWork = true;
-        });
+        }));
       } catch (error) {
         if (error instanceof SourceError && error.code === 'timeout' && source.inferenceOnly && error.replay === undefined) error.replay = 'safe';
         throw error;
       }
-    });
+    })();
     // Do not wait for a hung source to clean up; it settles on its own.
     work.catch(() => {});
     return Promise.race([work, cutoff]).finally(() => {
@@ -314,11 +319,9 @@ export class Sources {
   observationConfig() {
     return {
       routing: this.router ? 'weighted_sticky' : 'ordered_chain',
-      defaultFirstOutputMs: this.firstOutputMs ?? FIRST_OUTPUT_MS,
-      configuredSources: this.sources.map(source => ({
-        id: source.id, firstOutputMs: source.reportsOutput || source.reportsProgress || source.inferenceOnly ? source.firstOutputMs ?? this.firstOutputMs ?? FIRST_OUTPUT_MS : null,
-        idleMs: source.reportsProgress || source.inferenceOnly ? this.idleTimeout(source) : null
-      }))
+      providerAcceptanceMs: this.timing.acceptanceMs,
+      providerSilenceMs: this.timing.silenceMs,
+      configuredSources: this.sources.map(source => ({ id: source.id }))
     };
   }
   observationRoutes() {
@@ -496,7 +499,7 @@ export class Sources {
       const tools: Tool[] = probeTools ? [{ type: 'function', function: { name, parameters: { type: 'object', properties: {}, additionalProperties: false } } }] : [];
       const prompt = probeTools ? 'Call check_access once with an empty object.' : 'Say hello in one short sentence.';
       const guarded: Source = { id, available: () => source.available(), complete: async (request, signal) => {
-        const reply = await source.complete(request, signal);
+        const reply = await this.watchProvider(source, request, signal);
         signal.throwIfAborted();
         if (probeTools) {
           const checked = guardToolCalls(reply, request);
@@ -522,8 +525,8 @@ export class Sources {
       caller.throwIfAborted();
       const newer = newerEvidence();
       if (newer) return newer;
-      const failure = signal.aborted ? new SourceError('timeout', 'Maintenance request timed out')
-        : error instanceof SourceError ? error : new SourceError('upstream', 'Maintenance request failed');
+      if (signal.aborted) return { outcome: 'deferred', code: 'cancelled' };
+      const failure = error instanceof SourceError ? error : new SourceError('upstream', 'Maintenance request failed');
       if (failure.code === 'cancelled') return { outcome: 'deferred', code: 'cancelled' };
       const retryAfter = failure.code === 'quota' ? quotaHintSeconds(failure) : undefined;
       // A maintenance check is not a routed request: its failure is shown in status but never benches the
@@ -685,7 +688,7 @@ export class Sources {
       if (!payload || this.router && !this.router.supportsInput(source.id)) throw new SourceError('refused', `${request.model} does not support this input modality`);
       // A setup probe is one exact-source call, never sticky failover or a
       // retry of a provider refusal. The source retains every normal guard.
-      const completion = await this.observation.complete(source, payload, signal);
+      const completion = await this.attempt(source, payload, signal);
       signal.throwIfAborted();
       this.registeredRouter?.verified(source.id);
       answeredBy.set(completion, source.id);

@@ -184,8 +184,8 @@ it.each(['sk-synthetic-unknown-model-credential', '/private/synthetic-project', 
   try {
     const sources = new Sources([{ ...fake('first-app'), complete: first }, { ...fake('second-app'), complete: second }]);
     await expect(sources.complete(request, new AbortController().signal)).resolves.toEqual({ text: 'hi' });
-    expect(first).toHaveBeenCalledExactlyOnceWith(request, expect.any(AbortSignal));
-    expect(second).toHaveBeenCalledExactlyOnceWith(request, expect.any(AbortSignal));
+    expect(first).toHaveBeenCalledExactlyOnceWith(request, expect.any(AbortSignal), expect.any(Function), expect.any(Function));
+    expect(second).toHaveBeenCalledExactlyOnceWith(request, expect.any(AbortSignal), expect.any(Function), expect.any(Function));
     expect(log.mock.calls.map(call => call[0])).toEqual(['grunt model mapping: unrecognized model -> grunt', 'grunt source: first-app failed (quota) for model grunt', 'grunt source: second-app answered model grunt']);
     expect(log.mock.calls.flat().join('\n')).not.toContain(model);
   } finally { log.mockRestore(); }

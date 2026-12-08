@@ -65,7 +65,7 @@ it('uses client cwd metadata and respects explicit visibility for completions', 
         method: 'POST', headers: { 'content-type': 'application/json', ...(header ? { 'x-grunt-context': header } : {}) },
         body: JSON.stringify({ model: 'probe', messages: [{ role, content: '<environment_context><cwd>' + cwd + '</cwd></environment_context>' }, { role: 'user', content: 'hello' }] })
       });
-      expect(complete).toHaveBeenLastCalledWith(expect.objectContaining({ cwd, ...(expected ? { publicContext: true } : {}) }), expect.anything());
+      expect(complete).toHaveBeenLastCalledWith(expect.objectContaining({ cwd, ...(expected ? { publicContext: true } : {}) }), expect.any(AbortSignal), expect.any(Function), expect.any(Function));
       if (!expected) expect(complete.mock.lastCall?.[0]).not.toHaveProperty('publicContext', true);
     }
     expect(fetcher).toHaveBeenCalledTimes(1);

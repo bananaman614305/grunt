@@ -251,7 +251,7 @@ it('falls back when a native completion hits the output limit without usable tex
   const payload = { ...request(' word'.repeat(35_000)), model: 'grunt', maxTokens: 4096 };
   try {
     await expect(pool.complete(payload, AbortSignal.timeout(5000))).resolves.toEqual({ text: 'usable answer' });
-    expect(backup.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ messages: payload.messages }), expect.any(AbortSignal));
+    expect(backup.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ messages: payload.messages }), expect.any(AbortSignal), expect.any(Function), expect.any(Function));
     await expect(pool.complete({ ...payload, model: f.source.id }, AbortSignal.timeout(5000)))
       .rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'length', httpStatus: 200 } });
     await expect(pool.complete({ ...payload, piSession: true, maxTokens: 1 }, AbortSignal.timeout(5000)))

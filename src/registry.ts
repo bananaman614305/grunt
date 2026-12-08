@@ -43,6 +43,7 @@ export interface DeclarativeDailyQuota {
   boundedRequest?: boolean;
 }
 export interface DeclarativeStreamTiming {
+  // Legacy registry fields for older runtimes. This runtime reads only slowUpstream.
   firstOutputMs: number;
   idleMs: number;
   slowUpstream: { baseSeconds: number; maxSeconds: number };

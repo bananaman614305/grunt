@@ -426,7 +426,7 @@ it('keeps the shape refusals and the rate guard when the reply would have been s
   await expect(source(api(() => new Response('{}', { status: 429, headers: { 'retry-after': '9' } }))).complete(ask(), AbortSignal.timeout(5000))).rejects.toMatchObject({ code: 'quota', retryAfter: 9 });
 });
 
-it('survives the pool first-output deadline on a reply that streams for longer than a minute', async () => {
+it('completes a stream that sends updates for longer than a minute', async () => {
   await approved();
   const realTimeout = globalThis.setTimeout;
   const realSleep = (ms: number) => new Promise<void>(resolve => realTimeout(resolve, ms));

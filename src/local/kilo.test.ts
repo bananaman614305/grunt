@@ -85,7 +85,7 @@ it.each([false, true])('aborts a stalled Kilo stream after the first delta (clie
   const pool = new Sources([f.source], undefined, new Set(), 50);
   try {
     await expect(pool.complete({ ...request(), stream }, AbortSignal.timeout(500))).rejects.toMatchObject({
-      code: 'timeout', replay: 'safe', message: expect.stringContaining('no further output')
+      code: 'timeout', replay: 'safe', message: expect.stringContaining('was silent')
     });
     expect(f.posts()[0]?.[1]?.signal?.aborted).toBe(true);
   } finally { await pool.close(); }
@@ -378,7 +378,7 @@ it.each([null, 'partial answer'])('keeps usable truncated text and falls back on
       expect(backup.complete).not.toHaveBeenCalled();
     } else {
       expect(response).toEqual({ text: 'usable answer' });
-      expect(backup.complete).toHaveBeenCalledExactlyOnceWith(payload, expect.any(AbortSignal));
+      expect(backup.complete).toHaveBeenCalledExactlyOnceWith(payload, expect.any(AbortSignal), expect.any(Function), expect.any(Function));
       await expect(pool.complete({ ...payload, model: f.source.id }, AbortSignal.timeout(5000)))
         .rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'length', httpStatus: 200 } });
     }
