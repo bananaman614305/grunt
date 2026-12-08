@@ -1,0 +1,61 @@
+{
+  "date": "2026-12-08",
+  "findings": [
+    {
+      "route": "orcarouter",
+      "status": "ok",
+      "http": 200,
+      "failures": 0,
+      "deadDays": 0,
+      "failureDays": 0,
+      "signupDays": 0,
+      "toolDays": 0,
+      "promotions": [
+        "z-ai/glm-5.3-flash-free"
+      ],
+      "missing": [],
+      "evidence": [
+        {
+          "date": "2026-12-08",
+          "endpoint": "https://api.orcarouter.ai/v1/models",
+          "status": "ok",
+          "http": 200,
+          "fleet": null,
+          "expected": [
+            "deepseek/deepseek-v4.1-flash-free"
+          ],
+          "present": [
+            "deepseek/deepseek-v4.1-flash-free"
+          ],
+          "expires": "2027-02-28",
+          "expiredModels": []
+        }
+      ],
+      "endpoint": "https://api.orcarouter.ai/v1/models"
+    }
+  ],
+  "retirements": [],
+  "probations": [],
+  "promotions": [
+    {
+      "route": "orcarouter",
+      "candidate": false,
+      "models": [
+        "z-ai/glm-5.3-flash-free"
+      ],
+      "endpoint": "https://api.orcarouter.ai/v1/models"
+    }
+  ],
+  "reentries": [],
+  "blockedGateCandidates": [
+    {
+      "id": "axforge",
+      "signup": "https://console.axforge.ai",
+      "blockedGate": {
+        "reason": "card",
+        "checkedAt": "2026-12-02",
+        "notes": "Console /keys redirects to card check ('Check a card' for 3M free tokens/30d); no API key can be created without adding a card."
+      }
+    }
+  ]
+}
