@@ -250,10 +250,12 @@ describe('Freebuff patched client', () => {
     const fib = 'def fib(n):\n    if n <= 1:\n        return n\n    return fib(n-1) + fib(n-2)\n';
     const update = map.tool('apply_patch', { operation: { type: 'update_file', path: 'lib/fib.py', diff: '```diff\n@@\n-def fib(n):\n+def fibonacci(n):\n     if n <= 1:\n         return n\n-    return fib(n-1) + fib(n-2)\n+    return fibonacci(n-1) + fibonacci(n-2)\n```' } });
     expect(apply(fib, update.calls)).toBe(fib.replaceAll('fib(', 'fibonacci('));
-    // Any reply that does not read as an error counts as success.
-    for (const reply of ['ok', 'Successfully replaced 2 block(s) in lib/fib.py.']) {
+    // A reply counts as success only when it acknowledges one.
+    for (const reply of ['ok', 'Successfully replaced 2 block(s) in lib/fib.py.', 'Successfully wrote 12 bytes to lib/fib.py']) {
       expect(update.finish([reply])).toEqual([{ type: 'json', value: { message: reply, applied: [{ file: 'lib/fib.py', action: 'update' }] } }]);
     }
+    expect(update.finish([''])).toEqual([{ type: 'json', value: { errorMessage: 'Failed to update lib/fib.py' } }]);
+    expect(update.finish(['Patch was not applied.'])).toEqual([{ type: 'json', value: { errorMessage: 'Patch was not applied.' } }]);
     // A failed client edit is reported as failed, not applied.
     expect(update.finish(['Could not find edits[0] in lib/fib.py.'])).toEqual([{ type: 'json', value: { errorMessage: 'Could not find edits[0] in lib/fib.py.' } }]);
     // Header lines are only the file header; "+++beta" in the body adds "++beta".

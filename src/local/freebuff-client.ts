@@ -602,14 +602,17 @@ function patchBody(diff: string): string[] {
   }
 }
 
-// Whether a client's reply to a write or edit reports a failure. Grunt gets
-// tool results as plain text with no error status, so any reply counts as
-// success (as "ok" does) unless it reads as an error: it opens with one, names
-// a known edit-tool failure, or reports a nonzero exit code.
+// Whether a client's reply confirms a write or edit. Grunt gets tool results
+// as plain text with no error status, so the reply must acknowledge success
+// ("ok", "done", or a word such as "wrote" or "replaced") and must not read as
+// an error: open with one, name a known edit-tool failure, say the change was
+// not made, or report a nonzero exit code. An empty reply is not a success.
 const confirmed = (reply: string, path: string) => {
   const text = reply.split(path).join('').trim();
-  return !/^(?:error\b|failed\b|failure\b|could not\b|couldn't\b|cannot\b|can't\b|unable to\b|no such\b|not found\b|permission denied\b)/i.test(text)
+  return (/^(?:ok|okay|done)\b/i.test(text) || /\b(?:success(?:ful|fully)?|succeeded|wrote|written|replaced|updated|created|applied|saved|edited)\b/i.test(text))
+    && !/^(?:error\b|failed\b|failure\b|could not\b|couldn't\b|cannot\b|can't\b|unable to\b|no such\b|not found\b|permission denied\b)/i.test(text)
     && !/^E[A-Z]{3,}\b/.test(text)
+    && !/\b(?:not|never|wasn't|weren't)\s+(?:been\s+)?(?:successfully\s+)?(?:applied|written|saved|replaced|updated|created|edited|changed)\b/i.test(text)
     && !/\b(?:found \d+ occurrences|must be unique|overlap in|no changes made|must not be empty|file not found|no such file)\b|command exited with code [1-9]/i.test(text);
 };
 
