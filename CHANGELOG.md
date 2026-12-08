@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## 0.10.54 — 2026-12-08
+
+- Raise the managed Pi working context from 65,536 to 131,072 tokens, with the compaction reserve scaled to match; existing managed Pi configs upgrade automatically (#428, `788ce09`).
+- Record public Terminal-Bench scores for the idle providers' models and repin OrcaRouter to free DeepSeek V4.1 Flash after Hy4 Preview scored 19.1 (#429).
+
 ## 0.10.53 — 2026-12-07
 
 - Make MillionSeek a coding route: its upstream agent's tool calls are translated by capability onto the client's own declared tools (Pi, Claude Code and others), verified with live Pi and Claude Code coding turns (#426, `28dfea6`).
