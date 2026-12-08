@@ -897,7 +897,6 @@ it('lets an active compatibleApi stream finish on the old client when a registry
       zeroPriceCheck: 'none',
       stream: true,
       compatibleApi: {
-        reportStream: true,
         noConsent: true
       }
     }
@@ -956,8 +955,11 @@ it('lets an active compatibleApi stream finish on the old client when a registry
       tools: [],
       stream: true
     };
-    const first = source.complete(request, AbortSignal.timeout(5000));
+    const progress = vi.fn();
+    const first = source.complete(request, AbortSignal.timeout(5000), progress);
     await firstChunkReady;
+    expect(source.reportsProgress).toBe(true);
+    await vi.waitFor(() => expect(progress).toHaveBeenCalled());
 
     // Refresh the registry model while the first stream is still active.
     currentModel = 'deepseek-v4.1-v2';
@@ -969,6 +971,7 @@ it('lets an active compatibleApi stream finish on the old client when a registry
     await expect(first).resolves.toMatchObject({ text: 'part1-part2' });
     expect(seenModels).toEqual(['deepseek-v4.1-v1', 'deepseek-v4.1-v2']);
   } finally {
+    releaseFirstStream();
     await source.close();
   }
 });

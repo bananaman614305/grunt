@@ -24,6 +24,8 @@ import { MAINTENANCE_CHECK_TIMEOUT } from './maintenance.js';
 import {
   DEFAULT_IDLE_MS,
   FIRST_OUTPUT_MS,
+  LARGE_TOOL_FIRST_OUTPUT_MS,
+  LARGE_TOOL_INPUT_TOKENS,
   NO_TOOL_SOURCE,
   PoolExhaustedError,
   RequestError,
@@ -188,7 +190,10 @@ export class Sources {
     const cutoff = new Promise<never>((_, reject) => {
       rejectCutoff = reject;
     });
-    const first = source.firstOutputMs ?? this.firstOutputMs ?? FIRST_OUTPUT_MS, idle = this.idleTimeout(source);
+    const first = source.firstOutputMs ?? this.firstOutputMs
+      ?? (source.inferenceOnly && needsFunctionTools(request) && estimatedInputTokens(request) >= LARGE_TOOL_INPUT_TOKENS
+        ? LARGE_TOOL_FIRST_OUTPUT_MS : FIRST_OUTPUT_MS);
+    const idle = this.idleTimeout(source);
     const arm = () => {
       clearTimeout(timer);
       const limit = outputStarted ? idle : first;

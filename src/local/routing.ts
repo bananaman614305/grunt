@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { setImmediate as metadataTurn } from 'node:timers/promises';
 import { taskTurns } from './harness.js';
-import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, answeredModel, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE } from './source-contract.js';
+import { requestRefusal, RequestError, SourceError, PoolExhaustedError, answeredBy, answeredModel, canReplay, estimatedInputTokens, estimatedRequestBytes, needsFunctionTools, toolRouteBlockReason, NO_TOOL_SOURCE, LARGE_TOOL_FIRST_OUTPUT_MS, LARGE_TOOL_INPUT_TOKENS } from './source-contract.js';
 import type { Completion, ErrorCode, ModelRequest, RouteSkip, SlowUpstreamPolicy, Source } from './source-contract.js';
 import { withRoutingAttemptProgress, withStreamTextGate } from './attempt-context.js';
 import { textOnlyImageHistory } from './image-input.js';
@@ -538,13 +538,10 @@ export class StickyRouter {
           );
           budgetError.replay = 'safe';
           recoveryBudgetFailures.add(budgetError);
-          const stalled = [...active.entries()];
-          for (const [src] of stalled) stop(src, budgetError);
-          void Promise.allSettled(stalled.map(([src, entry]) => {
-            const sourceTimeout = new SourceError('timeout', `${src.id} exceeded remaining recovery budget`, undefined, undefined, { failureReason: 'deadline' });
-            sourceTimeout.replay = 'safe';
-            return fail(src, sourceTimeout, entry.admittedAt);
-          })).finally(() => reject(replayBarrier ?? budgetError));
+          // This is the request's deadline. An interrupted route never got
+          // its own full attempt and supplies no provider failure evidence.
+          for (const source of active.keys()) stop(source, budgetError);
+          reject(replayBarrier ?? budgetError);
         }, activeBudget.remainingMs);
       }
       void launch(primary, releasePrimary);
@@ -671,7 +668,9 @@ export class StickyRouter {
     };
     let hedged = false;
     let failedAttemptMs = 0;
-    const failedAttemptBudgetMs = this.options.failedAttemptBudgetMs ?? MAX_FAILED_ATTEMPT_BUDGET_MS;
+    const failedAttemptBudgetMs = this.options.failedAttemptBudgetMs
+      ?? (needsFunctionTools(request) && requestTokens(request) >= LARGE_TOOL_INPUT_TOKENS
+        ? 2 * LARGE_TOOL_FIRST_OUTPUT_MS : MAX_FAILED_ATTEMPT_BUDGET_MS);
     let yieldedMetadata = false, idleWaitEnds: number | undefined, coldProbeEnds: number | undefined, coldSettleEnds: number | undefined;
     const observation = this.observation;
     const skip = (source: string, reason: NonNullable<DiagnosticEvent['reason']>) => {
