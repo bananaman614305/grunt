@@ -1204,6 +1204,13 @@ describe('dashboard clarity: pool readiness, cooldown reconciliation, cache hit 
     expect(dom.el('chartReadout').textContent).toContain('0 / 148 tok measured');
     expect(dom.el('chartReadout').textContent).not.toContain('0%');
 
+    // Phone step buttons move the selection without tapping the narrow bars.
+    const [earlier, later] = dom.el('chartStep').children;
+    expect(later?.getAttribute('disabled')).toBe('');
+    earlier!.click();
+    expect(dom.el('chartBars').children[1]?.className).toContain('selected');
+    expect(dom.el('chartStep').children[0]?.getAttribute('disabled')).toBeNull();
+
     // Switching time window clears the pinned bar and restores smart default selection.
     const btn7d = dom.el('windowSeg').children.find(b => b.textContent === '7D')!;
     btn7d.click();
