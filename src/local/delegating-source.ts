@@ -27,6 +27,7 @@ export class DelegatingSource implements Source {
   get maxRequestBytes() { return this.source.maxRequestBytes; }
   get maxInputTokens() { return this.source.maxInputTokens; }
   accountRefused() { return this.source.accountRefused?.() ?? false; }
+  accountBanned() { return this.source.accountBanned?.() ?? false; }
   signInRejected() { return this.source.signInRejected?.() ?? false; }
   refusalRecorded() { return this.source.refusalRecorded?.() ?? false; }
   refusalDeadline() { return this.source.refusalDeadline?.(); }

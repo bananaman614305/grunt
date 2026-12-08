@@ -206,7 +206,8 @@ export class StickyRouter {
     if (localRequestRefusal(failure) || outputTruncation(failure)) return;
     // Any other provider outcome, a refusal included, ends a sign-in streak.
     if (failure.code !== 'logged_out' && failure.code !== 'not_installed') this.authFailures.delete(id);
-    if (this.sources.find(source => source.id === id)?.accountRefused?.()) return;
+    const source = this.sources.find(source => source.id === id);
+    if (source?.accountBanned?.() || source?.accountRefused?.()) return;
     const wasBenched = this.benched(id);
     if (failure.code === 'quota') {
       const seconds = quotaHintSeconds(failure);
@@ -229,7 +230,7 @@ export class StickyRouter {
       const holdFailure = emptyToolReply ? new SourceError('upstream', failure.message, retry, undefined,
         { ...failure.diagnostics, failureReason: 'response_tools' }) : failure;
       const badSample = holdFailure.code === 'upstream' && status === 200 && holdFailure.diagnostics?.failureReason === 'response_tools';
-      const configured = hasUpstreamHint || badSample || !slowUpstreamFailure(failure) ? undefined : this.sources.find(source => source.id === id)?.slowUpstream ?? DEFAULT_SLOW_UPSTREAM;
+      const configured = hasUpstreamHint || badSample || !slowUpstreamFailure(failure) ? undefined : source?.slowUpstream ?? DEFAULT_SLOW_UPSTREAM;
       const policy = configured && { baseSeconds: Math.min(configured.baseSeconds, MAX_BENCH_SECONDS), maxSeconds: Math.min(configured.maxSeconds, MAX_BENCH_SECONDS) };
       const seconds = hasUpstreamHint ? Math.min(MAX_BENCH_SECONDS, Math.max(1, retry ?? 1))
         : badSample ? BAD_SAMPLE_COOLDOWN_SECONDS : policy ? this.slowUpstreamSeconds(id, policy, admittedAt) : DEFAULT_FAILURE_COOLDOWN_SECONDS;
@@ -683,6 +684,7 @@ export class StickyRouter {
       const { id } = source;
       const adapter = this.adapter(id);
       if (!adapter || !this.registered(id)) return 'not_listed';
+      if (source.accountBanned?.()) return 'unavailable';
       if (!adapter.modalities.includes('text') || imageRequired && !adapter.modalities.includes('image')) return 'input_unsupported';
       const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
       if (toolBlock) return toolBlock;
@@ -739,6 +741,7 @@ export class StickyRouter {
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
             continue;
           }
+          if (source.accountBanned?.()) { counts.errored++; skip(source.id, 'unavailable'); continue; }
           // A request-specific model exclusion must not contribute size or retry hints.
           if (policy && !this.gateEligible(adapter, currentRegistry, allowExperimental(source.id), true)) {
             counts.errored++;
@@ -770,7 +773,7 @@ export class StickyRouter {
             skip(source.id, 'pending_setup');
             continue;
           }
-          // Benching affects automatic routing only: a request that names a source always reaches it.
+          // Temporary benches affect automatic routing only.
           if (!explicit && this.retired(source.id)) { counts.errored++; skip(source.id, 'retired'); continue; }
           if (!explicit && this.trialBusy(source.id)) {
             const wait = this.pendingWithinWindow(source.id);
