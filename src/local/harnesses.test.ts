@@ -248,7 +248,8 @@ it.each(['blocked', 'audit throws', 'module unavailable'] as const)('Pi stop aud
 it.each([
   '402: {"type":"pool_exhausted","code":"globally_exhausted"}',
   '429: {"type":"pool_exhausted","code":"globally_exhausted"}',
-  '429: {"type":"server_error","code":"quota"}'
+  '429: {"type":"server_error","code":"quota"}',
+  '504: {"type":"server_error","code":"timeout","message":"Failed-attempt recovery budget (45s) exhausted after 2 routes"}'
 ])('Pi queues one follow-up after a route becomes available for %s', async errorMessage => {
   vi.useFakeTimers();
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-follow-up-'));
@@ -269,6 +270,7 @@ it.each([
   await end({ messages: [{ ...exhausted, errorMessage: '402: {"type":"billing_error"}' }] }, ctx);
   await end({ messages: [{ ...exhausted, errorMessage: '429: {"type":"rate_limit_error","code":"quota"}' }] }, ctx);
   await end({ messages: [{ ...exhausted, errorMessage: '429: {"type":"server_error","code":"upstream"}' }] }, ctx);
+  await end({ messages: [{ ...exhausted, errorMessage: '504: {"type":"server_error","code":"timeout","message":"Named provider timed out"}' }] }, ctx);
   expect(fetcher).not.toHaveBeenCalled();
   const status = Promise.withResolvers<Response>();
   const audit = await mockPiAudit(dir, "throw new Error('unexpected audit');");
@@ -286,6 +288,38 @@ it.each([
   expect(fetcher).toHaveBeenNthCalledWith(1, 'http://127.0.0.1:8788/v1/status', expect.any(Object));
   expect(fetcher).toHaveBeenNthCalledWith(2, 'http://127.0.0.1:8788/v1/status', expect.any(Object));
   expect(audit.calls).toEqual([]);
+  expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
+});
+
+it('Pi waits for the earliest route after the provider client rewrites an exhausted 429', async () => {
+  vi.useFakeTimers({ now: 1_000_000 });
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-retry-delay-'));
+  const path = join(dir, 'grunt-session.mjs');
+  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(`${pathToFileURL(path).href}?retry-delay`) as { default: (pi: Record<string, unknown>) => void };
+  const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
+  const sendUserMessage = vi.fn();
+  mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
+  const early = { id: 'early', retryAt: Date.now() + 91_000 };
+  const late = { id: 'late', retryAt: Date.now() + 120_000 };
+  const fetcher = vi.fn(async () => Response.json({ sources: [
+    { ...early, toolRoutable: Date.now() >= early.retryAt },
+    { ...late, toolRoutable: false }
+  ] }));
+  vi.stubGlobal('fetch', fetcher);
+  const resume = handlers.get('agent_end')!({ messages: [{
+    role: 'assistant', provider: 'grunt', stopReason: 'error',
+    errorMessage: 'Server requested 91s retry delay (max: 60s). 429 Grunt pool globally exhausted: No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets. Pi needs a scored model to continue (2 quota-limited (earliest reset in 2m), 17 errored or barred, 1 unconfigured).'
+  }] }, {
+    model: { provider: 'grunt', baseUrl: 'http://127.0.0.1:8788/v1' },
+    signal: new AbortController().signal, hasPendingMessages: () => false
+  });
+  await vi.advanceTimersByTimeAsync(90_999);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(sendUserMessage).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  await resume;
+  expect(fetcher).toHaveBeenCalledTimes(2);
   expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
 });
 

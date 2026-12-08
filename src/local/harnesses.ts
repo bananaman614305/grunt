@@ -454,17 +454,25 @@ function resolveGruntBaseUrl(ctx) {
 }
 
 function gruntRouteError(message) {
-  const prefix = /^(402|429)[: ]/.exec(message ?? '');
+  // Pi's OpenAI client may flatten the JSON error when Retry-After exceeds its
+  // own wait limit. The local status endpoint still has the route deadlines.
+  const detail = (message ?? '').replace(/^Server requested \\d+s retry delay \\(max: \\d+s\\)\\. /, '');
+  const prefix = /^(402|429|504)(?:: *| +)/.exec(detail);
   if (!prefix) return null;
+  const status = prefix[1];
+  const bodyText = detail.slice(prefix[0].length);
+  const recoveryTimeout = /^Failed-attempt recovery budget \\(\\d+s\\) exhausted after \\d+ routes?$/;
   try {
-    const body = JSON.parse(message.slice(prefix[0].length));
+    const body = JSON.parse(bodyText);
     const error = body?.error ?? body;
-    // Grunt answers an exhausted pool with 429 (older versions sent 402).
-    const unavailable = error?.type === 'pool_exhausted'
-      || prefix[1] === '429' && error?.type === 'server_error' && error.code === 'quota';
+    const unavailable = status === '504'
+      ? error?.type === 'server_error' && error.code === 'timeout' && recoveryTimeout.test(error.message)
+      : error?.type === 'pool_exhausted'
+        || status === '429' && error?.type === 'server_error' && error.code === 'quota';
     return unavailable ? error : null;
   } catch {
-    return null;
+    return status === '504' && recoveryTimeout.test(bodyText)
+      || status === '429' && bodyText.startsWith('Grunt pool globally exhausted:') ? {} : null;
   }
 }
 
