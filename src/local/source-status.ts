@@ -1,13 +1,13 @@
 import { evidence, posterior, type Speed } from './bandit.js';
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
-import { CatalogSizeRefusal, SourceError, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure, validCachedInputTokens } from './source-contract.js';
+import { CatalogSizeRefusal, SourceError, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure, preservePiLengthStop, validCachedInputTokens } from './source-contract.js';
 import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
 import { randomUUID } from 'node:crypto';
 import { currentDiagnosticContext, isDiagnosticModel, recordAttemptFailure, sanitizeSafeDiagnosticMetadata, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticContext, DiagnosticEvent, DiagnosticSink } from './diagnostic-types.js';
-import { inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
+import { inputRefusal, quotaHintSeconds, currentRoutingWorkload, inputSizeRefusal, localRequestRefusal, outputTruncation, nextRoutingPerformance, afterRoutingSuccess, toolHold, recoveryDeadline, mergeRoutingBackoff, nextRoutingBackoff } from './routing-history.js';
 import type { InputLimit, InputLimitChange, RoutingHistory, RoutingPerformance, RoutingWorkload, RoutingProfile, RoutingBackoff } from './routing-history.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import type { ProviderFailureCause } from './provider-error.js';
@@ -688,8 +688,9 @@ export class SourceStatus {
       const progress = () => { firstOutput ??= this.now(); routingProgress?.(); output?.(); };
       const reply = await source.complete(request, signal, progress);
       // An empty truncation also takes precedence over required tool choice.
-      const result = reply.finishReason === 'length' && !reply.calls?.length && !reply.text.trim() ? reply : guardToolCalls(reply, request);
-      if (!result.calls?.length && !result.text.trim()) {
+      const emptyTruncation = reply.finishReason === 'length' && !reply.calls?.length && !reply.text.trim();
+      const result = emptyTruncation ? reply : guardToolCalls(reply, request);
+      if (!result.calls?.length && !result.text.trim() && !(emptyTruncation && preservePiLengthStop(request))) {
         throw new SourceError('upstream', 'Source returned an empty completion', undefined, undefined, {
           failureReason: result.finishReason === 'length' ? 'length' : 'response_empty', httpStatus: 200
         });
@@ -728,8 +729,8 @@ export class SourceStatus {
           await this.observeLimit(source.id, { refused: tokens }, async change => this.history?.updateInputLimit(source.id, change));
         } catch { /* A failed write leaves the local observation pending. */ }
       }
-      const local = error instanceof SourceError && localRequestRefusal(error);
-      if (!signal.aborted && code !== 'cancelled' && !local && (!guard || entry.revision === guard.revision)) {
+      const requestScopedFailure = error instanceof SourceError && (localRequestRefusal(error) || outputTruncation(error));
+      if (!signal.aborted && code !== 'cancelled' && !requestScopedFailure && (!guard || entry.revision === guard.revision)) {
         const retry = error && typeof error === 'object' && 'retryAfter' in error ? error.retryAfter : undefined;
         const status = error instanceof SourceError ? error.diagnostics?.httpStatus : undefined;
         const toolFault = error instanceof SourceError && error.diagnostics?.failureReason === 'response_tools';

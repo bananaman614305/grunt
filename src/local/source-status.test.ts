@@ -61,6 +61,23 @@ it.each<Completion>([
   await expect(status.complete(source, input, AbortSignal.timeout(1000))).resolves.toEqual(reply);
 });
 
+it('returns an empty length stop to Pi when context clamping leaves one output token', async () => {
+  const source: Source = { ...fake('opencode'), supportsFunctionTools: true,
+    complete: async () => ({ text: '', finishReason: 'length', inputTokens: 62_590, outputTokens: 1 }) };
+  const pool = new Sources([source], { registry: () => registry });
+  const app = createLocalApp(pool);
+  try {
+    const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Grunt-Session-Id': 'pi-near-context-limit' },
+      body: JSON.stringify({ model: 'grunt', messages: [{ role: 'user', content: 'Continue the coding task.' }],
+        tools: [{ type: 'function', function: { name: 'read', parameters: { type: 'object' } } }],
+        max_completion_tokens: 1, stream: true })
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('"finish_reason":"length"');
+  } finally { await pool.close(); }
+});
+
 it('does not reward Thompson Sampling or clear routing holds on a length-truncated reply while preserving reply and anomaly reporting', async () => {
   let now = 10_000;
   const feedback = vi.fn();

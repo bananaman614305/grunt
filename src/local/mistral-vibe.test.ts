@@ -61,7 +61,7 @@ config.compaction_model={name:mode==='paid-compactor'?'mistral-medium-latest':wi
 if(mode==='two-assistant-entries')history.splice(2,0,{type:'message',role:'assistant',generationStatus:'completed',content:[{type:'text',text:'preliminary'}]});
 const nativeStop=process.env.MISTRAL_TEST_NATIVE_STOP||(mode==='two-assistant-entries'&&Number(arg('--max-turns'))<2?'turn_limit':'');
 const exitCode=nativeStop?3:['quota','policy'].includes(mode)?2:0;
-const exported={exit_code:exitCode,outcome:nativeStop||(['quota','policy'].includes(mode)?'infrastructure_failure':'finished'),config,usage:{input_tokens:200843,output_tokens:26},error:mode==='quota'?{code:'quota_exhausted',message:'private-secret-upstream-error'}:mode==='policy'?{code:'prompt_policy_refused',message:'private-secret-upstream-error'}:null};
+const exported={exit_code:exitCode,outcome:nativeStop||(['quota','policy'].includes(mode)?'infrastructure_failure':'finished'),config,usage:{input_tokens:200843,output_tokens:process.env.VIBE_AGENT_MAX_OUTPUT_TOKENS==='1'?1:26},error:mode==='quota'?{code:'quota_exhausted',message:'private-secret-upstream-error'}:mode==='policy'?{code:'prompt_policy_refused',message:'private-secret-upstream-error'}:null};
 fs.mkdirSync(arg('--output-dir'),{recursive:true,mode:448});fs.writeFileSync(path.join(arg('--output-dir'),'export.json'),JSON.stringify(exported),{mode:384});
 process.stdout.write(mode==='malformed'?'not json':JSON.stringify(history),()=>process.exit(exitCode));
 }
@@ -254,6 +254,8 @@ it('falls back when a native completion hits the output limit without usable tex
     expect(backup.complete).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ messages: payload.messages }), expect.any(AbortSignal));
     await expect(pool.complete({ ...payload, model: f.source.id }, AbortSignal.timeout(5000)))
       .rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'length', httpStatus: 200 } });
+    await expect(pool.complete({ ...payload, piSession: true, maxTokens: 1 }, AbortSignal.timeout(5000)))
+      .resolves.toMatchObject({ text: '', finishReason: 'length', outputTokens: 1 });
     expect(backup.complete).toHaveBeenCalledOnce();
   } finally { await pool.close(); }
 });

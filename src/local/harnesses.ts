@@ -82,7 +82,7 @@ const DEFAULT_SEARCH_RESULTS = 5;
 const DEFAULT_FETCH_CHARS = 6000;
 const GRUNT_TOOLS = ['look', 'web_search', 'web_fetch'];
 const RESUME_BACKOFF_BASE_MS = 5000;
-const MAX_CONSECUTIVE_RESUME_NUDGES = 3;
+const RESUME_BACKOFF_MAX_MS = 45000;
 
 function sleepMs(ms, signal) {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
@@ -456,7 +456,8 @@ function resolveGruntBaseUrl(ctx) {
 function gruntRouteError(message) {
   // Pi's OpenAI client may flatten the JSON error when Retry-After exceeds its
   // own wait limit. The local status endpoint still has the route deadlines.
-  const detail = (message ?? '').replace(/^Server requested \\d+s retry delay \\(max: \\d+s\\)\\. /, '');
+  const text = message ?? '';
+  const detail = text.replace(/^Server requested \\d+s retry delay \\(max: \\d+s\\)\\. /, '');
   const prefix = /^(402|429|504)(?:: *| +)/.exec(detail);
   if (!prefix) return null;
   const status = prefix[1];
@@ -472,7 +473,7 @@ function gruntRouteError(message) {
     return unavailable ? error : null;
   } catch {
     return status === '504' && recoveryTimeout.test(bodyText)
-      || status === '429' && bodyText.startsWith('Grunt pool globally exhausted:') ? {} : null;
+      || status === '429' && (detail !== text || bodyText.startsWith('Grunt pool globally exhausted:')) ? {} : null;
   }
 }
 
@@ -640,7 +641,7 @@ function toolPreview(result, call, entryId) {
 }
 
 export default function gruntSessionExtension(pi) {
-  let consecutiveResumeNudges = 0;
+  let resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
   const hiddenTools = new Set();
   const syncGruntTools = (model) => {
     if (typeof pi.registerTool !== 'function' || typeof pi.getActiveTools !== 'function' || typeof pi.setActiveTools !== 'function') return;
@@ -662,12 +663,12 @@ export default function gruntSessionExtension(pi) {
   };
 
   pi.on('session_start', (_event, ctx) => {
-    consecutiveResumeNudges = 0;
+    resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
     syncGruntTools(ctx?.model);
   });
 
   pi.on('tool_call', (event) => {
-    consecutiveResumeNudges = 0;
+    resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
     if (event.toolName === 'bash' && event.input.timeout === undefined) {
       event.input.timeout = 120;
     }
@@ -702,7 +703,7 @@ export default function gruntSessionExtension(pi) {
     const error = last?.role === 'assistant' && last.provider === 'grunt' && last.stopReason === 'error'
       ? gruntRouteError(last.errorMessage) : null;
     if (!error) {
-      consecutiveResumeNudges = 0;
+      resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
       try {
         const sessionId = ctx.sessionManager?.getSessionId?.();
         if (!sessionId || !ctx.cwd) return;
@@ -712,13 +713,10 @@ export default function gruntSessionExtension(pi) {
       } catch { /* An unavailable audit must let the turn end. */ }
       return;
     }
-    if (consecutiveResumeNudges >= MAX_CONSECUTIVE_RESUME_NUDGES) return;
     const baseUrl = resolveGruntBaseUrl(ctx);
     const signal = ctx.signal;
     if (!baseUrl || !signal || typeof pi.sendUserMessage !== 'function') return;
-    const nextNudge = consecutiveResumeNudges + 1;
-    const floorMs = RESUME_BACKOFF_BASE_MS * (3 ** (nextNudge - 1));
-    const minResumeAt = Date.now() + floorMs;
+    const minResumeAt = Date.now() + resumeBackoffMs;
     const bounds = estimatePromptBounds(event.messages, activeToolDefinitions(pi));
     const contextTokens = typeof ctx?.getContextUsage === 'function' ? ctx.getContextUsage()?.tokens : undefined;
     const minPromptTokens = typeof contextTokens === 'number' && Number.isFinite(contextTokens) && contextTokens > 0
@@ -729,9 +727,8 @@ export default function gruntSessionExtension(pi) {
     // Keep the run active until the follow-up is queued, and require a fresh
     // eligible route observation after the backoff floor elapses before nudging.
     if (!await waitForGruntRoute(baseUrl, signal, error.request_refused_routes, minPromptTokens, minPromptBytes, minResumeAt)
-      || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl || ctx.hasPendingMessages()
-      || consecutiveResumeNudges >= MAX_CONSECUTIVE_RESUME_NUDGES) return;
-    consecutiveResumeNudges += 1;
+      || signal.aborted || resolveGruntBaseUrl(ctx) !== baseUrl || ctx.hasPendingMessages()) return;
+    resumeBackoffMs = Math.min(resumeBackoffMs * 3, RESUME_BACKOFF_MAX_MS);
     // Deliver the follow-up before the next request, including when Pi retries
     // the failed request automatically based on the provider's error text.
     pi.sendUserMessage('Providers are back. Continue where you left off.', { deliverAs: 'steer' });

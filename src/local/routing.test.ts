@@ -891,7 +891,7 @@ it('learns a route input ceiling after a context-length refusal and clears it on
   } finally { await router.close(); }
 });
 
-it.each(['output cut', 'body size'] as const)('does not learn an input ceiling from a %s rejection', async mode => {
+it.each(['output cut', 'body size'] as const)('does not learn an input ceiling from a %s rejection and reports the actual cause', async mode => {
   // A reasoning model given a tiny max_tokens can spend it all before any text. A byte cap or
   // HTTP 413 rejects the serialized body. Neither says how many input tokens fit.
   const primary = source('opencode'), backup = source('kilo');
@@ -901,12 +901,15 @@ it.each(['output cut', 'body size'] as const)('does not learn an input ceiling f
     if (mode === 'body size') throw requestRefusal('body too large', 'request_size');
     return { text: '', finishReason: 'length' };
   });
-  const router = new StickyRouter([primary, backup], { registry: () => launchRegistry, random: () => 0 });
+  const observe = vi.fn();
+  const router = new StickyRouter([primary, backup], { registry: () => launchRegistry, random: () => 0, observe });
   const send = (sessionId: string, model = 'grunt') => router.complete({
-    ...request, model, sessionId, messages: [{ role: 'user', content: 'say hi' }]
+    ...request, model, sessionId, maxTokens: 1, messages: [{ role: 'user', content: 'say hi' }]
   }, AbortSignal.timeout(2000));
   try {
     expect(await send('first')).toEqual({ text: 'kilo done' });
+    expect(observe.mock.calls.some(([id, reason]) => id === primary.id && reason === 'request_too_large')).toBe(mode === 'body size');
+    expect(router.cooldown(primary.id)).toBeUndefined();
     truncate = false;
     expect(await send('second')).toEqual({ text: 'primary' });
     expect(primary.complete).toHaveBeenCalledTimes(2);

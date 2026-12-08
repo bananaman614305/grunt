@@ -17,7 +17,7 @@ import { describeRouteAdmission, dispatchGate, type DispatchGateContext } from '
 import { SourceAvailability } from './source-availability.js';
 import { currentDiagnosticContext, observeRequestPhase, withDiagnosticContext } from './diagnostic-types.js';
 import type { DiagnosticEvent } from './diagnostic-types.js';
-import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, unhintedRateLimit, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
+import { badToolReply, MAX_BENCH_SECONDS, RETIRE_AFTER_FAILURES, quotaHintSeconds, activeRoutingWorkload, toolHold, generalHold, recoveryDeadline, sizeRefusal, outputTruncation, localRequestRefusal, currentRoutingWorkload, slowUpstreamFailure, unhintedRateLimit, upstreamRetryHint, withRoutingWorkload } from './routing-history.js';
 
 const DEFAULT_FAILURE_COOLDOWN_SECONDS = MAX_BENCH_SECONDS;
 const DEFAULT_SLOW_UPSTREAM = { baseSeconds: 60, maxSeconds: MAX_BENCH_SECONDS };
@@ -203,7 +203,7 @@ export class StickyRouter {
   async recordFailure(id: string, failure: SourceError, toolProbe = false, admittedAt = this.now()) {
     if (!this.registered(id) || failure.code === 'cancelled') return;
     // Our own bug or the request's shape, never provider health: no retirement count, no cooldown.
-    if (localRequestRefusal(failure)) return;
+    if (localRequestRefusal(failure) || outputTruncation(failure)) return;
     // Any other provider outcome, a refusal included, ends a sign-in streak.
     if (failure.code !== 'logged_out' && failure.code !== 'not_installed') this.authFailures.delete(id);
     if (this.sources.find(source => source.id === id)?.accountRefused?.()) return;
@@ -1062,7 +1062,8 @@ export class StickyRouter {
               } else {
                 skipped.set(source.id, { detail: 'rejected the tool definitions or tool history', refusedRequest: true });
               }
-            } else skipped.set(source.id, { detail: observation.routeFailure(source.id, failure.code) ?? 'request failed' });
+            } else skipped.set(source.id, { detail: outputTruncation(failure) ? 'stopped at the output limit without usable output'
+              : observation.routeFailure(source.id, failure.code) ?? 'request failed' });
             await this.recordFailure(source.id, failure, false, admittedAt);
           };
           const liveBudget = !explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0
@@ -1095,7 +1096,7 @@ export class StickyRouter {
           if (explicit && selected.source.supportsFunctionTools && failure.diagnostics?.failureReason === 'request_tools') {
             throw new RequestError(failure.message);
           }
-          if (explicit && (!localRequestRefusal(failure) || failure.diagnostics?.failureReason === 'length')) throw failure;
+          if (explicit && !localRequestRefusal(failure)) throw failure;
           const elapsed = Math.max(0, this.now() - attemptClockStart, Date.now() - attemptWallStart);
           failedAttemptMs += elapsed;
           if (!explicit && Number.isFinite(failedAttemptBudgetMs) && failedAttemptBudgetMs > 0 && failedAttemptMs >= failedAttemptBudgetMs) {
