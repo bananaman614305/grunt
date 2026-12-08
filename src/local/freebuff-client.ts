@@ -266,13 +266,16 @@ export class FreebuffToolMap {
 
   tool(toolName: string, input: unknown): FreebuffToolPlan {
     const value = record(input);
-    if (['write_file', 'str_replace'].includes(toolName)) this.files.delete(this.path(value.path));
-    else if (toolName === 'apply_patch') this.files.delete(this.path(record(value.operation).path));
+    // The whole file Freebuff last read through the client, which its change was made against.
+    const changed = this.path(toolName === 'apply_patch' ? record(value.operation).path : value.path);
+    const known = this.files.get(changed);
+    const original = typeof known === 'string' ? known : undefined;
+    if (['write_file', 'str_replace', 'apply_patch'].includes(toolName)) this.files.delete(changed);
     else if (toolName === 'run_terminal_command') this.files.clear();
     switch (toolName) {
       case 'write_file':
-      case 'str_replace': return this.fileChange(value);
-      case 'apply_patch': return this.applyPatch(record(value.operation));
+      case 'str_replace': return this.fileChange(value, original);
+      case 'apply_patch': return this.applyPatch(record(value.operation), original);
       case 'run_terminal_command': return this.terminal(value);
       case 'code_search': return this.codeSearch(value);
       case 'glob': return this.glob(value);
@@ -284,7 +287,7 @@ export class FreebuffToolMap {
   // Freebuff works out write_file and str_replace itself (including
   // allowMultiple) against the file it read through the client, then sends
   // either the whole new file or a unified diff of the change.
-  private fileChange(input: Schema): FreebuffToolPlan {
+  private fileChange(input: Schema, original?: string): FreebuffToolPlan {
     const path = this.path(input.path);
     const content = typeof input.content === 'string' ? input.content : '';
     const done = (texts: string[]) => [{ type: 'json', value: { file: path, message: texts.join('\n') } }] satisfies Part[];
@@ -293,11 +296,11 @@ export class FreebuffToolMap {
     if (!hunks?.length) return { calls: [], finish: () => [{ type: 'json', value: { file: path, errorMessage: 'Failed to apply patch.', patch: content } }] satisfies Part[] };
     // A hunk that replaces an empty file has nothing to match.
     if (hunks.length === 1 && hunks[0]!.from === '') return this.writeWhole(path, hunks[0]!.to, done) ?? FreebuffToolMap.unavailable('str_replace');
-    return this.edits(path, hunks, done) ?? FreebuffToolMap.unavailable('str_replace');
+    return this.edits(path, hunks, done, original) ?? FreebuffToolMap.unavailable('str_replace');
   }
 
   // Codex-style operations: create, update by context hunks, or delete.
-  private applyPatch(operation: Schema): FreebuffToolPlan {
+  private applyPatch(operation: Schema, original?: string): FreebuffToolPlan {
     const path = this.path(operation.path);
     const diff = typeof operation.diff === 'string' ? fencedDiff(operation.diff) : '';
     const fail = (message: string) => ({ calls: [], finish: () => [{ type: 'json', value: { errorMessage: message } }] satisfies Part[] });
@@ -316,7 +319,7 @@ export class FreebuffToolMap {
     if (operation.type !== 'update_file') return fail('Missing or invalid operation object.');
     const hunks = patchSections(diff);
     if (typeof hunks === 'string') return fail(hunks);
-    return this.edits(path, hunks, applied('update')) ?? FreebuffToolMap.unavailable('apply_patch');
+    return this.edits(path, hunks, applied('update'), original) ?? FreebuffToolMap.unavailable('apply_patch');
   }
 
   private writeWhole(path: string, content: string, finish: (results: string[]) => unknown): FreebuffToolPlan | undefined {
@@ -327,10 +330,12 @@ export class FreebuffToolMap {
   }
 
   // A client edit tool that takes a list gets every hunk in one call;
-  // otherwise each hunk is its own call.
-  private edits(path: string, hunks: Hunk[], finish: (results: string[]) => unknown): FreebuffToolPlan | undefined {
+  // otherwise each hunk is its own call. Hunks are first fixed to their place
+  // in the file Freebuff read, so text that repeats elsewhere still matches once.
+  private edits(path: string, hunks: Hunk[], finish: (results: string[]) => unknown, original?: string): FreebuffToolPlan | undefined {
     const tool = this.pick('edit');
     if (!tool) return;
+    if (original !== undefined) hunks = anchoredHunks(original, hunks) ?? hunks;
     const pathKey = keyIn(tool.inputSchema, PATH_KEYS, 'string')!;
     const shape = editShape(tool.inputSchema)!;
     const item = ({ from, to }: Hunk) => ({ [shape.pair[0]]: from, [shape.pair[1]]: to });
@@ -461,7 +466,8 @@ export class FreebuffToolMap {
 const missingFile = (text: string) => text.length < 1000 && !text.includes('\n')
   && /^(?:error:\s*)?(?:ENOENT\b|(?:file not found|no such file or directory)\b)/i.test(text.trim());
 
-type Hunk = { from: string; to: string };
+// line is the 1-based first line of `from` in the file, when the diff gives it.
+type Hunk = { from: string; to: string; line?: number };
 
 // Hunks of the unified diff Freebuff sends for write_file and str_replace.
 // Each hunk's context and removed lines are the text the client replaces.
@@ -472,9 +478,17 @@ function unifiedHunks(diff: string): Hunk[] | undefined {
   let hunk: { from: string[]; to: string[] } | undefined;
   // Each kept line carries its line ending unless the diff marks it as the file's last line without one.
   const add = (side: string[], text: string) => side.push(text + eol);
-  const close = () => { if (hunk) hunks.push({ from: hunk.from.join(''), to: hunk.to.join('') }); };
+  let at: number | undefined;
+  const close = () => { if (hunk) hunks.push({ from: hunk.from.join(''), to: hunk.to.join(''), ...(at ? { line: at } : {}) }); };
   for (const [index, line] of lines.entries()) {
-    if (line.startsWith('@@')) { close(); hunk = { from: [], to: [] }; continue; }
+    if (line.startsWith('@@')) {
+      close();
+      hunk = { from: [], to: [] };
+      // "-5,0" inserts after line 5; otherwise the old side starts at that line.
+      const range = /^@@ -(\d+)(?:,(\d+))? /.exec(line);
+      at = range ? Number(range[1]) + (range[2] === '0' ? 1 : 0) : undefined;
+      continue;
+    }
     if (!hunk) { if (line.startsWith('---') || line.startsWith('+++') || line.startsWith('Index:') || line.startsWith('====') || line === '') continue; return; }
     if (line.startsWith('\\')) continue;
     if (line === '' && index === lines.length - 1) continue;
@@ -489,6 +503,52 @@ function unifiedHunks(diff: string): Hunk[] | undefined {
   }
   close();
   return hunks;
+}
+
+// Places each hunk in the original file: at its stated line, or for hunks
+// without one, at the next match after the previous hunk. Each one then gains
+// surrounding lines of the file until its text occurs only once, and hunks
+// whose text would overlap merge, so a client edit tool that needs unique,
+// separate matches applies them where Freebuff meant. The client still checks
+// the text against the file before it writes. Returns undefined when a hunk
+// does not fit the file, leaving the hunks as they came.
+function anchoredHunks(original: string, hunks: Hunk[]): Hunk[] | undefined {
+  const lines = original.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+  if (!lines.length) return;
+  const starts = [0];
+  for (const line of lines) starts.push(starts.at(-1)! + line.length);
+  const text = (from: number, to: number) => original.slice(starts[from], starts[to]);
+  const unique = (value: string) => { const first = original.indexOf(value); return value !== '' && first >= 0 && original.indexOf(value, first + 1) < 0; };
+  const spans: { start: number; end: number; to: string; before: number; after: number }[] = [];
+  let next = 0;
+  for (const hunk of hunks) {
+    const fits = (line: number) => line >= next && line < starts.length && original.startsWith(hunk.from, starts[line]!)
+      && starts.includes(starts[line]! + hunk.from.length);
+    let start = hunk.line === undefined ? undefined : hunk.line - 1;
+    if (start === undefined) { start = next; while (start < starts.length && !fits(start)) start++; }
+    if (!fits(start)) return;
+    const end = starts.indexOf(starts[start]! + hunk.from.length);
+    let [before, after] = [start, end];
+    while (!unique(text(before, after)) && (before > 0 || after < lines.length)) {
+      if (before > 0) before--;
+      if (after < lines.length) after++;
+    }
+    if (!unique(text(before, after))) return;
+    spans.push({ start, end, to: hunk.to, before, after });
+    next = end;
+  }
+  const groups: { before: number; after: number; spans: typeof spans }[] = [];
+  for (const span of [...spans].sort((x, y) => x.before - y.before)) {
+    const group = groups.at(-1);
+    if (group && span.before < group.after) { group.after = Math.max(group.after, span.after); group.spans.push(span); }
+    else groups.push({ before: span.before, after: span.after, spans: [span] });
+  }
+  return groups.map(({ before, after, spans: group }) => {
+    group.sort((x, y) => x.start - y.start);
+    let to = text(before, group[0]!.start);
+    for (const [index, span] of group.entries()) to += span.to + text(span.end, group[index + 1]?.start ?? after);
+    return { from: text(before, after), to };
+  });
 }
 
 // Freebuff accepts an apply_patch diff wrapped in a Markdown code fence.

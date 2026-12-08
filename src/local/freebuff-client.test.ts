@@ -198,11 +198,14 @@ describe('Freebuff patched client', () => {
 
   it('applies Freebuff file changes with the client write and edit tools', () => {
     const map = new FreebuffToolMap(asEndpointTools(piTools), '/sandbox/work');
-    // Applies edit calls the way Pi does: every oldText unique in the original file.
+    // Applies edit calls the way Pi does: every oldText unique in the original file, matches separate.
     const apply = (original: string, calls: { args: Record<string, unknown> }[]) => calls.flatMap(call => call.args.edits as { oldText: string; newText: string }[])
-      .reduce((text, { oldText, newText }) => {
+      .map(({ oldText, newText }) => {
         expect(original.split(oldText).length).toBe(2);
-        return text.replace(oldText, newText);
+        return { at: original.indexOf(oldText), oldText, newText };
+      }).sort((x, y) => x.at - y.at).reduceRight((text, { at, oldText, newText }, index, all) => {
+        expect(at + oldText.length <= (all[index + 1]?.at ?? Infinity)).toBe(true);
+        return text.slice(0, at) + newText + text.slice(at + oldText.length);
       }, original);
 
     expect(map.tool('write_file', { type: 'file', path: '/sandbox/work/new.ts', content: 'x\n' }).calls).toEqual([{ name: 'write', args: { path: 'new.ts', content: 'x\n' } }]);
@@ -215,6 +218,17 @@ describe('Freebuff patched client', () => {
     // A file that was empty has nothing to match, so it is written whole.
     expect(map.tool('write_file', { type: 'patch', path: 'e.ts', content: '@@ -0,0 +1,2 @@\n+one\n+two\n' }).calls).toEqual([{ name: 'write', args: { path: 'e.ts', content: 'one\ntwo\n' } }]);
     expect(map.tool('str_replace', { type: 'patch', path: 'x.ts', content: 'not a diff' }).finish([])).toEqual([{ type: 'json', value: { file: 'x.ts', errorMessage: 'Failed to apply patch.', patch: 'not a diff' } }]);
+    // Hunks whose text repeats elsewhere in the file land at their own lines.
+    const twice = 'function a() {\n  x();\n  return 1;\n}\nfunction b() {\n  x();\n  return 1;\n}\n';
+    map.readFiles(['t.ts'], undefined).finish([twice]);
+    const second = map.tool('str_replace', { type: 'patch', path: 't.ts', content: '@@ -5,4 +5,4 @@\n function b() {\n   x();\n-  return 1;\n+  return 2;\n }\n' });
+    expect(apply(twice, second.calls)).toBe(twice.replace('b() {\n  x();\n  return 1;', 'b() {\n  x();\n  return 2;'));
+    map.readFiles(['t.ts'], undefined).finish([twice]);
+    const both = map.tool('str_replace', { type: 'patch', path: 't.ts', content: '@@ -1,3 +1,3 @@\n function a() {\n-  x();\n+  y();\n   return 1;\n@@ -6,3 +6,3 @@\n-  x();\n+  z();\n   return 1;\n }\n' });
+    expect(apply(twice, both.calls)).toBe(twice.replace('  x();', '  y();').replace('  x();', '  z();'));
+    const repeated = 'x\nx\nx\n';
+    map.readFiles(['r.ts'], undefined).finish([repeated]);
+    expect(apply(repeated, map.tool('apply_patch', { operation: { type: 'update_file', path: 'r.ts', diff: '@@\n x\n-x\n+y\n' } }).calls)).toBe('x\ny\nx\n');
 
     const create = map.tool('apply_patch', { operation: { type: 'create_file', path: 'hello.txt', diff: '@@\n+Hello\n+world\n' } });
     expect(create.calls).toEqual([{ name: 'write', args: { path: 'hello.txt', content: 'Hello\nworld' } }]);
