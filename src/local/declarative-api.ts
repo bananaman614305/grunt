@@ -56,7 +56,7 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
-import { classifyHttpFailure, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
+import { classifyHttpFailure, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
 import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
@@ -870,6 +870,7 @@ export class DeclarativeApi implements Source {
     const failure = classifyHttpFailure({
       source: this.id,
       status: response.status,
+      accountBanned: hasAccountBanSignal(body, response.status),
       ...(retry === undefined ? {} : { retryAfter: retry }),
       httpMethod: endpoint === 'chat.completions' ? 'POST' : 'GET',
       endpointLabel: endpoint
@@ -1168,8 +1169,13 @@ export class DeclarativeApi implements Source {
     // OpenCode catalog. Send the selected client schema alone in required mode.
     const millionSeekNamed = millionSeek && request.expectedFunctionCall?.name !== undefined
       && clientTools.some(tool => object(tool.function).name === request.expectedFunctionCall?.name);
-    const { tools, toolChoice } = upstreamToolSelection(millionSeek ? { ...request, tools: clientTools } : request,
+    const { tools: availableTools, toolChoice } = upstreamToolSelection(millionSeek ? { ...request, tools: clientTools } : request,
       exaoneTools || millionSeekNamed);
+    // A named choice permits only that tool. Keep the native tool_choice and
+    // omit the other definitions for gateways that otherwise choose among them.
+    const tools = typeof toolChoice === 'object'
+      ? availableTools.filter(tool => object(tool.function).name === toolChoice.function.name)
+      : availableTools;
     // DeepSeek uses prior reasoning to continue tool turns when tools are present.
     const millionSeekToolHistory = millionSeek && (tools.length > 0 || request.messages.some(message => message.role === 'tool'));
     const clientHistory = coalesceParallelToolCalls(config.reasoning?.history || exaoneTools || millionSeekToolHistory

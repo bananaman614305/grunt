@@ -40,6 +40,7 @@ import {
   squireBrokerRuntimeMarker
 } from './squire-client-path.js';
 import type { ResolvedSquirePackage, SquireResolutionOptions } from './squire-client-path.js';
+import { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
 import { SetupRefusal } from './setup-failure.js';
 import { SQUIRE_CONNECT_COMMAND, SQUIRE_UPDATE_COMMAND, withRunHint } from './dependency-hints.js';
 import {
@@ -68,7 +69,7 @@ export type {
   SignupTypeInput
 };
 
-export const GRUNT_SIGNUP_SESSION_FILE = 'signup-session.json';
+export { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
 
 type SignupSdk = typeof SignupSdkModule;
 

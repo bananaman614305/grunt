@@ -89,8 +89,15 @@ export async function setupCrowLLM({ directory, squire, notify, connect, signal,
     if (!squire.signup) throw new Error(`CrowLLM setup requires browser-capable Trusty Squire. Run: ${SQUIRE_CONNECT_COMMAND}`);
     signal?.throwIfAborted();
     const runSignup = async () => {
-      await squire.signup!(id, 'https://crowllm.com/keys',
-        'Reuse this user’s CrowLLM account and existing connected Google or GitHub identity. Use Squire’s configured verification tools, including its configured CAPTCHA solver when needed. Do not create another account, buy credits, add payment details, enable automatic top-ups, or activate a paid plan. Reuse or create one API key named Grunt Free and capture it directly into Squire under service crowllm, label Grunt Free, auth_shape bearer and api_hosts ["crowllm.com"]. Never show or return its value. Grunt will verify the exact zero-price GLM route before inference.');
+      await squire.signup!(id, 'https://crowllm.com/keys', [
+        'Reuse this user’s CrowLLM account. Prefer the connected GitHub identity where offered.',
+        'If /keys redirects to onboarding, press Start setup. Select Code generation & completion and press Next step.',
+        'For this local coding setup, select Engineering and Just me, then press Next step. If asked how you heard about CrowLLM, choose Somewhere else and press Next step.',
+        'On the API Key step or the Keys page, reuse or create one API key named Grunt Free.',
+        'Capture it directly into Squire under service crowllm, label Grunt Free, auth_shape bearer and api_hosts ["crowllm.com"]. Never show or return its value.',
+        'Use Squire’s configured verification tools. Do not create another account, buy credits, add payment details, enable automatic top-ups, or activate a paid plan.',
+        'Grunt will verify the exact zero-price GLM route before inference.'
+      ].join(' '), { key_name: 'Grunt Free' });
       matches = await select();
       if (!matches.length) matches = await select(true);
       if (!matches.length) throw new Error('CrowLLM needs one unambiguous zero-price GLM route vault entry. Run: usegrunt add crowllm');

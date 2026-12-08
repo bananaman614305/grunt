@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-08T04:38:05Z",
+  "published": "2026-12-08T15:15:02Z",
   "adapters": [
     {
       "id": "opencode",
@@ -251,6 +251,32 @@
         "policyVersion": "2026-11-28",
         "policyUrl": "https://docs.orcarouter.ai/privacy/data-flow",
         "name": "OrcaRouter"
+      }
+    },
+    {
+      "id": "cheapllm",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://cheapllm.shop/signup",
+      "model": "deepseek-v4.1-flash-1017",
+      "expires": "2027-01-08",
+      "hints": "On /signup select Continue with GitHub and authorize the read-only identity request. Use only the user's own account without a saved payment method or priority credit. On /dashboard capture the first-key dialog with Copy. For an existing account, press New key, enter the supplied key_name in the browser's name prompt, then capture the newly shown key. Never buy priority credit or add a payment method.",
+      "declarative": {
+        "baseUrl": "https://cheapllm.shop",
+        "apiPath": "/v1/chat/completions",
+        "modelsEndpoint": "/v1/models",
+        "zeroPriceCheck": "none",
+        "stream": true,
+        "disclosure": "Prompts, tool definitions and tool results go to CheapLLM and its inference upstream. Use only your own account on the cardless Free tier. Upstream retention and training guarantees are not independently verified.",
+        "policyVersion": "2026-12-08",
+        "policyUrl": "https://cheapllm.shop/privacy",
+        "name": "CheapLLM",
+        "setupKeyName": "Grunt Free"
       }
     },
     {

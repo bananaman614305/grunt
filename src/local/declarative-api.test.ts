@@ -1670,7 +1670,7 @@ it('rechecks a stale below-floor catalog reading in vanilla HTTP routing without
   }
 });
 
-it('forwards required and named tool_choice upstream on DeclarativeApi and omits it for auto or empty tools', async () => {
+it('forwards native tool choices and sends only the selected tool for a named choice', async () => {
   const adapter = promoAdapter();
   await approve(adapter);
   const sent: Record<string, unknown>[] = [];
@@ -1696,6 +1696,8 @@ it('forwards required and named tool_choice upstream on DeclarativeApi and omits
     loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-promo-key' })
   });
   const app = createLocalApp(new Sources([source]));
+  const alternative = { ...sampleTool, function: { ...sampleTool.function, name: 'read_snapshot' } };
+  const tools = [alternative, sampleTool];
   try {
     for (const [choice, expected] of [
       ['required', 'required'],
@@ -1705,11 +1707,12 @@ it('forwards required and named tool_choice upstream on DeclarativeApi and omits
       const res = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: adapter.id, messages: [{ role: 'user', content: 'Hello promo' }], tools: [sampleTool], tool_choice: choice })
+        body: JSON.stringify({ model: adapter.id, messages: [{ role: 'user', content: 'Hello promo' }], tools, tool_choice: choice })
       });
       expect(res.status).toBe(200);
       if (expected === undefined) expect(sent.at(-1)).not.toHaveProperty('tool_choice');
       else expect(sent.at(-1)?.tool_choice).toEqual(expected);
+      expect(sent.at(-1)?.tools).toEqual(typeof choice === 'object' ? [sampleTool] : tools);
     }
     await source.complete({ ...sampleRequest(adapter.id, []), expectedFunctionCall: { name: 'read_file' } }, AbortSignal.timeout(1000));
     expect(sent.at(-1)).not.toHaveProperty('tool_choice');

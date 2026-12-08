@@ -5,13 +5,14 @@ import { tmpdir } from 'node:os';
 import { delimiter, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { serve } from '@hono/node-server';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import type { PiTurnOptions, PiTurnResult } from 'veritaserum/pi';
 import { bundledRegistry } from '../registry.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { createLocalApp } from './api.js';
 import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
+import { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Source } from './source.js';
@@ -19,7 +20,15 @@ import { PoolExhaustedError, SourceError } from './source-contract.js';
 import type { PoolSnapshot } from './source-status.js';
 
 let dir: string;
+let auditTestRoot: string;
+beforeAll(async () => { auditTestRoot = await mkdtemp(join(tmpdir(), 'grunt-pi-audit-config-')); });
+beforeEach(() => {
+  vi.stubEnv('GRUNT_CONFIG_DIR', auditTestRoot);
+  vi.stubEnv('TYPESAFE_API_KEY', undefined);
+  vi.stubEnv('VS_TELEMETRY_PATH', join(auditTestRoot, 'telemetry.jsonl'));
+});
 afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); if (dir) await rm(dir, { recursive: true, force: true }); });
+afterAll(async () => { await rm(auditTestRoot, { recursive: true, force: true }); });
 async function mockPiAudit(directory: string, implementation: string) {
   const path = join(directory, PI_AUDIT_MODULE_FILE);
   await writeFile(path, `export const calls = [];
@@ -70,7 +79,6 @@ it('Pi: uses a 128K working window and safely merges scoped compaction and defau
   expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
   const auditPath = join(dir, 'extensions', PI_AUDIT_MODULE_FILE);
   expect((await stat(auditPath)).mode & 0o777).toBe(0o600);
-  vi.stubEnv('TYPESAFE_API_KEY', undefined);
   const { auditPiTurn } = await import(pathToFileURL(auditPath).href) as { auditPiTurn(options: PiTurnOptions): Promise<PiTurnResult> };
   const audit = await auditPiTurn({ cwd: dir, sessionId: 'pi-no-key', messages: [], blocking: true });
   expect(audit.blocked).toBe(false);
@@ -212,6 +220,50 @@ it('Pi replays the incident-sized tool results before the next request and keeps
     await pool.close();
   }
 }, 20000);
+
+it.each([
+  { directKey: undefined, legacy: false },
+  { directKey: undefined, legacy: true },
+  { directKey: 'synthetic-typesafe-key', legacy: false }
+])('Pi uses the configured audit transport with direct key $directKey and legacy session $legacy', async ({ directKey, legacy }) => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-squire-audit-'));
+  vi.stubEnv('GRUNT_CONFIG_DIR', dir);
+  vi.stubEnv('TYPESAFE_API_KEY', directKey);
+  vi.stubEnv('VS_JEV_ENDPOINT', undefined);
+  vi.stubEnv('VS_TELEMETRY_PATH', join(dir, 'telemetry.jsonl'));
+  const apiBaseUrl = 'https://trusty-squire-api.fly.dev';
+  const agentSessionToken = 'mcp_session_synthetic';
+  const signupSession = legacy
+    ? { api_base_url: apiBaseUrl, agent_session_token: agentSessionToken }
+    : { apiBaseUrl, agentSessionToken };
+  await writeFile(join(dir, GRUNT_SIGNUP_SESSION_FILE), JSON.stringify(signupSession), { mode: 0o600 });
+  await configurePi(19878, { env: { PI_CODING_AGENT_DIR: dir } });
+
+  const fetchMock = vi.fn<typeof fetch>(async () => Response.json({
+    answers: { finding: {
+      choice: 'not_confabulation', confidence: 0.98,
+      probabilities: { not_confabulation: 0.98, confabulation_state: 0.01, confabulation_diagnosis: 0.01 }
+    } }
+  }));
+  vi.stubGlobal('fetch', fetchMock);
+  const { auditPiTurn } = await import(pathToFileURL(join(dir, 'extensions', PI_AUDIT_MODULE_FILE)).href) as {
+    auditPiTurn(options: PiTurnOptions): Promise<PiTurnResult>;
+  };
+  const claim = 'All review blockers are fixed, committed and pushed.';
+  const audit = await auditPiTurn({ cwd: dir, sessionId: 'pi-audit-transport', messages: [
+    { role: 'user', content: 'Address the remaining review blockers.' },
+    { role: 'assistant', content: [{ type: 'text', text: claim }] }
+  ] });
+
+  expect(audit.verdict.auditorTier).toBe('pre-gathered');
+  expect(audit.verdict.error).toBeUndefined();
+  expect(fetchMock).toHaveBeenCalledOnce();
+  const [endpoint, options] = fetchMock.mock.calls[0]!;
+  expect(endpoint).toBe(directKey ? 'https://api.typesafe.ai/v1/systemone' : `${apiBaseUrl}/v1/decide`);
+  expect(new Headers(options?.headers).get('Authorization')).toBe(`Bearer ${directKey ?? agentSessionToken}`);
+  const { state } = JSON.parse(String(options?.body));
+  expect((directKey ? state : JSON.parse(state)).turn.finalMessage).toBe(claim);
+});
 
 it.each(['blocked', 'audit throws', 'module unavailable'] as const)('Pi stop audit handles %s', async outcome => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-audit-'));

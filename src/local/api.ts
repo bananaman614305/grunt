@@ -9,6 +9,7 @@ import { isAbsolute, join } from 'node:path';
 import { codexProjectPrefix, housekeeping, taskTurns, userText } from './harness.js';
 import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, clientTextBlocks, effectiveReasoningEffort, endingOf, estimatedRequestBytes, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, isHostedSearchToolType, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
 import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
+import { AccountBanError } from './provider-error.js';
 import type { Sources } from './source.js';
 import type { Completion, ContentPart, ImageContentPart, Message, MessageContent, ModelRequest, ReasoningEffort, Tool, ToolCall } from './source-contract.js';
 import type { StreamTextObserver } from './attempt-context.js';
@@ -918,6 +919,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         if (sources.preparing.size) c.header('X-Grunt-Preparing', [...sources.preparing].join(','));
         const poolState = err instanceof PoolExhaustedError ? err.poolState : sources.poolState();
         c.header('X-Grunt-Pool-State', poolState);
+        if (err instanceof AccountBanError) return c.json(body, 403);
         // An empty or benched pool is a wait, not a payment demand: benches are short and clients such as
         // Claude Code and Codex stop on 402, so answer 429 with a retry time.
         if (exhausted) {
