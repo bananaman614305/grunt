@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.60 — 2026-12-08
+
+- Treat billing and exhausted-quota notices delivered inside successful completions as quota failures, so they fail over instead of reaching the client as an answer (Openference's "Add credits to continue") (#446).
+
 ## 0.10.59 — 2026-12-08
 
 - Accept every Terms of Service and optional consent by default during signup and onboarding (data sharing, training, retention, memory, observability, marketing, cookies); only a paid plan, payment, upgrade or billing choice stops a signup. A provider's consent-required 403 is no longer recorded as an account ban, and UnoRouter is onboarded through its consent page (#443).
