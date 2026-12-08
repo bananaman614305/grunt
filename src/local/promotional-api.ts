@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { observeServedModel } from './diagnostic-types.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
@@ -46,6 +47,8 @@ export async function readPromotionalStream(response: Response, model: string | 
     try { return work(); } catch (error) { throw tagged(error, reason); }
   };
   if (!response.headers.get('content-type')?.includes('text/event-stream') || !response.body) throw invalid('stream_format', 'Expected SSE');
+  const liveness = providerLiveness();
+  if (response.status === 200) liveness?.accept();
   const checkModel = observe?.verifyModel ?? (model !== undefined ? (value: unknown) => value === model : undefined);
   const requireModel = checkModel !== undefined;
   const reader = observed('stream_read', () => response.body!.getReader()), decoder = new TextDecoder();
@@ -78,7 +81,7 @@ export async function readPromotionalStream(response: Response, model: string | 
     clearReasoningTimer();
   };
   const trackReasoningOnly = () => {
-    if (hasVisibleOutput || finished) return;
+    if (liveness || hasVisibleOutput || finished) return;
     const at = clock();
     if (reasoningStartedAt === undefined) {
       reasoningStartedAt = at;
@@ -228,6 +231,7 @@ export async function readPromotionalStream(response: Response, model: string | 
       }
       if (reasoningTimedOut) throw reasoningTimedOut;
       if (chunk.done) break;
+      if (chunk.value.length) liveness?.activity();
       size += chunk.value.length;
       if (size > (observe?.maxBytes ?? 4 * 1024 * 1024)) throw invalid('response_body', 'Stream too large');
       pending += observed('stream_format', () => decoder.decode(chunk.value, { stream: true }));

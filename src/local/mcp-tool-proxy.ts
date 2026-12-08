@@ -1,3 +1,5 @@
+import { providerLiveness } from './provider-liveness.js';
+import type { ProviderLiveness } from './provider-liveness.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
@@ -28,6 +30,7 @@ export interface McpToolEndpoint {
   timeoutMs: number;
   completedToolTurns(): number;
   expectedTool(): { name?: string } | undefined;
+  liveness(): ProviderLiveness | undefined;
 }
 
 type Launch = (endpoint: McpToolEndpoint, signal: AbortSignal) => Promise<Completion>;
@@ -41,6 +44,7 @@ export interface NativeToolEndpoint {
   timeoutMs: number;
   completedToolTurns(): number;
   expectedTool(): { name?: string } | undefined;
+  liveness?(): ProviderLiveness | undefined;
   callTool(name: string, args: unknown): Promise<string>;
 }
 type NativeLaunch = (endpoint: NativeToolEndpoint, signal: AbortSignal) => Promise<Completion>;
@@ -126,6 +130,7 @@ export interface McpToolProxyOptions {
 
 class Session {
   readonly lifetime = new AbortController();
+  private liveness = providerLiveness();
   readonly key: string;
   readonly scope: string;
   history: string;
@@ -220,6 +225,7 @@ class Session {
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns,
       expectedTool: () => this.expectedTool(),
+      liveness: () => this.liveness,
       callTool: (name, args) => this.callTool(name, args)
     }, this.lifetime.signal);
     this.finish(result);
@@ -260,7 +266,8 @@ class Session {
       tools: [...this.names.keys()],
       timeoutMs: this.timeout,
       completedToolTurns: () => this.completedToolTurns,
-      expectedTool: () => this.expectedTool()
+      expectedTool: () => this.expectedTool(),
+      liveness: () => this.liveness
     }, this.lifetime.signal);
     this.finish(result);
   }
@@ -327,6 +334,8 @@ class Session {
     this.turn = deferred<Completion>();
     this.issued = [];
     this.completedToolTurns++;
+    this.liveness = providerLiveness();
+    this.liveness?.accept();
     clearTimeout(this.idle);
     for (const result of results) {
       this.pending.get(result.tool_call_id!)!.resolve(messageText(result.content));

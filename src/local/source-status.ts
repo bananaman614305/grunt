@@ -1,6 +1,6 @@
 import { evidence, posterior, type Speed } from './bandit.js';
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
-import { CatalogSizeRefusal, SourceError, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isOutputDeadlineFailure, preservePiLengthStop, validCachedInputTokens } from './source-contract.js';
+import { CatalogSizeRefusal, SourceError, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens } from './source-contract.js';
 import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
@@ -628,7 +628,9 @@ export class SourceStatus {
     this.diagnostics.record({ ...base, id: randomUUID(), at: started, type: 'attempt.start',
       ...(request.maxTokens === undefined ? {} : { maxOutputTokens: request.maxTokens }) });
     const toolChoiceEvidence: { allConstrained?: boolean } = {};
-    return withDiagnosticContext({ ...parent, attemptId, attemptModel, toolChoiceEvidence, sink: this.diagnostics! }, async () => {
+    let acceptedMs: number | undefined;
+    const providerAccepted = () => { acceptedMs ??= Math.max(0, performance.now() - startedMono); };
+    return withDiagnosticContext({ ...parent, attemptId, attemptModel, toolChoiceEvidence, providerAccepted, sink: this.diagnostics! }, async () => {
       const codingToolTurn = needsFunctionTools(request) && toolCapable(source) && !request.publicContext;
       let firstProgressAt: number | undefined;
       let lastProgressAt: number | undefined, settled = false;
@@ -645,6 +647,7 @@ export class SourceStatus {
         const model = answeredModel.get(result);
         const cachedInputTokens = validCachedInputTokens(result.cachedInputTokens, result.inputTokens);
         this.diagnostics!.record({ ...sanitizeSafeDiagnosticMetadata(result.diagnostics), ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
+          ...(acceptedMs === undefined ? {} : { acceptedMs }),
           ...(firstProgressAt === undefined ? {} : { firstOutputMs: Math.max(0, firstProgressAt - started) }),
           ...(toolChoiceEvidence.allConstrained && request.expectedFunctionCall ? { dispatchedToolCallPassed: !!result.calls?.some(call =>
             request.expectedFunctionCall?.name ? call.function.name === request.expectedFunctionCall.name
@@ -665,16 +668,19 @@ export class SourceStatus {
         return result;
       } catch (error) {
         const value = error && typeof error === 'object' ? error as { diagnostics?: object; retryAfter?: unknown } : {};
-        const metadata = isOutputDeadlineFailure(error) ? { failureReason: 'deadline' as const } : sanitizeSafeDiagnosticMetadata(value.diagnostics);
-        if (!signal.aborted && error instanceof SourceError && error.replay !== undefined) {
+        const code = failureCode(error);
+        const cancelled = signal.aborted || code === 'cancelled';
+        const metadata = cancelled ? {} : isProviderDeadlineFailure(error) ? { failureReason: 'deadline' as const } : sanitizeSafeDiagnosticMetadata(value.diagnostics);
+        if (!cancelled && error instanceof SourceError && error.replay !== undefined) {
           recordAttemptFailure(source.id, metadata, error.replay === 'safe');
         }
         this.diagnostics!.record({ ...metadata, ...base, id: randomUUID(), at: this.now(), type: 'attempt.finish', codingToolTurn,
+          ...(acceptedMs === undefined ? {} : { acceptedMs }),
           ...(firstProgressAt === undefined ? {} : { firstOutputMs: Math.max(0, firstProgressAt - started) }),
           ...(toolChoiceEvidence.allConstrained && request.expectedFunctionCall ? { dispatchedToolCallPassed: false } : {}),
-          outcome: signal.aborted ? 'cancelled' : 'failed', errorCode: signal.aborted ? 'cancelled' : failureCode(error),
+          outcome: cancelled ? 'cancelled' : 'failed', errorCode: cancelled ? 'cancelled' : code,
           ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
-          durationMs: Math.max(0, performance.now() - startedMono), ...(typeof value.retryAfter === 'number' ? { retryAfterSeconds: value.retryAfter } : {}) });
+          durationMs: Math.max(0, performance.now() - startedMono), ...(!cancelled && typeof value.retryAfter === 'number' ? { retryAfterSeconds: value.retryAfter } : {}) });
         throw error;
       } finally { settled = true; }
     });

@@ -184,10 +184,12 @@ export class RefusalSource extends DelegatingSource {
     operation: () => Promise<T>,
     routed = false,
     startedSequence = ++this.sequence,
-    sentGrant?: { base_url: string; token: string }
+    sentGrant?: { base_url: string; token: string },
+    signal?: AbortSignal
   ): Promise<T> {
     try { return await operation(); }
     catch (error) {
+      signal?.throwIfAborted();
       if (isAccountRefusal(error)) {
         const id = randomUUID();
         this.recorded.set(id, startedSequence);
@@ -213,7 +215,8 @@ export class RefusalSource extends DelegatingSource {
     if (this.accountBanned() || this.accountRefused()) return false;
     const { result, error } = await this.run(() => withAvailabilityFailureCapture(async slot => ({
       result: await operation(), error: slot.error
-    })));
+    })), false, undefined, undefined, signal);
+    signal?.throwIfAborted();
     if (!result && isAccountRefusal(error)) await recordProviderRefusal(this.directory, this.id, error);
     observeAvailabilityFailure(error);
     return result;
@@ -230,8 +233,10 @@ export class RefusalSource extends DelegatingSource {
     const atStart = activeProviderRefusal(this.directory, this.id);
     if (atStart?.account_banned === true) throw new AccountBanError();
     const sentGrant = await readSavedGrantSnapshot(this.directory, this.id).catch(() => undefined);
+    signal.throwIfAborted();
     if (this.accountBanned()) throw new AccountBanError();
-    const result = await this.run(() => super.complete(request, signal, output, beforeNativeWork), routed, startedSequence, sentGrant);
+    const result = await this.run(() => super.complete(request, signal, output, beforeNativeWork), routed, startedSequence, sentGrant, signal);
+    signal.throwIfAborted();
     // The provider served this account. Clear the refusal that was active when this request started (even one
     // written in the same clock tick), or one this process recorded for a request that started earlier. A
     // refusal recorded for a newer request, here or in another process, stays.

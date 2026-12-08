@@ -156,7 +156,7 @@ it('runs the compiled harness in a source-free installed package without Git or 
     await mkdir(join(root, '.config'));
     await writeFile(join(root, '.config', 'secret.json'), 'must never enter fingerprints');
     await writeFile(join(root, 'package.json'), JSON.stringify({ name: 'usegrunt', version: '0.0.0-fixture', type: 'module' }));
-    for (const name of ['workload-benchmark', 'fallback-replay']) {
+    for (const name of ['workload-benchmark', 'fallback-replay', 'provider-liveness']) {
       const source = await readFile(new URL(`./${name}.ts`, import.meta.url), 'utf8');
       await writeFile(join(root, 'dist/local', `${name}.js`), transpileModule(source, { compilerOptions: { module: ModuleKind.ES2022, target: ScriptTarget.ES2022 } }).outputText);
     }

@@ -1,4 +1,5 @@
 import { SourceError } from './source-contract.js';
+import { providerLiveness } from './provider-liveness.js';
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -34,6 +35,9 @@ export function createActivityTimeout(
 ): ActivityTimeout {
   if (caller.aborted || shutdown.aborted) {
     return { signal: caller.aborted ? caller : shutdown, touch() {}, clear() {} };
+  }
+  if (providerLiveness()) {
+    return { signal: AbortSignal.any([caller, shutdown]), touch() {}, clear() {} };
   }
   const controller = new AbortController();
   const limit = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.ceil(timeoutMs) : 180000;
@@ -110,6 +114,7 @@ export async function readBoundedText(response: Response, signal: AbortSignal, m
       const part = await abortable(reader.read(), signal);
       signal.throwIfAborted();
       if (part.done) break;
+      if (part.value.byteLength) providerLiveness()?.activity();
       size += part.value.byteLength;
       if (size > maxBytes) throw new Error('Response body too large');
       chunks.push(part.value);

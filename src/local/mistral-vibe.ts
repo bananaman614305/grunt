@@ -14,6 +14,7 @@ import { extractCachedInputTokens, preservePiLengthStop, replayTimeout, RequestE
 import { McpToolProxy } from './mcp-tool-proxy.js';
 import type { NativeToolEndpoint } from './mcp-tool-proxy.js';
 import { MISTRAL_VIBE_API, withVibeToolSession } from './mistral-vibe-tools.js';
+import { providerLiveness } from './provider-liveness.js';
 import type { Completion, ModelRequest, Source } from './source-contract.js';
 
 export const MISTRAL_VIBE_VERSION = '3.1.2';
@@ -230,7 +231,7 @@ export class MistralVibe implements Source {
       throw requestRefusal('Mistral Vibe supports text only');
     }
     const timeout = this.options.timeout ?? 180000;
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(timeout)]);
+    const signal = AbortSignal.any([caller, this.shutdown.signal, ...(providerLiveness() ? [] : [AbortSignal.timeout(timeout)])]);
     const run = async (lifetime: AbortSignal, endpoint?: NativeToolEndpoint) => this.rejectEmptyTruncation(request,
       request.maxTokens === 0 ? { text: '', finishReason: 'length', inputTokens: 0, outputTokens: 0 }
         : await this.completeText(request, lifetime, endpoint));
@@ -301,7 +302,8 @@ export class MistralVibe implements Source {
           '--output', 'json', '--output-dir', output, '--max-turns', endpoint ? '16' : '2',
           ...(!endpoint ? ['--time-limit', String(Math.max(1, Math.ceil((this.options.timeout ?? 180000) / 1000)))] : [])],
         { cwd: work, env: { ...env, VIBE_PROVIDERS: JSON.stringify([{ name: 'mistral', api_base: apiBase,
-          api_key_env_var: 'MISTRAL_API_KEY', backend: 'mistral', api_style: 'openai' }]) }, signal });
+          api_key_env_var: 'MISTRAL_API_KEY', backend: 'mistral', api_style: 'openai' }]) }, signal,
+          onStdout: () => (endpoint?.liveness ?? providerLiveness)()?.activity() });
         return { result, apiBase };
       };
       const { result, apiBase } = endpoint ? await withVibeToolSession(endpoint, MISTRAL_VIBE_WIRE_MODEL, signal, run) : await run();

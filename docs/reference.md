@@ -723,11 +723,9 @@ replays each reply's reasoning verbatim on the matching assistant turn from proc
 source produced has no remembered reasoning, and IFM's gateway answers HTTP 422 to an assistant turn that has text and
 no thinking field (checked on synthetic requests: a tool-call turn with empty text passes, a plain text turn fails, and
 the refusal comes before any host is chosen). Every assistant turn therefore carries `reasoning_content`, the empty
-string when nothing is remembered, which IFM documents as valid. Replies are streamed (`stream` with usage) purely for liveness and returned whole: a reasoning-heavy reply can think for
-minutes and take about a minute at 125 tokens a second on one host (another host answered 15,561 tokens in 18 s), so a
-non-streamed call was cut by the pool's 60-second first-output deadline. Each reasoning, answer or tool-call delta now
-keeps the first-output (120 s) and idle (60 s) deadlines satisfied, and an answer that is only reasoning is a failed
-sample. The reply must carry the exact model on every chunk, a finish reason, a closing marker and usage with no
+string when nothing is remembered, which IFM documents as valid. Replies are streamed upstream with usage. Grunt applies the global provider acceptance and silence windows.
+Reasoning deltas keep the upstream connection alive. A valid completion still needs usable output,
+the exact model on every chunk, a finish reason, a closing marker and usage with no
 charge. HTTP 400, 413 and 422 are request-shape refusals, not
 provider health: no cooldown or retirement, and the task moves to another source. Tool schemas whose `required` names
 the host's template cannot find in `properties` (for example when `allOf` supplies them) are sent without those names;
@@ -1632,18 +1630,19 @@ rate limits are honored; Grunt does not redeem reset vouchers or create accounts
 to bypass limits. The relay's stated privacy protections do not establish its
 unnamed upstream's retention or training practices.
 
-The provider is often congested (time to first token p50 about 11 s, p95 about
-48 s), so the adapter requests a streamed reply, with `stream_options.include_usage`,
-purely for liveness; Grunt still returns one whole reply. First output must arrive
-within 90 seconds and the stream may then stay silent for at most 45 seconds
-(headers, role-only events and keepalive comments are not output); a stalled
-request fails over early, a slow but steady one is left alone. The whole call is
-bounded at 5 minutes. A stream without a usage block is accepted with unknown
+The adapter requests a streamed reply with `stream_options.include_usage`. Grunt returns one
+whole validated reply. Streaming HTTP providers have 30 seconds to return HTTP 200 headers.
+ACP providers have 30 seconds to send their first matching `session/update` after the prompt.
+After acceptance, 90 seconds of silence triggers failover when replay is safe. Any stream bytes
+reset the silence window, including SSE comments, role-only events and reasoning deltas.
+An accepted attempt can run beyond the failed-attempt recovery budget. Grunt records hedges
+lost to another route, recovery budget interruptions and client aborts as cancellations
+without penalizing the provider. A stream without a usage block is accepted with unknown
 token counts, a usage block is checked as before, and a provider that answers
 with a single JSON body is parsed as before. The `/api/status` and `/v1/models`
 entitlement check is reused for 60 seconds and discarded by any failed
 completion. Slow upstream failures (HTTP 502, 503, 504 or 524, a connection
-reset, a cut stream, or a missed output deadline) bench the route for at most
+reset, a cut stream, or a provider acceptance or silence timeout) bench the route for at most
 15 minutes (the router caps the source's longer policy); a success resets the
 count and a provider Retry-After wins. Failure streaks never retire the route.
 

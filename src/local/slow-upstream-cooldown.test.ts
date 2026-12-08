@@ -43,7 +43,7 @@ it('benches default slow failures for one minute, doubles the next, and resets a
 });
 it('benches slow upstream failures for at most fifteen minutes even when the policy asks for longer', async () => {
   const t = setup(true), { baseSeconds, maxSeconds } = MILLIONSEEK_SLOW_UPSTREAM;
-  // Any mix of slow failures escalates together: 502, 524, reset, first-output timeout, 503, 529.
+  // Any mix of slow failures escalates together: 502, 524, reset, acceptance timeout, 503, 529.
   const mix = [slow(502), slow(524), reset(), timeout(), slow(503), slow(529)];
   const seen: number[] = [];
   for (const failure of mix) { seen.push(await t.benched('millionseek', failure)); t.advance(maxSeconds * 1000 + 1); }
@@ -116,8 +116,6 @@ it('millionseek opts in with a longer first cooldown than the default and a boun
   const source = new DeclarativeApi('millionseek', { adapter: () => millionseekAdapter });
   expect(source.slowUpstream).toEqual(MILLIONSEEK_SLOW_UPSTREAM);
   expect(source.reportsProgress).toBe(true);
-  expect(source.firstOutputMs).toBeGreaterThan(48000);
-  expect(source.firstOutputMs).toBeLessThan(125000);
 });
 const rateLimit = (status = 429, retryAfter?: number) => new SourceError('quota', 'rate limited', retryAfter, undefined, { httpStatus: status, transport: 'http', endpointLabel: 'chat.completions' });
 it('uses a short pause for a bare 429 and a longer pause for a bare 402', async () => {

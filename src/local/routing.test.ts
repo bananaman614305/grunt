@@ -174,7 +174,7 @@ it.each([false, true])('honors an explicitly named native-tool agent with Pi too
   const sources = new Sources([fallback, nativeAgent], sticky ? { registry: () => launchRegistry, random: () => 0 } : undefined);
   const input = { ...request, model: 'opencode', tools: piTools };
   expect(await sources.complete(input, AbortSignal.timeout(1000))).toEqual({ text: 'opencode done' });
-  expect(nativeAgent.complete).toHaveBeenCalledWith(input, expect.any(AbortSignal));
+  expect(nativeAgent.complete).toHaveBeenCalledWith(input, expect.any(AbortSignal), expect.any(Function), expect.any(Function));
   expect(fallback.complete).not.toHaveBeenCalled();
 });
 // Automatic selection with Pi tools only picks sources that return Pi's tool calls.

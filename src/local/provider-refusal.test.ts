@@ -66,6 +66,23 @@ it('requires a definite account signal in a rejected provider response', async (
   await expect(classifyRefusalResponse(new Response('Forbidden', { status: 403 }))).resolves.toBeUndefined();
 });
 
+it('does not record a ban-shaped error from a cancelled request', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
+  const controller = new AbortController();
+  const reason = new Error('request cancelled');
+  const source = new RefusalSource({
+    id: 'kilo', available: async () => true,
+    complete: async () => {
+      controller.abort(reason);
+      throw new AccountBanError({ httpStatus: 403 });
+    }
+  }, directory);
+
+  await expect(source.complete(request, controller.signal)).rejects.toBe(reason);
+  await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
+  expect(source.accountBanned()).toBe(false);
+});
+
 it('treats one provider refusal as a short routing bench, still sends a named request, and clears it on success', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'grunt-refusal-')); directories.push(directory);
   let now = Date.now();

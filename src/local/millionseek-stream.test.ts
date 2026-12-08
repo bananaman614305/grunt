@@ -119,22 +119,19 @@ it('reports gateway statuses as upstream failures carrying their HTTP status', a
     .rejects.toMatchObject({ code: 'upstream', diagnostics: { httpStatus: code } });
 });
 
-// The first-output deadline: a stalled request fails over early, a healthy-but-slow one is left alone.
+// A late receipt and a silent accepted stream have distinct deadlines.
 function pool(completion: () => Response | Promise<Response>, deadline: { first: number; idle: number }) {
   const millionseek = source(transport(completion));
-  vi.spyOn(millionseek, 'firstOutputMs', 'get').mockReturnValue(deadline.first);
-  vi.spyOn(millionseek, 'idleMs', 'get').mockReturnValue(deadline.idle);
-  return new Sources([millionseek], undefined, new Set(), 60000);
+  return new Sources([millionseek], undefined, new Set(), { acceptanceMs: deadline.first, silenceMs: deadline.idle });
 }
-const never = (end: 'stall') => new Response(new ReadableStream<Uint8Array>({ start() { void end; } }), { headers: { 'content-type': 'text/event-stream', ...headers } });
-it('fails a request that produces no output before the first-output deadline', async () => {
+it('fails a request that receives no HTTP headers before the acceptance deadline', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const started = performance.now();
-  await expect(pool(() => never('stall'), { first: 80, idle: 80 }).complete({ ...req(), model: 'grunt' }, new AbortController().signal))
-    .rejects.toMatchObject({ code: 'timeout', message: expect.stringContaining('produced no output within 0.08 seconds') });
+  await expect(pool(() => new Promise<Response>(() => {}), { first: 80, idle: 900 }).complete({ ...req(), model: 'grunt' }, new AbortController().signal))
+    .rejects.toMatchObject({ code: 'timeout', message: expect.stringContaining('did not accept the request for 0.08 seconds') });
   expect(performance.now() - started).toBeLessThan(2000);
 });
-it('does not count a role-only event or keepalive comments as first output', async () => {
+it('expires an accepted stream once its role-only event and comment are followed by silence', async () => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const parts = [': keepalive\n\n', event(chunk({ role: 'assistant' }))];
   await expect(pool(() => new Response(new ReadableStream<Uint8Array>({ start(c) { for (const p of parts) c.enqueue(new TextEncoder().encode(p)); } }), { headers: { 'content-type': 'text/event-stream', ...headers } }), { first: 80, idle: 80 })
@@ -145,7 +142,7 @@ it('cuts a stream that goes silent after starting, but not one that is slow yet 
   const encoder = new TextEncoder();
   const silent = () => new Response(new ReadableStream<Uint8Array>({ start(c) { c.enqueue(encoder.encode(event(chunk({ content: 'one' })))); } }), { headers: { 'content-type': 'text/event-stream', ...headers } });
   await expect(pool(silent, { first: 200, idle: 80 }).complete({ ...req(), model: 'grunt' }, new AbortController().signal))
-    .rejects.toMatchObject({ code: 'timeout', message: expect.stringContaining('no further output within 0.08 seconds') });
+    .rejects.toMatchObject({ code: 'timeout', message: expect.stringContaining('was silent for 0.08 seconds') });
   // Total time exceeds the idle deadline, but no gap does.
   const steady = () => new Response(new ReadableStream<Uint8Array>({ async start(c) {
     for (const word of ['a', 'b', 'c', 'd']) { await new Promise(r => setTimeout(r, 40)); c.enqueue(encoder.encode(event(chunk({ content: word })))); }

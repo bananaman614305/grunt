@@ -1,3 +1,5 @@
+import { providerLiveness } from './provider-liveness.js';
+import type { ProviderLiveness } from './provider-liveness.js';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
@@ -52,6 +54,7 @@ export interface AcpClientOptions {
   classifyDiagnostics?(message: string): SourceError | undefined;
   onNotify?(notification: AcpJson): void;
   spawnChild?: () => ChildProcess;
+  liveness?: () => ProviderLiveness | undefined;
 }
 
 function killGroup(child: ChildProcess) {
@@ -69,6 +72,7 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     : spawn(program, args, { cwd: options.cwd, env: options.env, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
   const notifications: AcpJson[] = [];
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: unknown): void }>();
+  let prompt: { id: number; sessionId: unknown; liveness: () => ProviderLiveness | undefined } | undefined;
   const decoder = new StringDecoder('utf8');
   const stderrDecoder = new StringDecoder('utf8');
   const limit = options.maxOutputBytes ?? 2 * 1024 * 1024;
@@ -112,9 +116,13 @@ export async function openAcpClient(program: string, args: string[], options: Ac
         return;
       }
       if (value.method !== 'session/update') throw new SourceError('refused', `${label} returned an unexpected ACP notification`);
-      const update = (value.params as { update?: { sessionUpdate?: unknown; kind?: unknown } } | undefined)?.update;
+      const params = value.params as { sessionId?: unknown; update?: { sessionUpdate?: unknown; kind?: unknown } } | undefined;
+      const update = params?.update;
       if (forbidTools && !options.allowToolUpdates && (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update')) {
         throw new SourceError('refused', `${label} attempted an unexpected native action${toolLabel(update.kind)}`);
+      }
+      if (prompt && params?.sessionId === prompt.sessionId && typeof update?.sessionUpdate === 'string') {
+        prompt.liveness()?.accept();
       }
       options.onNotify?.(value);
       notifications.push(value);
@@ -125,6 +133,7 @@ export async function openAcpClient(program: string, args: string[], options: Ac
     }
     const operation = pending.get(value.id as number)!;
     pending.delete(value.id as number);
+    if (prompt?.id === value.id) prompt = undefined;
     if (value.error) {
       const error = value.error as { code?: unknown; message?: unknown; data?: unknown };
       const text = typeof error.message === 'string' ? error.message : '';
@@ -155,6 +164,7 @@ export async function openAcpClient(program: string, args: string[], options: Ac
   options.signal.addEventListener('abort', abort, { once: true });
   child.stdin?.on('error', () => {});
   child.stdout?.on('data', (chunk: Buffer) => {
+    if (chunk.length) prompt?.liveness()?.activity();
     bytes += chunk.length;
     if (bytes > limit) { fail(new SourceError('upstream', `${label} output exceeded the supported size`)); return; }
     partial += decoder.write(chunk);
@@ -207,8 +217,14 @@ export async function openAcpClient(program: string, args: string[], options: Ac
       return await new Promise((resolveResult, reject) => {
         const id = nextId++;
         pending.set(id, { resolve: resolveResult, reject });
+        if (method === 'session/prompt') {
+          const current = providerLiveness();
+          const liveness = options.liveness ?? (() => current);
+          prompt = { id, sessionId: (params as { sessionId?: unknown } | undefined)?.sessionId, liveness };
+          liveness()?.awaitAcceptance();
+        }
         try { send({ jsonrpc: '2.0', id, method, params }); }
-        catch (error) { pending.delete(id); reject(error); }
+        catch (error) { pending.delete(id); if (prompt?.id === id) prompt = undefined; reject(error); }
       });
     },
     close: async () => {

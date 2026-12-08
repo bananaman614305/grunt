@@ -153,7 +153,10 @@ export async function measureWorkloadBatch(runtime: WorkloadRuntime, manifest: W
       }
       const reply = createReplaySource('numes', [{ durationMs: fixture.kind === 'timeout' ? manifest.timing.taskDeadlineMs * 2 : manifest.timing.answerMs, outcome: 'passed', completion: { text: validText, inputTokens: 12, outputTokens: 8 } }], { SourceError: runtime.SourceError });
       sources.push(wrap(reply.source)); observations.push(reply.observation);
-      pool = new runtime.Sources(sources, undefined, new Set(), manifest.timing.firstOutputMs);
+      // The task timer owns the timeout controls. A provider watchdog would
+      // turn these controls into ordinary provider failures.
+      const watchdogMs = fixture.kind === 'timeout' ? manifest.timing.taskDeadlineMs + 1 : manifest.timing.firstOutputMs;
+      pool = new runtime.Sources(sources, undefined, new Set(), watchdogMs);
       const request: ModelRequest = { model: 'grunt', cwd: directory, messages: [{ role: 'user', content: repair ? 'Repair src/solution.mjs against acceptance.json; return a scoped replacement patch.' : 'Read the synthetic square fixture and return its result.' }], tools: [], stream: false };
       const completion = await pool.complete(request, controller.signal);
       if (controller.signal.aborted) { outcome = 'timed_out'; }

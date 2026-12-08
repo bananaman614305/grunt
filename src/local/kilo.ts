@@ -449,7 +449,7 @@ export class Kilo implements Source {
     validators: Map<string, ValidateFunction>, limit: number | undefined, signal: AbortSignal, output?: () => void): Promise<Completion> {
     resetUncommittedStreamReply();
     observeAttemptDispatch({ model, constrained, account: grant ? 'vaulted' : 'anonymous', ...(limit === undefined ? {} : { maxOutputTokens: limit }) });
-    const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions')(endpoint, { method: 'POST', redirect: 'error', signal,
+    const response = await abortable(diagnosticFetch(this.options.fetcher ?? fetch, this.id, 'chat.completions', true)(endpoint, { method: 'POST', redirect: 'error', signal,
       headers: { 'Content-Type': 'application/json', ...(grant ? { Authorization: `Bearer ${grant.token}` } : {}) }, body }), signal);
     try { await checkStatus(response); } catch (error) {
       if (grant && error instanceof Error) attachCredentialFingerprint(error, grant);

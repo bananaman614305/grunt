@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer as createHttpServer } from 'node:http';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { readBoundedJson } from './http-transport.js';
 import { hasPromptPolicySignal, PromptPolicyRefusal } from './provider-error.js';
+import { providerLiveness } from './provider-liveness.js';
+import type { ProviderLiveness } from './provider-liveness.js';
 
 interface CliToolChoiceOptions {
   upstreamBase: string;
@@ -14,6 +16,7 @@ interface CliToolChoiceOptions {
   toolNames: readonly string[];
   expectedTool(): { name?: string } | undefined;
   wireName(name: string): string;
+  liveness?: () => ProviderLiveness | undefined;
 }
 
 const maxRequestBytes = 16 * 1024 * 1024;
@@ -26,6 +29,7 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
   run: (apiBase: string) => Promise<T>, fetcher = fetch): Promise<T> {
   const route = `/${randomUUID()}/v1`;
   const permitted = new Set(options.toolNames.map(options.wireName));
+  const liveness = options.liveness ?? providerLiveness;
   let refusal: PromptPolicyRefusal | undefined;
   const http = createHttpServer(async (request, response) => {
     if (refusal || request.method !== 'POST' || request.url !== `${route}/chat/completions`) {
@@ -52,9 +56,11 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
       for (const [key, value] of Object.entries(request.headers)) {
         if (!hopHeaders.has(key) && typeof value === 'string') headers.set(key, value);
       }
+      if (body.stream === true) liveness()?.awaitAcceptance();
       const upstream = await fetcher(`${options.upstreamBase}/chat/completions`, {
         method: 'POST', headers, body: JSON.stringify(body), redirect: 'error', signal: active
       });
+      if (upstream.status === 200) liveness()?.accept();
       if (upstream.status >= 400 && upstream.status < 500 && upstream.status !== 429) {
         const errorBody = await readBoundedJson(upstream.clone(), active, 65536).catch(() => undefined);
         if (hasPromptPolicySignal(errorBody)) refusal = new PromptPolicyRefusal(`${options.label} refused the prompt`);
@@ -64,8 +70,13 @@ export async function withCliToolChoice<T>(options: CliToolChoiceOptions, signal
         return value ? [[key, value]] : [];
       }));
       response.writeHead(upstream.status, outgoing);
-      if (upstream.body) await pipeline(Readable.fromWeb(upstream.body as NodeReadableStream), response, { signal: active });
-      else response.end();
+      if (upstream.body) {
+        const activity = new Transform({ transform(chunk: Buffer, _encoding, callback) {
+          if (chunk.length && upstream.status === 200) liveness()?.activity();
+          callback(null, chunk);
+        } });
+        await pipeline(Readable.fromWeb(upstream.body as NodeReadableStream), activity, response, { signal: active });
+      } else response.end();
     } catch {
       if (!response.headersSent) response.writeHead(502).end();
       else response.destroy();

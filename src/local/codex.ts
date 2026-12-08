@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { observeAttemptDispatch } from './diagnostic-types.js';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -30,6 +31,7 @@ export class Codex {
       signal.addEventListener('abort', abort, { once: true });
       if (signal.aborted) abort();
       child.stdout.on('data', (chunk: Buffer) => {
+        if (input && chunk.length) providerLiveness()?.activity();
         stdout += chunk.toString();
         if (stdout.length > 8 * 1024 * 1024) { oversized = true; stdout = ''; child.kill('SIGKILL'); }
       });
@@ -49,8 +51,8 @@ export class Codex {
     try { return /Logged in using ChatGPT/i.test(await this.run(['login', 'status'], undefined, AbortSignal.timeout(10000))); }
     catch { return false; }
   }
-  async complete(request: ModelRequest, caller: AbortSignal) {
-    const signal = AbortSignal.any([caller, this.shutdown.signal, AbortSignal.timeout(this.options.timeout ?? 600000)]);
+  async complete(request: ModelRequest, caller: AbortSignal, _output?: () => void, beforeNativeWork?: () => void) {
+    const signal = AbortSignal.any([caller, this.shutdown.signal, ...(providerLiveness() ? [] : [AbortSignal.timeout(this.options.timeout ?? 600000)])]);
     let login: string;
     try { login = await this.run(['login', 'status'], undefined, signal); }
     catch (error) {
@@ -71,6 +73,7 @@ export class Codex {
       // Exec options precede resume so workspace-write applies to both commands.
       const args = ['exec', '--json', '--sandbox', 'workspace-write', ...(this.options.model ? ['-m', this.options.model] : []), ...(session ? ['resume', session] : []), '-'];
       observeAttemptDispatch({ account: 'local_session', ...(this.options.model ? { model: this.options.model } : {}) });
+      beforeNativeWork?.();
       const output = await this.run(args, cwd, signal, prompt);
       let thread: string | undefined, text = '';
       for (const line of output.split('\n')) {

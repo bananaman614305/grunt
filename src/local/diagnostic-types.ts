@@ -1,3 +1,4 @@
+import { providerLiveness } from './provider-liveness.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { quotaRetryAfter } from './quota-timing.js';
@@ -47,7 +48,7 @@ export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   outcome?: 'passed' | 'failed' | 'cancelled' | 'skipped'; durationMs?: number;
   errorCode?: typeof diagnosticErrors[number]; retryAfterSeconds?: number; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; free?: boolean;
   // Content-free reply ending on a successful attempt.finish: mapped finish_reason, whether the reply held tool calls, reasoning tokens when reported.
-  codingToolTurn?: boolean; dispatchedToolCallPassed?: boolean; firstOutputMs?: number;
+  codingToolTurn?: boolean; dispatchedToolCallPassed?: boolean; firstOutputMs?: number; acceptedMs?: number;
   finishReason?: typeof diagnosticFinishReasons[number]; hadToolCalls?: boolean; reasoningTokens?: number;
   providerFinishReason?: typeof providerFinishReasons[number];
   caller?: string; endpoint?: 'chat' | 'messages' | 'responses';
@@ -70,6 +71,7 @@ export interface DiagnosticSink {
 }
 export interface DiagnosticContext {
   toolChoiceEvidence?: { allConstrained?: boolean };
+  providerAccepted?: () => void;
   attemptModel?: { dispatched?: string; served?: string };
   requestId: string;
   kind: typeof diagnosticKinds[number];
@@ -172,6 +174,7 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
     if (typeof v.dispatchedToolCallPassed === 'boolean') result.dispatchedToolCallPassed = v.dispatchedToolCallPassed;
     if (typeof v.codingToolTurn === 'boolean') result.codingToolTurn = v.codingToolTurn;
     if (finite(v.firstOutputMs)) result.firstOutputMs = v.firstOutputMs;
+    if (finite(v.acceptedMs)) result.acceptedMs = v.acceptedMs;
   }
   if (typeof v.hadToolCalls === 'boolean') result.hadToolCalls = v.hadToolCalls;
   for (const field of ['durationMs', 'retryAfterSeconds'] as const) if (finite(v[field])) result[field] = v[field];
@@ -262,13 +265,16 @@ export function recordTransport(input: SafeDiagnosticMetadata & { source: string
 }
 
 /** Observe metadata only; the fetch input and payload never enter diagnostics. */
-export function diagnosticFetch(fetcher: typeof fetch, source: string, endpointLabel: SafeDiagnosticMetadata['endpointLabel']): typeof fetch {
+export function diagnosticFetch(fetcher: typeof fetch, source: string, endpointLabel: SafeDiagnosticMetadata['endpointLabel'], streaming = false): typeof fetch {
   return async (input, init) => {
     const started = performance.now(), rawMethod = init?.method ?? (input instanceof Request ? input.method : 'GET');
     const method = rawMethod.toUpperCase();
     const base: SafeDiagnosticMetadata & { source: string } = { source, transport: 'http', ...(method === 'GET' || method === 'POST' ? { httpMethod: method } : {}), ...(endpointLabel ? { endpointLabel } : {}) };
+    const liveness = endpointLabel === 'chat.completions' && method === 'POST' ? providerLiveness() : undefined;
+    if (streaming) liveness?.awaitAcceptance();
     try {
       const response = await fetcher(input, init);
+      if (response.status === 200) liveness?.accept();
       const retry = quotaRetryAfter(response.headers.get('retry-after'));
       recordTransport({ ...base, httpStatus: response.status, durationMs: Math.max(0, performance.now() - started), outcome: response.ok ? 'passed' : 'failed',
         ...(!response.ok ? { errorCode: response.status === 401 ? 'logged_out' : response.status === 403 ? 'refused' : [402, 429].includes(response.status) ? 'quota' : 'upstream' } as const : {}),
@@ -276,7 +282,9 @@ export function diagnosticFetch(fetcher: typeof fetch, source: string, endpointL
       return response;
     } catch (error) {
       const networkCode = extractNetworkCode(error), errorName = extractErrorName(error);
-      recordTransport({ ...base, durationMs: Math.max(0, performance.now() - started), outcome: 'failed', errorCode: networkCode === 'ETIMEDOUT' ? 'timeout' : 'upstream',
+      const cancelled = providerLiveness()?.caller.aborted;
+      recordTransport({ ...base, durationMs: Math.max(0, performance.now() - started), outcome: cancelled ? 'cancelled' : 'failed',
+        errorCode: cancelled ? 'cancelled' : networkCode === 'ETIMEDOUT' ? 'timeout' : 'upstream',
         ...(networkCode ? { networkCode } : {}), ...(errorName ? { errorName } : {}) });
       throw error;
     }

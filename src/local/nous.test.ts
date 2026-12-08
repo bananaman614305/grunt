@@ -127,11 +127,11 @@ ClientTimeout = UnixConnector = SimpleNamespace
 
 it.each([false, true])('stops a stalled Hermes SSE child after its first delta (client stream: %s)', async stream => {
   const { source, processInfo } = await hermesFixture('stall');
-  const sources = new Sources([Object.assign(source, { firstOutputMs: 2000, idleMs: 50 })]);
+  const sources = new Sources([source], undefined, new Set(), { acceptanceMs: 2000, silenceMs: 80 });
   const onText = vi.fn();
   try {
     await expect(sources.complete({ ...request, stream }, AbortSignal.timeout(4000), onText)).rejects.toMatchObject({
-      code: 'timeout', replay: stream ? 'unsafe' : 'safe', message: expect.stringContaining('no further output')
+      code: 'timeout', replay: stream ? 'unsafe' : 'safe', message: expect.stringContaining('was silent')
     });
     expect(onText).toHaveBeenCalledTimes(stream ? 1 : 0);
     const child = JSON.parse(await readFile(processInfo, 'utf8')) as { pid: number; path: string };

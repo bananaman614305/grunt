@@ -76,9 +76,9 @@ export function replayTimeout(message: string, safe: boolean) {
 }
 
 // Keep observation-only timeouts separate from failure signatures used by routing.
-const outputDeadlineFailures = new WeakSet<SourceError>();
-export const markOutputDeadlineFailure = (error: SourceError) => { outputDeadlineFailures.add(error); };
-export const isOutputDeadlineFailure = (error: unknown) => error instanceof SourceError && outputDeadlineFailures.has(error);
+const providerDeadlineFailures = new WeakSet<SourceError>();
+export const markProviderDeadlineFailure = (error: SourceError) => { providerDeadlineFailures.add(error); };
+export const isProviderDeadlineFailure = (error: unknown) => error instanceof SourceError && providerDeadlineFailures.has(error);
 
 export function preventReplay(error: unknown, message: string): SourceError {
   const failure = error instanceof SourceError ? error : new SourceError('upstream', message);
@@ -579,24 +579,11 @@ export interface Source {
   inferenceOnly?: boolean;
   // Daily maintenance checks use read-only metadata/healthCheck instead of sending synthetic inference prompts.
   metadataOnlyMaintenance?: boolean | undefined;
-  // A source that calls output() when it first produces output gets the
-  // first-output deadline. An inference-only adapter can also be bounded
-  // while its entire response is buffered.
+  // Adapters may report meaningful output for latency observations.
   reportsOutput?: boolean;
-  // Streaming adapters may report every meaningful content, reasoning or tool
-  // delta. They also receive an idle deadline after output has started.
-  // Headers, role-only events and transport keepalives are not progress.
-  // This inference-stream capability opts into prompt cancellation settlement;
-  // its reader cleanup must remain abort-safe after the caller has returned.
   reportsProgress?: boolean;
-  // Per-source deadlines, replacing the pool default: how long the source may
-  // take to produce its first output, and (for reportsProgress sources) how long
-  // it may stay silent once output has started. Use for providers whose healthy
-  // time to first token is long.
-  firstOutputMs?: number | undefined;
-  idleMs?: number | undefined;
   // Opt-in cooldown policy for a congested provider whose failures are slow
-  // (5xx gateway errors, resets, first-output timeouts). See SlowUpstreamPolicy.
+  // (5xx gateway errors, resets, provider timeouts). See SlowUpstreamPolicy.
   slowUpstream?: SlowUpstreamPolicy | undefined;
   // Honor known quota resets even for requests that explicitly name this source.
   respectQuotaCooldown?: boolean | undefined;
@@ -639,10 +626,3 @@ export function toolRouteBlockReason(source: Source) {
   if (!toolCapable(source)) return 'tools_unsupported';
 }
 export const NO_TOOL_SOURCE = 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets';
-// A source that has not produced first output by this time counts as failed.
-export const FIRST_OUTPUT_MS = 25000;
-// At incident-sized coding inputs, opaque replies took up to 37.8s and a
-// reasoning stream took 43.9s to finish. Give a large turn room for two draws.
-export const LARGE_TOOL_INPUT_TOKENS = 12_000;
-export const LARGE_TOOL_FIRST_OUTPUT_MS = 45_000;
-export const DEFAULT_IDLE_MS = 22000;
