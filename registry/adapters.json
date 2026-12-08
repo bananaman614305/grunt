@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-07T20:28:01Z",
+  "published": "2026-12-08T04:02:19Z",
   "adapters": [
     {
       "id": "opencode",
@@ -305,7 +305,7 @@
       ],
       "install": "declarative:openai",
       "signup": "https://www.orcarouter.ai/register",
-      "model": "tencent/hy4-preview-free",
+      "model": "deepseek/deepseek-v4.1-flash-free",
       "expires": "2027-02-28",
       "hints": "On www.orcarouter.ai/register (or /login) press 'GitHub' ('Continue with GitHub') and authorize the Squire-connected GitHub account — OrcaRouter requires an established linked GitHub account for free-model access (Google or email alone returns err_free_access_denied). Then open API Keys (/console/token), press '+ Create key', type the supplied key_name in the dialog's Name input ('e.g. Chatbot Key', NOT 'Search by key name'), leave Credit limit blank and Expiration at 'No expiration', press 'Create key', and press 'Copy key' in the 'API key created' dialog so the sk-orca- key is stored, then finish. Call only model ids ending in -free; the same id without -free bills. Never top up, join a deposit-match offer or hackathon, or add a card.",
       "declarative": {
@@ -314,7 +314,7 @@
         "modelsEndpoint": "/v1/models",
         "zeroPriceCheck": "models_catalog",
         "stream": true,
-        "disclosure": "Prompts and tool context pass through Cloudflare and OrcaRouter's API gateway to upstream free-model providers (Tencent Hunyuan for tencent/hy4-preview-free). Upstream retention and review guarantees on free routes are not independently verified.",
+        "disclosure": "Prompts and tool context pass through Cloudflare and OrcaRouter's API gateway to upstream free-model providers serving deepseek/deepseek-v4.1-flash-free. Upstream retention and review guarantees on free routes are not independently verified.",
         "policyVersion": "2026-11-28",
         "policyUrl": "https://docs.orcarouter.ai/privacy/data-flow",
         "name": "OrcaRouter"
