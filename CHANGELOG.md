@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## 0.10.61 — 2026-12-08
+
+- Raise the managed Pi window to 262,144 tokens, keep file reads within the 4 KiB preview cap, and replace tool results older than four assistant turns with one-line stubs in the model's context (#449).
+- Pi waits and resumes when Grunt answers that no scored tool-capable adapter is available, and Grunt now sends a Retry-After on that response (#450).
+- Update Veritaserum to 0.7.2: a turn that promises an action and ends without doing it is blocked with "do it now".
+
 ## 0.10.60 — 2026-12-08
 
 - Treat billing and exhausted-quota notices delivered inside successful completions as quota failures, so they fail over instead of reaching the client as an answer (Openference's "Add credits to continue") (#446).
