@@ -1355,7 +1355,8 @@ it('lists free models and excludes Google models from both harnesses, from priva
     expect(agent).not.toBe(dir);
     copies.push({ models: JSON.parse(await readFile(join(agent, 'models.json'), 'utf8')), auth: JSON.parse(await readFile(join(agent, 'auth.json'), 'utf8')) });
     expect((await stat(join(agent, 'auth.json'))).mode & 0o777).toBe(0o600);
-    return ['provider    model                 context', 'grunt       grunt-free            65K', 'kilo  particle-ai/particle-1:free     128K',
+    return ['provider    model                 context', 'grunt       grunt-free            65K', 'kilo  nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free 256K',
+      'kilo  particle-ai/particle-1:free     128K',
       'openrouter  vendor/paid           128K', 'keyed       coder-free            32K',
       'openrouter  google/gemma-3-27b-it:free 128K', 'google  custom-free 128K',
       'google-vertex  custom-free 128K', 'keyed  gemini-2.5-flash-free 128K', 'keyed  gemma-3-free 128K'].join('\n');
@@ -1363,7 +1364,7 @@ it('lists free models and excludes Google models from both harnesses, from priva
   expect(models).toEqual([
     { harness: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' },
     { harness: 'opencode', model: 'opencode/big-pickle' },
-    { harness: 'pi', model: 'kilo/particle-ai/particle-1:free' }
+    { harness: 'pi', model: 'kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free' }
   ]);
   // OAuth entries stay in the person's own file, where Pi may rotate them.
   expect(copies).toEqual([{ models: JSON.parse(await readFile(path, 'utf8')), auth: { keyed: { type: 'api_key', key: 'synthetic-keyed' } } }]);

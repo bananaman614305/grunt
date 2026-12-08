@@ -10,7 +10,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 export const MIN_SERVED_CONTEXT = 128_000;
 export const BENCHMARK_MARGIN = 10;
 export const SCORE_STALE_DAYS = 60;
-export const BENCHMARK_BOARDS = ['terminal-bench', 'swe-bench-verified'] as const;
+// The unversioned Terminal-Bench key is the legacy name for 4.1.
+export const LEGACY_BENCHMARK_BOARDS = ['terminal-bench', 'swe-bench-verified'] as const;
+export const BENCHMARK_BOARDS = [...LEGACY_BENCHMARK_BOARDS, 'terminal-bench-2.1', 'terminal-bench-4.0'] as const;
 export const MODEL_RECORDS_MAX = 100;
 const ALIAS_MAX = 200;
 const DAY = /^\d{4}-\d\d-\d\d$/;

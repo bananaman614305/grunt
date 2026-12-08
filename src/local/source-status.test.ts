@@ -431,7 +431,7 @@ it('computes toolRoutable, toolRetryAt, maxInputTokens, and maxRequestBytes accu
 });
 
 it('marks vanilla-blocked routes non-routable in status and readyCount while keeping named requests available', async () => {
-  const kenariOnly = { ...bundledRegistry, retired: [], adapters: [historicalAdapter('kenari')] };
+  const kenariOnly = { ...bundledRegistry, retired: [], adapters: [{ ...historicalAdapter('kenari'), model: 'kenari-fixture-auto' }] };
 
   const vanillaSource = { ...fake('kenari'), supportsFunctionTools: true };
   const vanillaPool = new Sources([vanillaSource], { registry: () => kenariOnly });

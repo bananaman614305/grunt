@@ -11,7 +11,7 @@ import { declarativeDataSharingPolicy, recordDataSharingConsent } from './data-s
 import { DeclarativeApi } from './declarative-api.js';
 import { DiagnosticsStore, sanitizeDiagnosticEvent, withDiagnosticContext } from './diagnostics.js';
 import { FreeApi } from './free-api.js';
-import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
+import { Kilo, KILO_ORIGIN, KILO_DEFAULT_MODEL } from './kilo.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { selectedReply } from './selected-chat.js';
 import { extractCachedInputTokens, truncatedCompletion, validCachedInputTokens } from './source-contract.js';
@@ -253,7 +253,7 @@ describe('adapter SSE/JSON parity, usage-only frames, tool calls, and truncation
     const dir = await makeTempDir('grunt-kilo-cache-');
     await recordDataSharingConsent(dir, ['kilo']);
     const catalogRow = {
-      id: KILO_PARTICLE,
+      id: KILO_DEFAULT_MODEL,
       isFree: true,
       context_length: 200000,
       pricing: { prompt: '0', completion: '0' },
@@ -280,31 +280,31 @@ describe('adapter SSE/JSON parity, usage-only frames, tool calls, and truncation
 
     const usage = zeroCostUsage({ prompt_tokens_details: { cached_tokens: 720 } });
     const jsonReply = await runKilo(() => Response.json({
-      model: KILO_PARTICLE,
+      model: KILO_DEFAULT_MODEL,
       choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'done' } }],
       usage
     }));
     const sseReply = await runKilo(() => sseResponse([
-      { model: KILO_PARTICLE, choices: [{ index: 0, delta: { content: 'done' }, finish_reason: null }] },
+      { model: KILO_DEFAULT_MODEL, choices: [{ index: 0, delta: { content: 'done' }, finish_reason: null }] },
       { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
       { choices: [], usage }
     ]));
-    expect(jsonReply).toEqual({ servedModel: KILO_PARTICLE, free: true, text: 'done', inputTokens: 900, cachedInputTokens: 720, outputTokens: 30 });
+    expect(jsonReply).toEqual({ servedModel: KILO_DEFAULT_MODEL, free: true, text: 'done', inputTokens: 900, cachedInputTokens: 720, outputTokens: 30 });
     expect(sseReply).toEqual(jsonReply);
 
     const toolSse = await runKilo(() => sseResponse([
-      { model: KILO_PARTICLE, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: sampleCall.id, type: 'function', function: { name: 'echo', arguments: '{"value":"ok"}' } }] }, finish_reason: null }] },
+      { model: KILO_DEFAULT_MODEL, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: sampleCall.id, type: 'function', function: { name: 'echo', arguments: '{"value":"ok"}' } }] }, finish_reason: null }] },
       { choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
       { choices: [], usage: zeroCostUsage({ prompt_cache_hit_tokens: 0 }) }
     ]), baseRequest('kilo', { tools: [sampleTool] }));
-    expect(toolSse).toEqual({ servedModel: KILO_PARTICLE, free: true, text: '', calls: [sampleCall], inputTokens: 900, cachedInputTokens: 0, outputTokens: 30 });
+    expect(toolSse).toEqual({ servedModel: KILO_DEFAULT_MODEL, free: true, text: '', calls: [sampleCall], inputTokens: 900, cachedInputTokens: 0, outputTokens: 30 });
 
     const cutJson = await runKilo(() => Response.json({
-      model: KILO_PARTICLE,
+      model: KILO_DEFAULT_MODEL,
       choices: [{ finish_reason: 'length', message: { role: 'assistant', content: 'cut' } }],
       usage
     }));
-    expect(cutJson).toEqual({ servedModel: KILO_PARTICLE, free: true, text: 'cut', finishReason: 'length', inputTokens: 900, cachedInputTokens: 720, outputTokens: 30 });
+    expect(cutJson).toEqual({ servedModel: KILO_DEFAULT_MODEL, free: true, text: 'cut', finishReason: 'length', inputTokens: 900, cachedInputTokens: 720, outputTokens: 30 });
   });
 
   it('selectedReply extracts cachedInputTokens on normal, tool-call, and truncated completions', () => {

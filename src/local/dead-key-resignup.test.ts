@@ -9,7 +9,7 @@ import { recordDataSharingConsent } from './data-sharing.js';
 import { attachCredentialFingerprint, clearDeadKeys, hasDeadKey, isDeadGrant, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { FREE_API_PROVIDERS } from './free-api.js';
-import { KILO_ORIGIN, KILO_PARTICLE, Kilo } from './kilo.js';
+import { KILO_ORIGIN, KILO_DEFAULT_MODEL, Kilo } from './kilo.js';
 import { setupNumes } from './numes-setup.js';
 import { setupPollinations } from './pollinations-setup.js';
 import { POLLINATIONS_MODEL, pollinationsGrantPath, readPollinationsGrant, writePollinationsGrant } from './pollinations.js';
@@ -26,7 +26,7 @@ import { DeclarativeApi } from './declarative-api.js';
 let directory: string;
 
 const kiloModel = () => ({
-  id: KILO_PARTICLE,
+  id: KILO_DEFAULT_MODEL,
   isFree: true,
   context_length: 131072,
   pricing: { prompt: '0', completion: '0' },
@@ -34,7 +34,7 @@ const kiloModel = () => ({
 });
 
 const kiloReply = (text = 'Hello.') => ({
-  model: KILO_PARTICLE,
+  model: KILO_DEFAULT_MODEL,
   choices: [{ message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
   usage: { prompt_tokens: 4, completion_tokens: 2, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } }
 });

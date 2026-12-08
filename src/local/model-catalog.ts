@@ -12,7 +12,7 @@ export function modelNotFound(error: unknown) {
 }
 
 export const DEFAULT_OPENCODE_MODELS = admittedModels('opencode');
-export const KILO_PARTICLE = 'particle-ai/particle-1:free';
+export const KILO_DEFAULT_MODEL = admittedModels('kilo')[0]!;
 
 export function preferredLiveModel(source: string | Adapter, preferred: readonly string[], live: readonly string[], registry?: Registry) {
   const admitted = admittedModels(source, registry);
