@@ -1270,7 +1270,8 @@ export class DeclarativeApi implements Source {
         const result = await readPromotionalStream(response, selected, signal, {
           progress: () => { deadline.touch(); progress?.(); },
           ...(request.stream && this.reportsOutput && !millionSeek ? { text: emitStreamText, reasoning: emitStreamReasoning } : {}),
-          ...(config.relaxedStreamFinish || millionSeek ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
+          ...(config.relaxedStreamFinish ? { allowAnyFinishReason: true, strictToolArgs: false } : {}),
+          ...(millionSeek ? { strictToolArgs: false, allowEmptyFinishReason: true, allowPostDoneMetadata: true } : {}),
           ...(this.options.maxReasoningOnlyMs !== undefined ? { maxReasoningOnlyMs: this.options.maxReasoningOnlyMs } : {}),
           verifyModel,
           quotaDelay: err => dailyQuotaErrorDelay(this.id, err.code, err.type, this.now),

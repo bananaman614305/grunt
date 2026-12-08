@@ -6,7 +6,8 @@ import { completionEnding, extractCachedInputTokens, withEnding, lengthLimited, 
 import { httpRetryDelay, quotaBodyDelay } from './quota-timing.js';
 import type { Completion, ToolCall } from './source-contract.js';
 
-const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const isPlainObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+const object = (value: unknown): Record<string, unknown> => isPlainObject(value) ? value : {};
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 
 type FailureReason = NonNullable<SafeDiagnosticMetadata['failureReason']>;
@@ -19,10 +20,13 @@ const ACCEPTED_STREAM_FINISH_REASONS = new Set([
 ]);
 const ABORTED_STREAM_FINISH_REASONS = new Set(['error', 'cancelled', 'canceled']);
 const REFUSAL_STREAM_FINISH_REASONS = new Set(['content_filter', 'content-filter', 'refusal']);
+const POST_DONE_METADATA_KEYS = new Set([
+  'id', 'object', 'created', 'model', 'system_fingerprint', 'service_tier', 'choices', 'usage'
+]);
 
 function hasStreamError(value: unknown): boolean {
   if (value === undefined || value === null || value === false || value === '') return false;
-  if (typeof value === 'object' && !Array.isArray(value)) return Object.keys(value).length > 0;
+  if (isPlainObject(value)) return Object.keys(value).length > 0;
   return true;
 }
 
@@ -34,11 +38,10 @@ function isStreamQuotaError(err: Record<string, unknown>): boolean {
   return false;
 }
 
-function canParseJsonObject(value: string): boolean {
-  try {
-    const parsed: unknown = JSON.parse(value);
-    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
-  } catch { return false; }
+function isRecognizedPostDoneMetadata(chunk: Record<string, unknown>): chunk is Record<string, unknown> & { usage: Record<string, unknown> } {
+  if (!isPlainObject(chunk.usage) || Object.keys(chunk.usage).length === 0) return false;
+  if (chunk.choices !== undefined && chunk.choices !== null && !(Array.isArray(chunk.choices) && chunk.choices.length === 0)) return false;
+  return Object.keys(chunk).every(key => POST_DONE_METADATA_KEYS.has(key));
 }
 
 function extractDataLines(raw: string): string[] {
@@ -71,8 +74,8 @@ export const MAX_REASONING_ONLY_MS = 60000;
 // Bound memory, assemble indexed function fragments, require an explicit finish,
 // and reject errors/truncated streams instead of passing partial output as success.
 export async function readPromotionalStream(response: Response, model: string | undefined, signal: AbortSignal, observe?: { failure(reason: FailureReason, streamCause?: StreamCause): void; cleanup(): void; progress?: () => void; event?: (chunk: Record<string, unknown>) => void; result?: (usage: Record<string, unknown>) => void;
-  // Optional: receives each parsed chunk, reasoning or text delta, custom model verification, relaxed finish/tool checks, reasoning-only cap, and raises the 4 MiB stream cap for a long reply.
-  chunk?: (frame: Record<string, unknown>) => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; quotaDelay?: (error: Record<string, unknown>) => number | undefined; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
+  // Optional: receives each parsed chunk, reasoning or text delta, custom model verification, provider-scoped SSE tolerances, reasoning-only cap, and raises the 4 MiB stream cap for a long reply.
+  chunk?: (frame: Record<string, unknown>) => void; reasoning?: (delta: string) => void; text?: (delta: string) => void; verifyModel?: (model: unknown) => boolean; quotaDelay?: (error: Record<string, unknown>) => number | undefined; strictToolArgs?: boolean; allowAnyFinishReason?: boolean; allowEmptyFinishReason?: boolean; allowPostDoneMetadata?: boolean; maxBytes?: number; maxReasoningOnlyMs?: number; now?: () => number }): Promise<Completion> {
   // Observers receive fixed reason codes only. Preserve thrown values (even
   // non-Error values), cancellation priority and all existing acceptance rules.
   const tagged = (error: unknown, reason: FailureReason, streamCause?: StreamCause) => {
@@ -176,7 +179,21 @@ export async function readPromotionalStream(response: Response, model: string | 
   const processPayload = (data: string) => {
     if (!data) return;
     if (data.trim() === '[DONE]') { done = true; clearReasoningTimer(); return; }
-    const chunk = object(observed('response_json', () => JSON.parse(data)));
+    if (done && !observe?.allowPostDoneMetadata) {
+      throw invalid('stream_format', 'Event after DONE', 'post_done_event');
+    }
+    let parsed: unknown;
+    if (done) {
+      try { parsed = JSON.parse(data); } catch {
+        throw invalid('stream_format', 'Event after DONE', 'post_done_event');
+      }
+      if (!isPlainObject(parsed)) {
+        throw invalid('stream_format', 'Event after DONE', 'post_done_event');
+      }
+    } else {
+      parsed = observed('response_json', () => JSON.parse(data));
+    }
+    const chunk = object(parsed);
     if (hasStreamError(chunk.error)) {
       if (hasPromptPolicySignal(chunk.error)) throw new PromptPolicyRefusal('Provider refused the prompt');
       const errObj = object(chunk.error);
@@ -199,22 +216,19 @@ export async function readPromotionalStream(response: Response, model: string | 
     // nonzero monetary fields even if a later chunk overwrites usage).
     observe?.event?.(chunk);
     if (done) {
-      if (chunk.usage) {
-        const chunkUsage = object(chunk.usage);
-        if (Object.keys(chunkUsage).length) usage = chunkUsage;
-      }
-      if (chunk.choices === undefined || chunk.choices === null) return;
-      if (Array.isArray(chunk.choices) && chunk.choices.every(value => {
-        const choice = object(value), delta = object(choice.delta);
-        const rawFinish = typeof choice.finish_reason === 'string' ? choice.finish_reason.trim() : choice.finish_reason;
-        if (delta.refusal || (typeof rawFinish === 'string' && REFUSAL_STREAM_FINISH_REASONS.has(rawFinish))) {
-          throw new PromptPolicyRefusal('Provider refused the prompt');
+      if (Array.isArray(chunk.choices)) {
+        for (const value of chunk.choices) {
+          const choice = object(value), delta = object(choice.delta);
+          const refusalFinish = typeof choice.finish_reason === 'string' ? choice.finish_reason.trim() : undefined;
+          if (delta.refusal || (refusalFinish !== undefined && REFUSAL_STREAM_FINISH_REASONS.has(refusalFinish))) {
+            throw new PromptPolicyRefusal('Provider refused the prompt');
+          }
         }
-        return (choice.index === undefined || choice.index === 0)
-          && !(typeof rawFinish === 'string' && ABORTED_STREAM_FINISH_REASONS.has(rawFinish))
-          && (delta.content === undefined || delta.content === null || delta.content === '')
-          && (delta.tool_calls === undefined || delta.tool_calls === null || (Array.isArray(delta.tool_calls) && delta.tool_calls.length === 0));
-      })) return;
+      }
+      if (isRecognizedPostDoneMetadata(chunk)) {
+        usage = chunk.usage;
+        return;
+      }
       throw invalid('stream_format', 'Event after DONE', 'post_done_event');
     }
     if (seenModel && bufferedReasoning) flushReasoning('');
@@ -231,8 +245,8 @@ export async function readPromotionalStream(response: Response, model: string | 
       const choice = object(value);
       if (choice.index !== 0) throw invalid('response_choices', 'Unexpected stream choice');
       const delta = object(choice.delta);
-      const rawFinish = typeof choice.finish_reason === 'string' ? choice.finish_reason.trim() : choice.finish_reason;
-      if (delta.refusal || (typeof rawFinish === 'string' && REFUSAL_STREAM_FINISH_REASONS.has(rawFinish))) {
+      const refusalFinish = typeof choice.finish_reason === 'string' ? choice.finish_reason.trim() : undefined;
+      if (delta.refusal || (refusalFinish !== undefined && REFUSAL_STREAM_FINISH_REASONS.has(refusalFinish))) {
         throw new PromptPolicyRefusal('Provider refused the prompt');
       }
       // Providers may stream reasoning before visible answer text. Preserve
@@ -279,35 +293,35 @@ export async function readPromotionalStream(response: Response, model: string | 
           }
         }
       }
-      if (rawFinish !== null && rawFinish !== undefined && rawFinish !== '') {
-        if (typeof rawFinish === 'string' && ABORTED_STREAM_FINISH_REASONS.has(rawFinish)) {
-          throw invalid('stream_format', 'Stream failed', 'invalid_finish_reason');
+      if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
+        if (choice.finish_reason === '' && observe?.allowEmptyFinishReason) {
+          // Provider-scoped: ignore intermediate unset finish_reason serialized as empty string.
+        } else {
+          if (typeof choice.finish_reason !== 'string') {
+            throw invalid('stream_format', 'Invalid stream finish', 'invalid_finish_reason');
+          }
+          const terminalFinish = choice.finish_reason.trim();
+          if (!terminalFinish || ABORTED_STREAM_FINISH_REASONS.has(terminalFinish)) {
+            throw invalid('stream_format', 'Invalid stream finish', 'invalid_finish_reason');
+          }
+          if (!observe?.allowAnyFinishReason && !ACCEPTED_STREAM_FINISH_REASONS.has(terminalFinish)) {
+            throw invalid('stream_format', 'Invalid stream finish', 'invalid_finish_reason');
+          }
+          if (!finished) {
+            truncated = lengthLimited(terminalFinish);
+            finishReason = terminalFinish;
+            finished = true;
+          }
+          clearReasoningTimer();
         }
-        if (!observe?.allowAnyFinishReason && !ACCEPTED_STREAM_FINISH_REASONS.has(String(rawFinish))) {
-          throw invalid('stream_format', 'Invalid stream finish', 'invalid_finish_reason');
-        }
-        if (!finished) {
-          truncated = lengthLimited(rawFinish);
-          finishReason = rawFinish;
-          finished = true;
-        }
-        clearReasoningTimer();
       }
       if (hasReasoning) trackReasoningOnly();
     }
     if ((!requireModel || seenModel) && progressing) { try { observe?.progress?.(); } catch { /* Observation cannot alter stream validation. */ } }
   };
   const event = (raw: string) => {
-    const lines = extractDataLines(raw);
-    const joined = lines.join('\n');
+    const joined = extractDataLines(raw).join('\n');
     if (!joined) return;
-    if (lines.length > 1 && joined.trim() !== '[DONE]' && !canParseJsonObject(joined)) {
-      const nonEmpty = lines.filter(line => line.trim().length > 0);
-      if (nonEmpty.length > 1 && nonEmpty.every(line => line.trim() === '[DONE]' || canParseJsonObject(line))) {
-        for (const line of nonEmpty) processPayload(line);
-        return;
-      }
-    }
     processPayload(joined);
   };
   const abort = () => { clearReasoningTimer(); void cancelReader(); };
@@ -339,7 +353,7 @@ export async function readPromotionalStream(response: Response, model: string | 
     while ((boundary = pending.indexOf('\n\n')) !== -1) { event(pending.slice(0, boundary)); pending = pending.slice(boundary + 2); }
     if (pending.trim()) {
       const trailingLines = extractDataLines(pending);
-      if (done || trailingLines.some(line => line.trim() === '[DONE]')) {
+      if (done || (trailingLines.length === 1 && trailingLines[0]!.trim() === '[DONE]')) {
         event(pending);
         pending = '';
       }

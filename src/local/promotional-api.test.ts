@@ -9,8 +9,8 @@ import { migratedAdapter, mockDeclarativeFetch, withLegacyAdapters } from './fix
 import { writePrivateProviderGrant } from './provider-grant.js';
 import { configure } from './main.js';
 import { createLocalApp } from './api.js';
-import { withDiagnosticContext } from './diagnostics.js';
-import type { DiagnosticEvent, DiagnosticsStore } from './diagnostics.js';
+import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
+import type { DiagnosticEvent } from './diagnostics.js';
 import { Sources, SourceError, canReplay, endingOf } from './source.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
@@ -473,7 +473,7 @@ it('records a content-free ending for a streamed reply and still refuses an unkn
   await expect(readPromotionalStream(stream('PRIVATE_REASON'), PROMOTIONAL_PROVIDERS.openference.model, AbortSignal.timeout(2000))).rejects.toBeDefined();
 });
 
-it('reports safe streamCause sub-causes for non-SSE headers, post-DONE content, upstream error events and terminal error finishes', async () => {
+it('reports safe streamCause sub-causes for non-SSE headers, post-DONE payloads, upstream error events and invalid terminal finishes', async () => {
   const model = PROMOTIONAL_PROVIDERS.openference.model;
   const captureCause = async (response: Response, allowAnyFinishReason = false) => {
     const failure = vi.fn();
@@ -486,19 +486,66 @@ it('reports safe streamCause sub-causes for non-SSE headers, post-DONE content, 
   expect(await captureCause(new Response('not sse', { headers: { 'Content-Type': 'application/json' } })))
     .toEqual(['stream_format', 'expected_sse']);
 
-  expect(await captureCause(streamResponse(
-    sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }])
-    + `data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { content: 'late' }, finish_reason: null }] })}\n\n`
-  ))).toEqual(['stream_format', 'post_done_event']);
+  for (const postDone of [
+    { model, choices: [{ index: 0, delta: { content: 'late' }, finish_reason: null }] },
+    [1, 2, 3],
+    { model, choices: [{ index: 0, delta: { reasoning_content: 'late thought' }, finish_reason: null }] },
+    { model, choices: [{ index: 0, delta: {}, finish_reason: 1 }] },
+    { model, choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } }
+  ]) {
+    expect(await captureCause(streamResponse(
+      sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }])
+      + `data: ${JSON.stringify(postDone)}\n\n`
+    ))).toEqual(['stream_format', 'post_done_event']);
+  }
 
   expect(await captureCause(streamResponse(
     sse([{ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: null }] }, { error: { message: 'PRIVATE_ERROR' } }])
   ))).toEqual(['stream_format', 'error_event']);
 
-  for (const terminalError of ['error', 'cancelled', 'canceled']) {
+  for (const badFinish of ['error', 'cancelled', 'canceled', '', '   ', { bad: true }, 1, true]) {
     expect(await captureCause(streamResponse(
-      sse([{ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: terminalError }] }])
+      sse([{ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: badFinish }] }])
     ), true)).toEqual(['stream_format', 'invalid_finish_reason']);
+  }
+});
+
+it.each([
+  ['JSON array after [DONE]', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }]) + 'data: [1,2,3]\n\n', 'post_done_event'],
+  ['reasoning delta after [DONE]', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }]) + `data: ${JSON.stringify({ model, choices: [{ index: 0, delta: { reasoning_content: 'late' }, finish_reason: null }] })}\n\n`, 'post_done_event'],
+  ['numeric finish_reason after [DONE]', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }]) + `data: ${JSON.stringify({ model, choices: [{ index: 0, delta: {}, finish_reason: 1 }] })}\n\n`, 'post_done_event'],
+  ['post-DONE usage metadata scoped away from shared providers', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }]) + `data: ${JSON.stringify({ model, choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } })}\n\n`, 'post_done_event'],
+  ['empty intermediate finish_reason scoped away from shared providers', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: '' }] }, { model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }]), 'invalid_finish_reason'],
+  ['object-valued finish_reason', (model: string) => sse([{ model, choices: [{ index: 0, delta: { content: 'partial' }, finish_reason: { bad: true } }] }]), 'invalid_finish_reason']
+] as const)('rejects malformed shared-parser SSE through HTTP on Openference: %s', async (_label, bodyFactory, expectedCause) => {
+  await recordDataSharingConsent(directory, ['openference']);
+  const model = PROMOTIONAL_PROVIDERS.openference.model;
+  const normal = transport('openference');
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => String(url).endsWith('/chat/completions')
+    ? streamResponse(bodyFactory(model))
+    : normal(url, init));
+  const store = await DiagnosticsStore.open({ directory: join(directory, 'diagnostics-openference'), now: () => now });
+  const pool = new Sources([source('openference', fetcher)]);
+  pool.setDiagnostics(store);
+  try {
+    const failed = await createLocalApp(pool).request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'openference', cwd: directory, messages: request('openference').messages })
+    });
+    expect(failed.status).toBe(503);
+    const trace = await store.trace(failed.headers.get('x-grunt-request-id')!);
+    expect(trace.events).toContainEqual(expect.objectContaining({
+      type: 'attempt.finish',
+      source: 'openference',
+      outcome: 'failed',
+      errorCode: 'upstream',
+      failureReason: 'stream_format',
+      streamCause: expectedCause
+    }));
+  } finally {
+    await pool.close();
+    await store.close();
   }
 });
 
