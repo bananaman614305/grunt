@@ -70,7 +70,7 @@ it('applies the model gate to registered sources in an ordered chain over HTTP w
     const pool = new Sources([kenari, local]);
     pools.push(pool);
     pool.setChainRegistry(
-      () => ({ ...bundledRegistry, retired: [], adapters: [historicalAdapter('kenari')] }),
+      () => ({ ...bundledRegistry, retired: [], adapters: [{ ...historicalAdapter('kenari'), model: 'kenari-fixture-auto' }] }),
       undefined,
       experimentalModels
     );

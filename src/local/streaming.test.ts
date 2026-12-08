@@ -10,7 +10,7 @@ import { createLocalApp } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { FreeApi } from './free-api.js';
-import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
+import { Kilo, KILO_ORIGIN, KILO_DEFAULT_MODEL } from './kilo.js';
 import { RoutingHistory } from './routing-history.js';
 import { Sources, SourceError, emitStreamText } from './source.js';
 import type { Completion, Source } from './source.js';
@@ -287,14 +287,14 @@ it('streams incremental tokens from Kilo while still verifying model identity an
   const gate = new Promise<void>(resolve => { releaseSecond = resolve; });
   const fetcher = vi.fn<typeof fetch>(async url => {
     if (String(url) === `${KILO_ORIGIN}/models`) {
-      return Response.json({ data: [{ id: KILO_PARTICLE, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
+      return Response.json({ data: [{ id: KILO_DEFAULT_MODEL, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
     }
     return new Response(new ReadableStream<Uint8Array>({
       async start(controller) {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_PARTICLE, choices: [{ index: 0, delta: { content: 'Kilo ' }, finish_reason: null }] })}\n\n`));
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_DEFAULT_MODEL, choices: [{ index: 0, delta: { content: 'Kilo ' }, finish_reason: null }] })}\n\n`));
         await gate;
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_PARTICLE, choices: [{ index: 0, delta: { content: 'streams!' }, finish_reason: 'stop' }] })}\n\n`));
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_PARTICLE, choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } })}\n\n`));
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_DEFAULT_MODEL, choices: [{ index: 0, delta: { content: 'streams!' }, finish_reason: 'stop' }] })}\n\n`));
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify({ model: KILO_DEFAULT_MODEL, choices: [], usage: { prompt_tokens: 12, completion_tokens: 3, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } })}\n\n`));
         controller.enqueue(encoder.encode('data: [DONE]\n\n'));
         controller.close();
       }
@@ -393,7 +393,7 @@ async function kiloWithStream(reply: () => Response) {
   dirs.push(directory);
   await recordDataSharingConsent(directory, ['kilo']);
   return new Kilo({ directory, anonymous: () => true, fetcher: async url => String(url) === `${KILO_ORIGIN}/models`
-    ? Response.json({ data: [{ id: KILO_PARTICLE, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] })
+    ? Response.json({ data: [{ id: KILO_DEFAULT_MODEL, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] })
     : reply() });
 }
 
@@ -403,8 +403,8 @@ it('discards the rejected Kilo sample before buffering the retry preamble', asyn
   const kilo = await kiloWithStream(() => {
     const first = ++samples === 1;
     return sse([
-      JSON.stringify({ model: KILO_PARTICLE, choices: [{ index: 0, delta: { content: first ? rejected : accepted }, finish_reason: first ? 'tool_calls' : 'stop' }] }),
-      JSON.stringify({ model: KILO_PARTICLE, choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } }),
+      JSON.stringify({ model: KILO_DEFAULT_MODEL, choices: [{ index: 0, delta: { content: first ? rejected : accepted }, finish_reason: first ? 'tool_calls' : 'stop' }] }),
+      JSON.stringify({ model: KILO_DEFAULT_MODEL, choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } }),
       '[DONE]'
     ]);
   });
@@ -424,7 +424,7 @@ it('discards the rejected Kilo sample before buffering the retry preamble', asyn
 it.each(['kilo', 'runcrate'])('cuts off an open %s stream after its first token', async id => {
   const reply = () => new Response(new ReadableStream<Uint8Array>({
     start(controller) {
-      const frame = { model: KILO_PARTICLE, choices: [{ index: 0, delta: { content: 'Hello' }, finish_reason: null }] };
+      const frame = { model: KILO_DEFAULT_MODEL, choices: [{ index: 0, delta: { content: 'Hello' }, finish_reason: null }] };
       controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`));
     }
   }), { headers: { 'Content-Type': 'text/event-stream' } });
@@ -455,12 +455,12 @@ it.each([
   await recordDataSharingConsent(dir, ['kilo']);
   const fetcher = vi.fn<typeof fetch>(async url => {
     if (String(url) === `${KILO_ORIGIN}/models`) {
-      return Response.json({ data: [{ id: KILO_PARTICLE, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
+      return Response.json({ data: [{ id: KILO_DEFAULT_MODEL, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
     }
     const zeroUsage = { prompt_tokens: 12, completion_tokens: 3, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } };
     return sse([
-      JSON.stringify({ ...(position === 'first' ? billingPatch : {}), model: KILO_PARTICLE, choices: [{ index: 0, delta: { content: 'Charged?' }, finish_reason: 'stop' }] }),
-      JSON.stringify({ ...(position === 'trailing' ? billingPatch : {}), model: KILO_PARTICLE, choices: [], usage: zeroUsage }),
+      JSON.stringify({ ...(position === 'first' ? billingPatch : {}), model: KILO_DEFAULT_MODEL, choices: [{ index: 0, delta: { content: 'Charged?' }, finish_reason: 'stop' }] }),
+      JSON.stringify({ ...(position === 'trailing' ? billingPatch : {}), model: KILO_DEFAULT_MODEL, choices: [], usage: zeroUsage }),
       '[DONE]'
     ]);
   });

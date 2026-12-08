@@ -39,6 +39,13 @@
     "publishers": [
       "particle-ai"
     ],
+    "benchmark": {
+      "board": "terminal-bench-2.1",
+      "score": 79.93,
+      "reference": 90.6,
+      "url": "https://particle.ai/blog/introducing-particle-1",
+      "checkedAt": "2026-12-08"
+    },
     "context": {
       "tokens": 1048576,
       "url": "https://api.kilo.ai/api/openrouter/models",
@@ -98,6 +105,13 @@
     "publishers": [
       "stepfun"
     ],
+    "benchmark": {
+      "board": "terminal-bench-2.1",
+      "score": 59.6,
+      "reference": 90.6,
+      "url": "https://static.stepfun.com/blog/step-3.7-flash/",
+      "checkedAt": "2026-12-08"
+    },
     "context": {
       "tokens": 256000,
       "url": "https://openrouter.ai/api/v1/models",
@@ -239,6 +253,13 @@
     "publishers": [
       "upstage"
     ],
+    "benchmark": {
+      "board": "terminal-bench-2.1",
+      "score": 82.4,
+      "reference": 90.6,
+      "url": "https://www.upstage.ai/blog/en/solar-mini-4-5",
+      "checkedAt": "2026-12-08"
+    },
     "context": {
       "tokens": 524288,
       "url": "https://inference-api.nousresearch.com/v1/models",
@@ -265,6 +286,75 @@
       "tokens": 1000000,
       "url": "https://www.orcarouter.ai/providers/tencent/",
       "checkedAt": "2026-12-07"
+    }
+  },
+  {
+    "family": "Nemotron 3.5 Lightning",
+    "aliases": [
+      "nvidia/nemotron-3.5-lightning:free"
+    ],
+    "publishers": [
+      "nvidia"
+    ],
+    "benchmark": {
+      "board": "terminal-bench-2.1",
+      "score": 24.58,
+      "reference": 90.6,
+      "url": "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4",
+      "checkedAt": "2026-12-08"
+    }
+  },
+  {
+    "family": "ERNIE 5.5 Flash Preview",
+    "aliases": [
+      "baidu/ernie-5.5-flash-preview:free"
+    ],
+    "publishers": [
+      "baidu"
+    ],
+    "benchmark": {
+      "board": "terminal-bench-4.0",
+      "score": 46.5,
+      "reference": 42.3,
+      "url": "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview#evaluation",
+      "checkedAt": "2026-12-08"
+    },
+    "context": {
+      "tokens": 1048576,
+      "url": "https://huggingface.co/baidu/ERNIE-5.5-Flash-Preview#model-overview",
+      "checkedAt": "2026-12-08"
+    }
+  },
+  {
+    "family": "Nemotron 3 Ultra 550B A55B",
+    "aliases": [
+      "nvidia/nemotron-3-ultra-550b-a55b"
+    ],
+    "publishers": [
+      "nvidia"
+    ],
+    "benchmark": {
+      "board": "terminal-bench-2.1",
+      "score": 56.4,
+      "reference": 90.6,
+      "url": "https://research.nvidia.com/labs/nemotron/files/NVIDIA-Nemotron-3-Ultra-Technical-Report.pdf#page=38",
+      "checkedAt": "2026-12-08"
+    }
+  },
+  {
+    "family": "Bienenelfe 1.1",
+    "aliases": [
+      "alephalpha/bienenelfe-1.1"
+    ],
+    "publishers": [
+      "alephalpha"
+    ],
+    "benchmark": {
+      "board": "terminal-bench-2.1",
+      "score": 35.6,
+      "reference": 90.6,
+      "url": "https://aleph-alpha.com/en/blog/bienenelfe-1-1/",
+      "checkedAt": "2026-12-08"
     }
   }
 ]

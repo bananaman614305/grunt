@@ -61,8 +61,8 @@ it.each([
   { status: 'ok', models: ['deepseek-ai/DeepSeek-V4.1-Flash'], contexts: { 'deepseek-ai/DeepSeek-V4.1-Flash': 65536 }, retired: true, route: 'runcrate' },
   { status: 'ok', models: ['deepseek-ai/DeepSeek-V4.1-Flash'], contexts: { 'deepseek-ai/DeepSeek-V4.1-Flash': 128000 }, retired: false, route: 'runcrate' },
   // Migrated builtin adapters resolve catalog.equals.id rather than the legacy wire alias.
-  { status: 'ok', models: ['baidu/ernie-5.5-flash-preview:free'], retired: true, route: 'aperture-ai' },
-  { status: 'ok', models: ['nvidia/nemotron-3.5-lightning:free'], retired: false, route: 'aperture-ai' }
+  { status: 'ok', models: ['darus/deepseek-v4.1-flash-1017-FREE'], retired: true, route: 'darus' },
+  { status: 'ok', models: ['gtw/deepseek-v4.1-flash-1017-eco-FREE'], retired: false, route: 'darus' }
 ])('reports retirement only on a complete catalog with no model from the route pool (%j)', async ({ route = 'kilo', ...fixture }) => {
   const registry = baseRegistry();
   const before = structuredClone(registry);
@@ -919,9 +919,10 @@ describe('CLI compatibility and structured runner output', () => {
     // Seed day 1 with a complete catalog for tokenharbor and a fixed failure bucket on kilo + overlapping signup window on runcrate.
     const fixedBucketSec = Math.floor(Date.parse('2026-12-01T11:00:00.000Z') / 1000);
     const tokenharborModel = initial.adapters.find(a => a.id === 'tokenharbor')!.model!;
+    const kilo = healthyAdapterCatalog(initial.adapters.find(a => a.id === 'kilo')!);
     await writeFile(fixturesPath, JSON.stringify({
       tokenharbor: { status: 'ok', http: 200, models: [tokenharborModel], free: [tokenharborModel] },
-      kilo: { status: 'ok', http: 200, models: ['particle-ai/particle-1:free'], free: [] },
+      kilo,
       runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
     }));
 
@@ -968,7 +969,7 @@ describe('CLI compatibility and structured runner output', () => {
     await writeFile(fixturesPath, JSON.stringify({
       tokenharbor: { status: 'ok', http: 200, models: [], free: [] },
       livekit: { status: 'billing_ended', http: 402 },
-      kilo: { status: 'ok', http: 200, models: ['particle-ai/particle-1:free'], free: [] },
+      kilo,
       runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
     }));
     const day3 = runCli([
@@ -1018,7 +1019,7 @@ describe('CLI compatibility and structured runner output', () => {
     await writeFile(overlapRegistryPath, `${JSON.stringify(initial, null, 2)}\n`);
     await writeFile(rerunRegistryPath, `${JSON.stringify(initial, null, 2)}\n`);
     await writeFile(fixturesPath, JSON.stringify({
-      kilo: { status: 'ok', http: 200, models: ['particle-ai/particle-1:free'], free: [] },
+      kilo: healthyAdapterCatalog(initial.adapters.find(a => a.id === 'kilo')!),
       runcrate: { status: 'ok', http: 200, models: [initial.adapters.find(a => a.id === 'runcrate')!.model!], free: [] }
     }));
 

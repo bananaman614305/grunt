@@ -21,7 +21,7 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(disabledAdapters.has(adapter.id)).toBe(false);
   }
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
-  for (const id of ['cloudflare', 'aperture-ai', 'anyapi', 'exaone', 'inferall', 'orcarouter', 'opper']) {
+  for (const id of ['cloudflare', 'exaone', 'orcarouter']) {
     expect(ids).toContain(id);
     expect(bundledRegistry.retired).not.toContain(id);
   }
@@ -47,7 +47,7 @@ it.each(['opencode', 'kilo'])('validates %s model pools without ambiguous scalar
   const registry = structuredClone(bundledRegistry);
   const adapter = registry.adapters.find(a => a.id === id)!;
   delete adapter.model;
-  adapter.models = id === 'kilo' ? ['particle-ai/particle-1:free'] : ['deepseek-v4.1-flash-free'];
+  adapter.models = id === 'kilo' ? ['kilo-mock:free'] : ['deepseek-v4.1-flash-free'];
   expect(validateRegistry(registry).adapters.find(a => a.id === id)?.models).toEqual(adapter.models);
   for (const invalid of [[], [''], ['duplicate', 'duplicate'], [123], ['valid', null], ['deepseek/deepseek-v4-pro-0813'], ['nvidia/nemotron-3.5-super-vl:free']]) {
     expect(adapterErrors({ ...adapter, models: invalid })).toContainEqual(expect.objectContaining({ field: 'models' }));
@@ -63,7 +63,7 @@ it('publishes Kilo model pools only to feeds supporting them', () => {
   const registry = structuredClone(bundledRegistry);
   const kilo = registry.adapters.find(adapter => adapter.id === 'kilo')!;
   delete kilo.model;
-  kilo.models = ['particle-ai/particle-1:free'];
+  kilo.models = ['kilo-mock:free'];
   expect(validateRegistry(registry).adapters.find(a => a.id === 'kilo')?.models).toEqual(kilo.models);
   const v5 = publishedV5Registry(bundledRegistry, { adapters: [] });
   const v6 = publishedV6Registry(publishedV5Registry(registry, { adapters: [] }));
@@ -251,33 +251,10 @@ it('keeps the Darus model alias accepted by released validators while resolving 
     model: 'gtw/deepseek-v4.1-flash-1017-eco-FREE', declarative: { baseUrl: 'https://gtw.ai.id' }
   });
 
-  // Aperture AI keeps its released-validator wire alias while advertising the live free model for 0.10.49+ clients.
-  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
-    install: 'builtin:aperture-ai',
-    model: 'baidu/ernie-5.5-flash-preview:free',
-    models: ['baidu/ernie-5.5-flash-preview:free', 'nvidia/nemotron-3.5-lightning:free']
-  });
-  expect(resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
-    install: DECLARATIVE_OPENAI_INSTALL,
-    model: 'nvidia/nemotron-3.5-lightning:free',
-    models: ['nvidia/nemotron-3.5-lightning:free'],
-    declarative: { catalog: { equals: { id: 'nvidia/nemotron-3.5-lightning:free', expiration_date: null } } }
-  });
-  const staleAperture = structuredClone(bundledRegistry);
-  staleAperture.declarativeMigrations!['aperture-ai']!.catalog = {
-    ...staleAperture.declarativeMigrations!['aperture-ai']!.catalog,
-    equals: { expiration_date: null }
-  };
-  expect(resolveRegistryMigrations(validateRegistry(staleAperture)).adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
-    model: 'nvidia/nemotron-3.5-lightning:free',
-    models: ['nvidia/nemotron-3.5-lightning:free'],
-    declarative: { catalog: { equals: { id: 'nvidia/nemotron-3.5-lightning:free', expiration_date: null } } }
-  });
-  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'opper')?.model).toBe('alephalpha/bienenelfe-1.1');
 });
 
-it('retires Goedel, Fikra, Pollinations, and Reflection Beam in the canonical registry before publication applies expiry rules', () => {
-  for (const id of ['goedel', 'fikra', 'pollinations', 'reflection-beam']) {
+it('retires disabled routes in the canonical registry before publication applies expiry rules', () => {
+  for (const id of ['goedel', 'fikra', 'pollinations', 'reflection-beam', 'aperture-ai', 'inferall', 'anyapi', 'opper']) {
     expect(bundledRegistry.retired ?? [], id).toContain(id);
     expect(bundledRegistry.adapters.map(adapter => adapter.id), id).not.toContain(id);
   }
@@ -331,7 +308,7 @@ it('incorporates live Fly registry updates and advances published past legacy da
     'ccode', 'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab', 'telnyx', 'vectoree', 'omi', 'copilot'
   ]);
   expect(bundledRegistry.retired).toContain('alysis-code');
-  for (const id of ['exaone', 'inferall', 'anyapi', 'orcarouter', 'opper']) {
+  for (const id of ['exaone', 'orcarouter']) {
     expect(bundledRegistry.retired).not.toContain(id);
     expect(bundledRegistry.adapters.some(adapter => adapter.id === id)).toBe(true);
   }
@@ -455,15 +432,12 @@ it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 
   }
 });
 
-it('keeps the three retired model offers out of the published pool', () => {
-  const removed = ['gemini', 'zai', 'kenari'];
+it('keeps retired model offers out of the published pool', () => {
+  const removed = ['gemini', 'zai', 'kenari', 'aperture-ai', 'inferall', 'anyapi', 'opper'];
   for (const feed of [bundledRegistry, publishedRegistry(bundledRegistry), publishedV4Registry(bundledRegistry)]) {
     expect(feed.retired).toEqual(expect.arrayContaining(removed));
     expect(feed.adapters.filter(adapter => removed.includes(adapter.id))).toEqual([]);
   }
-  const current = resolveRegistryMigrations(bundledRegistry);
-  expect(current.adapters.find(adapter => adapter.id === 'aperture-ai')?.model).toBe('nvidia/nemotron-3.5-lightning:free');
-  expect(current.adapters.find(adapter => adapter.id === 'opper')?.model).toBe('alephalpha/bienenelfe-1.1');
 });
 
 const validDeclarative: Adapter = {

@@ -8,7 +8,7 @@ const helpers = vi.hoisted(() => ({ pollinations: vi.fn(), beatapi: vi.fn(), per
 vi.mock('./pollinations-setup.js', () => ({ setupPollinations: helpers.pollinations }));
 vi.mock('./beatapi-setup.js', () => ({ setupBeatAPI: helpers.beatapi }));
 vi.mock('./perch-setup.js', () => ({ setupPerch: helpers.perch }));
-vi.mock('./kilo.js', () => ({ verifyKiloAccess: helpers.kilo, KILO_PARTICLE: 'particle-ai/particle-1:free' }));
+vi.mock('./kilo.js', () => ({ verifyKiloAccess: helpers.kilo }));
 vi.mock('./antseed-vikey-setup.js', () => ({ setupAntseedVikey: helpers.antseed }));
 vi.mock('./declarative-api.js', async importOriginal => ({ ...await importOriginal<object>(),
   setupDeclarativeApi: (_adapter: unknown, options: unknown) => helpers.millionseek(options) }));

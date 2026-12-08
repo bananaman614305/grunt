@@ -7,7 +7,7 @@ import { bundledRegistry } from '../registry.js';
 import { createLocalApp, decode } from './api.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { validateToolConversation } from './tool-schema.js';
-import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
+import { Kilo, KILO_ORIGIN, KILO_DEFAULT_MODEL } from './kilo.js';
 import { StickyRouter } from './routing.js';
 import { RequestError, SourceError, Sources, requestRefusal } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
@@ -34,9 +34,9 @@ const post = (app: ReturnType<typeof createLocalApp>, path: string, body: unknow
   app.request(`http://localhost:8788${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 function kilo(sent: { body?: Record<string, unknown> }) {
   const fetcher = vi.fn<typeof fetch>(async (url, init) => {
-    if (String(url) === `${KILO_ORIGIN}/models`) return Response.json({ data: [{ id: KILO_PARTICLE, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
+    if (String(url) === `${KILO_ORIGIN}/models`) return Response.json({ data: [{ id: KILO_DEFAULT_MODEL, isFree: true, pricing: { prompt: '0', completion: '0' }, context_length: 1048576, supported_parameters: ['tools', 'max_tokens'] }] });
     sent.body = JSON.parse(String(init?.body));
-    return Response.json({ model: KILO_PARTICLE, choices: [{ message: { role: 'assistant', content: 'Continuing.' } }], usage: { prompt_tokens: 20, completion_tokens: 5, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } });
+    return Response.json({ model: KILO_DEFAULT_MODEL, choices: [{ message: { role: 'assistant', content: 'Continuing.' } }], usage: { prompt_tokens: 20, completion_tokens: 5, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } } });
   });
   const source = new Kilo({ directory, fetcher }); kilos.push(source);
   return { source, posts: () => fetcher.mock.calls.filter(([, init]) => init?.method === 'POST') };

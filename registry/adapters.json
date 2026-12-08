@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-08T04:02:19Z",
+  "published": "2026-12-08T04:38:05Z",
   "adapters": [
     {
       "id": "opencode",
@@ -26,7 +26,7 @@
         "image"
       ],
       "install": "builtin:kilo",
-      "model": "particle-ai/particle-1:free"
+      "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
     },
     {
       "id": "zro",
@@ -204,23 +204,6 @@
       "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On /login/device type the device code from this goal into the 'User code' boxes (one character each), press 'Continue', then 'Authorize'."
     },
     {
-      "id": "aperture-ai",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.009090909090909092,
-      "modalities": [
-        "text"
-      ],
-      "install": "builtin:aperture-ai",
-      "signup": "https://www.aperture-ai.run/login.html",
-      "model": "baidu/ernie-5.5-flash-preview:free",
-      "models": [
-        "baidu/ernie-5.5-flash-preview:free",
-        "nvidia/nemotron-3.5-lightning:free"
-      ],
-      "hints": "On /login.html press 'Continue with Google' and choose the Squire-connected account. Then open 'Chat' (/chat-app/) and press 'Dashboard': the account API key is shown there with a 'Copy' button. Press 'Copy' so it is stored, then finish; there is no create step."
-    },
-    {
       "id": "exaone",
       "kind": "model",
       "tier": "experimental",
@@ -246,56 +229,6 @@
       }
     },
     {
-      "id": "inferall",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.009090909090909092,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:openai",
-      "signup": "https://inferall.ai/auth?next=/keys",
-      "model": "nvidia/nemotron-3-ultra-550b-a55b",
-      "expires": "2027-02-28",
-      "hints": "On inferall.ai/auth?next=/keys press 'Continue with Google' and choose the Squire-connected Google account (or type the Squire email in 'Email', press 'Continue with email', and complete the emailed sign-in from the Squire inbox). After sign-in you land on /keys at $0.00 balance with 25 free calls/day on open NVIDIA NIM models: type the supplied key_name in 'Key name', press 'Create', and press 'Copy' next to the new key (starts with ifu_) so it is stored, then finish. Stay strictly on the Free plan. Never buy the '$5 activation' or starter pack, never press Add $5, Starter, Pro, upgrade or billing, never add a card, and never revoke or rotate keys.",
-      "declarative": {
-        "baseUrl": "https://api.inferall.ai",
-        "apiPath": "/v1/chat/completions",
-        "modelsEndpoint": "/v1/models",
-        "zeroPriceCheck": "models_catalog",
-        "stream": true,
-        "disclosure": "Prompts and tool context are sent through InferAll AI Gateway to upstream NVIDIA NIM hosts (nvidia/nemotron-3-ultra-550b-a55b) on the free tier (25 calls/day). InferAll does not publish a standalone privacy policy on inferall.ai; upstream retention and training guarantees are not independently verified.",
-        "policyVersion": "2026-11-28",
-        "policyUrl": "https://inferall.ai/docs",
-        "name": "InferAll AI Gateway"
-      }
-    },
-    {
-      "id": "anyapi",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.009090909090909092,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:openai",
-      "signup": "https://dash.anyapi.ai/sign-in",
-      "model": "nvidia/nemotron-3.5-lightning:free",
-      "expires": "2027-02-28",
-      "hints": "On dash.anyapi.ai/sign-in press 'Continue with Google' and choose the Squire-connected Google account (or press 'Sign Up', type the Squire email and a new password twice, and press 'Sign Up'). If the 'Welcome to AnyAPI' tour modal appears, step through 'Start the tour' -> 'Next: your API key' -> 'Next: your team' -> 'Next: plans' -> 'Done' (do NOT choose any paid plan). Stay strictly on the Free plan ($0/mo, 100K ANY tokens/day). Open 'API Keys' in the sidebar (https://dash.anyapi.ai/?page=api-keys), press 'Create New Key', keep defaults ('You', 'All Team Models', 'Default'), press 'Create Key', and press the copy button next to the generated sk- key so it is stored, then finish. Never choose Pay-as-you-go, Developer, Pro or Enterprise, never press Top Up, upgrade or billing, never add a card, and never revoke keys.",
-      "declarative": {
-        "baseUrl": "https://api.anyapi.ai",
-        "apiPath": "/v1/chat/completions",
-        "modelsEndpoint": "/v1/models",
-        "zeroPriceCheck": "none",
-        "stream": true,
-        "disclosure": "Prompts and tool context are sent through AnyAPI's gateway to upstream model providers (NVIDIA NIM for nvidia/nemotron-3.5-lightning:free) on the free tier (100K ANY tokens/day). Upstream retention and training guarantees are not independently verified.",
-        "policyVersion": "2025-06-22",
-        "policyUrl": "https://anyapi.ai/privacy-policy",
-        "name": "AnyAPI"
-      }
-    },
-    {
       "id": "orcarouter",
       "kind": "model",
       "tier": "experimental",
@@ -318,39 +251,6 @@
         "policyVersion": "2026-11-28",
         "policyUrl": "https://docs.orcarouter.ai/privacy/data-flow",
         "name": "OrcaRouter"
-      }
-    },
-    {
-      "id": "opper",
-      "kind": "model",
-      "tier": "experimental",
-      "weight": 0.009090909090909092,
-      "modalities": [
-        "text"
-      ],
-      "install": "declarative:openai",
-      "signup": "https://platform.opper.ai/auth/new-user",
-      "model": "alephalpha/bienenelfe-1.1",
-      "expires": "2027-02-28",
-      "hints": "Verified signup, no card. Open https://platform.opper.ai/auth/new-user (Auth0 page; Google and GitHub buttons exist, use the email field). Enter the email, click Continue; a 6-digit code arrives by email under Verify Your Identity; enter it and click Continue. Then set a password (Create a password to sign up) and click Continue; you land on the dashboard with a What's your organization called dialog, click Close for now. Open Settings > API Keys > Inference keys, click Create API key > Inference key, type the supplied key_name in the Name field (leave Project default, Type Personal, Expiration Never), click Create key. The key is shown once; click Copy key so it is stored, then I've saved it, and finish. No card, phone or captcha is asked for any of this. Verified with a new account at a $0 balance and no card: the launch-week free route and one other free route answer HTTP 200 on /chat/completions, while several other zero-priced routes return HTTP 402 plan_required asking you to add a card (pay-as-you-go), so do not assume every zero-priced route works. Free models are limited to 10 requests/min each and 50/day in total. Never open Billing & Credits, Activate, Add credits or Top up.",
-      "declarative": {
-        "baseUrl": "https://api.opper.ai",
-        "apiPath": "/v3/compat/chat/completions",
-        "modelsEndpoint": "/v3/compat/models",
-        "zeroPriceCheck": "models_catalog",
-        "stream": true,
-        "catalog": {
-          "equals": {
-            "opper.kind": "model"
-          }
-        },
-        "vaultHosts": [
-          "*.opper.ai"
-        ],
-        "disclosure": "Prompts and tool context are sent through Opper's API gateway to the upstream provider of a route that Opper lists at $0 on its free allowance (10 requests/min per model, 50/day total, no card). Opper publishes upstream data-retention flags per route in its catalog, but upstream retention and training guarantees are not independently verified.",
-        "policyVersion": "2026-12-02",
-        "policyUrl": "https://opper.ai/privacy-policy",
-        "name": "Opper"
       }
     },
     {
@@ -993,6 +893,10 @@
     "pollinations",
     "gemini",
     "zai",
-    "kenari"
+    "kenari",
+    "aperture-ai",
+    "inferall",
+    "anyapi",
+    "opper"
   ]
 }

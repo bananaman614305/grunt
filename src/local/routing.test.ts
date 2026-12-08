@@ -19,7 +19,7 @@ import { observeAttemptDispatch, withDiagnosticContext } from './diagnostic-type
 import type { DiagnosticContext } from './diagnostic-types.js';
 import { openCodeApp } from './opencode-app.js';
 import { createLocalApp } from './api.js';
-import { Kilo, KILO_ORIGIN, KILO_PARTICLE } from './kilo.js';
+import { Kilo, KILO_ORIGIN, KILO_DEFAULT_MODEL } from './kilo.js';
 import { recordDataSharingConsent } from './data-sharing.js';
 import { RefusalSource } from './provider-refusal.js';
 // Router behavior is tested independently of the changing published pool and weights.
@@ -34,7 +34,7 @@ const piTools = [{ type: 'function' as const, function: { name: 'read', paramete
 
 it.each(['routed', 'fixed'] as const)('keeps a healthy Pi trial and replaces it only with a scored model in the %s pool', async mode => {
   let scoredReady = false;
-  const registry = { ...bundledRegistry, retired: [], adapters: [historicalAdapter('kenari'),
+  const registry = { ...bundledRegistry, retired: [], adapters: [{ ...historicalAdapter('kenari'), model: 'kenari-fixture-auto' },
     bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!] };
   const trial = { ...source('kenari'), supportsFunctionTools: true };
   const scored = { ...source('zro'), supportsFunctionTools: true, available: async () => scoredReady };
@@ -694,13 +694,13 @@ it('returns a vision-specific refusal without cooling down Kilo for text request
   const fetcher = vi.fn<typeof fetch>(async url => {
     if (String(url) === `${KILO_ORIGIN}/models`) {
       return Response.json({ data: [{
-        id: KILO_PARTICLE, isFree: true, pricing: { prompt: '0', completion: '0' },
+        id: KILO_DEFAULT_MODEL, isFree: true, pricing: { prompt: '0', completion: '0' },
         context_length: 1048576, supported_parameters: ['tools', 'max_tokens'],
         architecture: { input_modalities: ['text'] }
       }] });
     }
     return Response.json({
-      model: KILO_PARTICLE,
+      model: KILO_DEFAULT_MODEL,
       choices: [{ message: { role: 'assistant', content: 'text still works' }, finish_reason: 'stop' }],
       usage: { prompt_tokens: 10, completion_tokens: 4, cost: 0, cost_details: { upstream_inference_cost: 0, upstream_inference_prompt_cost: 0, upstream_inference_completions_cost: 0 } }
     });
@@ -729,7 +729,7 @@ it('returns a vision-specific refusal without cooling down Kilo for text request
     expect(route.errorCode).toBeUndefined();
 
     // A subsequent text request immediately reaches Kilo and succeeds.
-    await expect(pool.complete({ ...request, cwd: directory }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'text still works', servedModel: KILO_PARTICLE });
+    await expect(pool.complete({ ...request, cwd: directory }, AbortSignal.timeout(2000))).resolves.toMatchObject({ text: 'text still works', servedModel: KILO_DEFAULT_MODEL });
     expect(legacy.complete).not.toHaveBeenCalled();
   } finally { await pool.close(); await rm(directory, { recursive: true, force: true }); }
 });
@@ -1094,7 +1094,7 @@ it('gives experimental routes equal Thompson footing under experimentalModels de
     ...bundledRegistry,
     adapters: [
       { ...bundledRegistry.adapters.find(adapter => adapter.id === 'tokenharbor')!, tier: 'stable' as const, weight: 0.24 },
-      { ...historicalAdapter('kenari'), tier: 'experimental' as const, weight: 0.009 }
+      { ...historicalAdapter('kenari'), model: 'kenari-fixture-auto', tier: 'experimental' as const, weight: 0.009 }
     ]
   };
   // Interleave low and high draws so Thompson doesn't snowball on one side from a monotonic RNG;

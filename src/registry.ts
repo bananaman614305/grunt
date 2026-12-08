@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ipaddr from 'ipaddr.js';
-import { benchmarkRejects, dispatchGate, findModelRecord, gradeModel, MIN_SERVED_CONTEXT, modelRecordWarnings, readModelRecords, servedContextReading, type ModelRecord, type ModelVerdict } from './model-gate.js';
+import { benchmarkRejects, dispatchGate, findModelRecord, gradeModel, LEGACY_BENCHMARK_BOARDS, MIN_SERVED_CONTEXT, modelRecordWarnings, readModelRecords, servedContextReading, type ModelRecord, type ModelVerdict } from './model-gate.js';
 import { isQuotaPolicy, type QuotaPolicy } from './quota-policy-schema.js';
 
 export const DECLARATIVE_OPENAI_INSTALL = 'declarative:openai';
@@ -1360,7 +1360,8 @@ export function validateRegistry(value: unknown): Registry {
     || !Array.isArray(registry.adapters) || registry.adapters.length > ADAPTERS_MAX
     || (!registry.adapters.length && !Array.isArray(registry.retired))) return fail();
   const ids = new Set<string>();
-  const families = readModelFamilies(registry.modelFamilies ?? bundledModels);
+  const versioned = Object.hasOwn(registry, 'versionedModelFamilies');
+  const families = readModelFamilies(versioned ? registry.versionedModelFamilies : registry.modelFamilies ?? bundledModels);
   const skipped = new Set<string>();
   const weights = { stable: 0, experimental: 0 };
   for (const item of registry.adapters as unknown[]) {
@@ -1422,6 +1423,10 @@ export function validateRegistry(value: unknown): Registry {
     }
   }
   const result = structuredClone(value as Registry);
+  if (versioned) {
+    result.modelFamilies = families;
+    delete (result as Registry & { versionedModelFamilies?: unknown }).versionedModelFamilies;
+  }
   for (const adapter of result.adapters) {
     // Accept previous feeds without carrying the legacy verdict into the daemon or new feeds.
     delete (adapter as Adapter & { toolQualified?: unknown }).toolQualified;
@@ -1751,7 +1756,23 @@ function withoutRecords(registry: Registry): Registry {
   const { modelFamilies: _records, ...feed } = registry;
   return feed;
 }
+// Previously released readers only accept unversioned board names. They read
+// modelFamilies, while current readers use the complete records when present.
+export function withVersionedModelBoards(feed: Registry): Registry & { versionedModelFamilies?: ModelFamily[] } {
+  const versionedModelFamilies = feed.modelFamilies;
+  const hasVersionedBoard = ({ benchmark }: ModelFamily) => benchmark !== undefined
+    && !LEGACY_BENCHMARK_BOARDS.some(board => board === benchmark.board);
+  if (!versionedModelFamilies?.some(hasVersionedBoard)) return feed;
+  const modelFamilies = versionedModelFamilies.map(model => {
+    if (!hasVersionedBoard(model)) return model;
+    const { benchmark: _benchmark, ...legacy } = model;
+    return legacy;
+  });
+  return { ...feed, modelFamilies, versionedModelFamilies };
+}
+
 function writePublication(output: string, feed: Registry) {
+  feed = withVersionedModelBoards(feed);
   if (existsSync(output)) {
     const previous = JSON.parse(readFileSync(output, 'utf8'));
     const floor = Date.parse(previous.published);
