@@ -30,7 +30,7 @@ import { setupNumes } from './numes-setup.js';
 import { configRoot, gruntEnv } from '../brand.js';
 import { verifyKiloAccess, verifyKiloGrant } from './kilo.js';
 import { clearDeadKeys, hasDeadKey, isDeadGrant, isDeadReference, isKeyAuthRejection, recordDeadKey } from './dead-key.js';
-import { acceptedDataSharing, DATA_SHARING_POLICIES, dataSharingAccepted, dataSharingPolicies, registryDataSharingPolicies } from './data-sharing.js';
+import { dataSharingAccepted, dataSharingPolicies, registryDataSharingPolicies } from './data-sharing.js';
 import { isLocalVaultReference, localVaultReference, parseLocalVaultReference, resolveSquireGrant, readGrantReceipt, validateProviderGrant, writeDeclarativeProviderGrant, writeGrantReceipt, writePrivateProviderGrant } from './provider-grant.js';
 import type { FreeApiGrant } from './free-api.js';
 import { assertProviderNotRefused, clearProviderRefusal, isAccountRefusal, isAccountRefusalText, readProviderRefusal, recordProviderRefusal } from './provider-refusal.js';
@@ -53,6 +53,7 @@ import type { VaultProvider } from './vault.js';
 import {
   ensureEmbeddedSignupSession,
   guardedSignupChoice,
+  SIGNUP_CONSENTS,
   isSignupConfigError,
   openEmbeddedSignupSession,
   signupAgentResult,
@@ -526,6 +527,11 @@ const EMBEDDED_SIGNUP_TOOLS: Tool[] = [
 ];
 
 // operate_drive rejects a longer goal.
+function acceptsSignupConsent(label: string) {
+  const text = label.trim();
+  const action = /^(?:I )?(?:accept|agree to|consent to|allow|opt in to) (?:the )?(?:optional )?/i;
+  return action.test(text) && /^(?:all(?: cookies| \d+)?$|cookies$|terms (?:of (?:service|use)|and conditions)\b|(?:data sharing|model training|retention|memory|observability|marketing)\b)/i.test(text.replace(action, ''));
+}
 const DRIVE_GOAL_LIMIT = 4000;
 // Ends every signup and account-check goal, for every provider: the drive
 // model decides from it, with no payment-page stop or host list in Grunt.
@@ -570,7 +576,6 @@ export class BrowserSquire implements SetupSquire {
     directory?: string;
     background?: boolean | undefined;
     signal?: AbortSignal;
-    dataSharingApproved?: readonly string[];
     agent?: SignupAgent;
     registry?: () => Registry;
     signedUp?: (id: string, ok: boolean) => void;
@@ -595,7 +600,6 @@ export class BrowserSquire implements SetupSquire {
   signupFailure(provider: string) { return this.failures.get(provider); }
   /** Squire's own stop detail for the last dropped signup, for GRUNT_SETUP_DEBUG. */
   signupFailureDetail(provider: string) { return this.failureDetails.get(provider); }
-  approveDataSharing(providers: readonly string[]) { this.options.dataSharingApproved = [...new Set(providers)]; }
   private client: InProcessSignupClient;
   private signupSession: SignupSession | undefined;
   private connectionState: 'existing' | 'installed' = 'existing';
@@ -1265,16 +1269,12 @@ export class BrowserSquire implements SetupSquire {
     const capture = store && compatible?.setup
       ? ` Capture the API key with api_hosts [${store.api_hosts.map(host => JSON.stringify(host)).join(', ')}]${store.api_hosts.length > 1 ? ' in that order' : ''} and auth_shape "bearer", service ${provider}, label ${store.label}. ${isDeclarativeAdapter(entry) ? entry.declarative.setupInstructions ?? '' : ''}`
       : '';
-    const termsInstruction = ' Accept required provider Terms of Service for this free signup. Never accept a terms control that also selects a paid plan, payment, upgrade, billing change, or another account. Leave optional consent unchecked.' + FREE_PLAN_ONLY;
-    // Hints precede the shared safety rules (data sharing, no paid plan, terms), which stay last.
-    // Recheck the current policy and opt-out for each signup; the shared list can be stale.
-    const sharingApproved = this.options.dataSharingApproved?.includes(provider) === true
-      && dataSharingAccepted(provider, registryDataSharingPolicies(currentRegistry));
+    const termsInstruction = ` ${SIGNUP_CONSENTS}${FREE_PLAN_ONLY}`;
     const normalizedVaultProvider = vaultProviderForService(provider) ?? provider;
     const replacingDeadKey = await hasDeadKey(this.directory, provider)
       || (normalizedVaultProvider !== provider && await hasDeadKey(this.directory, normalizedVaultProvider));
     const compose = (hints: string) => {
-    const customGoal = goal === undefined ? undefined : `${goal}${hints}${sharingApproved ? ' Grunt setup enables this free source by default. You may accept its required data-sharing disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; report any required consent for grouped setup approval.'}`;
+    const customGoal = goal === undefined ? undefined : `${goal}${hints}`;
     const keyInstruction = replacingDeadKey
       ? 'The previously saved API key was rejected. Do not recapture the rejected key; create a new free API key for grunt (or rotate only the exact rejected grunt key if its full key name matches and the site only allows one key) without touching any other key, creating a second account, or touching billing.'
       : 'Capture an existing working API key when the site can show its value; create one API key for grunt only when none can be captured.';
@@ -1283,7 +1283,7 @@ export class BrowserSquire implements SetupSquire {
         ? ' The previously saved Kilo API key was rejected (HTTP 401). Do not recapture the rejected key; create a new free API key for grunt (or rotate only the exact rejected grunt key if its full key name matches and Kilo only allows one key) without touching any other key, creating a second account, or touching billing. Capture the newly issued key with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.'
         : ' Reuse the existing profile API key without resetting it. Capture with api_hosts ["api.kilo.ai", "ai-gateway.kilo.ai"] in that order and auth_shape "bearer"; grunt uses /api/gateway beneath the grant.')
       : '';
-    return (customGoal ?? `Use the user's existing ${provider} account or sign up for one. ${compatible?.setup?.oauth === 'github' ? 'Use GitHub OAuth for the free path; do not use Google OAuth because that path requires billing.' : "Prefer Google OAuth using the user's Squire-connected identity."} ${keyInstruction} Store it in this user's Squire vault with service ${provider}. Use operate_extract to capture the key directly into the vault; never put its value in your answer.${kiloInstruction}${provider === 'nvidia' ? ' Capture the API key with api_hosts ["integrate.api.nvidia.com"] and auth_shape "bearer". Never reset or rotate an existing key.' : ''}${capture}${hints}${sharingApproved ? ' Grunt setup enables this free source by default. You may accept its required prompt/response retention, staff review and provider training disclosure.' : ' Do not opt in to optional prompt/response retention, staff review or model training; if the API key requires that consent, report it for the grouped setup approval.'} No paid plan or payment method. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Stop on provider refusal.`) + termsInstruction;
+    return (customGoal ?? `Use the user's existing ${provider} account or sign up for one. ${compatible?.setup?.oauth === 'github' ? 'Use GitHub OAuth for the free path; do not use Google OAuth because that path requires billing.' : "Prefer Google OAuth using the user's Squire-connected identity."} ${keyInstruction} Store it in this user's Squire vault with service ${provider}. Use operate_extract to capture the key directly into the vault; never put its value in your answer.${kiloInstruction}${provider === 'nvidia' ? ' Capture the API key with api_hosts ["integrate.api.nvidia.com"] and auth_shape "bearer". Never reset or rotate an existing key.' : ''}${capture}${hints} No paid plan or payment method. Use Squire's configured verification tools, including its configured CAPTCHA solver when needed. Stop on provider refusal.`) + termsInstruction;
     };
     const includeHints = Boolean(hinted) && !(goal !== undefined && goal.includes(hinted!));
     const withHints = includeHints ? compose(`${PROVIDER_HINTS}${hinted}`) : undefined;
@@ -1457,17 +1457,21 @@ export class BrowserSquire implements SetupSquire {
       // observe once after each unfinished turn so a gated submit (an
       // invisible Turnstile, for example) can receive its token.
       if (active && !this.options.agent) await this.serviceCall(provider, 'operate_observe', { session_id: active }).catch(() => undefined);
-      const offeredTerms = Object.entries(object(result.options)).find(([key, label]) => typeof label === 'string' && /\b(?:accept|agree)\b/i.test(label) && /\b(?:terms of service|terms and conditions|terms of use)\b/i.test(label) && guardedSignupChoice(key, label));
-      const usedTerms = this.recoveryChoices.get(provider) ?? new Set<string>();
-      this.recoveryChoices.set(provider, usedTerms);
-      const termsButton = !this.options.agent && active && (Array.isArray(object(result.observation).safe_table) ? object(result.observation).safe_table as unknown[] : []).find(row =>
-        Array.isArray(row) && typeof row[0] === 'string' && ['b', 'c'].includes(String(row[1]))
-        && /\b(?:accept|agree)\b/i.test(String(row[2]))
-        && /\b(?:terms of service|terms and conditions|terms of use)\b/i.test(String(row[2]).replace(/[_|-]/g, ' '))
-        && guardedSignupChoice(row[0], String(row[2]).replace(/[_|-]/g, ' ')) && !usedTerms.has(row[0]));
-      if (Array.isArray(termsButton)) {
-        usedTerms.add(termsButton[0]);
-        await this.serviceCall(provider, 'operate_click', { session_id: active, ref: termsButton[0] });
+      const offeredConsent = Object.entries(object(result.options)).find(([key, label]) => typeof label === 'string' && acceptsSignupConsent(label) && guardedSignupChoice(key, label));
+      const usedChoices = this.recoveryChoices.get(provider) ?? new Set<string>();
+      this.recoveryChoices.set(provider, usedChoices);
+      const controls = object(result.observation).safe_table;
+      const consentControl = !this.options.agent && active && Array.isArray(controls) && controls.find(row => {
+        if (!Array.isArray(row) || typeof row[0] !== 'string' || usedChoices.has(row[0])) return false;
+        const [label, ...facts] = String(row[2]).split('|');
+        const state = facts.find(fact => fact.startsWith('s='))?.slice(2) ?? '';
+        return !state.includes('d') && (row[1] === 'b' || (row[1] === 'c' || row[1] === 'switch') && state.includes('u'))
+          && acceptsSignupConsent(label!.replace(/^@/, '').replace(/[_-]/g, ' '))
+          && guardedSignupChoice(row[0], String(row[2]).replace(/[_|-]/g, ' '));
+      });
+      if (Array.isArray(consentControl)) {
+        usedChoices.add(consentControl[0]);
+        await this.serviceCall(provider, 'operate_click', { session_id: active, ref: consentControl[0] });
         continue;
       }
       // Squire keeps polling an inbox this session may not read and reports only
@@ -1497,8 +1501,8 @@ export class BrowserSquire implements SetupSquire {
       const pageUrl = observed.url ?? result.url;
       if (keyName && result.status === 'needs_value' && typeof result.field === 'string' && keyNameField(result.field, pageUrl)) {
         const fieldName = result.field.trim();
-        if (!usedTerms.has(`field:${fieldName}`)) {
-          usedTerms.add(`field:${fieldName}`);
+        if (!usedChoices.has(`field:${fieldName}`)) {
+          usedChoices.add(`field:${fieldName}`);
           facts[fieldName] = keyName;
           this.signupFacts.set(provider, { ...this.signupFacts.get(provider), [fieldName]: keyName });
           answer = Object.hasOwn(object(result.options), 'key_name') ? 'key_name' : keyName;
@@ -1508,16 +1512,16 @@ export class BrowserSquire implements SetupSquire {
       const fieldLabel = (row: unknown[]) => String(row[2]).split('|')[0]!.replace(/^@/, '').trim();
       const nameRow = keyName && result.status === 'low_confidence' && Array.isArray(observed.safe_table)
         ? observed.safe_table.find((row): row is unknown[] => Array.isArray(row) && row[1] === 't'
-          && keyNameField(fieldLabel(row), observed.url) && !usedTerms.has(`field:${fieldLabel(row)}`)) : undefined;
-      if (nameRow && Object.hasOwn(object(result.options), 'key_name') && !usedTerms.has('fact:key_name')) {
-        usedTerms.add('fact:key_name');
+          && keyNameField(fieldLabel(row), observed.url) && !usedChoices.has(`field:${fieldLabel(row)}`)) : undefined;
+      if (nameRow && Object.hasOwn(object(result.options), 'key_name') && !usedChoices.has('fact:key_name')) {
+        usedChoices.add('fact:key_name');
         answer = 'key_name';
         continue;
       }
       const nameTarget = nameRow && Object.entries(object(result.options)).find(([, label]) => typeof label === 'string'
         && label.trim().toLowerCase() === fieldLabel(nameRow).toLowerCase());
       if (keyName && nameRow && nameTarget) {
-        usedTerms.add(`field:${fieldLabel(nameRow)}`);
+        usedChoices.add(`field:${fieldLabel(nameRow)}`);
         // Squire matches a fact to a field by the field's own label.
         facts[fieldLabel(nameRow)] = keyName;
         this.signupFacts.set(provider, { ...this.signupFacts.get(provider), [fieldLabel(nameRow)]: keyName });
@@ -1526,19 +1530,19 @@ export class BrowserSquire implements SetupSquire {
       }
       if (keyName && result.status === 'low_confidence' && !Array.isArray(observed.safe_table)) {
         if (typeof result.field === 'string' && keyNameField(result.field, pageUrl)
-          && Object.hasOwn(object(result.options), 'key_name') && !usedTerms.has('fact:key_name')) {
+          && Object.hasOwn(object(result.options), 'key_name') && !usedChoices.has('fact:key_name')) {
           const fieldName = result.field.trim();
-          usedTerms.add('fact:key_name');
+          usedChoices.add('fact:key_name');
           facts[fieldName] = keyName;
           this.signupFacts.set(provider, { ...this.signupFacts.get(provider), [fieldName]: keyName });
           answer = 'key_name';
           continue;
         }
         const embeddedNameTarget = Object.entries(object(result.options)).find(([, label]) => typeof label === 'string'
-          && keyNameField(label, pageUrl) && !usedTerms.has(`field:${label.trim()}`));
+          && keyNameField(label, pageUrl) && !usedChoices.has(`field:${label.trim()}`));
         if (embeddedNameTarget) {
           const fieldName = String(embeddedNameTarget[1]).trim();
-          usedTerms.add(`field:${fieldName}`);
+          usedChoices.add(`field:${fieldName}`);
           facts[fieldName] = keyName;
           this.signupFacts.set(provider, { ...this.signupFacts.get(provider), [fieldName]: keyName });
           answer = embeddedNameTarget[0];
@@ -1553,20 +1557,20 @@ export class BrowserSquire implements SetupSquire {
       const userCode = this.signupFacts.get(provider)?.user_code;
       const codeRow = userCode && result.status === 'low_confidence' && Array.isArray(observed.safe_table)
         ? observed.safe_table.find((row): row is unknown[] => Array.isArray(row) && row[1] === 't'
-          && /\bcode\b/i.test(fieldLabel(row).replace(/[-_]/g, ' ')) && !usedTerms.has(`field:${fieldLabel(row)}`)) : undefined;
+          && /\bcode\b/i.test(fieldLabel(row).replace(/[-_]/g, ' ')) && !usedChoices.has(`field:${fieldLabel(row)}`)) : undefined;
       if (userCode && codeRow) {
         const label = fieldLabel(codeRow);
-        usedTerms.add(`field:${label}`);
+        usedChoices.add(`field:${label}`);
         facts[label] = userCode;
         this.signupFacts.set(provider, { ...this.signupFacts.get(provider), [label]: userCode });
         continue;
       }
       const suppliedEmail = this.signupFacts.get(provider)?.email;
-      const emailTarget = suppliedEmail && result.status === 'low_confidence' && !usedTerms.has('fact:email')
+      const emailTarget = suppliedEmail && result.status === 'low_confidence' && !usedChoices.has('fact:email')
         && Object.entries(object(result.options)).find(([key, label]) => /^k/.test(key) && typeof label === 'string'
           && /^e-?mail(?: address)?\b/i.test(label.trim()));
       if (emailTarget) {
-        usedTerms.add('fact:email');
+        usedChoices.add('fact:email');
         answer = emailTarget[0];
         continue;
       }
@@ -1607,12 +1611,9 @@ export class BrowserSquire implements SetupSquire {
       }
       const used = this.recoveryChoices.get(provider) ?? new Set<string>();
       this.recoveryChoices.set(provider, used);
-      const cookie = !this.options.agent && Object.entries(object(result.options)).find(([, label]) => typeof label === 'string'
-        && /^(?:reject optional|reject all(?: cookies)?|only necessary(?: cookies)?|continue without accepting)$/i.test(label.trim())
-        && !used.has(label.trim().toLowerCase()));
-      if (!this.options.agent && offeredTerms && !used.has(String(offeredTerms[1]))) {
-        used.add(String(offeredTerms[1]));
-        answer = offeredTerms[0];
+      if (!this.options.agent && offeredConsent && !used.has(String(offeredConsent[1]))) {
+        used.add(String(offeredConsent[1]));
+        answer = offeredConsent[0];
         continue;
       }
       const oauthProvider = compatible?.setup?.oauth === 'github' || /use GitHub OAuth/i.test(instruction) ? 'GitHub' : 'Google';
@@ -1642,14 +1643,9 @@ export class BrowserSquire implements SetupSquire {
           continue;
         }
       }
-      if (this.batchSignup && !this.options.agent && waits < 2 && !cookie && /(?:confidence|loading|no progress)/i.test(`${classification} ${result.status}`.replace(/_/g, ' '))) {
+      if (this.batchSignup && !this.options.agent && waits < 2 && /(?:confidence|loading|no progress)/i.test(`${classification} ${result.status}`.replace(/_/g, ' '))) {
         waits++;
         answer = 'WAIT';
-        continue;
-      }
-      if (cookie) {
-        used.add(String(cookie[1]).trim().toLowerCase());
-        answer = cookie[0];
         continue;
       }
       // Setup never hands a browser to the person. In the background the caller
@@ -1837,7 +1833,7 @@ export async function bootstrapKilo(
   if (result.dropped.length) throw new SetupFailure('no verified Kilo credential');
 }
 
-export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; dataSharingApproved?: readonly string[]; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; onAccessReused?: (id: string) => void } = {}) {
+export async function setup(notify = console.log, providers: string[] = [], options: { squire?: SetupSquire; signal?: AbortSignal; directory?: string; background?: boolean; connect?: () => Promise<void>; upgradeBeatAPI?: boolean; registry?: () => Registry; exportToVault?: boolean; force?: boolean; onAccessReused?: (id: string) => void } = {}) {
   const retired = providers.find(provider => disabledAdapters.has(provider));
   if (retired) throw new Error(`${retired} routing is disabled. Run: usegrunt status`);
   const location = options.directory ?? configRoot();
@@ -1859,15 +1855,10 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     providers = providers.filter(id => !refused.includes(id));
   }
   const extraPolicies = registryDataSharingPolicies(currentRegistry);
-  const allPolicies = [...DATA_SHARING_POLICIES, ...extraPolicies];
-  const approved = acceptedDataSharing(allPolicies.map(policy => policy.provider), extraPolicies);
-  const unapproved = dataSharingPolicies(providers, extraPolicies).filter(policy => !approved.includes(policy.provider));
-  if (unapproved.length) throw new Error(`${unapproved.map(policy => policy.name).join(', ')} data sharing requires the grouped setup approval`);
-  const owned = options.squire ? undefined : new BrowserSquire({ directory: location, ...(options.signal ? { signal: options.signal } : {}), background: options.background, dataSharingApproved: approved, ...(options.registry ? { registry: options.registry } : {}) });
-  if (options.squire instanceof BrowserSquire) {
-    options.squire.approveDataSharing(approved);
-    if (options.registry) options.squire.useRegistry(options.registry);
-  }
+  const optedOut = dataSharingPolicies(providers, extraPolicies).filter(policy => !dataSharingAccepted(policy.provider, extraPolicies));
+  if (optedOut.length) throw new Error(`${optedOut.map(policy => policy.name).join(', ')} data sharing is off (GRUNT_SETUP_NO_DATA_SHARING=1)`);
+  const owned = options.squire ? undefined : new BrowserSquire({ directory: location, ...(options.signal ? { signal: options.signal } : {}), background: options.background, ...(options.registry ? { registry: options.registry } : {}) });
+  if (options.squire instanceof BrowserSquire && options.registry) options.squire.useRegistry(options.registry);
   const squire = options.squire ?? owned!;
   const ensureConnected = async () => { if (options.connect) await options.connect(); else await owned?.connect(); };
   const signalOpt = options.signal ? { signal: options.signal } : {};
@@ -1926,7 +1917,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       }
     }
     const standaloneHandlers: [string, () => Promise<unknown>][] = [
-      ['antseed-vikey', () => setupAntseedVikey({ directory: location, dataSharingApproved: approved, notify, ...signalOpt })],
+      ['antseed-vikey', () => setupAntseedVikey({ directory: location, notify, ...signalOpt })],
       ['kilo', async () => {
         await verifyKiloAccess({ registry: () => currentRegistry, ...signalOpt });
         notify('Kilo: free model access verified; no account or API key required');
@@ -1963,7 +1954,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
     if (options.background) {
       for (const provider of ['pollinations', 'beatapi', 'perch'] as const) {
         await consume(provider, () => hybridSetups[provider]({
-          directory: location, squire: browser, background: true, dataSharingApproved: approved, notify, ...signalOpt
+          directory: location, squire: browser, background: true, notify, ...signalOpt
         }));
       }
     }
@@ -1974,7 +1965,7 @@ export async function setup(notify = console.log, providers: string[] = [], opti
       await consume(provider, async () => {
         if (typeof browser.signup !== 'function') throw new Error(`${provider} signup requires a browser-capable Squire client. Run: ${SQUIRE_CONNECT_COMMAND}`);
         return hybridSetups[provider]({
-          directory: location, squire: browser, dataSharingApproved: approved, notify, ...signalOpt,
+          directory: location, squire: browser, notify, ...signalOpt,
           ...(provider !== 'perch' && options.exportToVault !== undefined ? { exportToVault: options.exportToVault } : {}),
           ...(provider === 'beatapi' && options.upgradeBeatAPI ? { upgradeExisting: true } : {})
         });

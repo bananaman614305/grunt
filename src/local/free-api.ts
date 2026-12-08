@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { clampMaxTokens, completionEnding, effectiveReasoningEffort, endingOf, extractCachedInputTokens, extractReasoningText, withEnding, lengthLimited, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, SourceError } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, Source, ToolCall, UpstreamReasoningCapabilities } from './source-contract.js';
-import { classifyHttpFailure, hasAccountBanSignal, hasPromptPolicySignal, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
+import { classifyHttpFailure, hasAccountBanSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal } from './provider-error.js';
 import { readPromotionalStream } from './promotional-api.js';
 import { httpRetryDelay, quotaBodyDelay, quotaObject, readQuotaError } from './quota-timing.js';
 import { observeAttemptDispatch, observeServedModel, diagnosticFetch, extractErrorName, extractNetworkCode } from './diagnostic-types.js';
@@ -166,11 +166,13 @@ export class FreeApi implements Source {
       if (!response.ok) {
         let retry = httpRetryDelay(response.headers, response.status);
         let accountBanned = false;
+        let consentRequired = false;
         if (response.status === 429 && this.options.parseQuotaDelay) {
           retry = await this.options.parseQuotaDelay(response, retry);
         } else if (response.status >= 400 && response.status < 500) {
           const body = await readQuotaError(response);
           accountBanned = hasAccountBanSignal(body, response.status);
+          consentRequired = hasProviderConsentRequirement(body);
           if (hasPromptPolicySignal(body)) {
             throw new PromptPolicyRefusal(`${this.id} refused the prompt`, {
               httpStatus: response.status, transport: 'http', httpMethod: 'POST', endpointLabel: 'chat.completions', failureReason: 'refusal'
@@ -182,6 +184,7 @@ export class FreeApi implements Source {
           source: this.id,
           status: response.status,
           accountBanned,
+          consentRequired,
           ...(retry === undefined ? {} : { retryAfter: retry }),
           httpMethod: 'POST',
           endpointLabel: 'chat.completions'

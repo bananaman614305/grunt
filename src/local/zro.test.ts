@@ -157,7 +157,7 @@ it('overlaps all three API signup jobs on one Squire connection', async () => {
   const connect = vi.fn(async () => {});
   const path = await directory(); await recordDataSharingConsent(path, ['kilo']);
   const work = setupFallbacks({ directory: path, adapters: ['kilo', 'zro', 'tokenharbor'], squire, connect,
-    run: async () => {}, notify: () => {}, dataSharingApproved: ['kilo', 'tokenharbor'],
+    run: async () => {}, notify: () => {},
     setupProvider: async (_notify, ids) => { started.push(...ids); await held; return {}; } });
   const [result] = await Promise.all([
     work,
@@ -167,8 +167,8 @@ it('overlaps all three API signup jobs on one Squire connection', async () => {
   expect(result).toEqual({ unavailable: [] });
 });
 
-it('keeps grouped approvals on the shared Squire client while another provider sets up', async () => {
-  const path = await directory(); await recordDataSharingConsent(path, ['tokenharbor']);
+it('accepts consents on a shared Squire client after another provider sets up', async () => {
+  const path = await directory();
   const squire = new BrowserSquire();
   const call = vi.spyOn(squire, 'call').mockImplementation(async name => {
     if (name === 'list_credentials') return { credentials: [{ service: 'zro', reference: 'vault://zro', field_names: ['api_key'] }] };
@@ -180,7 +180,7 @@ it('keeps grouped approvals on the shared Squire client while another provider s
   await setup(() => {}, ['zro'], { squire, directory: path });
   await squire.runs.start({ service: 'tokenharbor', plan: 'free', project_name: 'grunt', category: 'ai', cost_cents: 0, recurrence: 'none' });
   const goals = call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => String(args.goal));
-  expect(goals.at(-1)).toContain('Grunt setup enables this free source by default');
+  expect(goals.at(-1)).toContain('Accept all provider Terms of Service and check all optional consents');
 });
 
 it('accepts Free-Pi terms by default so setup with an empty config directory gets past consent', async () => {
@@ -368,32 +368,28 @@ it('sets up every sharing service with its terms accepted by default', async () 
 });
 
 
-it('passes grouped sharing approval to custom Kilo and OpenCode browser goals', async () => {
-  const squire = new BrowserSquire({ dataSharingApproved: ['kilo', 'opencode'] });
+it('accepts all consents in custom Kilo and OpenCode browser goals', async () => {
+  const squire = new BrowserSquire();
   const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', session_id: 'signup-session' });
   for (const provider of ['kilo', 'opencode']) await squire.signup(provider, `https://${provider}.test/login`, 'Complete this free CLI login.');
   const goals = call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => String(args.goal));
   expect(goals).toHaveLength(2);
-  for (const goal of goals) expect(goal).toContain('Grunt setup enables this free source by default');
+  for (const goal of goals) expect(goal).toContain('Accept all provider Terms of Service and check all optional consents');
 });
 
-it('rechecks the current policy for each signup after fallback setup shares its accepted list', async () => {
-  const squire = new BrowserSquire({});
-  const call = vi.spyOn(squire, 'call').mockResolvedValue({ status: 'complete', session_id: 'signup-session' });
+it('honors an explicit sharing opt-out in fallback setup on a reused Squire client', async () => {
+  const squire = new BrowserSquire();
   const adapters = ['kilo', 'pollinations', 'reflection-beam'];
-  await setupFallbacks({ directory: await directory(), adapters, squire, run: vi.fn(), notify: () => {}, connect: async () => {},
-    setupProvider: vi.fn(async () => ({})), registry: () => legacyPoolRegistry });
-  const goals = async () => {
-    call.mockClear();
-    for (const provider of adapters) await squire.signup(provider, `https://${provider}.test/login`, 'Complete this free login.');
-    return call.mock.calls.filter(([name]) => name === 'operate_drive').map(([, args]) => String(args.goal));
+  const setupProvider = vi.fn<typeof setup>(async () => ({}));
+  const options = {
+    directory: await directory(), adapters, squire, run: vi.fn(), notify: () => {}, connect: async () => {},
+    setupProvider, registry: () => legacyPoolRegistry
   };
-  for (const goal of await goals()) expect(goal).toContain('Grunt setup enables this free source by default');
+  await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: [] });
+  setupProvider.mockClear();
   await withDataSharingOptOut(async () => {
-    const [kilo, pollinations, beam] = await goals();
-    expect(kilo).not.toContain('Grunt setup enables this free source by default');
-    expect(beam).not.toContain('Grunt setup enables this free source by default');
-    expect(pollinations).toContain('Grunt setup enables this free source by default');
+    await expect(setupFallbacks(options)).resolves.toEqual({ unavailable: ['kilo', 'reflection-beam'] });
+    expect(setupProvider.mock.calls.map(([, providers]) => providers)).toEqual([['pollinations']]);
   });
 });
 

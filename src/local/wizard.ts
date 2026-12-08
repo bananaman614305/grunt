@@ -18,7 +18,7 @@ import { bundledRegistry, disabledAdapters, isDeclarativeAdapter, isDeclarativeA
 import type { Registry } from '../registry.js';
 import { AUTOMATIC_POOL_FILE, writeAutomaticPool } from './automatic-pool.js';
 import { banner } from './banner.js';
-import { approveDataSharing, DATA_SHARING_MANUAL_APPROVAL, registryDataSharingPolicies, requiresManualDataSharing } from './data-sharing.js';
+import { approveDataSharing, registryDataSharingPolicies } from './data-sharing.js';
 import { configurePi, connectHarness, detectHarnesses, HARNESSES, listFreeModels, nextDriver, onPath, probeFreeModel, signupHarness, runHarness } from './harnesses.js';
 import type { Harness } from './harnesses.js';
 import type { EmbeddedSignupRuntime, SignupAgent, SignupCeremonyOpenInfo } from './signup-mcp.js';
@@ -759,7 +759,6 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       directory: installedConfigRoot(), providers: [...new Set([...sources, 'opencode'])],
       ...(extraPolicies.length ? { extraPolicies } : {}), notice: () => {}
     }), { tty: true, log: false });
-    const manualOff = consent.skipped.filter(requiresManualDataSharing);
     const emitDisclosure = () => {
       const telemetryOn = Boolean(postHogKey());
       if (!consent.skipped.length) {
@@ -770,16 +769,10 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       const skippedLines = wrapWords(`Data sharing off: ${consent.skipped.join(', ')}`, 49);
       console.log(ui.info(skippedLines[0]!));
       for (const extra of skippedLines.slice(1)) console.log(ui.indent(ui.chalk.dim(extra)));
-      if (manualOff.length) {
-        for (const hint of wrapWords(`Approve: ${DATA_SHARING_MANUAL_APPROVAL}=${manualOff.join(',')}`, 49)) {
-          console.log(ui.indent(ui.chalk.dim(hint)));
-        }
-      }
     };
-    squire?.approveDataSharing?.(consent.approved);
     const skipped = new Set(consent.skipped);
     const ids = requested.filter(id => !skipped.has(id));
-    for (const id of requested) if (skipped.has(id)) table.set('source', id, 'off (data sharing not approved)');
+    for (const id of requested) if (skipped.has(id)) table.set('source', id, 'off (data sharing disabled)');
     if (!ids.length) {
       emitDisclosure();
       return;
@@ -798,10 +791,10 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
           if (add === 'opencode') {
             if (options.force) await clearProviderRefusal(directory, add);
             const result = await actions.setupFallbacks({ directory, run: command, adapters: [add], notify, connect,
-              registry: () => registry, dataSharingApproved: consent.approved, ...(squire ? { squire } : {}) });
+              registry: () => registry, ...(squire ? { squire } : {}) });
             if (result.unavailable.includes(add)) throw new Error('OpenCode free model check failed. Run: usegrunt add opencode');
           } else {
-            await actions.setup(notify, [add], { ...(squire ? { squire } : {}), dataSharingApproved: consent.approved, directory, registry: () => registry,
+            await actions.setup(notify, [add], { ...(squire ? { squire } : {}), directory, registry: () => registry,
               ...(add === 'beatapi' ? { upgradeBeatAPI: true } : {}), ...(options.force ? { force: true } : {}) });
           }
         }, { tty: true, log: false });
@@ -918,7 +911,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
       const outcome = await actions.setupFallbacks({ directory: installedConfigRoot(), run: command, adapters, notify, onSettled, connect,
         registry: () => registry,
         onStarted: (id: string) => { if (!settled.has(id)) table.set('source', id, 'connecting'); },
-        signal: session!.signal, dataSharingApproved: consent.approved, ...(squire ? { squire } : {}), ...(kiloAccount ? { kiloAccount } : {}) });
+        signal: session!.signal, ...(squire ? { squire } : {}), ...(kiloAccount ? { kiloAccount } : {}) });
       await parallelMap(adapters, id => onSettled(id, !outcome.unavailable.includes(id)));
     };
     if (!revised) {

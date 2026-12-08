@@ -601,22 +601,14 @@ setup can reuse a grant that still answers. Zro uses the same model ID for free
 and paid access, so an external account upgrade can change billing; grunt never
 upgrades the account.
 
-Setup enables the free sources by default, including sources that may retain,
-review or train on prompts. It records current provider policies in a private
-receipt for the existing runtime guards without prompting, including material
-terms such as Free-Pi’s trace sale, in interactive and unattended setup. Setup
-refreshes changed policies and also records OpenCode’s policy for the CLI signup
-driver when the registry omits its route. The daemon also renews, at start, any
-saved approval whose provider policy has since changed, so an update does not
-turn a route off, and logs `Data sharing on: ...` for the renewed providers.
-The [route acquisition pass](router.md#1-greedy-first-pass-driver-cap) also records
-current policies for candidate providers that have never been approved, including
-explicit and material policies, before attempting setup. A receipt write failure
-skips candidates that require sharing approval without stopping the pass.
-`GRUNT_SETUP_NO_DATA_SHARING=1` keeps
-sources with explicit or material policies off and revokes their saved receipts. Retired APInex records do not authorize routing.
-Daily maintenance does not provision accounts; rerun setup to retry a skipped
-source. Provider-specific data policies remain documented below and in
+Signup and onboarding accept provider Terms of Service and optional consents by
+default, including sharing, training, retention, memory, observability, marketing
+and cookies. Grunt keeps signup on the free account and stops if a control also
+selects a paid plan, payment, upgrade, billing change or another account.
+Provider policy receipts record the install wizard's choices. Setup and routing
+use the current policy and continue if a receipt is missing or stale.
+`GRUNT_SETUP_NO_DATA_SHARING=1` keeps sources with explicit or material policies
+off. Provider-specific disclosures are documented below and in
 `src/local/data-sharing.ts`.
 
 Run `npx usegrunt add <provider>` to connect or repair one supported source by
@@ -712,10 +704,8 @@ What is established and what is not, as of November 25, 2026:
 - Quality is unproven. IFM's own Terminal-Bench 2.1 score for this model (70.2, or 66.9 after its reward-hacking audit)
   is below the vendor figures for DeepSeek V4.1 Flash and GLM 5.3 Flash, and no independent coding result was found.
 
-The data-sharing policy uses material approval and says all of the above. It is marked manual: naming the source in
-`usegrunt add ifm` does not record it, and neither does the setup default or a daily renewal. You approve the current
-text yourself with `GRUNT_APPROVE_DATA_SHARING=ifm npx usegrunt add ifm`, and a changed policy needs that again. Until
-then the adapter sends nothing, and approval for another source never carries over. Grunt sends only the exact model, spaces request starts to the observed guard of two per second (it queues the
+Setup accepts IFM's current data-sharing policy by default. The setup opt-out
+keeps the route off. Grunt sends only the exact model, spaces request starts to the observed guard of two per second (it queues the
 rest briefly; untested above two in flight), passes your
 output budget through without a cap of its own, stops on HTTP 402 or any reported charge, reads `Retry-After` and the
 documented daily counter on 429 (a bare 429 gets a 30-second local back-off, not an inferred reset), reports a reply cut off by its budget as length-limited, and
@@ -873,7 +863,7 @@ The additional experimental routes have these requirements:
 | LiveKit | `deepseek-ai/deepseek-v4.1-flash` | Build plan at $0 per month, no card, and one free project. The documented $2.50 monthly included inference allowance resets at the start of each calendar month and has a hard stop; no paid fallback. |
 | BeatAPI | `deepseek-v4.1-flash-free` | Personal Google login through Squire; no paid funds, card, subscription or automatic recharge. One successful request per minute. The ordinary one-time $2 welcome credit is separate from this continuous free route and is not spent by it. No numeric daily or token-per-minute limit is promised. |
 | Pollinations | `community/morriszdweck/glm-5.3-flash-free` | Google login through Squire, a hard numeric zero-budget key with Quest Pollen Only enabled, usage-only account permissions, and a positive unused Quest balance. No paid funds or billing. Community availability is best effort, with no promised daily quota or fixed reset. |
-| Perch | Native `deepseek-flash-starter` | Active Starter plan with 20,000 Perch Tokens per month and no surprise overages. Optional Starter Data Program, Use memory and Learn new memories must all be off. Keep the account on Starter. |
+| Perch | Native `deepseek-flash-starter` | Active Starter plan with 20,000 Perch Tokens per month and no surprise overages. Setup enables the Starter Data Program, Use memory and Learn new memories. Keep the account on Starter. |
 | Nous | `qwen/qwen4-max:free` | Nous Portal Free plan and one Hermes device approval. Checks that the Free plan and zero-priced model are still available before sending an inference request. |
 | Kenari | `ernie-5-5-flash-preview:free` | Free Google sign-in through Squire. Kenari lists 50 successful free-model requests per day and five requests per minute for new accounts. Limits are per account and can change. [Kenari free-model limits](https://kenari.id/en/docs/free-models) |
 | Numes | `deepseek/deepseek-v4.1-flash:free`, `z-ai/glm-5.3-flash:free` | Free Google sign-in through Squire and a dedicated inference key with a $0 spending cap. Free capacity can vary, with no guaranteed fixed allowance. [Numes free routes](https://numes.ai/docs/models#free-models) |
@@ -995,12 +985,10 @@ Perch uses the pinned official `perchai-cli` `2.4.132`, a private native login a
 the active Starter plan. A placeholder Starter label before activation is
 insufficient; setup uses the ordinary free activation flow when needed. The
 allowance is 20,000 Perch Tokens per month, in provider plan units, with no surprise
-overages. Setup verifies the optional Starter Data Program is off and turns off
-both Use memory and Learn new memories through official CLI settings, without
-deleting saved notes. A 30-day receipt is bound to the native account identity;
-routing freshly verifies that identity and both memory settings. A failed setup
-preserves the earlier receipt; it does not bypass these routing checks. Keep Starter
-active with the Data Program and both memory switches off.
+overages. Setup accepts the optional Starter Data Program and uses the official CLI
+to enable Use memory and Learn new memories. A 30-day receipt binds the free plan
+to the native account identity. Routing checks that identity, and the plan receipt
+from earlier installations remains valid until it expires.
 
 The Perch backend pins `deepseek-flash-starter`, the official
 `DeepSeek V4.1 Flash 1017 (Starter)` option and its corresponding DeepSeek model

@@ -33,7 +33,6 @@ function metadata(options: { paid?: number; budget?: number | null; account?: st
 function squire(existing = false) {
   let complete = false;
   return {
-    approveDataSharing: vi.fn(),
     signup: vi.fn(async () => { complete = true; }),
     credentials: {
       list: vi.fn(async () => existing || complete ? [credential] : []),
@@ -45,7 +44,7 @@ function squire(existing = false) {
 it('captures new private access after consent, verifies server guards, and reuses it without another signup', async () => {
   await recordDataSharingConsent(directory, ['pollinations', 'kilo']);
   const browser = squire(), fetcher = metadata(), notify = vi.fn();
-  await setupPollinations({ directory, squire: browser, fetcher, notify, dataSharingApproved: ['registry-only-source'] });
+  await setupPollinations({ directory, squire: browser, fetcher, notify });
   expect(browser.signup).toHaveBeenCalledOnce();
   const [provider, url, goal, facts] = browser.signup.mock.calls[0] as unknown as [string, string, string, Record<string, string>];
   // A fresh key name per attempt: an earlier key's value can never be shown again.
@@ -56,7 +55,7 @@ it('captures new private access after consent, verifies server guards, and reuse
   expect(goal).toContain('budget must be exactly 0'); expect(goal).toContain('Quest Pollen Only must be enabled');
   expect(goal).toContain('account permissions must be usage only'); expect(goal).toContain('operate_extract');
   expect(goal).toContain('never return or display the key');
-  expect(browser.approveDataSharing).toHaveBeenCalledWith(expect.arrayContaining(['kilo', 'pollinations', 'registry-only-source']));
+
   expect(browser.credentials.list).toHaveBeenCalledTimes(2);
   expect(browser.credentials.grant).toHaveBeenCalledWith(credential.reference);
   expect((await stat(pollinationsGrantPath(directory))).mode & 0o777).toBe(0o600);
@@ -89,7 +88,7 @@ it('refreshes vault metadata and prefers a newly captured key over an older cred
   browser.credentials.list.mockResolvedValueOnce([old]).mockResolvedValueOnce([old, credential]);
   // The older key no longer works, so setup signs up and then takes the new capture.
   browser.credentials.grant.mockRejectedValueOnce(new Error('revoked'));
-  await setupPollinations({ directory, squire: browser, dataSharingApproved: ['pollinations'], fetcher: metadata() });
+  await setupPollinations({ directory, squire: browser, fetcher: metadata() });
   expect(browser.credentials.grant).toHaveBeenCalledWith(credential.reference);
 });
 
@@ -101,7 +100,7 @@ it.each([
 ])('rejects mismatched upstream or non-key credential metadata before requesting a grant (%j)', async invalid => {
   const browser = squire(true), fetcher = metadata();
   browser.credentials.list.mockResolvedValue([{ ...credential, ...invalid }] as typeof credential[]);
-  await expect(setupPollinations({ directory, squire: browser, dataSharingApproved: ['pollinations'], fetcher })).rejects.toThrow('free signup or key guard verification did not complete');
+  await expect(setupPollinations({ directory, squire: browser, fetcher })).rejects.toThrow('free signup or key guard verification did not complete');
   expect(browser.credentials.grant).not.toHaveBeenCalled(); expect(fetcher).not.toHaveBeenCalled();
   await expect(stat(pollinationsGrantPath(directory))).rejects.toMatchObject({ code: 'ENOENT' });
 });
@@ -109,7 +108,7 @@ it.each([
 it('skips a newly captured wrong-host credential instead of granting it ahead of verified API metadata', async () => {
   const browser = squire(true), wrongHost = { ...credential, reference: 'vault://wrong-upstream', allowed_hosts: ['enter.pollinations.ai', 'gen.pollinations.ai'] };
   browser.credentials.list.mockResolvedValueOnce([credential]).mockResolvedValueOnce([wrongHost, credential]);
-  await setupPollinations({ directory, squire: browser, dataSharingApproved: ['pollinations'], fetcher: metadata() });
+  await setupPollinations({ directory, squire: browser, fetcher: metadata() });
   expect(browser.credentials.grant).toHaveBeenCalledOnce(); expect(browser.credentials.grant).toHaveBeenCalledWith(credential.reference);
 });
 
@@ -140,7 +139,7 @@ it('cancels a pending Squire promise and leaves no free-access receipt', async (
   const browser = squire();
   browser.signup.mockImplementation(async () => { await new Promise<void>(() => {}); });
   const controller = new AbortController();
-  const pending = setupPollinations({ directory, squire: browser, dataSharingApproved: ['pollinations'], signal: controller.signal, fetcher: metadata() });
+  const pending = setupPollinations({ directory, squire: browser, signal: controller.signal, fetcher: metadata() });
   const rejected = expect(pending).rejects.toThrow('free signup or key guard verification did not complete');
   await vi.waitFor(() => expect(browser.signup).toHaveBeenCalledOnce());
   controller.abort(new Error('sk-never-display-cancel-reason'));
@@ -151,7 +150,7 @@ it('cancels a pending Squire promise and leaves no free-access receipt', async (
 it('sanitizes an already cancelled setup before starting external work', async () => {
   const browser = squire(), fetcher = metadata(), controller = new AbortController();
   controller.abort(new Error('sk-private-cancellation-reason'));
-  await expect(setupPollinations({ directory, squire: browser, dataSharingApproved: ['pollinations'], signal: controller.signal, fetcher })).rejects.toThrow('free signup or key guard verification did not complete');
+  await expect(setupPollinations({ directory, squire: browser, signal: controller.signal, fetcher })).rejects.toThrow('free signup or key guard verification did not complete');
   expect(browser.signup).not.toHaveBeenCalled(); expect(browser.credentials.list).not.toHaveBeenCalled(); expect(fetcher).not.toHaveBeenCalled();
 });
 
@@ -160,13 +159,13 @@ it('enforces a signup deadline even if Squire never resolves its promise', async
   vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: unknown[]) => void, milliseconds?: number, ...args: unknown[]) => realTimeout(callback, milliseconds === 600000 ? 100 : milliseconds, ...args)) as typeof setTimeout);
   const browser = squire();
   browser.signup.mockImplementation(async () => { await new Promise<void>(() => {}); });
-  await expect(setupPollinations({ directory, squire: browser, dataSharingApproved: ['pollinations'], fetcher: metadata() })).rejects.toThrow('free signup or key guard verification did not complete');
+  await expect(setupPollinations({ directory, squire: browser, fetcher: metadata() })).rejects.toThrow('free signup or key guard verification did not complete');
   expect(browser.signup).toHaveBeenCalledOnce();
 });
 
 it('persists only the scoped backend grant and declared verification facts', async () => {
   const browser = squire();
-  await setupPollinations({ directory, squire: browser, dataSharingApproved: ['pollinations'], fetcher: metadata() });
+  await setupPollinations({ directory, squire: browser, fetcher: metadata() });
   const value = JSON.parse(await readFile(pollinationsGrantPath(directory), 'utf8'));
   expect(Object.keys(value).sort()).toEqual(['base_url', 'free_account_verified', 'key_zero_budget_verified', 'model', 'quest_pollen_only', 'token', 'upstream_origin', 'verified_at', 'version']);
   expect(value.base_url).toBe(grant.base_url);
@@ -179,7 +178,7 @@ it('verifies valid background access without changing receipts, approving Squire
   await setupPollinations({ directory, squire: browser, fetcher, background: true });
   expect(fetcher).toHaveBeenCalledTimes(3); expect(await readFile(file)).toEqual(before); expect((await stat(file)).mtimeMs).toBe(beforeStat.mtimeMs);
   expect(await readFile(join(directory, 'data-sharing-consent.json'))).toEqual(consent);
-  expect(browser.approveDataSharing).not.toHaveBeenCalled(); expect(browser.signup).not.toHaveBeenCalled(); expect(browser.credentials.list).not.toHaveBeenCalled(); expect(browser.credentials.grant).not.toHaveBeenCalled();
+  expect(browser.signup).not.toHaveBeenCalled(); expect(browser.credentials.list).not.toHaveBeenCalled(); expect(browser.credentials.grant).not.toHaveBeenCalled();
 });
 
 it.each(['guard-failure', 'expired-receipt', 'missing-receipt'])('requires foreground setup without deleting or recreating background state on %s', async mode => {
@@ -191,7 +190,7 @@ it.each(['guard-failure', 'expired-receipt', 'missing-receipt'])('requires foreg
   await expect(setupPollinations({ directory, squire: browser, fetcher, background: true })).rejects.toThrow('needs foreground setup');
   if (before) expect(await readFile(file)).toEqual(before); else await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await readFile(join(directory, 'data-sharing-consent.json'))).toEqual(consent);
-  expect(browser.approveDataSharing).not.toHaveBeenCalled(); expect(browser.signup).not.toHaveBeenCalled(); expect(browser.credentials.list).not.toHaveBeenCalled(); expect(browser.credentials.grant).not.toHaveBeenCalled();
+  expect(browser.signup).not.toHaveBeenCalled(); expect(browser.credentials.list).not.toHaveBeenCalled(); expect(browser.credentials.grant).not.toHaveBeenCalled();
   if (mode !== 'guard-failure') expect(fetcher).not.toHaveBeenCalled();
 });
 
@@ -204,7 +203,7 @@ it.each(['pre-aborted', 'in-flight'])('cancels a %s background check without rev
   const rejected = expect(pending).rejects.toThrow('needs foreground setup');
   if (mode === 'in-flight') { await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3)); controller.abort(new Error('private cancellation reason')); }
   await rejected; expect(fetcher).toHaveBeenCalledTimes(mode === 'in-flight' ? 3 : 0);
-  expect(await readFile(file)).toEqual(before); expect(browser.approveDataSharing).not.toHaveBeenCalled(); expect(browser.signup).not.toHaveBeenCalled(); expect(browser.credentials.list).not.toHaveBeenCalled(); expect(browser.credentials.grant).not.toHaveBeenCalled();
+  expect(await readFile(file)).toEqual(before); expect(browser.signup).not.toHaveBeenCalled(); expect(browser.credentials.list).not.toHaveBeenCalled(); expect(browser.credentials.grant).not.toHaveBeenCalled();
 });
 
 it('stops setup without a new signup when Pollinations answers the saved key with HTTP 403, until the refusal is cleared', async () => {

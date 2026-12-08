@@ -189,7 +189,7 @@ it.each(['apinex', 'clixad'])('skips retired %s installation and signup while co
   const run = vi.fn(async (_binary: string, args: string[]) => { if (args[0] === '--version') throw new Error('missing'); });
   const squire = { signup: vi.fn(), credentials: { list: vi.fn(), grant: vi.fn() } };
   const signedIn = vi.fn(), login = vi.fn(), verify = vi.fn(async () => {});
-  const result = await setupFallbacks({ directory: dir, adapters: [retired, 'opencode'], dataSharingApproved: [retired, 'opencode'],
+  const result = await setupFallbacks({ directory: dir, adapters: [retired, 'opencode'],
     run, notify: () => {}, squire, signedIn, login, verify });
   expect(result.unavailable).toEqual([retired]);
   expect(run.mock.calls).toEqual([['opencode', ['--version']], ['npm', ['install', '--global', 'opencode-ai']]]);
@@ -205,7 +205,7 @@ it.each([true, false])('connects an account only when OpenCode requires it, reus
   const list = vi.fn().mockResolvedValueOnce(exists ? [entry] : []).mockResolvedValue([entry]);
   const squire = { signup: vi.fn(async () => {}), credentials: { list, grant: vi.fn(async () => ({ base_url: 'https://grant.test/opencode', token: 'synthetic-grant' })) } };
   const verify = vi.fn().mockRejectedValueOnce(new SourceError('logged_out', 'OpenCode returned HTTP 401')).mockResolvedValue(undefined);
-  const result = await setupFallbacks({ directory: dir, dataSharingApproved: ['opencode'], run: async () => {}, notify: () => {}, squire, verify });
+  const result = await setupFallbacks({ directory: dir, run: async () => {}, notify: () => {}, squire, verify });
   expect(result.unavailable).toEqual([]);
   expect(squire.signup).toHaveBeenCalledTimes(exists ? 0 : 1);
   expect(squire.credentials.grant).toHaveBeenCalledWith('vault://test');
@@ -457,7 +457,7 @@ it('connects Kilo and restarts the daemon before reporting success', async () =>
   actions.setup.mockImplementation(async () => { order.push('grant'); return { key: 'synthetic' }; });
   actions.checkService.mockImplementation(async () => { order.push('ready'); });
   await wizard('kilo', actions);
-  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['kilo'], expect.objectContaining({ dataSharingApproved: sharingIds() }));
+  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['kilo'], expect.any(Object));
   expect(order).toEqual(['banner', 'registry', 'squire', 'grant', 'service', 'ready', 'check:kilo']);
   expect(actions.setupFallbacks).not.toHaveBeenCalled();
   expect(actions.connectHarnesses).not.toHaveBeenCalled();
@@ -471,7 +471,7 @@ it('adds the portable Antseed source without an unrelated browser sign-in', asyn
   const actions = stubActions([]);
   await wizard('antseed-vikey', actions);
   expect(actions.connectSquire).not.toHaveBeenCalled();
-  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['antseed-vikey'], expect.objectContaining({ dataSharingApproved: expect.arrayContaining([...sharingIds(), 'antseed-vikey']) }));
+  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['antseed-vikey'], expect.any(Object));
   expect(actions.checkFallbackServices).toHaveBeenCalledWith(expect.any(Array), expect.any(Number), expect.any(Function), ['antseed-vikey']);
 });
 it('does not restart the daemon or report success when Kilo setup fails', async () => {
@@ -514,7 +514,7 @@ it.each([
   await writeFile(join(dir, 'installed-sources.json'), JSON.stringify(previous), { mode: 0o600 });
   const actions = stubActions([], { installedSources: () => installedSources(dir) });
   await wizard('nvidia', actions);
-  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['nvidia'], expect.objectContaining({ dataSharingApproved: dataSharingPolicies(previous.filter(id => !['freebuff', 'apinex', 'freellmapi'].includes(id))).map(policy => policy.provider) }));
+  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['nvidia'], expect.any(Object));
   expect(actions.installService).toHaveBeenCalledWith([...previous.filter(id => !['freebuff', 'apinex', 'freellmapi'].includes(id)), 'nvidia']);
 });
 it('does not add unselected adapters when explicitly adding Kilo', async () => {
@@ -601,7 +601,7 @@ it.each([[], ['freebuff', 'apinex']])('keeps an explicitly empty or retired-only
 it('adds Zro while preserving saved OpenCode routing', async () => {
   const actions = stubActions([], { installedSources: async () => 'opencode' });
   await wizard('zro', actions);
-  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['zro'], expect.objectContaining({ dataSharingApproved: ['opencode'] }));
+  expect(actions.setup).toHaveBeenCalledWith(expect.any(Function), ['zro'], expect.any(Object));
   expect(actions.installService).toHaveBeenCalledWith(['opencode', 'zro']);
 });
 
@@ -710,9 +710,9 @@ it('allows adding and preserving a declarative:app provider arriving only throug
   });
   await wizard('omi-synced', actions);
   expect(actions.loadRegistry).toHaveBeenCalledOnce();
-  const setupOpts = actions.setup.mock.calls[0]![2] as { registry?: () => typeof synced; dataSharingApproved?: string[] };
+  const setupOpts = actions.setup.mock.calls[0]![2] as { registry?: () => typeof synced };
   expect(setupOpts.registry?.()).toBe(synced);
-  expect(setupOpts.dataSharingApproved).toEqual(expect.arrayContaining(['omi-synced']));
+
   expect(actions.installService).toHaveBeenCalledWith(['opencode', 'omi-synced'], { registry: synced });
   expect(await readDataSharingConsent(consentDir, ['omi-synced'], registryDataSharingPolicies(synced))).toEqual(['omi-synced']);
 });
@@ -1227,7 +1227,7 @@ it('shows the compact rail provider list when anonymous Kilo succeeds alongside 
 
   const tableLines = written.join('').split('\n').filter(Boolean);
   expect(tableLines).toContain('│  openference      off (account refused)');
-  expect(tableLines).toContain('│  freepi           off (data sharing not approved)');
+  expect(tableLines).toContain('│  freepi           off (data sharing disabled)');
   expect(tableLines).toContain('│  kilo             ✓ ready');
   expect(tableLines.some(line => /^name\s+status$/.test(line.trim()))).toBe(false);
   expect(logged).not.toContain('│  ✓ First free provider ready (kilo)');

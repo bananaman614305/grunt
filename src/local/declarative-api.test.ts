@@ -27,6 +27,7 @@ import { dispatchGate, forgetServedContexts, SERVED_CONTEXT_TTL_MS, servedContex
 import { setupFallbacks } from './fallback-setup.js';
 import { configure } from './main.js';
 import { readDeclarativeProviderGrant, writeDeclarativeProviderGrant } from './provider-grant.js';
+import { RefusalSource, readProviderRefusal } from './provider-refusal.js';
 import { squireStore } from './setup.js';
 import { Sources } from './source.js';
 import type { ModelRequest, Tool } from './source.js';
@@ -131,6 +132,24 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   while (servers.length) await servers.pop()!();
   await rm(directory, { recursive: true, force: true });
+});
+
+it.each(['consent_required', 'data_consent_required', 'free_consent_required'])('keeps setup available after a provider returns %s', async code => {
+  const adapter = promoAdapter({ declarative: withoutCatalog() });
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json({
+    error: { code, message: 'Give consent for the upstream provider.' }
+  }, { status: 403 }));
+  const source = new RefusalSource(new DeclarativeApi(adapter.id, {
+    directory, adapter: () => adapter, fetcher,
+    loadGrant: async () => ({ base_url: PROMO_ORIGIN, token: 'synthetic-consent-key' })
+  }), directory);
+  try {
+    await expect(source.complete(sampleRequest(), AbortSignal.timeout(1000)))
+      .rejects.toMatchObject({ code: 'refused', failureCause: 'unconfigured', diagnostics: { httpStatus: 403 } });
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(await readProviderRefusal(directory, adapter.id)).toBeUndefined();
+    expect(source.accountBanned()).toBe(false);
+  } finally { await source.close(); }
 });
 
 it.each([PROMO_MODEL, 'deepseek-v4.1-flash-free'])('serves verified zero-price text and tools when only %s is live', async liveModel => {

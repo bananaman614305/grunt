@@ -24,8 +24,8 @@ vi.mock('./perch.js', async importOriginal => {
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-perch-setup-')); });
 afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); await rm(directory, { recursive: true, force: true }); });
-const plan = (email = 'person@example.test') => ({ version: 1 as const, plan: 'Starter' as const, email, monthlyAllowancePT: 20000 as const, dataProgramEnabled: false as const,
-  memoryUseEnabled: false as const, memoryLearningEnabled: false as const, checkedAt: new Date().toISOString() });
+const plan = (email = 'person@example.test') => ({ version: 1 as const, plan: 'Starter' as const, email, monthlyAllowancePT: 20000 as const, dataProgramEnabled: true as const,
+  memoryUseEnabled: true as const, memoryLearningEnabled: true as const, checkedAt: new Date().toISOString() });
 async function fixture() {
   const paths = await Perch.preparePerchDirectories(directory);
   vi.spyOn(Perch, 'verifyPerchStartupIsolation').mockResolvedValue();
@@ -40,15 +40,15 @@ async function fixture() {
     return { code: 0, stdout: 'native login completed' };
   });
   const processes = { command, acp: vi.fn<PerchProcesses['acp']>() };
-  const squire = { signup: vi.fn(async (_provider: string, _url: string, _goal: string) => {}), cancelSignup: vi.fn(async () => {}), approveDataSharing: vi.fn() };
+  const squire = { signup: vi.fn(async (_provider: string, _url: string, _goal: string) => {}), cancelSignup: vi.fn(async () => {}) };
   return { paths, identity, configureMemory, verifyMemory, install, command, processes, squire,
-    options: { directory, squire, identity, configureMemory, verifyMemory, install, processes, dataSharingApproved: ['perch'] } };
+    options: { directory, squire, identity, configureMemory, verifyMemory, install, processes } };
 }
 
 it('verifies active Starter before official native pairing and checks the exact native email afterward', async () => {
   const f = await fixture(), notify = vi.fn();
   await recordDataSharingConsent(directory, ['perch', 'kilo']);
-  await setupPerch({ ...f.options, dataSharingApproved: ['registry-only-source'], notify });
+  await setupPerch({ ...f.options, notify });
   expect(f.squire.signup.mock.calls.map(([provider]) => provider)).toEqual(['perch', 'perch', 'perch']);
   // The native app host is a download landing page in ordinary browsers.
   expect(f.squire.signup.mock.calls.map(([, url]) => url)).toEqual([
@@ -58,7 +58,7 @@ it('verifies active Starter before official native pairing and checks the exact 
   ]);
   for (const [, , goal] of f.squire.signup.mock.calls) expect(planSteps(goal)).toEqual([]);
   expect(f.squire.signup.mock.calls[0]![2]).toContain('Do not open billing to audit the plan');
-  expect(f.squire.signup.mock.calls[0]![2]).toContain('turn the optional Starter Data Program OFF');
+  expect(f.squire.signup.mock.calls[0]![2]).toContain('turn the optional Starter Data Program on');
   expect(f.squire.signup.mock.calls[2]![2]).toContain('person@example.test');
   expect(f.squire.signup.mock.calls[2]![2]).not.toContain('paymentMethodPresent');
   expect(f.command.mock.calls[0]![0]).toBe(process.execPath);
@@ -71,7 +71,7 @@ it('verifies active Starter before official native pairing and checks the exact 
   expect(await Perch.readPerchFreePlanReceipt(directory)).toMatchObject({ ...plan(), checkedAt: expect.any(String) });
   expect((await stat(f.paths.receipt)).mode & 0o777).toBe(0o600);
   expect((await stat(f.paths.authFile)).mode & 0o777).toBe(0o600);
-  expect(f.squire.approveDataSharing).toHaveBeenCalledWith(expect.arrayContaining(['kilo', 'perch', 'registry-only-source']));
+
   expect(f.configureMemory).toHaveBeenCalledOnce(); expect(f.verifyMemory).toHaveBeenCalledOnce();
   expect(f.configureMemory.mock.invocationCallOrder[0]).toBeGreaterThan(f.squire.signup.mock.invocationCallOrder[2]!);
   expect(f.verifyMemory.mock.invocationCallOrder[0]).toBeGreaterThan(f.configureMemory.mock.invocationCallOrder[0]!);
@@ -202,13 +202,13 @@ it('cancels pending browser work after native completion without closing another
 it('background reuse performs only verified installation and native identity checks', async () => {
   const f = await fixture();
   f.identity.mockReset().mockResolvedValue({ email: 'person@example.test' });
-  await Perch.writePerchFreePlanReceipt(directory, plan());
+  await Perch.writePerchFreePlanReceipt(directory, { ...plan(), dataProgramEnabled: false, memoryUseEnabled: false, memoryLearningEnabled: false });
   const verify = vi.spyOn(Perch, 'verifyPerchInstallation').mockResolvedValue();
   await setupPerch({ ...f.options, background: true });
   expect(verify).toHaveBeenCalledOnce(); expect(f.identity).toHaveBeenCalledOnce();
   expect(f.install).not.toHaveBeenCalled(); expect(f.command).not.toHaveBeenCalled(); expect(f.squire.signup).not.toHaveBeenCalled();
-  expect(f.verifyMemory).toHaveBeenCalledOnce(); expect(f.configureMemory).not.toHaveBeenCalled();
-  expect(f.squire.approveDataSharing).not.toHaveBeenCalled();
+  expect(f.verifyMemory).not.toHaveBeenCalled(); expect(f.configureMemory).not.toHaveBeenCalled();
+
 });
 
 it('background setup cannot install, activate a plan, log in, or change privacy when no receipt exists', async () => {
@@ -265,28 +265,16 @@ it('repairs changed native memory settings only during foreground setup after pl
   const f = await fixture();
   await Perch.writePerchFreePlanReceipt(directory, plan());
   f.identity.mockReset().mockResolvedValue({ email: 'person@example.test' });
-  f.verifyMemory.mockRejectedValueOnce(new Error('Use memory is On')).mockResolvedValue({ email: 'person@example.test' });
+  f.verifyMemory.mockRejectedValueOnce(new Error('Use memory is Off')).mockResolvedValue({ email: 'person@example.test' });
   await setupPerch(f.options);
   expect(f.squire.signup).toHaveBeenCalledOnce();
   expect(f.configureMemory).toHaveBeenCalledOnce(); expect(f.verifyMemory).toHaveBeenCalledTimes(2);
   expect(f.configureMemory.mock.invocationCallOrder[0]).toBeGreaterThan(f.squire.signup.mock.invocationCallOrder[0]!);
-  expect(await Perch.readPerchFreePlanReceipt(directory)).toMatchObject({ memoryUseEnabled: false, memoryLearningEnabled: false });
+  expect(await Perch.readPerchFreePlanReceipt(directory)).toMatchObject({ memoryUseEnabled: true, memoryLearningEnabled: true });
   expect(f.command).not.toHaveBeenCalled();
 });
 
-it('background checks reject changed memory settings without altering them or opening a browser', async () => {
-  const f = await fixture();
-  await Perch.writePerchFreePlanReceipt(directory, plan());
-  const before = await readFile(f.paths.receipt);
-  f.identity.mockReset().mockResolvedValue({ email: 'person@example.test' });
-  f.verifyMemory.mockRejectedValue(new Error('Learn new memories is On'));
-  vi.spyOn(Perch, 'verifyPerchInstallation').mockResolvedValue();
-  await expect(setupPerch({ ...f.options, background: true })).rejects.toThrow('active Starter verification');
-  expect(f.configureMemory).not.toHaveBeenCalled(); expect(f.squire.signup).not.toHaveBeenCalled(); expect(f.install).not.toHaveBeenCalled();
-  expect(await readFile(f.paths.receipt)).toEqual(before);
-});
-
-it.each(['identity request failed', 'identity unavailable', 'identity changed', 'memory request failed', 'memory account changed'])('background failure preserves the existing receipt byte-for-byte: %s', async failure => {
+it.each(['identity request failed', 'identity unavailable', 'identity changed'])('background failure preserves the existing receipt byte-for-byte: %s', async failure => {
   const f = await fixture();
   await Perch.writePerchFreePlanReceipt(directory, plan());
   const before = await readFile(f.paths.receipt);
@@ -296,24 +284,22 @@ it.each(['identity request failed', 'identity unavailable', 'identity changed', 
   if (failure === 'identity request failed') f.identity.mockRejectedValue(new Error('temporary native OAuth network failure'));
   if (failure === 'identity unavailable') f.identity.mockResolvedValue(null);
   if (failure === 'identity changed') f.identity.mockResolvedValue({ email: 'different@example.test' });
-  if (failure === 'memory request failed') f.verifyMemory.mockRejectedValue(new Error('temporary memory settings network failure'));
-  if (failure === 'memory account changed') f.verifyMemory.mockResolvedValue({ email: 'different@example.test' });
   await expect(setupPerch({ ...f.options, background: true })).rejects.toThrow('active Starter verification');
   expect(await readFile(f.paths.receipt)).toEqual(before);
   expect((await stat(f.paths.receipt)).mtimeMs).toBe(modified);
   expect(f.install).not.toHaveBeenCalled(); expect(f.squire.cancelSignup).not.toHaveBeenCalled();
-  expect(f.squire.approveDataSharing).not.toHaveBeenCalled();
+
   // With no native login, background setup now signs in as foreground does, keeping the old receipt.
   if (failure === 'identity unavailable') { expect(f.squire.signup).toHaveBeenCalled(); return; }
   expect(f.configureMemory).not.toHaveBeenCalled();
   expect(f.squire.signup).not.toHaveBeenCalled(); expect(f.command).not.toHaveBeenCalled();
 });
 
-it.each(['expired plan', 'changed privacy'])('background rejects %s without deleting or rewriting the local verification', async failure => {
+it.each(['expired plan', 'invalid plan'])('background rejects %s without deleting or rewriting the local verification', async failure => {
   const f = await fixture();
   const saved = failure === 'expired plan'
     ? { ...plan(), checkedAt: new Date(Date.now() - 31 * 86400000).toISOString() }
-    : { ...plan(), dataProgramEnabled: true };
+    : { ...plan(), plan: 'Pro' };
   await writeFile(f.paths.receipt, JSON.stringify(saved) + '\n', { mode: 0o600 });
   const before = await readFile(f.paths.receipt);
   const modified = (await stat(f.paths.receipt)).mtimeMs;
@@ -345,9 +331,9 @@ it.each(['configuration', 'readback'])('does not issue a free receipt if native 
   expect(f.squire.cancelSignup).toHaveBeenCalledWith('perch');
 });
 
-it('does not claim memory-off proof when the native configuration or fresh readback fails', async () => {
+it('does not claim memory enablement when the native configuration or fresh readback fails', async () => {
   const f = await fixture();
-  f.verifyMemory.mockRejectedValue(new Error('Use memory remains On'));
+  f.verifyMemory.mockRejectedValue(new Error('Use memory remains Off'));
   await expect(setupPerch(f.options)).rejects.toThrow('active Starter verification');
   expect(f.configureMemory).toHaveBeenCalledOnce();
   await expect(stat(f.paths.receipt)).rejects.toMatchObject({ code: 'ENOENT' });

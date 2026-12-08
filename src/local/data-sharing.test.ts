@@ -108,6 +108,12 @@ it('enables Nous and Kenari in an interactive terminal without asking and prints
   expect(notice).toHaveBeenCalledOnce();
 });
 
+it('keeps automatic approval when the local receipt cannot be written', async () => {
+  const path = join(await directory(), 'not-a-directory');
+  await writeFile(path, '');
+  expect(await approveDataSharing({ directory: path, providers: ['ifm'], env: {}, notice: () => {} }))
+    .toEqual({ approved: ['ifm'], skipped: [] });
+});
 it('keeps the Kilo policy on by default and off under the setup opt-out', async () => {
   const path = await directory();
   expect(await approveDataSharing({ directory: path, providers: ['kilo'], env: {}, notice: () => {} })).toEqual({ approved: ['kilo'], skipped: [] });

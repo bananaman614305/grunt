@@ -22,6 +22,24 @@ export class AccountBanError extends SourceError {
   }
 }
 
+export class ProviderConsentRequiredError extends SourceError {
+  constructor(source: string, diagnostics: SafeDiagnosticMetadata) {
+    super('refused', `${source} needs data-sharing consent in the provider account`, undefined, undefined, diagnostics);
+    this.failureCause = 'unconfigured';
+  }
+}
+
+export function hasProviderConsentRequirement(body: Record<string, unknown>): boolean {
+  const nested = [body, body.error, body.data];
+  return nested.some(value => {
+    if (!value || typeof value !== 'object') return false;
+    const { code, type, message } = value as Record<string, unknown>;
+    return [code, type].some(field => typeof field === 'string'
+      && /^(?:(?:data(?:_sharing)?|free)_)?consent_required$/i.test(field.trim()))
+      || typeof message === 'string' && /\bdata[- ]sharing consent (?:is )?required\b/i.test(message);
+  });
+}
+
 export function hasAccountBanSignal(value: unknown, status?: number): boolean {
   if (status !== undefined && (status < 400 || status === 429 || status >= 500)) return false;
   if (hasPromptPolicySignal(value)) return false;
@@ -75,6 +93,7 @@ export function classifyHttpFailure(options: {
   retryAfter?: number;
   paymentAsRefusal?: boolean;
   accountBanned?: boolean;
+  consentRequired?: boolean;
   endpointLabel?: SafeDiagnosticMetadata['endpointLabel'];
   httpMethod?: SafeDiagnosticMetadata['httpMethod'];
   failureReason?: SafeDiagnosticMetadata['failureReason'];
@@ -90,6 +109,7 @@ export function classifyHttpFailure(options: {
     ...(options.httpMethod ? { httpMethod: options.httpMethod } : {}),
     ...(options.failureReason ? { failureReason: options.failureReason } : {})
   };
+  if (options.status === 403 && options.consentRequired) return new ProviderConsentRequiredError(options.source, diagnostics);
   if (options.accountBanned) return new AccountBanError(diagnostics);
   const error = new SourceError(
     code,

@@ -57,7 +57,7 @@ it.each([[false, false], [false, true], [true, false], [true, true]])('runs the 
       loadRegistry: async () => ({ registry: { ...bundledRegistry, adapters: bundledRegistry.adapters.filter(adapter => ids.includes(adapter.id)) }, origin: 'bundled' }),
       prepareHarnesses: (port, options) => prepareHarnesses(port, { ...options, harnesses: tools, run }),
       setupFallbacks: async options => {
-        expect(options.dataSharingApproved).toEqual(['opencode', 'kilo', 'tokenharbor', 'perch']);
+
         await options.onSettled?.('opencode', true);
         await options.onSettled?.('kilo', true);
         await options.onSettled?.('tokenharbor', true);

@@ -8,7 +8,7 @@ import { access, copyFile, lstat, mkdir, mkdtemp, open, readFile, realpath, rena
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { applyEdits, modify, parse } from 'jsonc-parser';
-import { signupMcp } from './signup-mcp.js';
+import { SIGNUP_CONSENTS, signupMcp } from './signup-mcp.js';
 import type { SignupAgent } from './signup-mcp.js';
 import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
 import { SourceError } from './source-contract.js';
@@ -1599,7 +1599,7 @@ export const signupHarness = (harness: Harness, port: number, run = runHarness, 
       'Call Squire operate_drive first. If Jev is unsure or needs a value, observe the current page and choose an offered answer or take one observed browser step. Resume operate_drive.',
       'On OAuth not_attempted or Retry oauth_login, wait and retry. Never repeat a dispatched OAuth click.',
       'Use only the existing Squire-connected identity. Never type secrets or select payment, an upgrade or billing changes.',
-      'Accept required provider Terms of Service for this free signup. Stop if a terms control also selects a paid plan, payment, upgrade, billing change, or another account. Leave optional consent unchecked.',
+      SIGNUP_CONSENTS,
       'Stop on refusal, and stop when a step needs the person (SMS, passkey or another verification Squire cannot do): no one is watching this browser.',
       'Capture any requested key directly into the Squire vault with operate_extract store. If no value is found, pass capture {store, source: {role: "textbox" or "code", name}} for the revealed key field; if storage is unresolved, retry with the returned capture write_id. Never read or return a raw secret. Report only whether Squire completed.',
       'When operate_drive returns status complete, Squire has already stored any requested key in the vault: stop calling tools and report completion. Use operate_extract only when Squire says a key was not stored.'

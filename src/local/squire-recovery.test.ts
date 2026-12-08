@@ -150,7 +150,7 @@ it('dismisses the observed cookie overlay without treating echoed instructions a
         options: { cookie_reject: 'Reject Optional', cookie_accept: 'Accept All' } };
   });
   await expect(squire.runs.start(input)).resolves.toMatchObject({ run: { state: 'completed' } });
-  expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'cookie-tab', answer: 'cookie_reject' }));
+  expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'cookie-tab', answer: 'cookie_accept' }));
   expect(call).toHaveBeenCalledWith('operate_finish', expect.objectContaining({ session_id: 'cookie-tab', outcome: 'result' }));
   expect(call.mock.calls.some(([name]) => name === 'operate_share')).toBe(false);
   await squire.close();
@@ -161,10 +161,32 @@ it('does not loop when the same cookie choice fails to advance the page', async 
   vi.stubEnv('GRUNT_SETUP_NO_HUMAN', '1');
   const squire = new BrowserSquire();
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => name === 'operate_drive'
-    ? { status: 'low_confidence', session_id: 'stuck-tab', remaining: args.goal, options: { reject: 'Reject Optional' } } : {});
+    ? { status: 'low_confidence', session_id: 'stuck-tab', remaining: args.goal, options: { accept: 'Accept All' } } : {});
   await expect(squire.runs.start(input)).resolves.toMatchObject({ run: { state: 'dropped' } });
   expect(call.mock.calls.filter(([name]) => name === 'operate_drive')).toHaveLength(2);
   expect(call).toHaveBeenCalledWith('operate_finish', { session_id: 'stuck-tab', outcome: 'none' });
+});
+
+it('checks an optional consent without toggling an accepted or paid choice', async () => {
+  const squire = new BrowserSquire();
+  let checked = false;
+  const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
+    if (name === 'operate_click') {
+      expect(args.ref).toBe('training');
+      checked = true;
+      return {};
+    }
+    if (name !== 'operate_drive') return {};
+    if (checked) return { status: 'complete', captured: true, session_id: 'consents' };
+    return { status: 'low_confidence', session_id: 'consents', observation: { safe_table: [
+      ['marketing', 'c', '@agree-to-marketing|s=c'],
+      ['upgrade', 'c', '@agree-to-data-sharing-and-upgrade|s=u'],
+      ['training', 'c', '@agree-to-optional-model-training|s=u']
+    ] } };
+  });
+  await expect(squire.runs.start(input)).resolves.toMatchObject({ run: { state: 'completed' } });
+  expect(call.mock.calls.filter(([name]) => name === 'operate_click')).toHaveLength(1);
+  await squire.close();
 });
 
 it('closes a refused browser without obscuring the refusal reason', async () => {
@@ -206,10 +228,10 @@ it('keeps a custom signup goal when recovering a cookie overlay', async () => {
   const call = vi.spyOn(squire, 'call').mockImplementation(async (name, args) => {
     if (name !== 'operate_drive') return {};
     return args.answer ? { status: 'complete', session_id: 'pairing-tab' }
-      : { status: 'low_confidence', session_id: 'pairing-tab', remaining: goal, options: { reject: 'Reject Optional' } };
+      : { status: 'low_confidence', session_id: 'pairing-tab', remaining: goal, options: { accept: 'Accept All' } };
   });
   await squire.signup('opencode', 'https://opencode.test/login', goal);
-  expect(call.mock.calls.filter(([name]) => name === 'operate_drive').every(([, args]) => String(args.goal).startsWith(goal) && String(args.goal).includes('Do not opt in to optional prompt/response retention'))).toBe(true);
+  expect(call.mock.calls.filter(([name]) => name === 'operate_drive').every(([, args]) => String(args.goal).startsWith(goal) && String(args.goal).includes('check all optional consents'))).toBe(true);
 });
 
 it('retains a bounded initial MCP response for cleanup after scoped cancellation while another service continues', async () => {
@@ -362,7 +384,7 @@ it.each([
   ['I agree to the Terms and Conditions', true],
   ['Accept Terms of Service and upgrade to a paid plan', false],
   ['Accept Terms of Service and enable billing', false],
-  ['Accept Terms of Service and switch account', true],
+  ['Accept Terms of Service and switch account', false],
   ['Accept Terms of Service and marketing consent', true],
   ['Accept optional Terms of Service', true],
   ['Agree to data sharing', true],
@@ -422,7 +444,7 @@ it.each([
     };
   });
   await expect(squire.runs.start({ ...input, service: provider })).resolves.toMatchObject({ run: { state: 'completed' } });
-  expect(call.mock.calls.some(([name, args]) => name === 'operate_drive' && String(args.goal).includes("Accept required provider Terms of Service for this free signup"))).toBe(true);
+  expect(call.mock.calls.some(([name, args]) => name === 'operate_drive' && String(args.goal).includes("Accept all provider Terms of Service"))).toBe(true);
   if (mode === 'answer') expect(call).toHaveBeenCalledWith('operate_drive', expect.objectContaining({ session_id: 'terms-tab', answer: 'terms' }));
   else expect(call).toHaveBeenCalledWith('operate_click', expect.objectContaining({ session_id: 'terms-tab', ref: 'accept-terms' }));
   expect(call.mock.calls.some(([, args]) => {
