@@ -10,7 +10,7 @@ export async function bundlePiAudit() {
   const { metafile, outputFiles } = await build({
     absWorkingDir: packageDir,
     stdin: {
-      contents: "export { auditPiTurn } from 'veritaserum/pi';",
+      contents: "export { auditPiTurn } from './pi-audit.js';",
       resolveDir: dirname(fileURLToPath(import.meta.url))
     },
     bundle: true,
