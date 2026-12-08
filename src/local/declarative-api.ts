@@ -1169,8 +1169,13 @@ export class DeclarativeApi implements Source {
     // OpenCode catalog. Send the selected client schema alone in required mode.
     const millionSeekNamed = millionSeek && request.expectedFunctionCall?.name !== undefined
       && clientTools.some(tool => object(tool.function).name === request.expectedFunctionCall?.name);
-    const { tools, toolChoice } = upstreamToolSelection(millionSeek ? { ...request, tools: clientTools } : request,
+    const { tools: availableTools, toolChoice } = upstreamToolSelection(millionSeek ? { ...request, tools: clientTools } : request,
       exaoneTools || millionSeekNamed);
+    // A named choice permits only that tool. Keep the native tool_choice and
+    // omit the other definitions for gateways that otherwise choose among them.
+    const tools = typeof toolChoice === 'object'
+      ? availableTools.filter(tool => object(tool.function).name === toolChoice.function.name)
+      : availableTools;
     // DeepSeek uses prior reasoning to continue tool turns when tools are present.
     const millionSeekToolHistory = millionSeek && (tools.length > 0 || request.messages.some(message => message.role === 'tool'));
     const clientHistory = coalesceParallelToolCalls(config.reasoning?.history || exaoneTools || millionSeekToolHistory

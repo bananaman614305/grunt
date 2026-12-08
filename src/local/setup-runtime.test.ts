@@ -51,6 +51,25 @@ afterEach(async () => {
 async function directory() { const path = await mkdtemp(join(tmpdir(), 'grunt-setup-runtime-')); directories.push(path); return path; }
 const request = (cwd: string, model = 'grunt'): ModelRequest => ({ model, cwd, messages: [{ role: 'user', content: 'Hello while setup continues' }], tools: [], stream: false });
 
+it('starts with an explicitly selected source from the cached registry', async () => {
+  const path = await directory();
+  const original = bundledRegistry.adapters.find(adapter => adapter.id === 'exaone')!;
+  const source = { ...original, id: 'synced-promo', expires: '2099-01-01' };
+  const published = new Date(Date.parse(bundledRegistry.published) + 1000).toISOString().replace('.000Z', 'Z');
+  const registry = { ...bundledRegistry, published, adapters: bundledRegistry.adapters.map(adapter => adapter === original ? source : adapter) };
+  await writeFile(join(path, 'registry.json'), JSON.stringify({ registry }), { mode: 0o600 });
+  daemon.serve.mockReturnValue({ close: daemon.close });
+  const signals = ['SIGINT', 'SIGTERM'] as const;
+  const previous = new Map(signals.map(signal => [signal, new Set(process.listeners(signal))]));
+  const runtime = start({ GRUNT_CONFIG_DIR: path, GRUNT_SOURCES: source.id, GRUNT_BACKGROUND_ACCOUNT_ACQUISITION: '0' });
+  try {
+    expect(daemon.serve).toHaveBeenCalledOnce();
+  } finally {
+    await runtime.close();
+    for (const signal of signals) for (const listener of process.listeners(signal)) if (!previous.get(signal)!.has(listener)) process.removeListener(signal, listener as () => void);
+  }
+});
+
 it('defers maintenance during an updater lease while allowing existing routes to answer', async () => {
   const path = await directory();
   await recordDataSharingConsent(path, ['kilo']);
