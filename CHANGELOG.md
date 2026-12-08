@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## 0.10.58 — 2026-12-08
+
+- One global acceptance and liveness rule replaces per-provider first-output deadlines: a provider must accept (streaming headers or first ACP update) within 30 s, then any bytes keep it alive until 90 s of silence; Grunt's own cancellations never count against a provider (#441).
+- Keep confirmed provider account bans local to this machine and stop retrying them, without retiring the route for other users (#437).
+- Audit Pi turns through Trusty Squire's Jev route when no Typesafe key is set, via Veritaserum 0.7.1 (#438).
+- Onboard CheapLLM, send only the selected tool for named calls on declarative API routes, and load the cached registry before configuring newly synced sources (#440).
+
 ## 0.10.57 — 2026-12-08
 
 - Grade models on the Terminal-Bench version their publisher reported, against DeepSeek V4.1 Flash's score on that same version; Solar Mini 4.5 is admitted, and the AnyAPI, InferAll, Opper and Aperture routes are retired because their only models fall below the margin (#431).
