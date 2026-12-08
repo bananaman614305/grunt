@@ -47,11 +47,12 @@ async function readJson(path: string, what: string) {
   }
 }
 
-export const PI_WORKING_CONTEXT_TOKENS = 65536;
+export const PI_WORKING_CONTEXT_TOKENS = 131072;
 export const PI_MIN_WORKING_CONTEXT_TOKENS = 32768;
-export const PI_COMPACTION_MODEL_OVERRIDE = { reserveTokens: 16384, keepRecentTokens: 14336 } as const;
+export const PI_COMPACTION_MODEL_OVERRIDE = { reserveTokens: 32768, keepRecentTokens: 28672 } as const;
+const PI_SMALL_CONTEXT_COMPACTION_OVERRIDE = { reserveTokens: 16384, keepRecentTokens: 14336 } as const;
 export const PI_DEFAULT_RETRY_SETTINGS = { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } } as const;
-const LEGACY_PI_WORKING_CONTEXT_TOKENS = [36864, 128000] as const;
+const LEGACY_PI_WORKING_CONTEXT_TOKENS = [36864, 65536, 128000] as const;
 // Coding-sized output budget so multi-turn Pi sessions keep headroom instead of
 // hitting context_length_exceeded from reserving 65536 output tokens.
 export const PI_MAX_OUTPUT_TOKENS = 12288;
@@ -1132,7 +1133,9 @@ async function readPiSettings(directory: string) {
     throw piSettingsFailure(error instanceof SyntaxError ? 'Pi settings.json is not valid JSON' : 'Pi settings.json is unreadable or not a JSON object');
   } finally { await file?.close(); }
 }
-async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings>>): Promise<Change> {
+async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings>>, contextWindow: unknown): Promise<Change> {
+  const override = typeof contextWindow === 'number' && contextWindow >= PI_WORKING_CONTEXT_TOKENS
+    ? PI_COMPACTION_MODEL_OVERRIDE : PI_SMALL_CONTEXT_COMPACTION_OVERRIDE;
   const rawCompaction = current.saved.compaction;
   if (rawCompaction !== undefined && (!rawCompaction || typeof rawCompaction !== 'object' || Array.isArray(rawCompaction))) {
     throw piSettingsFailure('Pi settings.json has invalid compaction config');
@@ -1146,8 +1149,8 @@ async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings
   const existingOverride = modelOverrides['grunt/grunt'];
   const overrideMatches = Boolean(
     existingOverride && typeof existingOverride === 'object' && !Array.isArray(existingOverride)
-    && (existingOverride as Record<string, unknown>).reserveTokens === PI_COMPACTION_MODEL_OVERRIDE.reserveTokens
-    && (existingOverride as Record<string, unknown>).keepRecentTokens === PI_COMPACTION_MODEL_OVERRIDE.keepRecentTokens
+    && (existingOverride as Record<string, unknown>).reserveTokens === override.reserveTokens
+    && (existingOverride as Record<string, unknown>).keepRecentTokens === override.keepRecentTokens
     && Object.keys(existingOverride as Record<string, unknown>).length === 2
   );
   if (overrideMatches && current.saved.retry !== undefined) return { changed: false };
@@ -1157,7 +1160,7 @@ async function writePiSettings(current: Awaited<ReturnType<typeof readPiSettings
       ...compaction,
       modelOverrides: {
         ...modelOverrides,
-        'grunt/grunt': { ...PI_COMPACTION_MODEL_OVERRIDE }
+        'grunt/grunt': { ...override }
       }
     },
     ...(current.saved.retry === undefined ? { retry: { ...PI_DEFAULT_RETRY_SETTINGS, provider: { ...PI_DEFAULT_RETRY_SETTINGS.provider } } } : {})
@@ -1203,7 +1206,7 @@ export async function configurePi(port = 8788, options: PiConfigureOptions = {})
   });
   if (!primary.length) merged.push(generated.models[0]!);
   const configChange = await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...provider, ...generated, models: merged } } });
-  const settingsChange = await writePiSettings(currentSettings);
+  const settingsChange = await writePiSettings(currentSettings, merged.find(model => model.id === 'grunt')?.contextWindow);
   const extensionChange = await writePiSessionExtension(current.directory);
   return combine(configChange, settingsChange, extensionChange);
 }
@@ -1224,7 +1227,7 @@ export async function migrateManagedPiWorkingContext(port: number, env: NodeJS.P
     ? await writePiConfig(current, { ...current.saved, providers: { ...providers, grunt: { ...selected,
       models: models.map(item => item === model ? { ...item, reasoning: true, input: [...PI_MODEL_INPUT], contextWindow, maxTokens: PI_MAX_OUTPUT_TOKENS, compat: mergeManagedPiCompat(item.compat) } : item) } } })
     : { changed: false };
-  const settingsChange = await writePiSettings(currentSettings);
+  const settingsChange = await writePiSettings(currentSettings, contextWindow);
   const extensionChange = await writePiSessionExtension(current.directory);
   const combined = combine(configChange, settingsChange, extensionChange);
   return combined.changed ? { ...combined, contextChanged: contextWindow !== model.contextWindow } : { changed: false };
