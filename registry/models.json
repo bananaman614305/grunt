@@ -244,5 +244,27 @@
       "url": "https://inference-api.nousresearch.com/v1/models",
       "checkedAt": "2026-12-06"
     }
+  },
+  {
+    "family": "Hy4 Preview",
+    "aliases": [
+      "tencent/hy4-preview",
+      "tencent/hy4-preview-free"
+    ],
+    "publishers": [
+      "tencent"
+    ],
+    "benchmark": {
+      "board": "terminal-bench",
+      "score": 19.1,
+      "reference": 38.5,
+      "url": "https://www.tbench.ai/?version=4.1",
+      "checkedAt": "2026-12-07"
+    },
+    "context": {
+      "tokens": 1000000,
+      "url": "https://www.orcarouter.ai/providers/tencent/",
+      "checkedAt": "2026-12-07"
+    }
   }
 ]
