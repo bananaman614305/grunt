@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## 0.10.55 — 2026-12-08
+
+- Fix mid-session stalls: attempts Grunt cancels no longer cool a route, large coding turns get enough time for a slow first reply, active streams clear the first-output deadline, and Pi waits out an all-routes cooldown and resumes instead of ending the turn (#432).
+- Keep MillionSeek's untranslatable native tool calls out of assistant text and forward schema-valid calls to declared client tools, including Pi MCP bridges (#432).
+
 ## 0.10.54 — 2026-12-08
 
 - Raise the managed Pi working context from 65,536 to 131,072 tokens, with the compaction reserve scaled to match; existing managed Pi configs upgrade automatically (#428, `788ce09`).
