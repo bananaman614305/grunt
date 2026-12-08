@@ -226,6 +226,15 @@ describe('Freebuff patched client', () => {
     map.readFiles(['t.ts'], undefined).finish([twice]);
     const both = map.tool('str_replace', { type: 'patch', path: 't.ts', content: '@@ -1,3 +1,3 @@\n function a() {\n-  x();\n+  y();\n   return 1;\n@@ -6,3 +6,3 @@\n-  x();\n+  z();\n   return 1;\n }\n' });
     expect(apply(twice, both.calls)).toBe(twice.replace('  x();', '  y();').replace('  x();', '  z();'));
+    // An LF diff fits a CRLF file line by line; the replacement keeps CRLF.
+    const crlf = 'keep();\r\nx();\r\nkeep();\r\nx();\r\n';
+    map.readFiles(['c.ts'], undefined).finish([crlf]);
+    expect(apply(crlf, map.tool('str_replace', { type: 'patch', path: 'c.ts', content: '@@ -3,2 +3,2 @@\n keep();\n-x();\n+y();\n' }).calls)).toBe('keep();\r\nx();\r\nkeep();\r\ny();\r\n');
+    map.readFiles(['c.ts'], undefined).finish([crlf]);
+    expect(map.tool('str_replace', { type: 'patch', path: 'c.ts', content: '@@ -1,1 +1,1 @@\n-x();\n+y();\n' }).calls).toEqual([]);
+    // A section marked as the end of the file matches a last line that ends with a newline, and keeps it.
+    map.readFiles(['e.py'], undefined).finish(['a\nb\na\nb\n']);
+    expect(apply('a\nb\na\nb\n', map.tool('apply_patch', { operation: { type: 'update_file', path: 'e.py', diff: '@@\n a\n-b\n+c\n*** End of File\n' } }).calls)).toBe('a\nb\na\nc\n');
     // Text that is not at the stated line is refused, even though it occurs on another line.
     map.readFiles(['t.ts'], undefined).finish([twice]);
     const misplaced = map.tool('str_replace', { type: 'patch', path: 't.ts', content: '@@ -3,1 +3,1 @@\n-  x();\n+  w();\n' });
@@ -241,7 +250,10 @@ describe('Freebuff patched client', () => {
     const fib = 'def fib(n):\n    if n <= 1:\n        return n\n    return fib(n-1) + fib(n-2)\n';
     const update = map.tool('apply_patch', { operation: { type: 'update_file', path: 'lib/fib.py', diff: '```diff\n@@\n-def fib(n):\n+def fibonacci(n):\n     if n <= 1:\n         return n\n-    return fib(n-1) + fib(n-2)\n+    return fibonacci(n-1) + fibonacci(n-2)\n```' } });
     expect(apply(fib, update.calls)).toBe(fib.replaceAll('fib(', 'fibonacci('));
-    expect(update.finish(['Successfully replaced 2 block(s) in lib/fib.py.'])).toEqual([{ type: 'json', value: { message: 'Successfully replaced 2 block(s) in lib/fib.py.', applied: [{ file: 'lib/fib.py', action: 'update' }] } }]);
+    // Any reply that does not read as an error counts as success.
+    for (const reply of ['ok', 'Successfully replaced 2 block(s) in lib/fib.py.']) {
+      expect(update.finish([reply])).toEqual([{ type: 'json', value: { message: reply, applied: [{ file: 'lib/fib.py', action: 'update' }] } }]);
+    }
     // A failed client edit is reported as failed, not applied.
     expect(update.finish(['Could not find edits[0] in lib/fib.py.'])).toEqual([{ type: 'json', value: { errorMessage: 'Could not find edits[0] in lib/fib.py.' } }]);
     // Header lines are only the file header; "+++beta" in the body adds "++beta".

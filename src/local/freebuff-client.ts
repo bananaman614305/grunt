@@ -540,22 +540,33 @@ function anchoredHunks(original: string, hunks: Hunk[]): Hunk[] | string {
   for (const line of lines) starts.push(starts.at(-1)! + line.length);
   const text = (from: number, to: number) => original.slice(starts[from], starts[to]);
   const unique = (value: string) => { const first = original.indexOf(value); return value !== '' && first >= 0 && original.indexOf(value, first + 1) < 0; };
+  // Lines compare without their endings, so an LF diff fits a CRLF file; the
+  // replacement takes the file's line ending.
+  const eol = original.includes('\r\n') ? '\r\n' : '\n';
+  const bare = (line: string) => line.replace(/\r?\n$/, '');
   const spans: { start: number; end: number; to: string; before: number; after: number }[] = [];
   let next = 0;
   for (const hunk of hunks) {
-    const fits = (line: number) => line >= next && line < starts.length && original.startsWith(hunk.from, starts[line]!)
-      && starts.includes(starts[line]! + hunk.from.length);
+    const want = hunk.from.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+    // A diff section that ends at the end of the file (no line ending given) may
+    // still end on the file's last line ending; a positioned hunk must match exactly.
+    const atEof = hunk.line === undefined && want.length > 0 && !want.at(-1)!.endsWith('\n');
+    const fits = (line: number) => line >= next && line + want.length <= lines.length && (!atEof || line + want.length === lines.length)
+      && want.every((part, index) => bare(part) === bare(lines[line + index]!)
+        && (part.endsWith('\n') === lines[line + index]!.endsWith('\n') || atEof && index === want.length - 1));
     let start = hunk.line === undefined ? undefined : hunk.line - 1;
-    if (start === undefined) { start = next; while (start < starts.length && !fits(start)) start++; }
+    if (start === undefined) { start = next; while (start <= lines.length && !fits(start)) start++; }
     if (!fits(start)) return misfit(hunk);
-    const end = starts.indexOf(starts[start]! + hunk.from.length);
+    const end = start + want.length;
+    let to = hunk.to.replace(/\r?\n/g, eol);
+    if (atEof && lines[end - 1]!.endsWith('\n') && to && !to.endsWith('\n')) to += eol;
     let [before, after] = [start, end];
     while (!unique(text(before, after)) && (before > 0 || after < lines.length)) {
       if (before > 0) before--;
       if (after < lines.length) after++;
     }
     if (!unique(text(before, after))) return misfit(hunk);
-    spans.push({ start, end, to: hunk.to, before, after });
+    spans.push({ start, end, to, before, after });
     next = end;
   }
   const groups: { before: number; after: number; spans: typeof spans }[] = [];
@@ -591,10 +602,16 @@ function patchBody(diff: string): string[] {
   }
 }
 
-// Whether a client's reply to a write or edit reports success. Clients send
-// failures as plain text, so the reply must say it succeeded and not that it failed.
-const confirmed = (reply: string, path: string) => { const text = reply.split(path).join(''); return /\b(?:success(?:fully)?|wrote|written|replaced|updated|created|applied|saved|edited)\b/i.test(text)
-  && !/\b(?:error|failed|fail|could not|cannot|can't|not found|no such|must be unique|occurrences|overlap|no changes|denied|exited with code [1-9])/i.test(text); };
+// Whether a client's reply to a write or edit reports a failure. Grunt gets
+// tool results as plain text with no error status, so any reply counts as
+// success (as "ok" does) unless it reads as an error: it opens with one, names
+// a known edit-tool failure, or reports a nonzero exit code.
+const confirmed = (reply: string, path: string) => {
+  const text = reply.split(path).join('').trim();
+  return !/^(?:error\b|failed\b|failure\b|could not\b|couldn't\b|cannot\b|can't\b|unable to\b|no such\b|not found\b|permission denied\b)/i.test(text)
+    && !/^E[A-Z]{3,}\b/.test(text)
+    && !/\b(?:found \d+ occurrences|must be unique|overlap in|no changes made|must not be empty|file not found|no such file)\b|command exited with code [1-9]/i.test(text);
+};
 
 // Codex-style update hunks: sections split at "@@" lines, with " " context,
 // "-" removed and "+" added lines (an empty line is empty context). Each
