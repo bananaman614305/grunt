@@ -226,6 +226,11 @@ describe('Freebuff patched client', () => {
     map.readFiles(['t.ts'], undefined).finish([twice]);
     const both = map.tool('str_replace', { type: 'patch', path: 't.ts', content: '@@ -1,3 +1,3 @@\n function a() {\n-  x();\n+  y();\n   return 1;\n@@ -6,3 +6,3 @@\n-  x();\n+  z();\n   return 1;\n }\n' });
     expect(apply(twice, both.calls)).toBe(twice.replace('  x();', '  y();').replace('  x();', '  z();'));
+    // Text that is not at the stated line is refused, even though it occurs on another line.
+    map.readFiles(['t.ts'], undefined).finish([twice]);
+    const misplaced = map.tool('str_replace', { type: 'patch', path: 't.ts', content: '@@ -3,1 +3,1 @@\n-  x();\n+  w();\n' });
+    expect(misplaced.calls).toEqual([]);
+    expect(misplaced.finish([])).toEqual([{ type: 'json', value: { file: 't.ts', errorMessage: 'Failed to apply patch: the file does not have the expected text at line 3.', patch: '@@ -3,1 +3,1 @@\n-  x();\n+  w();\n' } }]);
     const repeated = 'x\nx\nx\n';
     map.readFiles(['r.ts'], undefined).finish([repeated]);
     expect(apply(repeated, map.tool('apply_patch', { operation: { type: 'update_file', path: 'r.ts', diff: '@@\n x\n-x\n+y\n' } }).calls)).toBe('x\ny\nx\n');
@@ -236,8 +241,18 @@ describe('Freebuff patched client', () => {
     const fib = 'def fib(n):\n    if n <= 1:\n        return n\n    return fib(n-1) + fib(n-2)\n';
     const update = map.tool('apply_patch', { operation: { type: 'update_file', path: 'lib/fib.py', diff: '```diff\n@@\n-def fib(n):\n+def fibonacci(n):\n     if n <= 1:\n         return n\n-    return fib(n-1) + fib(n-2)\n+    return fibonacci(n-1) + fibonacci(n-2)\n```' } });
     expect(apply(fib, update.calls)).toBe(fib.replaceAll('fib(', 'fibonacci('));
-    expect(update.finish(['ok'])).toEqual([{ type: 'json', value: { message: 'ok', applied: [{ file: 'lib/fib.py', action: 'update' }] } }]);
-    expect(map.tool('apply_patch', { operation: { type: 'delete_file', path: "old file's.txt" } }).calls).toEqual([{ name: 'bash', args: { command: `rm -- 'old file'\\''s.txt'` } }]);
+    expect(update.finish(['Successfully replaced 2 block(s) in lib/fib.py.'])).toEqual([{ type: 'json', value: { message: 'Successfully replaced 2 block(s) in lib/fib.py.', applied: [{ file: 'lib/fib.py', action: 'update' }] } }]);
+    // A failed client edit is reported as failed, not applied.
+    expect(update.finish(['Could not find edits[0] in lib/fib.py.'])).toEqual([{ type: 'json', value: { errorMessage: 'Could not find edits[0] in lib/fib.py.' } }]);
+    // Header lines are only the file header; "+++beta" in the body adds "++beta".
+    expect(map.tool('apply_patch', { operation: { type: 'create_file', path: 'p.txt', diff: '--- /dev/null\n+++ b/p.txt\n@@\n+alpha\n+++beta\n' } }).calls)
+      .toEqual([{ name: 'write', args: { path: 'p.txt', content: 'alpha\n++beta' } }]);
+    const remove = map.tool('apply_patch', { operation: { type: 'delete_file', path: "old file's.txt" } });
+    const command = String(remove.calls[0]!.args.command);
+    expect(command).toMatch(/^rm -- 'old file'\\''s\.txt' && printf '%s\\n' grunt-deleted-[0-9a-f]{16}$/);
+    expect(remove.finish([`${command.split(' ').at(-1)}\n`])).toEqual([{ type: 'json', value: { message: "Deleted old file's.txt", applied: [{ file: "old file's.txt", action: 'delete' }] } }]);
+    const absent = "rm: cannot remove 'old file's.txt': No such file or directory\n\nCommand exited with code 1";
+    expect(remove.finish([absent])).toEqual([{ type: 'json', value: { errorMessage: absent } }]);
     expect(map.tool('apply_patch', { operation: { type: 'update_file', path: 'a', diff: '@@\n+only added\n' } }).finish([]))
       .toEqual([{ type: 'json', value: { errorMessage: 'Each update hunk needs context or removed lines to locate it.' } }]);
 

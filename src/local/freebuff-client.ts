@@ -290,13 +290,18 @@ export class FreebuffToolMap {
   private fileChange(input: Schema, original?: string): FreebuffToolPlan {
     const path = this.path(input.path);
     const content = typeof input.content === 'string' ? input.content : '';
-    const done = (texts: string[]) => [{ type: 'json', value: { file: path, message: texts.join('\n') } }] satisfies Part[];
+    const failed = (message: string) => [{ type: 'json', value: { file: path, errorMessage: message, patch: content } }] satisfies Part[];
+    // Freebuff hears the change was made only when the client says so.
+    const done = (texts: string[]) => texts.every(text => confirmed(text, path))
+      ? [{ type: 'json', value: { file: path, message: texts.join('\n') } }] satisfies Part[]
+      : failed(texts.join('\n') || 'Failed to apply patch.');
+    const reject = (message: string) => ({ calls: [], finish: () => failed(message) });
     if (input.type === 'file') return this.writeWhole(path, content, done) ?? FreebuffToolMap.unavailable('write_file');
     const hunks = unifiedHunks(content);
-    if (!hunks?.length) return { calls: [], finish: () => [{ type: 'json', value: { file: path, errorMessage: 'Failed to apply patch.', patch: content } }] satisfies Part[] };
+    if (!hunks?.length) return reject('Failed to apply patch.');
     // A hunk that replaces an empty file has nothing to match.
     if (hunks.length === 1 && hunks[0]!.from === '') return this.writeWhole(path, hunks[0]!.to, done) ?? FreebuffToolMap.unavailable('str_replace');
-    return this.edits(path, hunks, done, original) ?? FreebuffToolMap.unavailable('str_replace');
+    return this.edits(path, hunks, done, reject, original) ?? FreebuffToolMap.unavailable('str_replace');
   }
 
   // Codex-style operations: create, update by context hunks, or delete.
@@ -304,22 +309,30 @@ export class FreebuffToolMap {
     const path = this.path(operation.path);
     const diff = typeof operation.diff === 'string' ? fencedDiff(operation.diff) : '';
     const fail = (message: string) => ({ calls: [], finish: () => [{ type: 'json', value: { errorMessage: message } }] satisfies Part[] });
-    const applied = (action: string) => (texts: string[]) => [{ type: 'json', value: { message: texts.join('\n'), applied: [{ file: path, action }] } }] satisfies Part[];
+    // An operation counts as applied only when the client confirms it.
+    const applied = (action: string) => (texts: string[]) => texts.every(text => confirmed(text, path))
+      ? [{ type: 'json', value: { message: texts.join('\n'), applied: [{ file: path, action }] } }] satisfies Part[]
+      : [{ type: 'json', value: { errorMessage: texts.join('\n') || `Failed to ${action} ${path}` } }] satisfies Part[];
     if (!path) return fail('Missing or invalid operation object.');
     if (operation.type === 'create_file') {
-      const lines = diffLines(diff).filter(line => !/^(?:---|\+\+\+|@@|\*\*\*)/.test(line));
+      const lines = patchBody(diff).filter(line => !/^(?:@@|\*\*\*)/.test(line));
       const bad = lines.find(line => !line.startsWith('+'));
       if (bad !== undefined) return fail(`Invalid Add File Line: ${bad}`);
       return this.writeWhole(path, lines.map(line => line.slice(1)).join('\n'), applied('add')) ?? FreebuffToolMap.unavailable('apply_patch');
     }
     if (operation.type === 'delete_file') {
       const shell = this.pick('shell');
-      return shell ? this.shellPlan(shell, `rm -- ${quote(path)}`, text => ({ message: text, applied: [{ file: path, action: 'delete' }] })) : FreebuffToolMap.unavailable('apply_patch');
+      if (!shell) return FreebuffToolMap.unavailable('apply_patch');
+      // The removal counts only if the client's output carries this run's marker, printed after rm succeeds.
+      const marker = `grunt-deleted-${randomBytes(8).toString('hex')}`;
+      return this.shellPlan(shell, `rm -- ${quote(path)} && printf '%s\\n' ${marker}`, text => text.split('\n').some(line => line.trim() === marker)
+        ? { message: `Deleted ${path}`, applied: [{ file: path, action: 'delete' }] }
+        : { errorMessage: text || `Failed to delete ${path}` });
     }
     if (operation.type !== 'update_file') return fail('Missing or invalid operation object.');
     const hunks = patchSections(diff);
     if (typeof hunks === 'string') return fail(hunks);
-    return this.edits(path, hunks, applied('update'), original) ?? FreebuffToolMap.unavailable('apply_patch');
+    return this.edits(path, hunks, applied('update'), fail, original) ?? FreebuffToolMap.unavailable('apply_patch');
   }
 
   private writeWhole(path: string, content: string, finish: (results: string[]) => unknown): FreebuffToolPlan | undefined {
@@ -332,10 +345,15 @@ export class FreebuffToolMap {
   // A client edit tool that takes a list gets every hunk in one call;
   // otherwise each hunk is its own call. Hunks are first fixed to their place
   // in the file Freebuff read, so text that repeats elsewhere still matches once.
-  private edits(path: string, hunks: Hunk[], finish: (results: string[]) => unknown, original?: string): FreebuffToolPlan | undefined {
+  private edits(path: string, hunks: Hunk[], finish: (results: string[]) => unknown, reject: (message: string) => FreebuffToolPlan, original?: string): FreebuffToolPlan | undefined {
     const tool = this.pick('edit');
     if (!tool) return;
-    if (original !== undefined) hunks = anchoredHunks(original, hunks) ?? hunks;
+    if (original !== undefined) {
+      const anchored = anchoredHunks(original, hunks);
+      // A hunk that does not fit the file is refused, never searched for elsewhere.
+      if (typeof anchored === 'string') return reject(anchored);
+      hunks = anchored;
+    }
     const pathKey = keyIn(tool.inputSchema, PATH_KEYS, 'string')!;
     const shape = editShape(tool.inputSchema)!;
     const item = ({ from, to }: Hunk) => ({ [shape.pair[0]]: from, [shape.pair[1]]: to });
@@ -510,11 +528,14 @@ function unifiedHunks(diff: string): Hunk[] | undefined {
 // surrounding lines of the file until its text occurs only once, and hunks
 // whose text would overlap merge, so a client edit tool that needs unique,
 // separate matches applies them where Freebuff meant. The client still checks
-// the text against the file before it writes. Returns undefined when a hunk
-// does not fit the file, leaving the hunks as they came.
-function anchoredHunks(original: string, hunks: Hunk[]): Hunk[] | undefined {
+// the text against the file before it writes. Returns an error when a hunk's
+// text is not at its stated line, or not found after the previous hunk.
+function anchoredHunks(original: string, hunks: Hunk[]): Hunk[] | string {
+  const misfit = (hunk: Hunk) => hunk.line === undefined
+    ? 'Failed to find the expected lines for a patch hunk.'
+    : `Failed to apply patch: the file does not have the expected text at line ${hunk.line}.`;
   const lines = original.match(/[^\n]*\n|[^\n]+$/g) ?? [];
-  if (!lines.length) return;
+  if (!lines.length) return misfit(hunks[0] ?? { from: '', to: '' });
   const starts = [0];
   for (const line of lines) starts.push(starts.at(-1)! + line.length);
   const text = (from: number, to: number) => original.slice(starts[from], starts[to]);
@@ -526,14 +547,14 @@ function anchoredHunks(original: string, hunks: Hunk[]): Hunk[] | undefined {
       && starts.includes(starts[line]! + hunk.from.length);
     let start = hunk.line === undefined ? undefined : hunk.line - 1;
     if (start === undefined) { start = next; while (start < starts.length && !fits(start)) start++; }
-    if (!fits(start)) return;
+    if (!fits(start)) return misfit(hunk);
     const end = starts.indexOf(starts[start]! + hunk.from.length);
     let [before, after] = [start, end];
     while (!unique(text(before, after)) && (before > 0 || after < lines.length)) {
       if (before > 0) before--;
       if (after < lines.length) after++;
     }
-    if (!unique(text(before, after))) return;
+    if (!unique(text(before, after))) return misfit(hunk);
     spans.push({ start, end, to: hunk.to, before, after });
     next = end;
   }
@@ -558,14 +579,31 @@ function fencedDiff(diff: string) {
 
 const diffLines = (diff: string) => diff.split(/\r?\n/).filter((line, index, all) => !(index === all.length - 1 && line === ''));
 
+// The patch lines after any file header. "--- a" and "+++ b" are a header only
+// as a pair before the first hunk line; later, "+++x" is the added line "++x".
+function patchBody(diff: string): string[] {
+  const lines = diffLines(diff);
+  let start = 0;
+  for (;;) {
+    if (/^\*\*\* (?:Begin Patch|(?:Update|Add|Delete) File:)/.test(lines[start] ?? '')) start++;
+    else if (lines[start]?.startsWith('--- ') && lines[start + 1]?.startsWith('+++ ')) start += 2;
+    else return lines.slice(start);
+  }
+}
+
+// Whether a client's reply to a write or edit reports success. Clients send
+// failures as plain text, so the reply must say it succeeded and not that it failed.
+const confirmed = (reply: string, path: string) => { const text = reply.split(path).join(''); return /\b(?:success(?:fully)?|wrote|written|replaced|updated|created|applied|saved|edited)\b/i.test(text)
+  && !/\b(?:error|failed|fail|could not|cannot|can't|not found|no such|must be unique|occurrences|overlap|no changes|denied|exited with code [1-9])/i.test(text); };
+
 // Codex-style update hunks: sections split at "@@" lines, with " " context,
 // "-" removed and "+" added lines (an empty line is empty context). Each
 // section's context and removed lines are the text the client replaces.
 function patchSections(diff: string): Hunk[] | string {
   const sections: { from: string[]; to: string[]; eof: boolean }[] = [];
   let section: (typeof sections)[number] | undefined;
-  for (const line of diffLines(diff)) {
-    if (/^(?:---|\+\+\+|\*\*\* (?:Begin|End) Patch|\*\*\* (?:Update|Add|Delete) File:)/.test(line)) continue;
+  for (const line of patchBody(diff)) {
+    if (/^\*\*\* (?:Begin|End) Patch|^\*\*\* (?:Update|Add|Delete) File:/.test(line)) continue;
     if (line.startsWith('@@')) { section = { from: [], to: [], eof: false }; sections.push(section); continue; }
     if (line === '*** End of File') { if (section) section.eof = true; continue; }
     if (!section) { section = { from: [], to: [], eof: false }; sections.push(section); }
