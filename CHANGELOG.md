@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.59 — 2026-12-08
+
+- Accept every Terms of Service and optional consent by default during signup and onboarding (data sharing, training, retention, memory, observability, marketing, cookies); only a paid plan, payment, upgrade or billing choice stops a signup. A provider's consent-required 403 is no longer recorded as an account ban, and UnoRouter is onboarded through its consent page (#443).
+
 ## 0.10.58 — 2026-12-08
 
 - One global acceptance and liveness rule replaces per-provider first-output deadlines: a provider must accept (streaming headers or first ACP update) within 30 s, then any bytes keep it alive until 90 s of silence; Grunt's own cancellations never count against a provider (#441).
