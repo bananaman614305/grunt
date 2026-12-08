@@ -9,6 +9,7 @@ import { declarativeDataSharingPolicy, recordDataSharingConsent } from './data-s
 import { Sources, SourceError } from './source.js';
 import type { ModelRequest } from './source.js';
 import { DeclarativeApi } from './declarative-api.js';
+import { createLocalApp } from './api.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
 
 const millionseekAdapter = migratedAdapter('millionseek');
@@ -222,6 +223,32 @@ const functionCall = (name: string, args: Record<string, unknown>, index = 0) =>
   index, id: `call-${index}`, type: 'function', function: { name, arguments: JSON.stringify(args) }
 });
 
+it('streams a declared Pi MCP bridge invocation as a tool call and never prints the invocation', async () => {
+  const name = 'beeline-agent__mcp';
+  const args = { arguments: { facet: 'messages' }, name: 'read' };
+  const tools = [toolSchema(name, { arguments: { type: 'object' }, name: str })];
+  const upstream = transport(() => stream(chunk({ tool_calls: [functionCall(name, args)] }), chunk({}, 'tool_calls')));
+  const pool = new Sources([source(upstream)]);
+  try {
+    const app = createLocalApp(pool);
+    const reply = await app.request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: 'millionseek', messages: req().messages, tools, stream: true })
+    });
+    expect(reply.status).toBe(200);
+    const wire = await reply.text();
+    expect(wire).not.toContain(`${name}(`);
+    const deltas = wire.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)).choices[0]);
+    expect(deltas.flatMap(choice => choice.delta.tool_calls ?? [])).toEqual([expect.objectContaining({
+      function: { name, arguments: JSON.stringify(args) }
+    })]);
+    expect(deltas.some(choice => choice.finish_reason === 'tool_calls')).toBe(true);
+  } finally {
+    await pool.close();
+  }
+});
+
 it('maps DSML split across streaming deltas and only emits tools declared by the client', async () => {
   const text = dsml('read', { filePath: '/tmp/opencode/workspace/src/count.ts', offset: 4, limit: 3 });
   const upstream = transport(() => stream(
@@ -231,16 +258,16 @@ it('maps DSML split across streaming deltas and only emits tools declared by the
   ));
   const result = await source(upstream).complete(req({ stream: true, tools: codeTools }), AbortSignal.timeout(1000));
   expect(result).toMatchObject({
-    text: 'Reading.\n\nglob({"pattern":"*.ts"})',
+    text: 'Reading.\n\n',
     finishReason: 'tool_calls',
     calls: [{ id: expect.stringMatching(/^call_/), function: { name: 'read', arguments: '{"path":"src/count.ts","offset":4,"limit":3}' } }]
   });
   const chat = await source(upstream).complete(req(), AbortSignal.timeout(1000));
   expect(chat.calls).toBeUndefined();
-  expect(chat.text).toContain('read({"filePath":"/tmp/opencode/workspace/src/count.ts","offset":4,"limit":3})');
+  expect(chat.text).toBe('Reading.\n\n');
   const named = await source(upstream).complete(req({ tools: codeTools, expectedFunctionCall: { name: 'edit' } }), AbortSignal.timeout(1000));
   expect(named.calls).toBeUndefined();
-  expect(named.text).toContain('read({"filePath":"/tmp/opencode/workspace/src/count.ts","offset":4,"limit":3})');
+  expect(named.text).toBe('Reading.\n\n');
 });
 
 it('uses declared Pi edit, write and shell schemas and rewrites workspace paths', async () => {
@@ -286,7 +313,7 @@ it('maps inclusive range schemas, nested replacements and test runners by declar
     ['apply_edit', { path: 'count.ts', replacement: { old_text: 'old', new_text: 'new' } }],
     ['run_tests', { paths: ['test/count.test.ts'], bail: false }]
   ]);
-  expect(result.text).toBe('bash({"command":"npm test && node another.js"})');
+  expect(result.text).toBe('');
 });
 
 it('replays the original name, arguments and result when MillionSeek calls a declared function directly', async () => {

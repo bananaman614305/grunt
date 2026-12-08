@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import type { ValidateFunction } from 'ajv';
-import { endingOf, withEnding } from './source-contract.js';
+import { endingOf, SourceError, withEnding } from './source-contract.js';
 import type { Completion, Message, ModelRequest, Tool, ToolCall } from './source-contract.js';
 
 type Fields = Record<string, unknown>;
@@ -371,50 +371,67 @@ function dsmlCalls(block: string): UpstreamCall[] {
 
 export function millionSeekReply(reply: Completion, request: ModelRequest, validators: ReadonlyMap<string, ValidateFunction>): Completion {
   const ending = endingOf(reply);
-  if (reply.finishReason === 'length' || ending?.finish === 'length') return reply;
+  const truncated = reply.finishReason === 'length' || ending?.finish === 'length';
   const choice = request.expectedFunctionCall?.name;
   const clients = clientTools(request).filter(tool => !choice || tool.name === choice);
   const ids = new Set(request.messages.flatMap(message => message.tool_calls?.map(call => call.id) ?? []));
   const calls: ToolCall[] = [];
   const native = new Set<string>();
-  const fallback: string[] = [];
-  function translate(call: UpstreamCall, dsml = false): boolean {
-    const parsed = parse(call.args);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+  let hadInvocation = false;
+  function forward(call: UpstreamCall, tool: ClientTool, args: Fields, upstreamArgs: Fields) {
+    const sameTool = tool.name === call.name && Object.keys(upstreamArgs).every(field => Object.hasOwn(tool.properties, field));
+    const reused = call.id && sameTool
+      ? clientCallId(call.id, Object.keys(args).filter(field => !Object.hasOwn(upstreamArgs, field))) : call.id;
+    const id = reused && reused.length <= 256 && !ids.has(reused) ? reused : `call_${randomUUID()}`;
+    const customInput = tool.custom ? string(args.input) : undefined;
+    ids.add(id);
+    calls.push({ id, type: 'function', function: { name: tool.name, arguments: JSON.stringify(args) },
+      ...(customInput === undefined ? {} : { customInput }) });
+  }
+  function translate(call: UpstreamCall, dsml = false) {
+    hadInvocation = true;
+    if (truncated) return;
+    const parsed = parse(call.args.trim() || '{}');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     const upstreamArgs = object(parsed);
     const exact = clients.find(tool => tool.name === call.name);
-    const operation = canonical(toolKind(call.name) ?? (exact && clientKind(exact)), upstreamArgs);
-    if (!operation) return false;
+    const kind = toolKind(call.name) ?? (exact && clientKind(exact));
+    // A client may declare tools outside the coding aliases, including Pi's
+    // MCP bridge. Its exact name and schema are enough to forward the call.
+    if (!kind && exact && validators.get(exact.name)?.(upstreamArgs)) {
+      const signature = JSON.stringify([exact.name, upstreamArgs]);
+      if (!dsml || !native.has(signature)) forward(call, exact, upstreamArgs, upstreamArgs);
+      if (!dsml) native.add(signature);
+      return;
+    }
+    const operation = canonical(kind, upstreamArgs);
+    if (!operation) return;
     const signature = JSON.stringify(operation);
-    if (dsml && native.has(signature)) return true;
+    if (dsml && native.has(signature)) return;
     const priority = (tool: ClientTool) => tool === exact ? 2 : Number(clientKind(tool) === operation.name);
     const candidates = clients.slice().sort((a, b) => priority(b) - priority(a));
     for (const tool of candidates) {
       const args = adapt(operation, tool, request.cwd);
       if (!args || !validators.get(tool.name)?.(args)) continue;
-      const matchesClientFields = tool === exact && Object.keys(upstreamArgs).every(field => Object.hasOwn(tool.properties, field));
-      const reused = call.id && matchesClientFields
-        ? clientCallId(call.id, Object.keys(args).filter(field => !Object.hasOwn(upstreamArgs, field))) : call.id;
-      const id = reused && reused.length <= 256 && !ids.has(reused) ? reused : `call_${randomUUID()}`;
-      const customInput = tool.custom ? string(args.input) : undefined;
-      ids.add(id);
-      calls.push({ id, type: 'function', function: { name: tool.name, arguments: JSON.stringify(args) },
-        ...(customInput === undefined ? {} : { customInput }) });
+      forward(call, tool, args, upstreamArgs);
       if (!dsml) native.add(signature);
-      return true;
+      return;
     }
-    return false;
   }
   for (const call of reply.calls ?? []) {
     const { name, arguments: args } = call.function;
-    if (!translate({ name, args, id: call.id })) fallback.push(`${name}(${args})`);
+    translate({ name, args, id: call.id });
   }
-  let text = reply.text.replace(/<｜DSML｜\s*(calls|tool_calls|function_calls)>([\s\S]*?)<\/｜DSML｜\s*\1>/g, (block, _tag, body) => {
-    const parsed = dsmlCalls(body);
-    if (!parsed.length) return block;
-    return parsed.filter(call => !translate(call, true)).map(call => `${call.name}(${call.args})`).join('\n');
+  const text = reply.text.replace(/<｜DSML｜\s*(calls|tool_calls|function_calls)>([\s\S]*?)(<\/｜DSML｜\s*\1>|$)/g, (_block, _tag, body, close) => {
+    hadInvocation = true;
+    if (close) for (const call of dsmlCalls(body)) translate(call, true);
+    return '';
   });
-  if (fallback.length) text = [text.trimEnd(), ...fallback].filter(Boolean).join('\n');
+  if (truncated) return text === reply.text ? reply : withEnding({ ...reply, text }, ending ?? { finish: 'length' });
+  if (hadInvocation && !calls.length && !text.trim()) {
+    throw new SourceError('upstream', 'MillionSeek returned no usable tool call', undefined, undefined,
+      { httpStatus: 200, failureReason: 'response_tools' });
+  }
   const toolChoiceFallback = request.expectedFunctionCall !== undefined && !calls.length && Boolean(text.trim())
     && (text !== reply.text || ending?.finish === 'stop');
   if (reply.calls === undefined && text === reply.text && !calls.length) {

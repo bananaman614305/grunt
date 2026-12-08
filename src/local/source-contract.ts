@@ -633,4 +633,8 @@ export function toolRouteBlockReason(source: Source) {
 export const NO_TOOL_SOURCE = 'No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets';
 // A source that has not produced first output by this time counts as failed.
 export const FIRST_OUTPUT_MS = 25000;
+// At incident-sized coding inputs, opaque replies took up to 37.8s and a
+// reasoning stream took 43.9s to finish. Give a large turn room for two draws.
+export const LARGE_TOOL_INPUT_TOKENS = 12_000;
+export const LARGE_TOOL_FIRST_OUTPUT_MS = 45_000;
 export const DEFAULT_IDLE_MS = 22000;

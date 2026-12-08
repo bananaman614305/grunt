@@ -546,7 +546,7 @@ export class DeclarativeApi implements Source {
 
   get reportsProgress(): boolean {
     const config = this.entry()?.declarative;
-    return config?.compatibleApi ? config.compatibleApi.reportStream === true : config?.stream === true;
+    return config?.stream === true || config?.compatibleApi?.reportStream === true;
   }
   get reportsOutput(): boolean { return migratedAdapters.has(this.id) && this.reportsProgress; }
   get availabilityTimeoutMs() { return this.entry()?.declarative.compatibleApi?.liveHealthProbe ? 30000 : undefined; }
@@ -804,7 +804,9 @@ export class DeclarativeApi implements Source {
     };
     entry.active += 1;
     try {
-      return await entry.client.completeWithGrant({ ...request, model: this.id }, signal, grant, config.reportStream ? output : undefined, limits);
+      // The compatible client reports parsed SSE progress even for registry
+      // entries that only set stream. JSON replies never invoke the callback.
+      return await entry.client.completeWithGrant({ ...request, model: this.id }, signal, grant, output, limits);
     } catch (error) {
       if (config.catalogAvailabilityPath && modelNotFound(error) && !signal.aborted) throw new ModelNotFound(this.id, model);
       if (!config.allowance || !(error instanceof SourceError) || error.code !== 'quota' || signal.aborted) throw error;

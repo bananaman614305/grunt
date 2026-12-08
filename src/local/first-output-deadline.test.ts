@@ -13,7 +13,7 @@ const chain = (sources: Source[], sticky: boolean, deadline: number) =>
   new Sources(sources, sticky ? { registry: () => registry, random: () => 0 } : undefined, new Set(), deadline);
 const next = () => ({ id: 'opencode', available: async () => true, complete: vi.fn(async () => ({ text: 'next answer' })) });
 let log: ReturnType<typeof vi.spyOn>;
-afterEach(() => { log?.mockRestore(); vi.unstubAllEnvs(); });
+afterEach(() => { log?.mockRestore(); vi.unstubAllEnvs(); vi.useRealTimers(); });
 
 it.each([false, true])('a source with no first output falls through to the next source at the deadline (sticky=%s)', async sticky => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -173,6 +173,46 @@ it('uses coding-safe default first-output, idle, hedge, and recovery-budget dead
   });
 });
 
+it('allows a large coding request to finish on its fallback at the observed provider latencies', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const firstStarted = Promise.withResolvers<void>(), fallbackStarted = Promise.withResolvers<void>();
+  const failed = vi.fn();
+  const primary: Source = {
+    id: 'kilo', inferenceOnly: true, supportsFunctionTools: true, available: async () => true, failed,
+    complete: async () => {
+      firstStarted.resolve();
+      await new Promise(resolve => setTimeout(resolve, 26_000));
+      throw new SourceError('upstream', 'temporary provider error', undefined, undefined, { httpStatus: 503 });
+    }
+  };
+  const fallback: Source = {
+    id: 'opencode', inferenceOnly: true, supportsFunctionTools: true, available: async () => true,
+    complete: async () => {
+      fallbackStarted.resolve();
+      await new Promise(resolve => setTimeout(resolve, 38_000));
+      return { text: 'continued coding' };
+    }
+  };
+  const pool = new Sources([primary, fallback], {
+    registry: () => registry, random: () => 0, hedgeAfterMs: 120_000
+  });
+  const result = pool.complete({
+    ...request, messages: [{ role: 'user', content: 'x'.repeat(102_748) }],
+    tools: [{ type: 'function', function: { name: 'read' } }]
+  }, new AbortController().signal).catch(error => error);
+  try {
+    await firstStarted.promise;
+    await vi.advanceTimersByTimeAsync(26_000);
+    await fallbackStarted.promise;
+    await vi.advanceTimersByTimeAsync(38_000);
+    expect(await result).toEqual({ text: 'continued coding' });
+    expect(failed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: 'upstream', diagnostics: { httpStatus: 503 } }));
+  } finally {
+    await pool.close();
+  }
+});
+
 it('bounds repeated deadline failover chains to failedAttemptBudgetMs while preserving fast quota failovers and replay safety', async () => {
   log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const ids = ['beatapi', 'zro', 'runcrate', 'kilo'] as const;
@@ -265,6 +305,7 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
     expect(Date.now() - t0).toBeLessThan(400);
     expect(firstAborted).toBe(true);
     expect(neverCalled.complete).not.toHaveBeenCalled();
+    expect(firstPool.status(false).sources.find(source => source.id === 'beatapi')).not.toHaveProperty('retryAt');
   } finally {
     await firstPool.close();
   }
@@ -300,6 +341,8 @@ it('enforces the recovery time ceiling live while a first or follow-up attempt h
     expect(Date.now() - t0).toBeLessThan(450);
     expect(secondAborted).toBe(true);
     expect(third.complete).not.toHaveBeenCalled();
+    expect(followPool.status(false).sources.find(source => source.id === 'beatapi')?.retryAt).toBeGreaterThan(Date.now());
+    expect(followPool.status(false).sources.find(source => source.id === 'zro')).not.toHaveProperty('retryAt');
   } finally {
     await followPool.close();
   }
