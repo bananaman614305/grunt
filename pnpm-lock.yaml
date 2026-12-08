@@ -39,8 +39,8 @@ importers:
         specifier: 3.3.1
         version: 3.3.1
       veritaserum:
-        specifier: ^0.7.0
-        version: 0.7.0
+        specifier: ^0.7.1
+        version: 0.7.1
     devDependencies:
       '@types/node':
         specifier: ^22.20.3
@@ -2027,8 +2027,8 @@ packages:
     resolution: {integrity: sha512-BNGbWLfd0eUPabhkXUVm0j8uuvREyTh5ovRa/dyow/BqAbZJyC+5fU+IzQOzmAKzYqYRAISoRhdQr3eIZ/PXqg==}
     engines: {node: '>= 0.8'}
 
-  veritaserum@0.7.0:
-    resolution: {integrity: sha512-0c5U5s6Yi5WAS8p4WKjHSc7bqYLUX90xmhHkCHUPnEb1ZjFQIutoRWVLFAZJ8/olK4DQhwd6wTEcinixYNZQ2g==}
+  veritaserum@0.7.1:
+    resolution: {integrity: sha512-qRRQj0wa69UwRiWA7fo25l+PINSFlFPhZMKfPgPa3rh5xq/xTgIa8tm3Ksq9wQWPv/M0iR9e3SOsowIBrgef9Q==}
     engines: {node: '>=24'}
     hasBin: true
 
@@ -4105,7 +4105,7 @@ snapshots:
 
   vary@1.1.2: {}
 
-  veritaserum@0.7.0:
+  veritaserum@0.7.1:
     dependencies:
       execa: 9.6.1
 
