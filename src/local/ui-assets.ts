@@ -4,6 +4,13 @@ export const CACHE_LOW_SAMPLE_TOKENS = 1000;
 
 export const GRUNT_LOGO_SVG = `<svg class="brand-svg" viewBox="0 0 30 8" shape-rendering="crispEdges" aria-label="grunt"><g fill="#7a4f06"><rect x="2" y="1" width="4" height="1"/><rect x="1" y="2" width="1" height="5"/><rect x="4" y="4" width="2" height="1"/><rect x="5" y="5" width="1" height="2"/><rect x="2" y="7" width="3" height="1"/><rect x="7" y="1" width="4" height="1"/><rect x="7" y="2" width="1" height="6"/><rect x="11" y="2" width="1" height="2"/><rect x="8" y="4" width="3" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="11" y="7" width="1" height="1"/><rect x="13" y="1" width="1" height="6"/><rect x="17" y="1" width="1" height="6"/><rect x="14" y="7" width="3" height="1"/><rect x="19" y="1" width="1" height="7"/><rect x="23" y="1" width="1" height="7"/><rect x="20" y="2" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="22" y="4" width="1" height="1"/><rect x="25" y="1" width="5" height="1"/><rect x="27" y="2" width="1" height="6"/></g><g fill="#f2b531"><rect x="1" y="0" width="4" height="1"/><rect x="0" y="1" width="1" height="5"/><rect x="3" y="3" width="2" height="1"/><rect x="4" y="4" width="1" height="2"/><rect x="1" y="6" width="3" height="1"/><rect x="6" y="0" width="4" height="1"/><rect x="6" y="1" width="1" height="6"/><rect x="10" y="1" width="1" height="2"/><rect x="7" y="3" width="3" height="1"/><rect x="8" y="4" width="1" height="1"/><rect x="9" y="5" width="1" height="1"/><rect x="10" y="6" width="1" height="1"/><rect x="12" y="0" width="1" height="6"/><rect x="16" y="0" width="1" height="6"/><rect x="13" y="6" width="3" height="1"/><rect x="18" y="0" width="1" height="7"/><rect x="22" y="0" width="1" height="7"/><rect x="19" y="1" width="1" height="1"/><rect x="20" y="2" width="1" height="1"/><rect x="21" y="3" width="1" height="1"/><rect x="24" y="0" width="5" height="1"/><rect x="26" y="1" width="1" height="6"/></g></svg>`;
 
+// A phone is a coarse pointer whose short screen side is at most the given width, in either orientation.
+// fitPhoneScreen() in the client uses the same criterion.
+const PHONE_SCREEN_PX = 860;
+function layoutQuery(viewportPx: number, screenPx = viewportPx): string {
+  return `(max-width: ${viewportPx}px), (pointer: coarse) and (max-device-width: ${screenPx}px), (pointer: coarse) and (max-device-height: ${screenPx}px)`;
+}
+
 export const UI_CSS = `:root {
   --bg: #0d121c;
   --panel: #141b28;
@@ -316,6 +323,9 @@ a.ctrl-btn { text-decoration: none; }
 .bar-btn.partial { border: 1px dashed rgba(138, 201, 232, 0.45); }
 .bar-btn.partial .bar-svg { opacity: 0.6; }
 .bar-col-stack { width: 100%; display: flex; flex-direction: column-reverse; border-radius: 2px 2px 0 0; overflow: hidden; }
+.chart-step { display: none; justify-content: space-between; gap: 8px; margin-top: 10px; }
+.chart-step .ctrl-btn { min-width: 120px; justify-content: center; }
+.chart-step .ctrl-btn:disabled { opacity: 0.4; cursor: default; }
 .chart-axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--secondary); margin-top: 6px; }
 .chart-foot { margin-top: 10px; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; font-size: 12px; color: var(--secondary); }
 .legend { display: flex; flex-wrap: wrap; gap: 14px; }
@@ -410,27 +420,40 @@ tbody tr.selected { background: var(--raised); box-shadow: inset 3px 0 0 var(--a
 .empty-cell { text-align: center; padding: 24px 12px; color: var(--secondary); }
 .readout-text { font-size: 13px; color: var(--fg); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .hidden { display: none !important; }
-@media (max-width: 1080px) {
+@media ${layoutQuery(1080, PHONE_SCREEN_PX)} {
   .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .summary-cell:nth-child(2) { border-right: none; padding-right: 0; }
   .summary-cell:nth-child(3) { padding-left: 0; border-top: 1px solid var(--divider); }
   .summary-cell:nth-child(4) { border-top: 1px solid var(--divider); }
   .detail-panel { width: 320px; }
 }
-@media (max-width: 860px) {
+@media ${layoutQuery(PHONE_SCREEN_PX)} {
   .app { flex-direction: column; }
   .sidebar { width: 100%; height: auto; position: static; border-right: none; border-bottom: 1px solid var(--divider); }
-  .nav-list { flex-direction: row; overflow-x: auto; padding: 6px 12px; gap: 4px; scrollbar-width: none; }
-  .nav-list::-webkit-scrollbar { display: none; }
-  .nav-item { border-left: none; border-bottom: 3px solid transparent; white-space: nowrap; flex-shrink: 0; }
+  .nav-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 6px 12px; gap: 4px; overflow: visible; }
+  .nav-item { border-left: none; border-bottom: 3px solid transparent; white-space: nowrap; min-width: 0; }
   .nav-item.active { border-left-color: transparent; border-bottom-color: var(--accent); }
   .sidebar-foot { display: none; }
   .utility-bar { padding: 10px 12px; position: static; }
   .content { padding: 14px 12px 36px; }
   .detail-panel { display: none; }
   .detail-panel.open-mobile { display: block; position: fixed; inset: 0; width: 100%; max-width: none; max-height: none; top: 0; z-index: 50; border-left: none; padding: 16px 16px 32px; }
+  .table-scroll { overflow-x: visible; border-bottom: none; }
+  table, tbody, tr, td { display: block; width: 100%; }
+  table { min-width: 0; }
+  thead { display: none; }
+  tbody tr { padding: 8px 10px; border-bottom: 1px solid var(--divider); }
+  tbody tr:last-child { border-bottom: none; }
+  td { border-bottom: none; padding: 4px 0; overflow-wrap: anywhere; }
+  td[data-label] { position: relative; padding-left: 112px; min-height: 26px; }
+  td[data-label]::before { content: attr(data-label); position: absolute; left: 0; top: 5px; width: 100px; font-family: var(--sans); font-size: 12px; font-weight: 600; color: var(--secondary); }
+  td.empty-cell { text-align: left; padding: 16px 0; }
+  .quota-col { min-width: 0; }
+  .seg-btn { min-height: var(--touch); }
+  .bar-btn { pointer-events: none; }
+  .chart-step { display: flex; }
 }
-@media (max-width: 560px) {
+@media ${layoutQuery(560)} {
   .summary-strip { grid-template-columns: 1fr; }
   .summary-cell, .summary-cell:not(:first-child) { border-right: none; padding: 12px 0; border-top: 1px solid var(--divider); }
   .summary-cell:first-child { border-top: none; }
@@ -544,6 +567,10 @@ export function renderUiHtml(options: { daemonPort: number; bindHost: string; ui
             <div class="chart-panel" id="chartPanel">
               <div class="chart-bars" id="chartBars"></div>
               <div class="chart-axis mono" id="chartAxis"></div>
+              <div class="chart-step" id="chartStep">
+                <button class="ctrl-btn" id="chartPrev" type="button" disabled>‹ Earlier hour</button>
+                <button class="ctrl-btn" id="chartNext" type="button" disabled>Later hour ›</button>
+              </div>
               <div class="chart-foot">
                 <div class="legend">
                   <span class="leg-item"><span class="swatch seg-in"></span>Input</span>
@@ -692,6 +719,8 @@ export const UI_CLIENT_JS = `(function () {
     lastGood: null,
     lastError: null,
     selectedBarIdx: null,
+    chartSelIdx: null,
+    chartLen: 0,
     selection: null,
     panelOpen: false,
     mobileDialogOpen: false,
@@ -1286,6 +1315,30 @@ export const UI_CLIENT_JS = `(function () {
     return lastIdx;
   }
 
+  // Phones step through hours with these buttons; the bars are too narrow to tap.
+  // The buttons stay mounted so keyboard focus survives re-renders and live updates.
+  function updateChartStep() {
+    const sel = state.chartSelIdx;
+    const canStep = delta => sel !== null && sel + delta >= 0 && sel + delta < state.chartLen;
+    [['chartPrev', -1], ['chartNext', 1]].forEach(([id, delta]) => {
+      const btn = document.getElementById(id);
+      if (canStep(delta)) btn.removeAttribute('disabled');
+      else btn.setAttribute('disabled', '');
+    });
+  }
+
+  function stepChart(delta, fromId, otherId) {
+    const target = state.chartSelIdx === null ? -1 : state.chartSelIdx + delta;
+    const snap = activeSnapshot();
+    if (!snap || target < 0 || target >= state.chartLen) return;
+    state.selectedBarIdx = target;
+    renderChart(snap);
+    // A disabled button drops focus; hand it to the other step button instead.
+    const from = document.getElementById(fromId);
+    const other = document.getElementById(otherId);
+    if (from.getAttribute('disabled') !== null && other.getAttribute('disabled') === null && typeof other.focus === 'function') other.focus();
+  }
+
   function renderChart(snap) {
     const barsHost = document.getElementById('chartBars');
     const axisHost = document.getElementById('chartAxis');
@@ -1293,7 +1346,10 @@ export const UI_CLIENT_JS = `(function () {
     barsHost.textContent = '';
     axisHost.textContent = '';
     readout.textContent = '';
+    state.chartLen = snap.history.length;
     if (!snap.history.length) {
+      state.chartSelIdx = null;
+      updateChartStep();
       readout.textContent = 'No hourly token history in window';
       barsHost.appendChild(el('div', { class: 'empty-cell w-full' }, 'No recorded token usage in the selected window yet.'));
       return;
@@ -1324,6 +1380,8 @@ export const UI_CLIENT_JS = `(function () {
     const lastBucket = snap.history[snap.history.length - 1];
     const lastIsPartial = isCurrentUtcHour(lastBucket.hour, refNow);
     axisHost.appendChild(el('span', null, new Date(snap.history[0].hour).toISOString().slice(5, 16) + ' UTC'));
+    state.chartSelIdx = selIdx;
+    updateChartStep();
     axisHost.appendChild(el('span', null, new Date(lastBucket.hour).toISOString().slice(5, 16) + ' UTC' + (lastIsPartial ? ' (in progress)' : '')));
     const cur = snap.history[selIdx];
     const curTot = cur.input + cur.output;
@@ -1730,6 +1788,30 @@ export const UI_CLIENT_JS = `(function () {
     document.getElementById('scheduleSection').classList.toggle('hidden', state.nav !== 'schedule');
   }
 
+  // Card layout on phones reads each cell's column name from data-label.
+  function labelTableCells() {
+    if (typeof document.querySelectorAll !== 'function') return;
+    document.querySelectorAll('table').forEach(table => {
+      const heads = Array.from(table.querySelectorAll('thead th')).map(th => (th.textContent || '').trim());
+      table.querySelectorAll('tbody tr').forEach(tr => {
+        Array.from(tr.children).forEach((td, i) => {
+          if (td.hasAttribute('colspan') || !heads[i]) td.removeAttribute('data-label');
+          else td.setAttribute('data-label', heads[i]);
+        });
+      });
+    });
+  }
+
+  // Phones with "Desktop site" on lay out at ~980px and shrink the page. Zoom it back to screen width.
+  function fitPhoneScreen() {
+    if (typeof window === 'undefined' || !window.screen || !document.documentElement) return;
+    const root = document.documentElement;
+    const screenW = Math.min(window.screen.width, window.screen.height);
+    const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    const ratio = window.innerWidth / window.screen.width;
+    root.style.zoom = coarse && screenW <= ${PHONE_SCREEN_PX} && ratio > 1.2 ? String(ratio) : '';
+  }
+
   function render() {
     const snap = activeSnapshot();
     renderNav(snap);
@@ -1745,6 +1827,7 @@ export const UI_CLIENT_JS = `(function () {
       renderSchedule(snap);
       renderDetail(snap);
     }
+    labelTableCells();
   }
 
   function acceptSnapshot(data) {
@@ -1797,6 +1880,8 @@ export const UI_CLIENT_JS = `(function () {
   });
 
   document.getElementById('refreshBtn').addEventListener('click', () => { void fetchOnce(); });
+  document.getElementById('chartPrev').addEventListener('click', () => stepChart(-1, 'chartPrev', 'chartNext'));
+  document.getElementById('chartNext').addEventListener('click', () => stepChart(1, 'chartNext', 'chartPrev'));
 
   document.addEventListener('keydown', ev => {
     if (ev.key === 'Escape' && state.mobileDialogOpen) {
@@ -1805,6 +1890,8 @@ export const UI_CLIENT_JS = `(function () {
     }
   });
 
+  fitPhoneScreen();
+  if (typeof window !== 'undefined') window.addEventListener('resize', fitPhoneScreen);
   setInterval(() => { render(); }, 1000);
   void fetchOnce();
   reconnectStream();
@@ -1997,11 +2084,11 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
     const reset = r.retryAt ? new Date(r.retryAt).toISOString() : r.actionCommand ?? (r.routable ? 'Ready now' : r.resetCadence);
     const routeCacheHtml = renderStaticRouteCacheHtml(r.tokens);
     return `<tr>
-      <td><div class="name-main">${escapeHtml(r.name)}</div><div class="sub-line mono">${escapeHtml(r.model ?? 'Model not observed')}</div></td>
-      <td><span class="state-pill neutral">${escapeHtml(r.state)}</span><div class="sub-line">${escapeHtml(r.detail)}</div></td>
-      <td class="mono">${escapeHtml(rem)}</td>
-      <td class="mono">${escapeHtml(fmtStaticNum(tot))}<div class="sub-line mono">${escapeHtml(`${fmtStaticNum(r.tokens.input)}i · ${fmtStaticNum(r.tokens.output)}o${r.tokens.reasoning > 0 ? ` (${fmtStaticNum(r.tokens.reasoning)}r)` : ''}`)}</div>${routeCacheHtml}</td>
-      <td class="mono">${escapeHtml(reset)}</td>
+      <td data-label="Route"><div class="name-main">${escapeHtml(r.name)}</div><div class="sub-line mono">${escapeHtml(r.model ?? 'Model not observed')}</div></td>
+      <td data-label="State &amp; cause"><span class="state-pill neutral">${escapeHtml(r.state)}</span><div class="sub-line">${escapeHtml(r.detail)}</div></td>
+      <td data-label="Remaining usage" class="mono">${escapeHtml(rem)}</td>
+      <td data-label="Tokens spent" class="mono">${escapeHtml(fmtStaticNum(tot))}<div class="sub-line mono">${escapeHtml(`${fmtStaticNum(r.tokens.input)}i · ${fmtStaticNum(r.tokens.output)}o${r.tokens.reasoning > 0 ? ` (${fmtStaticNum(r.tokens.reasoning)}r)` : ''}`)}</div>${routeCacheHtml}</td>
+      <td data-label="Comes back" class="mono">${escapeHtml(reset)}</td>
     </tr>`;
   }).join('\n');
 
