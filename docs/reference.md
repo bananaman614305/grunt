@@ -1223,7 +1223,7 @@ Add this provider to `~/.pi/agent/models.json` (tested with pi 0.99.1):
       "models": [{
         "id": "grunt", "name": "grunt", "reasoning": true, "input": ["text"],
         "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-        "contextWindow": 65536, "maxTokens": 12288
+        "contextWindow": 131072, "maxTokens": 12288
       }]
     }
   }
@@ -1234,18 +1234,19 @@ Run `pi --provider grunt --model grunt`. Pi stays supported as a single-agent
 harness: it has no native subagents and Grunt no longer adds workers, so it runs
 one session at a time (see [parallel work](#parallel-work)). See [pi's model configuration](https://pi.dev/docs/latest/models-configuration).
 
-The managed Pi profile uses a 65,536-token working context and scoped
-`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 16384, keepRecentTokens: 14336 }`)
+The managed Pi profile uses a 131,072-token working context and scoped
+`settings.json` compaction (`compaction.modelOverrides["grunt/grunt"] = { reserveTokens: 32768, keepRecentTokens: 28672 }`)
 plus default zero-retry settings (`retry: { enabled: false, maxRetries: 0, provider: { maxRetries: 0 } }`
 when no operator `retry` block exists) to compact conversation history before
 exhausting route budgets while keeping headroom for multi-tool sessions. This
 local setting does not reduce a provider's native context capacity or change
 the provider qualification floor. Setup and update refresh the output budget
 and scoped settings on Grunt-managed profiles. Update matches the daemon's
-loopback endpoint. The working-context migration targets the former 36,864 and
-128,000 settings and preserves user-adjusted contexts. For an explicit managed
-setup/update, `GRUNT_WORKING_CONTEXT_TOKENS` accepts integers from 32,768 to
-200,000.
+loopback endpoint. The working-context migration targets the former 36,864,
+65,536 and 128,000 settings and preserves other user-adjusted contexts. For an
+explicit managed setup/update, `GRUNT_WORKING_CONTEXT_TOKENS` accepts integers from 32,768 to
+200,000. Working contexts below 131,072 use a 16,384-token reserve and keep
+14,336 recent tokens.
 
 #### Veritaserum claim checks
 
