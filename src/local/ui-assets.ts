@@ -410,14 +410,14 @@ tbody tr.selected { background: var(--raised); box-shadow: inset 3px 0 0 var(--a
 .empty-cell { text-align: center; padding: 24px 12px; color: var(--secondary); }
 .readout-text { font-size: 13px; color: var(--fg); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .hidden { display: none !important; }
-@media (max-width: 1080px) {
+@media (max-width: 1080px), (max-device-width: 860px) and (pointer: coarse) {
   .summary-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .summary-cell:nth-child(2) { border-right: none; padding-right: 0; }
   .summary-cell:nth-child(3) { padding-left: 0; border-top: 1px solid var(--divider); }
   .summary-cell:nth-child(4) { border-top: 1px solid var(--divider); }
   .detail-panel { width: 320px; }
 }
-@media (max-width: 860px) {
+@media (max-width: 860px), (max-device-width: 860px) and (pointer: coarse) {
   .app { flex-direction: column; }
   .sidebar { width: 100%; height: auto; position: static; border-right: none; border-bottom: 1px solid var(--divider); }
   .nav-list { flex-direction: row; overflow-x: auto; padding: 6px 12px; gap: 4px; scrollbar-width: none; }
@@ -429,8 +429,19 @@ tbody tr.selected { background: var(--raised); box-shadow: inset 3px 0 0 var(--a
   .content { padding: 14px 12px 36px; }
   .detail-panel { display: none; }
   .detail-panel.open-mobile { display: block; position: fixed; inset: 0; width: 100%; max-width: none; max-height: none; top: 0; z-index: 50; border-left: none; padding: 16px 16px 32px; }
+  .table-scroll { overflow-x: visible; border-bottom: none; }
+  table, tbody, tr, td { display: block; width: 100%; }
+  table { min-width: 0; }
+  thead { display: none; }
+  tbody tr { padding: 8px 10px; border-bottom: 1px solid var(--divider); }
+  tbody tr:last-child { border-bottom: none; }
+  td { border-bottom: none; padding: 4px 0; overflow-wrap: anywhere; }
+  td[data-label] { position: relative; padding-left: 112px; min-height: 26px; }
+  td[data-label]::before { content: attr(data-label); position: absolute; left: 0; top: 5px; width: 100px; font-family: var(--sans); font-size: 12px; font-weight: 600; color: var(--secondary); }
+  td.empty-cell { text-align: left; padding: 16px 0; }
+  .quota-col { min-width: 0; }
 }
-@media (max-width: 560px) {
+@media (max-width: 560px), (max-device-width: 560px) and (pointer: coarse) {
   .summary-strip { grid-template-columns: 1fr; }
   .summary-cell, .summary-cell:not(:first-child) { border-right: none; padding: 12px 0; border-top: 1px solid var(--divider); }
   .summary-cell:first-child { border-top: none; }
@@ -1730,6 +1741,30 @@ export const UI_CLIENT_JS = `(function () {
     document.getElementById('scheduleSection').classList.toggle('hidden', state.nav !== 'schedule');
   }
 
+  // Card layout on phones reads each cell's column name from data-label.
+  function labelTableCells() {
+    if (typeof document.querySelectorAll !== 'function') return;
+    document.querySelectorAll('table').forEach(table => {
+      const heads = Array.from(table.querySelectorAll('thead th')).map(th => (th.textContent || '').trim());
+      table.querySelectorAll('tbody tr').forEach(tr => {
+        Array.from(tr.children).forEach((td, i) => {
+          if (td.hasAttribute('colspan') || !heads[i]) td.removeAttribute('data-label');
+          else td.setAttribute('data-label', heads[i]);
+        });
+      });
+    });
+  }
+
+  // Phones with "Desktop site" on lay out at ~980px and shrink the page. Zoom it back to screen width.
+  function fitPhoneScreen() {
+    if (typeof window === 'undefined' || !window.screen || !document.documentElement) return;
+    const root = document.documentElement;
+    const screenW = Math.min(window.screen.width, window.screen.height);
+    const coarse = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+    const ratio = window.innerWidth / window.screen.width;
+    root.style.zoom = coarse && screenW <= 860 && ratio > 1.2 ? String(ratio) : '';
+  }
+
   function render() {
     const snap = activeSnapshot();
     renderNav(snap);
@@ -1745,6 +1780,7 @@ export const UI_CLIENT_JS = `(function () {
       renderSchedule(snap);
       renderDetail(snap);
     }
+    labelTableCells();
   }
 
   function acceptSnapshot(data) {
@@ -1805,6 +1841,8 @@ export const UI_CLIENT_JS = `(function () {
     }
   });
 
+  fitPhoneScreen();
+  if (typeof window !== 'undefined') window.addEventListener('resize', fitPhoneScreen);
   setInterval(() => { render(); }, 1000);
   void fetchOnce();
   reconnectStream();
@@ -1997,11 +2035,11 @@ export function renderStaticSnapshotHtml(snapshot: UiSnapshot): string {
     const reset = r.retryAt ? new Date(r.retryAt).toISOString() : r.actionCommand ?? (r.routable ? 'Ready now' : r.resetCadence);
     const routeCacheHtml = renderStaticRouteCacheHtml(r.tokens);
     return `<tr>
-      <td><div class="name-main">${escapeHtml(r.name)}</div><div class="sub-line mono">${escapeHtml(r.model ?? 'Model not observed')}</div></td>
-      <td><span class="state-pill neutral">${escapeHtml(r.state)}</span><div class="sub-line">${escapeHtml(r.detail)}</div></td>
-      <td class="mono">${escapeHtml(rem)}</td>
-      <td class="mono">${escapeHtml(fmtStaticNum(tot))}<div class="sub-line mono">${escapeHtml(`${fmtStaticNum(r.tokens.input)}i · ${fmtStaticNum(r.tokens.output)}o${r.tokens.reasoning > 0 ? ` (${fmtStaticNum(r.tokens.reasoning)}r)` : ''}`)}</div>${routeCacheHtml}</td>
-      <td class="mono">${escapeHtml(reset)}</td>
+      <td data-label="Route"><div class="name-main">${escapeHtml(r.name)}</div><div class="sub-line mono">${escapeHtml(r.model ?? 'Model not observed')}</div></td>
+      <td data-label="State &amp; cause"><span class="state-pill neutral">${escapeHtml(r.state)}</span><div class="sub-line">${escapeHtml(r.detail)}</div></td>
+      <td data-label="Remaining usage" class="mono">${escapeHtml(rem)}</td>
+      <td data-label="Tokens spent" class="mono">${escapeHtml(fmtStaticNum(tot))}<div class="sub-line mono">${escapeHtml(`${fmtStaticNum(r.tokens.input)}i · ${fmtStaticNum(r.tokens.output)}o${r.tokens.reasoning > 0 ? ` (${fmtStaticNum(r.tokens.reasoning)}r)` : ''}`)}</div>${routeCacheHtml}</td>
+      <td data-label="Comes back" class="mono">${escapeHtml(reset)}</td>
     </tr>`;
   }).join('\n');
 
