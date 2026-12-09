@@ -64,9 +64,9 @@ export const PI_SESSION_EXTENSION_FILE = 'grunt-session.js';
 export const PI_SESSION_EXTENSION_MAX_BYTES = 64 * 1024;
 export const PI_SESSION_EXTENSION_SOURCE = `// Managed by Grunt: sends the active Pi session ID to the local Grunt provider for cross-turn route pinning and registers Grunt tools (look, web_search, web_fetch).
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { lstat, open, readdir } from 'node:fs/promises';
 import { isIP } from 'node:net';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 
 const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
@@ -607,6 +607,66 @@ function utf8Tail(bytes, length) {
   return bytes.subarray(start).toString('utf8');
 }
 
+const PI_CARRYOVER_TYPE = 'grunt-session-carryover';
+const PI_CARRYOVER_BYTES = 4096;
+
+async function readSessionReport(path, cwd) {
+  const file = await open(path, OPEN_READ_FLAGS);
+  try {
+    let header = true;
+    let report = '';
+    for await (const line of file.readLines()) {
+      let entry;
+      try { entry = JSON.parse(line); } catch { /* Pi can leave a partial line after an interrupted write. */ }
+      if (header) {
+        if (entry?.type !== 'session' || typeof entry.cwd !== 'string' || !entry.cwd || resolve(entry.cwd) !== cwd) return;
+        header = false;
+        continue;
+      }
+      const message = entry?.type === 'message' ? entry.message : undefined;
+      if (message?.role !== 'assistant' || message.stopReason !== 'stop' || !Array.isArray(message.content)) continue;
+      const text = message.content.filter(part => part?.type === 'text' && typeof part.text === 'string')
+        .map(part => part.text).join('\\n').trim();
+      if (text) report = text;
+    }
+    if (!header) return report;
+  } finally {
+    await file.close();
+  }
+}
+
+async function carryOverPiReport(pi, event, ctx) {
+  if (event.reason && event.reason !== 'startup' && event.reason !== 'new') return;
+  const session = ctx?.sessionManager;
+  const directory = session?.getSessionDir?.();
+  if (typeof pi.sendMessage !== 'function' || !directory || !ctx.cwd) return;
+  if (session.getEntries?.().some(entry => entry.type === 'message' || entry.customType === PI_CARRYOVER_TYPE)) return;
+
+  const currentFile = session.getSessionFile?.();
+  const names = await readdir(directory).catch(() => []);
+  const files = await Promise.all(names.filter(name => name.endsWith('.jsonl')).map(async name => {
+    const path = join(directory, name);
+    if (currentFile && resolve(path) === resolve(currentFile)) return;
+    const info = await lstat(path).catch(() => undefined);
+    if (info?.isFile()) return { path, modified: info.mtimeMs };
+  }));
+  const cwd = resolve(ctx.cwd);
+  for (const { path } of files.filter(Boolean).sort((a, b) => b.modified - a.modified || b.path.localeCompare(a.path))) {
+    const report = await readSessionReport(path, cwd).catch(() => undefined);
+    // An empty report still means this is the most recent session for this cwd.
+    if (report === undefined) continue;
+    if (report) {
+      const label = 'Previous Pi session — final assistant report\\n\\n';
+      const suffix = '\\n[Report clipped]';
+      const bytes = Buffer.from(report);
+      const remaining = PI_CARRYOVER_BYTES - Buffer.byteLength(label);
+      const content = label + (bytes.length <= remaining ? report : utf8Head(bytes, remaining - Buffer.byteLength(suffix)) + suffix);
+      pi.sendMessage({ customType: PI_CARRYOVER_TYPE, content, display: false });
+    }
+    break;
+  }
+}
+
 function toolPreview(result, call, entryId) {
   const name = result.toolName;
   const read = name === 'read';
@@ -706,9 +766,10 @@ export default function gruntSessionExtension(pi) {
     }
   };
 
-  pi.on('session_start', (_event, ctx) => {
+  pi.on('session_start', (event, ctx) => {
     resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
     syncGruntTools(ctx?.model);
+    return carryOverPiReport(pi, event, ctx);
   });
 
   pi.on('tool_call', (event) => {
