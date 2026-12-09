@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.69 — 2026-12-09
+
+- Record each request's composition (system, user, assistant, tool-result and tool-definition bytes, and tool count) on the request.start diagnostic event (#470).
+
 ## 0.10.68 — 2026-12-09
 
 - Keep Pi tool results intact while the estimated context stays within 75% of the window; when over budget, stub bulky lookup and test output first, then superseded file reads, and keep current file contents longest. Raise the single-result clip from 4 KiB to 64 KiB. This stops Pi from rereading files it already read (#468).
