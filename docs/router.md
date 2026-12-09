@@ -154,8 +154,9 @@ The `/v1/status` route rows also show `contextWindows` by model and `inputCeilin
 Catalog context windows use provider tokens. The effective input ceiling uses
 Grunt's UTF-8 byte estimate and identifies catalog, learned, or unknown provenance.
 
-Gate-aware clients read `https://grunt.run/v8/registry.json`, which carries the
-records and every adapter. The v7 and older feeds go to released clients, which
+Current clients read `https://grunt.run/v10/registry.json`. A route marked
+`trialOnly` stays experimental even when its wire alias matches a scored model.
+The v8 and v9 feeds omit these routes. The v7 and older feeds go to clients that
 give every listed model full weight, so they list only the aliases those clients
 already had (`RELEASED_ALIASES` in `src/registry.ts`) plus benchmark-admitted
 models and their provider spellings, and leave other models, including newly

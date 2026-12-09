@@ -8,9 +8,9 @@ import { hasOwnerMode, writePrivateFileAtomic } from './private-file.js';
 
 // The slow router loop (docs/router.md): re-read the registry, then open routes.
 export const REGISTRY_INTERVAL = 6 * 60 * 60 * 1000;
-// V9 carries first-class declarative descriptors for migrated model APIs.
-export const REGISTRY_URL = 'https://grunt.run/v9/registry.json';
-const PREVIOUS_REGISTRY_URL = 'https://grunt.run/v8/registry.json';
+// V10 carries trial-only adapters whose wire alias would otherwise inherit a score.
+export const REGISTRY_URL = 'https://grunt.run/v10/registry.json';
+type RegistryFeed = 8 | 9 | 10;
 // Synchronous read of the private cached registry when newer than the bundle,
 // so synced adapters are recognized before they ship in a release bundle.
 export function readEffectiveRegistry(directory: string): Registry {
@@ -31,7 +31,7 @@ export function readEffectiveRegistry(directory: string): Registry {
 export class RegistrySync {
   current: Registry = structuredClone(bundledRegistry);
   private etag: string | undefined;
-  private etagFeed: 8 | 9 = 9;
+  private etagFeed: RegistryFeed = 10;
   // Permit one same-timestamp upgrade from an older published projection.
   private legacyFeed: 1 | 2 | 3 | 4 | 'canonical' | undefined;
   private timer: ReturnType<typeof setInterval> | undefined;
@@ -73,11 +73,12 @@ export class RegistrySync {
       const registry = validateRegistry(saved.registry);
       if (registry.modelFamilies && this.accepts(registry)) {
         this.current = registry;
-        if (this.options.url || saved.feed === 9 || saved.feed === 8 || saved.feed === 7 || saved.feed === 6 || saved.feed === 5) this.legacyFeed = undefined;
+        const versionedFeed = saved.feed === 8 || saved.feed === 9 || saved.feed === 10;
+        if (this.options.url || versionedFeed || saved.feed === 7 || saved.feed === 6 || saved.feed === 5) this.legacyFeed = undefined;
         else if (saved.feed === 'canonical' || saved.feed === 4 || saved.feed === 3 || saved.feed === 2) this.legacyFeed = saved.feed;
         else this.legacyFeed = 1;
-        this.etag = this.legacyFeed === undefined && (this.options.url || saved.feed === 9 || saved.feed === 8) && typeof saved.etag === 'string' ? saved.etag : undefined;
-        this.etagFeed = !this.options.url && saved.feed === 8 ? 8 : 9;
+        this.etag = this.legacyFeed === undefined && (this.options.url || versionedFeed) && typeof saved.etag === 'string' ? saved.etag : undefined;
+        this.etagFeed = !this.options.url && versionedFeed ? saved.feed : 10;
       }
     } catch { /* A missing or damaged cache uses the packaged registry. */ }
     this.options.changed?.(this.current);
@@ -89,15 +90,16 @@ export class RegistrySync {
   private async refresh() {
     try {
       const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10000)]);
-      const request = (url: string, feed: 8 | 9) => (this.options.fetcher ?? fetch)(url, {
+      const request = (url: string, feed: RegistryFeed) => (this.options.fetcher ?? fetch)(url, {
         headers: this.etag && this.etagFeed === feed ? { 'If-None-Match': this.etag } : {}, redirect: 'error', signal
       });
-      let feed: 8 | 9 = 9;
+      let feed: RegistryFeed = 10;
       let response = await request(this.options.url ?? REGISTRY_URL, feed);
-      if (!this.options.url && response.status === 404) {
+      for (const previous of [9, 8] as const) {
+        if (this.options.url || response.status !== 404) break;
         await response.body?.cancel();
-        feed = 8;
-        response = await request(PREVIOUS_REGISTRY_URL, feed);
+        feed = previous;
+        response = await request(`https://grunt.run/v${feed}/registry.json`, feed);
       }
       if (response.status === 200) {
         const source = validateRegistry(await response.json());

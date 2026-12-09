@@ -322,6 +322,7 @@ export interface Adapter {
   signup?: string;
   model?: string;
   models?: string[];
+  trialOnly?: true;
   status?: 'active' | 'expiring' | 'inactive';
   expires?: string;
   // Optional page-by-page notes for the free signup: the controls to press and
@@ -424,7 +425,11 @@ export function modelGrades(source: string | Adapter, registry: Registry = bundl
   const records = registry.modelFamilies ?? bundledModels;
   return selectableModels(adapter).map(model => {
     const reading = adapter ? servedContextReading(adapter.id, model) : undefined;
-    return { model, verdict: gradeModel(model, records, reading?.stale ? undefined : reading?.tokens, reading?.stale) };
+    const verdict = gradeModel(model, records, reading?.stale ? undefined : reading?.tokens, reading?.stale);
+    if (adapter?.trialOnly && verdict.grade === 'admitted') {
+      return { model, verdict: { grade: 'trial', reason: 'served model benchmark unverified' } };
+    }
+    return { model, verdict };
   });
 }
 // True when a benchmark-qualified model on this adapter has a stale below-floor
@@ -432,7 +437,7 @@ export function modelGrades(source: string | Adapter, registry: Registry = bundl
 // before deciding admission (inference stays gated until context is confirmed).
 export function hasStaleContextRecheck(source: string | Adapter, registry: Registry = bundledRegistry): boolean {
   const adapter = typeof source === 'string' ? registry.adapters.find(entry => entry.id === source) : source;
-  if (!adapter) return false;
+  if (!adapter || adapter.trialOnly) return false;
   const records = registry.modelFamilies ?? bundledModels;
   return selectableModels(adapter).some(model => {
     const reading = servedContextReading(adapter.id, model);
@@ -483,6 +488,7 @@ export function releasedModelFeed(registry: Registry): Registry {
     listed.add(model);
   }
   const adapters = registry.adapters.flatMap(adapter => {
+    if (adapter.trialOnly) return [];
     const models = adapterModels(adapter).filter(model => listed.has(model));
     if (!models.length) return [];
     if (adapter.models) return [{ ...adapter, models, ...(adapter.model !== undefined ? { model: models.includes(adapter.model) ? adapter.model : models[0]! } : {}) }];
@@ -491,7 +497,7 @@ export function releasedModelFeed(registry: Registry): Registry {
   return { ...registry, modelFamilies: families.filter(record => record.aliases.length), adapters };
 }
 export const STATUSES = ['active', 'expiring', 'inactive'] as const;
-export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
+export const ADAPTER_FIELDS = ['id', 'kind', 'tier', 'weight', 'modalities', 'install', 'signup', 'model', 'models', 'trialOnly', 'status', 'expires', 'hints', 'declarative', 'declarativeApp'] as const;
 export const DECLARATIVE_FIELDS = [
   'baseUrl', 'apiPath', 'modelsEndpoint', 'zeroPriceCheck', 'stream', 'disclosure', 'policyVersion', 'policyUrl', 'name',
   'minContextLength', 'account', 'catalog', 'dailyQuotaError', 'publicContextOnly', 'directKeyPrefix',
@@ -742,6 +748,7 @@ export const ADAPTER_RULES = {
   signup: 'must be an https URL without credentials; required and public DNS only for a declarative adapter',
   model: `must be a non-blank string of at most ${MODEL_MAX} characters that the model gate does not reject; required for a declarative adapter; a single-model shipped adapter keeps its shipped model`,
   models: `must list 1 to ${MODELS_MAX} distinct models that the model gate does not reject`,
+  trialOnly: 'must be true on an experimental adapter when provided',
   status: `must be one of ${STATUSES.join(', ')}`,
   expires: 'must be a YYYY-MM-DD day; required for a declarative adapter',
   hints: `must be non-blank text of at most ${HINTS_MAX} characters; required for a declarative adapter`,
@@ -1264,6 +1271,7 @@ export function adapterErrors(value: unknown, families = bundledModels): Registr
   check(a.model === undefined || routable(a.model), 'model');
   check(a.models === undefined || Array.isArray(a.models) && a.models.length && a.models.length <= MODELS_MAX
     && a.models.every(routable) && (a.model === undefined || a.models.includes(a.model)) && new Set(a.models).size === a.models.length, 'models');
+  check(a.trialOnly === undefined || a.trialOnly === true && a.tier === 'experimental', 'trialOnly');
   check(a.status === undefined || STATUSES.includes(a.status as never), 'status');
   check(a.hints === undefined || hintsValid(a.hints), 'hints');
   check(a.expires === undefined || dayValid(a.expires), 'expires');
@@ -1743,7 +1751,7 @@ export function resolveRegistryMigrations(registry: Registry): Registry {
 
 // The legacy raw file and feeds keep the old descriptors for released clients.
 // V9 carries first-class OpenAI descriptors for routes that have completed the move.
-export function publishedV9Registry(registry: Registry): Registry {
+function publishedOpenAiRegistry(registry: Registry): Registry {
   const legacy = publishedRegistry(registry);
   const { adapters } = resolveRegistryMigrations(legacy);
   return validateRegistry({
@@ -1751,6 +1759,16 @@ export function publishedV9Registry(registry: Registry): Registry {
     published: new Date(Date.parse(legacy.published) + 1).toISOString(),
     adapters: legacy.adapters.map((adapter, index) => findBundledOpenAiRoute(adapter.id) ? adapters[index] : adapter)
   });
+}
+
+export function publishedV9Registry(registry: Registry): Registry {
+  return publishedOpenAiRegistry(projectPublishedRegistry(registry, adapter => !adapter.trialOnly));
+}
+
+// v10 readers enforce the experimental model gate on explicitly trial-only adapters.
+export function publishedV10Registry(registry: Registry): Registry {
+  const feed = publishedOpenAiRegistry(registry);
+  return { ...feed, published: new Date(Date.parse(feed.published) + 1).toISOString() };
 }
 
 function withoutRecords(registry: Registry): Registry {
@@ -1807,10 +1825,12 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     if (!output) throw new Error('Usage: tsx src/registry.ts <v8 feed> --publish-v9 <output>');
     writePublication(output, publishedV9Registry(registry));
   }
-  const gateFeed = process.argv.includes('--publish-v8');
+  const trialFeed = process.argv.includes('--publish-v10');
+  const gateFeed = trialFeed || process.argv.includes('--publish-v8');
   const admissionFeed = gateFeed || process.argv.includes('--publish-v7');
   const poolFeed = admissionFeed || process.argv.includes('--publish-v6');
-  const publishExtended = process.argv.indexOf(gateFeed ? '--publish-v8' : admissionFeed ? '--publish-v7' : poolFeed ? '--publish-v6' : '--publish-v5');
+  const publishExtended = process.argv.indexOf(trialFeed ? '--publish-v10' : gateFeed ? '--publish-v8'
+    : admissionFeed ? '--publish-v7' : poolFeed ? '--publish-v6' : '--publish-v5');
   if (publishExtended > 0) {
     const output = process.argv[publishExtended + 1];
     if (!output) throw new Error('Usage: tsx src/registry.ts <input> --publish-v5 <output>');
@@ -1818,12 +1838,13 @@ if (typeof GRUNT_DAEMON_BUNDLE === 'undefined' && process.argv[1] && import.meta
     const base = withMcpToolProxies(validateLegacyRegistry(data));
     const v5 = publishedV5Registry(admissionFeed ? { ...base, modelFamilies: bundledModels } : base, apps);
     const pooled = poolFeed ? publishedV6Registry(v5) : v5;
-    const feed = gateFeed ? pooled : projectPublishedRegistry(pooled, adapter => !requiresV8App(adapter));
+    const feed = projectPublishedRegistry(pooled, adapter => (trialFeed || !adapter.trialOnly)
+      && (gateFeed || !requiresV8App(adapter)));
     // A v7 cache upgrades to the v8 feed of the same publication.
     const projected = gateFeed ? validateRegistry({ ...feed, modelFamilies: bundledModels, published: new Date(Date.parse(feed.published) + 1).toISOString() })
       : admissionFeed ? validateRegistry(releasedModelFeed({ ...feed, modelFamilies: bundledModels }))
       : legacyLabels(withoutRecords(releasedModelFeed(feed)), poolFeed);
-    writePublication(output, projected);
+    writePublication(output, trialFeed ? publishedV10Registry(projected) : projected);
   }
   for (const [flag, project] of [
     ['--publish', publishedV4Registry], ['--publish-v3', publishedV3Registry],

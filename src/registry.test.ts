@@ -3,8 +3,9 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { preparePages, finishPages } from '../scripts/registry-pages.mjs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, nativeMcpToolProxy, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, publishedV9Registry, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
+import { DECLARATIVE_APP_INSTALL, DECLARATIVE_OPENAI_INSTALL, adapterErrors, admittedModels, bundledRegistry, candidateErrors, disabledAdapters, isDeclarativeAdapter, isDeclarativeAppAdapter, isSupportedAdapter, knownAdapters, modelGrades, nativeMcpToolProxy, previousCanonicalRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV5Registry, publishedV6Registry, publishedV9Registry, publishedV10Registry, releasedModelFeed, requiresV8App, resolveRegistryMigrations, validateLegacyRegistry, validateRegistry } from './registry.js';
 import type { Adapter, Registry } from './registry.js';
+import { dispatchGate, forgetServedContexts, noteServedContext } from './model-gate.js';
 import { recommendedAdapters, scoutRetired } from './local/routing.js';
 import { RegistrySync, REGISTRY_INTERVAL } from './local/registry.js';
 
@@ -225,6 +226,33 @@ it('publishes model APIs directly while preserving legacy pins and access contra
   expect(() => validateRegistry(substituted)).toThrow();
 });
 
+it('keeps the UnoRouter wire model on trial without changing the grade on other providers', () => {
+  const model = 'deepseek-v4.1-flash:free';
+  const unoRouter = bundledRegistry.adapters.find(adapter => adapter.id === 'unorouter')!;
+  expect(modelGrades(unoRouter)).toEqual([{ model, verdict: { grade: 'trial', reason: 'served model benchmark unverified' } }]);
+  expect(modelGrades('tokenharbor')).toEqual(expect.arrayContaining([
+    expect.objectContaining({ model, verdict: expect.objectContaining({ grade: 'admitted' }) })
+  ]));
+  expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels(unoRouter))).toEqual([]);
+  expect(dispatchGate.run({ allowExperimental: true }, () => admittedModels(unoRouter))).toEqual([model]);
+  expect(admittedModels(unoRouter)).toEqual([model]);
+  noteServedContext(unoRouter.id, model, 64_000);
+  try {
+    expect(modelGrades(unoRouter)[0]?.verdict.grade).toBe('rejected');
+  } finally {
+    forgetServedContexts();
+  }
+});
+
+it('publishes trial-only adapters only to clients that honor trial-only admission', () => {
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-12-09T10:00:00Z'));
+  const published = publishedV10Registry(bundledRegistry);
+  expect(published.adapters.find(adapter => adapter.id === 'unorouter')).toMatchObject({ trialOnly: true });
+  expect(publishedV9Registry(bundledRegistry).adapters.some(adapter => adapter.id === 'unorouter')).toBe(false);
+  expect(releasedModelFeed(bundledRegistry).adapters.some(adapter => adapter.id === 'unorouter')).toBe(false);
+  expect(Date.parse(published.published)).toBeGreaterThan(Date.parse(publishedV9Registry(bundledRegistry).published));
+});
+
 it('keeps the Darus model alias accepted by released validators while resolving the GatewayAI route', () => {
   const at = Date.parse('2026-12-01T16:00:00Z');
   for (const feed of [publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry]) {
@@ -305,10 +333,17 @@ it('incorporates live Fly registry updates and advances published past legacy da
   expect(Date.parse(bundledRegistry.published)).toBeGreaterThan(legacyFloor);
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
   expect((bundledRegistry.candidates ?? []).map(candidate => candidate.id)).toEqual([
-    'unorouter', 'ccode', 'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab', 'telnyx', 'vectoree', 'omi', 'copilot'
+    'ccode', 'inferbase', 'kyrune', 'tokenrouter', 'axforge', 'regolo', 'amd-tokenlab', 'telnyx', 'vectoree', 'omi', 'copilot'
   ]);
-  expect(bundledRegistry.candidates?.find(candidate => candidate.id === 'unorouter')?.models).toEqual(['deepseek-v4.1-flash:free']);
-  expect(bundledRegistry.adapters.some(adapter => adapter.id === 'unorouter')).toBe(false);
+  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'unorouter')).toMatchObject({
+    install: DECLARATIVE_OPENAI_INSTALL,
+    model: 'deepseek-v4.1-flash:free',
+    declarative: {
+      baseUrl: 'https://api.unorouter.com',
+      modelsEndpoint: '/v1/models',
+      quotaPolicy: { limits: [{ amount: 1, unit: 'requests', period: 'minute', scope: 'account' }] }
+    }
+  });
   expect(bundledRegistry.retired).toContain('alysis-code');
   for (const id of ['exaone', 'orcarouter']) {
     expect(bundledRegistry.retired).not.toContain(id);
@@ -825,7 +860,7 @@ it('leaves ended offers out of all feeds and the packaged copy while preserving 
 
 it('restores the legacy publication floor from Pages after withdrawal with the clock behind the cached feed', async () => {
   const site = await directory();
-  for (let version = 1; version <= 9; version++) await mkdir(join(site, `v${version}`));
+  for (let version = 1; version <= 10; version++) await mkdir(join(site, `v${version}`));
   const published = '2099-01-01T00:00:00.950Z';
   const retired = { published, adapters: [] };
   for (const path of ['registry.json', 'v1/registry', ...[2, 3, 4, 5, 6, 7].map(v => `v${v}/registry.json`)]) {
@@ -839,7 +874,7 @@ it('restores the legacy publication floor from Pages after withdrawal with the c
     headers.set(line.slice(0, split).trim(), line.slice(split + 1).trim());
   }
   await preparePages(site, async (path: string) => {
-    if (path === 'v9/registry.json') return new Response(null, { status: 404 });
+    if (path === 'v9/registry.json' || path === 'v10/registry.json') return new Response(null, { status: 404 });
     expect(path).toBe('v8/registry.json');
     return Response.json(bundledRegistry, { headers });
   });

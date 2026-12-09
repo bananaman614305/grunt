@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-09T03:49:29Z",
+  "published": "2026-12-09T07:30:22Z",
   "adapters": [
     {
       "id": "opencode",
@@ -280,6 +280,37 @@
       }
     },
     {
+      "id": "unorouter",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": ["text"],
+      "install": "declarative:openai",
+      "signup": "https://unorouter.com/en/consents?model=deepseek-v4.1-flash%3Afree",
+      "model": "deepseek-v4.1-flash:free",
+      "expires": "2027-01-08",
+      "trialOnly": true,
+      "hints": "Sign in to the existing account and grant all consents for the pinned free model. Open API Keys (/en/token). Reuse the newest enabled Grunt Free key, or create one named Grunt Free if none exists. In that key's row press Reveal and capture the revealed code directly into the vault. Use only the exact :free model. Do not add payment details, top up, or activate a paid plan.",
+      "declarative": {
+        "baseUrl": "https://api.unorouter.com",
+        "apiPath": "/v1/chat/completions",
+        "modelsEndpoint": "/v1/models",
+        "zeroPriceCheck": "none",
+        "stream": true,
+        "disclosure": "Prompts, tool definitions and tool results go to UnoRouter and the upstreams of deepseek-v4.1-flash:free. Upstreams may retain inputs or use them for training. Consent applies to this account and every API key it owns.",
+        "policyVersion": "2026-12-09",
+        "policyUrl": "https://unorouter.com/en/docs/platform/consents",
+        "name": "UnoRouter",
+        "setupKeyName": "Grunt Free",
+        "quotaPolicy": {
+          "refill": "provider-reported",
+          "limits": [{"amount": 1, "unit": "requests", "period": "minute", "scope": "account"}],
+          "detail": "UnoRouter documents one request per minute per account for each free model. The pinned route also returned HTTP 429 for an upstream hourly limit without a Retry-After header. The upstream allowance and reset time are unpublished.",
+          "documentation": "https://unorouter.com/en/blog/free-models-aggregated"
+        }
+      }
+    },
+    {
       "id": "cloudflare",
       "kind": "model",
       "tier": "experimental",
@@ -294,15 +325,6 @@
     }
   ],
   "candidates": [
-    {
-      "id": "unorouter",
-      "name": "UnoRouter",
-      "signup": "https://unorouter.com/en/consents?model=deepseek-v4.1-flash%3Afree",
-      "models": ["deepseek-v4.1-flash:free"],
-      "docs": "https://unorouter.com/en/docs/platform/consents",
-      "hints": "Sign in to the existing account first. Open the filtered consents page, grant consent for the pinned free model, then go to API Keys. Create a free key and capture it directly into the vault.",
-      "notes": "Squire reached the signed-in API Keys page after new key creation. Capture of the revealed key and its extract-only retry did not resolve storage. The free pinned route still needs a live call and coding tool qualification."
-    },
     {
       "id": "ccode",
       "name": "CCode CLI",

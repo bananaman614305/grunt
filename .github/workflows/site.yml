@@ -27,7 +27,7 @@ jobs:
         run: |
           pnpm exec tsx src/registry.ts registry/adapters.json
           rm -rf dist/site
-          mkdir -p dist/site/v1 dist/site/v2 dist/site/v3 dist/site/v4 dist/site/v5 dist/site/v6 dist/site/v7 dist/site/v8 dist/site/v9 dist/site/harnesses
+          mkdir -p dist/site/v1 dist/site/v2 dist/site/v3 dist/site/v4 dist/site/v5 dist/site/v6 dist/site/v7 dist/site/v8 dist/site/v9 dist/site/v10 dist/site/harnesses
           cp site/index.html site/harnesses.html site/404.html site/grunt.svg site/favicon.svg site/og.png site/CNAME dist/site/
           cp site/harnesses.html dist/site/harnesses/index.html
           touch dist/site/.nojekyll
@@ -52,6 +52,8 @@ jobs:
           pnpm exec tsx src/registry.ts dist/site/v8/registry.json
           pnpm exec tsx src/registry.ts dist/site/v8/registry.json --publish-v9 dist/site/v9/registry.json
           pnpm exec tsx src/registry.ts dist/site/v9/registry.json
+          pnpm exec tsx src/registry.ts registry/adapters.json --publish-v10 dist/site/v10/registry.json
+          pnpm exec tsx src/registry.ts dist/site/v10/registry.json
           echo '/v4/signals.json https://signals.grunt.run/v4/signals.json 302' > dist/site/_redirects
       - name: Check staged site
         run: |
@@ -72,6 +74,7 @@ jobs:
           test -f dist/site/v4/registry.json
           test -f dist/site/v5/registry.json
           test -f dist/site/v9/registry.json
+          test -f dist/site/v10/registry.json
           cmp -s dist/site/registry.json dist/site/v1/registry
       - name: Withdraw empty feeds rejected by legacy readers
         run: node scripts/registry-pages.mjs finish dist/site

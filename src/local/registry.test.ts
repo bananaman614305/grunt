@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { bundledRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV6Registry, publishedV9Registry } from '../registry.js';
+import { bundledRegistry, publishedRegistry, publishedV1Registry, publishedV2Registry, publishedV3Registry, publishedV4Registry, publishedV6Registry, publishedV10Registry } from '../registry.js';
 import type { Registry } from '../registry.js';
 import { REGISTRY_URL, RegistrySync } from './registry.js';
 
@@ -75,7 +75,7 @@ it('upgrades the previous default URL cache at the same publication time', async
 
 it('retains the last good newer pool, private cache and ETag after a stale response', async () => {
   const path = await directory(), cache = join(path, 'registry.json'), fresh = published(2000), changed = vi.fn();
-  const saved = JSON.stringify({ registry: fresh, etag: '"last-good"', feed: 9 });
+  const saved = JSON.stringify({ registry: fresh, etag: '"last-good"', feed: 10 });
   await writeFile(cache, saved, { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>(async () => Response.json(published(1000), { headers: { ETag: '"older"' } }));
   const sync = new RegistrySync({ directory: path, fetcher, changed });
@@ -86,25 +86,27 @@ it('retains the last good newer pool, private cache and ETag after a stale respo
   for (const [, options] of fetcher.mock.calls) expect(options?.headers).toEqual({ 'If-None-Match': '"last-good"' });
 });
 
-it('keeps a working v8 cache until v9 publishes without reusing its ETag across URLs', async () => {
+it('keeps a working v8 cache until v10 publishes without reusing its ETag across URLs', async () => {
   const path = await directory(), cache = join(path, 'registry.json');
   const older = published(2000, ['zro', 'tokenharbor', 'runcrate']);
-  const current = publishedV9Registry(older);
+  const current = publishedV10Registry(older);
   await writeFile(cache, JSON.stringify({ registry: older, etag: '"v8"', feed: 8 }), { mode: 0o600 });
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
     .mockResolvedValueOnce(new Response(null, { status: 304 }))
-    .mockResolvedValueOnce(Response.json(current, { headers: { ETag: '"v9"' } }));
+    .mockResolvedValueOnce(Response.json(current, { headers: { ETag: '"v10"' } }));
   const sync = new RegistrySync({ directory: path, fetcher });
   await sync.load();
   await sync.sync();
   expect(sync.current).toEqual(older);
   expect(fetcher.mock.calls[0]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
-  expect(fetcher.mock.calls[1]).toEqual(['https://grunt.run/v8/registry.json', expect.objectContaining({ headers: { 'If-None-Match': '"v8"' } })]);
+  expect(fetcher.mock.calls[1]).toEqual(['https://grunt.run/v9/registry.json', expect.objectContaining({ headers: {} })]);
+  expect(fetcher.mock.calls[2]).toEqual(['https://grunt.run/v8/registry.json', expect.objectContaining({ headers: { 'If-None-Match': '"v8"' } })]);
   await sync.sync();
   expect(sync.current).toEqual(current);
-  expect(fetcher.mock.calls[2]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
-  expect(JSON.parse(await readFile(cache, 'utf8'))).toMatchObject({ etag: '"v9"', feed: 9 });
+  expect(fetcher.mock.calls[3]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
+  expect(JSON.parse(await readFile(cache, 'utf8'))).toMatchObject({ etag: '"v10"', feed: 10 });
 });
 
 it('refuses changed data at an existing publication timestamp without adopting its ETag', async () => {
@@ -150,7 +152,7 @@ it('accepts a later revocation and persists it through an offline restart', asyn
 });
 
 it('syncs the canonical registry with ETags', async () => {
-  expect(REGISTRY_URL).toBe('https://grunt.run/v9/registry.json');
+  expect(REGISTRY_URL).toBe('https://grunt.run/v10/registry.json');
   const path = await directory(), fresh = published(1000);
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json(fresh, { headers: { ETag: '"github-raw"' } }))
@@ -179,7 +181,7 @@ it('upgrades the previous pool cache to the admission feed without sending its E
   expect(fetcher.mock.calls[0]).toEqual([REGISTRY_URL, expect.objectContaining({ headers: {} })]);
   expect(sync.current).toEqual(extended);
   expect(sync.enabled.find(adapter => adapter.id === 'kilo')?.models).toEqual(models);
-  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 9, etag: '"v6"' });
+  expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 10, etag: '"v6"' });
 });
 
 it('applies successive Kilo promotions when the input timestamp is unchanged', async () => {
@@ -216,6 +218,6 @@ it.each([publishedV1Registry, publishedV2Registry, publishedV3Registry, publishe
     await sync.sync();
     expect(fetcher.mock.calls[0]![1]?.headers).toEqual({});
     expect(sync.current).toEqual(canonical);
-    expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 9, etag: '"current"' });
+    expect(JSON.parse(await readFile(join(path, 'registry.json'), 'utf8'))).toMatchObject({ feed: 10, etag: '"current"' });
   }
 );
