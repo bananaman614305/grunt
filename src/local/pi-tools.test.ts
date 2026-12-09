@@ -602,4 +602,40 @@ describe('pi-outline and pi-tools', () => {
     expect(tools.get('read')?.promptGuidelines.join(' ')).toContain('LINE:HASH');
     expect(tools.get('edit')?.promptGuidelines.join(' ')).toContain('startRef');
   });
+
+  it('preserves blank lines across CR/LF boundaries and EOF no-newline state on deletion with matching refreshed anchors', async () => {
+    const dir = await makeTempDir('grunt-pi-delete-eol-');
+    const ctx = { cwd: dir, model: { provider: 'grunt' } };
+    const readTool = createReadToolDefinition({ cwd: dir });
+    const editTool = createEditToolDefinition({ cwd: dir });
+
+    // Case 1: deleting `remove` from `one\rremove\n\nthree\n` must preserve the blank line and match fresh read anchors.
+    await writeFile(join(dir, 'cr-blank.txt'), 'one\rremove\n\nthree\n', 'utf8');
+    const crEditRes = await editTool.execute('d1', {
+      path: 'cr-blank.txt',
+      edits: [{ op: 'delete', startRef: `2:${hashLine('remove')}` }],
+    }, undefined, undefined, ctx);
+    expect(crEditRes.isError).toBeUndefined();
+    const crEditText = (crEditRes.content[0] as { text: string }).text;
+    const crFreshRead = ((await readTool.execute('r1', { path: 'cr-blank.txt' }, undefined, undefined, ctx)).content[0] as { text: string }).text;
+    expect(crFreshRead).toBe([
+      `1:${hashLine('one')}|one`,
+      `2:${hashLine('')}|`,
+      `3:${hashLine('three')}|three`,
+    ].join('\n'));
+    expect(crEditText).toContain(crFreshRead);
+
+    // Case 2: deleting last line `two` from `one\r\ntwo` must not introduce a trailing newline and must match fresh read anchors.
+    await writeFile(join(dir, 'no-eof-nl.txt'), 'one\r\ntwo', 'utf8');
+    const eofEditRes = await editTool.execute('d2', {
+      path: 'no-eof-nl.txt',
+      edits: [{ op: 'delete', startRef: `2:${hashLine('two')}` }],
+    }, undefined, undefined, ctx);
+    expect(eofEditRes.isError).toBeUndefined();
+    expect(await readFile(join(dir, 'no-eof-nl.txt'), 'utf8')).toBe('one');
+    const eofEditText = (eofEditRes.content[0] as { text: string }).text;
+    const eofFreshRead = ((await readTool.execute('r2', { path: 'no-eof-nl.txt' }, undefined, undefined, ctx)).content[0] as { text: string }).text;
+    expect(eofFreshRead).toBe(`1:${hashLine('one')}|one`);
+    expect(eofEditText).toContain(eofFreshRead);
+  });
 });

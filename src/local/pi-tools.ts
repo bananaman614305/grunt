@@ -519,6 +519,8 @@ function applyHashEdits(
   }
 
   // Apply bottom-to-top, preserving exact line endings on every untouched line.
+  const originalLength = records.length;
+  const originalEndedWithoutNewline = originalLength > 0 && records[originalLength - 1]!.eol === '';
   const nextRecords = records.map(rec => ({ ...rec }));
   const orderedDesc = [...orderedAsc].reverse();
   for (const edit of orderedDesc) {
@@ -538,6 +540,9 @@ function applyHashEdits(
       }
     } else if (edit.op === 'delete') {
       nextRecords.splice(edit.startLine - 1, edit.endLine - edit.startLine + 1);
+      if (edit.endLine === originalLength && originalEndedWithoutNewline && nextRecords.length > 0) {
+        nextRecords[nextRecords.length - 1]!.eol = '';
+      }
     } else {
       const firstEol = nextRecords[edit.startLine - 1]!.eol;
       const lastEol = nextRecords[edit.endLine - 1]!.eol;
@@ -547,6 +552,13 @@ function applyHashEdits(
         eol: idx === edit.newLines.length - 1 ? lastEol : midEol,
       }));
       nextRecords.splice(edit.startLine - 1, edit.endLine - edit.startLine + 1, ...replaced);
+    }
+  }
+
+  // Prevent a lone CR separator from merging with a following blank LF line into a single CRLF.
+  for (let i = 0; i < nextRecords.length - 1; i++) {
+    if (nextRecords[i]!.eol === '\r' && nextRecords[i + 1]!.text === '' && nextRecords[i + 1]!.eol === '\n') {
+      nextRecords[i]!.eol = '\r\n';
     }
   }
 
@@ -684,7 +696,10 @@ function applyLegacyEdits(
       ? '\r\n'
       : '\n';
     const replacement = localEol === '\r\n' ? m.newText.replace(/\n/g, '\r\n') : m.newText;
-    next = next.slice(0, m.origStart) + replacement + next.slice(m.origEnd);
+    const prefix = next.slice(0, m.origStart);
+    const suffix = next.slice(m.origEnd);
+    const bridge = prefix.endsWith('\r') && (replacement + suffix).startsWith('\n') ? '\n' : '';
+    next = prefix + bridge + replacement + suffix;
   }
   return { ok: true, newBody: next };
 }
