@@ -84,6 +84,7 @@ const DEFAULT_FETCH_CHARS = 6000;
 const GRUNT_TOOLS = ['look', 'web_search', 'web_fetch'];
 const RESUME_BACKOFF_BASE_MS = 5000;
 const RESUME_BACKOFF_MAX_MS = 45000;
+const ROUTE_RECHECK_MS = 30000;
 
 function sleepMs(ms, signal) {
   if (ms <= 0 || signal?.aborted) return Promise.resolve();
@@ -580,13 +581,12 @@ async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromp
       .filter(source => !isSizeIncompatible(source, minPromptTokens, minPromptBytes))
       .flatMap(source => [source?.retryAt, source?.toolRetryAt])
       .filter(time => Number.isFinite(time) && time > now));
-    // Node timers cannot represent waits above this limit. Split long waits without polling.
+    // A cooldown only predicts when that route can recover. Another route can
+    // become ready without publishing a deadline, including after a daemon restart.
     const nextCheck = ready
       ? minResumeAt
-      : Math.max(Number.isFinite(retryAt) ? retryAt : now + 30000, minResumeAt);
-    while (!signal.aborted && Date.now() < nextCheck) {
-      await sleepMs(Math.min(nextCheck - Date.now(), 2147483647), signal);
-    }
+      : Math.max(Math.min(retryAt, now + ROUTE_RECHECK_MS), minResumeAt);
+    await sleepMs(nextCheck - now, signal);
   }
   return false;
 }

@@ -478,12 +478,48 @@ it.each([
     signal: new AbortController().signal, hasPendingMessages: () => false
   });
   await vi.advanceTimersByTimeAsync(90_999);
-  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(fetcher).toHaveBeenCalledTimes(4);
   expect(sendUserMessage).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1);
   await resume;
-  expect(fetcher).toHaveBeenCalledTimes(2);
+  expect(fetcher).toHaveBeenCalledTimes(5);
   expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
+});
+
+it('Pi rechecks for a scored route while another route still has a long cooldown', async () => {
+  vi.useFakeTimers({ now: 1_000_000 });
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-early-recovery-'));
+  const path = join(dir, 'grunt-session.mjs');
+  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(pathToFileURL(path).href) as { default: (pi: Record<string, unknown>) => void };
+  const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
+  const sendUserMessage = vi.fn();
+  mod.default({ sendUserMessage, on: (event: string, handler: (...args: unknown[]) => Promise<void>) => handlers.set(event, handler) });
+  const midnight = Date.now() + 20 * 60 * 60 * 1000;
+  const availableAt = Date.now() + 45_000;
+  const fetcher = vi.fn(async () => Response.json({ sources: [
+    { id: 'opencode', toolRoutable: false, retryAt: midnight },
+    { id: 'zro', toolRoutable: Date.now() >= availableAt, admission: { grade: 'admitted' } },
+    { id: 'trial', toolRoutable: true, admission: { grade: 'experimental' } }
+  ] }));
+  vi.stubGlobal('fetch', fetcher);
+  const controller = new AbortController();
+  const resume = handlers.get('agent_end')!({ messages: [{
+    role: 'assistant', provider: 'grunt', stopReason: 'error',
+    errorMessage: '429: {"type":"server_error","code":"quota","message":"No tool-capable adapter is available for a request with function tools; finish setup or retry after quota resets. Pi needs a scored model to continue","request_bytes":108698}'
+  }] }, {
+    model: { provider: 'grunt', baseUrl: 'http://127.0.0.1:8788/v1' }, signal: controller.signal, hasPendingMessages: () => false
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(sendUserMessage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith('Providers are back. Continue where you left off.', { deliverAs: 'steer' });
+  } finally {
+    controller.abort();
+    await resume;
+  }
 });
 
 it('Pi keeps retrying past ten minutes, respecting route readiness and resetting backoff on progress', async () => {
