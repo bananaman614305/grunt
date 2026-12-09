@@ -60,6 +60,8 @@ const attemptSummary = (): DiagnosticAttemptSummary => ({
 
 const evictionPriority = "CASE WHEN incident=1 THEN 2 WHEN type='route.skip' THEN 0 ELSE 1 END";
 const requestLifecycleMarkers = "type IN ('request.start','request.finish')";
+const userAttemptMarkers = `type IN ('attempt.start','attempt.finish') AND CASE WHEN json_valid(data)
+  THEN json_extract(data,'$.kind')='user' AND json_extract(data,'$.attemptId') IS NOT NULL END`;
 const diagnosticBatchSize = 64;
 const maxInFlightRequests = 64;
 const maxInFlightEvents = 64;
@@ -103,18 +105,23 @@ async function initializeIncidentRetention(tx: Transaction) {
 
 async function pruneDiagnosticEvents(tx: Transaction, cutoff: number, maxEvents: number) {
   await tx.execute({ sql: 'DELETE FROM diagnostic_events WHERE at<?', args: [cutoff] });
-  // Reserve room inside the raw cap for recent starts and finishes, including
-  // starts that commit before their finish. Leave room for other events.
+  // Keep recent starts and finishes even when older incidents fill the raw
+  // cap. Give user attempts their own reserve so request markers and
+  // maintenance churn cannot evict all of their attempt records.
   const lifecycleReserve = Math.min(1024, Math.max(0, maxEvents - 1), Math.max(2, Math.floor(maxEvents / 10)));
+  const attemptReserve = Math.min(lifecycleReserve, Math.max(0, maxEvents - lifecycleReserve - 1));
   await tx.execute({ sql: `
     DELETE FROM diagnostic_events WHERE seq IN (
       SELECT seq FROM diagnostic_events WHERE seq NOT IN (
         SELECT seq FROM diagnostic_events WHERE ${requestLifecycleMarkers} ORDER BY seq DESC LIMIT ?
       )
+      AND seq NOT IN (
+        SELECT seq FROM diagnostic_events WHERE ${userAttemptMarkers} ORDER BY seq DESC LIMIT ?
+      )
       ORDER BY ${evictionPriority},seq
       LIMIT max(0,(SELECT count(*) FROM diagnostic_events)-?)
     )
-  `, args: [lifecycleReserve, maxEvents] });
+  `, args: [lifecycleReserve, attemptReserve, maxEvents] });
 }
 
 export class DiagnosticsStore {
@@ -177,6 +184,7 @@ export class DiagnosticsStore {
           CREATE INDEX IF NOT EXISTS diagnostic_events_time ON diagnostic_events(at);
           CREATE INDEX IF NOT EXISTS diagnostic_events_source ON diagnostic_events(source,seq);
           CREATE INDEX IF NOT EXISTS diagnostic_events_request_lifecycle ON diagnostic_events(seq) WHERE ${requestLifecycleMarkers};
+          CREATE INDEX IF NOT EXISTS diagnostic_events_user_attempt_lifecycle ON diagnostic_events(seq) WHERE ${userAttemptMarkers};
           ${diagnosticMetricSchema}`);
         const tx = await db!.transaction('write');
         try {

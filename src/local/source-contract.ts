@@ -547,6 +547,13 @@ export function completionEnding(finish: unknown, usage: unknown, toolCalls: boo
 
 export interface Completion { servedModel?: string; free?: boolean; text: string; reasoning?: string; calls?: ToolCall[]; finishReason?: 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'function_call'; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; reasoningTokens?: number; diagnostics?: SafeDiagnosticMetadata }
 
+// Measure the assistant text and tool payload once, independent of API framing.
+export function completionResponseBytes(completion: Completion, textBytes = Buffer.byteLength(completion.text)): number {
+  return (completion.calls ?? []).reduce((bytes, call) => bytes
+    + Buffer.byteLength(call.function.name)
+    + Buffer.byteLength(call.customInput ?? call.function.arguments), textBytes);
+}
+
 export function observeRequestInput(request: ModelRequest) {
   const current = currentDiagnosticContext();
   current?.sink?.record({ version: 1, id: randomUUID(), at: Date.now(), type: 'request.input',

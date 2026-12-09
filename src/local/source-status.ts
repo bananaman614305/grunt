@@ -2,7 +2,7 @@ import { evidence, posterior, type Speed } from './bandit.js';
 import { admittedModels, bundledRegistry, selectableModels, type Registry } from '../registry.js';
 import { dispatchGate } from '../model-gate.js';
 import type { Completion, ErrorCode, ModelRequest, QuotaWindow, Source } from './source-contract.js';
-import { CatalogSizeRefusal, SourceError, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens } from './source-contract.js';
+import { CatalogSizeRefusal, SourceError, completionResponseBytes, estimatedInputTokens, answeredModel, needsFunctionTools, toolCapable, endingOf, guardToolCalls, isProviderDeadlineFailure, preservePiLengthStop, validCachedInputTokens } from './source-contract.js';
 import { acceptRoutingCompletion, routingOutputProgress, withAttemptStream } from './attempt-context.js';
 import type { ObservedQuota, providerQuotaPolicy, SellerQuota } from './quota-policy.js';
 import type { MaintenanceEntry } from './maintenance.js';
@@ -687,7 +687,7 @@ export class SourceStatus {
             request.expectedFunctionCall?.name ? call.function.name === request.expectedFunctionCall.name
               : request.tools.some(tool => tool.type === 'function' && (tool.function as { name?: string })?.name === call.function.name)) } : {}),
           outcome: signal.aborted ? 'cancelled' : 'passed', durationMs: Math.max(0, performance.now() - startedMono),
-          responseBytes: Buffer.byteLength(result.text),
+          responseBytes: completionResponseBytes(result),
           ...(lastProgressAt === undefined ? {} : { lastProgressAt }),
           ...(model ? { model } : {}),
           ...(typeof result.free === 'boolean' ? { free: result.free } : {}),

@@ -7,7 +7,7 @@ import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { codexProjectPrefix, housekeeping, taskTurns, userText } from './harness.js';
-import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, clientTextBlocks, effectiveReasoningEffort, endingOf, estimatedRequestBytes, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, isHostedSearchToolType, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
+import { PoolExhaustedError, REASONING_EFFORTS, RequestError, SourceError, answeredBy, answeredModel, clientTextBlocks, completionResponseBytes, effectiveReasoningEffort, endingOf, estimatedRequestBytes, extractCachedInputTokens, extractReasoningText, extractReasoningTokens, isHostedSearchToolType, messageText, needsFunctionTools, observeRequestInput, validCachedInputTokens, validReasoningTokens } from './source-contract.js';
 import { currentStreamReplyId, takeBufferedStreamReasoning } from './attempt-context.js';
 import { AccountParkingError } from './provider-error.js';
 import type { Sources } from './source.js';
@@ -775,7 +775,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
             if (completionError !== undefined) throw completionError;
             signal.throwIfAborted();
             const completion = completionResult!;
-            if (context) context.responseBytes = Buffer.byteLength(completion.text);
+            if (context) context.responseBytes = completionResponseBytes(completion);
             replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
             const result = encode(completion, request.model, api, request.responseNamespaces);
             if (api === 'responses' && typeof result.id === 'string') rememberResponseSession(result.id, request);
@@ -825,7 +825,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
               if (!emittedReasoning && typeof completionResult.reasoning === 'string' && completionResult.reasoning.length > 0) {
                 await writeChunk({ reasoning_content: completionResult.reasoning });
               }
-              if (context) context.responseBytes = Buffer.byteLength(completionResult.text);
+              if (context) context.responseBytes = completionResponseBytes(completionResult, context.responseBytes);
               for (let index = 0; index < (completionResult.calls?.length ?? 0); index++) {
                 await writeChunk({ tool_calls: [{ ...completionResult.calls![index]!, index }] });
               }
@@ -849,7 +849,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
                 await stream.writeSSE({ event: 'error', data: JSON.stringify({ type: 'error', error: { type: 'api_error', message: err.message } }) });
                 return;
               }
-              if (context) context.responseBytes = Buffer.byteLength(completionResult.text);
+              if (context) context.responseBytes = completionResponseBytes(completionResult, context.responseBytes);
               await stream.writeSSE({ event: 'content_block_stop', data: JSON.stringify({ type: 'content_block_stop', index: 0 }) });
               for (let i = 0; i < (completionResult.calls?.length ?? 0); i++) {
                 const call = completionResult.calls![i]!, index = i + 1;
@@ -879,7 +879,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
                 await push('error', { type: 'error', code: err.code, message: err.message });
                 return;
               }
-              if (context) context.responseBytes = Buffer.byteLength(completionResult.text);
+              if (context) context.responseBytes = completionResponseBytes(completionResult);
               const status = completionResult.finishReason === 'length' ? 'incomplete' : 'completed';
               const part = { type: 'output_text', text: completionResult.text, annotations: [] };
               const msgItem = { id: msgId, type: 'message', status, role: 'assistant', content: [part] };
@@ -907,7 +907,7 @@ export function createLocalApp(sources: Sources, options: { cwd?: string; port?:
         }
         const completion = await complete(signal);
         signal.throwIfAborted();
-        if (context) context.responseBytes = Buffer.byteLength(completion.text);
+        if (context) context.responseBytes = completionResponseBytes(completion);
         replyHeaders(answeredBy.get(completion), answeredModel.get(completion));
         const result = encode(completion, request.model, api, request.responseNamespaces);
         if (api === 'responses' && typeof result.id === 'string') rememberResponseSession(result.id, request);

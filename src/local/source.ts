@@ -28,6 +28,7 @@ import {
   SourceError,
   answeredBy,
   canReplay,
+  completionResponseBytes,
   failureLabel,
   effectiveReasoningEffort,
   estimatedInputTokens,
@@ -639,7 +640,7 @@ export class Sources {
           this.diagnostics?.record({ ...base, id: randomUUID(), at: Date.now(), type: 'request.output', source });
         }
         if (!parent?.requestRecorded) this.diagnostics?.record({ ...base, id: randomUUID(), at: Date.now(), type: 'request.finish', outcome: signal.aborted ? 'cancelled' : 'passed', durationMs: Math.max(0, performance.now() - startedMono),
-          ...(source ? { source } : {}), responseBytes: Buffer.byteLength(result.text), ...(result.finishReason === 'length' ? { failureReason: 'length' as const } : {}),
+          ...(source ? { source } : {}), responseBytes: completionResponseBytes(result), ...(result.finishReason === 'length' ? { failureReason: 'length' as const } : {}),
           ...(result.inputTokens === undefined ? {} : { inputTokens: result.inputTokens }), ...(result.outputTokens === undefined ? {} : { outputTokens: result.outputTokens }) });
         return result;
       } catch (error) {
