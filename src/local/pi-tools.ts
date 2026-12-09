@@ -540,9 +540,6 @@ function applyHashEdits(
       }
     } else if (edit.op === 'delete') {
       nextRecords.splice(edit.startLine - 1, edit.endLine - edit.startLine + 1);
-      if (edit.endLine === originalLength && originalEndedWithoutNewline && nextRecords.length > 0) {
-        nextRecords[nextRecords.length - 1]!.eol = '';
-      }
     } else {
       const firstEol = nextRecords[edit.startLine - 1]!.eol;
       const lastEol = nextRecords[edit.endLine - 1]!.eol;
@@ -552,6 +549,18 @@ function applyHashEdits(
         eol: idx === edit.newLines.length - 1 ? lastEol : midEol,
       }));
       nextRecords.splice(edit.startLine - 1, edit.endLine - edit.startLine + 1, ...replaced);
+    }
+  }
+
+  // Apply EOF newline preservation after the entire batch completes, while retaining a
+  // separator when the surviving final line is blank so it cannot vanish on re-read.
+  const originalFinalDeleted = orderedAsc.some(e => e.op === 'delete' && e.endLine === originalLength);
+  if (nextRecords.length > 0) {
+    const tail = nextRecords[nextRecords.length - 1]!;
+    if (tail.text === '' && tail.eol === '') {
+      tail.eol = dominantEol;
+    } else if (originalEndedWithoutNewline && originalFinalDeleted && tail.text !== '') {
+      tail.eol = '';
     }
   }
 
@@ -688,18 +697,26 @@ function applyLegacyEdits(
     }
   }
 
-  let next = rawBody;
-  for (let i = matched.length - 1; i >= 0; i--) {
-    const m = matched[i]!;
-    const slice = next.slice(m.origStart, m.origEnd);
+  const pieces: string[] = [];
+  let cursor = 0;
+  for (const m of matched) {
+    if (m.origStart > cursor) pieces.push(rawBody.slice(cursor, m.origStart));
+    const slice = rawBody.slice(m.origStart, m.origEnd);
     const localEol = detectLineEnding(slice) === '\r\n' || (!slice.includes('\n') && dominantEol === '\r\n')
       ? '\r\n'
       : '\n';
     const replacement = localEol === '\r\n' ? m.newText.replace(/\n/g, '\r\n') : m.newText;
-    const prefix = next.slice(0, m.origStart);
-    const suffix = next.slice(m.origEnd);
-    const bridge = prefix.endsWith('\r') && (replacement + suffix).startsWith('\n') ? '\n' : '';
-    next = prefix + bridge + replacement + suffix;
+    if (replacement.length > 0) pieces.push(replacement);
+    cursor = m.origEnd;
+  }
+  if (cursor < rawBody.length) pieces.push(rawBody.slice(cursor));
+
+  let next = '';
+  for (const piece of pieces) {
+    if (next.endsWith('\r') && piece.startsWith('\n')) {
+      next += '\n';
+    }
+    next += piece;
   }
   return { ok: true, newBody: next };
 }

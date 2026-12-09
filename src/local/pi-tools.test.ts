@@ -637,5 +637,49 @@ describe('pi-outline and pi-tools', () => {
     const eofFreshRead = ((await readTool.execute('r2', { path: 'no-eof-nl.txt' }, undefined, undefined, ctx)).content[0] as { text: string }).text;
     expect(eofFreshRead).toBe(`1:${hashLine('one')}|one`);
     expect(eofEditText).toContain(eofFreshRead);
+
+    // Case 3: deleting `two` from `one\n\ntwo` retains the separator needed for the surviving blank line and matches fresh read anchors.
+    await writeFile(join(dir, 'blank-before-eof.txt'), 'one\n\ntwo', 'utf8');
+    const blankEofRes = await editTool.execute('d3', {
+      path: 'blank-before-eof.txt',
+      edits: [{ op: 'delete', startRef: `3:${hashLine('two')}` }],
+    }, undefined, undefined, ctx);
+    expect(blankEofRes.isError).toBeUndefined();
+    expect(await readFile(join(dir, 'blank-before-eof.txt'), 'utf8')).toBe('one\n\n');
+    const blankEofText = (blankEofRes.content[0] as { text: string }).text;
+    const blankFreshRead = ((await readTool.execute('r3', { path: 'blank-before-eof.txt' }, undefined, undefined, ctx)).content[0] as { text: string }).text;
+    expect(blankFreshRead).toBe([
+      `1:${hashLine('one')}|one`,
+      `2:${hashLine('')}|`,
+    ].join('\n'));
+    expect(blankEofText).toContain(blankFreshRead);
+
+    // Case 4: deleting `two` and `three` from `one\ntwo\nthree` in separate batch operations preserves no trailing newline.
+    await writeFile(join(dir, 'batch-eof-nl.txt'), 'one\ntwo\nthree', 'utf8');
+    const batchEofRes = await editTool.execute('d4', {
+      path: 'batch-eof-nl.txt',
+      edits: [
+        { op: 'delete', startRef: `2:${hashLine('two')}` },
+        { op: 'delete', startRef: `3:${hashLine('three')}` },
+      ],
+    }, undefined, undefined, ctx);
+    expect(batchEofRes.isError).toBeUndefined();
+    expect(await readFile(join(dir, 'batch-eof-nl.txt'), 'utf8')).toBe('one');
+    const batchEofText = (batchEofRes.content[0] as { text: string }).text;
+    const batchFreshRead = ((await readTool.execute('r4', { path: 'batch-eof-nl.txt' }, undefined, undefined, ctx)).content[0] as { text: string }).text;
+    expect(batchFreshRead).toBe(`1:${hashLine('one')}|one`);
+    expect(batchEofText).toContain(batchFreshRead);
+
+    // Case 5: adjacent legacy edits on `a\rX\nb` replacing `a\n` -> `A` and deleting `X` write `A\nb` without an extra blank line.
+    await writeFile(join(dir, 'legacy-adjacent.txt'), 'a\rX\nb', 'utf8');
+    const legacyAdjRes = await editTool.execute('d5', {
+      path: 'legacy-adjacent.txt',
+      edits: [
+        { oldText: 'a\n', newText: 'A' },
+        { oldText: 'X', newText: '' },
+      ],
+    }, undefined, undefined, ctx);
+    expect(legacyAdjRes.isError).toBeUndefined();
+    expect(await readFile(join(dir, 'legacy-adjacent.txt'), 'utf8')).toBe('A\nb');
   });
 });
