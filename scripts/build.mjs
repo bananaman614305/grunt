@@ -48,6 +48,8 @@ const { bundlePiAudit, PI_AUDIT_MODULE_FILE } = await import('../dist/local/pi-a
 await writeFile(`dist/local/${PI_AUDIT_MODULE_FILE}`, await bundlePiAudit());
 const { bundlePiContext, PI_CONTEXT_MODULE_FILE } = await import('../dist/local/pi-context-bundle.js');
 await writeFile(`dist/local/${PI_CONTEXT_MODULE_FILE}`, await bundlePiContext());
+const { bundlePiReceipts, PI_RECEIPTS_MODULE_FILE } = await import('../dist/local/pi-receipts-bundle.js');
+await writeFile(`dist/local/${PI_RECEIPTS_MODULE_FILE}`, await bundlePiReceipts());
 
 await mkdir('dist/registry', { recursive: true });
 await copyFile('registry/models.json', 'dist/registry/models.json');

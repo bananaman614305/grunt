@@ -368,7 +368,7 @@ export function createPiContext() {
       pending.set(event.toolCallId, { path, key, fingerprint: version, snapshot });
     },
 
-    async toolResult(event: ToolResult, ctx: Context) {
+    async toolResult(event: ToolResult, ctx: Context, reservedBytes = 0) {
       if (ctx.model?.provider !== 'grunt') return;
       if (event.toolName === 'edit' || event.toolName === 'write') {
         diffDirty = true;
@@ -390,7 +390,7 @@ export function createPiContext() {
       const before = pending.get(event.toolCallId);
       const original = toolText(event.content);
       const limits = isRead ? readLimits(event.input) : { bytes: BASH_BYTES, lines: Infinity };
-      const maxBytes = Math.min(limits.bytes, batchCallBytes);
+      const maxBytes = Math.max(0, Math.min(limits.bytes, batchCallBytes) - reservedBytes);
       const maxLines = limits.lines;
       const textRead = isRead && !event.isError && event.content.every(part => part.type === 'text')
         && !original.startsWith('Read image file [');
