@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-08T15:15:02Z",
+  "published": "2026-12-09T03:49:29Z",
   "adapters": [
     {
       "id": "opencode",
@@ -26,7 +26,7 @@
         "image"
       ],
       "install": "builtin:kilo",
-      "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+      "model": "particle-ai/particle-1:free"
     },
     {
       "id": "zro",

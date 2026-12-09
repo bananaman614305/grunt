@@ -35,9 +35,16 @@ describe('model gate', () => {
     expect(gradeModel('deepseek/deepseek-v4-pro', bundledModels).grade).toBe('trial');
   });
 
-  it('admits at the margin and rejects below it', () => {
+  it('preserves the Terminal-Bench 4.1 cutoff and scales the margin to other boards', () => {
     expect(gradeModel('edge', [scored('Edge', 28.5)]).grade).toBe('admitted');
-    expect(gradeModel('weak', [scored('Weak', 28.4)])).toMatchObject({ grade: 'rejected', reason: expect.stringContaining('more than 10 points below') });
+    expect(gradeModel('weak', [scored('Weak', 28.4)])).toMatchObject({
+      grade: 'rejected', reason: 'terminal-bench 28.4 is below the required share (about 74.03%) of DeepSeek V4.1 Flash (38.5)'
+    });
+    const otherBoard = scored('Other Board', 67.07);
+    otherBoard.benchmark = { ...otherBoard.benchmark!, board: 'terminal-bench-2.1', reference: 90.6 };
+    expect(gradeModel('other-board', [otherBoard]).grade).toBe('admitted');
+    otherBoard.benchmark.score = 67.06;
+    expect(gradeModel('other-board', [otherBoard]).grade).toBe('rejected');
     expect(gradeModel('deepseek/deepseek-v4-pro-0813', bundledModels).grade).toBe('rejected');
   });
 
@@ -121,9 +128,13 @@ describe('model gate', () => {
     expect(validateRegistry(JSON.parse(JSON.stringify(feed)))).toEqual(bundledRegistry);
     expect(() => validateRegistry({ ...feed, versionedModelFamilies: null })).toThrow('Invalid model records');
     const models = validateRegistry(feed).modelFamilies!;
-    expect(gradeModel('particle-ai/particle-1:free', models)).toMatchObject({ grade: 'rejected', reason: expect.stringContaining('90.6') });
+    expect(gradeModel('particle-ai/particle-1:free', models)).toMatchObject({ grade: 'admitted', reason: expect.stringContaining('90.6') });
     expect(gradeModel('upstage/solar-mini-4-5:free', models)).toMatchObject({ grade: 'admitted', reason: expect.stringContaining('90.6') });
     expect(gradeModel('baidu/ernie-5.5-flash-preview:free', models)).toMatchObject({ grade: 'admitted', reason: expect.stringContaining('42.3') });
+  });
+
+  it('admits the Particle 1 pin for automatic Kilo dispatch', () => {
+    expect(dispatchGate.run({ allowExperimental: false }, () => admittedModels('kilo'))).toEqual(['particle-ai/particle-1:free']);
   });
 
   it('keeps trial models out of feeds for clients that give every listed model full weight', () => {
