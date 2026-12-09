@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DECLARATIVE_APP_INSTALL, isDeclarativeAppAdapter } from '../registry.js';
 import type { DeclarativeAppAdapter, DeclarativeAppAuth, DeclarativeAppConfig, DeclarativeAppTransport } from '../registry.js';
 import { createLocalApp } from './api.js';
-import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, readAppHomeOutput } from './app-sandbox.js';
+import { appSandboxPaths, cleanAppSandbox, detectSandboxBackend, prepareAppDirectories, readAppHomeOutput, readAppState, writeAppState } from './app-sandbox.js';
 import type { SandboxBackend } from './app-sandbox.js';
 import { declarativeAppDataSharingPolicy, recordDataSharingConsent } from './data-sharing.js';
 import { DeclarativeApp, isDeclarativeAppBackedOff, setupDeclarativeApp } from './declarative-app.js';
@@ -274,6 +274,80 @@ it.each([
   'http://user@127.0.0.1:8080', 'http://127.0.0.1:8080/path', 'http://127.0.0.1'
 ])('refuses a non-loopback HTTP origin: %s', origin => {
   expect(loopbackHttpOrigin(origin)).toBeUndefined();
+});
+
+it.skipIf(!realBwrap)('Reproduction hermes-fingerprint-1: upgrades once for concurrent completions and preserves login', async () => {
+  const directory = await makeTemp('grunt-hermes-upgrade-');
+  const id = 'hermes';
+  const installer = { type: 'uv', package: 'hermes-agent', bin: id, version: '0.19.0' } as const;
+  const adapter: DeclarativeAppAdapter = {
+    id, kind: 'model', tier: 'experimental', weight: 0.2, modalities: ['text'], install: DECLARATIVE_APP_INSTALL,
+    declarativeApp: {
+      execution: 'inference', installer, transport: localHttp,
+      auth: { type: 'browser-url', command: ['login'], allowedOrigins: ['https://example.com'], authFile: 'login-marker' },
+      disclosure: 'Offline upgrade fixture', policyUrl: 'https://example.com/privacy', policyVersion: 'fixture'
+    }
+  };
+  const paths = await prepareAppDirectories(id, directory);
+  const oldState = {
+    version: 1 as const, installedAt: new Date().toISOString(), binaryRelPath: 'old-cli',
+    installerFingerprint: JSON.stringify(installer)
+  };
+  const marker = join(paths.home, 'login-marker');
+  const calls = join(directory, 'installs');
+  // Count actual uv launches on the host, then use real bwrap for every sandbox operation.
+  const wrapper = join(directory, 'sandbox-wrapper');
+  await writeFile(wrapper, `#!/bin/sh
+for arg do
+  if [ "$arg" = 'hermes-agent[mcp]==0.19.0' ]; then echo install >> '${calls}'; fi
+done
+exec '${realBwrap!.binary}' "$@"
+`, { mode: 0o755 });
+  const uv = join(directory, 'uv');
+  await writeFile(uv, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  vi.stubEnv('PATH', directory + ':' + process.env.PATH);
+  const source = new DeclarativeApp(id, { directory, adapter: () => adapter, backend: { kind: 'bwrap', binary: wrapper } });
+  const complete = () => source.complete({
+    model: id, cwd: directory, messages: [{ role: 'user', content: 'hello' }], tools: [], stream: false
+  }, AbortSignal.timeout(10000));
+  try {
+    await expect(complete()).rejects.toMatchObject({ code: 'not_installed' });
+    await writeAppState(id, oldState, directory);
+    await mkdir(paths.pkg, { mode: 0o700 });
+    await writeFile(join(paths.pkg, oldState.binaryRelPath), 'old package', { mode: 0o755 });
+    expect(await source.available()).toBe(false);
+    await writeFile(marker, 'signed in');
+    vi.stubEnv('GRUNT_SETUP_NO_DATA_SHARING', '1');
+    await expect(complete()).rejects.toMatchObject({ code: 'refused' });
+    vi.stubEnv('GRUNT_SETUP_NO_DATA_SHARING', '0');
+    expect(await source.available()).toBe(true);
+    await expect(readFile(calls)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    await expect(complete()).rejects.toMatchObject({ code: 'not_installed' });
+    expect(await readFile(join(paths.pkg, oldState.binaryRelPath), 'utf8')).toBe('old package');
+    expect(await readFile(marker, 'utf8')).toBe('signed in');
+    expect(await readAppState(id, directory)).toEqual(oldState);
+    expect((await readdir(paths.appsRoot)).some(name => name.startsWith('.staging-'))).toBe(false);
+    expect(await readFile(calls, 'utf8')).toBe('install\n');
+
+    await writeFile(uv, `#!/bin/sh
+set -eu
+mkdir -p "$UV_TOOL_BIN_DIR"
+cat > "$UV_TOOL_BIN_DIR/hermes" <<'FIXTURE'
+${httpFixture}
+FIXTURE
+`);
+    const replies = await Promise.all([complete(), complete()]);
+    for (const reply of replies) expect(reply.text).toMatch(/:hello$/);
+    expect(await readFile(calls, 'utf8')).toBe('install\ninstall\n');
+    expect(await readAppState(id, directory)).toMatchObject({
+      installerFingerprint: JSON.stringify({ ...installer, package: 'hermes-agent[mcp]' })
+    });
+    expect(await readFile(marker, 'utf8')).toBe('signed in');
+  } finally {
+    vi.unstubAllEnvs();
+    await source.close();
+  }
 });
 
 it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, reuses the HTTP app, and tears it down', async () => {

@@ -1058,10 +1058,11 @@ export async function resolveInstalledBinary(pkgDir: string, binaryRelPath: stri
 export async function installDeclarativeApp(
   id: string,
   installer: DeclarativeAppInstaller,
-  options: { directory?: string; signal: AbortSignal; fetcher?: typeof fetch; backend?: SandboxBackend; npmRegistryUrl?: string }
+  options: { directory?: string; signal: AbortSignal; fetcher?: typeof fetch; backend?: SandboxBackend; npmRegistryUrl?: string; appLockHeld?: boolean }
 ): Promise<{ paths: AppSandboxPaths; state: DeclarativeAppState }> {
   const directory = options.directory ?? configRoot();
-  return withAppLock(`${resolve(directory)}:${id}`, async () => {
+  const install = async () => {
+    options.signal.throwIfAborted();
     const paths = await prepareAppDirectories(id, directory);
     const fingerprint = installerFingerprint(installer);
     const existing = await readAppState(id, directory);
@@ -1217,7 +1218,9 @@ export async function installDeclarativeApp(
     } finally {
       await removeTree(stagingRoot);
     }
-  });
+  };
+  // Terminal and HTTP completions already hold this lock for their entire request.
+  return options.appLockHeld ? install() : withAppLock(`${resolve(directory)}:${id}`, install);
 }
 
 export async function appsCommand(args: string[], directory = configRoot()): Promise<void> {
