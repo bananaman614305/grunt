@@ -13,7 +13,7 @@ import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
 import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, outputTruncation, quotaHintSeconds, toolHold, withRoutingWorkload } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
-import { AccountBanError, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown } from './provider-error.js';
+import { AccountBanError, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { StickyRouter } from './routing.js';
 import type { PiTrialPolicy, RoutingOptions } from './routing.js';
@@ -465,9 +465,17 @@ export class Sources {
     const recoveryEvidence = (state: PoolSnapshot['sources'][number]): MaintenanceResult | undefined => {
       const deadline = this.registeredRouter?.nextRecoveryAt(id);
       const retryAt = deadline ?? this.observation.retryAt(id);
-      if (retryAt !== undefined && retryAt > now()) return { outcome: 'deferred', code: state.errorCode ?? 'quota', retryAt };
-      if (deadline === undefined && state.state === 'ready' && !state.errorCode && state.lastSuccessAt !== undefined && state.lastSuccessAt > now() - 24 * 60 * 60 * 1000) {
+      const currentTime = now();
+      if (retryAt !== undefined && retryAt > currentTime) return { outcome: 'deferred', code: state.errorCode ?? 'quota', retryAt };
+      const localLimit = source.localLimit?.();
+      if (deadline === undefined && !state.errorCode && (state.state === 'ready' || (state.state === 'limited' && localLimit))
+        && state.lastSuccessAt !== undefined && state.lastSuccessAt > currentTime - 24 * 60 * 60 * 1000) {
         return { outcome: 'passed', evidence: 'reply', lastSuccessAt: state.lastSuccessAt };
+      }
+      if (localLimit) {
+        const retryAt = localLimit.retryAt;
+        return { outcome: 'deferred', code: localLimit.reason === 'local_busy' ? 'busy' : 'quota',
+          ...(retryAt !== undefined && retryAt > currentTime ? { retryAt } : {}) };
       }
     };
     const eligible = (): MaintenanceResult | undefined => {
@@ -498,11 +506,22 @@ export class Sources {
       if (metadataOnly && !probeTools) {
         guard = this.observation.guard(id);
         // Routine idle checks use metadata. A quarantined tool route must prove recovery.
-        const available = await (source.healthCheck?.(signal) ?? source.available(signal));
+        const { available, problem } = await withAvailabilityFailureCapture(async slot => ({
+          available: await (source.healthCheck?.(signal) ?? source.available(signal)),
+          problem: slot.error
+        }));
         signal.throwIfAborted();
         const newer = newerEvidence();
         if (newer) return newer;
-        if (!available) throw new SourceError('not_installed', `${id} read-only metadata is unavailable`);
+        if (!available) {
+          const reason = problem?.diagnostics?.failureReason;
+          if (reason === 'local_pacing' || reason === 'local_busy') {
+            const retryAfter = problem?.retryAfter;
+            return { outcome: 'deferred', code: reason === 'local_busy' ? 'busy' : 'quota',
+              ...(retryAfter === undefined ? {} : { retryAt: now() + retryAfter * 1000 }) };
+          }
+          throw problem ?? new SourceError('not_installed', `${id} read-only metadata is unavailable`);
+        }
         this.observation.metadata(id, guard);
         if (isQuotaLow(source.quotaObserved?.())) this.notifyDemand('low_quota', source);
         return { outcome: 'passed', evidence: 'metadata' };
