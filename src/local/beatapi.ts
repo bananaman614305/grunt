@@ -377,17 +377,23 @@ export class BeatAPI implements Source {
       let charged = false;
       awaitingInferenceResponse = true;
       // Keep the reply buffered for the client until both free-account checks pass.
-      const reply = await readPromotionalStream(response, model, signal, {
-        maxBytes: 2 * 1024 * 1024,
-        failure: (failureReason, streamCause) => { streamFailure = { httpStatus: response.status, failureReason, ...(streamCause ? { streamCause } : {}) }; },
-        cleanup: () => {},
-        event: chunk => {
-          const usage = obj(chunk.usage);
-          charged ||= ['cost', 'total_cost', 'credits_charged'].some(key => key in usage && usage[key] !== 0);
-          if (Array.isArray(chunk.choices) && chunk.choices.some(choice => obj(obj(choice).delta).function_call != null)) invalidCalls();
-        }
-      });
-      await verifyBalance();
+      let reply: Completion;
+      try {
+        reply = await readPromotionalStream(response, model, signal, {
+          maxBytes: 2 * 1024 * 1024,
+          failure: (failureReason, streamCause) => { streamFailure = { httpStatus: response.status, failureReason, ...(streamCause ? { streamCause } : {}) }; },
+          cleanup: () => {},
+          event: chunk => {
+            const usage = obj(chunk.usage);
+            charged ||= ['cost', 'total_cost', 'credits_charged'].some(key => key in usage && usage[key] !== 0);
+            if (Array.isArray(chunk.choices) && chunk.choices.some(choice => obj(obj(choice).delta).function_call != null)) invalidCalls();
+          }
+        });
+      } finally {
+        // An upstream error can still follow billable inference.
+        signal.throwIfAborted();
+        await verifyBalance();
+      }
       if (charged) throw new SourceError('refused', 'BeatAPI returned nonzero charges for a free completion', undefined, undefined, { httpStatus: response.status, failureReason: 'completion_billing' });
       if (reply.inputTokens === undefined || reply.outputTokens === undefined) {
         throw new SourceError('upstream', 'BeatAPI returned missing or invalid usage', undefined, undefined, { httpStatus: response.status, failureReason: 'completion_usage' });

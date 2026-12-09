@@ -343,6 +343,21 @@ it('rejects a change in balance after inference', async () => {
   await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'refused', message: expect.stringContaining('changed the account balance') });
   expect(f.calls.map(({ url }) => url.split('/').at(-1))).toEqual(['usage', 'completions', 'usage']);
 });
+it.each([
+  { label: 'changed', balance: 1.99, message: 'BeatAPI free request changed the account balance; routing stopped' },
+  { label: 'unchanged', balance: 2, message: 'Provider refused the prompt' }
+])('checks for a $label balance after an SSE policy refusal', async ({ balance, message }) => {
+  const f = fixture(sseReply({ error: { code: 'content_policy' } }), [usage(), usage(balance)]);
+  const sources = new Sources([f.source]);
+  try {
+    const response = await createLocalApp(sources).request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request())
+    });
+    expect(response.status).toBe(424);
+    expect(await response.json()).toMatchObject({ error: { message: expect.stringContaining(message) } });
+    expect(f.calls.map(({ url }) => url.split('/').at(-1))).toEqual(['usage', 'completions', 'usage']);
+  } finally { await sources.close(); }
+});
 it.each(['cost', 'total_cost', 'credits_charged'])('rejects charged stream usage for %s even when a later frame reports zero', async field => {
   const f = fixture(sseReply(
     { model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'hello' }, finish_reason: 'stop' }] },
