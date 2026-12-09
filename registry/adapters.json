@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-09T03:49:29Z",
+  "published": "2026-12-09T15:40:00Z",
   "adapters": [
     {
       "id": "opencode",
@@ -291,6 +291,31 @@
       "install": "builtin:cloudflare",
       "signup": "https://dash.cloudflare.com/profile/api-tokens",
       "model": "@cf/google/gemma-4-26b-a4b-it"
+    },
+    {
+      "id": "nararouter",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "declarative:openai",
+      "signup": "https://router.bynara.id/register",
+      "model": "muse-ember-1.1-free",
+      "expires": "2027-02-28",
+      "hints": "On https://router.bynara.id/register press 'Continue with Google' and choose the Squire-connected Google account (email sign-up is disabled on the site). After sign-in the API keys page shows a 'Review and accept' dialog: tick the checkbox beside 'I have read and agree to the Terms and Privacy' and the checkbox beside 'I confirm that I am at least 18 years old' (click the checkbox itself, not the Terms or Privacy link), then press 'Accept and continue'. Dismiss any promo pop-ups with 'Got it'. On API keys press 'Create key' (or 'Create your first key'), type the supplied key_name in 'Key name', leave Expiry empty and Lifetime spend limit at 0, press 'Create key', and copy the sk-nry- key from the 'Key created' dialog, which shows it only once. Stay on the Free plan (Rp 0, 7M tokens/day, 15 requests/min). The Free plan models are lfm3-1.7b, muse-ember-1.1-free and subq-savant-1.4; muse-ember-1.1-free passed the live tool-call check on 2026-12-09. Never top up, buy credits or a plan, or add a card.",
+      "declarative": {
+        "baseUrl": "https://router.bynara.id",
+        "apiPath": "/v1/chat/completions",
+        "modelsEndpoint": "/v1/models",
+        "zeroPriceCheck": "none",
+        "stream": true,
+        "disclosure": "Prompts and tool context are sent through NaraRouter to the underlying model provider serving muse-ember-1.1-free on the Free plan. NaraRouter's privacy policy says it applies zero data retention to prompts and outputs by default and does not train on them; the upstream provider's own retention and data-use terms still apply and are not independently verified.",
+        "policyVersion": "2026-12-09",
+        "policyUrl": "https://router.bynara.id/privacy",
+        "name": "NaraRouter"
+      }
     }
   ],
   "candidates": [
