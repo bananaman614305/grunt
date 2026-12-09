@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## 0.10.62 — 2026-12-08
+
+- Skip locally paced routes such as BeatAPI before dispatch while they are cooling down instead of burning an attempt (#447).
+- Classify MillionSeek in-band `upstream_stream_error` SSE frames as `error_event` without leaking provider text or reasoning, so automatic routing falls back cleanly (#447).
+
 ## 0.10.61 — 2026-12-08
 
 - Raise the managed Pi window to 262,144 tokens, keep file reads within the 4 KiB preview cap, and replace tool results older than four assistant turns with one-line stubs in the model's context (#449).
