@@ -75,6 +75,8 @@ it('Pi: uses a 256K working window and safely merges scoped compaction and defau
   expect(written.providers.grunt.models[0]).toMatchObject({ reasoning: true, input: ['text'], contextWindow: 262144, maxTokens: 12288, compat: PI_MODEL_COMPAT });
   const extension = await readFile(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE), 'utf8');
   expect(extension).toBe(PI_SESSION_EXTENSION_SOURCE);
+  expect(Buffer.byteLength(extension)).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
+  expect(await readFile(join(dir, 'extensions/grunt-pi-receipts.mjs'), 'utf8')).toMatch(/^\/\/ Managed by Grunt:/);
   expect(extension).toContain("pi.on('tool_call'");
   expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
   const auditPath = join(dir, 'extensions', PI_AUDIT_MODULE_FILE);
@@ -213,7 +215,7 @@ it('Pi sends the previous completion report in the first request of a fresh proc
   }
 }, 20000);
 
-it('Pi keeps ordinary results whole across tool turns and in the audit', async () => {
+it.each([false, true])('Pi keeps ordinary results whole and steers an unsupported pass claim (claim=%s)', async claimPass => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tool-results-'));
   const sessionDir = join(dir, 'sessions');
@@ -239,6 +241,7 @@ it('Pi keeps ordinary results whole across tool turns and in the audit', async (
         type: 'function', id: 'call_next_' + requests.length,
         function: { name: 'bash', arguments: JSON.stringify({ command: 'printf recent' }) }
       }] };
+      if (claimPass && requests.length === 7) return { text: 'All tests passed.' };
       return { text: 'Replay finished' };
     } }]);
   let app: ReturnType<typeof createLocalApp>;
@@ -266,21 +269,26 @@ it('Pi keeps ordinary results whole across tool turns and in the audit', async (
       child.stdin?.end();
     });
     expect(stdout, stderr).toContain('Replay finished');
-    expect(requests).toHaveLength(7);
+    expect(requests).toHaveLength(claimPass ? 8 : 7);
+    if (claimPass) expect(JSON.stringify(requests[7]!.messages.at(-1))).toContain('receipt');
     const toolMessages = (index: number) => requests[index]!.messages.filter(message => message.role === 'tool');
     const results = toolMessages(1);
     expect(results.map(message => message.tool_call_id)).toEqual(calls.map(call => call.id));
-    expect(results.map(message => message.content)).toEqual(payloads);
+    const stamped = results.map(message => String(message.content));
+    for (const [index, value] of stamped.entries()) {
+      if (index < 2) expect(value).toMatch(/^\[RECEIPT rcpt_\d+ .*?\]\n/);
+      expect(value.replace(/^\[RECEIPT [^\n]*\]\n/, '')).toBe(payloads[index]);
+    }
     for (let i = 2; i < requests.length; i++) expect(toolMessages(i).slice(0, calls.length)).toEqual(results);
-    expect(toolMessages(6).at(-1)?.content).toBe('recent');
+    expect(toolMessages(6).at(-1)?.content).toMatch(/\]\nrecent$/);
     const [file] = await readdir(sessionDir);
     const session = (await readFile(join(sessionDir, file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     const edits = session.filter(entry => entry.type === 'context_edit');
     const raw = session.filter(entry => entry.message?.role === 'toolResult');
     const originalBatch = raw.slice(0, calls.length);
     expect(edits).toHaveLength(0);
-    expect(originalBatch.map(entry => entry.message.content[0].text.length)).toEqual(payloads.map(text => text.length));
-    expect(JSON.parse(await readFile(join(dir, 'audit-lengths.json'), 'utf8'))).toEqual(calls.map((call, i) => [call.id, payloads[i]!.length]));
+    expect(originalBatch.map(entry => entry.message.content[0].text.length)).toEqual(stamped.map(text => text.length));
+    expect(JSON.parse(await readFile(join(dir, 'audit-lengths.json'), 'utf8'))).toEqual(claimPass ? [] : calls.map((call, i) => [call.id, stamped[i]!.length]));
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.close();
@@ -329,6 +337,48 @@ it.each([
   expect(new Headers(options?.headers).get('Authorization')).toBe(`Bearer ${directKey ?? agentSessionToken}`);
   const { state } = JSON.parse(String(options?.body));
   expect((directKey ? state : JSON.parse(state)).turn.finalMessage).toBe(claim);
+});
+
+it('Pi pins verification state and hands a capped Grunt turn to the audit', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-receipt-hooks-'));
+  await configurePi(19878, { env: { PI_CODING_AGENT_DIR: dir } });
+  const extensions = join(dir, 'extensions');
+  const audit = await mockPiAudit(extensions, 'return { blocked: false };');
+  const mod = await import(pathToFileURL(join(extensions, PI_SESSION_EXTENSION_FILE)).href);
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<unknown>>();
+  const sendUserMessage = vi.fn();
+  const appendEntry = vi.fn();
+  const sendMessage = vi.fn();
+  mod.default({ sendUserMessage, sendMessage, appendEntry, on: (name: string, handler: (event: unknown, ctx: unknown) => Promise<unknown>) => handlers.set(name, handler) });
+  const ctx = { cwd: dir, model: { provider: 'grunt' }, sessionManager: { getSessionId: () => 'fixture' } };
+  const other = { ...ctx, model: { provider: 'anthropic' } };
+  const bash = { toolName: 'bash', input: { command: 'pytest' }, toolCallId: 'run', content: [{ type: 'text', text: '2 passed in 0.2s' }] };
+  expect(await handlers.get('tool_result')!(bash, other)).toBeUndefined();
+  expect(await handlers.get('before_agent_start')!({}, other)).toBeUndefined();
+  expect(appendEntry).not.toHaveBeenCalled();
+  await handlers.get('input')!({ source: 'interactive' }, ctx);
+  await handlers.get('tool_result')!(bash, ctx);
+  const preparation = { messagesToSummarize: [] };
+  await handlers.get('session_before_compact')!({ preparation }, ctx);
+  expect(preparation.messagesToSummarize).toEqual([expect.objectContaining({ content: expect.stringContaining('rcpt_1 (FRESH)') })]);
+  await handlers.get('session_compact')!({}, ctx);
+  expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('rcpt_1 (FRESH)') }), { triggerTurn: false });
+  await handlers.get('tool_result')!({ toolName: 'write' }, ctx);
+  expect(await handlers.get('before_agent_start')!({}, ctx)).toMatchObject({ message: { content: expect.stringContaining('rcpt_1 (STALE)') } });
+  const end = () => handlers.get('agent_end')!({ messages: [{ role: 'assistant', stopReason: 'stop', content: 'All tests passed.' }] }, ctx);
+  await end();
+  await handlers.get('input')!({ source: 'extension' }, ctx);
+  await end();
+  expect(audit.calls).toHaveLength(0);
+  await end();
+  expect(sendUserMessage).toHaveBeenCalledTimes(2);
+  expect(audit.calls).toHaveLength(1);
+  await handlers.get('input')!({ source: 'interactive' }, ctx);
+  await end();
+  expect(sendUserMessage).toHaveBeenCalledTimes(3);
+  await handlers.get('tool_result')!(bash, ctx);
+  await end();
+  expect(audit.calls).toHaveLength(2);
 });
 
 it.each(['blocked', 'audit throws', 'module unavailable'] as const)('Pi stop audit handles %s', async outcome => {
@@ -904,7 +954,7 @@ it.each([
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain('Resumed on the recovered route');
     expect(requests.slice(1).filter(request => request.at < resetsAt!)).toHaveLength(0);
-    expect(requests.map(request => request.userText)).toEqual([[prompt], [prompt, 'Providers are back. Continue where you left off.']]);
+    expect(requests.map(request => request.userText)).toEqual([[prompt, expect.stringMatching(/^\[GRUNT STATE /)], [prompt, expect.stringMatching(/^\[GRUNT STATE /), 'Providers are back. Continue where you left off.']]);
     expect(requests[0]!.session).toBeTruthy();
     expect(requests[1]!.session).toBe(requests[0]!.session);
     expect(statusReads).toHaveLength(2);
