@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.67 — 2026-12-09
+
+- Record the real response size of streamed replies that carry only tool calls, and keep attempt records when the diagnostics journal reaches its cap, so successful model calls are no longer logged as zero-byte requests without attempts (#466).
+
 ## 0.10.66 — 2026-12-09
 
 - Keep Pi's wait-and-resume loop checking route readiness at least every 30 seconds while every scored route is busy, so one long cooldown deadline no longer leaves a turn stalled after another route recovers (#462).
