@@ -61,11 +61,20 @@ export async function readQuotaError(response: Response) {
   try {
     while (size <= maxBytes) {
       const chunk = await Promise.race([reader.read(), deadline]);
-      if (chunk.done) return quotaObject(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      if (chunk.done) {
+        const text = Buffer.concat(chunks).toString('utf8');
+        try {
+          const value: unknown = JSON.parse(text);
+          return response.status === 402 && typeof value === 'string' ? { message: value } : quotaObject(value);
+        } catch {
+          // Some billing gates return plain text. Keep it only for classification.
+          return response.status === 402 ? { message: text } : {};
+        }
+      }
       size += chunk.value.length;
       if (size <= maxBytes) chunks.push(chunk.value);
     }
-  } catch { /* A non-JSON error can still carry Retry-After. */ }
+  } catch { /* A failed body read can still carry Retry-After. */ }
   finally { clearTimeout(timer); void reader.cancel().catch(() => {}); reader.releaseLock(); }
   return {};
 }

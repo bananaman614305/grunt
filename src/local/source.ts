@@ -13,7 +13,7 @@ import type { DiagnosticsStore } from './diagnostics.js';
 import type { RoutingHistory } from './routing-history.js';
 import { currentRoutingWorkload, sizeRefusal, localRequestRefusal, outputTruncation, quotaHintSeconds, toolHold, withRoutingWorkload } from './routing-history.js';
 import { MetadataFlights } from './metadata-flight.js';
-import { AccountBanError, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, withAvailabilityFailureCapture } from './provider-error.js';
+import { NO_CREDIT_REASON, TRANSIENT_RETRY_WINDOW_SECONDS, classifySourceError, formatResetCountdown, parkedAccountError, withAvailabilityFailureCapture } from './provider-error.js';
 import { textOnlyImageHistory } from './image-input.js';
 import { StickyRouter } from './routing.js';
 import type { PiTrialPolicy, RoutingOptions } from './routing.js';
@@ -305,7 +305,7 @@ export class Sources {
     const source = this.sources.find(source => source.id === id);
     const automatic = !request || request.model === 'grunt' || request.model !== id;
     const maxInputTokens = source && request && request.model !== id ? this.observation.inputLimit(source) : Infinity;
-    return source !== undefined && !source.accountBanned?.() && (!automatic || !source.localLimit?.())
+    return source !== undefined && !source.accountParked?.() && (!automatic || !source.localLimit?.())
       && (!request || !source.acceptsRequest || source.acceptsRequest(request))
       && (!request || source.maxRequestBytes === undefined || estimatedRequestBytes(request) <= source.maxRequestBytes)
       && (!request || maxInputTokens === Infinity || estimatedInputTokens(request) <= maxInputTokens)
@@ -336,7 +336,7 @@ export class Sources {
   observationRoutes() {
     const router = this.registeredRouter, snapshot = this.status(false);
     return snapshot.sources.map(row => {
-      const cooldown = row.accountBanned ? undefined : router?.cooldown(row.id, false);
+      const cooldown = row.accountBanned || row.accountNoCredit ? undefined : router?.cooldown(row.id, false);
       return { ...row, retired: router?.retired(row.id) ?? false,
         cooldown: cooldown && cooldown.until > snapshot.updatedAt
           ? { until: Number.isFinite(cooldown.until) ? cooldown.until : null, reason: cooldown.code ?? null }
@@ -416,7 +416,8 @@ export class Sources {
       if (advertised) row.sellerQuota = { ...advertised };
       const entry = maintenance?.[row.id];
       if (entry) row.maintenance = { ...entry };
-      const localLimit = !source?.accountBanned?.() && row.active === 0 && (row.state === 'ready' || row.state === 'available')
+      const parked = source?.accountParked?.();
+      const localLimit = !parked && row.active === 0 && (row.state === 'ready' || row.state === 'available')
         ? source?.localLimit?.() : undefined;
       if (localLimit) {
         row.state = 'limited';
@@ -427,15 +428,21 @@ export class Sources {
         const suffix = row.model ? '; model label comes from the registry, not response attestation' : '';
         row.detail = `${localLimitDetail(localLimit.reason)}${suffix}`;
       }
-      if (source?.accountBanned?.()) {
+      if (parked) {
         row.state = 'unavailable';
         row.routable = false;
         row.toolRoutable = false;
         row.probeFresh = false;
-        row.accountBanned = true;
         row.errorCode = 'refused';
-        row.failureCause = 'banned';
-        row.detail = `account banned by provider. Run usegrunt add ${row.id} to sign in again`;
+        if (parked === 'banned') {
+          row.accountBanned = true;
+          row.failureCause = 'banned';
+          row.detail = `account banned by provider. Run usegrunt add ${row.id} to sign in again`;
+        } else {
+          row.accountNoCredit = true;
+          row.failureCause = 'unconfigured';
+          row.detail = `${NO_CREDIT_REASON}. Run usegrunt add ${row.id} to retry`;
+        }
         delete row.retryAt;
         delete row.toolRetryAt;
       }
@@ -580,7 +587,7 @@ export class Sources {
   }
   async models() {
     const available = await Promise.all(this.sources.map(async s => {
-      if (s.accountBanned?.() || this.retired(s.id) || this.pending.has(s.id) || this.router && !this.unrouted(s.id) && !this.router.listed(s.id)) return null;
+      if (s.accountParked?.() || this.retired(s.id) || this.pending.has(s.id) || this.router && !this.unrouted(s.id) && !this.router.listed(s.id)) return null;
       const available = await this.available(s).catch(error => {
         if (error instanceof SourceError && error.code === 'timeout') return false;
         throw error;
@@ -702,9 +709,10 @@ export class Sources {
       this.observeRoute(request.model, 'retired', true);
       throw new SourceError('refused', `${request.model}: free offer is retired`);
     }
-    if (namedSource?.accountBanned?.()) {
-      this.observeRoute(namedSource.id, 'unavailable', true);
-      throw new AccountBanError();
+    const parked = namedSource?.accountParked?.();
+    if (parked) {
+      this.observeRoute(request.model, 'unavailable', true);
+      throw parkedAccountError(parked);
     }
     if (namedSource?.respectQuotaCooldown) {
       await this.observation.refreshRoutingHistory();
@@ -787,7 +795,7 @@ export class Sources {
       const now = (this.routing?.now ?? Date.now)();
       const hasChainCooldown = Boolean(automatic && chain && (chain.cooldown(source.id)?.until ?? 0) > now);
       const localLimit = automatic && !hasChainCooldown ? source.localLimit?.() : undefined;
-      const blocked = source.accountBanned?.() ? 'unavailable' : toolBlock ?? (imageUnsupported && !textRequest ? 'input_unsupported'
+      const blocked = source.accountParked?.() ? 'unavailable' : toolBlock ?? (imageUnsupported && !textRequest ? 'input_unsupported'
         : automatic && this.retired(source.id) ? 'retired'
         : chain && !chain.listed(source.id) ? 'not_listed'
         : chain && this.disabledModels.has(source.id) ? 'disabled'

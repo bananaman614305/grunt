@@ -183,7 +183,7 @@ it.each([
   const refused = new RefusalSource(new BeatAPI({ directory, fetcher: f.fetcher }), directory);
   expect(refused.refusalRecorded()).toBe(true);
   expect(refused.accountRefused()).toBe(false);
-  expect(refused.accountBanned()).toBe(banned);
+  expect(refused.accountParked()).toBe(banned ? 'banned' : undefined);
   await clearProviderRefusal(directory, 'beatapi');
   await rm(beatapiGrantPath(directory));
   await setupBeatAPI({ directory, ...f });

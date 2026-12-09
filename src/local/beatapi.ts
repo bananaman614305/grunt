@@ -168,6 +168,7 @@ async function status(response: Response): Promise<void> {
     source: 'BeatAPI',
     status: response.status,
     accountBanned: refusal === 'account_banned',
+    accountNoCredit: refusal === 'account_no_credit',
     ...(response.status === 429 && retry !== undefined ? { retryAfter: retry } : {}),
     paymentAsRefusal: true
   });

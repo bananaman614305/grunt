@@ -1,8 +1,8 @@
 import { extractCachedInputTokens, extractReasoningText, lengthLimited, truncatedCompletion, withObservedEnding, SourceError } from './source-contract.js';
 import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
-import { classifyHttpFailure } from './provider-error.js';
+import { classifyHttpFailure, hasAccountNoCreditSignal } from './provider-error.js';
 import { observeServedModel } from './diagnostic-types.js';
-import { quotaRetryAfter } from './quota-timing.js';
+import { quotaRetryAfter, readQuotaError } from './quota-timing.js';
 
 export const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const tokens = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
@@ -10,10 +10,13 @@ const tokens = (value: unknown) => typeof value === 'number' && Number.isSafeInt
 export async function selectedStatus(id: string, response: Response) {
   if (response.ok) return;
   const retry = quotaRetryAfter(response.headers.get('Retry-After'));
-  await response.body?.cancel();
+  const status = response.status;
+  const accountNoCredit = (status === 402 || status === 403) && hasAccountNoCreditSignal(await readQuotaError(response), status);
+  if (!response.bodyUsed) await response.body?.cancel();
   throw classifyHttpFailure({
     source: id,
-    status: response.status,
+    status,
+    accountNoCredit,
     ...(retry !== undefined ? { retryAfter: retry } : {}),
     paymentAsRefusal: true
   });

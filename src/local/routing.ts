@@ -207,7 +207,7 @@ export class StickyRouter {
     // Any other provider outcome, a refusal included, ends a sign-in streak.
     if (failure.code !== 'logged_out' && failure.code !== 'not_installed') this.authFailures.delete(id);
     const source = this.sources.find(source => source.id === id);
-    if (source?.accountBanned?.() || source?.accountRefused?.()) return;
+    if (source?.accountParked?.() || source?.accountRefused?.()) return;
     const wasBenched = this.benched(id);
     if (failure.code === 'quota') {
       const seconds = quotaHintSeconds(failure);
@@ -696,7 +696,7 @@ export class StickyRouter {
       const { id } = source;
       const adapter = this.adapter(id);
       if (!adapter || !this.registered(id)) return 'not_listed';
-      if (source.accountBanned?.()) return 'unavailable';
+      if (source.accountParked?.()) return 'unavailable';
       if (!adapter.modalities.includes('text') || imageRequired && !adapter.modalities.includes('image')) return 'input_unsupported';
       const toolBlock = toolsRequired ? toolRouteBlockReason(source) : undefined;
       if (toolBlock) return toolBlock;
@@ -754,7 +754,7 @@ export class StickyRouter {
               : adapter ? 'retired' : registered.some(a => a.id === source.id) ? 'input_unsupported' : 'not_listed');
             continue;
           }
-          if (source.accountBanned?.()) { counts.errored++; skip(source.id, 'unavailable'); continue; }
+          if (source.accountParked?.()) { counts.errored++; skip(source.id, 'unavailable'); continue; }
           // A request-specific model exclusion must not contribute size or retry hints.
           if (policy && !this.gateEligible(adapter, currentRegistry, allowExperimental(source.id), true)) {
             counts.errored++;

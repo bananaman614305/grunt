@@ -231,6 +231,10 @@ export function parseStatus(value: unknown): PoolSnapshot {
       if (typeof source.accountBanned !== 'boolean') throw new Error('Invalid local source status');
       result.accountBanned = source.accountBanned;
     }
+    if (source.accountNoCredit !== undefined) {
+      if (typeof source.accountNoCredit !== 'boolean') throw new Error('Invalid local source status');
+      result.accountNoCredit = source.accountNoCredit;
+    }
     if (source.probeFresh !== undefined) {
       if (typeof source.probeFresh !== 'boolean') throw new Error('Invalid local source status');
       result.probeFresh = source.probeFresh;

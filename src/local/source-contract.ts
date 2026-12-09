@@ -582,6 +582,8 @@ export interface QuotaWindow { startedAt: number; resetAt: number }
 // which escalate from a floor so short overload hints cannot thrash).
 export interface SlowUpstreamPolicy { baseSeconds: number; maxSeconds: number }
 
+export type AccountParkingReason = 'banned' | 'no_credit';
+
 export interface Source {
   id: string;
   supportsFunctionTools?: boolean | undefined;
@@ -608,8 +610,8 @@ export interface Source {
   available(signal?: AbortSignal): Promise<boolean>;
   // A routed request was refused for this account within the last few minutes: automatic routing skips it.
   accountRefused?(): boolean;
-  // This machine has an explicit account ban on record.
-  accountBanned?(): boolean;
+  // This account is parked on this machine until the person re-adds the provider.
+  accountParked?(): AccountParkingReason | undefined;
   // The provider rejected the saved key, but the route still answers without it; status asks for a new sign-in.
   signInRejected?(): boolean;
   // When that refusal stops keeping the route out (undefined when no routed refusal is on record).
