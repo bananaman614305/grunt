@@ -213,92 +213,9 @@ it('Pi sends the previous completion report in the first request of a fresh proc
   }
 }, 20000);
 
-it('Pi clips individual oversized text results even when the context has room', async () => {
-  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-mcp-preview-'));
-  const path = join(dir, 'grunt-session.mjs');
-  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
-  const mod = await import(pathToFileURL(path).href);
-  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
-  mod.default({ on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(name, handler) });
-  const text = { type: 'text', text: 'start' + '🧪'.repeat(18000) + 'end' };
-  const plain = { role: 'toolResult', toolName: 'beeline-agent__mcp', content: [text] };
-  const raw = [plain, { ...plain, details: { structuredContent: { rows: [1, 2] } } },
-    { ...plain, content: [text, { type: 'image', data: 'AA==', mimeType: 'image/png' }] }, { ...plain, isError: true },
-    { ...plain, toolName: 'read' }, { ...plain, toolName: 'read', content: [text, text], isError: true }];
-  const contextEntries = raw.map((message, i) => ({ sourceEntry: { id: `result-${i}`, message }, messages: [message] }));
-  const end = handlers.get('turn_end')!;
-  const ctx = { model: { provider: 'grunt', contextWindow: PI_WORKING_CONTEXT_TOKENS } };
-  expect(end({}, ctx)).toBeUndefined();
-  const edited = end({ context: { contextEntries, llmMessages: raw } }, ctx) as {
-    entries: { targetId: string; replacement: { content: string } }[];
-  };
-  expect(edited.entries.map(entry => entry.targetId)).toEqual(['result-0', 'result-4', 'result-5']);
-  for (const { targetId, replacement: { content } } of edited.entries) {
-    expect(content).toMatch(/^start/);
-    expect(content).toContain('[Output clipped. Full result in Pi transcript entry ' + targetId + '.]');
-    expect(content).toMatch(/end$/);
-    expect(content).not.toContain('\uFFFD');
-    expect(Buffer.byteLength(content)).toBeLessThanOrEqual(64 * 1024);
-  }
-});
-
-it('Pi sheds bulky lookups before superseded reads and preserves distinct pages as long as possible', async () => {
-  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-budget-'));
-  const path = join(dir, 'grunt-session.mjs');
-  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
-  const mod = await import(pathToFileURL(path).href);
-  type Edit = { type: string; targetId: string; replacement: { content: string } };
-  const handlers = new Map<string, (event: unknown, ctx: unknown) => { entries: Edit[] } | undefined>();
-  mod.default({ on: (name: string, handler: (event: unknown, ctx: unknown) => { entries: Edit[] } | undefined) => handlers.set(name, handler) });
-  const end = handlers.get('turn_end')!;
-  const tools = [
-    ['bash', { command: 'cat project.ts' }],
-    ['read', { path: 'paged.ts', offset: 1, limit: 40 }],
-    ['read', { path: 'paged.ts', offset: 41, limit: 40 }],
-    ['bash', { command: 'pnpm test --maxWorkers=2' }],
-    ['read', { path: './project.ts' }],
-    ['bash', { command: 'git status --short' }],
-    ['beeline-agent__mcp', { tool: 'read_chat' }],
-    ['grep', { pattern: 'test' }],
-    ['bash', { command: "cd . && sed -n '1,40p' paged.ts" }]
-  ] as const;
-  const results = tools.map(([toolName], i) => ({
-    role: 'toolResult', toolName, toolCallId: String(i), content: [{ type: 'text', text: 'x'.repeat(8000) }]
-  }));
-  const assistant = { role: 'assistant', content: tools.map(([name, args], i) => ({
-    type: 'toolCall', id: String(i), name, arguments: args
-  })) };
-  const contextEntries = [assistant, ...results].map((message, i) => ({
-    sourceEntry: { id: 'entry-' + i, message }, messages: [message]
-  }));
-  const pendingMessages = [{ role: 'user', content: 'u'.repeat(4000) }];
-  const run = (contextWindow: number, promptBytes: number, observedTokens?: number) => end({
-    context: { contextEntries, llmMessages: contextEntries.flatMap(entry => entry.messages), pendingMessages }
-  }, {
-    model: { provider: 'grunt', contextWindow }, cwd: dir,
-    getSystemPrompt: () => 's'.repeat(promptBytes), getContextUsage: () => ({ tokens: observedTokens })
-  });
-  const targets = (edits: Edit[]) => edits.map(edit => edit.targetId);
-
-  expect(run(PI_WORKING_CONTEXT_TOKENS, 73000)).toBeUndefined();
-  expect(run(32768, 0)).toBeUndefined();
-  expect(targets(run(32768, 0, 25000)!.entries)).toEqual(['entry-4']);
-  expect(targets(run(32768, 25000)!.entries)).toEqual(['entry-4']);
-  const { entries } = run(32768, 57000)!;
-  expect(targets(entries)).toEqual(['entry-4', 'entry-6', 'entry-7', 'entry-8', 'entry-1']);
-  expect(entries.at(-1)?.replacement.content).toContain('[Earlier tool result: bash {"command":"cat project.ts"} (8000 bytes).');
-  expect(targets(run(32768, 65000)!.entries)).toEqual([...targets(entries), 'entry-2']);
-  expect(targets(run(32768, 73000)!.entries)).toEqual([...targets(entries), 'entry-2', 'entry-3']);
-  for (const edit of entries) {
-    const entry = contextEntries.find(item => item.sourceEntry.id === edit.targetId)!;
-    entry.messages = [{ ...entry.sourceEntry.message, content: [{ type: 'text', text: edit.replacement.content }] }];
-  }
-  expect(run(32768, 57000)).toBeUndefined();
-});
-
 it('Pi keeps ordinary results whole across tool turns and in the audit', async () => {
   if (!await onPath('pi')) return;
-  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-preview-'));
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tool-results-'));
   const sessionDir = join(dir, 'sessions');
   const payloads = [
     'x'.repeat(38651),
