@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.68 — 2026-12-09
+
+- Keep Pi tool results intact while the estimated context stays within 75% of the window; when over budget, stub bulky lookup and test output first, then superseded file reads, and keep current file contents longest. Raise the single-result clip from 4 KiB to 64 KiB. This stops Pi from rereading files it already read (#468).
+
 ## 0.10.67 — 2026-12-09
 
 - Record the real response size of streamed replies that carry only tool calls, and keep attempt records when the diagnostics journal reaches its cap, so successful model calls are no longer logged as zero-byte requests without attempts (#466).
