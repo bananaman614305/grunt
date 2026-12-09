@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.70 — 2026-12-09
+
+- Remove the managed Pi extension's tool-result rewriting; Pi keeps tool results whole and relies on its own compaction within the 262,144-token window (#473).
+
 ## 0.10.69 — 2026-12-09
 
 - Record each request's composition (system, user, assistant, tool-result and tool-definition bytes, and tool count) on the request.start diagnostic event (#470).
