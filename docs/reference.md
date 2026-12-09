@@ -1236,14 +1236,18 @@ and keep 28,672 recent tokens. Smaller contexts use a 16,384-token reserve
 and keep 14,336 recent tokens.
 
 On `grunt/grunt`, the extension limits un-ranged reads to 400 lines or 20 KiB
-and bash output to about 8 KiB. Clipped results include a pointer to a private
-temporary file when it can be saved. An unchanged read is deduplicated while its
-slice is still visible. Newer slices replace older slices of the same file.
+and bash output to 8 KiB. Parallel calls share a preview budget, and recent
+batches share a rolling allowance. Clipped results link to private temporary
+files when space permits. Read spills capture the requested file range
+before Pi clips the result. An unchanged read is deduplicated while its
+slice is still visible. A newer slice replaces an older one when it covers
+the older slice's lines.
 
 When the estimated prompt exceeds 40,000 tokens, the extension masks older
 tool output toward 20,000 tokens, preserving the last eight tool turns and
-recent errors. The working-set summary refreshes when the extension changes
-the prompt prefix or Pi replaces the history. Request-time masks leave the
+recent errors. Working-set updates are appended as the visible slices or Git
+diff stat change, and they are consolidated when pruning or a history change
+already alters the prompt prefix. Request-time masks leave the
 recorded previews in the session transcript. Pi's built-in compaction
 continues to operate at its configured window.
 

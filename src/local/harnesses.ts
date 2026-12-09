@@ -704,6 +704,12 @@ export default function gruntSessionExtension(pi) {
     if (ctx?.model?.provider === 'grunt') return (await loadPiContext())?.toolResult(event, ctx);
   });
 
+  pi.on('message_end', async (event, ctx) => {
+    if (ctx?.model?.provider === 'grunt' && event.message.role === 'assistant') {
+      (await loadPiContext())?.messageEnd?.(event, ctx);
+    }
+  });
+
   pi.on('context', async (event, ctx) => {
     if (ctx?.model?.provider === 'grunt') return (await loadPiContext())?.context(event, ctx);
   });

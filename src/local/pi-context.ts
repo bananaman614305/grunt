@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, createWriteStream } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
-import { chmod, copyFile, mkdtemp, open, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 export const HIGH_WATER_TOKENS = 40_000;
@@ -15,6 +17,8 @@ const READ_LINES = 400;
 const RANGED_READ_BYTES = 32 * 1024;
 const RANGED_READ_LINES = 2_000;
 const BASH_BYTES = 8 * 1024;
+const RECENT_PREVIEW_BYTES = 96 * 1024;
+const RESERVED_BATCH_BYTES = 8 * 1024;
 const MAX_FINGERPRINT_BYTES = 8n * 1024n * 1024n;
 const SUMMARY_BYTES = 1_600;
 
@@ -50,13 +54,15 @@ type ToolResult = ToolCall & {
   details?: ToolDetails;
   structuredContent?: unknown;
 };
-type Context = { cwd: string; model?: { provider: string }; getSystemPrompt?: () => string };
+type Context = { cwd: string; model?: { provider: string }; getSystemPrompt?: () => string; signal?: AbortSignal };
 type ReadRequest = { path: string; offset?: number; limit?: number };
 type ReadWindow = ReadRequest & { id?: string; lines: number };
+type ReadSnapshot = { path: string; revision: string };
+type PendingRead = { path: string; key: string; fingerprint: string | undefined; snapshot: ReadSnapshot | undefined };
 type ToolDetails = {
-  truncation?: { firstLineExceedsLimit?: boolean; outputLines?: number };
+  truncation?: { truncated?: boolean; firstLineExceedsLimit?: boolean; outputLines?: number };
   fullOutputPath?: string;
-  gruntContext?: { read?: ReadWindow; spill?: string };
+  gruntContext?: { read?: ReadWindow; spill?: string; partialSpill?: boolean };
 };
 type Observation = {
   index: number;
@@ -131,6 +137,58 @@ async function fingerprint(path: string) {
   } catch { /* Pi can still try to read the file. */ }
 }
 
+async function oversizedReadRange(file: FileHandle, size: number, request: ReadRequest, bytes: number, lines: number, signal?: AbortSignal) {
+  const first = request.offset ?? 1;
+  const last = request.limit === undefined ? Infinity : first + request.limit - 1;
+  let start = first === 1 ? 0 : undefined;
+  let line = 1;
+  const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, size));
+  for (let position = 0; position < size;) {
+    signal?.throwIfAborted();
+    if (last === Infinity && start !== undefined && (size - start > bytes || line - first >= lines)) return { start, end: size };
+    const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - position), position);
+    if (!bytesRead) return;
+    const chunk = buffer.subarray(0, bytesRead);
+    for (let newline = chunk.indexOf(10); newline !== -1; newline = chunk.indexOf(10, newline + 1)) {
+      if (line === last && start !== undefined) {
+        const end = position + newline;
+        return end - start > bytes || line - first + 1 > lines ? { start, end } : undefined;
+      }
+      if (++line === first) start = position + newline + 1;
+    }
+    position += bytesRead;
+  }
+  if (start !== undefined && (size - start > bytes || line - first + 1 > lines)) return { start, end: size };
+}
+
+async function captureRead(request: ReadRequest, bytes: number, lines: number, directory: () => Promise<string>, signal?: AbortSignal) {
+  let path: string | undefined;
+  try {
+    const file = await open(request.path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      const info = await file.stat({ bigint: true });
+      if (!info.isFile() || !info.size || info.size > BigInt(Number.MAX_SAFE_INTEGER)) return;
+      const range = await oversizedReadRange(file, Number(info.size), request, bytes, lines, signal);
+      if (!range) return;
+      path = join(await directory(), `${randomUUID()}.txt`);
+      await pipeline(file.createReadStream({ start: range.start, end: range.end - 1, autoClose: false }),
+        createWriteStream(path, { flags: 'wx', mode: 0o600 }), signal ? { signal } : {});
+      const revision = fileRevision(info);
+      if (revision === fileRevision(await file.stat({ bigint: true }))) return { path, revision };
+    } finally { await file.close(); }
+  } catch { /* Pi still owns the read and its errors. */ }
+  if (path) await rm(path, { force: true }).catch(() => {});
+}
+
+function readLimits(input: Record<string, unknown>) {
+  return input.offset !== undefined || input.limit !== undefined
+    ? { bytes: RANGED_READ_BYTES, lines: RANGED_READ_LINES } : { bytes: READ_BYTES, lines: READ_LINES };
+}
+
+function managedOutput(tool: string | undefined) {
+  return tool === 'read' || tool === 'bash';
+}
+
 function readBody(text: string) {
   // Pi adds either of these footers to tell the caller how to continue a read.
   return text.replace(/\n\n\[(?:Showing lines \d+-\d+ of \d+(?: \([^\n]*\))?\. |\d+ more lines in file\. )Use offset=\d+ to continue\.\]$/, '');
@@ -186,6 +244,12 @@ function previewLabel(value: string, limit = 160) {
 function linesLabel(read: ReadWindow) {
   const start = read.offset ?? 1;
   return `lines ${start}-${start + read.lines - 1}`;
+}
+
+function covers(outer: ReadWindow, inner: ReadWindow) {
+  const start = outer.offset ?? 1;
+  const innerStart = inner.offset ?? 1;
+  return start <= innerStart && start + outer.lines >= innerStart + inner.lines;
 }
 
 function fileLabel(path: string, cwd: string) {
@@ -252,28 +316,41 @@ function gitDiffStat(cwd: string) {
   ], { cwd, timeout: 800, maxBuffer: 4096 }, (error, stdout) => resolveStat(error ? '' : stdout.trim())));
 }
 
-async function workingSet(cwd: string, reads: ReadWindow[]): Promise<Message | undefined> {
-  const diff = await gitDiffStat(cwd);
+function workingSet(cwd: string, diff: string, reads: ReadWindow[]) {
   const lines = [
     'Working set',
     ...(diff ? ['git diff --stat', ...diff.split('\n')] : []),
     ...(reads.length ? ['Visible file slices', ...reads.slice(0, 8).map(read => `${fileLabel(read.path, cwd)} (${linesLabel(read)})`)] : [])
   ];
-  if (lines.length === 1) return;
-  return { role: 'custom', customType: 'grunt-working-set', content: takeLines(lines, SUMMARY_BYTES).join('\n'), timestamp: 0, display: false };
+  return lines.length === 1 ? '' : takeLines(lines, SUMMARY_BYTES).join('\n');
 }
 
 export function createPiContext() {
-  const pending = new Map<string, { path: string; key: string; fingerprint: string }>();
+  const pending = new Map<string, PendingRead>();
   const fingerprints = new Map<string, { path: string; value: string }>();
   let activeReads = new Map<string, ReadWindow>();
   let masked = new Map<string, string>();
   let spillDirectory: Promise<string> | undefined;
-  let summary: Message | undefined;
+  const summaries = new Map<string | undefined, Message>();
+  let summaryText = '';
+  let diff = '';
+  let diffDirty = true;
   let firstMessage: string | undefined;
   let lastMessage: string | undefined;
+  let nextBatchBytes = RANGED_READ_BYTES;
+  let batchCallBytes = RANGED_READ_BYTES;
+  const spillRoot = () => spillDirectory ??= mkdtemp(join(tmpdir(), 'grunt-pi-spill-')).catch(error => {
+    spillDirectory = undefined;
+    throw error;
+  });
 
   return {
+    messageEnd(event: { message: Message }, ctx: Context) {
+      if (ctx.model?.provider !== 'grunt' || event.message.role !== 'assistant' || !Array.isArray(event.message.content)) return;
+      const count = event.message.content.filter(part => part.type === 'toolCall' && managedOutput(part.name)).length;
+      batchCallBytes = count ? Math.floor(nextBatchBytes / count) : nextBatchBytes;
+    },
+
     async toolCall(event: ToolCall, ctx: Context) {
       if (ctx.model?.provider !== 'grunt' || event.toolName !== 'read' || event.parentToolCallId) return;
       const request = readRequest(event.input, ctx.cwd);
@@ -282,46 +359,60 @@ export function createPiContext() {
       if (!path) return;
       const key = readKey({ ...request, path });
       const version = await fingerprint(path);
-      if (!version) return;
       const visible = activeReads.get(key);
-      if (visible?.id && fingerprints.get(visible.id)?.value === version) {
+      if (version && visible?.id && fingerprints.get(visible.id)?.value === version) {
         return { block: true, reason: `Already in context (${linesLabel(visible)}, unchanged). Use a different offset or limit for more lines.` };
       }
-      pending.set(event.toolCallId, { path, key, fingerprint: version });
+      const limits = readLimits(event.input);
+      const snapshot = await captureRead({ ...request, path }, Math.min(limits.bytes, batchCallBytes), limits.lines, spillRoot, ctx.signal);
+      pending.set(event.toolCallId, { path, key, fingerprint: version, snapshot });
     },
 
     async toolResult(event: ToolResult, ctx: Context) {
       if (ctx.model?.provider !== 'grunt') return;
       if (event.toolName === 'edit' || event.toolName === 'write') {
+        diffDirty = true;
         const path = !event.isError && pathFromInput(event.input, ctx.cwd);
         if (path) {
           const actual = await realpath(path).catch(() => path);
           for (const [id, read] of fingerprints) {
             if (read.path === actual || read.path === path) fingerprints.delete(id);
           }
-          for (const [id, read] of pending) {
-            if (read.path === actual || read.path === path) pending.delete(id);
+          for (const read of pending.values()) {
+            if (read.path === actual || read.path === path) read.fingerprint = undefined;
           }
         }
         return;
       }
       const isRead = event.toolName === 'read';
-      if (event.parentToolCallId || (!isRead && event.toolName !== 'bash')) return;
+      if (event.toolName === 'bash') diffDirty = true;
+      if (event.parentToolCallId || !managedOutput(event.toolName)) return;
       const before = pending.get(event.toolCallId);
       const original = toolText(event.content);
-      const ranged = isRead && (event.input.offset !== undefined || event.input.limit !== undefined);
-      const maxBytes = isRead ? (ranged ? RANGED_READ_BYTES : READ_BYTES) : BASH_BYTES;
-      const maxLines = isRead ? (ranged ? RANGED_READ_LINES : READ_LINES) : Infinity;
-      const body = isRead ? readBody(original) : original;
+      const limits = isRead ? readLimits(event.input) : { bytes: BASH_BYTES, lines: Infinity };
+      const maxBytes = Math.min(limits.bytes, batchCallBytes);
+      const maxLines = limits.lines;
+      const textRead = isRead && !event.isError && event.content.every(part => part.type === 'text')
+        && !original.startsWith('Read image file [');
+      const request = textRead ? readRequest(event.input, ctx.cwd) : undefined;
+      const path = request && await realpath(request.path).catch(() => request.path);
+      const nativeReadTruncated = textRead && event.details?.truncation?.truncated;
+      const body = isRead ? (event.details?.truncation?.firstLineExceedsLimit ? '' : readBody(original)) : original;
       let preview = original;
       let lines = !isRead || event.details?.truncation?.firstLineExceedsLimit ? 0 : lineCount(body);
       let saved: string | undefined;
-      if (Buffer.byteLength(original) > maxBytes || lines > maxLines) {
+      let partialSpill = false;
+      if (nativeReadTruncated || Buffer.byteLength(original) > maxBytes || lines > maxLines) {
         const nativePath = isRead ? undefined : event.details?.fullOutputPath;
+        const snapshot = before?.snapshot;
         const spill = await (async () => {
           try {
-            spillDirectory ??= mkdtemp(join(tmpdir(), 'grunt-pi-spill-'));
-            return await saveOutput(await spillDirectory, original, nativePath && isAbsolute(nativePath) ? nativePath : undefined);
+            if (snapshot && request && path && before?.key === readKey({ ...request, path })) {
+              const current = await stat(path, { bigint: true }).catch(() => undefined);
+              if (current && snapshot.revision === fileRevision(current)) return { path: snapshot.path, native: true };
+            }
+            const spillText = textRead && !nativeReadTruncated ? body : original;
+            return await saveOutput(await spillRoot(), spillText, nativePath && isAbsolute(nativePath) ? nativePath : undefined);
           } catch {
             spillDirectory = undefined;
             return undefined;
@@ -329,20 +420,21 @@ export function createPiContext() {
         })();
         saved = spill?.path;
         const pathLabel = saved && JSON.stringify(saved);
-        const note = '[Output clipped. ' + (pathLabel && Buffer.byteLength(pathLabel) <= maxBytes / 2
-          ? `Full ${nativePath && !spill?.native ? 'Pi result' : 'tool output'}: ${pathLabel}`
+        partialSpill = Boolean((nativeReadTruncated || nativePath) && !spill?.native);
+        const notice = '[Output clipped. ' + (pathLabel
+          ? `${partialSpill ? 'Pi preview' : 'Full tool output'}: ${pathLabel}`
           : 'Full output could not be saved') + ']';
+        const note = Buffer.byteLength(notice) <= maxBytes ? notice : maxBytes >= 9 ? '[Clipped]' : '';
         const chunks = body.split('\n');
-        if (isRead && spill) {
+        if (isRead && spill && body) {
           const head = takeLines(chunks, maxBytes - Buffer.byteLength(note) - 96, maxLines);
           lines = head.length;
-          const request = readRequest(event.input, ctx.cwd);
           const next = lines && request ? ` Use read offset=${(request.offset ?? 1) + lines} to continue.` : '';
           preview = [head.join('\n'), note + next].filter(Boolean).join('\n');
         } else {
-          const budget = maxBytes - Buffer.byteLength(note) - 2;
+          const budget = Math.max(0, maxBytes - Buffer.byteLength(note) - 2);
           const headBudget = Math.floor(budget / 5);
-          const head = spill?.native ? await savedHead(spill.path, headBudget).catch(() => '')
+          const head = !isRead && spill?.native ? await savedHead(spill.path, headBudget).catch(() => '')
             : takeLines(chunks, headBudget, maxLines / 5).join('\n');
           const tail = takeLines(chunks, budget - headBudget, maxLines * 4 / 5, true).join('\n');
           lines = lineCount(head);
@@ -351,24 +443,21 @@ export function createPiContext() {
       }
 
       let read: ReadWindow | undefined;
-      if (isRead && lines && !event.isError && event.content.every(part => part.type === 'text')
-        && !original.startsWith('Read image file [')) {
-        const request = readRequest(event.input, ctx.cwd);
-        if (request) {
-          const path = await realpath(request.path).catch(() => request.path);
-          read = { ...request, path, lines };
-          if (before?.key === readKey(read) && before.fingerprint === await fingerprint(path)
-            && pending.get(event.toolCallId) === before) {
-            read.id = randomUUID();
-            fingerprints.set(read.id, { path, value: before.fingerprint });
-          }
+      if (lines && request && path) {
+        read = { ...request, path, lines };
+        const version = before?.fingerprint;
+        if (version && before.key === readKey(read) && version === await fingerprint(path)
+          && pending.get(event.toolCallId) === before && before.fingerprint === version) {
+          read.id = randomUUID();
+          fingerprints.set(read.id, { path, value: version });
         }
       }
+      if (before?.snapshot && saved !== before.snapshot.path) await rm(before.snapshot.path, { force: true }).catch(() => {});
       if (pending.get(event.toolCallId) === before) pending.delete(event.toolCallId);
       if (preview === original && !read) return;
       return {
         ...(preview === original ? {} : { content: replaceText(event.content, preview), structuredContent: event.structuredContent }),
-        ...(read || saved ? { details: { ...event.details, gruntContext: { read, spill: saved } } } : {})
+        ...(read || saved ? { details: { ...event.details, gruntContext: { read, spill: saved, ...(partialSpill ? { partialSpill } : {}) } } } : {})
       };
     },
 
@@ -378,7 +467,8 @@ export function createPiContext() {
       const { observations: results, turn } = observations(messages, ctx.cwd);
       const resultIds = new Set(results.map(result => result.id));
       masked = new Map([...masked].filter(([id]) => resultIds.has(id)));
-      const latestForFile = new Map<string, Observation & { read: ReadWindow }>();
+      const visibleByFile = new Map<string, ReadWindow[]>();
+      const visible = new Map<string, ReadWindow>();
       let changedPrefix = false;
       const mask = (result: Observation, text: string) => {
         const { message, index } = result;
@@ -394,19 +484,35 @@ export function createPiContext() {
         if (previous) {
           mask(result, previous);
         } else if (read) {
-          const latest = latestForFile.get(read.path);
-          if (latest) {
-            mask(result, `[Read ${fileLabel(read.path, ctx.cwd)} (${linesLabel(read)}) superseded by ${linesLabel(latest.read)}. Re-read those lines if needed.]`);
+          const newer = visibleByFile.get(read.path) ?? [];
+          const replacement = newer.find(window => covers(window, read));
+          if (replacement) {
+            mask(result, `[Read ${fileLabel(read.path, ctx.cwd)} (${linesLabel(read)}) superseded by ${linesLabel(replacement)}. Re-read those lines if needed.]`);
           } else {
-            latestForFile.set(read.path, { ...result, read });
+            newer.push(read);
+            visibleByFile.set(read.path, newer);
+            visible.set(result.id, read);
           }
         }
       }
 
+      const nextFirst = messages.length ? messageKey(messages[0]!) : undefined;
+      const rebased = !lastMessage || nextFirst !== firstMessage || !messages.some(message => messageKey(message) === lastMessage);
+      if (rebased || changedPrefix) {
+        summaries.clear();
+        summaryText = '';
+      }
       // Count the visible prompt without Pi's tool schemas. The reserve covers the working-set message.
-      let tokens = Math.ceil(SUMMARY_BYTES / 4) + textTokens(ctx.getSystemPrompt?.() ?? '')
+      const summaryTokens = [...summaries.values()].reduce((sum, message) => sum + messageTokens(message), 0);
+      let tokens = summaryTokens + Math.ceil(SUMMARY_BYTES / 4) + textTokens(ctx.getSystemPrompt?.() ?? '')
         + messages.reduce((sum, message) => sum + messageTokens(message), 0);
       if (tokens > HIGH_WATER_TOKENS) {
+        if (summaries.size > 1) {
+          summaries.clear();
+          summaryText = '';
+          changedPrefix = true;
+          tokens -= summaryTokens;
+        }
         for (const result of results) {
           if (tokens <= LOW_WATER_TOKENS) break;
           const { message, index, read, call } = result;
@@ -418,7 +524,8 @@ export function createPiContext() {
           const subject = read ? `${fileLabel(read.path, ctx.cwd)} (${linesLabel(read)})`
             : typeof args === 'string' ? previewLabel(args) : '';
           const spill = message.details?.gruntContext?.spill ?? message.details?.fullOutputPath;
-          const retrieval = spill && spill.length <= 1024 ? `Full output: ${JSON.stringify(spill)}.`
+          const spillLabel = message.details?.gruntContext?.partialSpill ? 'Pi preview' : 'Full output';
+          const retrieval = spill && spill.length <= 1024 ? `${spillLabel}: ${JSON.stringify(spill)}.`
             : read ? 'Re-read those lines if needed.' : 'Rerun only if needed.';
           const replacement = `[${message.toolName ?? call?.name ?? 'Tool'}${subject ? ' ' + subject : ''} output masked (${bytes} bytes). ${retrieval}]`;
           if (Buffer.byteLength(replacement) >= bytes) continue;
@@ -428,23 +535,61 @@ export function createPiContext() {
         }
       }
 
-      activeReads = new Map([...latestForFile.values()].filter(result => !masked.has(result.id))
-        .map(({ read }) => [readKey(read), read]));
+      const reads = [...visible].filter(([id]) => !masked.has(id)).map(([, read]) => read);
+      activeReads = new Map();
+      for (const read of reads) {
+        const key = readKey(read);
+        if (!activeReads.has(key)) activeReads.set(key, read);
+      }
       const activeIds = new Set([...activeReads.values()].map(read => read.id));
       for (const id of fingerprints.keys()) {
         if (!activeIds.has(id)) fingerprints.delete(id);
       }
+      await Promise.all([...pending.values()].flatMap(({ snapshot }) =>
+        snapshot ? [rm(snapshot.path, { force: true }).catch(() => {})] : []));
       pending.clear();
 
-      // Keep the prepended snapshot byte-for-byte stable while the transcript only grows.
-      // Refresh it when a mask already changes the prefix, or Pi replaces the history.
-      const nextFirst = messages.length ? messageKey(messages[0]!) : undefined;
-      if (!lastMessage || nextFirst !== firstMessage || changedPrefix || !messages.some(message => messageKey(message) === lastMessage)) {
-        summary = await workingSet(ctx.cwd, [...activeReads.values()]);
+      const recentBatches = new Map<number, number>();
+      for (const { message, turn: observationTurn, index, call } of results) {
+        if (turn - observationTurn >= RECENT_TOOL_TURNS - 1 || !managedOutput(message.toolName ?? call?.name)) continue;
+        const content = messages[index]!.content;
+        if (Array.isArray(content)) recentBatches.set(observationTurn, (recentBatches.get(observationTurn) ?? 0) + Buffer.byteLength(toolText(content)));
+      }
+      // Let a large read borrow unused space while reserving room for each later batch.
+      const borrowed = [...recentBatches.values()].reduce((total, bytes) => total + Math.max(0, bytes - RESERVED_BATCH_BYTES), 0);
+      const spare = RECENT_PREVIEW_BYTES - RECENT_TOOL_TURNS * RESERVED_BATCH_BYTES;
+      nextBatchBytes = Math.min(RANGED_READ_BYTES, RESERVED_BATCH_BYTES + Math.max(0, spare - borrowed));
+      batchCallBytes = nextBatchBytes;
+
+      // Keep prior snapshots at the same positions until masking or a history change
+      // already invalidates the prefix. Place an incremental update after the tool batch.
+      const reset = rebased || changedPrefix;
+      if (reset) {
+        summaries.clear();
+        summaryText = '';
+      }
+      if (reset || diffDirty) {
+        diffDirty = false;
+        diff = await gitDiffStat(ctx.cwd);
       }
       firstMessage = nextFirst;
       lastMessage = messages.length ? messageKey(messages.at(-1)!) : undefined;
-      return { messages: summary ? [summary, ...messages] : messages };
+      const state = workingSet(ctx.cwd, diff, reads);
+      if (state !== summaryText) {
+        summaryText = state;
+        summaries.set(reset ? undefined : lastMessage, {
+          role: 'custom', customType: 'grunt-working-set', display: false, timestamp: 0, content: state || 'Working set is empty.'
+        });
+      }
+      const projected: Message[] = [];
+      const prefix = summaries.get(undefined);
+      if (prefix) projected.push(prefix);
+      for (const message of messages) {
+        projected.push(message);
+        const update = summaries.get(messageKey(message));
+        if (update) projected.push(update);
+      }
+      return { messages: projected };
     }
   };
 }

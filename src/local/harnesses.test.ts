@@ -160,29 +160,38 @@ it('Pi managed extension leaves the context bundle unloaded on other providers',
   expect(context.loaded).toBe(false);
 });
 
-it('Pi sends bounded output to Grunt and allows a duplicate read after masking', async () => {
+it('Pi keeps disjoint pages visible, spills complete reads and bounds parallel tool output', async () => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-wire-'));
   const spillDir = join(dir, 'spills');
   await mkdir(spillDir);
-  const notes = Array.from({ length: 500 }, (_, i) => `line ${i + 1}\n`).join('');
+  const notes = Array.from({ length: 3_000 }, (_, i) => `line ${i + 1}\n`).join('');
+  const batchLines = Array.from({ length: 900 }, (_, i) => `row ${i + 1} with enough text to exceed the preview cap`);
   const log = 'LOG HEAD\n' + 'a log message with details\n'.repeat(2_500) + 'LOG TAIL\n';
   await writeFile(join(dir, 'notes.txt'), notes);
   await writeFile(join(dir, 'log.txt'), log);
   const requests: ModelRequest[] = [];
-  const call = (id: string, name: string, args: Record<string, string>) => ({
+  const call = (id: string, name: string, args: Record<string, string | number>) => ({
     id, type: 'function' as const, function: { name, arguments: JSON.stringify(args) }
   });
+  const batch = await Promise.all(Array.from({ length: 12 }, async (_, i) => {
+    const path = `batch-${i}.txt`;
+    await writeFile(join(dir, path), batchLines.join('\n'));
+    return call(`batch_${i}`, 'read', { path, offset: 10, limit: 800 });
+  }));
   const steps = [
-    call('read_first', 'read', { path: 'notes.txt' }),
-    call('read_again', 'read', { path: './notes.txt' }),
-    ...Array.from({ length: 23 }, (_, i) => call('bash_log_' + i, 'bash', { command: 'cat log.txt' })),
-    call('read_after_mask', 'read', { path: 'notes.txt' })
+    [call('read_first', 'read', { path: 'notes.txt' })],
+    [call('read_page', 'read', { path: 'notes.txt', offset: 401, limit: 25 })],
+    [call('read_again', 'read', { path: './notes.txt' })],
+    [call('read_page_again', 'read', { path: './notes.txt', offset: 401, limit: 25 })],
+    batch,
+    ...Array.from({ length: 23 }, (_, i) => [call('bash_log_' + i, 'bash', { command: 'cat log.txt' })]),
+    [call('read_after_mask', 'read', { path: 'notes.txt' })]
   ];
   const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true, complete: async request => {
     const step = steps[requests.length];
     requests.push(request);
-    return step ? { text: '', calls: [step], finishReason: 'tool_calls' } : { text: 'Context check complete.' };
+    return step ? { text: '', calls: step, finishReason: 'tool_calls' } : { text: 'Context check complete.' };
   } }]);
   let app: ReturnType<typeof createLocalApp>;
   const server = serve({ hostname: '127.0.0.1', port: 0, fetch: (request, env) => app.fetch(request, env) });
@@ -214,12 +223,21 @@ it('Pi sends bounded output to Grunt and allows a duplicate read after masking',
     const firstRead = toolOutput(1, 'read_first');
     expect(firstRead).toContain('line 400');
     expect(firstRead).not.toContain('line 401');
-    expect(toolOutput(2, 'read_again')).toContain('Already in context (lines 1-400, unchanged)');
-    const bash = toolOutput(3, 'bash_log_0');
+    const readSummary = requests[1]!.messages.find(message => message.role === 'user' && String(message.content).startsWith('Working set'));
+    expect(readSummary?.content).toContain('notes.txt (lines 1-400)');
+    expect(requests[1]!.messages.slice(0, requests[0]!.messages.length)).toEqual(requests[0]!.messages);
+    expect(toolOutput(2, 'read_first')).toBe(firstRead);
+    expect(toolOutput(2, 'read_page')).toContain('line 425');
+    expect(toolOutput(3, 'read_again')).toContain('Already in context (lines 1-400, unchanged)');
+    expect(toolOutput(4, 'read_page_again')).toContain('Already in context (lines 401-425, unchanged)');
+    const batchPreviews = batch.map(call => toolOutput(5, call.id));
+    expect(batchPreviews.reduce((bytes, preview) => bytes + Buffer.byteLength(preview), 0)).toBeLessThanOrEqual(32 * 1024);
+    expect(batchPreviews.every(preview => preview.includes('row 10') && preview.includes('Full tool output:'))).toBe(true);
+    const bash = toolOutput(6, 'bash_log_0');
     expect(Buffer.byteLength(bash)).toBeLessThanOrEqual(8192);
     expect(bash).toContain('LOG HEAD');
     expect(bash).toContain('LOG TAIL');
-    for (const [preview, original] of [[firstRead, notes], [bash, log]] as const) {
+    for (const [preview, original] of [[firstRead, notes], [bash, log], [batchPreviews[0]!, batchLines.slice(9, 809).join('\n')]] as const) {
       const path = preview.match(/Full (?:tool output|Pi result): ("[^"\n]+")/)?.[1];
       expect(path).toBeDefined();
       const saved = JSON.parse(path!) as string;
@@ -229,7 +247,7 @@ it('Pi sends bounded output to Grunt and allows a duplicate read after masking',
     }
     expect(toolOutput(steps.length - 1, 'read_first')).toContain('output masked');
     expect(toolOutput(steps.length - 1, 'bash_log_0')).toContain('output masked');
-    expect(toolOutput(steps.length, 'read_after_mask')).toContain('line 400');
+    expect(toolOutput(steps.length, 'read_after_mask')).toContain('line 1\n');
     const [file] = await readdir(join(dir, 'sessions'));
     const stored = (await readFile(join(dir, 'sessions', file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     expect(stored.find(entry => entry.message?.toolCallId === 'read_first')?.message.content[0].text).toBe(firstRead);

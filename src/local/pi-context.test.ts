@@ -89,6 +89,18 @@ it('clips reads by UTF-8 bytes and full lines, and keeps a larger safe budget fo
   expect(rangedText).toContain(`offset=${rangedLines.length + 5}`);
 });
 
+it('labels an already truncated read as a preview if the source snapshot is unavailable', async () => {
+  const value = 'first line\n\n[Showing lines 1-1 of 3000. Use offset=2 to continue.]';
+  const event: Result = {
+    ...readCall('missing-source', { path: 'missing.txt' }), content: [text(value)], isError: false,
+    details: { truncation: { truncated: true, outputLines: 1 } }
+  };
+  const result = await hooks.toolResult(event, grunt());
+  expect(messageText({ role: 'toolResult', content: result?.content })).toContain('Pi preview:');
+  expect(result?.details?.gruntContext?.partialSpill).toBe(true);
+  expect(await readFile(result!.details!.gruntContext!.spill!, 'utf8')).toBe(value);
+});
+
 it('keeps complete bash head and tail lines and their private full output', async () => {
   const lines = Array.from({ length: 500 }, (_, i) => `log ${i} ${'λ'.repeat(40)}`);
   const original = lines.join('\n');
@@ -165,28 +177,79 @@ it('does not record a version when a file changes during the original read', asy
   expect(await hooks.toolCall(readCall('again', { path }), grunt())).toBeUndefined();
 });
 
-it('closes older windows for the same file and refreshes a compact working set', async () => {
+it('closes covered windows while preserving partially overlapping windows', async () => {
   const path = join(cwd, 'notes.txt');
   execFileSync('git', ['init', '-q'], { cwd });
   await writeFile(path, 'first\nsecond\nthird');
   execFileSync('git', ['add', '--', 'notes.txt'], { cwd });
   await writeFile(path, 'first\nsecond\nthird\nchanged\n');
   const firstInput = { path, offset: 1, limit: 1 };
-  const secondInput = { path, offset: 3, limit: 1 };
+  const secondInput = { path, offset: 1, limit: 3 };
   const first = await readRound('first', 1, firstInput, 'first');
   const initial = (await hooks.context({ messages: first }, grunt()))!.messages;
   expect(messageText(initial[0])).toContain('notes.txt (lines 1-1)');
   expect(messageText(initial[0])).toMatch(/git diff --stat\n *notes\.txt/);
-  const second = await readRound('new', 2, secondInput, 'third');
+  const second = await readRound('new', 2, secondInput, 'first\nsecond\nthird');
   const original = [...first, ...second];
   const next = (await hooks.context({ messages: original }, grunt()))!.messages;
-  expect(messageText(observation(next, 'first'))).toContain('superseded by lines 3-3');
+  expect(messageText(observation(next, 'first'))).toContain('superseded by lines 1-3');
   expect(messageText(observation(original, 'first'))).toBe('first');
-  expect(messageText(observation(next, 'new'))).toBe('third');
-  expect(messageText(next[0])).toContain('notes.txt (lines 3-3)');
+  expect(messageText(observation(next, 'new'))).toBe('first\nsecond\nthird');
+  expect(messageText(next[0])).toContain('notes.txt (lines 1-3)');
   expect(messageText(next[0])).not.toContain('notes.txt (lines 1-1)');
   expect(await hooks.toolCall(readCall('retry-first', firstInput), grunt())).toBeUndefined();
   expect(await hooks.toolCall(readCall('retry-new', secondInput), grunt())).toMatchObject({ block: true });
+  const overlapping = await readRound('overlap', 3, { path, offset: 3, limit: 2 }, 'third\nchanged');
+  const withOverlap = (await hooks.context({ messages: [...original, ...overlapping] }, grunt()))!.messages;
+  expect(messageText(observation(withOverlap, 'new'))).toBe('first\nsecond\nthird');
+  expect(messageText(observation(withOverlap, 'overlap'))).toBe('third\nchanged');
+});
+
+it('appends the first visible slice and keeps disjoint pages and prior prompt prefixes', async () => {
+  const path = join(cwd, 'notes.txt');
+  await writeFile(path, 'first\nsecond\nthird');
+  const prompt: Message = { role: 'user', content: 'Read notes.txt', timestamp: 0 };
+  const initial = (await hooks.context({ messages: [prompt] }, grunt()))!.messages;
+  expect(initial).toEqual([prompt]);
+  const firstInput = { path, offset: 1, limit: 2 };
+  const first = await readRound('first-page', 1, firstInput, 'first\nsecond');
+  const next = (await hooks.context({ messages: [prompt, ...first] }, grunt()))!.messages;
+  expect(next.slice(0, initial.length)).toEqual(initial);
+  expect(messageText(next.at(-1))).toContain('notes.txt (lines 1-2)');
+  const secondInput = { path, offset: 3, limit: 1 };
+  const second = await readRound('next-page', 2, secondInput, 'third');
+  const paged = (await hooks.context({ messages: [prompt, ...first, ...second] }, grunt()))!.messages;
+  expect(paged.slice(0, next.length)).toEqual(next);
+  expect(messageText(paged.at(-1))).toContain('notes.txt (lines 1-2)');
+  expect(messageText(paged.at(-1))).toContain('notes.txt (lines 3-3)');
+  expect(await hooks.toolCall(readCall('again-first', firstInput), grunt())).toMatchObject({ block: true });
+  expect(await hooks.toolCall(readCall('again-next', secondInput), grunt())).toMatchObject({ block: true });
+});
+
+it('limits the aggregate text across the recent tool batches at ingestion', async () => {
+  const messages: Message[] = [];
+  const batchBytes: number[] = [];
+  const output = 'a long output line\n'.repeat(2_000);
+  const bytesFor = (parts: NonNullable<Result['content']>) => Buffer.byteLength(messageText({ role: 'toolResult', content: parts }));
+  for (let i = 1; i <= RECENT_TOOL_TURNS + 2; i++) {
+    const batch = Array.from({ length: 4 }, (_, j) => ({ ...bashResult(output), toolCallId: `shell-${i}-${j}` }));
+    const assistant: Message = { role: 'assistant', timestamp: i, content: batch.map(result => ({
+      type: 'toolCall', id: result.toolCallId, name: result.toolName, arguments: result.input
+    })) };
+    hooks.messageEnd({ message: assistant }, grunt());
+    const ingested = await Promise.all(batch.map(async result => {
+      const changed = await hooks.toolResult(result, grunt());
+      return { ...result, ...changed, role: 'toolResult', timestamp: i, content: changed?.content ?? result.content };
+    }));
+    messages.push(assistant, ...ingested);
+    batchBytes.push(ingested.reduce((sum, message) => sum + bytesFor(message.content), 0));
+    const projection = (await hooks.context({ messages }, grunt()))!.messages;
+    expect(batchBytes.at(-1)).toBeLessThanOrEqual(32 * 1024);
+    expect(batchBytes.slice(-RECENT_TOOL_TURNS).reduce((sum, bytes) => sum + bytes, 0)).toBeLessThanOrEqual(96 * 1024);
+    expect(ingested.every(message => messageText(observation(projection, message.toolCallId)) === messageText(message))).toBe(true);
+  }
+  expect(batchBytes[0]).toBeGreaterThan(24 * 1024);
+  expect(batchBytes[RECENT_TOOL_TURNS - 1]).toBeLessThanOrEqual(8 * 1024);
 });
 
 it('masks oldest observations at high water, keeps recent tool batches and errors, and holds the prefix until the next mask', async () => {
