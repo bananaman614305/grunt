@@ -21,7 +21,7 @@ import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
 import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
 import { randomUUID } from 'node:crypto';
-import { withAvailabilityFailureCapture } from './provider-error.js';
+import { PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
 let directory: string;
 beforeEach(async () => { directory = await mkdtemp(join(tmpdir(), 'grunt-beatapi-test-')); await recordDataSharingConsent(directory, ['beatapi']); });
 afterEach(async () => { await rm(directory, { recursive: true, force: true }); vi.useRealTimers(); });
@@ -32,7 +32,14 @@ const usage = (balance = 2, settled = 0, extra = {}) => ({ data: { object: 'usag
 const modelsReply = () => Response.json({ data: BEATAPI_MODELS.map(id => ({ id })) });
 const withModels = (fetcher: typeof fetch): typeof fetch => (url, init) => String(url).endsWith('/models')
   ? Promise.resolve(modelsReply()) : fetcher(url, init);
-const completion = (extra = {}) => ({ model: BEATAPI_MODEL, choices: [{ message: { content: 'hello' } }], usage: { prompt_tokens: 210081, completion_tokens: 12 }, ...extra });
+const tokenUsage = { prompt_tokens: 210081, completion_tokens: 12 };
+const sseFrame = (event: Record<string, unknown> | '[DONE]') => `data: ${event === '[DONE]' ? event : JSON.stringify(event)}\n\n`;
+const sseReply = (...events: (Record<string, unknown> | '[DONE]')[]) =>
+  new Response(events.map(sseFrame).join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+const completion = ({ model = BEATAPI_MODEL, delta = { content: 'hello' } }: { model?: string; delta?: Record<string, unknown> } = {}) => sseReply(
+  { model, choices: [{ index: 0, delta, finish_reason: 'stop' }] },
+  { choices: [], usage: tokenUsage }, '[DONE]'
+);
 
 it('bounds ordinary denied account checks and rediscovers restored access at the next eligible poll', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -61,33 +68,132 @@ it('bounds ordinary denied account checks and rediscovers restored access at the
   } finally { await admission.close(); await beat.close(); await store.close(); }
 });
 
-function fixture(answer: unknown = completion(), balances = [usage(), usage()]) {
+function fixture(answer = completion(), balances = [usage(), usage()]) {
   const calls: { url: string; init?: RequestInit }[] = [];
-  const fetcher = vi.fn(async (url: unknown, init?: RequestInit) => { calls.push({ url: String(url), ...(init ? { init } : {}) }); return new Response(JSON.stringify(String(url).endsWith('/usage') ? balances.shift() ?? usage() : answer), { status: 200 }); }) as unknown as typeof fetch;
+  const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+    calls.push({ url: String(url), ...(init ? { init } : {}) });
+    return String(url).endsWith('/usage') ? Response.json(balances.shift() ?? usage()) : answer;
+  });
   const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher: withModels(fetcher) });
   return { source, fetcher, calls };
 }
-function rotatingFixture(respond: (model: string) => Response | Promise<Response> = model => Response.json(completion({ model })), timeout = 5000) {
+function rotatingFixture(respond: (model: string, streaming: boolean) => Response | Promise<Response> = model => completion({ model }), timeout = 5000,
+  registry = registryWithPool('beatapi', BEATAPI_MODELS)) {
   let now = 0;
   const dispatched: string[] = [];
   const fetcher = vi.fn(async (url: unknown, init?: RequestInit) => {
     if (String(url).endsWith('/usage')) return Response.json(usage());
     if (String(url).endsWith('/models')) return modelsReply();
-    const { model } = JSON.parse(String(init?.body));
+    const { model, stream } = JSON.parse(String(init?.body));
     dispatched.push(model);
-    return respond(model);
+    return respond(model, stream);
   });
-  const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, fetcher, now: () => now, timeout });
+  const source = new BeatAPI({ registry: () => registry, directory, fetcher, now: () => now, timeout });
   return { source, dispatched, advance: (ms: number) => { now += ms; } };
 }
 function wrapBeatAPI(source: BeatAPI, registry: () => Registry): Source {
   return new RegistrySource(new RefusalSource(new ConsentSource(source, directory), directory), registry);
 }
+
+async function routedFixture(respond: Parameters<typeof rotatingFixture>[0], acceptanceMs = 30) {
+  await writeBeatAPIGrant(grant(), directory);
+  const registry = admitListed(registryWithPool('beatapi', BEATAPI_MODELS));
+  const { source, advance } = rotatingFixture(respond, undefined, registry);
+  const sources = new Sources([source], {
+    registry: () => registry, random: () => 0, failedAttemptBudgetMs: 45
+  }, new Set(), { acceptanceMs, silenceMs: 90 });
+  expect(await sources.available(source)).toBe(true);
+  const chat = { ...request(), model: 'grunt', cwd: await realpath(directory) };
+  return { source, sources, chat, advance };
+}
+
+it('serves a slow accepted BeatAPI stream beyond the failed-attempt recovery budget', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const dispatched = Promise.withResolvers<void>();
+  const encoder = new TextEncoder();
+  const { sources, chat } = await routedFixture((model, streaming) => {
+    dispatched.resolve();
+    if (!streaming) return new Promise(resolve => setTimeout(() => resolve(Response.json({ model, choices: [{ message: { content: 'slow reply' } }], usage: tokenUsage })), 65));
+    return new Response(new ReadableStream({
+      start(controller) {
+        setTimeout(() => controller.enqueue(encoder.encode(sseFrame({ model, choices: [{ index: 0, delta: { content: 'slow ' } }] }))), 55);
+        setTimeout(() => {
+          controller.enqueue(encoder.encode([
+            { choices: [{ index: 0, delta: { content: 'reply' }, finish_reason: 'stop' }] },
+            { choices: [], usage: tokenUsage }, '[DONE]' as const
+          ].map(sseFrame).join('')));
+          controller.close();
+        }, 65);
+      }
+    }), { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  try {
+    const result = createLocalApp(sources).request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(chat)
+    });
+    expect(await Promise.race([dispatched.promise, result])).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(65);
+    const response = await result;
+    expect(response.status).toBe(200);
+    expect(response.headers.get('x-grunt-source')).toBe('beatapi');
+    await expect(response.json()).resolves.toMatchObject({ choices: [{ message: { content: 'slow reply' } }] });
+  } finally { await sources.close(); }
+});
+
+it.each([
+  { label: 'provider acceptance deadline', acceptanceMs: 30, code: 'timeout', backoff: true },
+  { label: 'request recovery deadline', acceptanceMs: 60, code: 'timeout', backoff: false },
+  { label: 'caller cancellation', acceptanceMs: 30, code: 'cancelled', backoff: false },
+  { label: 'caller cancellation after SSE headers', acceptanceMs: 30, code: 'cancelled', backoff: false, streaming: true }
+])('classifies $label and retains pacing for a dispatched BeatAPI request', async ({ acceptanceMs, code, backoff, streaming }) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const dispatched = Promise.withResolvers<void>();
+  const cancelStream = vi.fn();
+  const { source, sources, chat, advance } = await routedFixture(() => {
+    dispatched.resolve();
+    if (streaming) return new Response(new ReadableStream({ cancel: cancelStream }), { headers: { 'Content-Type': 'text/event-stream' } });
+    return new Promise(() => {});
+  }, acceptanceMs);
+  const complete = vi.spyOn(source, 'complete');
+  const caller = new AbortController();
+  try {
+    const pending = sources.complete(chat, caller.signal).catch((error: unknown) => error);
+    expect(await Promise.race([dispatched.promise, pending])).toBeUndefined();
+    const adapterFailure = complete.mock.results[0]!.value.catch((error: unknown) => error);
+    if (streaming) {
+      await vi.advanceTimersByTimeAsync(20);
+      advance(20_000);
+    }
+    if (code === 'cancelled') caller.abort();
+    else await vi.advanceTimersByTimeAsync(45);
+    const error = await adapterFailure;
+    expect.soft(error).toMatchObject({ code });
+    const result = await pending;
+    if (code === 'cancelled') expect(result).toBe(caller.signal.reason);
+    else if (backoff) expect(error).toMatchObject({ message: 'beatapi did not accept the request for 0.03 seconds' });
+    else {
+      expect(result).toMatchObject({ code: 'timeout', diagnostics: { failureReason: 'deadline' } });
+      expect.soft(error).toBe(result);
+    }
+    const hold = sources.observationRoutes().find(row => row.id === 'beatapi')?.cooldown;
+    expect.soft(hold?.reason === 'timeout').toBe(backoff);
+    if (streaming) expect(cancelStream).toHaveBeenCalledOnce();
+    expect(source.localLimit()).toEqual({ reason: 'local_pacing', retryAt: streaming ? 80_000 : 60_000 });
+  } finally { await sources.close(); }
+});
 it('routes only the explicit free model through Grunt with provider-default output without spending signup credit', async () => {
-  const f = fixture(); const app = createLocalApp(new Sources([f.source]));
+  const f = fixture(sseReply(
+    { model: BEATAPI_MODEL, choices: [{ index: 0, delta: { reasoning_content: 'thinking', content: 'hello' }, finish_reason: 'stop' }] },
+    { choices: [], usage: { ...tokenUsage, prompt_tokens_details: { cached_tokens: 100 } } }, '[DONE]'
+  ));
+  const app = createLocalApp(new Sources([f.source]));
   const response = await app.request('http://localhost:8788/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request()) });
-  expect(response.status).toBe(200); expect((await response.json()).usage.prompt_tokens).toBe(210081);
-  const post = f.calls.find(c => c.init?.method === 'POST')!; expect(JSON.parse(String(post.init!.body))).toMatchObject({ model: BEATAPI_MODEL, stream: false });
+  expect(response.status).toBe(200);
+  await expect(response.json()).resolves.toMatchObject({
+    choices: [{ message: { content: 'hello', reasoning_content: 'thinking' } }],
+    usage: { ...tokenUsage, prompt_tokens_details: { cached_tokens: 100 } }
+  });
+  const post = f.calls.find(c => c.init?.method === 'POST')!; expect(JSON.parse(String(post.init!.body))).toMatchObject({ model: BEATAPI_MODEL, stream: true, stream_options: { include_usage: true } });
   expect(JSON.parse(String(post.init!.body))).not.toHaveProperty('max_tokens');
   expect(f.calls.map(c => c.url.split('/').at(-1))).toEqual(['usage', 'completions', 'usage']);
   await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'quota', retryAfter: 60, diagnostics: { failureReason: 'local_pacing' } }); expect(f.calls).toHaveLength(3);
@@ -151,7 +257,7 @@ it('rejects unordered, duplicate, missing, and unverified models in a pool recei
 it('respects a shared GLM quota response without retrying or advancing the model', async () => {
   await writeBeatAPIGrant(poolGrant(), directory);
   const f = rotatingFixture(model => model === BEATAPI_GLM_MODEL
-    ? new Response(null, { status: 429, headers: { 'Retry-After': '91' } }) : Response.json(completion({ model })));
+    ? new Response(null, { status: 429, headers: { 'Retry-After': '91' } }) : completion({ model }));
   const signal = new AbortController().signal;
   await f.source.complete(request(), signal);
   f.advance(60_000);
@@ -178,7 +284,7 @@ it.each(
 )('refreshes the catalog and retries when $model returned HTTP $status', async ({ status, model }) => {
   await writeBeatAPIGrant(poolGrant(), directory);
   const f = rotatingFixture(selectedModel => selectedModel === model
-    ? new Response(null, { status }) : Response.json(completion({ model: selectedModel })));
+    ? new Response(null, { status }) : completion({ model: selectedModel }));
   const signal = new AbortController().signal;
   const otherModel = model === BEATAPI_MODEL ? BEATAPI_GLM_MODEL : BEATAPI_MODEL;
   const dispatched = [];
@@ -202,7 +308,7 @@ it('does not advance the model when a legacy receipt receives HTTP 404', async (
 });
 it('rejects the other approved alias as a response to the selected model', async () => {
   await writeBeatAPIGrant(poolGrant(), directory);
-  const f = rotatingFixture(() => Response.json(completion()));
+  const f = rotatingFixture(() => completion());
   const signal = new AbortController().signal;
   await f.source.complete(request(), signal);
   f.advance(60_000);
@@ -233,7 +339,37 @@ it.each([{ settled: 1 }, { balance: 3 }, { extra: { lifetime_paid: 10 } }, { ext
   await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'refused' }); expect(f.calls).toHaveLength(1);
 });
 it('rejects a change in balance after inference', async () => {
-  const f = fixture(completion(), [usage(), usage(1.99)]); await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'refused' });
+  const f = fixture(completion(), [usage(), usage(1.99)]);
+  await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'refused', message: expect.stringContaining('changed the account balance') });
+  expect(f.calls.map(({ url }) => url.split('/').at(-1))).toEqual(['usage', 'completions', 'usage']);
+});
+it.each([
+  { label: 'changed', balance: 1.99, message: 'BeatAPI free request changed the account balance; routing stopped' },
+  { label: 'unchanged', balance: 2, message: 'Provider refused the prompt' }
+])('checks for a $label balance after an SSE policy refusal', async ({ balance, message }) => {
+  const f = fixture(sseReply({ error: { code: 'content_policy' } }), [usage(), usage(balance)]);
+  const sources = new Sources([f.source]);
+  try {
+    const response = await createLocalApp(sources).request('http://localhost:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request())
+    });
+    expect(response.status).toBe(424);
+    expect(await response.json()).toMatchObject({ error: { message: expect.stringContaining(message) } });
+    expect(f.calls.map(({ url }) => url.split('/').at(-1))).toEqual(['usage', 'completions', 'usage']);
+  } finally { await sources.close(); }
+});
+it.each(['cost', 'total_cost', 'credits_charged'])('rejects charged stream usage for %s even when a later frame reports zero', async field => {
+  const f = fixture(sseReply(
+    { model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'hello' }, finish_reason: 'stop' }] },
+    { choices: [], usage: { ...tokenUsage, [field]: 1 } },
+    { choices: [], usage: { ...tokenUsage, [field]: 0 } }, '[DONE]'
+  ));
+  await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'refused', diagnostics: { failureReason: 'completion_billing' } });
+  expect(f.calls.map(({ url }) => url.split('/').at(-1))).toEqual(['usage', 'completions', 'usage']);
+});
+it('rejects a stream without token usage even when the balance is unchanged', async () => {
+  const f = fixture(sseReply({ model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'hello' }, finish_reason: 'stop' }] }, '[DONE]'));
+  await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'upstream', diagnostics: { failureReason: 'completion_usage' } });
 });
 it.each(['deepseek-v4.1-flash', 'deepseek-flash', 'glm-5.3-flash-free'])('rejects an unverified response model %s', async model => {
   const f = fixture(completion({ model })); await expect(f.source.complete(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'upstream' });
@@ -266,8 +402,12 @@ it('forwards native function calls and client results on the paced free route', 
   const fetcher = vi.fn<typeof fetch>(async (url, init) => {
     if (String(url).endsWith('/usage')) return Response.json(usage());
     const payload = JSON.parse(String(init?.body));
-    if (payload.messages.at(-1).role === 'tool') return Response.json(completion({ choices: [{ message: { content: 'VERIFIED' } }] }));
-    return Response.json(completion({ choices: [{ finish_reason: 'tool_calls', message: { content: null, tool_calls: [readCall] } }] }));
+    if (payload.messages.at(-1).role === 'tool') return completion({ delta: { content: 'VERIFIED' } });
+    return sseReply(
+      { model: BEATAPI_MODEL, choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...readCall, function: { name: 'read_file', arguments: '{"path":' } }] } }] },
+      { choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"a.ts"}' } }] }, finish_reason: 'tool_calls' }] },
+      { choices: [], usage: tokenUsage }, '[DONE]'
+    );
   });
   const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, loadGrant: async () => grant(), fetcher: withModels(fetcher) });
   const sources = new Sources([source]);
@@ -300,8 +440,8 @@ it('forwards native function calls and client results on the paced free route', 
     await expect(final.json()).resolves.toMatchObject({ choices: [{ message: { content: 'VERIFIED' } }] });
     const posts = fetcher.mock.calls.filter(([, init]) => init?.method === 'POST').map(([, init]) => JSON.parse(String(init?.body)));
     expect(posts).toMatchObject([
-      { model: BEATAPI_MODEL, messages, tools, tool_choice: namedRead, thinking: { type: 'disabled' }, stream: false },
-      { model: BEATAPI_MODEL, messages: history, tools, thinking: { type: 'disabled' }, stream: false }
+      { model: BEATAPI_MODEL, messages, tools, tool_choice: namedRead, thinking: { type: 'disabled' }, stream: true },
+      { model: BEATAPI_MODEL, messages: history, tools, thinking: { type: 'disabled' }, stream: true }
     ]);
   } finally {
     await sources.close();
@@ -311,7 +451,7 @@ it('forwards native function calls and client results on the paced free route', 
 it('allows null function fields in text replies and rejects unsolicited calls', async () => {
   // Upstream plain-text replies carrying explicit null tool_calls / function_call fields remain valid.
   for (const nullFields of [{ tool_calls: null }, { function_call: null }, { tool_calls: null, function_call: null }]) {
-    const nullFixture = fixture(completion({ choices: [{ message: { content: 'READY', ...nullFields } }] }));
+    const nullFixture = fixture(completion({ delta: { content: 'READY', ...nullFields } }));
     const nullSources = new Sources([nullFixture.source]);
     try {
       const res = await createLocalApp(nullSources).request('http://localhost:8788/v1/chat/completions', {
@@ -328,13 +468,24 @@ it('allows null function fields in text replies and rejects unsolicited calls', 
 
   // Unsolicited upstream tool calls or legacy function_call payloads on a plain-text request are rejected.
   for (const unsolicited of [
-    { content: null, tool_calls: [readCall] },
+    { content: null, tool_calls: [{ index: 0, ...readCall }] },
     { content: 'READY', function_call: { name: 'read_file', arguments: '{"path":"a.ts"}' } }
   ]) {
-    const unexpected = fixture(completion({ choices: [{ message: unsolicited }] }));
+    const unexpected = fixture(completion({ delta: unsolicited }));
     await expect(unexpected.source.complete(request(), new AbortController().signal))
       .rejects.toMatchObject({ code: 'upstream', message: 'BeatAPI returned unexpected or invalid function calls' });
   }
+});
+it('keeps truncated stream text and drops the unfinished function call', async () => {
+  const f = fixture(sseReply(
+    { model: BEATAPI_MODEL, choices: [{ index: 0, delta: {
+      content: 'partial reply', tool_calls: [{ index: 0, id: readCall.id, function: { name: 'read_file', arguments: '{"path":' } }]
+    }, finish_reason: 'length' }] },
+    { usage: tokenUsage }, '[DONE]'
+  ));
+  const reply = await f.source.complete({ ...request(), tools: [readTool] }, AbortSignal.timeout(1000));
+  expect(reply).toMatchObject({ text: 'partial reply', finishReason: 'length', inputTokens: tokenUsage.prompt_tokens, outputTokens: tokenUsage.completion_tokens });
+  expect(reply.calls).toBeUndefined();
 });
 it('cancels stalled body reads and sanitizes upstream failures', async () => {
   const controller = new AbortController();
@@ -376,7 +527,7 @@ it('accepts direct verified HTTPS origin api.beatapi.io without copying the raw 
     expect(String(url)).not.toContain('trusty-squire-api.fly.dev');
     expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer synthetic-direct-beatapi-key');
     if (String(url).endsWith('/models')) return modelsReply();
-    return Response.json(String(url).endsWith('/usage') ? usage() : completion());
+    return String(url).endsWith('/usage') ? Response.json(usage()) : completion();
   });
   const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, fetcher });
   try {
@@ -405,12 +556,16 @@ it('rejects expired account verification before inference', async () => {
 });
 
 it('configures slowUpstream escalation and detects HTTP 200 error envelopes', async () => {
-  const f = fixture(completion({ error: { message: 'upstream failed', code: 502 } } as Record<string, unknown>));
+  const f = fixture(Response.json({ error: { message: 'upstream failed', code: 502 } }));
   expect(f.source.slowUpstream).toEqual({ baseSeconds: 180, maxSeconds: 7200 });
   await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toMatchObject({
     code: 'upstream',
     diagnostics: { httpStatus: 200, failureReason: 'response_body' }
   });
+});
+it('classifies an HTTP 200 JSON prompt-policy envelope', async () => {
+  const f = fixture(Response.json({ error: { code: 'content_policy', message: 'prompt rejected' } }));
+  await expect(f.source.complete(request(), AbortSignal.timeout(1000))).rejects.toBeInstanceOf(PromptPolicyRefusal);
 });
 
 it('forwards the live local limit through the BeatAPI wrappers', async () => {
@@ -423,7 +578,7 @@ it('forwards the live local limit through the BeatAPI wrappers', async () => {
   });
   const wrapped = wrapBeatAPI(source, () => registryWithPool('beatapi', BEATAPI_MODELS));
   expect(wrapped.localLimit?.()).toBeUndefined();
-  const answer = Response.json(completion());
+  const answer = completion();
   const pending = wrapped.complete(request(), AbortSignal.timeout(1000));
   try {
     await Promise.race([dispatched.promise, pending]);
@@ -459,7 +614,7 @@ it('skips locally paced wrapped BeatAPI before dispatch during automatic routing
     loadGrant: async () => timedGrant(),
     fetcher: withModels(vi.fn<typeof fetch>(async (_url, init) => {
       if (init?.method === 'POST') beatPosts++;
-      return Response.json(init?.method === 'POST' ? completion({ choices: [{ message: { content: 'from-beatapi' } }] }) : usage());
+      return init?.method === 'POST' ? completion({ delta: { content: 'from-beatapi' } }) : Response.json(usage());
     }))
   });
   let fallbackQuota = false;
@@ -493,7 +648,7 @@ it('skips locally paced wrapped BeatAPI before dispatch during automatic routing
     now: () => now,
     loadGrant: async () => timedGrant(),
     fetcher: withModels(vi.fn<typeof fetch>(async (_url, init) =>
-      Response.json(init?.method === 'POST' ? completion({ choices: [{ message: { content: 'sole-beatapi' } }] }) : usage())))
+      init?.method === 'POST' ? completion({ delta: { content: 'sole-beatapi' } }) : Response.json(usage())))
   });
   const soleSources = new Sources([wrapBeatAPI(soleBeat, () => soleRegistry)], { registry: () => soleRegistry, now: () => now, random: () => 0 });
   soleSources.setDiagnostics(soleStore);

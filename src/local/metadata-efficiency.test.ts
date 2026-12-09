@@ -31,8 +31,16 @@ function reply(url: string, balance = 2) {
   if (url.endsWith('/models')) return Response.json({ data: [{ id: url.includes(DARUS_HOST) ? DARUS_MODEL : BEATAPI_MODEL, free: true, owned_by: 'GatewayAI' }] });
   if (url.endsWith('/tpd')) return Response.json({ status: { eligible: true, protectBalance: true, day: new Date().toISOString().slice(0, 10),
     allowance: 10000000, used: 0, remaining: 10000000, balance: 0, multiplier: 1, tier: { key: 'FREE', tpd: 10000000, minBalance: 0 } } });
-  const model = url.includes(DARUS_HOST) ? DARUS_MODEL : BEATAPI_MODEL;
-  return Response.json({ model, choices: [{ message: { content: 'verified fixture' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2 } });
+  const usage = { prompt_tokens: 10, completion_tokens: 2 };
+  if (url.includes(DARUS_HOST)) {
+    return Response.json({ model: DARUS_MODEL, choices: [{ message: { content: 'verified fixture' }, finish_reason: 'stop' }], usage });
+  }
+  const frames = [
+    { model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'verified fixture' }, finish_reason: 'stop' }] },
+    { choices: [], usage }
+  ];
+  return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n',
+    { headers: { 'Content-Type': 'text/event-stream' } });
 }
 function gate() {
   let release!: () => void;

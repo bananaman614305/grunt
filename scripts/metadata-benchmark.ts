@@ -42,7 +42,7 @@ export async function measureMetadata(runtime: MetadataRuntime, provider: 'beata
   const countLoad = () => { if (++loaded === expectedLoads) allLoaded(); };
   try {
     await recordDataSharingConsent(directory, [provider]);
-    const fetcher: typeof fetch = async url => {
+    const fetcher: typeof fetch = async (url, init) => {
       const path = String(url); if (path.endsWith('/completions')) completionRequests++; else metadataRequests++;
       await loadedGate;
       await new Promise<void>(done => setTimeout(done, 3));
@@ -51,8 +51,18 @@ export async function measureMetadata(runtime: MetadataRuntime, provider: 'beata
       if (path.endsWith('/tpd')) return Response.json({ status: { eligible: true, protectBalance: true, day: new Date().toISOString().slice(0, 10),
         allowance: 10000000, used: 0, remaining: 10000000, balance: 0, multiplier: 1, tier: { key: 'FREE', tpd: 10000000, minBalance: 0 } } });
       if (!path.endsWith('/completions')) throw new Error('Unexpected synthetic endpoint.');
+      const usage = { prompt_tokens: 10, completion_tokens: 2 };
+      // Match the requested transport so the same fixture can run against older checkouts.
+      if (provider === 'beatapi' && typeof init?.body === 'string' && JSON.parse(init.body).stream === true) {
+        const frames = [
+          { model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'verified fixture' }, finish_reason: 'stop' }] },
+          { choices: [], usage }
+        ];
+        return new Response(frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n',
+          { headers: { 'Content-Type': 'text/event-stream' } });
+      }
       return Response.json({ model: provider === 'beatapi' ? BEATAPI_MODEL : DARUS_MODEL,
-        choices: [{ message: { content: 'verified fixture' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2 } });
+        choices: [{ message: { content: 'verified fixture' }, finish_reason: 'stop' }], usage });
     };
     source = provider === 'beatapi' ? new runtime.BeatAPI({ directory, fetcher, loadGrant: async () => {
       countLoad(); return { version: 1, base_url: 'https://trusty-squire-api.fly.dev/v1/egress/g_abcdefghijklmnop', token: 'synthetic-private-grant', upstream_origin: BEATAPI_ORIGIN,
