@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.64 — 2026-12-09
+
+- Keep client tool-call arguments intact through Pi context compaction for CLI-app providers (Mistral Vibe, OpenCode), which previously fell into a loop of empty-argument tool calls (#455).
+
 ## 0.10.63 — 2026-12-08
 
 - Forward local pacing and busy limits through source wrappers so production-wrapped routes such as BeatAPI skip before dispatch during cooldown and report accurate `/v1/status` limits (#453).
