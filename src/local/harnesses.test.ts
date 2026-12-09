@@ -531,11 +531,20 @@ it('Pi pins verification state and hands a capped Grunt turn to the audit', asyn
   expect(preparation.messagesToSummarize).toEqual([expect.objectContaining({ content: expect.stringContaining('rcpt_1 (FRESH)') })]);
   await handlers.get('session_compact')!({}, ctx);
   expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('rcpt_1 (FRESH)') }), { triggerTurn: false });
+  const userMessage = { role: 'user', content: 'Read notes.txt and report its first line.', timestamp: 1 };
+  const receiptMessage = { role: 'custom', ...sendMessage.mock.calls[0]![0], timestamp: 2 };
+  const beforeRetry = { messages: [userMessage, receiptMessage] };
+  const projected = await handlers.get('context')!(beforeRetry, ctx) as typeof beforeRetry;
+  expect(projected.messages.slice(-2)).toEqual([receiptMessage, userMessage]);
+  expect(beforeRetry.messages).toEqual([userMessage, receiptMessage]);
   await handlers.get('tool_result')!({
     toolName: 'write', toolCallId: 'write', input: { path: 'notes.txt', content: 'updated' },
     content: [{ type: 'text', text: 'Saved notes.txt' }], isError: false
   }, ctx);
-  expect(await handlers.get('before_agent_start')!({}, ctx)).toMatchObject({ message: { content: expect.stringContaining('rcpt_1 (STALE)') } });
+  const systemPrompt = 'Original Pi system prompt';
+  expect(await handlers.get('before_agent_start')!({ systemPrompt }, ctx)).toEqual({
+    systemPrompt: expect.stringMatching(/^Original Pi system prompt\n\n\[GRUNT STATE .*rcpt_1 \(STALE\)/)
+  });
   const end = () => handlers.get('agent_end')!({ messages: [{ role: 'assistant', stopReason: 'stop', content: 'All tests passed.' }] }, ctx);
   await end();
   await handlers.get('input')!({ source: 'extension' }, ctx);
@@ -1048,7 +1057,7 @@ it.each([
 ])('Pi resumes the same session after Grunt HTTP 429 ($scenario)', async ({ terminal, sizeLimited, scoredUnavailable }) => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-exhaustion-'));
-  const requests: Array<{ session: string | null; userText: string[]; statusReads: number; at: number }> = [];
+  const requests: Array<{ session: string | null; messages: Array<{ role: string; text: string }>; statusReads: number; at: number }> = [];
   const statusReads: PoolSnapshot[] = [];
   let firstResponse: Response | undefined;
   let resetsAt: number | undefined;
@@ -1076,17 +1085,18 @@ it.each([
     } };
   const pool = new Sources(scoredUnavailable ? [scoredRoute] : [otherRoute, scoredRoute],
     sizeLimited || scoredUnavailable ? { registry: () => registry } : undefined);
-  const prompt = sizeLimited ? 'Do the original task. ' + 'This prompt needs a larger route. '.repeat(8).trim() : 'Do the original task.';
+  const instruction = 'Read notes.txt and report its first line.';
+  const prompt = sizeLimited ? instruction + ' ' + 'This prompt needs a larger route. '.repeat(8).trim() : instruction;
   let app: ReturnType<typeof createLocalApp>;
   const server = serve({ hostname: '127.0.0.1', port: 0, fetch: async (request, env) => {
     const path = new URL(request.url).pathname;
     if (path === '/v1/chat/completions') {
       const at = Date.now();
       const readsBeforeRequest = statusReads.length;
-      const { messages } = await request.clone().json() as { messages: Array<{ role: string; content: string | Array<{ text: string }> }> };
-      const userText = messages.filter(message => message.role === 'user').map(({ content }) =>
-        typeof content === 'string' ? content : content.map(part => part.text).join(''));
-      requests.push({ session: request.headers.get('x-grunt-session-id'), userText, statusReads: readsBeforeRequest, at });
+      const { messages } = await request.clone().json() as { messages: Array<{ role: string; content?: string | Array<{ text: string }> | null }> };
+      requests.push({ session: request.headers.get('x-grunt-session-id'), statusReads: readsBeforeRequest, at,
+        messages: messages.map(({ role, content }) => ({ role, text: typeof content === 'string' ? content : (content ?? []).map(part => part.text).join('') }))
+      });
     }
     const response = await app.fetch(request, env);
     if (path === '/v1/status') statusReads.push(await response.clone().json() as PoolSnapshot);
@@ -1125,7 +1135,10 @@ it.each([
     expect(result.code, result.stderr).toBe(0);
     expect(result.stdout).toContain('Resumed on the recovered route');
     expect(requests.slice(1).filter(request => request.at < resetsAt!)).toHaveLength(0);
-    expect(requests.map(request => request.userText)).toEqual([[prompt, expect.stringMatching(/^\[GRUNT STATE /)], [prompt, expect.stringMatching(/^\[GRUNT STATE /), 'Providers are back. Continue where you left off.']]);
+    expect(requests[0]!.messages.at(-1)).toEqual({ role: 'user', text: prompt });
+    expect(requests[0]!.messages[0]).toMatchObject({ text: expect.stringContaining('[GRUNT STATE ') });
+    expect(requests.map(({ messages }) => messages.filter(message => message.role === 'user').map(message => message.text)))
+      .toEqual([[prompt], [prompt, 'Providers are back. Continue where you left off.']]);
     expect(requests[0]!.session).toBeTruthy();
     expect(requests[1]!.session).toBe(requests[0]!.session);
     expect(statusReads).toHaveLength(2);
