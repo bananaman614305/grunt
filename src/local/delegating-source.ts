@@ -35,6 +35,7 @@ export class DelegatingSource implements Source {
     signal?.throwIfAborted();
     return this.source.available(signal);
   }
+  localLimit() { return this.source.localLimit?.(); }
   quotaWindow() { return this.source.quotaWindow?.(); }
   quotaObserved() { return this.source.quotaObserved?.(); }
   sellerQuota() { return this.source.sellerQuota?.(); }
