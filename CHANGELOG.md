@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.63 — 2026-12-08
+
+- Forward local pacing and busy limits through source wrappers so production-wrapped routes such as BeatAPI skip before dispatch during cooldown and report accurate `/v1/status` limits (#453).
+
 ## 0.10.62 — 2026-12-08
 
 - Skip locally paced routes such as BeatAPI before dispatch while they are cooling down instead of burning an attempt (#447).
