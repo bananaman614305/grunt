@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bundledRegistry } from '../registry.js';
+import { createLocalApp } from './api.js';
 import { ConsentSource } from './consent-source.js';
+import { observeAvailabilityFailure } from './provider-error.js';
 import { Sources, SourceError } from './source.js';
 import type { Completion, ModelRequest, Source } from './source.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
@@ -252,4 +254,75 @@ it('checks Free-Pi metadata without issuing inference calls', async () => {
     expect(source.healthCheck).toHaveBeenCalledOnce();
     expect(source.complete).not.toHaveBeenCalled();
   } finally { await sources.close(); }
+});
+
+it('uses a recent user reply from a wrapped metadata-only route during local pacing', async () => {
+  const lastSuccessAt = 100_000_000;
+  const retryAt = lastSuccessAt + 60_000;
+  let now = lastSuccessAt;
+  const source = {
+    ...fake('beatapi'), metadataOnlyMaintenance: true,
+    localLimit: () => now > lastSuccessAt && now < retryAt ? { reason: 'local_pacing' as const, retryAt } : undefined
+  };
+  vi.mocked(source.healthCheck).mockImplementation(async () => !source.localLimit());
+  const sources = new Sources([new ConsentSource(source, tmpdir())], { registry: () => bundledRegistry, now: () => now });
+  const app = createLocalApp(sources);
+  try {
+    const reply = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request('beatapi'))
+    });
+    expect(reply.status).toBe(200);
+    now += 25_000;
+    expect(sources.status().sources[0]).toMatchObject({ state: 'limited', lastSuccessAt, retryAt });
+    expect.soft(await sources.check('beatapi', signal())).toEqual({ outcome: 'passed', evidence: 'reply', lastSuccessAt });
+    const observe = await app.request('http://127.0.0.1:8788/v1/observe?limit=0');
+    const { routes } = await observe.json();
+    expect.soft(routes[0]).toMatchObject({ id: 'beatapi', state: 'limited', retryAt });
+    expect.soft(routes[0]).not.toHaveProperty('errorCode');
+    expect.soft(source.healthCheck).not.toHaveBeenCalled();
+    expect(source.complete).toHaveBeenCalledOnce();
+  } finally { await sources.close(); }
+});
+
+it.each([
+  { reason: 'local_pacing', retryAt: 61_000, code: 'quota' },
+  { reason: 'local_busy', retryAt: undefined, code: 'busy' },
+  { reason: 'local_busy', retryAt: 1_000, code: 'busy' }
+] as const)('defers a metadata-only route without a reply while it is $reason (deadline: $retryAt)', async ({ reason, retryAt, code }) => {
+  const now = 1_000;
+  const source = { ...fake('beatapi'), metadataOnlyMaintenance: true, localLimit: () => ({ reason, ...(retryAt === undefined ? {} : { retryAt }) }) };
+  vi.mocked(source.healthCheck).mockResolvedValue(false);
+  const sources = new Sources([source], { registry: () => bundledRegistry, now: () => now });
+  expect(await sources.check(source.id, signal())).toEqual({ outcome: 'deferred', code, ...(retryAt !== undefined && retryAt > now ? { retryAt } : {}) });
+  expect(source.healthCheck).not.toHaveBeenCalled();
+  expect(sources.status().sources[0]).not.toHaveProperty('errorCode');
+});
+
+it.each([
+  { reason: 'local_pacing', retryAfter: 35, code: 'quota', retryAt: 36_000 },
+  { reason: 'local_busy', retryAfter: undefined, code: 'busy', retryAt: undefined }
+] as const)('defers when metadata availability races with $reason', async ({ reason, retryAfter, code, retryAt }) => {
+  const source: Source = {
+    id: 'beatapi', metadataOnlyMaintenance: true, complete: vi.fn(),
+    available: vi.fn(async () => {
+      observeAvailabilityFailure(new SourceError('quota', 'Synthetic local limit', retryAfter, undefined, { failureReason: reason }));
+      return false;
+    })
+  };
+  const sources = new Sources([source], { registry: () => bundledRegistry, now: () => 1_000 });
+  expect(await sources.check(source.id, signal())).toEqual({ outcome: 'deferred', code, ...(retryAt === undefined ? {} : { retryAt }) });
+  expect(source.available).toHaveBeenCalledOnce();
+  expect(sources.status().sources[0]).toMatchObject({ state: 'unknown' });
+  expect(sources.status().sources[0]).not.toHaveProperty('errorCode');
+});
+
+it('preserves an authentication failure reported by a metadata-only health check', async () => {
+  const source = { ...fake('beatapi'), metadataOnlyMaintenance: true };
+  vi.mocked(source.healthCheck).mockImplementation(async () => {
+    observeAvailabilityFailure(new SourceError('logged_out', 'Synthetic expired login', undefined, undefined, { httpStatus: 401 }));
+    return false;
+  });
+  const sources = new Sources([source], { registry: () => bundledRegistry });
+  expect(await sources.check(source.id, signal())).toEqual({ outcome: 'failed', code: 'logged_out' });
+  expect(sources.status().sources[0]).toMatchObject({ state: 'unavailable', errorCode: 'logged_out', failureCause: 'auth_invalid', httpStatus: 401 });
 });
