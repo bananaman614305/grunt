@@ -446,9 +446,12 @@ export class DeclarativeApp implements Source {
     const paths = appSandboxPaths(this.id, this.directory);
     const needsInstall = !state || state.installerFingerprint !== installerFingerprint(adapter.declarativeApp.installer)
       || !(await resolveInstalledBinary(paths.pkg, state.binaryRelPath));
-    if (!state && !await this.options.installOnDemand?.()) {
-      throw new SourceError('not_installed', `${this.id} sandboxed app is not installed; run usegrunt add ${this.id}`);
-    }
+    const requireInstallOnDemand = async () => {
+      if (!await this.options.installOnDemand?.()) {
+        throw new SourceError('not_installed', `${this.id} sandboxed app is not installed; run usegrunt add ${this.id}`);
+      }
+    };
+    if (!state) await requireInstallOnDemand();
     const prepared = this.options.prepare ? await this.options.prepare(adapter, signal) : adapter;
     if (needsInstall) {
       if (probing) {
@@ -458,6 +461,8 @@ export class DeclarativeApp implements Source {
         return { adapter: prepared };
       }
       state = (await installDeclarativeApp(this.id, adapter.declarativeApp.installer, {
+        // Cleanup can remove a previously installed app while this request waits for the lock.
+        ...(state ? { beforeFirstInstall: requireInstallOnDemand } : {}),
         directory: this.directory, appLockHeld, signal: AbortSignal.any([signal, AbortSignal.timeout(300000)]),
         ...(this.options.backend ? { backend: this.options.backend } : {}),
       })).state;

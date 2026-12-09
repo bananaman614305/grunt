@@ -350,6 +350,43 @@ FIXTURE
   }
 });
 
+it.skipIf(!realBwrap).each([false, true])('respects cleanup during a pending upgrade (on-demand install: %s)', async optIn => {
+  const script = '#!/bin/sh\necho fixture-reply\n';
+  const { adapter, directory, paths } = await setupTransport({
+    type: 'oneshot-exec', args: ['{{prompt}}'], promptInput: 'arg', output: { format: 'plain' }
+  }, script, realBwrap!);
+  const state = (await readAppState(adapter.id, directory))!;
+  await writeAppState(adapter.id, { ...state, installerFingerprint: 'previous' }, directory);
+  const archive = await packCliTarGz('fixture', script);
+  const fetcher = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(archive));
+  const installOnDemand = vi.fn(async () => optIn);
+  const source = new DeclarativeApp(adapter.id, {
+    directory, adapter: () => adapter, backend: realBwrap!, installOnDemand,
+    prepare: async entry => {
+      // Completion has read the old state. Finish cleanup before allowing installation to proceed.
+      expect(await cleanAppSandbox(entry.id, directory)).toBe(true);
+      return entry;
+    }
+  });
+  try {
+    const completion = source.complete({
+      model: adapter.id, cwd: directory, messages: [{ role: 'user', content: 'hello' }], tools: [], stream: false
+    }, AbortSignal.timeout(10000));
+    if (optIn) {
+      await expect(completion).resolves.toMatchObject({ text: 'fixture-reply' });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } else {
+      await expect(completion).rejects.toMatchObject({ code: 'not_installed' });
+      expect(fetcher).not.toHaveBeenCalled();
+      await expect(readdir(paths.root)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readAppState(adapter.id, directory)).toBeUndefined();
+    }
+    expect(installOnDemand).toHaveBeenCalledTimes(1);
+  } finally {
+    await source.close();
+  }
+});
+
 it.skipIf(!realBwrap)('serves JSON and native SSE function calls through Grunt, reuses the HTTP app, and tears it down', async () => {
   const { source, chat, complete, paths, directory, adapter } = await setupTransport(localHttp, httpFixture, realBwrap!, 1700);
   const origin = () => readFile(join(paths.home, 'fixture-origin'), 'utf8');

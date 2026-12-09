@@ -1058,14 +1058,18 @@ export async function resolveInstalledBinary(pkgDir: string, binaryRelPath: stri
 export async function installDeclarativeApp(
   id: string,
   installer: DeclarativeAppInstaller,
-  options: { directory?: string; signal: AbortSignal; fetcher?: typeof fetch; backend?: SandboxBackend; npmRegistryUrl?: string; appLockHeld?: boolean }
+  options: {
+    directory?: string; signal: AbortSignal; fetcher?: typeof fetch; backend?: SandboxBackend; npmRegistryUrl?: string;
+    appLockHeld?: boolean; beforeFirstInstall?: () => Promise<void>;
+  }
 ): Promise<{ paths: AppSandboxPaths; state: DeclarativeAppState }> {
   const directory = options.directory ?? configRoot();
   const install = async () => {
     options.signal.throwIfAborted();
+    const existing = await readAppState(id, directory);
+    if (!existing) await options.beforeFirstInstall?.();
     const paths = await prepareAppDirectories(id, directory);
     const fingerprint = installerFingerprint(installer);
-    const existing = await readAppState(id, directory);
     if (existing && existing.installerFingerprint === fingerprint && await resolveInstalledBinary(paths.pkg, existing.binaryRelPath)) {
       return { paths, state: existing };
     }
