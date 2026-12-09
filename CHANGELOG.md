@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## 0.10.71 — 2026-12-09
+
+- Automatically upgrade installed declarative CLI apps such as Hermes when they are next used after their package spec changes. Let app cleanup finish before starting a pending upgrade (#475).
+- Stream BeatAPI replies, preserve the specific reason for timeouts, and check the BeatAPI balance after stream errors (#476).
+
 ## 0.10.70 — 2026-12-09
 
 - Remove the managed Pi extension's tool-result rewriting; Pi keeps tool results whole and relies on its own compaction within the 262,144-token window (#473).
