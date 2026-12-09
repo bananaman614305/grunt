@@ -274,6 +274,9 @@ export async function readPromotionalStream(response: Response, model: string | 
               markVisibleOutput();
             }
             flushText(visible);
+          } else if (delta.content.trim()) {
+            // A possible quota notice is buffered before emitting text.
+            liveness?.activity();
           }
         }
       }
@@ -317,7 +320,13 @@ export async function readPromotionalStream(response: Response, model: string | 
       }
       if (hasReasoning) trackReasoningOnly();
     }
-    if ((!requireModel || seenModel) && progressing) { try { observe?.progress?.(); } catch { /* Observation cannot alter stream validation. */ } }
+    if (progressing) {
+      // Only model output renews the liveness window.
+      liveness?.activity();
+      if (!requireModel || seenModel) {
+        try { observe?.progress?.(); } catch { /* Observation cannot alter stream validation. */ }
+      }
+    }
   };
   const event = (raw: string) => {
     const joined = extractDataLines(raw).join('\n');
@@ -337,7 +346,6 @@ export async function readPromotionalStream(response: Response, model: string | 
       }
       if (reasoningTimedOut) throw reasoningTimedOut;
       if (chunk.done) break;
-      if (chunk.value.length) liveness?.activity();
       size += chunk.value.length;
       if (size > (observe?.maxBytes ?? 4 * 1024 * 1024)) throw invalid('response_body', 'Stream too large');
       pending += observed('stream_format', () => decoder.decode(chunk.value, { stream: true }), 'decode_error');

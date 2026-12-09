@@ -1,4 +1,5 @@
 import { DeclarativeApi } from './declarative-api.js';
+import { admitListed } from './fixtures/admitted-models.js';
 import { ZRO_DEEPSEEK } from './fixtures/compatible-api.js';
 import { serve } from '@hono/node-server';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -440,6 +441,64 @@ it.each(['kilo', 'runcrate'])('cuts off an open %s stream after its first token'
   expect(wire).toContain('Hello');
   expect(wire).toContain('"code":"timeout"');
   expect(wire).not.toContain('data: [DONE]');
+});
+
+it('fails over from an SSE stream sending only keepalives and skips it on client retries', async () => {
+  const adapter = bundledRegistry.adapters.find(entry => entry.id === 'cheapllm')!;
+  const model = adapter.model!;
+  const registry = admitListed({
+    ...bundledRegistry,
+    adapters: [adapter, bundledRegistry.adapters.find(entry => entry.id === 'opencode')!]
+  });
+  const encoder = new TextEncoder();
+  const closeStalledStream = vi.fn();
+  const stall = vi.fn(() => {
+    let heartbeat: NodeJS.Timeout;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        const role = { model, choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] };
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(role)}\n\n`));
+        heartbeat = setInterval(() => controller.enqueue(encoder.encode(': keepalive\n\n')), 10);
+      },
+      cancel() {
+        clearInterval(heartbeat);
+        closeStalledStream();
+      }
+    }), { headers: { 'Content-Type': 'text/event-stream' } });
+  });
+  const primary = new DeclarativeApi(adapter.id, {
+    registry: () => registry,
+    now: () => Date.parse('2026-12-09T00:00:00Z'),
+    loadGrant: async () => ({ base_url: 'https://cheapllm.shop', token: 'fixture-token' }),
+    fetcher: async (_url, init) => init?.method === 'POST' ? stall()
+      : Response.json({ data: [{ id: model, context_length: 262144 }] })
+  });
+  const backup: Source = { id: 'opencode', available: async () => true, complete: async () => ({ text: 'fallback answer' }) };
+  const pool = new Sources([primary, backup], { registry: () => registry, random: () => 0, hedgeAfterMs: 3000 },
+    new Set(), { acceptanceMs: 300, silenceMs: 150 });
+  const local = await startLocal(pool);
+  expect(await pool.available(primary)).toBe(true);
+  expect(await pool.available(backup)).toBe(true);
+
+  const complete = (session: string) => fetch(local.url('chat/completions'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-grunt-session-id': session },
+    signal: AbortSignal.timeout(1000),
+    body: JSON.stringify({ model: 'grunt', stream: true, messages: [{ role: 'user', content: 'Finish the task' }] })
+  });
+  const first = await complete('retry-session');
+  expect(first.status).toBe(200);
+  expect(first.headers.get('x-grunt-source')).toBe('opencode');
+  expect(await first.text()).toContain('fallback answer');
+  expect(closeStalledStream).toHaveBeenCalledOnce();
+  expect(pool.observationRoutes().find(route => route.id === primary.id)?.cooldown).toMatchObject({ reason: 'timeout' });
+
+  for (const session of ['retry-session', 'retry-session', 'fresh-session']) {
+    const retry = await complete(session);
+    expect(retry.headers.get('x-grunt-source')).toBe('opencode');
+    expect(await retry.text()).toContain('fallback answer');
+  }
+  expect(stall).toHaveBeenCalledOnce();
 });
 
 it.each([
