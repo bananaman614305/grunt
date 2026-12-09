@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## 0.10.72 — 2026-12-09
+
+- Check Pi's completion claims against local execution records before Veritaserum reviews them. Track edits, the current Git commit, and how many tests actually ran, so an exit code of zero with no tests run or only skipped tests gets flagged (#478).
+- In managed Grunt Pi sessions, `read` shows an outline first for large files. Bundled tree-sitter WASM grammars can also outline embedded `<script>` and `<style>` blocks. The `edit` tool uses line hashes to detect when the lines it targets have changed (#479).
+- Grunt Pi trims oversized reads and terminal logs as they arrive and includes references to saved output. It keeps one copy of unchanged reads, folds file excerpts that newer reads replace, and masks older tool output in batches (#480).
+
 ## 0.10.71 — 2026-12-09
 
 - Automatically upgrade installed declarative CLI apps such as Hermes when they are next used after their package spec changes. Let app cleanup finish before starting a pending upgrade (#475).
