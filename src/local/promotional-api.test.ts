@@ -232,7 +232,7 @@ it('retains a healthy Openference stream while reasoning continues', async () =>
   } finally { await sources.close(); }
 });
 
-it('keeps an accepted stream alive with heartbeats and a role-only event until it goes silent', async () => {
+it('times out an accepted stream that sends heartbeats and a role-only event', async () => {
   await recordDataSharingConsent(directory, ['openference']);
   const normal = transport('openference');
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -250,11 +250,10 @@ it('keeps an accepted stream alive with heartbeats and a role-only event until i
   try {
     const completion = sources.complete({ ...request('openference'), model: 'grunt' }, AbortSignal.timeout(4000));
     await reading.promise;
-    await vi.advanceTimersByTimeAsync(200);
+    await vi.advanceTimersByTimeAsync(49);
     expect(fallback.complete).not.toHaveBeenCalled();
     expect(cancel).not.toHaveBeenCalled();
-    clearInterval(heartbeat);
-    await vi.advanceTimersByTimeAsync(51);
+    await vi.advanceTimersByTimeAsync(2);
     await expect(completion).resolves.toEqual({ text: 'fallback' });
     expect(fallback.complete).toHaveBeenCalledOnce();
     expect(cancel).toHaveBeenCalledOnce();
