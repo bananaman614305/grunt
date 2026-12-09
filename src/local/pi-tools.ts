@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { access, lstat, open, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, open, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,7 @@ const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 const LINE_HASH_PREFIX_RE = /^\d+:[0-9a-f]{2,4}\|/i;
 const HASH_REF_RE = /^(\d+):([0-9a-f]{2,4})(?:\|.*)?$/i;
-const INLINE_CLIP_MARKER_RE = /\s*\[\.\.\. line \d+ clipped at \d+\/\d+ chars\]$/;
+const INLINE_CLIP_MARKER_RE = /\[\.\.\. line \d+ clipped at \d+\/\d+ chars\]/;
 const BANNER_LINE_RES = [
   /^\[Showing lines \d+-\d+ of \d+(?: \([^)]*\))?\. Use offset=\d+ to continue\.\]$/,
   /^\[\d+ more lines in file\. Use offset=\d+ to continue\.\]$/,
@@ -45,6 +45,11 @@ export interface PiToolContext {
   model?: {
     provider?: string;
     input?: string[];
+    inputLimits?: {
+      images?: {
+        resize?: unknown;
+      };
+    };
   };
 }
 
@@ -57,6 +62,9 @@ export interface PiToolDefinition<TParams = Record<string, unknown>> {
   parameters: Record<string, unknown>;
   constrainedSampling?: { type: 'json_schema'; strict?: 'prefer' | 'require' };
   prepareArguments?: (input: unknown) => unknown;
+  renderShell?: string;
+  renderCall?: (...args: unknown[]) => unknown;
+  renderResult?: (...args: unknown[]) => unknown;
   execute: (
     toolCallId: string,
     params: TParams,
@@ -66,8 +74,15 @@ export interface PiToolDefinition<TParams = Record<string, unknown>> {
   ) => Promise<PiToolResult>;
 }
 
+export interface NativePiToolsModule {
+  createReadToolDefinition?: (cwd: string, options?: { autoResizeImages?: boolean }) => PiToolDefinition<never>;
+  createEditToolDefinition?: (cwd: string) => PiToolDefinition<never>;
+}
+
 export interface PiExtensionLike {
+  on?: (event: string, handler: (...args: never[]) => unknown) => void;
   registerTool?: (tool: PiToolDefinition<never>) => void;
+  getSettings?: () => { images?: { autoResize?: boolean } } | undefined;
 }
 
 export interface ReadToolParams {
@@ -96,6 +111,8 @@ export interface EditToolParams {
 export interface PiToolsOptions {
   cwd?: string;
   grammarsDir?: string;
+  nativePi?: NativePiToolsModule;
+  autoResizeImages?: boolean;
 }
 
 function textResult(text: string, isError = false, details?: Record<string, unknown>): PiToolResult {
@@ -205,37 +222,43 @@ export function normalizeToLF(text: string): string {
   return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
+export interface LineRecord {
+  text: string;
+  eol: '\r\n' | '\n' | '\r' | '';
+}
+
 export interface DocumentLines {
   bom: string;
-  lineEnding: '\r\n' | '\n';
+  body: string;
+  dominantEol: '\r\n' | '\n';
   normalizedText: string;
-  lines: string[];
-  hasTrailingNewline: boolean;
+  records: LineRecord[];
 }
 
 export function splitDocumentLines(raw: string): DocumentLines {
   const { bom, text } = splitBom(raw);
-  const lineEnding = detectLineEnding(text);
+  const dominantEol = detectLineEnding(text);
   const normalizedText = normalizeToLF(text);
-  if (normalizedText.length === 0) {
-    return { bom, lineEnding, normalizedText, lines: [], hasTrailingNewline: false };
+  const records: LineRecord[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === '\r' || ch === '\n') {
+      const eol: '\r\n' | '\n' | '\r' = ch === '\r' && text[i + 1] === '\n' ? '\r\n' : ch;
+      records.push({ text: text.slice(start, i), eol });
+      if (eol === '\r\n') i++;
+      start = i + 1;
+    }
   }
-  const hasTrailingNewline = normalizedText.endsWith('\n');
-  const body = hasTrailingNewline ? normalizedText.slice(0, -1) : normalizedText;
-  return {
-    bom,
-    lineEnding,
-    normalizedText,
-    lines: body.split('\n'),
-    hasTrailingNewline,
-  };
+  if (start < text.length) {
+    records.push({ text: text.slice(start), eol: '' });
+  }
+  return { bom, body: text, dominantEol, normalizedText, records };
 }
 
-export function joinDocumentLines(doc: DocumentLines, lines: string[]): string {
-  if (lines.length === 0) return doc.bom;
-  const body = lines.join('\n') + (doc.hasTrailingNewline ? '\n' : '');
-  const restored = doc.lineEnding === '\r\n' ? body.replace(/\n/g, '\r\n') : body;
-  return doc.bom + restored;
+export function joinDocumentRecords(bom: string, records: LineRecord[]): string {
+  if (records.length === 0) return bom;
+  return bom + records.map(rec => rec.text + rec.eol).join('');
 }
 
 export function hashLine(line: string): string {
@@ -255,13 +278,13 @@ export function formatHashLine(lineNum: number, fullLine: string): string {
   return `${lineNum}:${hash}|${fullLine}`;
 }
 
-function formatSnippetAround(lines: string[], targetLines: number[], radius = 3): string {
-  if (lines.length === 0) return '[Empty file: 0 lines]';
+function formatSnippetAround(records: LineRecord[], targetLines: number[], radius = 3): string {
+  if (records.length === 0) return '[Empty file: 0 lines]';
   const included = new Set<number>();
   for (const target of targetLines) {
-    const clamped = Math.min(lines.length, Math.max(1, target));
+    const clamped = Math.min(records.length, Math.max(1, target));
     const from = Math.max(1, clamped - radius);
-    const to = Math.min(lines.length, clamped + radius);
+    const to = Math.min(records.length, clamped + radius);
     for (let ln = from; ln <= to; ln++) included.add(ln);
   }
   const sorted = [...included].sort((a, b) => a - b);
@@ -269,10 +292,14 @@ function formatSnippetAround(lines: string[], targetLines: number[], radius = 3)
   let prev = 0;
   for (const ln of sorted) {
     if (prev > 0 && ln > prev + 1) out.push('...');
-    out.push(formatHashLine(ln, lines[ln - 1]!));
+    out.push(formatHashLine(ln, records[ln - 1]!.text));
     prev = ln;
   }
   return out.join('\n');
+}
+
+export function containsClipMarker(text: string): boolean {
+  return INLINE_CLIP_MARKER_RE.test(text);
 }
 
 export function sanitizeReplacementText(text: string): string {
@@ -281,11 +308,7 @@ export function sanitizeReplacementText(text: string): string {
   const cleaned: string[] = [];
   for (const raw of rawLines) {
     if (BANNER_LINE_RES.some(re => re.test(raw))) continue;
-    let line = raw;
-    if (LINE_HASH_PREFIX_RE.test(line)) {
-      line = line.replace(LINE_HASH_PREFIX_RE, '');
-    }
-    line = line.replace(INLINE_CLIP_MARKER_RE, '');
+    const line = LINE_HASH_PREFIX_RE.test(raw) ? raw.replace(LINE_HASH_PREFIX_RE, '') : raw;
     cleaned.push(line);
   }
   return cleaned.join('\n');
@@ -350,15 +373,15 @@ function formatSizeShort(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)}KB`;
 }
 
-// Per-file async mutex so concurrent edits to the same path do not race.
+// Per-target async mutex so symlink aliases and canonical paths serialize on one queue.
 const fileQueues = new Map<string, Promise<unknown>>();
-function withFileQueue<T>(path: string, fn: () => Promise<T>): Promise<T> {
-  const previous = fileQueues.get(path) ?? Promise.resolve();
+function withFileQueue<T>(canonicalPath: string, fn: () => Promise<T>): Promise<T> {
+  const previous = fileQueues.get(canonicalPath) ?? Promise.resolve();
   const next = previous.catch(() => undefined).then(fn);
   const tracked = next.finally(() => {
-    if (fileQueues.get(path) === tracked) fileQueues.delete(path);
+    if (fileQueues.get(canonicalPath) === tracked) fileQueues.delete(canonicalPath);
   });
-  fileQueues.set(path, tracked);
+  fileQueues.set(canonicalPath, tracked);
   return next;
 }
 
@@ -380,10 +403,11 @@ interface ResolvedHashEdit {
 }
 
 function applyHashEdits(
-  lines: string[],
+  doc: DocumentLines,
   edits: HashlineEditItem[],
   filePath: string
-): { ok: true; nextLines: string[]; changedSummary: string; focusLines: number[] } | { ok: false; message: string } {
+): { ok: true; nextRecords: LineRecord[]; changedSummary: string; focusLines: number[] } | { ok: false; message: string } {
+  const { records, dominantEol } = doc;
   const mismatches: string[] = [];
   const focusForErrors: number[] = [];
   const resolved: ResolvedHashEdit[] = [];
@@ -412,14 +436,14 @@ function applyHashEdits(
       }
     }
 
-    if (lines.length === 0) {
+    if (records.length === 0) {
       return { ok: false, message: `Cannot apply hashline edit to empty file ${filePath} (0 lines). Use oldText/newText or write.` };
     }
 
-    if (startAnchor.line > lines.length) {
-      mismatches.push(`edits[${i}].startRef line ${startAnchor.line} is beyond EOF (${lines.length} lines).`);
+    if (startAnchor.line > records.length) {
+      mismatches.push(`edits[${i}].startRef line ${startAnchor.line} is beyond EOF (${records.length} lines).`);
     } else {
-      const actual = hashLine(lines[startAnchor.line - 1]!);
+      const actual = hashLine(records[startAnchor.line - 1]!.text);
       if (actual !== startAnchor.hash) {
         mismatches.push(`edits[${i}].startRef ${startAnchor.line}:${startAnchor.hash} is stale (current hash at line ${startAnchor.line} is ${actual}).`);
       }
@@ -427,10 +451,10 @@ function applyHashEdits(
 
     const effectiveEndLine = endAnchor ? endAnchor.line : startAnchor.line;
     if (endAnchor) {
-      if (endAnchor.line > lines.length) {
-        mismatches.push(`edits[${i}].endRef line ${endAnchor.line} is beyond EOF (${lines.length} lines).`);
+      if (endAnchor.line > records.length) {
+        mismatches.push(`edits[${i}].endRef line ${endAnchor.line} is beyond EOF (${records.length} lines).`);
       } else {
-        const actualEnd = hashLine(lines[endAnchor.line - 1]!);
+        const actualEnd = hashLine(records[endAnchor.line - 1]!.text);
         if (actualEnd !== endAnchor.hash) {
           mismatches.push(`edits[${i}].endRef ${endAnchor.line}:${endAnchor.hash} is stale (current hash at line ${endAnchor.line} is ${actualEnd}).`);
         }
@@ -442,8 +466,13 @@ function applyHashEdits(
       if (typeof item.content !== 'string') {
         return { ok: false, message: `edits[${i}].content is required for op="${op}".` };
       }
-      const cleaned = sanitizeReplacementText(item.content);
-      newLines = cleaned.split('\n');
+      if (containsClipMarker(item.content)) {
+        return {
+          ok: false,
+          message: `Rejected edits[${i}] on ${filePath}: replacement content contains a clipped-line marker ([... line N clipped at X/Y chars]), which would delete undisplayed characters. Read or inspect the full line before replacing it.`,
+        };
+      }
+      newLines = sanitizeReplacementText(item.content).split('\n');
     }
 
     resolved.push({
@@ -456,7 +485,7 @@ function applyHashEdits(
   }
 
   if (mismatches.length > 0) {
-    const snippet = formatSnippetAround(lines, focusForErrors);
+    const snippet = formatSnippetAround(records, focusForErrors);
     return {
       ok: false,
       message: `Hash mismatch in ${filePath} — no changes were written:\n${mismatches.map(m => `- ${m}`).join('\n')}\n\nRefreshed context:\n${snippet}`,
@@ -489,24 +518,38 @@ function applyHashEdits(
     }
   }
 
-  // Apply bottom-to-top so earlier line indices remain stable.
-  const nextLines = [...lines];
+  // Apply bottom-to-top, preserving exact line endings on every untouched line.
+  const nextRecords = records.map(rec => ({ ...rec }));
   const orderedDesc = [...orderedAsc].reverse();
-  const focusLines: number[] = [];
   for (const edit of orderedDesc) {
     if (edit.op === 'insert_after') {
-      nextLines.splice(edit.endLine, 0, ...edit.newLines);
-      focusLines.push(edit.endLine + 1);
+      const anchor = nextRecords[edit.endLine - 1]!;
+      if (anchor.eol === '') {
+        anchor.eol = dominantEol;
+        const inserted = edit.newLines.map((text, idx) => ({
+          text,
+          eol: idx === edit.newLines.length - 1 ? ('' as const) : dominantEol,
+        }));
+        nextRecords.splice(edit.endLine, 0, ...inserted);
+      } else {
+        const lineEol = anchor.eol;
+        const inserted = edit.newLines.map(text => ({ text, eol: lineEol }));
+        nextRecords.splice(edit.endLine, 0, ...inserted);
+      }
     } else if (edit.op === 'delete') {
-      nextLines.splice(edit.startLine - 1, edit.endLine - edit.startLine + 1);
-      focusLines.push(Math.max(1, edit.startLine));
+      nextRecords.splice(edit.startLine - 1, edit.endLine - edit.startLine + 1);
     } else {
-      nextLines.splice(edit.startLine - 1, edit.endLine - edit.startLine + 1, ...edit.newLines);
-      focusLines.push(edit.startLine);
+      const firstEol = nextRecords[edit.startLine - 1]!.eol;
+      const lastEol = nextRecords[edit.endLine - 1]!.eol;
+      const midEol = firstEol !== '' ? firstEol : dominantEol;
+      const replaced = edit.newLines.map((text, idx) => ({
+        text,
+        eol: idx === edit.newLines.length - 1 ? lastEol : midEol,
+      }));
+      nextRecords.splice(edit.startLine - 1, edit.endLine - edit.startLine + 1, ...replaced);
     }
   }
 
-  // Adjust focusLines roughly to post-edit positions for display (top-down shift).
   let shift = 0;
   const shiftedFocus: number[] = [];
   for (const edit of orderedAsc) {
@@ -524,49 +567,84 @@ function applyHashEdits(
 
   return {
     ok: true,
-    nextLines,
+    nextRecords,
     changedSummary: `Applied ${edits.length} hashline edit(s) to ${filePath}.`,
     focusLines: shiftedFocus,
   };
 }
 
-function normalizeForFuzzyMatch(text: string): string {
-  return text
-    .normalize('NFKC')
-    .split('\n')
-    .map(line => line.trimEnd())
-    .join('\n')
-    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
-    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
-    .replace(/[\u2010-\u2015\u2212]/g, '-')
-    .replace(/[\u00A0\u2002-\u200A\u202F\u205F\u3000]/g, ' ');
+function buildNormalizedSpanMap(rawBody: string): {
+  normalized: string;
+  origStarts: number[];
+  origEnds: number[];
+} {
+  const normChars: string[] = [];
+  const origStarts: number[] = [];
+  const origEnds: number[] = [];
+  for (let i = 0; i < rawBody.length; i++) {
+    const ch = rawBody[i]!;
+    if (ch === '\r' && rawBody[i + 1] === '\n') {
+      normChars.push('\n');
+      origStarts.push(i);
+      origEnds.push(i + 2);
+      i++;
+    } else if (ch === '\r') {
+      normChars.push('\n');
+      origStarts.push(i);
+      origEnds.push(i + 1);
+    } else {
+      normChars.push(ch);
+      origStarts.push(i);
+      origEnds.push(i + 1);
+    }
+  }
+  return { normalized: normChars.join(''), origStarts, origEnds };
+}
+
+function countOverlappingOccurrences(haystack: string, needle: string): number {
+  let count = 0;
+  let pos = 0;
+  while ((pos = haystack.indexOf(needle, pos)) !== -1) {
+    count++;
+    pos += 1;
+  }
+  return count;
 }
 
 function applyLegacyEdits(
-  normalizedContent: string,
+  rawBody: string,
+  dominantEol: '\r\n' | '\n',
   rawEdits: Array<{ oldText: string; newText: string }>,
   filePath: string,
   sanitizeGruntMetadata: boolean
-): { ok: true; newContent: string } | { ok: false; message: string } {
-  const edits = rawEdits.map(edit => ({
-    oldText: sanitizeGruntMetadata ? sanitizeReplacementText(edit.oldText) : normalizeToLF(edit.oldText),
-    newText: sanitizeGruntMetadata ? sanitizeReplacementText(edit.newText) : normalizeToLF(edit.newText),
-  }));
-
-  for (let i = 0; i < edits.length; i++) {
-    if (edits[i]!.oldText.length === 0) {
-      return { ok: false, message: edits.length === 1 ? `oldText must not be empty in ${filePath}.` : `edits[${i}].oldText must not be empty in ${filePath}.` };
+): { ok: true; newBody: string } | { ok: false; message: string } {
+  const edits: Array<{ oldText: string; newText: string }> = [];
+  for (let i = 0; i < rawEdits.length; i++) {
+    const raw = rawEdits[i]!;
+    if (sanitizeGruntMetadata && (containsClipMarker(raw.oldText) || containsClipMarker(raw.newText))) {
+      return {
+        ok: false,
+        message: `Rejected edits[${i}] on ${filePath}: replacement text contains a clipped-line marker ([... line N clipped at X/Y chars]), which would delete undisplayed characters.`,
+      };
     }
+    const oldText = sanitizeGruntMetadata ? sanitizeReplacementText(raw.oldText) : normalizeToLF(raw.oldText);
+    const newText = sanitizeGruntMetadata ? sanitizeReplacementText(raw.newText) : normalizeToLF(raw.newText);
+    if (oldText.length === 0) {
+      return {
+        ok: false,
+        message: rawEdits.length === 1 ? `oldText must not be empty in ${filePath}.` : `edits[${i}].oldText must not be empty in ${filePath}.`,
+      };
+    }
+    edits.push({ oldText, newText });
   }
 
-  const exactAll = edits.every(edit => normalizedContent.includes(edit.oldText));
-  const base = exactAll ? normalizedContent : normalizeForFuzzyMatch(normalizedContent);
+  const { normalized, origStarts, origEnds } = buildNormalizedSpanMap(rawBody);
+  const matched: Array<{ index: number; origStart: number; origEnd: number; normStart: number; normEnd: number; newText: string }> = [];
 
-  const matched: Array<{ index: number; start: number; length: number; newText: string }> = [];
   for (let i = 0; i < edits.length; i++) {
-    const needle = exactAll ? edits[i]!.oldText : normalizeForFuzzyMatch(edits[i]!.oldText);
-    const start = base.indexOf(needle);
-    if (start === -1) {
+    const needle = edits[i]!.oldText;
+    const normStart = normalized.indexOf(needle);
+    if (normStart === -1) {
       return {
         ok: false,
         message: edits.length === 1
@@ -574,7 +652,7 @@ function applyLegacyEdits(
           : `Could not find edits[${i}] in ${filePath}. The oldText must match exactly including all whitespace and newlines.`,
       };
     }
-    const occurrences = base.split(needle).length - 1;
+    const occurrences = countOverlappingOccurrences(normalized, needle);
     if (occurrences > 1) {
       return {
         ok: false,
@@ -583,39 +661,55 @@ function applyLegacyEdits(
           : `Found ${occurrences} occurrences of edits[${i}] in ${filePath}. Each oldText must be unique.`,
       };
     }
-    matched.push({ index: i, start, length: needle.length, newText: edits[i]!.newText });
+    const normEnd = normStart + needle.length;
+    const origStart = origStarts[normStart]!;
+    const origEnd = origEnds[normEnd - 1]!;
+    matched.push({ index: i, origStart, origEnd, normStart, normEnd, newText: edits[i]!.newText });
   }
 
-  matched.sort((a, b) => a.start - b.start);
+  matched.sort((a, b) => a.normStart - b.normStart);
   for (let i = 1; i < matched.length; i++) {
     const prev = matched[i - 1]!;
     const curr = matched[i]!;
-    if (prev.start + prev.length > curr.start) {
+    if (prev.normEnd > curr.normStart) {
       return { ok: false, message: `edits[${prev.index}] and edits[${curr.index}] overlap in ${filePath}.` };
     }
   }
 
-  let next = base;
+  let next = rawBody;
   for (let i = matched.length - 1; i >= 0; i--) {
     const m = matched[i]!;
-    next = next.slice(0, m.start) + m.newText + next.slice(m.start + m.length);
+    const slice = next.slice(m.origStart, m.origEnd);
+    const localEol = detectLineEnding(slice) === '\r\n' || (!slice.includes('\n') && dominantEol === '\r\n')
+      ? '\r\n'
+      : '\n';
+    const replacement = localEol === '\r\n' ? m.newText.replace(/\n/g, '\r\n') : m.newText;
+    next = next.slice(0, m.origStart) + replacement + next.slice(m.origEnd);
   }
-  return { ok: true, newContent: next };
+  return { ok: true, newBody: next };
 }
 
-async function writeAtomicFile(absolutePath: string, content: string): Promise<void> {
-  const info = await lstat(absolutePath);
-  if (info.isSymbolicLink()) {
-    await writeFile(absolutePath, content, 'utf8');
-    return;
-  }
-  const tmpPath = join(dirname(absolutePath), `.grunt-edit-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
+async function writeAtomicTarget(targetPath: string, content: string): Promise<void> {
+  const info = await stat(targetPath);
+  const tmpPath = join(dirname(targetPath), `.grunt-edit-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`);
   try {
     await writeFile(tmpPath, content, { encoding: 'utf8', mode: info.mode & 0o777, flag: 'wx' });
-    await rename(tmpPath, absolutePath);
+    await rename(tmpPath, targetPath);
   } finally {
     await rm(tmpPath, { force: true }).catch(() => {});
   }
+}
+
+function getNativeReadTool(options: PiToolsOptions, cwd: string, autoResizeImages?: boolean): PiToolDefinition<never> | undefined {
+  if (typeof options.nativePi?.createReadToolDefinition !== 'function') return undefined;
+  return options.nativePi.createReadToolDefinition(cwd, {
+    autoResizeImages: autoResizeImages ?? options.autoResizeImages ?? true,
+  });
+}
+
+function getNativeEditTool(options: PiToolsOptions, cwd: string): PiToolDefinition<never> | undefined {
+  if (typeof options.nativePi?.createEditToolDefinition !== 'function') return undefined;
+  return options.nativePi.createEditToolDefinition(cwd);
 }
 
 export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDefinition<ReadToolParams> {
@@ -641,12 +735,21 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
       required: ['path'],
     },
     constrainedSampling: { type: 'json_schema', strict: 'prefer' },
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+    async execute(toolCallId, params, signal, onUpdate, ctx) {
       throwIfAborted(signal);
+      const cwd = ctx?.cwd || defaultCwd;
+      const isGrunt = ctx?.model?.provider === 'grunt';
+
+      if (!isGrunt) {
+        const nativeRead = getNativeReadTool(options, cwd);
+        if (nativeRead) {
+          return nativeRead.execute(toolCallId, params as never, signal, onUpdate, ctx);
+        }
+      }
+
       const rawPath = typeof params?.path === 'string' ? params.path : '';
       if (!rawPath.trim()) return textResult('Provide a file path to read.', true);
 
-      const cwd = ctx?.cwd || defaultCwd;
       const absolutePath = await resolveReadPath(rawPath, cwd);
       throwIfAborted(signal);
 
@@ -661,6 +764,10 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
 
       const mimeType = await sniffImageMimeFromFile(absolutePath).catch(() => null);
       if (mimeType) {
+        const nativeRead = getNativeReadTool(options, cwd);
+        if (nativeRead) {
+          return nativeRead.execute(toolCallId, params as never, signal, onUpdate, ctx);
+        }
         const buffer = await readFile(absolutePath);
         throwIfAborted(signal);
         const nonVisionNote = ctx?.model && Array.isArray(ctx.model.input) && !ctx.model.input.includes('image')
@@ -677,7 +784,6 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
       const rawText = await readFile(absolutePath, 'utf8');
       throwIfAborted(signal);
 
-      const isGrunt = ctx?.model?.provider === 'grunt';
       const offset = typeof params?.offset === 'number' && Number.isFinite(params.offset) ? params.offset : undefined;
       const limit = typeof params?.limit === 'number' && Number.isFinite(params.limit) ? params.limit : undefined;
       const full = params?.full === true;
@@ -688,7 +794,7 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
       }
 
       const doc = splitDocumentLines(rawText);
-      const totalLines = doc.lines.length;
+      const totalLines = doc.records.length;
 
       if (totalLines > OUTLINE_LINE_THRESHOLD && offset === undefined && limit === undefined && !full) {
         const outlineOpts: { totalLines: number; grammarsDir?: string } = { totalLines };
@@ -715,16 +821,18 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
 
       const requestedEnd = limit !== undefined
         ? Math.min(totalLines, startIdx + Math.trunc(limit))
-        : Math.min(totalLines, startIdx + DEFAULT_READ_MAX_LINES);
+        : full
+          ? totalLines
+          : Math.min(totalLines, startIdx + DEFAULT_READ_MAX_LINES);
 
       const formatted: string[] = [];
       let totalBytes = 0;
       let hitByteLimit = false;
       for (let i = startIdx; i < requestedEnd; i++) {
-        const rendered = formatHashLine(i + 1, doc.lines[i]!);
+        const rendered = formatHashLine(i + 1, doc.records[i]!.text);
         const lineBytes = Buffer.byteLength(rendered, 'utf8') + (formatted.length > 0 ? 1 : 0);
-        // Never silently drop the first line in a range (#10775); stop cleanly only after >=1 line.
-        if (formatted.length > 0 && totalBytes + lineBytes > DEFAULT_READ_MAX_BYTES) {
+        // Never drop the first line in a range (#10775); honor full: true without ordinary byte/line cap.
+        if (!full && formatted.length > 0 && totalBytes + lineBytes > DEFAULT_READ_MAX_BYTES) {
           hitByteLimit = true;
           break;
         }
@@ -734,7 +842,7 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
 
       const lastDisplayed = startIdx + formatted.length;
       const body = formatted.join('\n');
-      if (hitByteLimit || (limit === undefined && lastDisplayed < totalLines)) {
+      if (hitByteLimit || (!full && limit === undefined && lastDisplayed < totalLines)) {
         const reason = hitByteLimit ? ` (${formatSizeShort(DEFAULT_READ_MAX_BYTES)} limit)` : '';
         return textResult(`${body}\n\n[Showing lines ${startIdx + 1}-${lastDisplayed} of ${totalLines}${reason}. Use offset=${lastDisplayed + 1} to continue.]`);
       }
@@ -797,11 +905,11 @@ export function createEditToolDefinition(options: PiToolsOptions = {}): PiToolDe
   return {
     name: 'edit',
     label: 'edit',
-    description: 'Edit a file using hash-anchored line references (startRef/endRef from read output, e.g. "42:a3f") with op "replace", "insert_after", or "delete", or legacy exact oldText/newText replacement. Never include LINE:HASH| prefixes in replacement content.',
+    description: 'Edit a file using hash-anchored line references (startRef/endRef from read output, e.g. "42:a3f") with op "replace", "insert_after", or "delete", or exact oldText/newText replacement. Never include LINE:HASH| prefixes in replacement content.',
     promptSnippet: 'Edit files reliably with LINE:HASH line anchors or exact text replacement',
     promptGuidelines: [
       'Prefer hashline edits: pass startRef ("LINE:HASH" from read) and optional endRef with op "replace" (default), "insert_after", or "delete".',
-      'Pass only clean code in content (never copy LINE:HASH| prefixes or truncation banners).',
+      'Pass only clean code in content (never copy LINE:HASH| prefixes, truncation banners, or clipped-line markers).',
       'Combine multiple disjoint edits to the same file into a single edits[] array.',
     ],
     parameters: {
@@ -830,8 +938,19 @@ export function createEditToolDefinition(options: PiToolsOptions = {}): PiToolDe
     },
     constrainedSampling: { type: 'json_schema', strict: 'prefer' },
     prepareArguments: prepareEditArguments,
-    async execute(_toolCallId, rawParams, signal, _onUpdate, ctx) {
+    async execute(toolCallId, rawParams, signal, onUpdate, ctx) {
       throwIfAborted(signal);
+      const cwd = ctx?.cwd || defaultCwd;
+      const isGrunt = ctx?.model?.provider === 'grunt';
+
+      if (!isGrunt) {
+        const nativeEdit = getNativeEditTool(options, cwd);
+        if (nativeEdit) {
+          const prepared = nativeEdit.prepareArguments ? nativeEdit.prepareArguments(rawParams) : rawParams;
+          return nativeEdit.execute(toolCallId, prepared as never, signal, onUpdate, ctx);
+        }
+      }
+
       const params = prepareEditArguments(rawParams) as EditToolParams;
       const rawPath = typeof params?.path === 'string' ? params.path : '';
       if (!rawPath.trim()) return textResult('Provide a file path to edit.', true);
@@ -841,7 +960,6 @@ export function createEditToolDefinition(options: PiToolsOptions = {}): PiToolDe
         return textResult('Edit tool input is invalid: provide edits[] (with startRef or oldText/newText).', true);
       }
 
-      const isGrunt = ctx?.model?.provider === 'grunt';
       const hasHashEdits = edits.some(e => e.startRef !== undefined || e.endRef !== undefined || e.op !== undefined);
       const hasLegacyEdits = edits.some(e => e.oldText !== undefined);
       if (hasHashEdits && hasLegacyEdits) {
@@ -854,20 +972,28 @@ export function createEditToolDefinition(options: PiToolsOptions = {}): PiToolDe
         return textResult('Each edit must specify either startRef ("LINE:HASH") or both oldText and newText.', true);
       }
 
-      const cwd = ctx?.cwd || defaultCwd;
       const absolutePath = resolvePathToCwd(rawPath, cwd);
+      let targetPath: string;
+      try {
+        await access(absolutePath, constants.R_OK | constants.W_OK);
+        targetPath = await realpath(absolutePath);
+      } catch (error) {
+        throwIfAborted(signal);
+        const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : undefined;
+        return textResult(`Could not edit file: ${rawPath}. ${code ? `Error code: ${code}` : 'File is not accessible'}.`, true);
+      }
 
-      return withFileQueue(absolutePath, async () => {
+      return withFileQueue(targetPath, async () => {
         throwIfAborted(signal);
         try {
-          await access(absolutePath, constants.R_OK | constants.W_OK);
+          await access(targetPath, constants.R_OK | constants.W_OK);
         } catch (error) {
           throwIfAborted(signal);
           const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : undefined;
           return textResult(`Could not edit file: ${rawPath}. ${code ? `Error code: ${code}` : 'File is not accessible'}.`, true);
         }
 
-        const rawContent = await readFile(absolutePath, 'utf8');
+        const rawContent = await readFile(targetPath, 'utf8');
         throwIfAborted(signal);
         const doc = splitDocumentLines(rawContent);
 
@@ -875,29 +1001,26 @@ export function createEditToolDefinition(options: PiToolsOptions = {}): PiToolDe
         let responseText: string;
 
         if (hasHashEdits) {
-          const applied = applyHashEdits(doc.lines, edits, rawPath);
+          const applied = applyHashEdits(doc, edits, rawPath);
           if (!applied.ok) return textResult(applied.message, true);
-          finalContent = joinDocumentLines(doc, applied.nextLines);
+          finalContent = joinDocumentRecords(doc.bom, applied.nextRecords);
           if (finalContent === rawContent) {
             return textResult(`No changes made to ${rawPath}. The replacement produced identical content.`, true);
           }
-          await writeAtomicFile(absolutePath, finalContent);
-          const refreshed = applied.nextLines.length > 0
-            ? `\n\nUpdated context:\n${formatSnippetAround(applied.nextLines, applied.focusLines, 2)}`
+          await writeAtomicTarget(targetPath, finalContent);
+          const refreshed = applied.nextRecords.length > 0
+            ? `\n\nUpdated context:\n${formatSnippetAround(applied.nextRecords, applied.focusLines, 2)}`
             : '';
           responseText = `${applied.changedSummary}${refreshed}`;
         } else {
           const legacyItems = edits as Array<{ oldText: string; newText: string }>;
-          const applied = applyLegacyEdits(doc.normalizedText, legacyItems, rawPath, isGrunt);
+          const applied = applyLegacyEdits(doc.body, doc.dominantEol, legacyItems, rawPath, isGrunt);
           if (!applied.ok) return textResult(applied.message, true);
-          const restored = doc.lineEnding === '\r\n'
-            ? applied.newContent.replace(/\n/g, '\r\n')
-            : applied.newContent;
-          finalContent = doc.bom + restored;
+          finalContent = doc.bom + applied.newBody;
           if (finalContent === rawContent) {
             return textResult(`No changes made to ${rawPath}. The replacement produced identical content.`, true);
           }
-          await writeAtomicFile(absolutePath, finalContent);
+          await writeAtomicTarget(targetPath, finalContent);
           responseText = `Successfully replaced ${edits.length} block(s) in ${rawPath}.`;
         }
 
@@ -909,6 +1032,51 @@ export function createEditToolDefinition(options: PiToolsOptions = {}): PiToolDe
 
 export function registerGruntPiTools(pi: PiExtensionLike, options: PiToolsOptions = {}): void {
   if (typeof pi?.registerTool !== 'function') return;
-  pi.registerTool(createReadToolDefinition(options) as unknown as PiToolDefinition<never>);
-  pi.registerTool(createEditToolDefinition(options) as unknown as PiToolDefinition<never>);
+
+  const gruntRead = createReadToolDefinition(options);
+  const gruntEdit = createEditToolDefinition(options);
+  let activeMode: 'grunt' | 'native' | undefined;
+
+  const syncForModel = (model?: { provider?: string }, cwd?: string) => {
+    const isGrunt = model?.provider === 'grunt';
+    if (isGrunt) {
+      if (activeMode !== 'grunt') {
+        activeMode = 'grunt';
+        pi.registerTool?.(gruntRead as unknown as PiToolDefinition<never>);
+        pi.registerTool?.(gruntEdit as unknown as PiToolDefinition<never>);
+      }
+      return;
+    }
+
+    let autoResizeImages: boolean | undefined = options.autoResizeImages;
+    if (autoResizeImages === undefined && typeof pi.getSettings === 'function') {
+      try {
+        autoResizeImages = pi.getSettings()?.images?.autoResize;
+      } catch {
+        // Runtime not yet bound.
+      }
+    }
+    const effectiveCwd = cwd || options.cwd || process.cwd();
+    const nativeRead = getNativeReadTool(options, effectiveCwd, autoResizeImages);
+    const nativeEdit = getNativeEditTool(options, effectiveCwd);
+    if (nativeRead && nativeEdit && activeMode !== 'native') {
+      activeMode = 'native';
+      pi.registerTool?.(nativeRead);
+      pi.registerTool?.(nativeEdit);
+    }
+  };
+
+  // Register Grunt overrides at load time; session_start / model_select swap to native Pi tools for non-Grunt models.
+  activeMode = 'grunt';
+  pi.registerTool(gruntRead as unknown as PiToolDefinition<never>);
+  pi.registerTool(gruntEdit as unknown as PiToolDefinition<never>);
+
+  if (typeof pi.on === 'function') {
+    pi.on('session_start', ((_event: unknown, ctx?: PiToolContext) => {
+      syncForModel(ctx?.model, ctx?.cwd);
+    }) as never);
+    pi.on('model_select', ((event: { model?: { provider?: string } }, ctx?: PiToolContext) => {
+      syncForModel(event?.model, ctx?.cwd);
+    }) as never);
+  }
 }

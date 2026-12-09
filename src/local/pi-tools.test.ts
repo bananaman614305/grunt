@@ -1,11 +1,11 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { generateOutline } from './pi-outline.js';
 import { bundlePiTools, copyPiGrammars, PI_GRAMMAR_SPECS, PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_TOOLS_MODULE_FILE } from './pi-tools-bundle.js';
-import { createEditToolDefinition, createReadToolDefinition, hashLine, type registerGruntPiTools } from './pi-tools.js';
+import { createEditToolDefinition, createReadToolDefinition, hashLine, registerGruntPiTools, type PiToolDefinition } from './pi-tools.js';
 
 let tempDirs: string[] = [];
 
@@ -380,5 +380,226 @@ describe('pi-outline and pi-tools', () => {
     expect([...tools.keys()]).toEqual(['read', 'edit']);
     const outlineRes = await tools.get('read')!.execute('b1', { path: 'index.html' }, undefined, undefined, { cwd: dir, model: { provider: 'grunt' } });
     expect((outlineRes.content[0] as { text: string }).text).toContain(`export function renderDashboard(root, state) [L${expectedLines['renderFn']}-`);
+  });
+
+  it('rejects clipped-line markers before sanitizing and leaves long lines untouched', async () => {
+    const dir = await makeTempDir('grunt-pi-clip-reject-');
+    const longLine = 'const payload = "' + 'z'.repeat(5000) + '";';
+    const original = `const a = 1;\n${longLine}\nconst b = 3;\n`;
+    await writeFile(join(dir, 'long.js'), original, 'utf8');
+
+    const readTool = createReadToolDefinition({ cwd: dir });
+    const editTool = createEditToolDefinition({ cwd: dir });
+    const ctx = { cwd: dir, model: { provider: 'grunt' } };
+
+    const readOut = (await readTool.execute('r1', { path: 'long.js' }, undefined, undefined, ctx)).content[0] as { text: string };
+    const clippedLine = readOut.text.split('\n')[1]!;
+    expect(clippedLine).toContain('[... line 2 clipped at 2000/5019 chars]');
+
+    // Hashline replace echoing the clipped line is rejected atomically.
+    const rejectHash = await editTool.execute('e1', {
+      path: 'long.js',
+      edits: [
+        { op: 'replace', startRef: `1:${hashLine('const a = 1;')}`, content: 'const a = 2;' },
+        { op: 'replace', startRef: `2:${hashLine(longLine)}`, content: clippedLine },
+      ],
+    }, undefined, undefined, ctx);
+    expect(rejectHash.isError).toBe(true);
+    expect((rejectHash.content[0] as { text: string }).text).toContain('clipped-line marker');
+    expect(await readFile(join(dir, 'long.js'), 'utf8')).toBe(original);
+
+    // Legacy oldText/newText echoing a clip marker is also rejected atomically.
+    const rejectLegacy = await editTool.execute('e2', {
+      path: 'long.js',
+      oldText: 'const a = 1;',
+      newText: clippedLine,
+    }, undefined, undefined, ctx);
+    expect(rejectLegacy.isError).toBe(true);
+    expect(await readFile(join(dir, 'long.js'), 'utf8')).toBe(original);
+  });
+
+  it('requires exact unique match for legacy Grunt edits and rejects overlapping matches without rewriting untouched lines', async () => {
+    const dir = await makeTempDir('grunt-pi-legacy-exact-');
+    const ctx = { cwd: dir, model: { provider: 'grunt' } };
+    const editTool = createEditToolDefinition({ cwd: dir });
+
+    const original = 'const quote = \u201Chello\u201D;   \nconst repeat = "aaa";\nconst target = "old";\n';
+    await writeFile(join(dir, 'legacy.js'), original, 'utf8');
+
+    // Fuzzy smart-quote / trailing-space mismatch must not rewrite line 1.
+    const fuzzyMiss = await editTool.execute('e1', {
+      path: 'legacy.js',
+      oldText: 'const quote = "hello";',
+      newText: 'const quote = "world";',
+    }, undefined, undefined, ctx);
+    expect(fuzzyMiss.isError).toBe(true);
+    expect(await readFile(join(dir, 'legacy.js'), 'utf8')).toBe(original);
+
+    // Overlapping match ("aa" in "aaa") must be rejected as non-unique.
+    const overlapDup = await editTool.execute('e2', {
+      path: 'legacy.js',
+      oldText: 'aa',
+      newText: 'bb',
+    }, undefined, undefined, ctx);
+    expect(overlapDup.isError).toBe(true);
+    expect((overlapDup.content[0] as { text: string }).text).toContain('Found 2 occurrences');
+    expect(await readFile(join(dir, 'legacy.js'), 'utf8')).toBe(original);
+
+    // Exact unique match (even with echoed LINE:HASH| prefix) succeeds without altering untouched line 1.
+    const exactOk = await editTool.execute('e3', {
+      path: 'legacy.js',
+      oldText: `3:${hashLine('const target = "old";')}|const target = "old";`,
+      newText: 'const target = "new";',
+    }, undefined, undefined, ctx);
+    expect(exactOk.isError).toBeUndefined();
+    expect(await readFile(join(dir, 'legacy.js'), 'utf8')).toBe(
+      'const quote = \u201Chello\u201D;   \nconst repeat = "aaa";\nconst target = "new";\n'
+    );
+  });
+
+  it('preserves per-line separators in mixed LF/CRLF files and resolves symlinks for locking and atomic writes', async () => {
+    const dir = await makeTempDir('grunt-pi-mixed-eol-symlink-');
+    const ctx = { cwd: dir, model: { provider: 'grunt' } };
+    const editTool = createEditToolDefinition({ cwd: dir });
+
+    const realTarget = join(dir, 'target.txt');
+    const linkA = join(dir, 'alias-a.txt');
+    const linkB = join(dir, 'alias-b.txt');
+    // Line 1: LF, Line 2: CRLF, Line 3: CRLF, Line 4: LF.
+    await writeFile(realTarget, 'one\ntwo\r\nthree\r\nfour\n', 'utf8');
+    await symlink(realTarget, linkA);
+    await symlink(realTarget, linkB);
+
+    const res = await editTool.execute('e1', {
+      path: 'alias-a.txt',
+      edits: [{ op: 'replace', startRef: `2:${hashLine('two')}`, content: 'TWO' }],
+    }, undefined, undefined, ctx);
+    expect(res.isError).toBeUndefined();
+    expect(await readFile(realTarget, 'utf8')).toBe('one\nTWO\r\nthree\r\nfour\n');
+    expect((await lstat(linkA)).isSymbolicLink()).toBe(true);
+    expect(await realpath(linkA)).toBe(await realpath(realTarget));
+
+    // Concurrent edits through linkA, linkB, and realTarget must serialize on one queue without losing updates.
+    const [r1, r2] = await Promise.all([
+      editTool.execute('c1', {
+        path: 'alias-a.txt',
+        edits: [{ op: 'replace', startRef: `1:${hashLine('one')}`, content: 'ONE' }],
+      }, undefined, undefined, ctx),
+      editTool.execute('c2', {
+        path: 'alias-b.txt',
+        edits: [{ op: 'replace', startRef: `4:${hashLine('four')}`, content: 'FOUR' }],
+      }, undefined, undefined, ctx),
+    ]);
+    expect(r1.isError).toBeUndefined();
+    expect(r2.isError).toBeUndefined();
+    expect(await readFile(realTarget, 'utf8')).toBe('ONE\nTWO\r\nthree\r\nFOUR\n');
+  });
+
+  it('discovers deeply nested HTML <style> and <script> blocks past presentation depth limit', async () => {
+    const dir = await makeTempDir('grunt-pi-deep-html-');
+    const lines: string[] = [
+      '<!DOCTYPE html>',
+      '<html>',
+      '<body>',
+      '<div id="l1"><div id="l2"><div id="l3"><div id="l4"><div id="l5"><div id="l6">',
+    ];
+    const styleLine = lines.length + 1;
+    lines.push('  <style>', '    .deep-card { color: teal; }', '  </style>');
+    for (let i = 0; i < 305; i++) lines.push(`  <span>${i}</span>`);
+    const scriptLine = lines.length + 1;
+    lines.push('  <script>', '    function deepInit() { return 42; }', '  </script>');
+    lines.push('</div></div></div></div></div></div>', '</body>', '</html>');
+    await writeFile(join(dir, 'deep.html'), lines.join('\n') + '\n', 'utf8');
+
+    const outline = await generateOutline('deep.html', lines.join('\n') + '\n');
+    expect(outline).toContain(`<style> [L${styleLine}-L${styleLine + 2}]`);
+    expect(outline).toContain(`.deep-card [L${styleLine + 1}]`);
+    expect(outline).toContain(`<script> [L${scriptLine}-L${scriptLine + 2}]`);
+    expect(outline).toContain(`function deepInit() [L${scriptLine + 1}]`);
+  });
+
+  it('honors full: true past 2000 lines and 50KB while keeping individual >2KB line clipping', async () => {
+    const dir = await makeTempDir('grunt-pi-full-read-');
+    const longLine = 'const big = "' + 'x'.repeat(3000) + '";';
+    const lines = [
+      longLine,
+      ...Array.from({ length: 1999 }, (_, i) => `const line_${i + 2} = "${'y'.repeat(30)}_${i + 2}";`),
+      'const final_line_2001 = "tail";',
+    ];
+    expect(lines).toHaveLength(2001);
+    await writeFile(join(dir, 'large.js'), lines.join('\n') + '\n', 'utf8');
+
+    const readTool = createReadToolDefinition({ cwd: dir });
+    const res = await readTool.execute('r1', { path: 'large.js', full: true }, undefined, undefined, {
+      cwd: dir,
+      model: { provider: 'grunt' },
+    });
+    const text = (res.content[0] as { text: string }).text;
+    expect(text).toContain(`1:${hashLine(longLine)}|`);
+    expect(text).toContain('[... line 1 clipped at 2000/3015 chars]');
+    expect(text).toContain(`2001:${hashLine('const final_line_2001 = "tail";')}|const final_line_2001 = "tail";`);
+    expect(text).not.toContain('Use offset=');
+  });
+
+  it('delegates to nativePi tools and swaps tool definitions on session_start/model_select for non-Grunt models', async () => {
+    const dir = await makeTempDir('grunt-pi-native-swap-');
+    const tools = new Map<string, PiToolDefinition<never>>();
+    const handlers = new Map<string, (...args: unknown[]) => unknown>();
+
+    const nativeReadExecute = async () => ({
+      content: [{ type: 'text' as const, text: 'native-read-result' }],
+      details: { native: true },
+    });
+    const nativeEditExecute = async () => ({
+      content: [{ type: 'text' as const, text: 'native-edit-result' }],
+      details: { diff: '-1 a\n+1 b', patch: '@@ -1 +1 @@\n-a\n+b', firstChangedLine: 1 },
+    });
+
+    const nativeReadDef: PiToolDefinition<never> = {
+      name: 'read',
+      label: 'read',
+      description: 'Native read description',
+      promptSnippet: 'Read file contents',
+      promptGuidelines: ['Use read to examine files instead of cat or sed.'],
+      parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+      execute: nativeReadExecute,
+    };
+    const nativeEditDef: PiToolDefinition<never> = {
+      name: 'edit',
+      label: 'edit',
+      description: 'Native edit description',
+      promptSnippet: 'Make precise file edits with exact text replacement',
+      promptGuidelines: ['Use edit for precise changes (edits[].oldText must match exactly)'],
+      parameters: { type: 'object', properties: { path: { type: 'string' }, edits: { type: 'array' } }, required: ['path', 'edits'] },
+      execute: nativeEditExecute,
+    };
+
+    registerGruntPiTools({
+      on: (event, handler) => { handlers.set(event, handler as (...args: unknown[]) => unknown); },
+      registerTool: tool => { tools.set(tool.name, tool); },
+      getSettings: () => ({ images: { autoResize: false } }),
+    }, {
+      cwd: dir,
+      nativePi: {
+        createReadToolDefinition: () => nativeReadDef,
+        createEditToolDefinition: () => nativeEditDef,
+      },
+    });
+
+    // Initially registered with Grunt definitions.
+    expect(tools.get('read')?.promptGuidelines.join(' ')).toContain('LINE:HASH');
+
+    // session_start with non-Grunt swaps to native definitions and strips hashline guidelines.
+    handlers.get('session_start')!({}, { cwd: dir, model: { provider: 'anthropic' } });
+    expect(tools.get('read')).toBe(nativeReadDef);
+    expect(tools.get('edit')).toBe(nativeEditDef);
+    expect(tools.get('edit')?.promptGuidelines.join(' ')).not.toContain('LINE:HASH');
+    const editRes = await tools.get('edit')!.execute('1', {} as never);
+    expect(editRes.details).toEqual({ diff: '-1 a\n+1 b', patch: '@@ -1 +1 @@\n-a\n+b', firstChangedLine: 1 });
+
+    // model_select back to grunt restores Grunt tools.
+    handlers.get('model_select')!({ model: { provider: 'grunt' } }, { cwd: dir });
+    expect(tools.get('read')?.promptGuidelines.join(' ')).toContain('LINE:HASH');
+    expect(tools.get('edit')?.promptGuidelines.join(' ')).toContain('startRef');
   });
 });

@@ -13,7 +13,7 @@ import { createLocalApp } from './api.js';
 import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
 import { PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_TOOLS_MODULE_FILE } from './pi-tools-bundle.js';
-import { hashLine } from './pi-tools.js';
+import { formatHashLine, hashLine } from './pi-tools.js';
 import { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
@@ -243,7 +243,7 @@ it.each(['no claim', 'missing receipt', 'clean test', 'test then edit'])('Pi kee
   const calls = [
     { name: 'bash', arguments: JSON.stringify({ command: 'cat assets.txt' }) },
     { name: 'bash', arguments: JSON.stringify({ command: 'cat check.test.ts' }) },
-    { name: 'bash', arguments: JSON.stringify({ command: 'cat index.html' }) }
+    { name: 'read', arguments: JSON.stringify({ path: 'index.html', full: true }) }
   ].map((fn, index) => ({ type: 'function' as const, id: `call_incident_${index}`, function: fn }));
   const requests: ModelRequest[] = [];
   const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true,
@@ -287,10 +287,11 @@ it.each(['no claim', 'missing receipt', 'clean test', 'test then edit'])('Pi kee
     const toolMessages = (index: number) => requests[index]!.messages.filter(message => message.role === 'tool');
     const results = toolMessages(1);
     expect(results.map(message => message.tool_call_id)).toEqual(calls.map(call => call.id));
+    const expectedTaggedRead = payloads[2]!.split('\n').map((line, i) => formatHashLine(i + 1, line)).join('\n');
     const stamped = results.map(message => String(message.content));
     for (const [index, value] of stamped.entries()) {
       if (index < 2) expect(value).toMatch(/^\[RECEIPT rcpt_\d+ .*?\]\n/);
-      expect(value.replace(/^\[RECEIPT [^\n]*\]\n/, '')).toBe(payloads[index]);
+      expect(value.replace(/^\[RECEIPT [^\n]*\]\n/, '')).toBe(index === 2 ? expectedTaggedRead : payloads[index]);
     }
     for (let i = 2; i < requests.length; i++) expect(toolMessages(i).slice(0, calls.length)).toEqual(results);
     if (scenario === 'test then edit') expect(toolMessages(6).at(-1)?.content).toMatch(/passed=1 .*STALE/);
@@ -2789,5 +2790,92 @@ it('Pi overrides built-in read and edit in a live pi process for outline-first r
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.close();
+  }
+}, 25_000);
+
+it('Pi restores native read and edit tools, guidelines, and diff details for non-Grunt providers', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-native-non-grunt-'));
+  const sessionDir = join(dir, 'sessions');
+  const htmlLines = [
+    '<!DOCTYPE html>',
+    '<html><body>',
+    ...Array.from({ length: 310 }, (_, i) => `<p>Row ${i}</p>`),
+    '</body></html>',
+  ];
+  const rawHtml = htmlLines.join('\n') + '\n';
+  await writeFile(join(dir, 'index.html'), rawHtml, 'utf8');
+
+  const capturedBodies: Array<Record<string, unknown>> = [];
+  let turn = 0;
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+    capturedBodies.push(body);
+    turn += 1;
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const emit = (payload: unknown) => res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    if (turn === 1) {
+      emit({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c_read', type: 'function', function: { name: 'read', arguments: JSON.stringify({ path: 'index.html' }) } }] }, finish_reason: 'tool_calls' }] });
+    } else if (turn === 2) {
+      emit({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c_edit', type: 'function', function: { name: 'edit', arguments: JSON.stringify({ path: 'index.html', edits: [{ oldText: '<p>Row 5</p>', newText: '<p>Row FIVE</p>' }] }) } }] }, finish_reason: 'tool_calls' }] });
+    } else {
+      emit({ choices: [{ index: 0, delta: { content: 'Native tools finished.' }, finish_reason: 'stop' }] });
+    }
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Expected loopback port');
+  try {
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    await configurePi(19878, { env });
+    const modelsPath = join(dir, 'models.json');
+    const savedModels = JSON.parse(await readFile(modelsPath, 'utf8')) as { providers: Record<string, unknown> };
+    savedModels.providers['other'] = {
+      baseUrl: `http://127.0.0.1:${address.port}/v1`,
+      api: 'openai-completions',
+      apiKey: 'synthetic-other-key',
+      models: [{ id: 'other-model', name: 'other-model', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 4096 }],
+    };
+    await writeFile(modelsPath, JSON.stringify(savedModels, null, 2), { mode: 0o600 });
+
+    const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      const child = execFile('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--provider', 'other', '--model', 'other-model', '--session-dir', sessionDir,
+        '-p', 'Read and edit index.html.',
+      ], { env, cwd: dir, timeout: 15_000 }, (error, out, err) => {
+        if (error) reject(new Error(`${error.message}\n${out}\n${err}`));
+        else resolve({ stdout: out, stderr: err });
+      });
+      child.stdin?.end();
+    });
+
+    expect(stdout, stderr).toContain('Native tools finished.');
+    expect(capturedBodies).toHaveLength(3);
+    const firstMessages = JSON.stringify(capturedBodies[0]!.messages);
+    const firstTools = JSON.stringify(capturedBodies[0]!.tools);
+    expect(firstMessages).not.toContain('startRef');
+    expect(firstMessages).not.toContain('LINE:HASH');
+    expect(firstTools).not.toContain('startRef');
+
+    const secondMsgs = capturedBodies[1]!.messages as Array<{ role: string; tool_call_id?: string; content?: string }>;
+    const readToolMsg = secondMsgs.find(m => m.role === 'tool' && m.tool_call_id === 'c_read')?.content;
+    expect(readToolMsg).toBe(rawHtml);
+
+    const sessionFile = (await readdir(sessionDir)).find(f => f.endsWith('.jsonl'));
+    const sessionEntries = (await readFile(join(sessionDir, sessionFile!), 'utf8'))
+      .trim().split('\n').map(line => JSON.parse(line) as { message?: { role?: string; toolCallId?: string; details?: { diff?: string; patch?: string } } });
+    const editResult = sessionEntries.find(e => e.message?.role === 'toolResult' && e.message.toolCallId === 'c_edit')?.message;
+    expect(editResult?.details?.diff).toContain('<p>Row 5</p>');
+    expect(editResult?.details?.diff).toContain('<p>Row FIVE</p>');
+    expect(editResult?.details?.patch).toContain('@@');
+    expect(await readFile(join(dir, 'index.html'), 'utf8')).toContain('<p>Row FIVE</p>');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
   }
 }, 25_000);

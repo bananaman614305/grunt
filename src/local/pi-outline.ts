@@ -534,7 +534,13 @@ async function extractHtmlEntries(root: SyntaxNode, explicitDir?: string): Promi
         continue;
       }
 
-      const childEntries = depth < 4 ? await walk(child, depth + 1) : [];
+      if (depth >= 4) {
+        // Past presentation depth, continue scanning for embedded <script> and <style> blocks.
+        out.push(...await walk(child, depth));
+        continue;
+      }
+
+      const childEntries = await walk(child, depth + 1);
       const lineSpan = endLine - startLine + 1;
       const isSignificant = HTML_LANDMARK_TAGS.has(tagName) ||
         Boolean(attrs['id']) ||

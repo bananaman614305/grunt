@@ -1016,8 +1016,11 @@ export default function gruntSessionExtension(pi) {
     }
   });
 
-  return import('./${PI_TOOLS_MODULE_FILE}')
-    .then((mod) => (typeof mod?.registerGruntPiTools === 'function' ? mod.registerGruntPiTools(pi) : undefined))
+  return Promise.all([
+    import('./${PI_TOOLS_MODULE_FILE}'),
+    import('@earendil-works/pi-coding-agent').catch(() => undefined)
+  ])
+    .then(([mod, nativePi]) => (typeof mod?.registerGruntPiTools === 'function' ? mod.registerGruntPiTools(pi, { nativePi }) : undefined))
     .catch(() => {});
 }
 `;
