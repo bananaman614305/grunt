@@ -718,7 +718,8 @@ export default function gruntSessionExtension(pi) {
     if (hooks) {
       const preview = context && event.toolName === 'bash'
         ? reservedBytes => context.toolResult(event, ctx, reservedBytes) : undefined;
-      const receipt = await hooks.state.toolResult(event, ctx.cwd, (kind, data) => pi.appendEntry?.(kind, data), preview);
+      const receipt = await hooks.state.toolResult(event, ctx.cwd, (kind, data) => pi.appendEntry?.(kind, data), preview,
+        context?.toolOutputBudget?.(event));
       if (receipt) return receipt;
     }
     return context?.toolResult(event, ctx);

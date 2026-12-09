@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createPiContext, HIGH_WATER_TOKENS, LOW_WATER_TOKENS, RECENT_TOOL_TURNS } from './pi-context.js';
+import { PiReceipts } from './pi-receipts.js';
 
 type ContextHooks = ReturnType<typeof createPiContext>;
 type Message = Parameters<ContextHooks['context']>[0]['messages'][number];
@@ -138,13 +139,19 @@ it('keeps complete bash head and tail lines and their private full output', asyn
   expect((await stat(saved)).mode & 0o777).toBe(0o600);
 });
 
-it('keeps a compact spill reference when a receipt takes the entire preview share', async () => {
+it('uses a shared spill index when a receipt takes the entire preview share', async () => {
   const original = 'a long output line\n'.repeat(450);
-  const result = await hooks.toolResult(bashResult(original), grunt(), 8 * 1024);
-  const preview = messageText({ role: 'toolResult', content: result?.content });
-  const relativePath = preview.match(/^Full output: "\$TMPDIR\/([^"\n]+)"$/)?.[1];
-  expect(relativePath).toBeDefined();
-  expect(await readFile(join(spills, relativePath!), 'utf8')).toBe(original);
+  const event = bashResult(original);
+  const result = await hooks.toolResult(event, grunt(), 8 * 1024);
+  const messages = round({ ...event, content: result?.content ?? event.content, details: result?.details }, 1);
+  const projected = (await hooks.context({ messages }, grunt()))!.messages;
+  expect(messageText(observation(projected, event.toolCallId))).toBe('');
+  const index = projected.at(-1)!;
+  expect(index.customType).toBe('grunt-spill-index');
+  const relativePath = messageText(index).match(/"\$TMPDIR\/([^"\n]+)"$/)?.[1];
+  const saved = JSON.parse(await readFile(join(spills, relativePath!), 'utf8')) as { toolCallId: string; path: string };
+  expect(saved.toolCallId).toBe(event.toolCallId);
+  expect(await readFile(saved.path, 'utf8')).toBe(original);
 });
 
 it('keeps image parts and preserves bounded excerpts when the spill directory is unavailable', async () => {
@@ -276,6 +283,66 @@ it('limits the aggregate text across the recent tool batches at ingestion', asyn
   expect(batchBytes[0]).toBeGreaterThan(24 * 1024);
   expect(batchBytes[RECENT_TOOL_TURNS - 1]).toBeLessThanOrEqual(8 * 1024);
 });
+
+it('budgets receipts and spill indexes across wide rolling batches', async () => {
+  const messages: Message[] = [{ role: 'user', timestamp: 0, content: 'Check the fixture logs.' }];
+  const receipts = new PiReceipts();
+  const output = 'a long output line\n'.repeat(80);
+  const systemPrompt = 'Work in the fixture. '.repeat(120);
+  const ctx = { ...grunt(), getSystemPrompt: () => systemPrompt };
+  let projected = messages.slice();
+  for (let turn = 1; turn <= RECENT_TOOL_TURNS; turn++) {
+    const batch = Array.from({ length: 100 }, (_, i) => {
+      const toolCallId = `wide-${turn}-${i}`;
+      return { ...bashResult(output + toolCallId), toolCallId, input: { command: 'cat log.txt' } };
+    });
+    const assistant: Message = { role: 'assistant', timestamp: turn, content: batch.map(result => ({
+      type: 'toolCall', id: result.toolCallId, name: result.toolName, arguments: result.input
+    })) };
+    hooks.messageEnd({ message: assistant }, grunt());
+    const ingested = await Promise.all(batch.map(async result => {
+      const changed = await receipts.toolResult(result, cwd, undefined,
+        reserved => hooks.toolResult(result, grunt(), reserved), hooks.toolOutputBudget?.(result));
+      return { ...result, ...changed, role: 'toolResult', timestamp: turn } as Message;
+    }));
+    messages.push(assistant, ...ingested);
+    const next = (await hooks.context({ messages }, ctx))!.messages;
+    expect(next.slice(0, projected.length)).toEqual(projected);
+    projected = next;
+  }
+
+  const recentText = projected.filter(message => message.role === 'toolResult' || message.customType === 'grunt-spill-index');
+  const totalBytes = recentText.reduce((sum, message) => sum + Buffer.byteLength(messageText(message)), 0);
+  expect(totalBytes).toBeLessThanOrEqual(96 * 1024);
+  const tokens = (value: string) => Math.ceil(Buffer.byteLength(value) / 4);
+  const estimated = projected.reduce((sum, message) => {
+    const calls = Array.isArray(message.content) ? message.content.filter(part => part.type === 'toolCall') : [];
+    return sum + 8 + tokens(messageText(message)) +
+      calls.reduce((count, call) => count + tokens(call.name + JSON.stringify(call.arguments)), 0);
+  }, tokens(systemPrompt));
+  expect(estimated).toBeLessThan(HIGH_WATER_TOKENS);
+  const indexes = recentText.filter(message => message.customType === 'grunt-spill-index');
+  expect(indexes.length).toBeGreaterThan(0);
+  const saved = new Map<string, string>();
+  const resolveReference = (path: string) => path.startsWith('$TMPDIR/') ? join(spills, path.slice(8)) : path;
+  for (const index of indexes) {
+    const path = resolveReference(JSON.parse(messageText(index).match(/("[^"\n]+")$/)![1]!));
+    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    for (const line of (await readFile(path, 'utf8')).trim().split('\n')) {
+      const entry = JSON.parse(line) as { toolCallId: string; path: string };
+      saved.set(entry.toolCallId, entry.path);
+    }
+  }
+  const toolResults = recentText.filter(message => message.role === 'toolResult');
+  expect(toolResults).toHaveLength(100 * RECENT_TOOL_TURNS);
+  expect(saved.size).toBeGreaterThanOrEqual(100);
+  for (const message of toolResults) {
+    const inline = messageText(message).match(/Full (?:tool )?output: ("[^"\n]+")/)?.[1];
+    const path = inline ? resolveReference(JSON.parse(inline)) : saved.get(message.toolCallId!);
+    expect(path).toBeDefined();
+    expect(await readFile(path!, 'utf8')).toBe(output + message.toolCallId);
+  }
+}, 30_000);
 
 it('masks oldest observations at high water, keeps recent tool batches and errors, and holds the prefix until the next mask', async () => {
   const path = join(cwd, 'notes.txt');

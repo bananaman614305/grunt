@@ -2,10 +2,10 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createWriteStream } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
-import { chmod, copyFile, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, copyFile, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -62,7 +62,7 @@ type PendingRead = { path: string; key: string; fingerprint: string | undefined;
 type ToolDetails = {
   truncation?: { truncated?: boolean; firstLineExceedsLimit?: boolean; outputLines?: number };
   fullOutputPath?: string;
-  gruntContext?: { read?: ReadWindow; spill?: string; partialSpill?: boolean };
+  gruntContext?: { read?: ReadWindow; spill?: string; partialSpill?: boolean; spillIndex?: string };
 };
 type Observation = {
   index: number;
@@ -236,14 +236,21 @@ async function savedHead(path: string, budget: number) {
   } finally { await file.close(); }
 }
 
-function spillNotice(path: string, partial: boolean, maxBytes: number) {
-  const absolute = JSON.stringify(path);
-  const full = `[Output clipped. ${partial ? 'Pi preview' : 'Full tool output'}: ${absolute}]`;
-  if (Buffer.byteLength(full) <= maxBytes) return full;
+function compactSpillPath(path: string) {
   const relativePath = process.env.TMPDIR && relative(process.env.TMPDIR, path);
-  const compact = relativePath && /^grunt-pi-spill-[\da-z]+\/[\da-z.-]+$/i.test(relativePath)
-    ? `"$TMPDIR/${relativePath}"` : absolute;
-  return `${partial ? 'Pi preview' : 'Full output'}: ${compact}`;
+  return relativePath && /^grunt-pi-spill-[\da-z]+\/[\da-z.-]+$/i.test(relativePath)
+    ? `"$TMPDIR/${relativePath}"` : JSON.stringify(path);
+}
+
+function spillIndexText(path: string) {
+  return `Spill index (JSONL, look up toolCallId for saved output): ${compactSpillPath(path)}`;
+}
+
+function spillNotice(path: string, partial: boolean, maxBytes: number) {
+  const full = `[Output clipped. ${partial ? 'Pi preview' : 'Full tool output'}: ${JSON.stringify(path)}]`;
+  if (Buffer.byteLength(full) <= maxBytes) return full;
+  const compact = `${partial ? 'Pi preview' : 'Full output'}: ${compactSpillPath(path)}`;
+  if (Buffer.byteLength(compact) <= maxBytes) return compact;
 }
 
 function previewLabel(value: string, limit = 160) {
@@ -349,16 +356,35 @@ export function createPiContext() {
   let lastMessage: string | undefined;
   let nextBatchBytes = RANGED_READ_BYTES;
   let batchCallBytes = RANGED_READ_BYTES;
+  let batchIndex: { path: string; written: Promise<void> } | undefined;
   const spillRoot = () => spillDirectory ??= mkdtemp(join(tmpdir(), 'grunt-pi-spill-')).catch(error => {
     spillDirectory = undefined;
     throw error;
   });
+  const outputBudget = (event: ToolCall) => Math.min(batchCallBytes, event.toolName === 'read' ? readLimits(event.input).bytes : BASH_BYTES);
+
+  async function indexSpill(toolCallId: string, path: string, partial: boolean) {
+    const index = batchIndex ??= { path: join(dirname(path), `index-${randomUUID()}.jsonl`), written: Promise.resolve() };
+    const entry = JSON.stringify({ toolCallId, path, partial });
+    const write = index.written.then(() => appendFile(index.path, entry + '\n', { mode: 0o600 }));
+    index.written = write.catch(() => {});
+    await write;
+    return index.path;
+  }
 
   return {
     messageEnd(event: { message: Message }, ctx: Context) {
       if (ctx.model?.provider !== 'grunt' || event.message.role !== 'assistant' || !Array.isArray(event.message.content)) return;
+      batchIndex = undefined;
       const count = event.message.content.filter(part => part.type === 'toolCall' && managedOutput(part.name)).length;
-      batchCallBytes = count ? Math.floor(nextBatchBytes / count) : nextBatchBytes;
+      // Leave room for one index announcement before dividing the share among calls.
+      const indexPath = join(tmpdir(), 'grunt-pi-spill-000000', `index-${'0'.repeat(36)}.jsonl`);
+      const reserve = Buffer.byteLength(spillIndexText(indexPath));
+      batchCallBytes = count ? Math.floor(Math.max(0, nextBatchBytes - reserve) / count) : nextBatchBytes;
+    },
+
+    toolOutputBudget(event: ToolCall) {
+      if (managedOutput(event.toolName) && !event.parentToolCallId) return outputBudget(event);
     },
 
     async toolCall(event: ToolCall, ctx: Context) {
@@ -400,7 +426,7 @@ export function createPiContext() {
       const before = pending.get(event.toolCallId);
       const original = toolText(event.content);
       const limits = isRead ? readLimits(event.input) : { bytes: BASH_BYTES, lines: Infinity };
-      const maxBytes = Math.max(0, Math.min(limits.bytes, batchCallBytes) - reservedBytes);
+      const maxBytes = Math.max(0, outputBudget(event) - reservedBytes);
       const maxLines = limits.lines;
       const textRead = isRead && !event.isError && event.content.every(part => part.type === 'text')
         && !original.startsWith('Read image file [');
@@ -412,6 +438,7 @@ export function createPiContext() {
       let preview = original;
       let lines = !isRead || event.details?.truncation?.firstLineExceedsLimit ? 0 : lineCount(body);
       let saved: string | undefined;
+      let spillIndex: string | undefined;
       let partialSpill = false;
       if (nativeReadTruncated || Buffer.byteLength(original) > maxBytes || lines > maxLines) {
         const nativePath = isRead ? undefined : event.details?.fullOutputPath;
@@ -434,10 +461,11 @@ export function createPiContext() {
         saved = spill?.path;
         partialSpill = Boolean((nativeReadTruncated || nativePath) && !spill?.native);
         if (!oversizedFirstLine || saved) {
-          const failure = '[Output clipped. Full output could not be saved]';
-          // Recovery takes priority over preview text, even when the receipt takes the whole share.
-          const note = saved ? spillNotice(saved, partialSpill, maxBytes)
-            : Buffer.byteLength(failure) <= maxBytes ? failure : maxBytes >= 9 ? '[Clipped]' : '';
+          const inline = saved && spillNotice(saved, partialSpill, maxBytes);
+          if (saved && !inline) spillIndex = await indexSpill(event.toolCallId, saved, partialSpill).catch(() => undefined);
+          const failure = saved ? '[Spill index unavailable]' : '[Output clipped. Full output could not be saved]';
+          const note = inline || (spillIndex ? ''
+            : Buffer.byteLength(failure) <= maxBytes ? failure : maxBytes >= 9 ? '[Clipped]' : '');
           const chunks = body.split('\n');
           if (isRead && spill && body) {
             const head = takeLines(chunks, maxBytes - Buffer.byteLength(note) - 96, maxLines);
@@ -471,7 +499,9 @@ export function createPiContext() {
       if (preview === original && !read) return;
       return {
         ...(preview === original ? {} : { content: replaceText(event.content, preview), structuredContent: event.structuredContent }),
-        ...(read || saved ? { details: { ...event.details, gruntContext: { read, spill: saved, ...(partialSpill ? { partialSpill } : {}) } } } : {})
+        ...(read || saved ? { details: { ...event.details, gruntContext: {
+          read, spill: saved, ...(partialSpill ? { partialSpill } : {}), ...(spillIndex ? { spillIndex } : {})
+        } } } : {})
       };
     },
 
@@ -479,6 +509,23 @@ export function createPiContext() {
       if (ctx.model?.provider !== 'grunt') return;
       const messages = event.messages.slice();
       const { observations: results, turn } = observations(messages, ctx.cwd);
+      const batches = new Map<number, { last: number; paths: Set<string> }>();
+      for (const result of results) {
+        const batch = batches.get(result.turn) ?? { last: result.index, paths: new Set<string>() };
+        batch.last = result.index;
+        const path = result.message.details?.gruntContext?.spillIndex;
+        if (path) batch.paths.add(path);
+        batches.set(result.turn, batch);
+      }
+      const indexNotices = new Map<number, { turn: number; message: Message }>();
+      for (const [batchTurn, { last, paths }] of batches) {
+        if (!paths.size) continue;
+        indexNotices.set(last, {
+          turn: batchTurn,
+          message: { role: 'custom', customType: 'grunt-spill-index', display: false, timestamp: 0,
+            content: [...paths].map(spillIndexText).join('\n') }
+        });
+      }
       const resultIds = new Set(results.map(result => result.id));
       masked = new Map([...masked].filter(([id]) => resultIds.has(id)));
       const visibleByFile = new Map<string, ReadWindow[]>();
@@ -519,6 +566,7 @@ export function createPiContext() {
       // Count the visible prompt without Pi's tool schemas. The reserve covers the working-set message.
       const summaryTokens = [...summaries.values()].reduce((sum, message) => sum + messageTokens(message), 0);
       let tokens = summaryTokens + Math.ceil(SUMMARY_BYTES / 4) + textTokens(ctx.getSystemPrompt?.() ?? '')
+        + [...indexNotices.values()].reduce((sum, { message }) => sum + messageTokens(message), 0)
         + messages.reduce((sum, message) => sum + messageTokens(message), 0);
       if (tokens > HIGH_WATER_TOKENS) {
         if (summaries.size > 1) {
@@ -541,7 +589,8 @@ export function createPiContext() {
           const spillLabel = message.details?.gruntContext?.partialSpill ? 'Pi preview' : 'Full output';
           const retrieval = spill && spill.length <= 1024 ? `${spillLabel}: ${JSON.stringify(spill)}.`
             : read ? 'Re-read those lines if needed.' : 'Rerun only if needed.';
-          const replacement = `[${message.toolName ?? call?.name ?? 'Tool'}${subject ? ' ' + subject : ''} output masked (${bytes} bytes). ${retrieval}]`;
+          const replacement = message.details?.gruntContext?.spillIndex ? '[See spill index]'
+            : `[${message.toolName ?? call?.name ?? 'Tool'}${subject ? ' ' + subject : ''} output masked (${bytes} bytes). ${retrieval}]`;
           if (Buffer.byteLength(replacement) >= bytes) continue;
           const before = messageTokens(message);
           mask(result, replacement);
@@ -568,6 +617,11 @@ export function createPiContext() {
         if (turn - observationTurn >= RECENT_TOOL_TURNS - 1 || !managedOutput(message.toolName ?? call?.name)) continue;
         const content = messages[index]!.content;
         if (Array.isArray(content)) recentBatches.set(observationTurn, (recentBatches.get(observationTurn) ?? 0) + Buffer.byteLength(toolText(content)));
+      }
+      for (const { turn: batchTurn, message } of indexNotices.values()) {
+        if (turn - batchTurn < RECENT_TOOL_TURNS - 1 && typeof message.content === 'string') {
+          recentBatches.set(batchTurn, (recentBatches.get(batchTurn) ?? 0) + Buffer.byteLength(message.content));
+        }
       }
       // Let a large read borrow unused space while reserving room for each later batch.
       const borrowed = [...recentBatches.values()].reduce((total, bytes) => total + Math.max(0, bytes - RESERVED_BATCH_BYTES), 0);
@@ -598,8 +652,10 @@ export function createPiContext() {
       const projected: Message[] = [];
       const prefix = summaries.get(undefined);
       if (prefix) projected.push(prefix);
-      for (const message of messages) {
+      for (const [index, message] of messages.entries()) {
         projected.push(message);
+        const lookup = indexNotices.get(index);
+        if (lookup) projected.push(lookup.message);
         const update = summaries.get(messageKey(message));
         if (update) projected.push(update);
       }
