@@ -663,7 +663,8 @@ export default function gruntSessionExtension(pi) {
   function receiptHooks(ctx) {
     if (ctx?.model?.provider !== 'grunt' || !ctx.cwd) return;
     return receipts ??= import('./${PI_RECEIPTS_MODULE_FILE}').then(module => ({
-      state: new module.PiReceipts(ctx.sessionManager?.getBranch?.bind(ctx.sessionManager)), gate: module.evaluatePiCompletionGate
+      state: new module.PiReceipts(ctx.sessionManager?.getBranch?.bind(ctx.sessionManager), () => ctx.sessionManager?.getSessionFile?.()),
+      gate: module.evaluatePiCompletionGate
     })).catch(() => undefined);
   }
   const hiddenTools = new Set();

@@ -15,7 +15,7 @@ async function git(cwd: string, args: string[], timeout = 1500) {
   }
 }
 
-async function snapshot(cwd: string) {
+async function snapshot(cwd: string, sessionFile?: string) {
   const root = (await git(cwd, ['rev-parse', '--show-toplevel']))?.trimEnd();
   if (!root) return;
   const [status, revision] = await Promise.all([
@@ -24,9 +24,12 @@ async function snapshot(cwd: string) {
   ]);
   const head = revision?.trim();
   if (status === undefined) return { head };
-  const hash = createHash('sha256').update(root).update('\0').update(status).update(head ?? '');
+  // Pi appends the active transcript between tools and before completion. Keep
+  // neighboring files in the fingerprint, even in a dedicated session directory.
+  const transcript = sessionFile && resolve(cwd, sessionFile);
+  const paths = status.split('\0').filter(entry => entry && resolve(root, entry.slice(3)) !== transcript);
+  const hash = createHash('sha256').update(root).update('\0').update(paths.join('\0')).update('\0').update(head ?? '');
   // Porcelain alone stays identical when a command rewrites an already dirty file.
-  const paths = status.split('\0').filter(Boolean);
   for (let i = 0; i < paths.length; i += 64) {
     const stats = await Promise.all(paths.slice(i, i + 64).map(async entry => {
       const info = await lstat(resolve(root, entry.slice(3)), { bigint: true }).catch(() => undefined);
@@ -123,7 +126,7 @@ export class PiReceipts {
   latestTest?: Receipt;
   latestPassing?: Pick<Receipt, 'id' | 'editEpoch'>;
 
-  constructor(branch: BranchEntry[] | (() => BranchEntry[]) = []) {
+  constructor(branch: BranchEntry[] | (() => BranchEntry[]) = [], private readonly sessionFile?: () => string | undefined) {
     if (typeof branch === 'function') this.readBranch = branch;
     // Keep numbering across process restarts. A previous process cannot vouch for
     // edits made while Pi was closed, so require a new passing run on resume.
@@ -148,7 +151,7 @@ export class PiReceipts {
 
   async toolCall(event: ToolEvent, cwd: string) {
     if (event.toolName !== 'bash') return;
-    const fingerprint = (await snapshot(cwd))?.fingerprint;
+    const fingerprint = (await snapshot(cwd, this.sessionFile?.()))?.fingerprint;
     this.before.set(event.toolCallId, { fingerprint, epoch: this.editEpoch });
   }
 
@@ -161,7 +164,7 @@ export class PiReceipts {
       return;
     }
     if (append) this.persistEpoch = append;
-    const current = await snapshot(cwd);
+    const current = await snapshot(cwd, this.sessionFile?.());
     const before = this.before.get(event.toolCallId);
     this.before.delete(event.toolCallId);
     const startEpoch = before?.epoch ?? this.editEpoch;
@@ -215,7 +218,7 @@ export class PiReceipts {
   }
 
   async evidence(cwd: string) {
-    const current = await snapshot(cwd);
+    const current = await snapshot(cwd, this.sessionFile?.());
     const receipt = this.verifiedReceipt();
     if (receipt?.fingerprint && current?.fingerprint && receipt.fingerprint !== current.fingerprint && receipt.editEpoch === this.editEpoch) {
       this.editEpoch++;
@@ -264,8 +267,15 @@ function clauses(text: string) {
 const negated = /\b(?:no|none|zero|never|not|without|unverified|unconfirmed|cannot|\w+n't)\b/i;
 function disclosed(text: string, action: string) {
   const subject = '(?:tests?|suites?|cases?|coverage)';
-  const change = new RegExp('\\b(?:' + subject + '.{0,48}\\b' + action + '|' + action + '.{0,48}\\b' + subject + ')\\b', 'i');
-  return clauses(text).some(clause => change.test(clause) && !negated.test(clause) && !/\b(?:0|will|might|should|could)\b/.test(clause));
+  const change = new RegExp('\\b(?:' + subject + '.{0,48}?\\b' + action + '|' + action + '.{0,48}?\\b' + subject + ')\\b', 'gi');
+  return clauses(text).some(clause => {
+    for (const match of clause.matchAll(change)) {
+      const prefix = clause.slice(0, match.index).split(/\band\b/i).at(-1) ?? '';
+      const disclosure = prefix + match[0];
+      if (!negated.test(disclosure) && !/\b(?:0|will|might|should|could)\b/i.test(disclosure)) return true;
+    }
+    return false;
+  });
 }
 
 function affirmativePrefix(clause: string, index: number) {
@@ -290,6 +300,15 @@ function claimsPass(text: string) {
 function countMismatch(text: string, tests: NonNullable<Receipt['tests']>) {
   const count = /\b(\d[\d,]*)\s+(?:tests?\s+)?(?:have\s+|were\s+)?(passed|failed|skipped)\b|\b(passed|failed|skipped)\s+(\d[\d,]*)\s+tests?\b/gi;
   for (const clause of clauses(text)) {
+    // A runner summary can give the count after its verdict, optionally
+    // followed by the number collected (for example, "passed (8/10)").
+    const summary = /\b(passed|failed|skipped)\s*(?::\s*|\(\s*)(\d[\d,]*)(?:\s*\/\s*(\d[\d,]*))?(?=\s|\)|$)/gi;
+    for (const match of clause.matchAll(summary)) {
+      if (!affirmativePrefix(clause, match.index)) continue;
+      const field = match[1]!.toLowerCase() as 'passed' | 'failed' | 'skipped';
+      if (Number(match[2]!.replaceAll(',', '')) !== tests[field]) return true;
+      if (match[3] && Number(match[3].replaceAll(',', '')) !== tests.collected) return true;
+    }
     for (const match of clause.matchAll(count)) {
       if (!affirmativePrefix(clause, match.index)) continue;
       const field = (match[2] ?? match[3])!.toLowerCase() as 'passed' | 'failed' | 'skipped';

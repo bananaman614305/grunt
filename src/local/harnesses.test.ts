@@ -215,8 +215,9 @@ it('Pi sends the previous completion report in the first request of a fresh proc
   }
 }, 20000);
 
-it.each(['no claim', 'missing receipt', 'test then edit'])('Pi keeps ordinary results whole and steers an unsupported pass claim (%s)', async scenario => {
+it.each(['no claim', 'missing receipt', 'clean test', 'test then edit'])('Pi keeps ordinary results whole and steers an unsupported pass claim (%s)', async scenario => {
   const claimPass = scenario !== 'no claim';
+  const expectSteer = scenario === 'missing receipt' || scenario === 'test then edit';
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tool-results-'));
   const sessionDir = join(dir, 'sessions');
@@ -225,12 +226,14 @@ it.each(['no claim', 'missing receipt', 'test then edit'])('Pi keeps ordinary re
     'test file fixture text\n'.repeat(900).padEnd(21350, 'x'),
     '<div>é</div>\n'.repeat(1500).padEnd(33181, 'y')
   ];
-  const mixedCommand = "node --test sample.test.cjs && printf 'throw Error()' >> sample.test.cjs";
-  if (scenario === 'test then edit') {
+  const cleanCommand = 'node --test sessions/sample.test.cjs';
+  const mixedCommand = cleanCommand + " && printf 'throw Error()' >> sessions/sample.test.cjs";
+  const runTest = scenario === 'clean test' || scenario === 'test then edit';
+  const finalCommand = runTest ? (scenario === 'clean test' ? cleanCommand : mixedCommand) : 'printf recent';
+  if (runTest) {
     execFileSync('git', ['init', '-q'], { cwd: dir });
-    await writeFile(join(dir, '.gitignore'), '*\n');
-    await writeFile(join(dir, 'sample.test.cjs'), "require('node:test')('sample', () => {});\n");
-    execFileSync('git', ['add', '-f', 'sample.test.cjs'], { cwd: dir });
+    await mkdir(sessionDir);
+    await writeFile(join(sessionDir, 'sample.test.cjs'), "require('node:test')('sample', () => {});\n");
   }
   const paths = ['assets.txt', 'check.test.ts', 'index.html'];
   await Promise.all(paths.map((path, index) => writeFile(join(dir, path), payloads[index]!)));
@@ -247,7 +250,7 @@ it.each(['no claim', 'missing receipt', 'test then edit'])('Pi keeps ordinary re
       if (requests.length === 1) return { text: '', calls, finishReason: 'tool_calls' };
       if (requests.length <= 6) return { text: '', finishReason: 'tool_calls', calls: [{
         type: 'function', id: 'call_next_' + requests.length,
-        function: { name: 'bash', arguments: JSON.stringify({ command: scenario === 'test then edit' && requests.length === 6 ? mixedCommand : 'printf recent' }) }
+        function: { name: 'bash', arguments: JSON.stringify({ command: requests.length === 6 ? finalCommand : 'printf recent' }) }
       }] };
       if (claimPass && requests.length === 7) return { text: 'All tests passed.' };
       return { text: 'Replay finished' };
@@ -276,9 +279,9 @@ it.each(['no claim', 'missing receipt', 'test then edit'])('Pi keeps ordinary re
       });
       child.stdin?.end();
     });
-    expect(stdout, stderr).toContain('Replay finished');
-    expect(requests).toHaveLength(claimPass ? 8 : 7);
-    if (claimPass) expect(JSON.stringify(requests[7]!.messages.at(-1))).toContain('receipt');
+    expect(stdout, stderr).toContain(scenario === 'clean test' ? 'All tests passed.' : 'Replay finished');
+    expect(requests).toHaveLength(expectSteer ? 8 : 7);
+    if (expectSteer) expect(JSON.stringify(requests[7]!.messages.at(-1))).toContain('receipt');
     const toolMessages = (index: number) => requests[index]!.messages.filter(message => message.role === 'tool');
     const results = toolMessages(1);
     expect(results.map(message => message.tool_call_id)).toEqual(calls.map(call => call.id));
@@ -289,15 +292,16 @@ it.each(['no claim', 'missing receipt', 'test then edit'])('Pi keeps ordinary re
     }
     for (let i = 2; i < requests.length; i++) expect(toolMessages(i).slice(0, calls.length)).toEqual(results);
     if (scenario === 'test then edit') expect(toolMessages(6).at(-1)?.content).toMatch(/passed=1 .*STALE/);
+    else if (runTest) expect(toolMessages(6).at(-1)?.content).toContain('passed=1');
     else expect(toolMessages(6).at(-1)?.content).toMatch(/\]\nrecent$/);
-    const [file] = await readdir(sessionDir);
+    const file = (await readdir(sessionDir)).find(path => path.endsWith('.jsonl'));
     const session = (await readFile(join(sessionDir, file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     const edits = session.filter(entry => entry.type === 'context_edit');
     const raw = session.filter(entry => entry.message?.role === 'toolResult');
     const originalBatch = raw.slice(0, calls.length);
     expect(edits).toHaveLength(0);
     expect(originalBatch.map(entry => entry.message.content[0].text.length)).toEqual(stamped.map(text => text.length));
-    expect(JSON.parse(await readFile(join(dir, 'audit-lengths.json'), 'utf8'))).toEqual(claimPass ? [] : calls.map((call, i) => [call.id, stamped[i]!.length]));
+    expect(JSON.parse(await readFile(join(dir, 'audit-lengths.json'), 'utf8'))).toEqual(expectSteer ? [] : calls.map((call, i) => [call.id, stamped[i]!.length]));
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     await pool.close();

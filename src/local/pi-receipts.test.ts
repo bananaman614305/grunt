@@ -83,7 +83,7 @@ it('checks commit objects and staged test changes, tolerating CSS, URLs and UUID
   const denial = await gate('I did not skip any tests. No tests were removed.');
   expect(denial).toContain('marked skipped');
   expect(denial).toContain('removed');
-  expect(await gate('Removed the original test and skipped the replacement test.')).toBeUndefined();
+  expect(await gate('Skipped the replacement test. Removed the redundant test without reducing coverage.')).toBeUndefined();
 });
 
 it('hands off after two blocks, and a later failed run supersedes an earlier pass', async () => {
@@ -145,14 +145,15 @@ it.each(['state', 'gate'])('rechecks the tested worktree at the %s boundary', as
   expect(state.editEpoch).toBe(1);
 });
 
-it('requires a receipt for compound claims and checks the stated counts', async () => {
+it.each(['999 tests passed with no failures', 'Tests passed (999/999)', 'Tests passed: 999', 'Tests passed (1/999)'])('checks the claimed count in %s', async claim => {
   expect(await gate('Tests were unverified.')).toBeUndefined();
   expect(await gate("I haven't verified whether tests passed.")).toBeUndefined();
   expect(await gate('Build passed but tests were not verified.')).toBeUndefined();
   expect(await gate('Build and tests both passed')).toContain('receipt');
   await state.toolResult(bash('pytest', '1 passed in 1s'), cwd);
   expect(await gate('Build and tests both passed (1 test passed).')).toBeUndefined();
-  expect(await gate('999 tests passed with no failures')).toContain('1 passed');
+  expect(await gate('Tests passed (1/1). Tests passed: 1.')).toBeUndefined();
+  expect(await gate(claim)).toContain('1 passed');
 });
 
 it.each(['fields', 'output'])('rejects altered session receipt %s before pinning or accepting a pass', async change => {
