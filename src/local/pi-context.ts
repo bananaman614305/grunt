@@ -236,6 +236,16 @@ async function savedHead(path: string, budget: number) {
   } finally { await file.close(); }
 }
 
+function spillNotice(path: string, partial: boolean, maxBytes: number) {
+  const absolute = JSON.stringify(path);
+  const full = `[Output clipped. ${partial ? 'Pi preview' : 'Full tool output'}: ${absolute}]`;
+  if (Buffer.byteLength(full) <= maxBytes) return full;
+  const relativePath = process.env.TMPDIR && relative(process.env.TMPDIR, path);
+  const compact = relativePath && /^grunt-pi-spill-[\da-z]+\/[\da-z.-]+$/i.test(relativePath)
+    ? `"$TMPDIR/${relativePath}"` : absolute;
+  return `${partial ? 'Pi preview' : 'Full output'}: ${compact}`;
+}
+
 function previewLabel(value: string, limit = 160) {
   const text = value.replace(/\s+/g, ' ').trim();
   return text.length <= limit ? text : text.slice(0, limit - 1) + '…';
@@ -396,6 +406,7 @@ export function createPiContext() {
         && !original.startsWith('Read image file [');
       const request = textRead ? readRequest(event.input, ctx.cwd) : undefined;
       const path = request && await realpath(request.path).catch(() => request.path);
+      const oversizedFirstLine = textRead && event.details?.truncation?.firstLineExceedsLimit;
       const nativeReadTruncated = textRead && event.details?.truncation?.truncated;
       const body = isRead ? (event.details?.truncation?.firstLineExceedsLimit ? '' : readBody(original)) : original;
       let preview = original;
@@ -411,6 +422,8 @@ export function createPiContext() {
               const current = await stat(path, { bigint: true }).catch(() => undefined);
               if (current && snapshot.revision === fileRevision(current)) return { path: snapshot.path, native: true };
             }
+            // For a line Pi could not read, its recovery hint is the only usable result.
+            if (oversizedFirstLine) return;
             const spillText = textRead && !nativeReadTruncated ? body : original;
             return await saveOutput(await spillRoot(), spillText, nativePath && isAbsolute(nativePath) ? nativePath : undefined);
           } catch {
@@ -419,26 +432,27 @@ export function createPiContext() {
           }
         })();
         saved = spill?.path;
-        const pathLabel = saved && JSON.stringify(saved);
         partialSpill = Boolean((nativeReadTruncated || nativePath) && !spill?.native);
-        const notice = '[Output clipped. ' + (pathLabel
-          ? `${partialSpill ? 'Pi preview' : 'Full tool output'}: ${pathLabel}`
-          : 'Full output could not be saved') + ']';
-        const note = Buffer.byteLength(notice) <= maxBytes ? notice : maxBytes >= 9 ? '[Clipped]' : '';
-        const chunks = body.split('\n');
-        if (isRead && spill && body) {
-          const head = takeLines(chunks, maxBytes - Buffer.byteLength(note) - 96, maxLines);
-          lines = head.length;
-          const next = lines && request ? ` Use read offset=${(request.offset ?? 1) + lines} to continue.` : '';
-          preview = [head.join('\n'), note + next].filter(Boolean).join('\n');
-        } else {
-          const budget = Math.max(0, maxBytes - Buffer.byteLength(note) - 2);
-          const headBudget = Math.floor(budget / 5);
-          const head = !isRead && spill?.native ? await savedHead(spill.path, headBudget).catch(() => '')
-            : takeLines(chunks, headBudget, maxLines / 5).join('\n');
-          const tail = takeLines(chunks, budget - headBudget, maxLines * 4 / 5, true).join('\n');
-          lines = lineCount(head);
-          preview = [head, note, tail].filter(Boolean).join('\n');
+        if (!oversizedFirstLine || saved) {
+          const failure = '[Output clipped. Full output could not be saved]';
+          // Recovery takes priority over preview text, even when the receipt takes the whole share.
+          const note = saved ? spillNotice(saved, partialSpill, maxBytes)
+            : Buffer.byteLength(failure) <= maxBytes ? failure : maxBytes >= 9 ? '[Clipped]' : '';
+          const chunks = body.split('\n');
+          if (isRead && spill && body) {
+            const head = takeLines(chunks, maxBytes - Buffer.byteLength(note) - 96, maxLines);
+            lines = head.length;
+            const next = lines && request ? ` Use read offset=${(request.offset ?? 1) + lines} to continue.` : '';
+            preview = [head.join('\n'), note + next].filter(Boolean).join('\n');
+          } else {
+            const budget = Math.max(0, maxBytes - Buffer.byteLength(note) - 2);
+            const headBudget = Math.floor(budget / 5);
+            const head = !isRead && spill?.native ? await savedHead(spill.path, headBudget).catch(() => '')
+              : takeLines(chunks, headBudget, maxLines / 5).join('\n');
+            const tail = takeLines(chunks, budget - headBudget, maxLines * 4 / 5, true).join('\n');
+            lines = lineCount(head);
+            preview = [head, note, tail].filter(Boolean).join('\n');
+          }
         }
       }
 

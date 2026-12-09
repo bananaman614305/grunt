@@ -162,10 +162,10 @@ it('Pi managed extension leaves the context bundle unloaded on other providers',
   expect(context.loaded).toBe(false);
 });
 
-it('Pi keeps disjoint pages visible, spills complete reads and bounds parallel tool output', async () => {
+it('Pi keeps disjoint pages visible and retains spill references in parallel tool output', async () => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-wire-'));
-  const spillDir = join(dir, 'spills');
+  const spillDir = join(dir, 'spills-' + 'long-path-'.repeat(12));
   await mkdir(spillDir);
   const notes = Array.from({ length: 3_000 }, (_, i) => `line ${i + 1}\n`).join('');
   const batchLines = Array.from({ length: 900 }, (_, i) => `row ${i + 1} with enough text to exceed the preview cap`);
@@ -181,12 +181,18 @@ it('Pi keeps disjoint pages visible, spills complete reads and bounds parallel t
     await writeFile(join(dir, path), batchLines.join('\n'));
     return call(`batch_${i}`, 'read', { path, offset: 10, limit: 800 });
   }));
+  const bashBatch = (prefix: string, count: number) => Array.from({ length: count }, (_, i) =>
+    call(`${prefix}_${i}`, 'bash', { command: 'cat log.txt' }));
+  const warmup = bashBatch('warmup', 4);
+  const tightBatch = bashBatch('tight', 32);
   const steps = [
     [call('read_first', 'read', { path: 'notes.txt' })],
     [call('read_page', 'read', { path: 'notes.txt', offset: 401, limit: 25 })],
     [call('read_again', 'read', { path: './notes.txt' })],
     [call('read_page_again', 'read', { path: './notes.txt', offset: 401, limit: 25 })],
     batch,
+    warmup,
+    tightBatch,
     ...Array.from({ length: 23 }, (_, i) => [call('bash_log_' + i, 'bash', { command: 'cat log.txt' })]),
     [call('read_after_mask', 'read', { path: 'notes.txt' })]
   ];
@@ -235,7 +241,15 @@ it('Pi keeps disjoint pages visible, spills complete reads and bounds parallel t
     const batchPreviews = batch.map(call => toolOutput(5, call.id));
     expect(batchPreviews.reduce((bytes, preview) => bytes + Buffer.byteLength(preview), 0)).toBeLessThanOrEqual(32 * 1024);
     expect(batchPreviews.every(preview => preview.includes('row 10') && preview.includes('Full tool output:'))).toBe(true);
-    const bash = toolOutput(6, 'bash_log_0');
+    const tightPreviews = tightBatch.map(call => toolOutput(7, call.id));
+    expect(tightPreviews.reduce((bytes, preview) => bytes + Buffer.byteLength(preview), 0)).toBeLessThanOrEqual(9 * 1024);
+    for (const preview of tightPreviews) {
+      expect(preview).toMatch(/^\[RECEIPT rcpt_/);
+      const pointer = preview.match(/Full output: "\$TMPDIR\/([^"\n]+)"/)?.[1];
+      expect(pointer).toBeDefined();
+      expect(await readFile(join(spillDir, pointer!), 'utf8')).toBe(log);
+    }
+    const bash = toolOutput(8, 'bash_log_0');
     expect(Buffer.byteLength(bash)).toBeLessThanOrEqual(8192);
     expect(bash).toContain('LOG HEAD');
     expect(bash).toContain('LOG TAIL');

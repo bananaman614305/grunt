@@ -1238,8 +1238,10 @@ and keep 14,336 recent tokens.
 On `grunt/grunt`, the extension limits un-ranged reads to 400 lines or 20 KiB
 and bash output to 8 KiB. Parallel calls share a preview budget, and recent
 batches share a rolling allowance. Clipped results link to private temporary
-files when space permits. Read spills capture the requested file range
-before Pi clips the result. An unchanged read is deduplicated while its
+files when saving succeeds. Tight previews can use a path relative to
+`$TMPDIR`. Read spills capture the requested file range before Pi clips the
+result. If an oversized first line cannot be spilled, Pi's recovery hint
+stays visible. An unchanged read is deduplicated while its
 slice is still visible. A newer slice replaces an older one when it covers
 the older slice's lines.
 

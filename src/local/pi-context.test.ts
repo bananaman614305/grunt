@@ -101,6 +101,22 @@ it('labels an already truncated read as a preview if the source snapshot is unav
   expect(await readFile(result!.details!.gruntContext!.spill!, 'utf8')).toBe(value);
 });
 
+it('preserves the native recovery hint for an oversized first line if spilling fails', async () => {
+  const path = join(cwd, 'wide.txt');
+  await writeFile(path, 'x'.repeat(60 * 1024));
+  vi.stubEnv('TMPDIR', join(cwd, 'missing', 'dir'));
+  const call = readCall('wide', { path: 'wide.txt' });
+  expect(await hooks.toolCall(call, grunt())).toBeUndefined();
+  const event: Result = {
+    ...call, isError: false,
+    content: [text("[Line 1 is 60.0KB, exceeds 50.0KB limit. Use bash: sed -n '1p' wide.txt | head -c 51200]")],
+    details: { truncation: { truncated: true, firstLineExceedsLimit: true } }
+  };
+  const result = await hooks.toolResult(event, grunt());
+  expect(result?.content ?? event.content).toEqual(event.content);
+  expect(result?.details?.gruntContext?.spill).toBeUndefined();
+});
+
 it('keeps complete bash head and tail lines and their private full output', async () => {
   const lines = Array.from({ length: 500 }, (_, i) => `log ${i} ${'λ'.repeat(40)}`);
   const original = lines.join('\n');
@@ -120,6 +136,15 @@ it('keeps complete bash head and tail lines and their private full output', asyn
   expect(saved.startsWith(join(spills, 'grunt-pi-spill-'))).toBe(true);
   expect(await readFile(saved, 'utf8')).toBe(original);
   expect((await stat(saved)).mode & 0o777).toBe(0o600);
+});
+
+it('keeps a compact spill reference when a receipt takes the entire preview share', async () => {
+  const original = 'a long output line\n'.repeat(450);
+  const result = await hooks.toolResult(bashResult(original), grunt(), 8 * 1024);
+  const preview = messageText({ role: 'toolResult', content: result?.content });
+  const relativePath = preview.match(/^Full output: "\$TMPDIR\/([^"\n]+)"$/)?.[1];
+  expect(relativePath).toBeDefined();
+  expect(await readFile(join(spills, relativePath!), 'utf8')).toBe(original);
 });
 
 it('keeps image parts and preserves bounded excerpts when the spill directory is unavailable', async () => {
