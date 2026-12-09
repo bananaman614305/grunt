@@ -14,7 +14,7 @@ import type { ObservationRuntime } from './observe.js';
 import { SourceError, toolCapable } from './source-contract.js';
 import type { Source } from './source-contract.js';
 import { isDeclarativeAppBackedOff } from './declarative-app.js';
-import { accountBannedLocally, readProviderRefusal } from './provider-refusal.js';
+import { accountParkedLocally, readProviderRefusal } from './provider-refusal.js';
 import { dataSharingAccepted } from './data-sharing.js';
 import { readEffectiveRegistry, RegistrySync } from './registry.js';
 import { PostHogTelemetry, anonymousId, postHogKey } from './telemetry.js';
@@ -54,7 +54,7 @@ export function start(env = process.env) {
     stats: () => ({ openRoutes: sources.sources.filter(source => routable(source.id) && sources.openRoute(source.id)).length, enabledSources: sources.sources.length }),
     ...(runtimeVersion ? { version: runtimeVersion } : {}) });
   sources.setFeedback((id, outcome, elapsed, tool, ttft, tps, toolWorkload, anomaly) => {
-    if (accountBannedLocally(directory, id)) return;
+    if (accountParkedLocally(directory, id)) return;
     telemetry.record(id, outcome, elapsed, tool, ttft);
     if (registry.adapters.some(route => route.id === id)) signals.enqueue(id, outcome, !!toolWorkload, ttft, tps, anomaly);
   });
@@ -104,7 +104,7 @@ export function start(env = process.env) {
     const adapter = registry.adapters.find(adapter => adapter.id === id);
     return !!adapter && isSupportedAdapter(adapter) && !scoutRetired(adapter) && !sources.retired(id);
   };
-  const routable = (id: string) => listedAndSupported(id) && !accountBannedLocally(directory, id) && !sources.pending.has(id);
+  const routable = (id: string) => listedAndSupported(id) && !accountParkedLocally(directory, id) && !sources.pending.has(id);
   const configuredAccess = async (source: Source) => {
     if (!routable(source.id)) return false;
     try { return await sources.available(source); }
@@ -148,7 +148,7 @@ export function start(env = process.env) {
       return signupDriver(port, { routed: drivable.some(Boolean), openCode });
     },
     opening: id => { opening = id; reconcile(); },
-    signedUp: (id, ok) => { if (!accountBannedLocally(directory, id)) telemetry.signup(id, ok); },
+    signedUp: (id, ok) => { if (!accountParkedLocally(directory, id)) telemetry.signup(id, ok); },
     settled: (id, reason) => sources.setSetupFailure(id, reason),
     notify: console.error });
   // Account acquisition is distinct from registry refresh, dispatch and daily

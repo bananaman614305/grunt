@@ -80,7 +80,7 @@ it('does not record a ban-shaped error from a cancelled request', async () => {
 
   await expect(source.complete(request, controller.signal)).rejects.toBe(reason);
   await expect(readProviderRefusal(directory, 'kilo')).resolves.toBeUndefined();
-  expect(source.accountBanned()).toBe(false);
+  expect(source.accountParked()).toBeUndefined();
 });
 
 it('treats one provider refusal as a short routing bench, still sends a named request, and clears it on success', async () => {

@@ -29,7 +29,7 @@ import { SetupTable } from './setup-table.js';
 import { createSetupUI, wrapWords } from './setup-ui.js';
 import type { SetupUI } from './setup-ui.js';
 import { setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
-import { accountBannedLocally, assertProviderNotRefused, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
+import { accountParkedLocally, assertProviderNotRefused, clearProviderRefusal, readProviderRefusal } from './provider-refusal.js';
 import { fetchStatus } from './daemon-client.js';
 import { postHogKey, queueSetupCompleted } from './telemetry.js';
 import { installedRuntimeVersion, runningRuntimeVersion } from './runtime-version.js';
@@ -741,7 +741,7 @@ export async function wizard(add?: string, actions: Omit<typeof wizardActions, O
     if (add) {
       if (isRegistryRetired(registry, add)) throw new Error(`${add}: free offer is retired. Run: usegrunt status`);
       const directory = installedConfigRoot();
-      if (!options.force && !accountBannedLocally(directory, add)) await assertProviderNotRefused(directory, add);
+      if (!options.force && !accountParkedLocally(directory, add)) await assertProviderNotRefused(directory, add);
     }
     const previous = ((await actions.installedSources?.(installedConfigRoot(), registry))?.split(',') ?? [])
       .filter(id => id && !disabledAdapters.has(id) && !isRegistryRetired(registry, id));

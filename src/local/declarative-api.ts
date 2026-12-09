@@ -56,7 +56,7 @@ import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaul
 import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDeadKey } from './dead-key.js';
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
-import { classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
+import { AccountParkingError, classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
 import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
@@ -869,6 +869,7 @@ export class DeclarativeApi implements Source {
       source: this.id,
       status: response.status,
       accountBanned: hasAccountBanSignal(body, response.status),
+      accountNoCredit: hasAccountNoCreditSignal(body, response.status),
       consentRequired: hasProviderConsentRequirement(body),
       ...(retry === undefined ? {} : { retryAfter: retry }),
       httpMethod: endpoint === 'chat.completions' ? 'POST' : 'GET',
@@ -1086,7 +1087,7 @@ export class DeclarativeApi implements Source {
       return true;
     } catch (error) {
       caller?.throwIfAborted();
-      if (error instanceof SourceError && error.code === 'quota') throw error;
+      if (error instanceof AccountParkingError || error instanceof SourceError && error.code === 'quota') throw error;
       return false;
     }
   }

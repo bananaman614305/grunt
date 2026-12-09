@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { SafeDiagnosticMetadata } from './diagnostic-types.js';
 import { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 import { SourceError, providerFailureCauses } from './source-contract.js';
-import type { ErrorCode, ProviderFailureCause } from './source-contract.js';
+import type { AccountParkingReason, ErrorCode, ProviderFailureCause } from './source-contract.js';
 
 export { TRANSIENT_RETRY_WINDOW_SECONDS } from './quota-policy.js';
 export { providerFailureCauses };
@@ -15,11 +15,23 @@ export class PromptPolicyRefusal extends SourceError {
   }
 }
 
-export class AccountBanError extends SourceError {
-  constructor(diagnostics?: SafeDiagnosticMetadata) {
-    super('refused', 'provider banned this account', undefined, undefined, diagnostics);
-    this.failureCause = 'banned';
+export const NO_CREDIT_REASON = 'no credit on this account';
+
+export class AccountParkingError extends SourceError {
+  constructor(readonly reason: AccountParkingReason, diagnostics?: SafeDiagnosticMetadata) {
+    super('refused', reason === 'banned' ? 'provider banned this account' : NO_CREDIT_REASON, undefined, undefined, diagnostics);
+    this.failureCause = reason === 'banned' ? 'banned' : 'unconfigured';
   }
+}
+
+export class AccountBanError extends AccountParkingError {
+  constructor(diagnostics?: SafeDiagnosticMetadata) {
+    super('banned', diagnostics);
+  }
+}
+
+export function parkedAccountError(reason: AccountParkingReason): AccountParkingError {
+  return reason === 'banned' ? new AccountBanError() : new AccountParkingError(reason);
 }
 
 export class ProviderConsentRequiredError extends SourceError {
@@ -40,23 +52,36 @@ export function hasProviderConsentRequirement(body: Record<string, unknown>): bo
   });
 }
 
-export function hasAccountBanSignal(value: unknown, status?: number): boolean {
-  if (status !== undefined && (status < 400 || status === 429 || status >= 500)) return false;
-  if (hasPromptPolicySignal(value)) return false;
+function providerErrorScopes(value: unknown): Record<string, unknown>[] {
   if (typeof value === 'string' && value.trimStart().startsWith('{')) {
-    try { value = JSON.parse(value) as unknown; } catch { return false; }
+    try { value = JSON.parse(value) as unknown; } catch { return []; }
   }
   const errorFields = (item: unknown): Record<string, unknown> => item && typeof item === 'object'
     ? item as Record<string, unknown>
     : { message: item };
   const root = errorFields(value);
-  const scopes = [root, errorFields(root.error), errorFields(root.data)];
+  return [root, errorFields(root.error), errorFields(root.data)];
+}
+
+export function hasAccountBanSignal(value: unknown, status?: number): boolean {
+  if (status !== undefined && (status < 400 || status === 429 || status >= 500)) return false;
+  if (hasPromptPolicySignal(value)) return false;
+  const scopes = providerErrorScopes(value);
   if (scopes.some(({ code, status }) => code === 429 || code === '429' || status === 429 || status === '429'
     || typeof code === 'string' && /^(?:rate_limit(?:_exceeded)?|quota_exceeded|insufficient_quota)$/i.test(code))) return false;
   return scopes.some(scope => [scope.code, scope.type, scope.message, scope.detail].some(text => typeof text === 'string'
     && (/^(?:(?:account|user)[ _-])?(?:banned|suspended)$/i.test(text.trim())
       || /\b(?:(?:account|user) (?:has been|was|is)|you (?:have been|are)) (?:permanently |temporarily )?(?:banned|suspended)\b/i.test(text)
       || /^(?:account|user) (?:banned|suspended)\b/i.test(text.trim()))));
+}
+
+export function hasAccountNoCreditSignal(value: unknown, status: number): boolean {
+  if ((status !== 402 && status !== 403) || hasPromptPolicySignal(value)) return false;
+  return providerErrorScopes(value).some(({ code, type, message, detail }) =>
+    [code, type].some(field => typeof field === 'string' && /^(?:billing_required|plan_required|no_active_plan)$/i.test(field.trim()))
+    || [message, detail].some(field => typeof field === 'string'
+      && (/\b(?:the|this|your) account (?:has (?:no (?:available )?credit balance|no active plan|insufficient credits)|requires an active plan)\b/i.test(field)
+        || /^free(?: and pay-as-you-go)? models (?:require|need) (?:a )?(?:minimum )?credit balance\b/i.test(field.trim()))));
 }
 
 export function hasPromptPolicySignal(value: unknown) {
@@ -117,6 +142,7 @@ export function classifyHttpFailure(options: {
   retryAfter?: number;
   paymentAsRefusal?: boolean;
   accountBanned?: boolean;
+  accountNoCredit?: boolean;
   consentRequired?: boolean;
   endpointLabel?: SafeDiagnosticMetadata['endpointLabel'];
   httpMethod?: SafeDiagnosticMetadata['httpMethod'];
@@ -135,6 +161,7 @@ export function classifyHttpFailure(options: {
   };
   if (options.status === 403 && options.consentRequired) return new ProviderConsentRequiredError(options.source, diagnostics);
   if (options.accountBanned) return new AccountBanError(diagnostics);
+  if (options.accountNoCredit) return new AccountParkingError('no_credit', diagnostics);
   const error = new SourceError(
     code,
     options.message ?? `${options.source} returned HTTP ${options.status}`,

@@ -14,6 +14,7 @@ import type { DiagnosticEvent } from './diagnostics.js';
 import { Sources, SourceError, canReplay, endingOf } from './source.js';
 import { bundledRegistry, localOptInAdapters } from '../registry.js';
 import { withDataSharingOptOut } from './fixtures/data-sharing-opt-out.js';
+import { readProviderRefusal } from './provider-refusal.js';
 
 const openference = migratedAdapter('openference');
 const fikra = { ...migratedAdapter('fikra'), status: 'active' as const };
@@ -338,8 +339,13 @@ it('Openference streams native tools through Grunt HTTP and automatic selection'
 
 it.each([
   { kind: 'HTTP rejection', stream: false, upstream: () => Response.json({ error: { code: 'invalid_request_error' } }, { status: 422 }) },
-  { kind: 'HTTP 200 billing notice', stream: true, upstream: billingStream }
-])('falls back from an Openference $kind to free Fikra automatically', async ({ stream, upstream }) => {
+  { kind: 'HTTP 200 billing notice', stream: true, upstream: billingStream },
+  { kind: 'HTTP 402 account billing notice', stream: true, upstream: () => new Response(billingNotice, { status: 402 }), parked: true },
+  { kind: 'HTTP 402 minimum balance', stream: false, upstream: () => Response.json({ error: { message: 'Free models require credit balance over $1' } }, { status: 402 }), parked: true },
+  { kind: 'HTTP 402 plan required', stream: false, upstream: () => Response.json({ error: { code: 'plan_required' } }, { status: 402 }), parked: true },
+  { kind: 'HTTP 402 prompt quota', stream: false, upstream: () => Response.json({ error: { code: 'insufficient_credits', message: 'This request requires more credits' } }, { status: 402 }) },
+  { kind: 'HTTP 429 rate limit', stream: false, upstream: () => new Response(billingNotice, { status: 429 }) }
+])('falls back from an Openference $kind to free Fikra automatically', async ({ stream, upstream, parked }) => {
   await recordDataSharingConsent(directory, ['fikra', 'openference']);
   for (const id of ['fikra', 'openference'] as const) await writePrivateProviderGrant(id, grant(id), directory);
   vi.spyOn(Math, 'random').mockReturnValue(0);
@@ -355,13 +361,17 @@ it.each([
   vi.stubGlobal('fetch', configuredFetch);
   mockDeclarativeFetch(configuredFetch);
   const sources = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'openference,fikra' }, () => preExpiryRegistry);
+  const feedback = vi.fn();
+  sources.setFeedback(feedback);
+  const options = { method: 'POST', headers: { 'Content-Type': 'application/json' } };
+  const endpoint = 'http://127.0.0.1:8788/v1/chat/completions';
   try {
     // Routing may use the first ready source without waiting for slower metadata.
     // Admit both offers before draw 0 so this fixture exercises Openference's
     // upstream rejection and actual Fikra failover, not admission completion order.
     for (const source of sources.sources) expect(await sources.observation.available(source)).toBe(true);
-    const response = await createLocalApp(sources, { cwd: directory }).request('http://127.0.0.1:8788/v1/chat/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...request('fikra'), model: 'grunt', stream })
+    const response = await createLocalApp(sources, { cwd: directory }).request(endpoint, {
+      ...options, body: JSON.stringify({ ...request('fikra'), model: 'grunt', stream })
     });
     expect(response.status).toBe(200);
     expect(response.headers.get('x-grunt-source')).toBe('fikra');
@@ -369,8 +379,33 @@ it.each([
     const body = await response.text();
     expect(body).toContain('Hello');
     expect(body).not.toContain('credits to continue');
-    if (stream) expect(sources.status().sources.find(row => row.id === 'openference')).toMatchObject({ errorCode: 'quota' });
+    if (parked) {
+      await expect(readProviderRefusal(directory, 'openference')).resolves.toMatchObject({ reason: 'no credit on this account', http_status: 402 });
+      expect(feedback.mock.calls.map(([id]) => id)).toEqual(['fikra']);
+    } else {
+      await expect(readProviderRefusal(directory, 'openference')).resolves.toBeUndefined();
+      if (stream) expect(sources.status().sources.find(row => row.id === 'openference')).toMatchObject({ errorCode: 'quota' });
+    }
   } finally { await sources.close(); }
+  if (!parked) return;
+
+  const restored = configure({ GRUNT_CONFIG_DIR: directory, GRUNT_SOURCES: 'openference,fikra' }, () => preExpiryRegistry);
+  const app = createLocalApp(restored, { cwd: directory });
+  const priorCalls = configuredFetch.mock.calls.length;
+  try {
+    expect(restored.retired('openference')).toBe(false);
+    expect(restored.status().sources.find(row => row.id === 'openference')).toMatchObject({
+      state: 'unavailable', routable: false, detail: 'no credit on this account. Run usegrunt add openference to retry'
+    });
+    const named = await app.request(endpoint, { ...options, body: JSON.stringify(request('openference')) });
+    expect(named.status).toBe(403);
+    expect(named.headers.get('Retry-After')).toBeNull();
+    await expect(named.json()).resolves.toMatchObject({ error: { message: 'no credit on this account' } });
+    await expect(restored.check('openference', AbortSignal.timeout(2000))).resolves.toMatchObject({ outcome: 'deferred', code: 'refused' });
+    const automatic = await app.request(endpoint, { ...options, body: JSON.stringify({ ...request('fikra'), model: 'grunt' }) });
+    expect(automatic.headers.get('x-grunt-source')).toBe('fikra');
+    expect(configuredFetch.mock.calls.slice(priorCalls).some(([url]) => String(url).includes('openference'))).toBe(false);
+  } finally { await restored.close(); }
 });
 
 it.each([

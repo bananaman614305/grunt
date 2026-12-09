@@ -148,7 +148,7 @@ it.each(['consent_required', 'data_consent_required', 'free_consent_required'])(
       .rejects.toMatchObject({ code: 'refused', failureCause: 'unconfigured', diagnostics: { httpStatus: 403 } });
     expect(fetcher).toHaveBeenCalledOnce();
     expect(await readProviderRefusal(directory, adapter.id)).toBeUndefined();
-    expect(source.accountBanned()).toBe(false);
+    expect(source.accountParked()).toBeUndefined();
   } finally { await source.close(); }
 });
 

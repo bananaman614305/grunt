@@ -77,6 +77,7 @@ function formatRoute(source: SourceSnapshot, quota: RemainingUsage, cooldown: Ob
   return [
     `  ${source.id} · ${source.state}${source.active ? ` · ${source.active} active` : ''}${admission(source)}${model}${source.lastReplyMs === undefined ? '' : ` · last reply ${Math.round(source.lastReplyMs)} ms`}`,
     ...(source.accountBanned && providerId.test(source.id) ? [`    Account banned by provider. Run usegrunt add ${source.id} to sign in again.`] : []),
+    ...(source.accountNoCredit && providerId.test(source.id) ? [`    No credit on this account. Run usegrunt add ${source.id} to retry.`] : []),
     `    ${formatQuota(quota)} · quota reset ${reset}${retry === undefined ? '' : ` · cooldown ${retry}`}`
   ];
 }
