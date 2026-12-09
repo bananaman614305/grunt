@@ -12,6 +12,8 @@ import { admitListed } from './fixtures/admitted-models.js';
 import { createLocalApp } from './api.js';
 import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
+import { PI_GRAMMARS_DIR, PI_GRAMMARS_LICENSE_FILE, PI_TOOLS_MODULE_FILE } from './pi-tools-bundle.js';
+import { hashLine } from './pi-tools.js';
 import { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
@@ -228,7 +230,7 @@ it('Pi keeps ordinary results whole across tool turns and in the audit', async (
   const calls = [
     { name: 'bash', arguments: JSON.stringify({ command: 'cat assets.txt' }) },
     { name: 'bash', arguments: JSON.stringify({ command: 'cat check.test.ts' }) },
-    { name: 'read', arguments: JSON.stringify({ path: 'index.html' }) }
+    { name: 'bash', arguments: JSON.stringify({ command: 'cat index.html' }) }
   ].map((fn, index) => ({ type: 'function' as const, id: `call_incident_${index}`, function: fn }));
   const requests: ModelRequest[] = [];
   const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true,
@@ -2585,3 +2587,144 @@ it('Pi with reasoning:true preserves streamed reasoning_content across multi-tur
     await pool.close();
   }
 }, 30_000);
+
+it('Pi managed extension stays under 64 KiB, fails open when grunt-pi-tools.mjs is absent, and installs tools/grammars idempotently', async () => {
+  expect(Buffer.byteLength(PI_SESSION_EXTENSION_SOURCE, 'utf8')).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
+
+  // Missing grunt-pi-tools.mjs next to grunt-session.js fails open silently even with registerTool.
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tools-failopen-'));
+  const standalonePath = join(dir, 'grunt-session.mjs');
+  await writeFile(standalonePath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(`${pathToFileURL(standalonePath).href}?failopen=${Date.now()}`) as {
+    default: (pi: Record<string, unknown>) => unknown;
+  };
+  const registered: string[] = [];
+  await expect(Promise.resolve(mod.default({
+    on: () => {},
+    registerTool: (tool: { name: string }) => { registered.push(tool.name); },
+    getActiveTools: () => [],
+    setActiveTools: () => {}
+  }))).resolves.toBeUndefined();
+  expect(registered).toEqual(['look', 'web_search', 'web_fetch']);
+
+  // configurePi installs grunt-pi-tools.mjs and grunt-pi-grammars/ idempotently and refuses unmanaged grunt-pi-tools.mjs.
+  const piDir = join(dir, 'pi-agent');
+  await mkdir(piDir, { recursive: true, mode: 0o700 });
+  expect((await configurePi(19878, { env: { PI_CODING_AGENT_DIR: piDir } })).changed).toBe(true);
+  const toolsPath = join(piDir, 'extensions', PI_TOOLS_MODULE_FILE);
+  const grammarsDir = join(piDir, 'extensions', PI_GRAMMARS_DIR);
+  expect((await readFile(toolsPath, 'utf8')).startsWith('// Managed by Grunt:')).toBe(true);
+  expect((await stat(toolsPath)).mode & 0o777).toBe(0o600);
+  expect(await readFile(join(grammarsDir, PI_GRAMMARS_LICENSE_FILE), 'utf8')).toContain('web-tree-sitter');
+  expect((await stat(join(grammarsDir, 'tree-sitter-html.wasm'))).size).toBeGreaterThan(10_000);
+  expect(await configurePi(19878, { env: { PI_CODING_AGENT_DIR: piDir } })).toEqual({ changed: false });
+
+  await writeFile(toolsPath, '// Unmanaged tools file\nexport function registerGruntPiTools() {}\n', { mode: 0o600 });
+  await expect(configurePi(19878, { env: { PI_CODING_AGENT_DIR: piDir } })).rejects.toThrow(`Pi ${PI_TOOLS_MODULE_FILE} is not managed by Grunt`);
+});
+
+it('Pi overrides built-in read and edit in a live pi process for outline-first reading and hashline editing', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-live-tools-'));
+  const sessionDir = join(dir, 'sessions');
+  const htmlLines = [
+    '<!DOCTYPE html>',
+    '<html>',
+    '<head>',
+    '  <style>',
+    '    .banner { color: navy; }',
+    '  </style>',
+    '</head>',
+    '<body>',
+    ...Array.from({ length: 300 }, (_, i) => `  <p>Line ${i}</p>`),
+    '  <script>',
+    '    function computeGreeting(name) {',
+    '      return "hello " + name;',
+    '    }',
+    '  </script>',
+    '</body>',
+    '</html>',
+  ];
+  await writeFile(join(dir, 'index.html'), htmlLines.join('\n') + '\n', 'utf8');
+  const fnLine = htmlLines.findIndex(l => l.includes('function computeGreeting')) + 1;
+  const retLine = fnLine + 1;
+  const retHash = hashLine('      return "hello " + name;');
+
+  const requests: ModelRequest[] = [];
+  const pool = new Sources([{
+    id: 'fixture',
+    supportsFunctionTools: true,
+    available: async () => true,
+    complete: async request => {
+      requests.push(request);
+      if (requests.length === 1) {
+        return {
+          text: '',
+          finishReason: 'tool_calls',
+          calls: [{ type: 'function', id: 'call_outline', function: { name: 'read', arguments: JSON.stringify({ path: 'index.html' }) } }],
+        };
+      }
+      if (requests.length === 2) {
+        return {
+          text: '',
+          finishReason: 'tool_calls',
+          calls: [{ type: 'function', id: 'call_slice', function: { name: 'read', arguments: JSON.stringify({ path: 'index.html', offset: fnLine, limit: 3 }) } }],
+        };
+      }
+      if (requests.length === 3) {
+        return {
+          text: '',
+          finishReason: 'tool_calls',
+          calls: [{
+            type: 'function',
+            id: 'call_edit',
+            function: {
+              name: 'edit',
+              arguments: JSON.stringify({
+                path: 'index.html',
+                edits: [{ op: 'replace', startRef: `${retLine}:${retHash}`, content: '      return "hi " + name;' }],
+              }),
+            },
+          }],
+        };
+      }
+      return { text: 'Updated computeGreeting via hashline.' };
+    },
+  }]);
+
+  let app: ReturnType<typeof createLocalApp>;
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: (request, env) => app.fetch(request, env) });
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    app = createLocalApp(pool, { cwd: dir, port: address.port });
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    await configurePi(address.port, { env });
+    await mockPiAudit(join(dir, 'extensions'), 'return { blocked: false };');
+
+    const { stdout, stderr } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+      const child = execFile('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--provider', 'grunt', '--model', 'grunt', '--session-dir', sessionDir,
+        '-p', 'Inspect index.html and update computeGreeting.',
+      ], { env, cwd: dir, timeout: 15_000 }, (error, out, err) => {
+        if (error) reject(new Error(`${error.message}\n${out}\n${err}`));
+        else resolve({ stdout: out, stderr: err });
+      });
+      child.stdin?.end();
+    });
+
+    expect(stdout, stderr).toContain('Updated computeGreeting via hashline.');
+    expect(requests).toHaveLength(4);
+    const toolText = (reqIdx: number, callId: string) =>
+      requests[reqIdx]!.messages.find(m => m.role === 'tool' && m.tool_call_id === callId)?.content;
+    expect(toolText(1, 'call_outline')).toContain(`function computeGreeting(name) [L${fnLine}-L${fnLine + 2}]`);
+    expect(toolText(2, 'call_slice')).toContain(`${retLine}:${retHash}|      return "hello " + name;`);
+    expect(toolText(3, 'call_edit')).toContain('Applied 1 hashline edit(s)');
+    expect(await readFile(join(dir, 'index.html'), 'utf8')).toContain('return "hi " + name;');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 25_000);

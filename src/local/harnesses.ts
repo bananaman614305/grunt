@@ -14,6 +14,15 @@ import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './s
 import { NO_TOOL_SOURCE, SourceError } from './source-contract.js';
 import { missingBinaryMessage } from './dependency-hints.js';
 import { bundlePiAudit, PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
+import {
+  buildPiGrammarsLicenseNotice,
+  bundlePiTools,
+  PI_GRAMMAR_SPECS,
+  PI_GRAMMARS_DIR,
+  PI_GRAMMARS_LICENSE_FILE,
+  PI_TOOLS_MODULE_FILE,
+  resolvePiGrammarSource
+} from './pi-tools-bundle.js';
 
 // Writes a whole config file only when its text changes, after copying the old
 // file aside. Repeated setup runs therefore leave files and backups untouched.
@@ -948,6 +957,10 @@ export default function gruntSessionExtension(pi) {
       return textResult(WEB_FETCH_UNAVAILABLE);
     }
   });
+
+  return import('./${PI_TOOLS_MODULE_FILE}')
+    .then((mod) => (typeof mod?.registerGruntPiTools === 'function' ? mod.registerGruntPiTools(pi) : undefined))
+    .catch(() => {});
 }
 `;
 const piProvider = (port: number, contextWindow = PI_WORKING_CONTEXT_TOKENS) => ({ baseUrl: `http://127.0.0.1:${port}/v1`, api: 'openai-completions', apiKey: 'local',
@@ -1092,6 +1105,46 @@ async function writePiExtensionFile(directory: string, name: string, current: Aw
   } finally { await rm(temporary, { force: true }); }
 }
 let developmentPiAuditBundle: Promise<string> | undefined;
+let developmentPiToolsBundle: Promise<string> | undefined;
+async function readPiBinaryFile(path: string, label: string): Promise<Buffer | undefined> {
+  let file;
+  try {
+    if ((await lstat(path)).isSymbolicLink()) throw piFailure(`Pi ${label} is a symbolic link`);
+    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = await file.stat();
+    if (!info.isFile()) throw piFailure(`Pi ${label} is not a file`);
+    if (process.getuid && info.uid !== process.getuid()) throw piFailure(`Pi ${label} is owned by another user`);
+    if (!privatePiMode(info.mode)) throw piFailure(`Pi ${label} is writable by every user`);
+    return await file.readFile();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    if (error instanceof SetupRefusal) throw error;
+    throw piFailure(`Pi ${label} is unreadable`);
+  } finally { await file?.close(); }
+}
+async function writePiGrammarFiles(directory: string): Promise<Change> {
+  const grammarsDir = join(directory, 'extensions', PI_GRAMMARS_DIR);
+  await piDirectory(grammarsDir, true);
+  let changed = false;
+  const files = [...PI_GRAMMAR_SPECS.map(spec => spec.fileName), PI_GRAMMARS_LICENSE_FILE];
+  for (const fileName of files) {
+    const targetPath = join(grammarsDir, fileName);
+    const existing = await readPiBinaryFile(targetPath, `${PI_GRAMMARS_DIR}/${fileName}`);
+    const source = await readFile(new URL(`./${PI_GRAMMARS_DIR}/${fileName}`, import.meta.url)).catch(async error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (fileName === PI_GRAMMARS_LICENSE_FILE) return Buffer.from(await buildPiGrammarsLicenseNotice(), 'utf8');
+      return readFile(resolvePiGrammarSource(fileName));
+    });
+    if (existing && existing.equals(source)) continue;
+    const temporary = `${targetPath}.${process.pid}-${randomInt(100000, 1000000)}.tmp`;
+    try {
+      await writeFile(temporary, source, { mode: 0o600, flag: 'wx' });
+      await rename(temporary, targetPath);
+      changed = true;
+    } finally { await rm(temporary, { force: true }); }
+  }
+  return changed ? { changed: true, backup: undefined } : { changed: false };
+}
 async function writePiSessionExtension(directory: string): Promise<Change> {
   const current = await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE);
   // A custom Pi extension with the same name owns its stop hook.
@@ -1103,9 +1156,17 @@ async function writePiSessionExtension(directory: string): Promise<Change> {
     // Source checkout setup and tests can run before building the npm package.
     return developmentPiAuditBundle ??= bundlePiAudit();
   });
+  const tools = await readPiExtensionFile(directory, PI_TOOLS_MODULE_FILE);
+  if (tools.text !== undefined && !tools.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_TOOLS_MODULE_FILE} is not managed by Grunt`);
+  const toolsSource = await readFile(new URL(`./${PI_TOOLS_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return developmentPiToolsBundle ??= bundlePiTools();
+  });
   const auditChange = await writePiExtensionFile(directory, PI_AUDIT_MODULE_FILE, audit, auditSource);
+  const toolsChange = await writePiExtensionFile(directory, PI_TOOLS_MODULE_FILE, tools, toolsSource);
+  const grammarsChange = await writePiGrammarFiles(directory);
   const extensionChange = await writePiExtensionFile(directory, PI_SESSION_EXTENSION_FILE, current, PI_SESSION_EXTENSION_SOURCE);
-  return combine(auditChange, extensionChange);
+  return combine(auditChange, toolsChange, grammarsChange, extensionChange);
 }
 function managedPiModel(model: Record<string, unknown>) {
   const cost = model.cost && typeof model.cost === 'object' && !Array.isArray(model.cost) ? model.cost as Record<string, unknown> : {};
