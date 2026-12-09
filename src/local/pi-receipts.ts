@@ -90,6 +90,7 @@ export function parseTestResult(command: string, output: string, exit: number | 
 
 type Part = { type: string; text?: string };
 type AppendEntry = (kind: string, data: Receipt | { editEpoch: number }) => void;
+type ToolPreview = { content?: Part[]; details?: unknown; structuredContent?: unknown };
 interface ToolEvent {
   toolName: string; toolCallId: string; input: { command?: string }; isError?: boolean;
   content: Part[]; structuredContent?: { exit_code?: number }; details?: { exitCode?: number };
@@ -97,7 +98,7 @@ interface ToolEvent {
 type Receipt = {
   id: string; editEpoch: number; exit: number | null; head: string | null; dirty: boolean | null;
   resultEpoch: number; fingerprint: string | null; uncertainWorktree: boolean;
-  tests: ReturnType<typeof parseTestResult>; seal: string;
+  tests: ReturnType<typeof parseTestResult>; format?: 'compact' | 'hidden'; seal: string;
 };
 
 interface BranchEntry {
@@ -107,8 +108,13 @@ interface BranchEntry {
 
 function receiptBanner(receipt: Receipt) {
   const { tests, editEpoch, resultEpoch } = receipt;
-  const counts = tests ? ` | runner=${tests.runner} collected=${tests.collected ?? '?'} passed=${tests.passed} failed=${tests.failed} skipped=${tests.skipped} suspiciousPass=${tests.suspiciousPass}` : '';
   const stale = editEpoch !== resultEpoch || receipt.uncertainWorktree ? ' | STALE' : '';
+  if (receipt.format === 'hidden') return '';
+  if (receipt.format === 'compact') {
+    const counts = tests ? ` passed=${tests.passed} failed=${tests.failed} skipped=${tests.skipped}` : '';
+    return `[RECEIPT ${receipt.id} | exit=${receipt.exit ?? '?'}${counts}${stale}]\n`;
+  }
+  const counts = tests ? ` | runner=${tests.runner} collected=${tests.collected ?? '?'} passed=${tests.passed} failed=${tests.failed} skipped=${tests.skipped} suspiciousPass=${tests.suspiciousPass}` : '';
   return `[RECEIPT ${receipt.id} | epoch=${editEpoch} | exit=${receipt.exit ?? '?'}${counts}${stale} | HEAD=${receipt.head ?? '?'} | dirty=${receipt.dirty ?? '?'} | seal=${receipt.seal}]\n`;
 }
 
@@ -155,7 +161,8 @@ export class PiReceipts {
     this.before.set(event.toolCallId, { fingerprint, epoch: this.editEpoch });
   }
 
-  async toolResult(event: ToolEvent, cwd: string, append?: AppendEntry) {
+  async toolResult(event: ToolEvent, cwd: string, append?: AppendEntry,
+    clip?: (reservedBytes: number) => Promise<ToolPreview | undefined>, maxBytes = Infinity) {
     if (event.toolName !== 'bash') {
       if (!event.isError && ['write', 'edit'].includes(event.toolName)) {
         this.editEpoch++;
@@ -177,20 +184,29 @@ export class PiReceipts {
     // Without both snapshots a compound command cannot establish which worktree
     // its runner observed. A plain runner outside Git still supplies test counts.
     const uncertainWorktree = Boolean(tests && (!before?.fingerprint || !current?.fingerprint) && /[;&|\n]/.test(command));
-    const fields = { uncertainWorktree, id: 'rcpt_' + ++this.sequence, editEpoch: tests ? startEpoch : this.editEpoch, resultEpoch: this.editEpoch, exit,
+    const evidence = { uncertainWorktree, id: 'rcpt_' + ++this.sequence, editEpoch: tests ? startEpoch : this.editEpoch, resultEpoch: this.editEpoch, exit,
       fingerprint: current?.fingerprint ?? null, head: current?.head ?? null, dirty: current?.dirty ?? null, tests };
-    const receipt = { ...fields, seal: this.seal(fields, command, output) };
+    const candidate = { ...evidence, seal: '0'.repeat(64) };
+    // Keep signed evidence in the session entry even if its displayed banner has no room.
+    const format = Buffer.byteLength(receiptBanner(candidate)) <= maxBytes ? undefined
+      : Buffer.byteLength(receiptBanner({ ...candidate, format: 'compact' })) <= maxBytes ? 'compact' : 'hidden';
+    const fields: Omit<Receipt, 'seal'> = format ? { ...evidence, format } : evidence;
+    // Parse the native output and seal the preview that Pi will save.
+    const preview = clip && await clip(Buffer.byteLength(receiptBanner({ ...fields, seal: '0'.repeat(64) })));
+    const body = preview?.content ?? event.content;
+    const savedOutput = body.map(part => part.text ?? '').join('\n');
+    const receipt = { ...fields, seal: this.seal(fields, command, savedOutput) };
     const banner = receiptBanner(receipt);
-    const [first, ...rest] = event.content;
-    const content = first?.type === 'text' ? [{ ...first, text: banner + (first.text ?? '') }, ...rest]
-      : [{ type: 'text', text: banner }, ...event.content];
+    const [first, ...rest] = body;
+    const content = !banner ? body : first?.type === 'text' ? [{ ...first, text: banner + (first.text ?? '') }, ...rest]
+      : [{ type: 'text', text: banner }, ...body];
     if (tests) {
       this.latestTest = receipt;
       this.observation = { command, content, toolCallId: event.toolCallId };
       if (exit === 0 && tests.passed > 0 && !tests.failed) this.latestPassing = receipt;
     }
     append?.('grunt_receipt', receipt);
-    return { content };
+    return { ...preview, content, structuredContent: event.structuredContent };
   }
 
   private seal(fields: Omit<Receipt, 'seal'>, command: string, output: string) {

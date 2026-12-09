@@ -156,15 +156,18 @@ it.each(['999 tests passed with no failures', 'Tests passed (999/999)', 'Tests p
   expect(await gate(claim)).toContain('1 passed');
 });
 
-it.each(['fields', 'output'])('rejects altered session receipt %s before pinning or accepting a pass', async change => {
+it.each([['fields', Infinity], ['output', Infinity], ['fields', 80], ['output', 80], ['output', 0]] as const)(
+  'rejects altered session receipt %s with a displayed budget of %s bytes', async (change, budget) => {
   const branch: { type: string; customType?: string; data?: typeof state.latestTest; message?: { role: string; toolCallId: string; content: { type: string; text?: string }[] } }[] = [];
   state = new PiReceipts(() => branch);
   const run = bash('pytest', '1 passed in 1s');
   const append = vi.fn();
-  const result = await state.toolResult(run, cwd, append);
+  const result = await state.toolResult(run, cwd, append,
+    async reserved => ({ content: [{ type: 'text', text: budget - reserved > 0 ? '1 passed in 1s' : '' }] }), budget);
   const data = structuredClone(append.mock.calls[0]![1]);
   const content = structuredClone(result!.content);
   branch.push({ type: 'custom', customType: 'grunt_receipt', data }, { type: 'message', message: { role: 'toolResult', toolCallId: run.toolCallId, content } });
+  expect(Buffer.byteLength(content[0]!.text!)).toBeLessThanOrEqual(budget);
   expect(await gate('Tests passed')).toBeUndefined();
   if (change === 'fields') {
     data.tests.passed = 3;

@@ -113,6 +113,7 @@ export interface PiToolsOptions {
   grammarsDir?: string;
   nativePi?: NativePiToolsModule;
   autoResizeImages?: boolean;
+  captureReadSource?: (toolCallId: string, bytes: number, lines: number, truncated: boolean, source: () => string) => Promise<void>;
 }
 
 function textResult(text: string, isError = false, details?: Record<string, unknown>): PiToolResult {
@@ -851,15 +852,13 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
         return textResult('limit must be >= 1.', true);
       }
 
-      const requestedEnd = limit !== undefined
-        ? Math.min(totalLines, startIdx + Math.trunc(limit))
-        : full
-          ? totalLines
-          : Math.min(totalLines, startIdx + DEFAULT_READ_MAX_LINES);
+      const sourceEnd = limit === undefined ? totalLines : Math.min(totalLines, startIdx + Math.trunc(limit));
+      const requestedEnd = !full && limit === undefined ? Math.min(sourceEnd, startIdx + DEFAULT_READ_MAX_LINES) : sourceEnd;
 
       const formatted: string[] = [];
       let totalBytes = 0;
       let hitByteLimit = false;
+      let clippedLine = false;
       for (let i = startIdx; i < requestedEnd; i++) {
         const rendered = formatHashLine(i + 1, doc.records[i]!.text);
         const lineBytes = Buffer.byteLength(rendered, 'utf8') + (formatted.length > 0 ? 1 : 0);
@@ -870,19 +869,26 @@ export function createReadToolDefinition(options: PiToolsOptions = {}): PiToolDe
         }
         formatted.push(rendered);
         totalBytes += lineBytes;
+        if (doc.records[i]!.text.length > MAX_DISPLAY_LINE_CHARS) clippedLine = true;
       }
 
       const lastDisplayed = startIdx + formatted.length;
-      const body = formatted.join('\n');
+      let body = formatted.join('\n');
       if (hitByteLimit || (!full && limit === undefined && lastDisplayed < totalLines)) {
         const reason = hitByteLimit ? ` (${formatSizeShort(DEFAULT_READ_MAX_BYTES)} limit)` : '';
-        return textResult(`${body}\n\n[Showing lines ${startIdx + 1}-${lastDisplayed} of ${totalLines}${reason}. Use offset=${lastDisplayed + 1} to continue.]`);
-      }
-      if (limit !== undefined && lastDisplayed < totalLines) {
+        body += `\n\n[Showing lines ${startIdx + 1}-${lastDisplayed} of ${totalLines}${reason}. Use offset=${lastDisplayed + 1} to continue.]`;
+      } else if (limit !== undefined && lastDisplayed < totalLines) {
         const remaining = totalLines - lastDisplayed;
-        return textResult(`${body}\n\n[${remaining} more lines in file. Use offset=${lastDisplayed + 1} to continue.]`);
+        body += `\n\n[${remaining} more lines in file. Use offset=${lastDisplayed + 1} to continue.]`;
       }
-      return textResult(body);
+      const truncated = clippedLine || lastDisplayed < sourceEnd;
+      await options.captureReadSource?.(toolCallId, Buffer.byteLength(body), formatted.length, truncated, () => {
+        if (startIdx === 0 && sourceEnd === totalLines) return rawText;
+        const selected = doc.records.slice(startIdx, sourceEnd);
+        return (startIdx === 0 ? doc.bom : '') + selected.map((record, i) =>
+          record.text + (sourceEnd < totalLines && i === selected.length - 1 ? '' : record.eol)).join('');
+      });
+      return textResult(body, false, truncated ? { truncation: { truncated: true } } : undefined);
     },
   };
 }

@@ -1235,9 +1235,24 @@ explicit managed setup/update, `GRUNT_WORKING_CONTEXT_TOKENS` accepts integers f
 and keep 28,672 recent tokens. Smaller contexts use a 16,384-token reserve
 and keep 14,336 recent tokens.
 
-Pi keeps tool results as returned by its tools and uses its built-in
-compaction to summarize older history when context use exceeds 196,608
-tokens at the default managed window.
+On `grunt/grunt`, the extension limits un-ranged reads to 400 lines or 20 KiB
+and bash output to 8 KiB. Parallel calls share a preview budget, and recent
+batches share a rolling allowance that includes displayed receipts and spill
+references. Clipped results link to private temporary files when saving
+succeeds. Tight batches can use compact receipt banners and a shared spill
+index that maps tool call IDs to files. Read spills capture the requested file
+range before Pi clips the result. If an oversized first line cannot be spilled,
+Pi's recovery hint stays visible. An unchanged read is deduplicated while its
+slice is visible. A newer slice replaces an older one when it covers the older
+slice's lines.
+
+When the estimated prompt exceeds 40,000 tokens, the extension masks older
+tool output toward 20,000 tokens, preserving the last eight tool turns and
+recent errors. Working-set updates are appended as the visible slices or Git
+diff stat change, and they are consolidated when pruning or a history change
+already alters the prompt prefix. Request-time masks leave the
+recorded previews in the session transcript. Pi's built-in compaction
+continues to operate at its configured window.
 
 #### Veritaserum claim checks
 
