@@ -213,23 +213,23 @@ it('Pi sends the previous completion report in the first request of a fresh proc
   }
 }, 20000);
 
-it('Pi caps recent MCP text and oversized text reads without paging metadata', async () => {
+it('Pi clips individual oversized text results even when the context has room', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-mcp-preview-'));
   const path = join(dir, 'grunt-session.mjs');
   await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
   const mod = await import(pathToFileURL(path).href);
   const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
   mod.default({ on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(name, handler) });
-  const text = { type: 'text', text: 'start' + '🧪'.repeat(1800) + 'end' };
+  const text = { type: 'text', text: 'start' + '🧪'.repeat(18000) + 'end' };
   const plain = { role: 'toolResult', toolName: 'beeline-agent__mcp', content: [text] };
   const raw = [plain, { ...plain, details: { structuredContent: { rows: [1, 2] } } },
     { ...plain, content: [text, { type: 'image', data: 'AA==', mimeType: 'image/png' }] }, { ...plain, isError: true },
     { ...plain, toolName: 'read' }, { ...plain, toolName: 'read', content: [text, text], isError: true }];
   const contextEntries = raw.map((message, i) => ({ sourceEntry: { id: `result-${i}`, message }, messages: [message] }));
   const end = handlers.get('turn_end')!;
-  const ctx = { model: { provider: 'grunt' } };
+  const ctx = { model: { provider: 'grunt', contextWindow: PI_WORKING_CONTEXT_TOKENS } };
   expect(end({}, ctx)).toBeUndefined();
-  const edited = end({ context: { contextEntries } }, ctx) as {
+  const edited = end({ context: { contextEntries, llmMessages: raw } }, ctx) as {
     entries: { targetId: string; replacement: { content: string } }[];
   };
   expect(edited.entries.map(entry => entry.targetId)).toEqual(['result-0', 'result-4', 'result-5']);
@@ -238,11 +238,65 @@ it('Pi caps recent MCP text and oversized text reads without paging metadata', a
     expect(content).toContain('[Output clipped. Full result in Pi transcript entry ' + targetId + '.]');
     expect(content).toMatch(/end$/);
     expect(content).not.toContain('\uFFFD');
-    expect(Buffer.byteLength(content)).toBeLessThanOrEqual(4096);
+    expect(Buffer.byteLength(content)).toBeLessThanOrEqual(64 * 1024);
   }
 });
 
-it('Pi caps recent results, stubs old results and keeps the audit originals', async () => {
+it('Pi sheds bulky lookups before superseded reads and preserves distinct pages as long as possible', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-budget-'));
+  const path = join(dir, 'grunt-session.mjs');
+  await writeFile(path, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
+  const mod = await import(pathToFileURL(path).href);
+  type Edit = { type: string; targetId: string; replacement: { content: string } };
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => { entries: Edit[] } | undefined>();
+  mod.default({ on: (name: string, handler: (event: unknown, ctx: unknown) => { entries: Edit[] } | undefined) => handlers.set(name, handler) });
+  const end = handlers.get('turn_end')!;
+  const tools = [
+    ['bash', { command: 'cat project.ts' }],
+    ['read', { path: 'paged.ts', offset: 1, limit: 40 }],
+    ['read', { path: 'paged.ts', offset: 41, limit: 40 }],
+    ['bash', { command: 'pnpm test --maxWorkers=2' }],
+    ['read', { path: './project.ts' }],
+    ['bash', { command: 'git status --short' }],
+    ['beeline-agent__mcp', { tool: 'read_chat' }],
+    ['grep', { pattern: 'test' }],
+    ['bash', { command: "cd . && sed -n '1,40p' paged.ts" }]
+  ] as const;
+  const results = tools.map(([toolName], i) => ({
+    role: 'toolResult', toolName, toolCallId: String(i), content: [{ type: 'text', text: 'x'.repeat(8000) }]
+  }));
+  const assistant = { role: 'assistant', content: tools.map(([name, args], i) => ({
+    type: 'toolCall', id: String(i), name, arguments: args
+  })) };
+  const contextEntries = [assistant, ...results].map((message, i) => ({
+    sourceEntry: { id: 'entry-' + i, message }, messages: [message]
+  }));
+  const pendingMessages = [{ role: 'user', content: 'u'.repeat(4000) }];
+  const run = (contextWindow: number, promptBytes: number, observedTokens?: number) => end({
+    context: { contextEntries, llmMessages: contextEntries.flatMap(entry => entry.messages), pendingMessages }
+  }, {
+    model: { provider: 'grunt', contextWindow }, cwd: dir,
+    getSystemPrompt: () => 's'.repeat(promptBytes), getContextUsage: () => ({ tokens: observedTokens })
+  });
+  const targets = (edits: Edit[]) => edits.map(edit => edit.targetId);
+
+  expect(run(PI_WORKING_CONTEXT_TOKENS, 73000)).toBeUndefined();
+  expect(run(32768, 0)).toBeUndefined();
+  expect(targets(run(32768, 0, 25000)!.entries)).toEqual(['entry-4']);
+  expect(targets(run(32768, 25000)!.entries)).toEqual(['entry-4']);
+  const { entries } = run(32768, 57000)!;
+  expect(targets(entries)).toEqual(['entry-4', 'entry-6', 'entry-7', 'entry-8', 'entry-1']);
+  expect(entries.at(-1)?.replacement.content).toContain('[Earlier tool result: bash {"command":"cat project.ts"} (8000 bytes).');
+  expect(targets(run(32768, 65000)!.entries)).toEqual([...targets(entries), 'entry-2']);
+  expect(targets(run(32768, 73000)!.entries)).toEqual([...targets(entries), 'entry-2', 'entry-3']);
+  for (const edit of entries) {
+    const entry = contextEntries.find(item => item.sourceEntry.id === edit.targetId)!;
+    entry.messages = [{ ...entry.sourceEntry.message, content: [{ type: 'text', text: edit.replacement.content }] }];
+  }
+  expect(run(32768, 57000)).toBeUndefined();
+});
+
+it('Pi keeps ordinary results whole across tool turns and in the audit', async () => {
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-preview-'));
   const sessionDir = join(dir, 'sessions');
@@ -299,22 +353,15 @@ it('Pi caps recent results, stubs old results and keeps the audit originals', as
     const toolMessages = (index: number) => requests[index]!.messages.filter(message => message.role === 'tool');
     const results = toolMessages(1);
     expect(results.map(message => message.tool_call_id)).toEqual(calls.map(call => call.id));
-    for (const { content } of results) expect(Buffer.byteLength(content as string)).toBeLessThanOrEqual(4096);
-    expect(results[0]?.content).toContain('Full result in Pi transcript entry');
-    const [retained, hint] = (results[2]?.content as string).split('\n\n[');
-    expect(hint).toContain(JSON.stringify({ path: paths[2], offset: retained!.split('\n').length + 1, limit: 40 }));
-    expect(toolMessages(4).slice(0, calls.length)).toEqual(results);
-    const aged = toolMessages(5).slice(0, calls.length);
-    expect(aged.map(message => message.tool_call_id)).toEqual(calls.map(call => call.id));
-    expect(aged[2]!.content).toMatch(/^\[Earlier tool result: read \{"path":"index\.html"\} \(\d+ bytes\)\. .*rerun read with the original arguments if needed\.\]$/);
-    expect(toolMessages(6).slice(0, calls.length)).toEqual(aged);
+    expect(results.map(message => message.content)).toEqual(payloads);
+    for (let i = 2; i < requests.length; i++) expect(toolMessages(i).slice(0, calls.length)).toEqual(results);
     expect(toolMessages(6).at(-1)?.content).toBe('recent');
     const [file] = await readdir(sessionDir);
     const session = (await readFile(join(sessionDir, file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     const edits = session.filter(entry => entry.type === 'context_edit');
     const raw = session.filter(entry => entry.message?.role === 'toolResult');
     const originalBatch = raw.slice(0, calls.length);
-    for (const entry of originalBatch) expect(edits.filter(edit => edit.targetId === entry.id)).toHaveLength(2);
+    expect(edits).toHaveLength(0);
     expect(originalBatch.map(entry => entry.message.content[0].text.length)).toEqual(payloads.map(text => text.length));
     expect(JSON.parse(await readFile(join(dir, 'audit-lengths.json'), 'utf8'))).toEqual(calls.map((call, i) => [call.id, payloads[i]!.length]));
   } finally {
