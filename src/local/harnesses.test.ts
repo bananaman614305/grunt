@@ -1,6 +1,6 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -126,6 +126,92 @@ it('Pi managed extension defaults only bash calls without an explicit timeout', 
   expect(explicit).toEqual({ command: 'sleep 300', timeout: 600 });
   expect(read).toEqual({ path: 'notes.txt' });
 });
+
+it('Pi adds the latest same-directory final report only to a fresh session', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-carryover-'));
+  const path = join(dir, 'grunt-session.mjs');
+  await writeFile(path, PI_SESSION_EXTENSION_SOURCE);
+  const mod = await import(pathToFileURL(path).href);
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  const sendMessage = vi.fn();
+  mod.default({ sendMessage, on: (event: string, handler: (event: unknown, ctx: unknown) => unknown) => handlers.set(event, handler) });
+  const start = handlers.get('session_start')!;
+  const current = join(dir, 'current.jsonl');
+  const ctx = { cwd: dir, sessionManager: { getSessionDir: () => dir, getSessionFile: () => current, getEntries: () => [] } };
+  const startup = { reason: 'startup' };
+  await start(startup, ctx);
+  expect(sendMessage).not.toHaveBeenCalled();
+
+  const assistant = (text: string, stopReason = 'stop') => ({
+    type: 'message', message: { role: 'assistant', stopReason, content: [{ type: 'thinking', thinking: 'private thought' }, { type: 'text', text }] }
+  });
+  const transcript = async (name: string, cwd: string, time: number, ...entries: unknown[]) => {
+    const file = join(dir, name);
+    await writeFile(file, [{ type: 'session', cwd }, ...entries].map(entry => JSON.stringify(entry)).join('\n') + '\n{"partial":');
+    await utimes(file, time, time);
+  };
+  await transcript('old.jsonl', dir, 1, assistant('Old report'));
+  await transcript('previous.jsonl', dir, 2, assistant('Earlier turn'), assistant('Checks passed. ' + '🧪'.repeat(1500)),
+    assistant('Intermediate commentary', 'toolUse'), assistant('Interrupted answer', 'aborted'));
+  await transcript('other-cwd.jsonl', join(dir, 'other'), 3, assistant('Unrelated report'));
+  await transcript('current.jsonl', dir, 4, assistant('Current file'));
+  await start({ reason: 'reload' }, ctx);
+  await start({ reason: 'resume' }, ctx);
+  await start({ reason: 'fork' }, ctx);
+  await start(startup, { ...ctx, sessionManager: { ...ctx.sessionManager, getEntries: () => [{ type: 'message' }] } });
+  expect(sendMessage).not.toHaveBeenCalled();
+
+  await start(startup, ctx);
+  expect(sendMessage).toHaveBeenCalledExactlyOnceWith({ customType: 'grunt-session-carryover', display: false,
+    content: expect.stringMatching(/^Previous Pi session — final assistant report\n\nChecks passed\. (?:🧪)+\n\[Report clipped\]$/u) });
+  expect(Buffer.byteLength(sendMessage.mock.calls[0]![0].content)).toBeLessThanOrEqual(4096);
+
+  sendMessage.mockClear();
+  await transcript('unfinished.jsonl', dir, 5, assistant('Unfinished answer', 'length'));
+  await start({ reason: 'new' }, ctx);
+  expect(sendMessage).not.toHaveBeenCalled();
+});
+
+it('Pi sends the previous completion report in the first request of a fresh process', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-carryover-process-'));
+  const report = 'Both items were completed, committed, and pushed.';
+  const requests: ModelRequest[] = [];
+  const pool = new Sources([{ id: 'fixture', available: async () => true, complete: async request => {
+    requests.push(request);
+    return { text: requests.length === 1 ? report : 'Continuing from the previous report.' };
+  } }]);
+  let app: ReturnType<typeof createLocalApp>;
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: (request, env) => app.fetch(request, env) });
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    app = createLocalApp(pool, { cwd: dir, port: address.port });
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir };
+    await configurePi(address.port, { env });
+    await mockPiAudit(join(dir, 'extensions'), 'return { blocked: false };');
+    const run = (prompt: string) => new Promise<string>((resolve, reject) => {
+      const child = execFile('pi', ['--offline', '--no-context-files', '--no-prompt-templates', '--no-skills', '--no-tools',
+        '--provider', 'grunt', '--model', 'grunt', '-p', prompt], { env, cwd: dir, timeout: 10000 }, (error, stdout, stderr) => {
+        if (error) reject(new Error(`${error.message}\n${stdout}\n${stderr}`));
+        else resolve(stdout);
+      });
+      child.stdin?.end();
+    });
+    expect(await run('Finish both items.')).toContain(report);
+    expect(await run('What was finished in the previous session?')).toContain('Continuing from the previous report.');
+    expect(requests).toHaveLength(2);
+    expect(JSON.stringify(requests[0]!.messages)).not.toContain('Previous Pi session');
+    expect(requests[1]!.messages).toContainEqual(expect.objectContaining({
+      role: 'user', content: 'Previous Pi session — final assistant report\n\n' + report
+    }));
+    expect(JSON.stringify(requests[1]!.messages)).not.toContain('Finish both items.');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 20000);
 
 it('Pi caps recent MCP text and oversized text reads without paging metadata', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-mcp-preview-'));
