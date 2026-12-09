@@ -1062,7 +1062,10 @@ it('gates vanilla automatic routing to admitted models while explicit named requ
   const trial = { ...source('kilo'), supportsFunctionTools: true };
   const registry = {
     ...bundledRegistry,
-    adapters: ['zro', 'kilo'].map(id => bundledRegistry.adapters.find(adapter => adapter.id === id)!)
+    adapters: [
+      bundledRegistry.adapters.find(adapter => adapter.id === 'zro')!,
+      { ...bundledRegistry.adapters.find(adapter => adapter.id === 'kilo')!, model: 'kilo-fixture-unscored:free' }
+    ]
   };
   const pool = new Sources([admitted, trial], { registry: () => registry, random: () => 0.99 });
   try {

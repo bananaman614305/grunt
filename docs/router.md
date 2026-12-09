@@ -115,16 +115,17 @@ A different build date or revision is a different model, and an unknown owner
 prefix matches nothing; both stay on trial until scored. Each model gets one
 grade (`src/model-gate.ts`):
 
-- **Rejected** when its score is more than 10 points below DeepSeek V4.1 Flash
-  (the registry may not list it), or when the context it serves is under 128K.
+- **Rejected** when its score is below `28.5 / 38.5` (about 74.03%) of
+  DeepSeek V4.1 Flash's score on the same board (the registry may not list it),
+  or when the context it serves is under 128K.
   The context a provider publishes in its own model list (`context_length`,
   OpenCode's `limit.context`, or equivalent) wins over the record's value, so a
   provider can lift a model over the floor or drop it below. A below-floor
   reading goes stale after a minute; the model is then graded as if its context
   were unknown (trial), so the route is read again and is admitted only if the
   new limit qualifies.
-- **Admitted** when its score is within the margin and its served context is
-  known and at least 128K.
+- **Admitted** when its score meets the benchmark threshold and its served
+  context is known and at least 128K.
 - **Trial** otherwise: an unnamed CLI house model, a model on neither board, an
   unverified revision, or one whose context is unknown.
 

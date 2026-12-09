@@ -1539,7 +1539,7 @@ it('lists free models and excludes Google models from both harnesses, from priva
   expect(models).toEqual([
     { harness: 'opencode', model: 'opencode/deepseek-v4.1-flash-free' },
     { harness: 'opencode', model: 'opencode/big-pickle' },
-    { harness: 'pi', model: 'kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free' }
+    { harness: 'pi', model: 'kilo/particle-ai/particle-1:free' }
   ]);
   // OAuth entries stay in the person's own file, where Pi may rotate them.
   expect(copies).toEqual([{ models: JSON.parse(await readFile(path, 'utf8')), auth: { keyed: { type: 'api_key', key: 'synthetic-keyed' } } }]);
