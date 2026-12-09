@@ -497,7 +497,11 @@ it('dispatches BeatAPI directly via local vault without copying raw keys into be
       return { body: { data: BEATAPI_MODELS.map(id => ({ id })) } };
     }
     if (req.url === '/v1/chat/completions') {
-      return { body: { model: BEATAPI_MODEL, choices: [{ message: { content: 'direct-beatapi-ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 12, completion_tokens: 4 } } };
+      const frames = [
+        { model: BEATAPI_MODEL, choices: [{ index: 0, delta: { content: 'direct-beatapi-ok' }, finish_reason: 'stop' }] },
+        { choices: [], usage: { prompt_tokens: 12, completion_tokens: 4 } }
+      ];
+      return { headers: { 'Content-Type': 'text/event-stream' }, body: frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join('') + 'data: [DONE]\n\n' };
     }
     return { status: 404, body: { error: 'not found' } };
   });
