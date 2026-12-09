@@ -518,6 +518,7 @@ it('records malformed JSON, rejected content types and local housekeeping with a
     const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', { method: 'POST', headers: { 'content-type': item.contentType }, body: item.body });
     expect(response.status).toBe(item.status); const requestId = response.headers.get('X-Grunt-Request-Id'); expect(requestId).toMatch(/^[a-f0-9-]{36}$/);
     const trace = await value.trace(requestId!); expect(trace.events.map(row => row.type)).toEqual(['request.start', 'request.finish']);
+    expect(trace.events[0]?.requestComposition !== undefined).toBe(item.status === 200);
     expect(trace.events[1]).toMatchObject({ httpStatus: item.status, outcome: item.status === 200 ? 'passed' : 'failed' });
     if (item.status === 200) expect(trace.events[1]).toMatchObject({ reason: 'local' });
     expect(JSON.stringify(trace)).not.toMatch(/SECRET/);
@@ -525,6 +526,61 @@ it('records malformed JSON, rejected content types and local housekeeping with a
   expect(provider.available).not.toHaveBeenCalled(); expect(provider.complete).not.toHaveBeenCalled();
   expect((await value.summary()).requests).toMatchObject({ total: 3, succeeded: 1, failed: 2 });
   expect((await value.summary()).attempts.total).toBe(0);
+});
+
+const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+const system = { role: 'system', content: 'SECRET système' };
+const developer = { role: 'developer', content: 'SECRET instructions' };
+const user = { role: 'user', content: 'SECRET 你好' };
+const call = { id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"query":"café"}' } };
+const assistant = { role: 'assistant', content: null, tool_calls: [call] };
+const tool = { role: 'tool', content: 'SECRET résumé', tool_call_id: call.id };
+const chatTools = [{ type: 'function', function: { name: 'lookup', description: 'SECRET café', parameters: { type: 'object' } } }];
+const messagesSystem = [{ type: 'text', text: system.content, cache_control: { type: 'ephemeral' } }];
+const messagesUser = { role: 'user', content: [{ type: 'text', text: user.content }] };
+const messagesResult = { type: 'tool_result', tool_use_id: call.id, content: tool.content };
+const messagesAssistant = { role: 'assistant', content: [{ type: 'tool_use', id: call.id, name: 'lookup', input: { query: 'café' } }] };
+const responsesCall = { type: 'function_call', name: 'lookup', call_id: call.id, arguments: call.function.arguments };
+const responsesResult = { type: 'function_call_output', call_id: call.id, output: tool.content };
+const responsesTools = [{ type: 'namespace', name: 'test', tools: [{ type: 'function', name: 'lookup' }, { type: 'function', name: 'other' }] }];
+const responsesOther = { type: 'item_reference', id: 'SECRET_reference' };
+
+it.each([
+  {
+    path: 'chat/completions', body: { messages: [system, developer, user, assistant, tool], tools: chatTools },
+    composition: { systemBytes: jsonBytes(system) + jsonBytes(developer), userBytes: jsonBytes(user), assistantBytes: jsonBytes(assistant), toolResultBytes: jsonBytes(tool), otherMessageBytes: 0, toolDefinitionBytes: jsonBytes(chatTools), toolCount: 1 }
+  }, {
+    path: 'messages', body: { system: messagesSystem, messages: [messagesAssistant, { ...messagesUser, content: [messagesResult, ...messagesUser.content] }] },
+    composition: { systemBytes: jsonBytes(messagesSystem), userBytes: jsonBytes(messagesUser), assistantBytes: jsonBytes(messagesAssistant), toolResultBytes: jsonBytes(messagesResult), otherMessageBytes: 0, toolDefinitionBytes: 0, toolCount: 0 }
+  }, {
+    path: 'responses', body: { instructions: system.content, input: [developer, user, responsesCall, responsesResult, responsesOther], tools: responsesTools },
+    composition: { systemBytes: jsonBytes(system.content) + jsonBytes(developer), userBytes: jsonBytes(user), assistantBytes: jsonBytes(responsesCall), toolResultBytes: jsonBytes(responsesResult), otherMessageBytes: jsonBytes(responsesOther), toolDefinitionBytes: jsonBytes(responsesTools), toolCount: 2 }
+  }, {
+    path: 'responses', body: { input: user.content },
+    composition: { systemBytes: 0, userBytes: jsonBytes(user.content), assistantBytes: 0, toolResultBytes: 0, otherMessageBytes: 0, toolDefinitionBytes: 0, toolCount: 0 }
+  }
+])('records only UTF-8 composition counts at request.start for $path', async ({ path, body, composition }) => {
+  const value = await store(), provider = source('good', async () => {
+    const { events } = await value.list();
+    expect(events.find(row => row.type === 'request.start')).toMatchObject({ requestComposition: composition });
+    return { text: 'ok' };
+  });
+  provider.supportsFunctionTools = true;
+  const sources = new Sources([provider]); sources.setDiagnostics(value);
+  const response = await createLocalApp(sources).request(`http://127.0.0.1:8788/v1/${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-grunt-caller': 'pi' },
+    body: JSON.stringify({ model: 'grunt', cwd: '/tmp', ...body }, null, 2)
+  });
+  expect(response.status).toBe(200);
+  expect(provider.complete).toHaveBeenCalledOnce();
+  const { events } = await value.trace(response.headers.get('X-Grunt-Request-Id')!);
+  const starts = events.filter(row => row.type === 'request.start');
+  expect(starts).toHaveLength(1);
+  expect(starts[0]).toMatchObject({ caller: 'pi', requestComposition: composition });
+  expect(JSON.stringify(events)).not.toContain('SECRET');
+  const forged = { ...starts[0], requestComposition: { ...composition, extra: 'SECRET' } };
+  expect(sanitizeDiagnosticEvent(forged)).toEqual(starts[0]);
+  expect(sanitizeDiagnosticEvent({ ...forged, requestComposition: { ...composition, toolCount: -1 } })?.requestComposition).toBeUndefined();
 });
 
 it('keeps upstream HTTP failure distinct from final API failure and rejects metadata envelope overrides', async () => {
