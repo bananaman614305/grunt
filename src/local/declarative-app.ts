@@ -432,7 +432,7 @@ export class DeclarativeApp implements Source {
     } catch { return false; }
   }
 
-  private async ready(signal: AbortSignal, probing = false): Promise<{ adapter: DeclarativeAppAdapter; binaryRelPath?: string }> {
+  private async ready(signal: AbortSignal, { probing = false, appLockHeld = false } = {}): Promise<{ adapter: DeclarativeAppAdapter; binaryRelPath?: string }> {
     signal.throwIfAborted();
     const adapter = this.entry();
     if (!adapter || declarativeAppRetired(adapter, this.now)) {
@@ -446,14 +446,25 @@ export class DeclarativeApp implements Source {
     const paths = appSandboxPaths(this.id, this.directory);
     const needsInstall = !state || state.installerFingerprint !== installerFingerprint(adapter.declarativeApp.installer)
       || !(await resolveInstalledBinary(paths.pkg, state.binaryRelPath));
-    if (needsInstall && !await this.options.installOnDemand?.()) {
-      throw new SourceError('not_installed', `${this.id} sandboxed app is not installed; run usegrunt add ${this.id}`);
-    }
+    const requireInstallOnDemand = async () => {
+      if (!await this.options.installOnDemand?.()) {
+        throw new SourceError('not_installed', `${this.id} sandboxed app is not installed; run usegrunt add ${this.id}`);
+      }
+    };
+    if (!state) await requireInstallOnDemand();
     const prepared = this.options.prepare ? await this.options.prepare(adapter, signal) : adapter;
     if (needsInstall) {
-      if (probing) return { adapter: prepared };
+      if (probing) {
+        if (state && adapter.declarativeApp.auth.type !== 'none' && !await this.hasConfiguredAccess()) {
+          throw new SourceError('logged_out', `${this.id} app login is missing or expired; run usegrunt add ${this.id}`);
+        }
+        return { adapter: prepared };
+      }
       state = (await installDeclarativeApp(this.id, adapter.declarativeApp.installer, {
-        directory: this.directory, signal, ...(this.options.backend ? { backend: this.options.backend } : {}),
+        // Cleanup can remove a previously installed app while this request waits for the lock.
+        ...(state ? { beforeFirstInstall: requireInstallOnDemand } : {}),
+        directory: this.directory, appLockHeld, signal: AbortSignal.any([signal, AbortSignal.timeout(300000)]),
+        ...(this.options.backend ? { backend: this.options.backend } : {}),
       })).state;
     }
     if (!state || state.installerFingerprint !== installerFingerprint(adapter.declarativeApp.installer)
@@ -467,7 +478,7 @@ export class DeclarativeApp implements Source {
 
   async available(caller?: AbortSignal): Promise<boolean> {
     const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15000), ...(caller ? [caller] : [])]);
-    try { await this.ready(signal, true); return true; }
+    try { await this.ready(signal, { probing: true }); return true; }
     catch { return false; }
   }
 
@@ -531,7 +542,7 @@ export class DeclarativeApp implements Source {
       const resumed = this.proxy.resume(request, signal);
       if (resumed) return resumed;
     }
-    const { adapter, binaryRelPath } = await this.ready(signal);
+    const { adapter, binaryRelPath } = await this.ready(signal, { appLockHeld: locked });
     if (adapter.model && dispatchGate.getStore() && !admittedModels(adapter, this.options.registry?.()).includes(adapter.model)) {
       throw noModelRefusal(`${this.id} has no admitted live model`);
     }
