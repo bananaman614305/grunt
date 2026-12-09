@@ -13,6 +13,7 @@ import type { SignupAgent } from './signup-mcp.js';
 import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './setup-failure.js';
 import { NO_TOOL_SOURCE, SourceError } from './source-contract.js';
 import { missingBinaryMessage } from './dependency-hints.js';
+import { bundlePiReceipts, PI_RECEIPTS_MODULE_FILE } from './pi-receipts-bundle.js';
 import { bundlePiAudit, PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
 import {
   buildPiGrammarsLicenseNotice,
@@ -667,6 +668,14 @@ async function carryOverPiReport(pi, event, ctx) {
 
 export default function gruntSessionExtension(pi) {
   let resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
+  let receipts;
+  function receiptHooks(ctx) {
+    if (ctx?.model?.provider !== 'grunt' || !ctx.cwd) return;
+    return receipts ??= import('./${PI_RECEIPTS_MODULE_FILE}').then(module => ({
+      state: new module.PiReceipts(ctx.sessionManager?.getBranch?.bind(ctx.sessionManager), () => ctx.sessionManager?.getSessionFile?.()),
+      gate: module.evaluatePiCompletionGate
+    })).catch(() => undefined);
+  }
   const hiddenTools = new Set();
   const syncGruntTools = (model) => {
     if (typeof pi.registerTool !== 'function' || typeof pi.getActiveTools !== 'function' || typeof pi.setActiveTools !== 'function') return;
@@ -689,15 +698,52 @@ export default function gruntSessionExtension(pi) {
 
   pi.on('session_start', (event, ctx) => {
     resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
+    receipts = undefined;
     syncGruntTools(ctx?.model);
     return carryOverPiReport(pi, event, ctx);
   });
 
-  pi.on('tool_call', (event) => {
+  pi.on('tool_call', async (event, ctx) => {
     resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
     if (event.toolName === 'bash' && event.input.timeout === undefined) {
       event.input.timeout = 120;
     }
+    const hooks = await receiptHooks(ctx);
+    await hooks?.state.toolCall(event, ctx.cwd);
+  });
+
+  pi.on('tool_result', async (event, ctx) => {
+    const hooks = await receiptHooks(ctx);
+    return hooks?.state.toolResult(event, ctx.cwd, (kind, data) => pi.appendEntry?.(kind, data));
+  });
+
+  pi.on('input', async (event, ctx) => {
+    if (event.source === 'extension') return;
+    const hooks = await receiptHooks(ctx);
+    if (hooks) await hooks.state.beginPrompt(ctx.cwd);
+  });
+
+  async function stateMessage(hooks, cwd) {
+    return { customType: 'grunt_state', display: false, content: await hooks.state.state(cwd) };
+  }
+
+  pi.on('before_agent_start', async (_event, ctx) => {
+    const hooks = await receiptHooks(ctx);
+    if (!hooks) return;
+    if (!hooks.state.baseline) await hooks.state.beginPrompt(ctx.cwd);
+    return { message: await stateMessage(hooks, ctx.cwd) };
+  });
+
+  pi.on('session_before_compact', async (event, ctx) => {
+    const hooks = await receiptHooks(ctx);
+    if (hooks) event.preparation.messagesToSummarize.push({
+      role: 'custom', timestamp: Date.now(), ...await stateMessage(hooks, ctx.cwd)
+    });
+  });
+
+  pi.on('session_compact', async (_event, ctx) => {
+    const hooks = await receiptHooks(ctx);
+    if (hooks) pi.sendMessage(await stateMessage(hooks, ctx.cwd), { triggerTurn: false });
   });
 
   pi.on('before_provider_headers', (event, ctx) => {
@@ -717,6 +763,18 @@ export default function gruntSessionExtension(pi) {
       try {
         const sessionId = ctx.sessionManager?.getSessionId?.();
         if (!sessionId || !ctx.cwd) return;
+        if (last?.role === 'assistant' && last.stopReason !== 'error' && last.stopReason !== 'aborted') {
+          const hooks = await receiptHooks(ctx);
+          if (hooks) {
+            const text = typeof last.content === 'string' ? last.content :
+              last.content?.filter(part => part.type === 'text').map(part => part.text).join('\\n');
+            const feedback = await hooks.gate(hooks.state, ctx.cwd, text).catch(() => undefined);
+            if (feedback) {
+              pi.sendUserMessage(feedback, { deliverAs: 'steer' });
+              return;
+            }
+          }
+        }
         const { auditPiTurn } = await import('./${PI_AUDIT_MODULE_FILE}');
         const { blocked, revisionMessage } = await auditPiTurn({ cwd: ctx.cwd, sessionId, messages: event.messages, blocking: true });
         if (blocked && revisionMessage) pi.sendUserMessage(revisionMessage, { deliverAs: 'steer' });
@@ -1105,6 +1163,7 @@ async function writePiExtensionFile(directory: string, name: string, current: Aw
   } finally { await rm(temporary, { force: true }); }
 }
 let developmentPiAuditBundle: Promise<string> | undefined;
+let developmentPiReceiptsBundle: Promise<string> | undefined;
 let developmentPiToolsBundle: Promise<string> | undefined;
 async function readPiBinaryFile(path: string, label: string): Promise<Buffer | undefined> {
   let file;
@@ -1149,6 +1208,13 @@ async function writePiSessionExtension(directory: string): Promise<Change> {
   const current = await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE);
   // A custom Pi extension with the same name owns its stop hook.
   if (current.text !== undefined && !current.text.startsWith('// Managed by Grunt:')) return { changed: false };
+  const receipts = await readPiExtensionFile(directory, PI_RECEIPTS_MODULE_FILE);
+  if (receipts.text !== undefined && !receipts.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_RECEIPTS_MODULE_FILE} is not managed by Grunt`);
+  const receiptsSource = await readFile(new URL(`./${PI_RECEIPTS_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    // Source checkout setup and tests can run before building the npm package.
+    return developmentPiReceiptsBundle ??= bundlePiReceipts();
+  });
   const audit = await readPiExtensionFile(directory, PI_AUDIT_MODULE_FILE);
   if (audit.text !== undefined && !audit.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_AUDIT_MODULE_FILE} is not managed by Grunt`);
   const auditSource = await readFile(new URL(`./${PI_AUDIT_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
@@ -1162,11 +1228,12 @@ async function writePiSessionExtension(directory: string): Promise<Change> {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return developmentPiToolsBundle ??= bundlePiTools();
   });
+  const receiptsChange = await writePiExtensionFile(directory, PI_RECEIPTS_MODULE_FILE, receipts, receiptsSource);
   const auditChange = await writePiExtensionFile(directory, PI_AUDIT_MODULE_FILE, audit, auditSource);
   const toolsChange = await writePiExtensionFile(directory, PI_TOOLS_MODULE_FILE, tools, toolsSource);
   const grammarsChange = await writePiGrammarFiles(directory);
   const extensionChange = await writePiExtensionFile(directory, PI_SESSION_EXTENSION_FILE, current, PI_SESSION_EXTENSION_SOURCE);
-  return combine(auditChange, toolsChange, grammarsChange, extensionChange);
+  return combine(receiptsChange, auditChange, toolsChange, grammarsChange, extensionChange);
 }
 function managedPiModel(model: Record<string, unknown>) {
   const cost = model.cost && typeof model.cost === 'object' && !Array.isArray(model.cost) ? model.cost as Record<string, unknown> : {};
