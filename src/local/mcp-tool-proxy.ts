@@ -116,7 +116,7 @@ function mcpInputSchema(schema: Record<string, unknown>) {
 const historyKey = (messages: ModelRequest['messages'], content = (message: Message) => message.content) => createHash('sha256')
   .update(canonicalJson(messages.map(m => [m.role, content(m), m.tool_call_id, m.tool_calls?.map(comparableCall)]))).digest('hex');
 const conversationKey = (r: ModelRequest) => JSON.stringify([r.cwd, r.sessionId, r.model]);
-// Matches the archived result emitted by toolStub in the Pi session extension.
+// Older Pi sessions can still replay archived tool results from their transcripts.
 const piToolStub = /^\[Earlier tool result: (\S+) .* \(\d+ bytes\)\. See Pi transcript entry [\w-]+ or rerun \1 with the original arguments if needed\.\]$/;
 
 export interface McpToolProxyOptions {

@@ -1235,11 +1235,9 @@ explicit managed setup/update, `GRUNT_WORKING_CONTEXT_TOKENS` accepts integers f
 and keep 28,672 recent tokens. Smaller contexts use a 16,384-token reserve
 and keep 14,336 recent tokens.
 
-The Pi extension caps text file reads at 4 KiB in the model context and includes
-a continuation hint when a read can be paged. It replaces tool results outside
-the four most recent assistant turns with one-line entries showing the tool,
-its arguments, the result size, and how to retrieve or rerun it. Pi keeps the
-original tool results in the session transcript.
+Pi keeps tool results as returned by its tools and uses its built-in
+compaction to summarize older history when context use exceeds 196,608
+tokens at the default managed window.
 
 #### Veritaserum claim checks
 
