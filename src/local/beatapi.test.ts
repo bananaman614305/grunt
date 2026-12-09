@@ -1,6 +1,7 @@
 import { registryWithPool } from './fixtures/model-registry.js';
 import { admitListed } from './fixtures/admitted-models.js';
 import { bundledRegistry } from '../registry.js';
+import type { Registry } from '../registry.js';
 import { execFileSync } from 'node:child_process';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { chmod, mkdtemp, readFile, realpath, rm, symlink } from 'node:fs/promises';
@@ -13,6 +14,9 @@ import { Sources, SourceError } from './source.js';
 import type { Source } from './source.js';
 import { cooldownsAfter } from './fixtures/rate-limit-cooldown.js';
 import { createLocalApp } from './api.js';
+import { ConsentSource } from './consent-source.js';
+import { RefusalSource } from './provider-refusal.js';
+import { RegistrySource } from './registry-source.js';
 import { SourceStatus } from './source-status.js';
 import { SourceAvailability } from './source-availability.js';
 import { DiagnosticsStore, withDiagnosticContext } from './diagnostics.js';
@@ -75,6 +79,9 @@ function rotatingFixture(respond: (model: string) => Response | Promise<Response
   });
   const source = new BeatAPI({ registry: () => registryWithPool('beatapi', BEATAPI_MODELS), directory, fetcher, now: () => now, timeout });
   return { source, dispatched, advance: (ms: number) => { now += ms; } };
+}
+function wrapBeatAPI(source: BeatAPI, registry: () => Registry): Source {
+  return new RegistrySource(new RefusalSource(new ConsentSource(source, directory), directory), registry);
 }
 it('routes only the explicit free model through Grunt with provider-default output without spending signup credit', async () => {
   const f = fixture(); const app = createLocalApp(new Sources([f.source]));
@@ -406,7 +413,33 @@ it('configures slowUpstream escalation and detects HTTP 200 error envelopes', as
   });
 });
 
-it('skips locally paced BeatAPI before dispatch during automatic routing and surfaces remaining pacing wait when all routes are busy', async () => {
+it('forwards the live local limit through the BeatAPI wrappers', async () => {
+  await writeBeatAPIGrant(poolGrant(), directory);
+  const dispatched = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<Response>();
+  const { source, advance } = rotatingFixture(() => {
+    dispatched.resolve();
+    return reply.promise;
+  });
+  const wrapped = wrapBeatAPI(source, () => registryWithPool('beatapi', BEATAPI_MODELS));
+  expect(wrapped.localLimit?.()).toBeUndefined();
+  const answer = Response.json(completion());
+  const pending = wrapped.complete(request(), AbortSignal.timeout(1000));
+  try {
+    await Promise.race([dispatched.promise, pending]);
+    expect.soft(wrapped.localLimit?.()).toEqual({ reason: 'local_busy' });
+    reply.resolve(answer);
+    await pending;
+    expect(wrapped.localLimit?.()).toEqual({ reason: 'local_pacing', retryAt: 60_000 });
+    advance(60_000);
+    expect(wrapped.localLimit?.()).toBeUndefined();
+  } finally {
+    reply.resolve(answer);
+    await wrapped.close?.();
+  }
+});
+
+it('skips locally paced wrapped BeatAPI before dispatch during automatic routing and surfaces remaining pacing wait when all routes are busy', async () => {
   let now = Date.now() - 120_000;
   const timedGrant = () => ({ ...grant(), verified_at: new Date(now).toISOString() });
   const registry = admitListed({
@@ -441,7 +474,7 @@ it('skips locally paced BeatAPI before dispatch during automatic routing and sur
   };
   const diagDir = join(await realpath(directory), 'paced-routing-diagnostics');
   const store = await DiagnosticsStore.open({ directory: diagDir, now: () => now });
-  const sources = new Sources([beat, fallback], { registry: () => registry, now: () => now, random: () => 0 });
+  const sources = new Sources([wrapBeatAPI(beat, () => registry), fallback], { registry: () => registry, now: () => now, random: () => 0 });
   sources.setDiagnostics(store);
   const app = createLocalApp(sources);
   const cwd = await realpath(directory);
@@ -462,7 +495,7 @@ it('skips locally paced BeatAPI before dispatch during automatic routing and sur
     fetcher: withModels(vi.fn<typeof fetch>(async (_url, init) =>
       Response.json(init?.method === 'POST' ? completion({ choices: [{ message: { content: 'sole-beatapi' } }] }) : usage())))
   });
-  const soleSources = new Sources([soleBeat], { registry: () => soleRegistry, now: () => now, random: () => 0 });
+  const soleSources = new Sources([wrapBeatAPI(soleBeat, () => soleRegistry)], { registry: () => soleRegistry, now: () => now, random: () => 0 });
   soleSources.setDiagnostics(soleStore);
   const soleApp = createLocalApp(soleSources);
 
@@ -474,13 +507,17 @@ it('skips locally paced BeatAPI before dispatch during automatic routing and sur
     expect(first.headers.get('x-grunt-source')).toBe('beatapi');
     expect(beatPosts).toBe(1);
 
-    // 15s later (45s of local pacing remaining; inside both sticky binding and 30s positive availability cache).
-    now += 15_000;
-    expect(sources.status().sources.find(row => row.id === 'beatapi')).toMatchObject({
+    // Match the live follow-up interval, while the sticky binding and cached availability are still fresh.
+    const pacingEndsAt = now + 60_000;
+    now += 3_000;
+    const statusResponse = await app.request('http://127.0.0.1:8788/v1/status');
+    expect(statusResponse.status).toBe(200);
+    const { sources: rows }: ReturnType<Sources['status']> = await statusResponse.json();
+    expect.soft(rows.find(row => row.id === 'beatapi')).toMatchObject({
       state: 'limited',
       routable: false,
       toolRoutable: false,
-      retryAt: now + 45_000,
+      retryAt: pacingEndsAt,
       detail: expect.stringContaining('not provider quota')
     });
 
@@ -500,29 +537,30 @@ it('skips locally paced BeatAPI before dispatch during automatic routing and sur
     for (const response of [stickySecond, freshSession]) {
       const trace = await store.trace(response.headers.get('x-grunt-request-id')!);
       const beatEvents = trace.events.filter(event => event.source === 'beatapi');
-      expect(beatEvents.some(event => event.type === 'attempt.start' || event.type === 'attempt.finish')).toBe(false);
+      const dispatchEvents = beatEvents.filter(event => event.type === 'route.selection' || event.type === 'attempt.start' || event.type === 'attempt.finish');
+      expect.soft(dispatchEvents).toEqual([]);
       expect(beatEvents).toContainEqual(expect.objectContaining({
         type: 'route.skip',
         reason: 'cooldown',
         failureReason: 'local_pacing'
       }));
     }
-    expect((await store.summary()).attempts.failed).toBe(0);
+    expect.soft((await store.summary()).attempts.failed).toBe(0);
 
     // Explicit direct calls to model="beatapi" still enforce BeatAPI.complete()'s local_pacing error.
     const explicitPaced = await send('beatapi', 'session-explicit', [{ role: 'user', content: 'direct call' }]);
     expect(explicitPaced.status).toBe(429);
-    expect(explicitPaced.headers.get('retry-after')).toBe('45');
+    expect(explicitPaced.headers.get('retry-after')).toBe('57');
 
-    // When the fallback route hits a 300s quota limit while BeatAPI has 45s of local pacing left,
+    // When the fallback route hits a 300s quota limit while BeatAPI has 57s of local pacing left,
     // automatic routing surfaces BeatAPI's shorter remaining pacing seconds without burning a BeatAPI attempt.
     fallbackQuota = true;
     const fallbackBurn = await send('grunt', 'session-exhaust', [{ role: 'user', content: 'exhaust fallback' }]);
     expect(fallbackBurn.status).toBe(429);
-    expect(fallbackBurn.headers.get('retry-after')).toBe('45');
+    expect(fallbackBurn.headers.get('retry-after')).toBe('57');
     const allBusy = await send('grunt', 'session-all-busy', [{ role: 'user', content: 'all busy' }]);
     expect(allBusy.status).toBe(429);
-    expect(allBusy.headers.get('retry-after')).toBe('45');
+    expect(allBusy.headers.get('retry-after')).toBe('57');
     const allBusyTrace = await store.trace(allBusy.headers.get('x-grunt-request-id')!);
     expect(allBusyTrace.events.some(event => event.source === 'beatapi' && event.type === 'attempt.start')).toBe(false);
 
