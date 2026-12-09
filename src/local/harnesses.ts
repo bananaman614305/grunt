@@ -591,8 +591,9 @@ async function waitForGruntRoute(baseUrl, signal, requestRefusedRoutes, minPromp
   return false;
 }
 
-const TOOL_PREVIEW_BYTES = 4096;
-const RECENT_TOOL_TURNS = 4;
+// Pi's built-in read and bash tools already cap output at 50 KiB plus a notice.
+const TOOL_PREVIEW_BYTES = 64 * 1024;
+const TOOL_CONTEXT_FRACTION = 0.75;
 const TOOL_STUB_ARGUMENT_BYTES = 192;
 const TOOL_STUB_PREFIX = '[Earlier tool result: ';
 
@@ -675,8 +676,9 @@ function toolPreview(result, call, entryId) {
   if (!read && !bash && !/^mcp(?:__|_)|__mcp(?:__|$)/.test(name)) return;
   if (!Array.isArray(result.content) || result.content.some(part => part?.type !== 'text' || typeof part.text !== 'string')) return;
   if (!read && (result.isError || result.structuredContent !== undefined || result.details?.structuredContent !== undefined)) return;
-  const bytes = Buffer.from(result.content.map(part => part.text).join('\\n'), 'utf8');
-  if (bytes.length <= TOOL_PREVIEW_BYTES) return;
+  const text = result.content.map(part => part.text).join('\\n');
+  if (Buffer.byteLength(text) <= TOOL_PREVIEW_BYTES) return;
+  const bytes = Buffer.from(text, 'utf8');
   const transcript = 'Full result in Pi transcript entry ' + entryId + '.';
   const path = call?.arguments?.path;
   const requestedOffset = call?.arguments?.offset ?? 1;
@@ -718,30 +720,138 @@ function toolStub(result, call, entryId) {
     + 'See Pi transcript entry ' + entryId + ' or rerun ' + result.toolName + ' with the original arguments if needed.]';
 }
 
-function toolContextEdits(contextEntries) {
-  // Pi counts each assistant response and its tool batch as one turn.
-  let turns = 0;
-  const cutoff = contextEntries.findLastIndex(entry => entry.messages[0]?.role === 'assistant' && ++turns === RECENT_TOOL_TURNS);
-  const entries = [];
+function contextContentTokens(content) {
+  const bytes = typeof content === 'string' ? Buffer.byteLength(content)
+    : (content ?? []).reduce((total, part) => {
+      if (part.type === 'text') return total + Buffer.byteLength(part.text);
+      if (part.type === 'thinking') return total + Buffer.byteLength(part.thinking);
+      if (part.type === 'toolCall') return total + Buffer.byteLength(part.name + JSON.stringify(part.arguments));
+      // Use Pi's image estimate. Encoded image bytes aren't prompt tokens.
+      if (part.type === 'image') return total + 4800;
+      return total;
+    }, 0);
+  return Math.ceil(bytes / 4);
+}
+
+function bashCommand(command, cwd) {
+  if (typeof command !== 'string') return;
+  const text = command.trim();
+  const changeDirectory = /^cd\\s+(?:--\\s+)?([\\w./-]+)\\s*&&\\s*([\\s\\S]+)$/.exec(text);
+  return changeDirectory ? { text: changeDirectory[2], cwd: resolve(cwd, changeDirectory[1]) } : { text, cwd };
+}
+
+function fileRead(result, call, cwd, preview, shell) {
+  const args = call?.arguments;
+  if (result.isError || !args) return;
+  if (result.toolName === 'read' && typeof args.path === 'string' && args.path) {
+    const path = resolve(cwd, args.path.replace(/^@/, ''));
+    const offset = Math.max(1, args.offset ?? 1);
+    const whole = offset === 1 && args.limit === undefined && !result.details?.truncation?.truncated && preview === undefined;
+    return { path, range: JSON.stringify([path, offset, args.limit ?? null]), whole };
+  }
+  if (!shell) return;
+  // Recognize straightforward shell file reads without trying to parse shell programs.
+  const cat = /^cat\\s+(?:--\\s+)?([\\w./-]+)$/.exec(shell.text);
+  if (cat && cat[1] !== '-') {
+    const path = resolve(shell.cwd, cat[1]);
+    const whole = !result.details?.fullOutputPath && preview === undefined;
+    return { path, range: JSON.stringify([path, 'cat']), whole };
+  }
+  const sed = /^sed\\s+-n\\s+['"](\\d+)(?:,(\\d+))?p['"]\\s+([\\w./-]+)$/.exec(shell.text);
+  if (sed) {
+    const path = resolve(shell.cwd, sed[3]);
+    const offset = Number(sed[1]);
+    const limit = Number(sed[2] ?? sed[1]) - offset + 1;
+    return { path, range: JSON.stringify([path, offset, limit]), whole: false };
+  }
+  const end = /^(head|tail)\\s+-n\\s+(\\d+)\\s+([\\w./-]+)$/.exec(shell.text);
+  if (end) {
+    const path = resolve(shell.cwd, end[3]);
+    const limit = Number(end[2]);
+    const range = end[1] === 'head' ? [path, 1, limit] : [path, 'tail', limit];
+    return { path, range: JSON.stringify(range), whole: false };
+  }
+  if (/^(?:head|tail)\\s|^sed\\s+-n\\s/.test(shell.text)) return { whole: false };
+}
+
+function lowValueResult({ toolName }, call, shell) {
+  if (['ls', 'find', 'grep'].includes(toolName)) return true;
+  const args = call?.arguments;
+  if (toolName.includes('beeline')) {
+    const action = args?.tool ?? args?.name ?? args?.method ?? args?.action ?? args?.command ?? toolName;
+    return /(?:^|[_-])(?:read|get|list|search|history)(?:$|[_-])/.test(action);
+  }
+  if (!shell) return false;
+  return /^(?:timeout\\s+\\S+\\s+)?(?:ls|find|rg|grep|egrep|git\\s+(?:-C\\s+\\S+\\s+)?(?:log|status)|vitest|pytest|(?:pnpm|npm|yarn|bun)\\s+(?:run\\s+)?test|cargo\\s+test|go\\s+test|node\\s+--test)(?=\\s|$|[;&|])/.test(shell.text);
+}
+
+function toolContextEdits(context, ctx, pi) {
+  const contextWindow = ctx.model.contextWindow ?? ${PI_WORKING_CONTEXT_TOKENS};
+  // Leave headroom for the completion and for error in the four-bytes-per-token estimate.
+  const budget = Math.floor(contextWindow * TOOL_CONTEXT_FRACTION);
+  const system = context.llmMessages.findLast(message => message.role === 'system');
+  let tokens = contextContentTokens(ctx.getSystemPrompt?.() ?? system?.content)
+    + contextContentTokens(JSON.stringify(activeToolDefinitions(pi)));
+  for (const message of context.llmMessages) {
+    if (message.role !== 'system') tokens += contextContentTokens(message.content) + 4;
+  }
+  // Pi uses reported model usage when it still describes this projection.
+  tokens = Math.max(tokens, ctx.getContextUsage?.()?.tokens ?? 0);
+  for (const message of context.pendingMessages ?? []) tokens += contextContentTokens(message.content) + 4;
+
+  const edits = new Map();
+  const candidates = [];
   let calls = new Map();
-  for (const [index, { sourceEntry: { id, message }, messages }] of contextEntries.entries()) {
+  for (const { sourceEntry: { id, message }, messages } of context.contextEntries) {
     if (message?.role === 'assistant') {
       calls = new Map(message.content.filter(part => part.type === 'toolCall').map(call => [call.id, call]));
       continue;
     }
     if (message?.role !== 'toolResult' || messages[0]?.role !== 'toolResult') continue;
     const current = messages[0];
+    if (current !== message && current.content[0]?.text?.startsWith(TOOL_STUB_PREFIX)) continue;
     const call = calls.get(message.toolCallId);
-    let content;
-    if (index < cutoff) {
-      if (current !== message && current.content[0]?.text?.startsWith(TOOL_STUB_PREFIX)) continue;
-      content = toolStub(message, call, id);
-    } else if (current === message || message.toolName === 'read') {
-      content = toolPreview(current, call, id);
+    let size = contextContentTokens(current.content);
+    const preview = current === message || message.toolName === 'read' ? toolPreview(current, call, id) : undefined;
+    if (preview !== undefined) {
+      const previewSize = contextContentTokens(preview);
+      tokens += previewSize - size;
+      size = previewSize;
+      edits.set(id, preview);
     }
-    if (content !== undefined) entries.push({ type: 'context_edit', targetId: id, replacement: { content } });
+    candidates.push({ id, message, call, size, preview });
   }
-  return entries;
+  if (tokens > budget) {
+    const lowValue = [];
+    const superseded = [];
+    const other = [];
+    const files = [];
+    const latestWholeFiles = new Set();
+    const latestRanges = new Set();
+    const cwd = ctx.cwd ?? process.cwd();
+    for (const candidate of candidates.reverse()) {
+      const { message, call, preview } = candidate;
+      const shell = message.toolName === 'bash' ? bashCommand(call?.arguments?.command, cwd) : undefined;
+      const file = fileRead(message, call, cwd, preview, shell);
+      if (file) {
+        if (latestWholeFiles.has(file.path) || latestRanges.has(file.range)) superseded.push(candidate);
+        else files.push(candidate);
+        if (file.range) latestRanges.add(file.range);
+        if (file.whole) latestWholeFiles.add(file.path);
+      } else if (lowValueResult(message, call, shell)) lowValue.push(candidate);
+      else other.push(candidate);
+    }
+    // The reverse scan recognizes later reads. Evict oldest first within each group.
+    for (const { id, message, call, size } of [...lowValue.reverse(), ...superseded.reverse(), ...other.reverse(), ...files.reverse()]) {
+      if (tokens <= budget) break;
+      const stub = toolStub(message, call, id);
+      const saved = size - contextContentTokens(stub);
+      if (saved <= 0) continue;
+      tokens -= saved;
+      edits.set(id, stub);
+    }
+  }
+  return Array.from(edits, ([targetId, content]) => ({ type: 'context_edit', targetId, replacement: { content } }));
 }
 
 export default function gruntSessionExtension(pi) {
@@ -781,7 +891,7 @@ export default function gruntSessionExtension(pi) {
 
   pi.on('turn_end', (event, ctx) => {
     if (ctx?.model?.provider !== 'grunt' || !Array.isArray(event.context?.contextEntries)) return;
-    const entries = toolContextEdits(event.context.contextEntries);
+    const entries = toolContextEdits(event.context, ctx, pi);
     if (entries.length) return { entries };
   });
 
