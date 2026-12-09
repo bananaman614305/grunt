@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## 0.10.65 — 2026-12-09
+
+- Grade models relative to DeepSeek V4.1 Flash on the same benchmark version (at least 74% of its score, identical to the previous Terminal-Bench 4.1 bar), and repin Kilo to Particle 1 (#460).
+- Park a provider locally when its account has no credit or no active plan (Openference's "Add credits to continue"), cleared by re-adding it (#459).
+- Carry the previous session's final report into a fresh managed Pi session in the same working directory (#458).
+- Honor local pacing during source maintenance checks, so a paced route is no longer marked "setup incomplete" (#457).
+
 ## 0.10.64 — 2026-12-09
 
 - Keep client tool-call arguments intact through Pi context compaction for CLI-app providers (Mistral Vibe, OpenCode), which previously fell into a loop of empty-argument tool calls (#455).
