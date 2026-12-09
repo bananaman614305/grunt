@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.66 — 2026-12-09
+
+- Keep Pi's wait-and-resume loop checking route readiness at least every 30 seconds while every scored route is busy, so one long cooldown deadline no longer leaves a turn stalled after another route recovers (#462).
+
 ## 0.10.65 — 2026-12-09
 
 - Grade models relative to DeepSeek V4.1 Flash on the same benchmark version (at least 74% of its score, identical to the previous Terminal-Bench 4.1 bar), and repin Kilo to Particle 1 (#460).
