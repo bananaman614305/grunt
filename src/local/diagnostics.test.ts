@@ -220,14 +220,14 @@ it.each([50, 49])('restores the newest failed trace after a separate flush under
 
   const requestId = randomUUID(), attemptId = randomUUID();
   const start = event({ at: at + 1, requestId, type: 'request.start' });
+  const selection = event({ at: at + 1, requestId, type: 'route.selection' });
   const dispatch = event({ at: at + 2, requestId, attemptId, type: 'attempt.start' });
   const failure = event({ at: at + 3, requestId, attemptId, type: 'attempt.failure', failureReason: 'response_empty' });
   const attemptFinish = event({ at: at + 4, requestId, attemptId, outcome: 'failed' });
   const finish = event({ at: at + 5, requestId, type: 'request.finish', outcome: 'failed', durationMs: 4 });
-  value.record(start);
-  value.record(dispatch);
+  for (const row of [start, selection, dispatch]) value.record(row);
   await value.flush();
-  expect((await value.trace(requestId)).events.map(row => row.id)).toEqual([start.id]);
+  expect((await value.trace(requestId)).events.map(row => row.id)).toEqual([start.id, dispatch.id]);
   expect((await value.list()).events).toHaveLength(50);
 
   for (const row of [failure, attemptFinish, finish]) value.record(row);
@@ -235,7 +235,7 @@ it.each([50, 49])('restores the newest failed trace after a separate flush under
   const events = (await value.list()).events;
   expect(events).toHaveLength(50);
   expect(events.filter(row => row.requestId === requestId).map(row => row.id))
-    .toEqual([start.id, dispatch.id, failure.id, attemptFinish.id, finish.id]);
+    .toEqual([start.id, selection.id, dispatch.id, failure.id, attemptFinish.id, finish.id]);
   now = window.until;
   const metrics = await value.metrics(window);
   expect(metrics.buckets.filter(bucket => bucket.dimensions.type === 'request.start' || bucket.dimensions.type === 'attempt.start')
@@ -246,7 +246,7 @@ it.each([50, 49])('restores the newest failed trace after a separate flush under
   });
 });
 
-it.each([false, true])('restores a trace under incident pressure only when it needs a second attempt (%s)', async retry => {
+it.each([false, true])('restores evicted route details under incident pressure only when it needs a second attempt (%s)', async retry => {
   const value = await store(undefined, { maxEvents: 50 });
   const older = Array.from({ length: 50 }, () => event({ type: 'request.finish', outcome: 'failed' }));
   for (const row of older) value.record(row);
@@ -254,11 +254,12 @@ it.each([false, true])('restores a trace under incident pressure only when it ne
 
   const requestId = randomUUID(), attemptId = randomUUID();
   const start = event({ requestId, type: 'request.start' });
+  const selection = event({ requestId, type: 'route.selection' });
   const dispatch = event({ requestId, attemptId, type: 'attempt.start' });
   const attemptFinish = event({ requestId, attemptId, outcome: retry ? 'cancelled' : 'passed' });
-  for (const row of [start, dispatch, attemptFinish]) value.record(row);
+  for (const row of [start, selection, dispatch, attemptFinish]) value.record(row);
   await value.flush();
-  expect((await value.list()).events.map(row => row.id)).toEqual([...older.slice(1), start].map(row => row.id));
+  expect((await value.list()).events.map(row => row.id)).toEqual([...older.slice(3), start, dispatch, attemptFinish].map(row => row.id));
 
   const next = { requestId, attemptId: randomUUID() };
   const fallback = retry ? [event({ ...next, type: 'attempt.start' }), event(next)] : [];
@@ -266,8 +267,8 @@ it.each([false, true])('restores a trace under incident pressure only when it ne
   for (const row of [...fallback, finish]) value.record(row);
   const rows = (await value.list()).events;
   expect(rows.map(row => row.id)).toEqual((retry
-    ? [...older.slice(6), start, dispatch, attemptFinish, ...fallback, finish]
-    : [...older.slice(2), start, finish]).map(row => row.id));
+    ? [...older.slice(7), start, selection, dispatch, attemptFinish, ...fallback, finish]
+    : [...older.slice(4), start, dispatch, attemptFinish, finish]).map(row => row.id));
   if (retry) expect(buildRecoveryAudit(rows, { since: finish.at, until: finish.at + 1 })).toMatchObject({ passed: 1, classified: 1 });
 });
 
@@ -460,6 +461,50 @@ it('exposes cached diagnostics through protected loopback routes without new pro
   const detailed = await app.request('http://127.0.0.1:8788/v1/diagnostics/events?details=1');
   expect((await detailed.json()).events.map((e: DiagnosticEvent) => e.type)).toContain('request.output');
   expect((await value.summary()).requests).toMatchObject({ total: 1, succeeded: 1 });
+});
+
+it('retains attempts and counts the UTF-8 payload of a streamed tool-only reply at the journal cap', async () => {
+  const maxEvents = 50, value = await store(undefined, { maxEvents });
+  for (let i = 0; i < maxEvents; i++) value.record(event({ kind: 'maintenance', outcome: 'failed' }));
+  await value.flush();
+
+  const call = { id: 'call_read', type: 'function' as const, function: { name: 'read_file', arguments: '{"path":"café.txt"}' } };
+  const provider = source('good', async () => {
+    // Flush the start before the finish, as happens during a real provider call.
+    await value.flush();
+    return { text: '', calls: [call], finishReason: 'tool_calls' };
+  });
+  provider.supportsFunctionTools = true;
+  const sources = new Sources([provider]);
+  sources.setDiagnostics(value);
+  const app = createLocalApp(sources);
+  const response = await app.request('http://127.0.0.1:8788/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-grunt-session-id': 'stream-test' },
+    body: JSON.stringify({
+      model: 'grunt', cwd: '/tmp', messages: [{ role: 'user', content: 'Read the file.' }], stream: true,
+      tools: [{ type: 'function', function: { name: 'read_file', parameters: { type: 'object' } } }]
+    })
+  });
+  expect(response.status).toBe(200);
+  const body = await response.text();
+  expect(body).toContain('data: [DONE]');
+  const chunks = body.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  const streamedCall = chunks.flatMap(chunk => chunk.choices[0].delta.tool_calls ?? [])[0].function;
+  expect(streamedCall).toEqual(call.function);
+  const responseBytes = Buffer.byteLength(streamedCall.name) + Buffer.byteLength(streamedCall.arguments);
+  const requestId = response.headers.get('X-Grunt-Request-Id')!;
+  const { events } = await value.trace(requestId);
+  const lifecycle = events.filter(row => ['request.start', 'attempt.start', 'attempt.finish', 'request.finish'].includes(row.type));
+  expect(lifecycle).toMatchObject([
+    { type: 'request.start' },
+    { type: 'attempt.start', source: 'good' },
+    { type: 'attempt.finish', source: 'good', outcome: 'passed', responseBytes },
+    { type: 'request.finish', source: 'good', outcome: 'passed', httpStatus: 200, responseBytes }
+  ]);
+  expect(lifecycle[1]!.attemptId).toBeTruthy();
+  expect(lifecycle[2]!.attemptId).toBe(lifecycle[1]!.attemptId);
+  expect((await value.list()).events).toHaveLength(maxEvents);
 });
 
 it('records malformed JSON, rejected content types and local housekeeping with actual final HTTP status', async () => {
