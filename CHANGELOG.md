@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.74 — 2026-12-09
+
+- Only real model output renews a streaming route's liveness limit; a provider sending only keepalive pings now times out and cools down, so retries move to another route (#484).
+
 ## 0.10.73 — 2026-12-09
 
 - Put the Grunt receipt state into Pi's system prompt instead of appending it after the user's prompt, so the instruction stays the last message the model sees (#482).
