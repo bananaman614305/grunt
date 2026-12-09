@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.73 — 2026-12-09
+
+- Put the Grunt receipt state into Pi's system prompt instead of appending it after the user's prompt, so the instruction stays the last message the model sees (#482).
+
 ## 0.10.72 — 2026-12-09
 
 - Check Pi's completion claims against local execution records before Veritaserum reviews them. Track edits, the current Git commit, and how many tests actually ran, so an exit code of zero with no tests run or only skipped tests gets flagged (#478).
