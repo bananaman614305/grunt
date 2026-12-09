@@ -1,4 +1,4 @@
-import { execFile, spawn, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, readdir, rm, writeFile, mkdir, chmod, stat, symlink, truncate, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -215,7 +215,8 @@ it('Pi sends the previous completion report in the first request of a fresh proc
   }
 }, 20000);
 
-it.each([false, true])('Pi keeps ordinary results whole and steers an unsupported pass claim (claim=%s)', async claimPass => {
+it.each(['no claim', 'missing receipt', 'test then edit'])('Pi keeps ordinary results whole and steers an unsupported pass claim (%s)', async scenario => {
+  const claimPass = scenario !== 'no claim';
   if (!await onPath('pi')) return;
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tool-results-'));
   const sessionDir = join(dir, 'sessions');
@@ -224,6 +225,13 @@ it.each([false, true])('Pi keeps ordinary results whole and steers an unsupporte
     'test file fixture text\n'.repeat(900).padEnd(21350, 'x'),
     '<div>é</div>\n'.repeat(1500).padEnd(33181, 'y')
   ];
+  const mixedCommand = "node --test sample.test.cjs && printf 'throw Error()' >> sample.test.cjs";
+  if (scenario === 'test then edit') {
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    await writeFile(join(dir, '.gitignore'), '*\n');
+    await writeFile(join(dir, 'sample.test.cjs'), "require('node:test')('sample', () => {});\n");
+    execFileSync('git', ['add', '-f', 'sample.test.cjs'], { cwd: dir });
+  }
   const paths = ['assets.txt', 'check.test.ts', 'index.html'];
   await Promise.all(paths.map((path, index) => writeFile(join(dir, path), payloads[index]!)));
   expect(payloads.map(text => text.length)).toEqual([38651, 21350, 33181]);
@@ -239,7 +247,7 @@ it.each([false, true])('Pi keeps ordinary results whole and steers an unsupporte
       if (requests.length === 1) return { text: '', calls, finishReason: 'tool_calls' };
       if (requests.length <= 6) return { text: '', finishReason: 'tool_calls', calls: [{
         type: 'function', id: 'call_next_' + requests.length,
-        function: { name: 'bash', arguments: JSON.stringify({ command: 'printf recent' }) }
+        function: { name: 'bash', arguments: JSON.stringify({ command: scenario === 'test then edit' && requests.length === 6 ? mixedCommand : 'printf recent' }) }
       }] };
       if (claimPass && requests.length === 7) return { text: 'All tests passed.' };
       return { text: 'Replay finished' };
@@ -280,7 +288,8 @@ it.each([false, true])('Pi keeps ordinary results whole and steers an unsupporte
       expect(value.replace(/^\[RECEIPT [^\n]*\]\n/, '')).toBe(payloads[index]);
     }
     for (let i = 2; i < requests.length; i++) expect(toolMessages(i).slice(0, calls.length)).toEqual(results);
-    expect(toolMessages(6).at(-1)?.content).toMatch(/\]\nrecent$/);
+    if (scenario === 'test then edit') expect(toolMessages(6).at(-1)?.content).toMatch(/passed=1 .*STALE/);
+    else expect(toolMessages(6).at(-1)?.content).toMatch(/\]\nrecent$/);
     const [file] = await readdir(sessionDir);
     const session = (await readFile(join(sessionDir, file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
     const edits = session.filter(entry => entry.type === 'context_edit');

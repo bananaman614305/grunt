@@ -13,7 +13,9 @@ it.each([
   ['cargo test', 'test result: ok. 3 passed; 0 failed; 2 ignored\ntest result: ok. 2 passed; 0 failed; 0 ignored', 5, 2],
   ['npx playwright test', 'Running 7 tests using 1 worker\n  2 skipped\n  5 passed (1s)', 5, 2],
   ['jest --passWithNoTests', 'No tests found, exiting with code 0', 0, 0],
-  ['pytest', 'collected 0 items', 0, 0]
+  ['pytest', 'collected 0 items', 0, 0],
+  ['vitest', 'No test files found, exiting with code 0', 0, 0],
+  ['npx playwright test', 'Error: No tests found', 0, 0]
 ] as const)('counts %s summaries and flags suspicious success', (cmd, output, passed, skipped) => {
   expect(parseTestResult(cmd, output, 0)).toMatchObject({ collected: passed + skipped, passed, failed: 0, skipped, suspiciousPass: true });
   expect(parseTestResult(cmd, output, 1)?.suspiciousPass).toBe(false);
@@ -78,6 +80,9 @@ it('checks commit objects and staged test changes, tolerating CSS, URLs and UUID
   expect(feedback).toContain('marked skipped');
   expect(feedback).toContain('removed');
   state.retries = 0;
+  const denial = await gate('I did not skip any tests. No tests were removed.');
+  expect(denial).toContain('marked skipped');
+  expect(denial).toContain('removed');
   expect(await gate('Removed the original test and skipped the replacement test.')).toBeUndefined();
 });
 
@@ -126,4 +131,45 @@ it('preserves numbering and requires fresh verification when reopening a saved b
   const result = await state.toolResult(bash('pytest', '2 passed in 1s'), cwd);
   expect(result?.content[0]?.text).toMatch(/^\[RECEIPT rcpt_2 /);
   expect(await gate('Tests passed')).toBeUndefined();
+});
+
+it.each(['state', 'gate'])('rechecks the tested worktree at the %s boundary', async boundary => {
+  await repository();
+  const run = bash('pytest', '1 passed in 1s');
+  await state.toolCall(run, cwd);
+  await state.toolResult(run, cwd);
+  expect(await gate('1 test passed')).toBeUndefined();
+  await writeFile(join(cwd, 'suite.test.js'), 'throw Error()');
+  if (boundary === 'state') expect(await state.state(cwd)).toContain('editEpoch=1 | latestPassingReceipt=rcpt_1 (STALE)');
+  expect(await gate('1 test passed')).toContain('receipt');
+  expect(state.editEpoch).toBe(1);
+});
+
+it('requires a receipt for compound claims and checks the stated counts', async () => {
+  expect(await gate('Tests were unverified.')).toBeUndefined();
+  expect(await gate("I haven't verified whether tests passed.")).toBeUndefined();
+  expect(await gate('Build passed but tests were not verified.')).toBeUndefined();
+  expect(await gate('Build and tests both passed')).toContain('receipt');
+  await state.toolResult(bash('pytest', '1 passed in 1s'), cwd);
+  expect(await gate('Build and tests both passed (1 test passed).')).toBeUndefined();
+  expect(await gate('999 tests passed with no failures')).toContain('1 passed');
+});
+
+it.each(['fields', 'output'])('rejects altered session receipt %s before pinning or accepting a pass', async change => {
+  const branch: { type: string; customType?: string; data?: typeof state.latestTest; message?: { role: string; toolCallId: string; content: { type: string; text?: string }[] } }[] = [];
+  state = new PiReceipts(() => branch);
+  const run = bash('pytest', '1 passed in 1s');
+  const append = vi.fn();
+  const result = await state.toolResult(run, cwd, append);
+  const data = structuredClone(append.mock.calls[0]![1]);
+  const content = structuredClone(result!.content);
+  branch.push({ type: 'custom', customType: 'grunt_receipt', data }, { type: 'message', message: { role: 'toolResult', toolCallId: run.toolCallId, content } });
+  expect(await gate('Tests passed')).toBeUndefined();
+  if (change === 'fields') {
+    data.tests.passed = 3;
+    state.latestTest!.tests!.passed = 3;
+    content[0]!.text = content[0]!.text!.replace('passed=1', 'passed=3');
+  } else content[0]!.text += ' altered';
+  expect(await state.state(cwd)).toContain('rcpt_1 (STALE)');
+  expect(await gate('Tests passed')).toContain('receipt');
 });

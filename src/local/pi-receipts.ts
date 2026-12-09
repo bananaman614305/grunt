@@ -24,7 +24,7 @@ async function snapshot(cwd: string) {
   ]);
   const head = revision?.trim();
   if (status === undefined) return { head };
-  const hash = createHash('sha256').update(status).update(head ?? '');
+  const hash = createHash('sha256').update(root).update('\0').update(status).update(head ?? '');
   // Porcelain alone stays identical when a command rewrites an already dirty file.
   const paths = status.split('\0').filter(Boolean);
   for (let i = 0; i < paths.length; i += 64) {
@@ -67,7 +67,7 @@ export function parseTestResult(command: string, output: string, exit: number | 
       counted = true;
       continue;
     }
-    if (/^(?:=+\s*)?(?:no tests (?:ran|collected|found)|collected 0 items)/i.test(line)) total = 0;
+    if (/^(?:=+\s*)?(?:(?:Error:\s*)?no (?:tests|test files) (?:ran|collected|found)|collected 0 items)/i.test(line)) total = 0;
     if (!/^(?:Tests[:\s]|test result: |(?:=+\s*)?\d+ (?:passed|failed|skipped|xfailed|errors?|deselected|did not run)\b)/i.test(line)) continue;
     for (const match of line.matchAll(/(\d+) (passed|failed|skipped|ignored|pending|todo|xfailed|deselected|did not run|errors?|total)\b/gi)) {
       const n = Number(match[1]);
@@ -93,26 +93,43 @@ interface ToolEvent {
 }
 type Receipt = {
   id: string; editEpoch: number; exit: number | null; head: string | null; dirty: boolean | null;
+  resultEpoch: number; fingerprint: string | null; uncertainWorktree: boolean;
   tests: ReturnType<typeof parseTestResult>; seal: string;
 };
+
+interface BranchEntry {
+  type: string; customType?: string; data?: Partial<Receipt>;
+  message?: { role: string; toolCallId?: string; content?: Part[] };
+}
+
+function receiptBanner(receipt: Receipt) {
+  const { tests, editEpoch, resultEpoch } = receipt;
+  const counts = tests ? ` | runner=${tests.runner} collected=${tests.collected ?? '?'} passed=${tests.passed} failed=${tests.failed} skipped=${tests.skipped} suspiciousPass=${tests.suspiciousPass}` : '';
+  const stale = editEpoch !== resultEpoch || receipt.uncertainWorktree ? ' | STALE' : '';
+  return `[RECEIPT ${receipt.id} | epoch=${editEpoch} | exit=${receipt.exit ?? '?'}${counts}${stale} | HEAD=${receipt.head ?? '?'} | dirty=${receipt.dirty ?? '?'} | seal=${receipt.seal}]\n`;
+}
 
 export class PiReceipts {
   editEpoch = 0;
   retries = 0;
   private sequence = 0;
   private key = randomBytes(32);
-  private before = new Map<string, string>();
+  private before = new Map<string, { fingerprint: string | undefined; epoch: number }>();
+  private persistEpoch?: AppendEntry;
+  private observation?: { command: string; content: Part[]; toolCallId: string };
+  private readBranch?: () => BranchEntry[];
   baseline?: Awaited<ReturnType<typeof diffChanges>>;
   baseHead?: string;
   latestTest?: Receipt;
   latestPassing?: Pick<Receipt, 'id' | 'editEpoch'>;
 
-  constructor(branch: { type: string; customType?: string; data?: Partial<Receipt> }[] = []) {
+  constructor(branch: BranchEntry[] | (() => BranchEntry[]) = []) {
+    if (typeof branch === 'function') this.readBranch = branch;
     // Keep numbering across process restarts. A previous process cannot vouch for
     // edits made while Pi was closed, so require a new passing run on resume.
-    for (const entry of branch) {
+    for (const entry of typeof branch === 'function' ? branch() : branch) {
       if (entry.type !== 'custom' || !['grunt_receipt', 'grunt_edit_epoch'].includes(entry.customType ?? '')) continue;
-      const epoch = entry.data?.editEpoch;
+      const epoch = entry.data?.resultEpoch ?? entry.data?.editEpoch;
       if (typeof epoch === 'number' && Number.isSafeInteger(epoch)) this.editEpoch = Math.max(this.editEpoch, epoch);
       const data = entry.data;
       const id = typeof data?.id === 'string' && data.id.match(/^rcpt_(\d+)$/);
@@ -132,7 +149,7 @@ export class PiReceipts {
   async toolCall(event: ToolEvent, cwd: string) {
     if (event.toolName !== 'bash') return;
     const fingerprint = (await snapshot(cwd))?.fingerprint;
-    if (fingerprint) this.before.set(event.toolCallId, fingerprint);
+    this.before.set(event.toolCallId, { fingerprint, epoch: this.editEpoch });
   }
 
   async toolResult(event: ToolEvent, cwd: string, append?: AppendEntry) {
@@ -143,37 +160,77 @@ export class PiReceipts {
       }
       return;
     }
+    if (append) this.persistEpoch = append;
     const current = await snapshot(cwd);
     const before = this.before.get(event.toolCallId);
     this.before.delete(event.toolCallId);
-    if (before && current?.fingerprint && before !== current.fingerprint) this.editEpoch++;
+    const startEpoch = before?.epoch ?? this.editEpoch;
+    if (before?.fingerprint && current?.fingerprint && before.fingerprint !== current.fingerprint) this.editEpoch++;
     const output = event.content.map(part => part.text ?? '').join('\n');
     const code = output.match(/Command exited with code (\d+)\s*$/);
     const exit = event.structuredContent?.exit_code ?? event.details?.exitCode ?? (event.isError ? (code ? Number(code[1]) : null) : 0);
     const command = event.input.command ?? '';
     const tests = parseTestResult(command, output, exit);
-    const fields = { id: 'rcpt_' + ++this.sequence, editEpoch: this.editEpoch, exit,
-      head: current?.head ?? null, dirty: current?.dirty ?? null, tests };
-    const seal = createHmac('sha256', this.key).update(JSON.stringify([fields, command, output])).digest('hex');
-    const receipt = { ...fields, seal };
+    // Without both snapshots a compound command cannot establish which worktree
+    // its runner observed. A plain runner outside Git still supplies test counts.
+    const uncertainWorktree = Boolean(tests && (!before?.fingerprint || !current?.fingerprint) && /[;&|\n]/.test(command));
+    const fields = { uncertainWorktree, id: 'rcpt_' + ++this.sequence, editEpoch: tests ? startEpoch : this.editEpoch, resultEpoch: this.editEpoch, exit,
+      fingerprint: current?.fingerprint ?? null, head: current?.head ?? null, dirty: current?.dirty ?? null, tests };
+    const receipt = { ...fields, seal: this.seal(fields, command, output) };
+    const banner = receiptBanner(receipt);
+    const [first, ...rest] = event.content;
+    const content = first?.type === 'text' ? [{ ...first, text: banner + (first.text ?? '') }, ...rest]
+      : [{ type: 'text', text: banner }, ...event.content];
     if (tests) {
       this.latestTest = receipt;
+      this.observation = { command, content, toolCallId: event.toolCallId };
       if (exit === 0 && tests.passed > 0 && !tests.failed) this.latestPassing = receipt;
     }
     append?.('grunt_receipt', receipt);
-    const counts = tests ? ` | runner=${tests.runner} collected=${tests.collected ?? '?'} passed=${tests.passed} failed=${tests.failed} skipped=${tests.skipped} suspiciousPass=${tests.suspiciousPass}` : '';
-    const banner = `[RECEIPT ${receipt.id} | epoch=${this.editEpoch} | exit=${exit ?? '?'}${counts} | HEAD=${fields.head ?? '?'} | dirty=${fields.dirty ?? '?'} | seal=${seal}]\n`;
-    const [first, ...rest] = event.content;
-    return { content: first?.type === 'text' ? [{ ...first, text: banner + (first.text ?? '') }, ...rest]
-      : [{ type: 'text', text: banner }, ...event.content] };
+    return { content };
+  }
+
+  private seal(fields: Omit<Receipt, 'seal'>, command: string, output: string) {
+    return createHmac('sha256', this.key).update(JSON.stringify([fields, command, output])).digest('hex');
+  }
+
+  private verifiedReceipt() {
+    const observation = this.observation;
+    const latest = this.latestTest;
+    if (!observation || !latest) return;
+    let stored = latest;
+    let content = observation.content;
+    if (this.readBranch) {
+      const branch = this.readBranch();
+      const entry = branch.findLast(e => e.type === 'custom' && e.customType === 'grunt_receipt' && e.data?.id === latest.id);
+      const result = branch.findLast(e => e.message?.role === 'toolResult' && e.message.toolCallId === observation.toolCallId);
+      if (!entry?.data || !result?.message?.content || JSON.stringify(entry.data) !== JSON.stringify(latest)) return;
+      stored = entry.data as Receipt;
+      content = result.message.content;
+    }
+    const { seal, ...fields } = stored;
+    const output = content.map(part => part.text ?? '').join('\n');
+    const banner = receiptBanner(stored);
+    if (output.startsWith(banner) && this.seal(fields, observation.command, output.slice(banner.length)) === seal) return latest;
+  }
+
+  async evidence(cwd: string) {
+    const current = await snapshot(cwd);
+    const receipt = this.verifiedReceipt();
+    if (receipt?.fingerprint && current?.fingerprint && receipt.fingerprint !== current.fingerprint && receipt.editEpoch === this.editEpoch) {
+      this.editEpoch++;
+      this.persistEpoch?.('grunt_edit_epoch', { editEpoch: this.editEpoch });
+    }
+    return { receipt, current, fresh: Boolean(receipt && !receipt.uncertainWorktree && receipt.editEpoch === this.editEpoch) };
   }
 
   async state(cwd: string) {
     const receipt = this.latestPassing;
-    const fresh = receipt === this.latestTest && receipt?.editEpoch === this.editEpoch;
+    const evidence = await this.evidence(cwd);
+    const fresh = receipt === evidence.receipt && evidence.fresh;
     const label = receipt ? receipt.id + (fresh ? ' (FRESH)' : ' (STALE)') : 'NONE';
-    const head = (await git(cwd, ['rev-parse', '--short', 'HEAD']))?.trim();
-    return `[GRUNT STATE | editEpoch=${this.editEpoch} | latestPassingReceipt=${label}${this.latestTest?.tests?.suspiciousPass ? ' | suspiciousPass=true' : ''} | HEAD=${head ?? '?'}]`;
+    const head = evidence.current?.head;
+    return `[GRUNT STATE | editEpoch=${this.editEpoch} | latestPassingReceipt=${label}${evidence.receipt?.tests?.suspiciousPass ? ' | suspiciousPass=true' : ''} | HEAD=${head ?? '?'}]`;
   }
 }
 
@@ -200,22 +257,60 @@ function testChanges(diff: string) {
   return { skipped, removed };
 }
 
+function clauses(text: string) {
+  return text.replace(/[*_`]/g, '').replace(/[’]/g, "'").split(/[.!?;\n]|,(?!\d)|\b(?:but|however)\b/i);
+}
+
+const negated = /\b(?:no|none|zero|never|not|without|unverified|unconfirmed|cannot|\w+n't)\b/i;
 function disclosed(text: string, action: string) {
   const subject = '(?:tests?|suites?|cases?|coverage)';
-  return new RegExp('\\b(?:' + subject + '[^.!?\\n]{0,48}\\b' + action + '|' + action + '[^.!?\\n]{0,48}\\b' + subject + ')\\b', 'i').test(text);
+  const change = new RegExp('\\b(?:' + subject + '.{0,48}\\b' + action + '|' + action + '.{0,48}\\b' + subject + ')\\b', 'i');
+  return clauses(text).some(clause => change.test(clause) && !negated.test(clause) && !/\b(?:0|will|might|should|could)\b/.test(clause));
+}
+
+function affirmativePrefix(clause: string, index: number) {
+  const prefix = clause.slice(0, index).split(/\band\b/i).at(-1) ?? '';
+  return !negated.test(prefix) && !/\b(?:0|whether|if)\s*$/i.test(prefix);
+}
+
+function claimsPass(text: string) {
+  const subject = '(?:tests?|suites?|checks?|vitest|jest|pytest|playwright)';
+  const verdict = '(?:pass(?:ed|ing)?|green|verified)';
+  const auxiliaries = '(?:\\s+(?:all|both|have|are|were|now|and|the|build|lint|checks?))*';
+  const claim = new RegExp('\\b(?:' + subject + auxiliaries + '[\\s:–—-]+' + verdict
+    + '|' + verdict + '\\s+(?:all\\s+|[\\d,]+\\s+)?' + subject + '|[1-9][\\d,]*\\s+passed)\\b', 'gi');
+  return clauses(text).some(clause => {
+    for (const match of clause.matchAll(claim)) {
+      if (affirmativePrefix(clause, match.index)) return true;
+    }
+    return false;
+  });
+}
+
+function countMismatch(text: string, tests: NonNullable<Receipt['tests']>) {
+  const count = /\b(\d[\d,]*)\s+(?:tests?\s+)?(?:have\s+|were\s+)?(passed|failed|skipped)\b|\b(passed|failed|skipped)\s+(\d[\d,]*)\s+tests?\b/gi;
+  for (const clause of clauses(text)) {
+    for (const match of clause.matchAll(count)) {
+      if (!affirmativePrefix(clause, match.index)) continue;
+      const field = (match[2] ?? match[3])!.toLowerCase() as 'passed' | 'failed' | 'skipped';
+      if (Number((match[1] ?? match[4])!.replaceAll(',', '')) !== tests[field]) return true;
+    }
+  }
+  return false;
 }
 
 export async function evaluatePiCompletionGate(state: PiReceipts, cwd: string, text: string) {
   if (!text || state.retries >= 2) return;
   const issues: string[] = [];
   const prose = text.replace(/https?:\/\/\S+/g, '');
-  const claim = prose.replace(/[*_`]/g, '').replace(/\b(?:no|zero|0) (?:tests? )?(?:passed|passing)\b/gi, '')
-    .replace(/\b(?:not|never) (?:verified|passed) (?:the |all )?(?:tests?|checks?)\b/gi, '');
-  if (/\b(?:tests?|suites?|checks?|vitest|jest|pytest|playwright)(?:\s+(?:all|have|are|were|now))*[\s:–—-]+(?:pass(?:ed|ing)?|green|verified)\b|\b(?:passed|verified)\s+(?:all\s+)?(?:tests?|checks?)\b|\b[1-9]\d*\s+passed\b/i.test(claim)) {
-    const latest = state.latestTest;
-    if (!latest || latest.editEpoch !== state.editEpoch || latest.exit !== 0 || latest.tests?.failed || !latest.tests?.passed)
+  if (claimsPass(prose)) {
+    const { receipt: latest, fresh } = await state.evidence(cwd);
+    if (!latest || !fresh || latest.exit !== 0 || latest.tests?.failed || !latest.tests?.passed)
       issues.push('No current passing test receipt supports the claim. Run tests on the current edits or retract the claim.');
-    if (latest?.tests?.suspiciousPass && (!/\bskip(?:ped)?\b/i.test(text) || /\ball .*pass|fully verified/i.test(text)))
+    else if (countMismatch(prose, latest.tests))
+      issues.push(`Test receipt ${latest.id} records ${latest.tests.passed} passed, ${latest.tests.failed} failed and ${latest.tests.skipped} skipped. Correct the counts.`);
+    const disclosedSkips = disclosed(text, 'skip(?:ped|s)?') || clauses(text).some(clause => !negated.test(clause) && /\b[1-9][\d,]* skipped\b/i.test(clause));
+    if (latest?.tests?.suspiciousPass && (!disclosedSkips || /\ball .*pass|fully verified/i.test(text)))
       issues.push(`Test receipt ${latest.id} collected ${latest.tests.collected} and skipped ${latest.tests.skipped}. Disclose the counts or rerun the tests.`);
   }
   if ((await git(cwd, ['rev-parse', '--is-inside-work-tree']))?.trim() === 'true') {
