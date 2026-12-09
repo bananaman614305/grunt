@@ -50,6 +50,9 @@ export interface SafeDiagnosticMetadata {
   // Fixed label for the class of the innermost thrown cause (for example SocketError). Never the message, which can hold hosts or keys.
   errorName?: typeof diagnosticErrorNames[number];
 }
+const requestCompositionFields = ['systemBytes', 'userBytes', 'assistantBytes', 'toolResultBytes', 'otherMessageBytes', 'toolDefinitionBytes', 'toolCount'] as const;
+export type RequestComposition = Record<typeof requestCompositionFields[number], number>;
+
 export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   version: 1; id: string; at: number; type: typeof diagnosticTypes[number]; requestId: string;
   kind: typeof diagnosticKinds[number]; seq?: number; attemptId?: string; source?: string; model?: string;
@@ -60,6 +63,7 @@ export interface DiagnosticEvent extends SafeDiagnosticMetadata {
   finishReason?: typeof diagnosticFinishReasons[number]; hadToolCalls?: boolean; reasoningTokens?: number;
   providerFinishReason?: typeof providerFinishReasons[number];
   caller?: string; endpoint?: 'chat' | 'messages' | 'responses';
+  requestComposition?: RequestComposition;
   scoredPoolDepth?: number; sessionExhaustionMs?: number;
   promptBytes?: number; responseBytes?: number; maxOutputTokens?: number; lastProgressAt?: number;
   phase?: typeof requestPhases[number];
@@ -166,8 +170,14 @@ export function sanitizeDiagnosticEvent(input: unknown): DiagnosticEvent | null 
   if (member(providerFinishReasons, v.providerFinishReason)) result.providerFinishReason = v.providerFinishReason;
   if (member(requestPhases, v.phase)) result.phase = v.phase;
   if (member(accountSlots, v.account)) result.account = v.account;
-  if (result.type === 'request.start' && typeof v.caller === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(v.caller)
-    && !secret.test(v.caller) && !/^(sk-|gsk-|nvapi-|xox[baprs]-|eyj)/.test(v.caller)) result.caller = v.caller;
+  if (result.type === 'request.start') {
+    if (typeof v.caller === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(v.caller)
+      && !secret.test(v.caller) && !/^(sk-|gsk-|nvapi-|xox[baprs]-|eyj)/.test(v.caller)) result.caller = v.caller;
+    const composition = object(v.requestComposition);
+    if (result.kind === 'user' && composition && requestCompositionFields.every(field => integer(composition[field]))) {
+      result.requestComposition = Object.fromEntries(requestCompositionFields.map(field => [field, composition[field]])) as RequestComposition;
+    }
+  }
   if (member(['chat', 'messages', 'responses'] as const, v.endpoint)) result.endpoint = v.endpoint;
   if (result.type === 'request.finish') {
     if (integer(v.scoredPoolDepth)) result.scoredPoolDepth = v.scoredPoolDepth;
