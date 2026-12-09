@@ -12,7 +12,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { safeRelFilePath } from '../registry.js';
 import { SourceError, messageText, requestRefusal } from './source-contract.js';
-import type { Completion, ModelRequest, ToolCall } from './source-contract.js';
+import type { Completion, Message, ModelRequest, ToolCall } from './source-contract.js';
 import { canonicalJson, compileToolSchemas } from './tool-schema.js';
 
 function deferred<T>() {
@@ -113,9 +113,11 @@ function mcpInputSchema(schema: Record<string, unknown>) {
   return { ...input, properties };
 }
 
-const historyKey = (messages: ModelRequest['messages']) => createHash('sha256')
-  .update(canonicalJson(messages.map(m => [m.role, m.content, m.tool_call_id, m.tool_calls?.map(comparableCall)]))).digest('hex');
+const historyKey = (messages: ModelRequest['messages'], content = (message: Message) => message.content) => createHash('sha256')
+  .update(canonicalJson(messages.map(m => [m.role, content(m), m.tool_call_id, m.tool_calls?.map(comparableCall)]))).digest('hex');
 const conversationKey = (r: ModelRequest) => JSON.stringify([r.cwd, r.sessionId, r.model]);
+// Matches the archived result emitted by toolStub in the Pi session extension.
+const piToolStub = /^\[Earlier tool result: (\S+) .* \(\d+ bytes\)\. See Pi transcript entry [\w-]+ or rerun \1 with the original arguments if needed\.\]$/;
 
 export interface McpToolProxyOptions {
   // Restrict exposed MCP names to JS identifiers ([A-Za-z_][A-Za-z0-9_]*) so CLIs
@@ -134,6 +136,7 @@ class Session {
   readonly key: string;
   readonly scope: string;
   history: string;
+  private readonly piToolResults?: Map<string, string>;
   private readonly pending = new Map<string, ReturnType<typeof deferred<string>>>();
   private queued: ToolCall[] = [];
   issued: ToolCall[] = [];
@@ -155,7 +158,8 @@ class Session {
   constructor(request: ModelRequest, private timeout: number, options?: McpToolProxyOptions, direct = false) {
     this.key = conversationKey(request);
     this.scope = canonicalJson(request.tools);
-    this.history = historyKey(request.messages);
+    if (request.piSession) this.piToolResults = new Map();
+    this.history = this.historyFor(request.messages, true);
     this.expected = request.expectedFunctionCall;
     this.strictToolChoice = options?.strictToolChoice === true;
     this.providerSelectsTools = options?.providerSelectsTools === true;
@@ -204,6 +208,23 @@ class Session {
   private resetIdle() {
     clearTimeout(this.idle);
     this.idle = setTimeout(() => this.close(new SourceError('timeout', 'Paused MCP tool session expired')), this.timeout);
+  }
+
+  private historyFor(messages: ModelRequest['messages'], remember = false) {
+    const results = this.piToolResults;
+    if (!results) return historyKey(messages);
+    if (remember) results.clear();
+    return historyKey(messages, message => {
+      const id = message.tool_call_id;
+      if (message.role !== 'tool' || !id) return message.content;
+      // Pi can replace an older result with a transcript reference. The CLI
+      // already received that result, so compare against its last known hash.
+      const previous = results.get(id);
+      if (!remember && previous && piToolStub.test(messageText(message.content))) return previous;
+      const hash = createHash('sha256').update(canonicalJson(message.content)).digest('hex');
+      if (remember) results.set(id, hash);
+      return hash;
+    });
   }
 
   private async callTool(alias: string, args: unknown): Promise<string> {
@@ -309,7 +330,7 @@ class Session {
     const assistant = messages[assistantIndex];
     const results = messages.slice(assistantIndex + 1);
     const ids = new Set(results.map(r => r.tool_call_id));
-    if (this.history !== historyKey(messages.slice(0, assistantIndex)) || assistant?.role !== 'assistant' || assistant.content !== ''
+    if (this.history !== this.historyFor(messages.slice(0, assistantIndex)) || assistant?.role !== 'assistant' || assistant.content !== ''
       || !isDeepStrictEqual(this.issued.map(comparableCall), assistant.tool_calls?.map(comparableCall)) || !this.issued.length || ids.size !== results.length || ids.size !== this.issued.length
       || !this.issued.every(c => ids.has(c.id)) || (request.tools.length && canonicalJson(request.tools) !== this.scope)) {
       this.close(mismatch());
@@ -330,7 +351,7 @@ class Session {
       this.expected = request.expectedFunctionCall;
       this.turnHadCalls = false;
     }
-    this.history = historyKey(messages);
+    this.history = this.historyFor(messages, true);
     this.turn = deferred<Completion>();
     this.issued = [];
     this.completedToolTurns++;
