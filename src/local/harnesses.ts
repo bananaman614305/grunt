@@ -14,6 +14,7 @@ import { SetupRefusal, setupFailureReason, signupOperatorUnavailable } from './s
 import { NO_TOOL_SOURCE, SourceError } from './source-contract.js';
 import { missingBinaryMessage } from './dependency-hints.js';
 import { bundlePiAudit, PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
+import { bundlePiContext, PI_CONTEXT_MODULE_FILE } from './pi-context-bundle.js';
 
 // Writes a whole config file only when its text changes, after copying the old
 // file aside. Repeated setup runs therefore leave files and backups untouched.
@@ -658,6 +659,10 @@ async function carryOverPiReport(pi, event, ctx) {
 
 export default function gruntSessionExtension(pi) {
   let resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
+  let piContext;
+  const loadPiContext = () => piContext ??= import('./${PI_CONTEXT_MODULE_FILE}')
+    .then(({ createPiContext }) => createPiContext())
+    .catch(() => undefined);
   const hiddenTools = new Set();
   const syncGruntTools = (model) => {
     if (typeof pi.registerTool !== 'function' || typeof pi.getActiveTools !== 'function' || typeof pi.setActiveTools !== 'function') return;
@@ -680,15 +685,27 @@ export default function gruntSessionExtension(pi) {
 
   pi.on('session_start', (event, ctx) => {
     resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
+    piContext = undefined;
     syncGruntTools(ctx?.model);
     return carryOverPiReport(pi, event, ctx);
   });
 
-  pi.on('tool_call', (event) => {
+  pi.on('tool_call', (event, ctx) => {
     resumeBackoffMs = RESUME_BACKOFF_BASE_MS;
     if (event.toolName === 'bash' && event.input.timeout === undefined) {
       event.input.timeout = 120;
     }
+    if (ctx?.model?.provider === 'grunt' && event.toolName === 'read') {
+      return loadPiContext().then(context => context?.toolCall(event, ctx));
+    }
+  });
+
+  pi.on('tool_result', async (event, ctx) => {
+    if (ctx?.model?.provider === 'grunt') return (await loadPiContext())?.toolResult(event, ctx);
+  });
+
+  pi.on('context', async (event, ctx) => {
+    if (ctx?.model?.provider === 'grunt') return (await loadPiContext())?.context(event, ctx);
   });
 
   pi.on('before_provider_headers', (event, ctx) => {
@@ -1092,20 +1109,28 @@ async function writePiExtensionFile(directory: string, name: string, current: Aw
   } finally { await rm(temporary, { force: true }); }
 }
 let developmentPiAuditBundle: Promise<string> | undefined;
+let developmentPiContextBundle: Promise<string> | undefined;
 async function writePiSessionExtension(directory: string): Promise<Change> {
   const current = await readPiExtensionFile(directory, PI_SESSION_EXTENSION_FILE);
   // A custom Pi extension with the same name owns its stop hook.
   if (current.text !== undefined && !current.text.startsWith('// Managed by Grunt:')) return { changed: false };
   const audit = await readPiExtensionFile(directory, PI_AUDIT_MODULE_FILE);
   if (audit.text !== undefined && !audit.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_AUDIT_MODULE_FILE} is not managed by Grunt`);
+  const context = await readPiExtensionFile(directory, PI_CONTEXT_MODULE_FILE);
+  if (context.text !== undefined && !context.text.startsWith('// Managed by Grunt:')) throw piFailure(`Pi ${PI_CONTEXT_MODULE_FILE} is not managed by Grunt`);
   const auditSource = await readFile(new URL(`./${PI_AUDIT_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     // Source checkout setup and tests can run before building the npm package.
     return developmentPiAuditBundle ??= bundlePiAudit();
   });
+  const contextSource = await readFile(new URL(`./${PI_CONTEXT_MODULE_FILE}`, import.meta.url), 'utf8').catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return developmentPiContextBundle ??= bundlePiContext();
+  });
   const auditChange = await writePiExtensionFile(directory, PI_AUDIT_MODULE_FILE, audit, auditSource);
+  const contextChange = await writePiExtensionFile(directory, PI_CONTEXT_MODULE_FILE, context, contextSource);
   const extensionChange = await writePiExtensionFile(directory, PI_SESSION_EXTENSION_FILE, current, PI_SESSION_EXTENSION_SOURCE);
-  return combine(auditChange, extensionChange);
+  return combine(auditChange, contextChange, extensionChange);
 }
 function managedPiModel(model: Record<string, unknown>) {
   const cost = model.cost && typeof model.cost === 'object' && !Array.isArray(model.cost) ? model.cost as Record<string, unknown> : {};

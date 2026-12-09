@@ -12,6 +12,7 @@ import { admitListed } from './fixtures/admitted-models.js';
 import { createLocalApp } from './api.js';
 import { HARNESSES, PI_COMPACTION_MODEL_OVERRIDE, PI_DEFAULT_RETRY_SETTINGS, PI_MAX_OUTPUT_TOKENS, PI_MIN_WORKING_CONTEXT_TOKENS, PI_MODEL_COMPAT, PI_SESSION_EXTENSION_FILE, PI_SESSION_EXTENSION_MAX_BYTES, PI_SESSION_EXTENSION_SOURCE, PI_WORKING_CONTEXT_TOKENS, claudeProfilePath, configureClaude, configureCodex, configureOpenCode, configurePi, connectHarness, configuredHarnesses, detectHarnesses, launchCodex, launchLines, migrateManagedPiWorkingContext, onPath, opencodeProfilePath, runHarness } from './harnesses.js';
 import { PI_AUDIT_MODULE_FILE } from './pi-audit-bundle.js';
+import { PI_CONTEXT_MODULE_FILE } from './pi-context-bundle.js';
 import { GRUNT_SIGNUP_SESSION_FILE } from './signup-session.js';
 import { FreeApi } from './free-api.js';
 import { Sources } from './source.js';
@@ -77,6 +78,10 @@ it('Pi: uses a 256K working window and safely merges scoped compaction and defau
   expect(extension).toBe(PI_SESSION_EXTENSION_SOURCE);
   expect(extension).toContain("pi.on('tool_call'");
   expect((await stat(join(dir, 'extensions', PI_SESSION_EXTENSION_FILE))).mode & 0o777).toBe(0o600);
+  expect(Buffer.byteLength(extension)).toBeLessThanOrEqual(PI_SESSION_EXTENSION_MAX_BYTES);
+  const contextPath = join(dir, 'extensions', PI_CONTEXT_MODULE_FILE);
+  expect(await readFile(contextPath, 'utf8')).toMatch(/^\/\/ Managed by Grunt:/);
+  expect((await stat(contextPath)).mode & 0o777).toBe(0o600);
   const auditPath = join(dir, 'extensions', PI_AUDIT_MODULE_FILE);
   expect((await stat(auditPath)).mode & 0o777).toBe(0o600);
   const { auditPiTurn } = await import(pathToFileURL(auditPath).href) as { auditPiTurn(options: PiTurnOptions): Promise<PiTurnResult> };
@@ -106,7 +111,7 @@ it('Pi: uses a 256K working window and safely merges scoped compaction and defau
   expect(JSON.parse(await readFile(join(dir, 'settings.json'), 'utf8')).retry).toEqual({ enabled: true, maxRetries: 1 });
 });
 
-it('Pi managed extension defaults only bash calls without an explicit timeout', async () => {
+it('Pi managed extension defaults only bash timeouts and works without the context bundle', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-timeout-test-'));
   const extPath = join(dir, 'grunt-session.mjs');
   await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE, { mode: 0o600 });
@@ -125,7 +130,114 @@ it('Pi managed extension defaults only bash calls without an explicit timeout', 
   expect(bash).toEqual({ command: 'sleep 300', timeout: 120 });
   expect(explicit).toEqual({ command: 'sleep 300', timeout: 600 });
   expect(read).toEqual({ path: 'notes.txt' });
+  const grunt = { cwd: dir, model: { provider: 'grunt' } };
+  await expect(handleToolCall({ toolName: 'read', input: read }, grunt)).resolves.toBeUndefined();
+  await expect(handlers.get('tool_result')!({ toolName: 'read', content: [] }, grunt)).resolves.toBeUndefined();
+  await expect(handlers.get('context')!({ messages: [] }, grunt)).resolves.toBeUndefined();
 });
+
+it('Pi managed extension leaves the context bundle unloaded on other providers', async () => {
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-other-context-'));
+  const extPath = join(dir, 'grunt-session.mjs');
+  const contextPath = join(dir, PI_CONTEXT_MODULE_FILE);
+  await writeFile(extPath, PI_SESSION_EXTENSION_SOURCE);
+  await writeFile(contextPath, `
+    export let loaded = false;
+    export function createPiContext() {
+      loaded = true;
+      return { toolCall() {}, toolResult() {}, context() {} };
+    }
+  `);
+  const mod = await import(pathToFileURL(extPath).href);
+  const handlers = new Map<string, (...args: unknown[]) => unknown>();
+  mod.default({ on: (event: string, handler: (...args: unknown[]) => unknown) => { handlers.set(event, handler); } });
+  const other = { cwd: dir, model: { provider: 'anthropic' } };
+  const call = { toolName: 'read', input: { path: 'notes.txt' } };
+  expect(await handlers.get('tool_call')!(call, other)).toBeUndefined();
+  expect(await handlers.get('tool_result')!({ ...call, content: [], isError: false }, other)).toBeUndefined();
+  expect(await handlers.get('context')!({ messages: [] }, other)).toBeUndefined();
+  const context = await import(pathToFileURL(contextPath).href);
+  expect(context.loaded).toBe(false);
+});
+
+it('Pi sends bounded output to Grunt and allows a duplicate read after masking', async () => {
+  if (!await onPath('pi')) return;
+  dir = await mkdtemp(join(tmpdir(), 'grunt-pi-context-wire-'));
+  const spillDir = join(dir, 'spills');
+  await mkdir(spillDir);
+  const notes = Array.from({ length: 500 }, (_, i) => `line ${i + 1}\n`).join('');
+  const log = 'LOG HEAD\n' + 'a log message with details\n'.repeat(2_500) + 'LOG TAIL\n';
+  await writeFile(join(dir, 'notes.txt'), notes);
+  await writeFile(join(dir, 'log.txt'), log);
+  const requests: ModelRequest[] = [];
+  const call = (id: string, name: string, args: Record<string, string>) => ({
+    id, type: 'function' as const, function: { name, arguments: JSON.stringify(args) }
+  });
+  const steps = [
+    call('read_first', 'read', { path: 'notes.txt' }),
+    call('read_again', 'read', { path: './notes.txt' }),
+    ...Array.from({ length: 23 }, (_, i) => call('bash_log_' + i, 'bash', { command: 'cat log.txt' })),
+    call('read_after_mask', 'read', { path: 'notes.txt' })
+  ];
+  const pool = new Sources([{ id: 'fixture', supportsFunctionTools: true, available: async () => true, complete: async request => {
+    const step = steps[requests.length];
+    requests.push(request);
+    return step ? { text: '', calls: [step], finishReason: 'tool_calls' } : { text: 'Context check complete.' };
+  } }]);
+  let app: ReturnType<typeof createLocalApp>;
+  const server = serve({ hostname: '127.0.0.1', port: 0, fetch: (request, env) => app.fetch(request, env) });
+  try {
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected a loopback port');
+    app = createLocalApp(pool, { cwd: dir, port: address.port });
+    const env = { ...process.env, PI_CODING_AGENT_DIR: dir, TMPDIR: spillDir };
+    await configurePi(address.port, { env });
+    await mockPiAudit(join(dir, 'extensions'), 'return { blocked: false };');
+    const stdout = await new Promise<string>((resolve, reject) => {
+      const child = execFile('pi', [
+        '--offline', '--no-context-files', '--no-prompt-templates', '--no-skills',
+        '--tools', 'read,bash', '--provider', 'grunt', '--model', 'grunt',
+        '--session-dir', join(dir, 'sessions'), '-p', 'Read the notes and check the log.'
+      ], { cwd: dir, env, timeout: 20_000 }, (error, output, stderr) => {
+        if (error) reject(new Error(`${error.message}\n${requests.length} fixture requests\n${output}\n${stderr}`));
+        else resolve(output);
+      });
+      child.stdin?.end();
+    });
+    expect(stdout).toContain('Context check complete.');
+    expect(requests).toHaveLength(steps.length + 1);
+    const toolOutput = (request: number, callId: string) => {
+      const content = requests[request]!.messages.find(message => message.tool_call_id === callId)?.content;
+      return typeof content === 'string' ? content : '';
+    };
+    const firstRead = toolOutput(1, 'read_first');
+    expect(firstRead).toContain('line 400');
+    expect(firstRead).not.toContain('line 401');
+    expect(toolOutput(2, 'read_again')).toContain('Already in context (lines 1-400, unchanged)');
+    const bash = toolOutput(3, 'bash_log_0');
+    expect(Buffer.byteLength(bash)).toBeLessThanOrEqual(8192);
+    expect(bash).toContain('LOG HEAD');
+    expect(bash).toContain('LOG TAIL');
+    for (const [preview, original] of [[firstRead, notes], [bash, log]] as const) {
+      const path = preview.match(/Full (?:tool output|Pi result): ("[^"\n]+")/)?.[1];
+      expect(path).toBeDefined();
+      const saved = JSON.parse(path!) as string;
+      expect(saved).toMatch(/grunt-pi-spill-/);
+      expect(await readFile(saved, 'utf8')).toBe(original);
+      expect((await stat(saved)).mode & 0o777).toBe(0o600);
+    }
+    expect(toolOutput(steps.length - 1, 'read_first')).toContain('output masked');
+    expect(toolOutput(steps.length - 1, 'bash_log_0')).toContain('output masked');
+    expect(toolOutput(steps.length, 'read_after_mask')).toContain('line 400');
+    const [file] = await readdir(join(dir, 'sessions'));
+    const stored = (await readFile(join(dir, 'sessions', file!), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    expect(stored.find(entry => entry.message?.toolCallId === 'read_first')?.message.content[0].text).toBe(firstRead);
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await pool.close();
+  }
+}, 30_000);
 
 it('Pi adds the latest same-directory final report only to a fresh session', async () => {
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-carryover-'));
@@ -218,13 +330,12 @@ it('Pi keeps ordinary results whole across tool turns and in the audit', async (
   dir = await mkdtemp(join(tmpdir(), 'grunt-pi-tool-results-'));
   const sessionDir = join(dir, 'sessions');
   const payloads = [
-    'x'.repeat(38651),
-    'test file fixture text\n'.repeat(900).padEnd(21350, 'x'),
-    '<div>é</div>\n'.repeat(1500).padEnd(33181, 'y')
+    'x'.repeat(7651),
+    'test file fixture text\n'.repeat(300),
+    '<div>é</div>\n'.repeat(350)
   ];
   const paths = ['assets.txt', 'check.test.ts', 'index.html'];
   await Promise.all(paths.map((path, index) => writeFile(join(dir, path), payloads[index]!)));
-  expect(payloads.map(text => text.length)).toEqual([38651, 21350, 33181]);
   const calls = [
     { name: 'bash', arguments: JSON.stringify({ command: 'cat assets.txt' }) },
     { name: 'bash', arguments: JSON.stringify({ command: 'cat check.test.ts' }) },

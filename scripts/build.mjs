@@ -46,6 +46,8 @@ if (posthogKey) await writeFile('dist/local/telemetry-key.js', `export const POS
 await bundleDaemon('dist/local/daemon.mjs');
 const { bundlePiAudit, PI_AUDIT_MODULE_FILE } = await import('../dist/local/pi-audit-bundle.js');
 await writeFile(`dist/local/${PI_AUDIT_MODULE_FILE}`, await bundlePiAudit());
+const { bundlePiContext, PI_CONTEXT_MODULE_FILE } = await import('../dist/local/pi-context-bundle.js');
+await writeFile(`dist/local/${PI_CONTEXT_MODULE_FILE}`, await bundlePiContext());
 
 await mkdir('dist/registry', { recursive: true });
 await copyFile('registry/models.json', 'dist/registry/models.json');
