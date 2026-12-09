@@ -1,0 +1,104 @@
+{
+  "date": "2026-12-09",
+  "findings": [
+    {
+      "route": "orcarouter",
+      "status": "ok",
+      "http": 200,
+      "failures": 0,
+      "deadDays": 0,
+      "failureDays": 0,
+      "signupDays": 0,
+      "toolDays": 0,
+      "promotions": [
+        "z-ai/glm-5.3-flash-free"
+      ],
+      "missing": [],
+      "evidence": [
+        {
+          "date": "2026-12-09",
+          "endpoint": "https://api.orcarouter.ai/v1/models",
+          "status": "ok",
+          "http": 200,
+          "fleet": null,
+          "expected": [
+            "deepseek/deepseek-v4.1-flash-free"
+          ],
+          "present": [
+            "deepseek/deepseek-v4.1-flash-free"
+          ],
+          "expires": "2027-02-28",
+          "expiredModels": []
+        }
+      ],
+      "endpoint": "https://api.orcarouter.ai/v1/models"
+    },
+    {
+      "route": "reflection-beam",
+      "retired": true,
+      "status": "ok",
+      "http": 200,
+      "endpoint": "https://ai-gateway.kilo.ai/api/v1/models",
+      "promotions": [],
+      "missing": [],
+      "reentry": "zero-price frontier model reappeared",
+      "reentryModels": [
+        "particle-ai/particle-1:free"
+      ]
+    },
+    {
+      "route": "aperture-ai",
+      "retired": true,
+      "status": "ok",
+      "http": 200,
+      "endpoint": "https://www.aperture-ai.run/api/v1/models",
+      "promotions": [],
+      "missing": [],
+      "reentry": "zero-price frontier model reappeared",
+      "reentryModels": [
+        "particle-ai/particle-1:free"
+      ]
+    }
+  ],
+  "retirements": [],
+  "probations": [],
+  "promotions": [
+    {
+      "route": "orcarouter",
+      "candidate": false,
+      "models": [
+        "z-ai/glm-5.3-flash-free"
+      ],
+      "endpoint": "https://api.orcarouter.ai/v1/models"
+    }
+  ],
+  "reentries": [
+    {
+      "route": "reflection-beam",
+      "endpoint": "https://ai-gateway.kilo.ai/api/v1/models",
+      "models": [
+        "particle-ai/particle-1:free"
+      ],
+      "reason": "zero-price frontier model reappeared"
+    },
+    {
+      "route": "aperture-ai",
+      "endpoint": "https://www.aperture-ai.run/api/v1/models",
+      "models": [
+        "particle-ai/particle-1:free"
+      ],
+      "reason": "zero-price frontier model reappeared"
+    }
+  ],
+  "blockedGateCandidates": [
+    {
+      "id": "axforge",
+      "signup": "https://console.axforge.ai",
+      "blockedGate": {
+        "reason": "card",
+        "checkedAt": "2026-12-02",
+        "notes": "Console /keys redirects to card check ('Check a card' for 3M free tokens/30d); no API key can be created without adding a card."
+      }
+    }
+  ]
+}
