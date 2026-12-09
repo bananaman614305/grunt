@@ -21,7 +21,7 @@ it('preserves the established vetted sources while allowing reviewed pool additi
     expect(disabledAdapters.has(adapter.id)).toBe(false);
   }
   expect(validateRegistry(bundledRegistry)).toEqual(bundledRegistry);
-  for (const id of ['cloudflare', 'exaone', 'orcarouter']) {
+  for (const id of ['cloudflare', 'aperture-ai', 'exaone', 'orcarouter']) {
     expect(ids).toContain(id);
     expect(bundledRegistry.retired).not.toContain(id);
   }
@@ -251,10 +251,32 @@ it('keeps the Darus model alias accepted by released validators while resolving 
     model: 'gtw/deepseek-v4.1-flash-1017-eco-FREE', declarative: { baseUrl: 'https://gtw.ai.id' }
   });
 
+  // Aperture AI keeps its released-validator wire alias while advertising the live free model for 0.10.49+ clients.
+  expect(bundledRegistry.adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
+    install: 'builtin:aperture-ai',
+    model: 'baidu/ernie-5.5-flash-preview:free',
+    models: ['baidu/ernie-5.5-flash-preview:free', 'particle-ai/particle-1:free']
+  });
+  expect(resolveRegistryMigrations(bundledRegistry).adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
+    install: DECLARATIVE_OPENAI_INSTALL,
+    model: 'particle-ai/particle-1:free',
+    models: ['particle-ai/particle-1:free'],
+    declarative: { catalog: { equals: { id: 'particle-ai/particle-1:free', expiration_date: null } } }
+  });
+  const staleAperture = structuredClone(bundledRegistry);
+  staleAperture.declarativeMigrations!['aperture-ai']!.catalog = {
+    ...staleAperture.declarativeMigrations!['aperture-ai']!.catalog,
+    equals: { expiration_date: null }
+  };
+  expect(resolveRegistryMigrations(validateRegistry(staleAperture)).adapters.find(adapter => adapter.id === 'aperture-ai')).toMatchObject({
+    model: 'particle-ai/particle-1:free',
+    models: ['particle-ai/particle-1:free'],
+    declarative: { catalog: { equals: { id: 'particle-ai/particle-1:free', expiration_date: null } } }
+  });
 });
 
 it('retires disabled routes in the canonical registry before publication applies expiry rules', () => {
-  for (const id of ['goedel', 'fikra', 'pollinations', 'reflection-beam', 'aperture-ai', 'inferall', 'anyapi', 'opper']) {
+  for (const id of ['goedel', 'fikra', 'pollinations', 'reflection-beam', 'inferall', 'anyapi', 'opper']) {
     expect(bundledRegistry.retired ?? [], id).toContain(id);
     expect(bundledRegistry.adapters.map(adapter => adapter.id), id).not.toContain(id);
   }
@@ -435,11 +457,13 @@ it('publishes image only for Kilo and no post-0.10.25 adapters in the v1 and v2 
 });
 
 it('keeps retired model offers out of the published pool', () => {
-  const removed = ['gemini', 'zai', 'kenari', 'aperture-ai', 'inferall', 'anyapi', 'opper'];
+  const removed = ['gemini', 'zai', 'kenari', 'inferall', 'anyapi', 'opper'];
   for (const feed of [bundledRegistry, publishedRegistry(bundledRegistry), publishedV4Registry(bundledRegistry)]) {
     expect(feed.retired).toEqual(expect.arrayContaining(removed));
     expect(feed.adapters.filter(adapter => removed.includes(adapter.id))).toEqual([]);
   }
+  const current = resolveRegistryMigrations(bundledRegistry);
+  expect(current.adapters.find(adapter => adapter.id === 'aperture-ai')?.model).toBe('particle-ai/particle-1:free');
 });
 
 const validDeclarative: Adapter = {

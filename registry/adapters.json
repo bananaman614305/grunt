@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "published": "2026-12-09T03:49:29Z",
+  "published": "2026-12-09T05:25:00Z",
   "adapters": [
     {
       "id": "opencode",
@@ -202,6 +202,23 @@
       "signup": "https://freepi.ai",
       "model": "deepseek-v4.1-flash",
       "hints": "On github.com/login/device/select_account press 'Continue as' the account Squire uses for GitHub. On /login/device type the device code from this goal into the 'User code' boxes (one character each), press 'Continue', then 'Authorize'."
+    },
+    {
+      "id": "aperture-ai",
+      "kind": "model",
+      "tier": "experimental",
+      "weight": 0.009090909090909092,
+      "modalities": [
+        "text"
+      ],
+      "install": "builtin:aperture-ai",
+      "signup": "https://www.aperture-ai.run/login.html",
+      "model": "baidu/ernie-5.5-flash-preview:free",
+      "models": [
+        "baidu/ernie-5.5-flash-preview:free",
+        "particle-ai/particle-1:free"
+      ],
+      "hints": "On /login.html press 'Continue with Google' and choose the Squire-connected account. Then open 'Chat' (/chat-app/) and press 'Dashboard': the account API key is shown there with a 'Copy' button. Press 'Copy' so it is stored, then finish; there is no create step."
     },
     {
       "id": "exaone",
@@ -506,7 +523,7 @@
       },
       "catalog": {
         "equals": {
-          "id": "nvidia/nemotron-3.5-lightning:free",
+          "id": "particle-ai/particle-1:free",
           "expiration_date": null
         },
         "includes": {
@@ -529,7 +546,7 @@
       "disclosure": "Prompts, code and tool context pass through Aperture, OpenRouter and the selected inference provider. Account and operational usage metadata may be retained. Upstream retention, staff review and training guarantees are not established for this route. Grunt uses only the exact zero-priced free alias on a verified Free account and never substitutes a paid model.",
       "policyVersion": "2026-11-20",
       "policyUrl": "https://www.aperture-ai.run/privacy.html",
-      "name": "Aperture Free Nemotron 3.5 Lightning",
+      "name": "Aperture Free Particle-1",
       "strictJsonFinish": true,
       "reuseAccountKey": true
     },
@@ -929,7 +946,6 @@
     "gemini",
     "zai",
     "kenari",
-    "aperture-ai",
     "inferall",
     "anyapi",
     "opper"
