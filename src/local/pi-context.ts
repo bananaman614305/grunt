@@ -55,11 +55,15 @@ type ToolResult = ToolCall & {
   structuredContent?: unknown;
 };
 type Context = { cwd: string; model?: { provider: string }; getSystemPrompt?: () => string; signal?: AbortSignal };
-type ReadRequest = { path: string; offset?: number; limit?: number };
+type ReadRequest = { path: string; offset?: number; limit?: number; full?: boolean };
 type ReadWindow = ReadRequest & { id?: string; lines: number };
-type ReadSnapshot = { path: string; revision: string };
-type PendingRead = { path: string; key: string; fingerprint: string | undefined; snapshot: ReadSnapshot | undefined };
+type ReadSnapshot = { path: string; revision?: string };
+type PendingRead = {
+  path: string; key: string; fingerprint: string | undefined; snapshot: ReadSnapshot | undefined;
+  maxBytes: number; maxLines: number;
+};
 type ToolDetails = {
+  outlined?: boolean;
   truncation?: { truncated?: boolean; firstLineExceedsLimit?: boolean; outputLines?: number };
   fullOutputPath?: string;
   gruntContext?: { read?: ReadWindow; spill?: string; partialSpill?: boolean; spillIndex?: string };
@@ -105,11 +109,11 @@ function readRequest(input: Record<string, unknown>, cwd: string): ReadRequest |
   const { offset, limit } = input;
   if (offset !== undefined && (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 1)) return;
   if (limit !== undefined && (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1)) return;
-  return { path, ...(offset === undefined ? {} : { offset }), ...(limit === undefined ? {} : { limit }) };
+  return { path, ...(offset === undefined ? {} : { offset }), ...(limit === undefined ? {} : { limit }), ...(input.full === true ? { full: true } : {}) };
 }
 
 function readKey(read: ReadRequest) {
-  return JSON.stringify([read.path, read.offset, read.limit]);
+  return JSON.stringify([read.path, read.offset, read.limit, read.full === true]);
 }
 
 function fileRevision(info: BigIntStats) {
@@ -312,7 +316,7 @@ function observations(messages: Message[], cwd: string) {
       const call = calls.get(message.toolCallId ?? '');
       if (!call) turn++;
       let read = message.details?.gruntContext?.read;
-      if (!read && call?.name === 'read' && !message.isError && Array.isArray(message.content)
+      if (!read && call?.name === 'read' && !message.isError && !message.details?.outlined && Array.isArray(message.content)
         && message.content.every(part => part.type === 'text')) {
         // Sessions recorded before this extension still have Pi's call arguments.
         const request = readRequest(call.arguments, cwd);
@@ -387,7 +391,7 @@ export function createPiContext() {
       if (managedOutput(event.toolName) && !event.parentToolCallId) return outputBudget(event);
     },
 
-    async toolCall(event: ToolCall, ctx: Context) {
+    async toolCall(event: ToolCall, ctx: Context, managedRead = false) {
       if (ctx.model?.provider !== 'grunt' || event.toolName !== 'read' || event.parentToolCallId) return;
       const request = readRequest(event.input, ctx.cwd);
       if (!request) return;
@@ -400,8 +404,20 @@ export function createPiContext() {
         return { block: true, reason: `Already in context (${linesLabel(visible)}, unchanged). Use a different offset or limit for more lines.` };
       }
       const limits = readLimits(event.input);
-      const snapshot = await captureRead({ ...request, path }, Math.min(limits.bytes, batchCallBytes), limits.lines, spillRoot, ctx.signal);
-      pending.set(event.toolCallId, { path, key, fingerprint: version, snapshot });
+      const maxBytes = outputBudget(event);
+      const snapshot = managedRead ? undefined
+        : await captureRead({ ...request, path }, maxBytes, limits.lines, spillRoot, ctx.signal);
+      pending.set(event.toolCallId, { path, key, fingerprint: version, snapshot, maxBytes, maxLines: limits.lines });
+    },
+
+    async captureReadSource(toolCallId: string, bytes: number, lines: number, truncated: boolean, source: () => string) {
+      const read = pending.get(toolCallId);
+      if (!read || (!truncated && bytes <= read.maxBytes && lines <= read.maxLines)) return;
+      try {
+        const { path } = await saveOutput(await spillRoot(), source(), undefined);
+        if (pending.get(toolCallId) === read) read.snapshot = { path };
+        else await rm(path, { force: true });
+      } catch { /* The managed read can still return its preview. */ }
     },
 
     async toolResult(event: ToolResult, ctx: Context, reservedBytes = 0) {
@@ -428,7 +444,7 @@ export function createPiContext() {
       const limits = isRead ? readLimits(event.input) : { bytes: BASH_BYTES, lines: Infinity };
       const maxBytes = Math.max(0, outputBudget(event) - reservedBytes);
       const maxLines = limits.lines;
-      const textRead = isRead && !event.isError && event.content.every(part => part.type === 'text')
+      const textRead = isRead && !event.isError && !event.details?.outlined && event.content.every(part => part.type === 'text')
         && !original.startsWith('Read image file [');
       const request = textRead ? readRequest(event.input, ctx.cwd) : undefined;
       const path = request && await realpath(request.path).catch(() => request.path);
@@ -446,6 +462,7 @@ export function createPiContext() {
         const spill = await (async () => {
           try {
             if (snapshot && request && path && before?.key === readKey({ ...request, path })) {
+              if (!snapshot.revision) return { path: snapshot.path, native: true };
               const current = await stat(path, { bigint: true }).catch(() => undefined);
               if (current && snapshot.revision === fileRevision(current)) return { path: snapshot.path, native: true };
             }

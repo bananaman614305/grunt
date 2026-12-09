@@ -258,6 +258,19 @@ it('appends the first visible slice and keeps disjoint pages and prior prompt pr
   expect(await hooks.toolCall(readCall('again-next', secondInput), grunt())).toMatchObject({ block: true });
 });
 
+it('keeps managed outlines out of the visible file-slice ledger', async () => {
+  await writeFile(join(cwd, 'notes.txt'), 'first\nsecond');
+  const call = readCall('outline', { path: 'notes.txt' });
+  const event: Result = {
+    ...call, content: [text('[Outline of notes.txt]')], isError: false, details: { outlined: true }
+  };
+  expect(await hooks.toolCall(call, grunt(), true)).toBeUndefined();
+  expect(await hooks.toolResult(event, grunt())).toBeUndefined();
+  const messages = round(event, 1);
+  expect((await hooks.context({ messages }, grunt()))!.messages).toEqual(messages);
+  expect(await hooks.toolCall(readCall('full', { path: 'notes.txt', full: true }), grunt(), true)).toBeUndefined();
+});
+
 it('limits the aggregate text across the recent tool batches at ingestion', async () => {
   const messages: Message[] = [];
   const batchBytes: number[] = [];

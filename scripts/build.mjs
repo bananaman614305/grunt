@@ -50,6 +50,9 @@ const { bundlePiContext, PI_CONTEXT_MODULE_FILE } = await import('../dist/local/
 await writeFile(`dist/local/${PI_CONTEXT_MODULE_FILE}`, await bundlePiContext());
 const { bundlePiReceipts, PI_RECEIPTS_MODULE_FILE } = await import('../dist/local/pi-receipts-bundle.js');
 await writeFile(`dist/local/${PI_RECEIPTS_MODULE_FILE}`, await bundlePiReceipts());
+const { bundlePiTools, copyPiGrammars, PI_TOOLS_MODULE_FILE, PI_GRAMMARS_DIR } = await import('../dist/local/pi-tools-bundle.js');
+await writeFile(`dist/local/${PI_TOOLS_MODULE_FILE}`, await bundlePiTools());
+await copyPiGrammars(`dist/local/${PI_GRAMMARS_DIR}`);
 
 await mkdir('dist/registry', { recursive: true });
 await copyFile('registry/models.json', 'dist/registry/models.json');
