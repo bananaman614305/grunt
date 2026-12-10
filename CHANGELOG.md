@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.77 — 2026-12-10
+
+- After Pi compacts, deliver the Grunt receipt state ahead of the task instead of appending it after the compacted history (#490).
+
 ## 0.10.76 — 2026-12-09
 
 - Mount sandboxed CLI workspaces at the request's working directory so Hermes and other sandboxed CLIs present the real project path instead of /sandbox/work (#488).
