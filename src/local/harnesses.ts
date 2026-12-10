@@ -748,15 +748,27 @@ export default function gruntSessionExtension(pi) {
     const { messages } = event;
     const stateStart = messages.findLastIndex(message => message.role !== 'custom' || message.customType !== 'grunt_state') + 1;
     const state = compactedState ? [compactedState] : messages.slice(stateStart);
-    const context = await loadPiContext();
-    if (!state.length) return context?.context(event, ctx);
     // Refresh receipt state in the request only, before the user or the compaction summary.
     // Older sessions may still contain trailing receipt notes.
     const promptIndex = Math.max(0, messages.findLastIndex(message => message.role === 'user'));
-    const projected = stateStart === 0 ? [] : [
+    const withState = state.length ? [
       ...messages.slice(0, promptIndex), ...state, ...messages.slice(promptIndex, stateStart)
-    ];
-    return context ? context.context({ ...event, messages: projected }, ctx) : { messages: projected };
+    ] : messages;
+    const context = await loadPiContext();
+    const projected = (await context?.context({ ...event, messages: withState }, ctx))?.messages ?? withState;
+
+    // Pi sends custom messages as user messages. Move Grunt's context ahead of
+    // the active tool chain or instruction after all note sources have run.
+    const isNote = message => message.role === 'custom' && /^grunt(?:[-_]|$)/.test(message.customType);
+    if (!context && !state.length && !messages.some(isNote)) return;
+    const instruction = projected.findLastIndex(message => ['user', 'compactionSummary', 'branchSummary'].includes(message.role));
+    const turnStart = Math.max(instruction, projected.findLastIndex(message => message.role === 'assistant' && message.stopReason === 'stop'));
+    const toolChain = projected.findIndex((message, index) => index > turnStart && message.role === 'assistant'
+      && Array.isArray(message.content) && message.content.some(part => part.type === 'toolCall'));
+    const anchor = toolChain >= 0 ? toolChain : instruction >= 0 ? instruction : projected.findIndex(message => !isNote(message));
+    if (anchor < 0) return { messages: [] };
+    const suffix = projected.slice(anchor);
+    return { messages: [...projected.slice(0, anchor), ...suffix.filter(isNote), ...suffix.filter(message => !isNote(message))] };
   });
 
   pi.on('input', async (event, ctx) => {
