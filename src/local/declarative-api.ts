@@ -49,7 +49,7 @@ import {
   validateGrantReceipt,
   writeDeclarativeProviderGrant
 } from './provider-grant.js';
-import { httpRetryDelay, quotaBodyDelay, readQuotaError } from './quota-timing.js';
+import { httpRetryDelay, quotaBodyDelay, readQuotaError, upstreamBusyDelay } from './quota-timing.js';
 import { dailyQuotaErrorDelay, type ObservedQuota } from './quota-policy.js';
 import { coalesceParallelToolCalls, compileToolSchemas, validateReturnedToolCalls, validateToolConversation } from './tool-schema.js';
 import { credentialFingerprint, isVaultProvider, providerDirectOrigins, readVaultGrant, validateDirectOrigin, writeVaultEntry } from './vault.js';
@@ -57,7 +57,7 @@ import { attachCredentialFingerprint, clearDeadKeys, isDeadReference, recordDead
 import type { SquireSetupClient } from './setup-squire.js';
 import { SetupRefusal } from './setup-failure.js';
 import { AccountParkingError, classifyCompletionQuotaNotice, classifyHttpFailure, completionQuotaError, hasAccountBanSignal, hasAccountNoCreditSignal, hasPromptPolicySignal, hasProviderConsentRequirement, observeAvailabilityFailure, PromptPolicyRefusal, withAvailabilityFailureCapture } from './provider-error.js';
-import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding } from './source-contract.js';
+import { noModelRefusal, CatalogSizeRefusal, SourceError, clampMaxTokens, completionEnding, effectiveReasoningEffort, estimatedInputTokens, extractCachedInputTokens, extractCatalogTokenLimits, extractReasoningText, lengthLimited, rateLimit, requestRefusal, stripReasoningHistory, truncatedCompletion, upstreamReasoningParams, upstreamToolSelection, withEnding } from './source-contract.js';
 import { emitStreamReasoning, emitStreamText, resetUncommittedStreamReply } from './attempt-context.js';
 import type { Completion, ModelRequest, ModelTokenLimits, QuotaWindow, Source, ToolCall } from './source-contract.js';
 
@@ -860,6 +860,13 @@ export class DeclarativeApi implements Source {
       });
     }
     const now = this.now;
+    if (endpoint === 'chat.completions' && response.status === 503) {
+      const delay = upstreamBusyDelay(response.headers, body, now);
+      if (delay !== undefined) {
+        throw rateLimit(new SourceError('quota', `${this.id} upstream is busy`, delay, undefined,
+          { httpStatus: response.status, transport: 'http', httpMethod: 'POST', endpointLabel: endpoint }));
+      }
+    }
     const details = object(body.error);
     const retry = httpRetryDelay(response.headers, response.status, now)
       ?? ([402, 429].includes(response.status)
@@ -1340,7 +1347,8 @@ export class DeclarativeApi implements Source {
       const reason = completionFailure;
       const streamCause = completionStreamCause;
       const networkCode = extractNetworkCode(error);
-      throw new SourceError('upstream', `${this.id} returned an invalid completion`, undefined, undefined, reason || streamCause || networkCode ? {
+      const description = streamCause === 'error_event' ? 'an upstream stream error' : 'an invalid completion';
+      throw new SourceError('upstream', `${this.id} returned ${description}`, undefined, undefined, reason || streamCause || networkCode ? {
         ...(reason ? { failureReason: reason } : {}),
         ...(streamCause ? { streamCause } : {}),
         ...(networkCode ? { networkCode } : {}),

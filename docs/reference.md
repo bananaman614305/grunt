@@ -1588,18 +1588,22 @@ to bypass limits. The relay's stated privacy protections do not establish its
 unnamed upstream's retention or training practices.
 
 The adapter requests a streamed reply with `stream_options.include_usage`. Grunt returns one
-whole validated reply. Streaming HTTP providers have 30 seconds to return HTTP 200 headers.
+whole validated reply. MillionSeek has 120 seconds to return HTTP 200 headers because its
+queue alone can take 16–18 seconds for a tiny prompt. Other streaming HTTP providers use
+the 30-second default.
 ACP providers have 30 seconds to send their first matching `session/update` after the prompt.
-After acceptance, 90 seconds of silence triggers failover when replay is safe. Any stream bytes
-reset the silence window, including SSE comments, role-only events and reasoning deltas.
+After acceptance, 90 seconds without model output triggers failover when replay is safe.
+Text, reasoning and tool-call deltas count as output.
 An accepted attempt can run beyond the failed-attempt recovery budget. Grunt records hedges
 lost to another route, recovery budget interruptions and client aborts as cancellations
 without penalizing the provider. A stream without a usage block is accepted with unknown
 token counts, a usage block is checked as before, and a provider that answers
 with a single JSON body is parsed as before. The `/api/status` and `/v1/models`
 entitlement check is reused for 60 seconds and discarded by any failed
-completion. Slow upstream failures (HTTP 502, 503, 504 or 524, a connection
-reset, a cut stream, or a provider acceptance or silence timeout) bench the route for at most
+completion. An `upstream_busy` response with a retry delay pauses automatic dispatch for
+that delay without lowering the route's reliability score. An explicit MillionSeek request
+receives HTTP 429 and `Retry-After`. Slow upstream failures (HTTP 502, 503, 504 or 524, a
+connection reset, a cut stream, or a provider acceptance or silence timeout) bench the route for at most
 15 minutes (the router caps the source's longer policy); a success resets the
 count and a provider Retry-After wins. Failure streaks never retire the route.
 

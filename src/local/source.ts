@@ -52,7 +52,7 @@ import {
 import type { Completion, ModelRequest, RouteSkip, Source, Tool, ToolCall } from './source-contract.js';
 import { routingAcceptance, withStreamTextObserver } from './attempt-context.js';
 import type { StreamTextObserver } from './attempt-context.js';
-import { PROVIDER_TIMING, withProviderLiveness } from './provider-liveness.js';
+import { PROVIDER_TIMING, providerTiming, withProviderLiveness } from './provider-liveness.js';
 
 export * from './source-contract.js';
 export * from './attempt-context.js';
@@ -74,7 +74,7 @@ export class Sources {
   private activeBySource = new Map<string, number>();
   private maintenance: (() => Record<string, MaintenanceEntry>) | undefined;
   private diagnostics: DiagnosticsStore | undefined;
-  private timing: typeof PROVIDER_TIMING;
+  private timing: typeof PROVIDER_TIMING | undefined;
   // Adapters whose background setup has not finished yet.
   readonly preparing = new Set<string>();
   // Foreground signups must not probe or dispatch incomplete sources. Routine
@@ -83,7 +83,7 @@ export class Sources {
   // An exact-ID setup probe may run without admitting that source to the pool.
   readonly verifying = new Set<string>();
   constructor(public readonly sources: Source[], private routing?: RoutingOptions, private disabledModels: ReadonlySet<string> = new Set(),
-    timing: typeof PROVIDER_TIMING | number = PROVIDER_TIMING, modelOverride?: (id: string) => string | undefined) {
+    timing?: typeof PROVIDER_TIMING | number, modelOverride?: (id: string) => string | undefined) {
     if ((!sources.length && !disabledModels.size) || new Set(sources.map(s => s.id)).size !== sources.length) throw new Error('Configure distinct grunt sources');
     // Offline replays can compare runtimes using a single scaled window.
     this.timing = typeof timing === 'number' ? { acceptanceMs: timing, silenceMs: timing } : timing;
@@ -183,6 +183,7 @@ export class Sources {
   };
   private watchProvider(source: Source, request: ModelRequest, caller: AbortSignal, output?: () => void): Promise<Completion> {
     caller.throwIfAborted();
+    const timing = this.timing ?? providerTiming(source.id);
     const deadline = new AbortController();
     const signal = AbortSignal.any([caller, deadline.signal]);
     let timer: NodeJS.Timeout | undefined;
@@ -193,7 +194,7 @@ export class Sources {
     });
     const arm = () => {
       clearTimeout(timer);
-      const limit = awaitingAcceptance ? this.timing.acceptanceMs : this.timing.silenceMs;
+      const limit = awaitingAcceptance ? timing.acceptanceMs : timing.silenceMs;
       timer = setTimeout(() => {
         finished = true;
         if (caller.aborted) { rejectCutoff(caller.reason); return; }
@@ -327,10 +328,11 @@ export class Sources {
   auditAdapters() { return this.registeredRouter?.auditAdapters() ?? []; }
   diagnosticStore() { return this.diagnostics; }
   observationConfig() {
+    const timing = this.timing ?? PROVIDER_TIMING;
     return {
       routing: this.router ? 'weighted_sticky' : 'ordered_chain',
-      providerAcceptanceMs: this.timing.acceptanceMs,
-      providerSilenceMs: this.timing.silenceMs,
+      providerAcceptanceMs: timing.acceptanceMs,
+      providerSilenceMs: timing.silenceMs,
       configuredSources: this.sources.map(source => ({ id: source.id }))
     };
   }

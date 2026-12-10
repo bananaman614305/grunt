@@ -12,6 +12,7 @@ import { DeclarativeApi } from './declarative-api.js';
 import { createLocalApp } from './api.js';
 import { DiagnosticsStore } from './diagnostics.js';
 import { migratedAdapter } from './fixtures/declarative-transport.js';
+import { bundledRegistry } from '../registry.js';
 
 const millionseekAdapter = migratedAdapter('millionseek');
 const MILLIONSEEK_MODEL = millionseekAdapter.model;
@@ -118,6 +119,35 @@ it('classifies a mid-stream disconnect and a missing DONE as slow upstream failu
 it('reports gateway statuses as upstream failures carrying their HTTP status', async () => {
   for (const code of [502, 503, 524]) await expect(source(transport(() => new Response('<html>gateway</html>', { status: code, headers: { 'content-type': 'text/html' } }))).complete(req(), AbortSignal.timeout(1000)))
     .rejects.toMatchObject({ code: 'upstream', diagnostics: { httpStatus: code } });
+});
+
+it.each([503, 200])('honors the upstream_busy cooldown without an outage sample (HTTP %s)', async status => {
+  vi.mocked(Date.now).mockImplementation(() => clock);
+  const body = { error: { code: 'upstream_busy', retry_after_s: 20, message: 'PRIVATE_BUSY_DETAILS' } };
+  const fetcher = transport(() => status === 503 ? Response.json(body, { status }) : sse([event(body)]));
+  const pool = new Sources([source(fetcher)]);
+  pool.setChainRegistry(() => ({ ...bundledRegistry, adapters: [millionseekAdapter] }));
+  const app = createLocalApp(pool);
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const failed = await app.request('http://localhost:8788/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'millionseek', messages: req().messages })
+      });
+      expect(failed.status).toBe(429);
+      expect(failed.headers.get('retry-after')).toBe('20');
+      expect(await failed.text()).not.toContain('PRIVATE_BUSY_DETAILS');
+      expect(pool.observationRoutes().find(row => row.id === 'millionseek')).toMatchObject({
+        httpStatus: status,
+        cooldown: { until: clock + 20_000, reason: 'quota' }
+      });
+      expect(pool.status(false).sources.find(row => row.id === 'millionseek')?.posterior).toBeUndefined();
+      clock += 20_001;
+    }
+  } finally {
+    await pool.close();
+  }
 });
 
 // A late receipt and a silent accepted stream have distinct deadlines.
@@ -566,6 +596,7 @@ it('classifies the live-captured MillionSeek upstream_stream_error SSE frame wit
       body: JSON.stringify({ model: 'millionseek', cwd: directory, messages: req().messages, tools: codeTools })
     });
     expect(failed.status).toBe(503);
+    expect(await failed.text()).toContain('millionseek returned an upstream stream error');
     const trace = await store.trace(failed.headers.get('x-grunt-request-id')!);
     expect(trace.events).toContainEqual(expect.objectContaining({
       type: 'attempt.finish',
