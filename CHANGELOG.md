@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.10.80 — 2026-12-10
+
+- Give MillionSeek a longer acceptance window that fits its queue, accept its completed replies, and treat its 503 upstream_busy with retry_after as a short cooldown (#497).
+
 ## 0.10.79 — 2026-12-10
 
 - Pi's context pruner budgets masking on tool-result text only (mask above 256 KiB, stop at 192 KiB), so a long assistant history no longer masks every older tool result and forces re-reads (#494).
